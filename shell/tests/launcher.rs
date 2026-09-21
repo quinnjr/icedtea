@@ -737,9 +737,9 @@ fn view_by_id<'a>(
 
 /// Critical fix: the handler's click point is node-local, so the menu must
 /// anchor in **window-frame** space. This runs the real offscreen layout, the
-/// production `publish_menu_boxes`, the real row handler and the real
-/// `update`, then checks the emitted anchor is the row's window origin plus
-/// the local point — not the local point alone.
+/// production `pending_menu_boxes` publication the frame hook uses, the real
+/// row handler and the real `update`, then checks the emitted anchor is the
+/// row's window origin plus the local point — not the local point alone.
 #[test]
 fn the_context_menu_anchor_is_in_window_frame_space() {
     use icedtea_ui::view::{Cmd, EventKind};
