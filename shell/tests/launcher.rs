@@ -129,7 +129,7 @@ fn node_by_id(probe: &Probe<LauncherMsg>, id: &str) -> Node {
 /// own, and asserting on them would pass for free.
 const REST_IDS: &[&str] = &[
     "launcher_search",
-    "launcher_pinned",
+    "launcher_pinned_rows",
     "launcher_all",
     "launcher_tiles",
     "launcher_power",

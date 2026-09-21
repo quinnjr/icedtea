@@ -894,6 +894,14 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     }
     match msg {
         LauncherMsg::SearchChanged(query) => {
+            // Spec §2: `Results` is entered whenever the query is non-empty
+            // and left when it clears, so the `All apps ›` toggle (Pinned
+            // only) is never offered mid-search.
+            m.mode = if query.trim().is_empty() {
+                Mode::Pinned
+            } else {
+                Mode::Results
+            };
             m.query = query;
             m.selected = None;
             Cmd::None
@@ -1205,27 +1213,30 @@ fn pinned_content(
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
-    let mut rows: Vec<View<LauncherMsg>> = vec![
-        box_(
-            Orientation::Horizontal,
-            [
-                label("Pinned"),
-                button("All apps \u{203a}")
-                    .id("launcher_all_toggle")
-                    .on_click(LauncherMsg::AllAppsToggled),
-            ],
-        )
-        .id("launcher_pinned_header"),
-    ];
+    let mut header: Vec<View<LauncherMsg>> = vec![label("Pinned")];
+    // Spec §2: the `All apps ›` toggle is offered in `Pinned` only, never in
+    // the search `Results` view.
+    if m.mode() == Mode::Pinned {
+        header.push(
+            button("All apps \u{203a}")
+                .id("launcher_all_toggle")
+                .on_click(LauncherMsg::AllAppsToggled),
+        );
+    }
+    let mut rows: Vec<View<LauncherMsg>> =
+        vec![box_(Orientation::Horizontal, header).id("launcher_pinned_header")];
     if m.query.trim().is_empty() {
         for section in m.sections() {
             rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
+            // A per-section id prefix: the same app can list in both sections,
+            // so a shared `"section"` prefix would still emit a duplicate id.
+            let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
             rows.extend(
                 section
                     .ids
                     .iter()
                     .filter_map(|id| m.index.find(id))
-                    .map(|entry| app_row(entry, RowKind::All, false, top)),
+                    .map(|entry| app_row(entry, RowKind::Section(prefix.clone()), false, None)),
             );
         }
     }
@@ -1263,7 +1274,23 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
         );
         group
     }));
-    box_(Orientation::Vertical, rows).id("launcher_allapps")
+    // Spec §2: the letter jump lives in the A–Z list. `AllAppsToggled` clears
+    // the query, so it is armed here; the guard mirrors the root's own rule
+    // and keeps letters in the search box while a query is active.
+    let query_empty = m.query.trim().is_empty();
+    box_(Orientation::Vertical, rows)
+        .id("launcher_allapps")
+        .on_key(move |ev: &KeyEvent| {
+            if !query_empty {
+                return None;
+            }
+            let text = ev.utf8.as_deref().unwrap_or("");
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(LauncherMsg::LetterJump(c)),
+                _ => None,
+            }
+        })
 }
 
 /// The left rail: Files and Settings at the top, Power pinned to the bottom
@@ -1324,27 +1351,13 @@ fn left_rail_list(
         .iter()
         .map(|result| result_row(m, result, RowKind::All, results, top))
         .collect();
-    // Letter jump lives on the All list: with an empty query a single-letter
-    // key selects the first app starting with it; while filtering, letters
-    // belong to the search box instead.
-    let query_empty = m.query.trim().is_empty();
-    let all = box_(Orientation::Vertical, all_rows)
-        .id("launcher_all")
-        .on_key(move |ev: &KeyEvent| {
-            if !query_empty {
-                return None;
-            }
-            let text = ev.utf8.as_deref().unwrap_or("");
-            let mut chars = text.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(LauncherMsg::LetterJump(c)),
-                _ => None,
-            }
-        });
+    // The letter jump moved into the A–Z list (`all_apps`); the pinned view's
+    // All list is filtered through the search box instead.
+    let all = box_(Orientation::Vertical, all_rows).id("launcher_all");
     box_(
         Orientation::Vertical,
         [
-            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned"),
+            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned_rows"),
             all,
         ],
     )
@@ -1394,10 +1407,15 @@ fn tiles_pane(
 }
 
 /// Where a row renders: the id prefix keeps probe ids unique across panes.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RowKind {
     Pinned,
     All,
+    /// A row inside a derived section. The prefix is per-section
+    /// (`section_recently_added` / `section_most_used`) because the same app
+    /// can list in both sections: one shared `"section"` prefix would still
+    /// emit a duplicate node id on the empty-query view.
+    Section(String),
 }
 
 /// One row button: click launches, right-click pins/unpins, any other
@@ -1443,9 +1461,10 @@ fn app_row(
     selected: bool,
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let prefix = match kind {
+    let prefix = match &kind {
         RowKind::Pinned => "pinned",
         RowKind::All => "app",
+        RowKind::Section(prefix) => prefix.as_str(),
     };
     let mut row = row_button(prefix, stable_key(&entry.id), &entry.name, &entry.id, None);
     if top == Some(entry.id.as_str()) {
@@ -1996,6 +2015,16 @@ mod tests {
             return Some(v);
         }
         v.children.iter().find_map(|c| by_id(c, id))
+    }
+
+    /// Collect every node id in `v`, in tree order.
+    fn collect_ids<'a>(v: &'a View<LauncherMsg>, out: &mut Vec<&'a str>) {
+        if let Some(id) = v.props.str(PropName::Id) {
+            out.push(id);
+        }
+        for child in &v.children {
+            collect_ids(child, out);
+        }
     }
 
     /// The `classes` of the node `id` names, as owned strings.
@@ -2881,16 +2910,73 @@ mod tests {
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm);
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        let pinned = view(&m);
         assert!(
-            by_id(&view(&m), "launcher_all_toggle").is_some(),
+            by_id(&pinned, "launcher_all_toggle").is_some(),
             "Pinned offers the toggle"
         );
-        m.mode = Mode::AllApps;
         assert!(
-            by_id(&view(&m), "launcher_back").is_some(),
+            by_id(&pinned, "launcher_back").is_none(),
+            "Pinned offers no back control"
+        );
+        let header = by_id(&pinned, "launcher_pinned_header").expect("#launcher_pinned_header");
+        assert!(
+            by_id(header, "launcher_all_toggle").is_some(),
+            "the toggle sits under #launcher_pinned_header"
+        );
+        m.mode = Mode::AllApps;
+        let all_apps = view(&m);
+        assert!(
+            by_id(&all_apps, "launcher_back").is_some(),
             "All apps offers the back control"
         );
+        assert!(by_id(&all_apps, "launcher_all_toggle").is_none());
+        // Spec §2: the toggle is not offered in the search `Results` view.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
+        assert_eq!(m.mode(), Mode::Results);
         assert!(by_id(&view(&m), "launcher_all_toggle").is_none());
+    }
+
+    #[test]
+    fn the_letter_jump_lives_on_the_az_list_not_the_pinned_all_list() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::keyboard::Mods;
+
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("m", "Music")]);
+        let event = KeyEvent {
+            keycode: 0,
+            keysym: xkb::Keysym::from(xkb::keysyms::KEY_m),
+            base: xkb::Keysym::from(xkb::keysyms::KEY_m),
+            utf8: Some("m".to_string()),
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        // The A–Z list carries the jump (spec §2: it moved into the A–Z list).
+        m.mode = Mode::AllApps;
+        let all_apps = view(&m);
+        let msg = by_id(&all_apps, "launcher_allapps")
+            .expect("#launcher_allapps")
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the A–Z list carries the letter jump");
+        assert!(matches!(msg, LauncherMsg::LetterJump('m')));
+        // The pinned view's All list no longer does.
+        let _ = update(&mut m, LauncherMsg::BackToPinned);
+        let pinned = view(&m);
+        assert!(
+            by_id(&pinned, "launcher_all")
+                .expect("#launcher_all")
+                .handlers
+                .fire_key(EventKind::KeyPressed, &event)
+                .is_none(),
+            "the jump moved out of the pinned All list"
+        );
     }
 
     #[test]
@@ -2900,9 +2986,54 @@ mod tests {
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
         m.recency.record("a");
         assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
-        m.query = "al".into();
-        m.mode = Mode::Results;
+        // A section row is not a top hit: it never carries `.suggested-action`.
+        assert!(
+            !classes(&view(&m), "section_recently_added_a")
+                .contains(&"suggested-action".to_string()),
+            "section rows do not inherit the top-hit class"
+        );
+        // The reachable path: typing sets the query and enters `Results`, so
+        // the sections disappear.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
+        assert_eq!(m.mode(), Mode::Results, "typing enters Results");
         assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        // The query is the gate, not the mode: a directly-set query on Pinned
+        // is equally section-free.
+        m.mode = Mode::Pinned;
+        m.query = "al".into();
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        // Clearing the query returns to Pinned with the sections back.
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        assert_eq!(m.mode(), Mode::Pinned, "clearing the query leaves Results");
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+    }
+
+    #[test]
+    fn every_node_id_is_unique_on_the_empty_query_view() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("a", "Alpha"),
+            entry("b", "Beta"),
+            entry("c", "Gamma"),
+        ]);
+        // Recency puts every app in both sections; the pin and tile put them
+        // in the other panes too, so every render site collides if the ids
+        // are not namespaced per pane/section.
+        for id in ["a", "b", "c"] {
+            m.recency.record(id);
+        }
+        m.pins.pin("a");
+        m.tiles.ingest("Web", &["a".to_string()], 1);
+        let v = view(&m);
+        let mut ids: Vec<&str> = Vec::new();
+        collect_ids(&v, &mut ids);
+        let mut seen = std::collections::HashSet::new();
+        let duplicates: Vec<&str> = ids.iter().copied().filter(|id| !seen.insert(*id)).collect();
+        assert!(
+            duplicates.is_empty(),
+            "node ids repeat on the empty-query view: {duplicates:?}"
+        );
     }
 
     #[test]
