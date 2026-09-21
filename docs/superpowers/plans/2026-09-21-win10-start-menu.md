@@ -1198,7 +1198,6 @@ In `update`'s `ContextMenuOpened` arm, emit the popup command (mirror `panel::up
                 width: 1.0,
                 height: 1.0,
             };
-            let _ = target;
             Cmd::OpenPopup {
                 anchor: PopupAnchorPoint::Rect(anchor_rect),
                 positioner: Positioner::menu(anchor_rect, MENU_SIZE),
@@ -1351,18 +1350,61 @@ Add `Msg::PinnedAppClicked(String)` and its arm calling `(m.spawn_app)(&id)`, wi
 
 - [ ] **Step 6: Write the panel test**
 
+`panel()` (the file's own test helper, `shell/src/panel.rs:1067`) builds a
+`(PanelModel, Rc<MockWm>, Rc<MockClip>)`. `win(id, title)` there hardcodes
+`app_id: "app"`, so this test builds the window literal directly to control
+the app id. Add a tree-walking id helper beside the test (the same shape as
+the launcher's `has_id`, since `View` exposes public `props`/`children`):
+
 ```rust
+    /// Whether any node in the view tree carries `id`.
+    fn panel_has_id(view: &View<Msg>, want: &str) -> bool {
+        fn walk(v: &View<Msg>, want: &str) -> bool {
+            let here = v
+                .props
+                .get(icedtea_ui::view::PropName::Id)
+                .and_then(|prop| match prop {
+                    icedtea_ui::view::Prop::Str(s) => Some(&**s),
+                    _ => None,
+                })
+                .is_some_and(|id| id == want);
+            here || v.children.iter().any(|child| walk(child, want))
+        }
+        walk(view, want)
+    }
+
     #[test]
     fn a_pinned_not_running_app_appears_before_live_windows_and_a_running_one_does_not_duplicate() {
         let (mut m, _wm, _clip) = panel();
         m.taskbar_pinned = vec!["firefox".into()];
-        // Not running: one pinned entry.
-        let v = windows(&m);
-        assert!(/* walk for id "pinned_firefox" */);
-        // Running: the live window is the entry, no pinned duplicate.
-        m.taskbar.windows = vec![/* a WindowInfo with app_id "firefox" */];
-        let v = windows(&m);
-        assert!(/* no id "pinned_firefox" */);
+        // Not running: the pinned entry is rendered.
+        assert!(
+            panel_has_id(&windows(&m), "pinned_firefox"),
+            "a pinned app with no live window renders one entry"
+        );
+        // Running: the live window is the entry; no pinned duplicate.
+        m.taskbar.windows = vec![WindowInfo {
+            id: WindowId(1),
+            app_id: "firefox".into(),
+            title: "Mozilla Firefox".into(),
+            pid: 0,
+            workspace: 0,
+            geometry: Rectangle {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            maximized: false,
+            minimized: false,
+            fullscreen: false,
+            focused: false,
+            attention: false,
+        }];
+        assert!(
+            !panel_has_id(&windows(&m), "pinned_firefox"),
+            "a running pinned app is the live window, not a duplicate"
+        );
     }
 ```
 
