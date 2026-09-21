@@ -21,7 +21,7 @@ use icedtea_ui::css::node::Node;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::icons::IconTheme;
 use icedtea_ui::text::FontDatabase;
-use icedtea_ui::view::app::Probe;
+use icedtea_ui::view::app::{Frames, Probe};
 use icedtea_ui::view::{App, ScriptStep};
 use support::TempDir;
 
@@ -653,5 +653,67 @@ fn typing_at_open_reaches_the_search_box_without_a_prior_tab() {
             .iter()
             .any(|c| c.as_str() == "suggested-action"),
         "Music is the top hit"
+    );
+}
+
+/// Whether two captured frames differ on the sampled grid (every 7th pixel,
+/// the same coarse walk the typing gate uses).
+fn frames_differ(frames: &Frames, a: usize, b: usize) -> bool {
+    let (w, h) = frames.size();
+    let mut x = 0;
+    while x < w {
+        let mut y = 0;
+        while y < h {
+            if frames.pixel(a, x, y) != frames.pixel(b, x, y) {
+                return true;
+            }
+            y += 7;
+        }
+        x += 7;
+    }
+    false
+}
+
+/// The right-click context menu, offscreen but through the whole runtime:
+/// `ContextMenuOpened` emits `Cmd::OpenPopup`, the loop builds the popup
+/// surface and composites it (`render_popups`), and `ContextMenuDismissed`
+/// closes it again through the key the production `on_popup` mapping
+/// recorded. Pixel frames prove the surface came and went.
+#[test]
+fn the_context_menu_popup_opens_and_closes_offscreen() {
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let clock = Rc::new(ManualClock::new());
+    let frames = App::new(model, launcher_view::update, launcher_view::view)
+        .with_autofocus_first(true)
+        .with_sheet(style::sheet_for(Theme::Dark))
+        .with_fonts(FontDatabase::new())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+        .on_popup(launcher_view::menu_popup_message)
+        .run_offscreen(
+            LAUNCHER_SIZE,
+            clock,
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+                    target: launcher_view::MenuTarget::Tile {
+                        id: "firefox".into(),
+                    },
+                    at: (8.0, 8.0),
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Message(LauncherMsg::ContextMenuDismissed),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("the open → dismiss context-menu script runs offscreen");
+    assert_eq!(frames.len(), 3);
+    assert!(
+        frames_differ(&frames, 0, 1),
+        "the menu must paint over the launcher frame"
+    );
+    assert!(
+        !frames_differ(&frames, 0, 2),
+        "dismissing the menu must restore the frame"
     );
 }

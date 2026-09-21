@@ -21,13 +21,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
+use icedtea_ui::layout::Rect;
 use icedtea_ui::view::builders::{
     SearchEntryExt, box_, button, button_from, image_named, label, search_entry,
 };
-use icedtea_ui::view::{Cmd, View};
+use icedtea_ui::view::{Cmd, PopupEvent, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::keyboard::KeyEvent;
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_RIGHT};
+use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
@@ -44,6 +46,9 @@ use crate::launcher::{
 /// The launcher's surface size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
 pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
+
+/// The context menu's surface size: a narrow column of action rows.
+pub const MENU_SIZE: (u32, u32) = (200, 180);
 
 /// One tile grid unit in px: a size-`n` tile requests `n` units of width.
 /// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
@@ -149,6 +154,12 @@ pub enum LauncherMsg {
     },
     /// Dismiss the open context menu (Escape, a click elsewhere).
     ContextMenuDismissed,
+    /// The menu popup surface opened; this is the key Escape and a menu
+    /// action must hand back to `Cmd::ClosePopup`.
+    MenuPopupOpened(PopupKey),
+    /// The compositor dismissed the menu popup (an outside click). The
+    /// surface is already gone, so this only drops the model's copy.
+    MenuPopupDismissed(PopupKey),
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -258,6 +269,9 @@ pub struct LauncherModel {
     mode: Mode,
     /// The open context menu, if any. Never persisted.
     menu: Option<ContextMenu>,
+    /// The live menu popup's key (`PopupEvent::Opened`), so an action or
+    /// Escape can close the surface. Never persisted.
+    menu_key: Option<PopupKey>,
     /// The taskbar pin list. Not yet persisted: the config field and the
     /// `seed`/`snapshot` round-trip arrive with the taskbar-pins work.
     taskbar_pins: TaskbarPins,
@@ -497,6 +511,7 @@ impl LauncherModel {
             query: String::new(),
             mode: Mode::Pinned,
             menu: None,
+            menu_key: None,
             taskbar_pins: TaskbarPins::default(),
             selected: None,
             open: false,
@@ -579,6 +594,19 @@ impl LauncherModel {
     #[must_use]
     pub fn menu(&self) -> Option<&ContextMenu> {
         self.menu.as_ref()
+    }
+
+    /// Close the context menu and, if its popup is live, ask the toolkit to
+    /// tear the surface down. App-initiated closes (Escape, a menu action)
+    /// go through here; a compositor dismissal has already destroyed the
+    /// surface and clears the key itself
+    /// ([`LauncherMsg::MenuPopupDismissed`]), so this is then a no-op.
+    fn close_menu(&mut self) -> Cmd<LauncherMsg> {
+        self.menu = None;
+        match self.menu_key.take() {
+            Some(key) => Cmd::ClosePopup(key),
+            None => Cmd::None,
+        }
     }
 
     /// The taskbar pin list.
@@ -881,6 +909,16 @@ impl LauncherModel {
     }
 }
 
+/// Sequence two commands, dropping the empty half: a menu action's own
+/// command (a launch, a file open) runs before its popup close.
+fn followed_by(first: Cmd<LauncherMsg>, second: Cmd<LauncherMsg>) -> Cmd<LauncherMsg> {
+    match (first, second) {
+        (Cmd::None, second) => second,
+        (first, Cmd::None) => first,
+        (first, second) => Cmd::Batch(vec![first, second]),
+    }
+}
+
 /// Fold one message. Outbound commands leave as `Cmd` (the loop runs them
 /// after the fold); the one exception is [`CompositorCommands::spawn_app`],
 /// called synchronously because the fold needs its bool to decide between
@@ -915,7 +953,12 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::MoveLeft | LauncherMsg::MoveRight => {
             move_pane(m, matches!(msg, LauncherMsg::MoveRight))
         }
-        LauncherMsg::ActivateResult { kind, id } => m.activate(kind, &id),
+        LauncherMsg::ActivateResult { kind, id } => {
+            // A menu's Open item folds this too: a failed launch must still
+            // dismiss the menu it came from.
+            let activate = m.activate(kind, &id);
+            followed_by(activate, m.close_menu())
+        }
         LauncherMsg::ReorderTile { source, target } => {
             // A user-initiated drop that changes nothing is one of: a
             // self-drop (`source == target`, deliberate), a move already
@@ -947,8 +990,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             } else {
                 m.pins.pin(&id);
             }
-            m.menu = None;
-            Cmd::None
+            m.close_menu()
         }
         LauncherMsg::AllAppsToggled => {
             m.mode = Mode::AllApps;
@@ -962,25 +1004,51 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::ContextMenuOpened { target, at } => {
             m.menu = Some(ContextMenu { target, anchor: at });
+            // A reopened menu gets a fresh key from the toolkit's `Opened`.
+            m.menu_key = None;
+            // The menu body cannot borrow the model inside the popup closure
+            // (the loop re-runs the closure each frame), so snapshot the
+            // target + pin labels now and hand the closure that owned copy --
+            // the same approach the clipboard popover's rows use.
+            let snapshot = menu_snapshot(m);
+            let anchor_rect = Rect {
+                x: at.0 as f32,
+                y: at.1 as f32,
+                width: 1.0,
+                height: 1.0,
+            };
+            Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(anchor_rect),
+                positioner: Positioner::menu(anchor_rect, MENU_SIZE),
+                view: Rc::new(move || menu_body(snapshot.as_ref())),
+            }
+        }
+        LauncherMsg::ContextMenuDismissed => m.close_menu(),
+        LauncherMsg::MenuPopupOpened(key) => {
+            m.menu_key = Some(key);
             Cmd::None
         }
-        LauncherMsg::ContextMenuDismissed => {
-            m.menu = None;
+        LauncherMsg::MenuPopupDismissed(key) => {
+            // The compositor already destroyed the surface; only drop the
+            // model's copy, and only for the key it still holds -- a stale
+            // dismissal for a replaced popup must not close the live one.
+            if m.menu_key == Some(key) {
+                m.menu_key = None;
+                m.menu = None;
+            }
             Cmd::None
         }
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
-            m.menu = None;
-            Cmd::None
+            m.close_menu()
         }
         LauncherMsg::UnpinFromTaskbar(id) => {
             m.taskbar_pins.unpin(&id);
-            m.menu = None;
-            Cmd::None
+            m.close_menu()
         }
         LauncherMsg::OpenFileLocation(id) => {
-            m.menu = None;
-            m.open_file_location(&id)
+            let open = m.open_file_location(&id);
+            followed_by(open, m.close_menu())
         }
         LauncherMsg::Ignore => Cmd::None,
         LauncherMsg::LetterJump(letter) => {
@@ -1135,6 +1203,101 @@ fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
     (paths.len(), latest)
 }
 
+/// The open context menu's body, as a popup view. Reads only the menu
+/// target, so its caller can snapshot it for the popup closure.
+///
+/// `on_click` takes a `Msg` *value* (`ui/src/view/builders.rs:999`), not a
+/// closure, so each item builds the message it fires with the id cloned in.
+///
+/// Production reaches the body through the owned snapshot the popup payload
+/// needs (`menu_body`); this model-based entry point is the tests' window
+/// onto the same builder.
+#[cfg(test)]
+fn context_menu_view(m: &LauncherModel) -> View<LauncherMsg> {
+    menu_body(menu_snapshot(m).as_ref())
+}
+
+/// The owned snapshot a menu popup's closure rebuilds its body from: the
+/// model cannot be borrowed inside the payload (`App::run`'s popup closure
+/// is a plain `Fn`), so the target and the two pin labels are resolved once
+/// at open time. Same shape as the clipboard popover's cloned rows.
+struct MenuSnapshot {
+    target: MenuTarget,
+    /// "Pin to Start" / "Unpin from Start", from the pin store.
+    pin_label: &'static str,
+    /// "Pin to taskbar" / "Unpin from taskbar"; unused by a tile.
+    bar_label: &'static str,
+}
+
+fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
+    let target = &m.menu()?.target;
+    match target {
+        MenuTarget::App { id } => Some(MenuSnapshot {
+            target: target.clone(),
+            pin_label: if m.pins.is_pinned(id) {
+                "Unpin from Start"
+            } else {
+                "Pin to Start"
+            },
+            bar_label: if m.taskbar_pins().is_pinned(id) {
+                "Unpin from taskbar"
+            } else {
+                "Pin to taskbar"
+            },
+        }),
+        MenuTarget::Tile { .. } => Some(MenuSnapshot {
+            target: target.clone(),
+            pin_label: "Unpin from Start",
+            bar_label: "",
+        }),
+    }
+}
+
+/// Build the menu column from a snapshot (or the empty container when no
+/// menu is open). Separate from [`context_menu_view`] so the popup payload
+/// can call it on its owned copy.
+fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
+    let Some(snapshot) = snapshot else {
+        return box_(Orientation::Vertical, Vec::new()).id("launcher_menu");
+    };
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    match &snapshot.target {
+        MenuTarget::App { id } => {
+            rows.push(
+                button("Open")
+                    .id("menu_open")
+                    .on_click(LauncherMsg::ActivateResult {
+                        kind: ProviderKind::App,
+                        id: id.clone(),
+                    }),
+            );
+            rows.push(
+                button(snapshot.pin_label)
+                    .id("menu_pin_start")
+                    .on_click(LauncherMsg::TogglePin(id.clone())),
+            );
+            rows.push(
+                button(snapshot.bar_label)
+                    .id("menu_pin_taskbar")
+                    .on_click(LauncherMsg::PinToTaskbar(id.clone())),
+            );
+            rows.push(
+                button("Open file location")
+                    .id("menu_file_location")
+                    .on_click(LauncherMsg::OpenFileLocation(id.clone())),
+            );
+        }
+        MenuTarget::Tile { id } => {
+            rows.push(
+                button("Unpin from Start")
+                    .id("menu_unpin")
+                    .on_click(LauncherMsg::TogglePin(id.clone())),
+            );
+        }
+    }
+    box_(Orientation::Vertical, rows).id("launcher_menu")
+}
+
 /// The whole menu. `#launcher` is what `style.css`'s launcher rule names.
 ///
 /// Layout is the spec's Win10 Start shape: a top strip (search box + user
@@ -1145,13 +1308,14 @@ fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
 /// machinery); the keyboard selection carries `active`, the same class the
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
+    let menu_open = m.menu.is_some();
     let mut children = vec![top_strip(m), body(m)];
     if let Some(status) = &m.status {
         children.push(label(status).id("launcher_status"));
     }
     box_(Orientation::Vertical, children)
         .id("launcher")
-        .on_key(root_key)
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open))
 }
 
 /// The search box across the width, with the user chip at its trailing edge.
@@ -1449,11 +1613,12 @@ fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
     }
 }
 
-/// One row button: click launches, right-click pins/unpins, any other
-/// button is inert. Exactly one handler (`on_pointer_up_with_button`) so a
-/// left release can never double-fire through a second `on_click`
-/// (M5-D5 §5). `width` is `Some` for tiles (group-size units), `None` for
-/// plain app rows.
+/// One row button: click launches, right-click opens the row/tile context
+/// menu at the release point (`target` distinguishes an app row from a
+/// tile), any other button is inert. Exactly one handler
+/// (`on_pointer_up_with_button`) so a left release can never double-fire
+/// through a second `on_click` (M5-D5 §5). `width` is `Some` for tiles
+/// (group-size units), `None` for plain app rows.
 ///
 /// The content is the icon first, the name second (both view children of
 /// the button, not the `Label` prop, so the icon can lead the row).
@@ -1468,18 +1633,21 @@ fn row_button(
     key: u64,
     entry: &DesktopEntry,
     width: Option<i32>,
+    target: MenuTarget,
 ) -> View<LauncherMsg> {
     let id = entry.id.as_str();
     let launch_id = entry.id.clone();
-    let pin_id = entry.id.clone();
     let mut row = button_from(entry_icon(prefix, entry))
         .child(label(&entry.name))
         .class("launcher-entry")
         .key(key)
         .id(&format!("{prefix}_{id}"))
-        .on_pointer_up_with_button(move |_, _, pressed| {
+        .on_pointer_up_with_button(move |x, y, pressed| {
             if pressed == BTN_RIGHT {
-                LauncherMsg::TogglePin(pin_id.clone())
+                LauncherMsg::ContextMenuOpened {
+                    target: target.clone(),
+                    at: (x, y),
+                }
             } else if pressed == BTN_LEFT {
                 LauncherMsg::ActivateResult {
                     kind: ProviderKind::App,
@@ -1508,7 +1676,15 @@ fn app_row(
         RowKind::All => "app",
         RowKind::Section(prefix) => prefix.as_str(),
     };
-    let mut row = row_button(prefix, stable_key(&entry.id), entry, None);
+    let mut row = row_button(
+        prefix,
+        stable_key(&entry.id),
+        entry,
+        None,
+        MenuTarget::App {
+            id: entry.id.clone(),
+        },
+    );
     if top == Some(entry.id.as_str()) {
         row = row.class("suggested-action");
     }
@@ -1570,9 +1746,10 @@ fn result_button(
 /// tile, not just its All twin. `ButtonC` carries DnD, so the tile keeps the
 /// theme's button chrome and needs no bespoke `.tile` rule.
 ///
-/// Left-click launches and right-click pins through the same handlers an app
-/// row uses; a drag's completing release is a drop/cancel, never a
-/// `PointerUp`, so a reorder never also launches.
+/// Left-click launches and right-click opens the tile's context menu through
+/// the same handlers an app row uses (with a `Tile` target); a drag's
+/// completing release is a drop/cancel, never a `PointerUp`, so a reorder
+/// never also launches.
 fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg> {
     // Clamped width math: `size` is config-controlled (hand-editable
     // redb), so a 0 span must still paint one unit and a huge span must
@@ -1590,6 +1767,9 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
         stable_key(&format!("tile:{}", entry.id)),
         entry,
         Some(width),
+        MenuTarget::Tile {
+            id: entry.id.clone(),
+        },
     )
     .drag_source(&source)
     .drop_accept("text/plain")
@@ -1633,7 +1813,8 @@ fn rail_power() -> View<LauncherMsg> {
 }
 
 /// The root key map: typing filters, arrows move within and across panes,
-/// Enter launches, Escape closes.
+/// Enter launches, Escape dismisses an open context menu (else closes the
+/// launcher).
 ///
 /// `on_key` sits on the root so keys bubble here from anywhere the
 /// `SearchEntry` does not consume them itself: it eats text and caret keys,
@@ -1652,8 +1833,13 @@ fn rail_power() -> View<LauncherMsg> {
 /// `typing_at_open_reaches_the_search_box_without_a_prior_tab` gate) one
 /// Tab — first focusable in reading order — or one click focuses search,
 /// and everything below holds from there.
-fn root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
+///
+/// `menu_open` is captured at view time: an open context menu owns Escape
+/// (dismiss it), so the close-the-launcher fold only sees the key when no
+/// menu is up.
+fn root_key(ev: &KeyEvent, menu_open: bool) -> Option<LauncherMsg> {
     match ev.keysym {
+        xkb::Keysym::Escape if menu_open => Some(LauncherMsg::ContextMenuDismissed),
         xkb::Keysym::Escape => Some(LauncherMsg::Close),
         xkb::Keysym::Return | xkb::Keysym::KP_Enter | xkb::Keysym::ISO_Enter => {
             Some(LauncherMsg::ActivateSelected)
@@ -1842,6 +2028,24 @@ fn spawn_menu(
     }
 }
 
+/// Map the toolkit's popup lifecycle onto the launcher's messages. The
+/// launcher's only popup is the context menu, so both events are its:
+/// `Opened` records the key an action or Escape closes, `Dismissed` drops
+/// the model's copy after the compositor already tore the surface down.
+///
+/// `pub` so the offscreen integration gate can wire the same production
+/// mapping `run_surface` installs.
+#[must_use]
+pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
+    match ev {
+        PopupEvent::Opened(key) => Some(LauncherMsg::MenuPopupOpened(key)),
+        PopupEvent::Dismissed(key) => Some(LauncherMsg::MenuPopupDismissed(key)),
+        // `PopupEvent` is `#[non_exhaustive]`; an event this launcher does
+        // not know stays unmapped.
+        _ => None,
+    }
+}
+
 /// One launcher surface, start to dismissal (blocking, on its own thread).
 ///
 /// Builds the model with its own D-Bus proxy (a blocking connection per
@@ -1912,7 +2116,12 @@ fn run_surface(
     });
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
-        .with_autofocus_first(true);
+        .with_autofocus_first(true)
+        // The menu popup's lifecycle: `Opened` records the key Escape and a
+        // menu action close, `Dismissed` folds the outside-click that already
+        // tore the surface down. Without this hook the launcher never hears
+        // either, and the popup would outlive its model.
+        .on_popup(menu_popup_message);
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);
     }
@@ -2428,61 +2637,6 @@ mod tests {
         let cmd = update(&mut m, LauncherMsg::Close);
         assert!(!m.open);
         assert!(quits(&cmd));
-    }
-
-    #[test]
-    fn right_click_toggles_the_pin_left_click_launches() {
-        use icedtea_ui::view::EventKind;
-        use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
-
-        let (m, wm) = seeded();
-        let v = view(&m);
-        // Right-click on an unpinned row pins it.
-        let msg = by_id(&v, "app_music")
-            .expect("music row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_RIGHT)
-            .expect("a pointer-up handler");
-        assert!(matches!(msg, LauncherMsg::TogglePin(_)));
-        let mut m = m;
-        let _ = update(&mut m, msg);
-        assert!(m.pins.is_pinned("music"));
-        // Right-click again unpins.
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
-        assert!(!m.pins.is_pinned("music"));
-        // Left release launches.
-        let v = view(&m);
-        let msg = by_id(&v, "app_music")
-            .expect("music row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_LEFT)
-            .expect("a pointer-up handler");
-        assert!(matches!(
-            msg,
-            LauncherMsg::ActivateResult {
-                kind: ProviderKind::App,
-                ..
-            }
-        ));
-        m.open = true;
-        let _ = update(&mut m, msg);
-        assert_eq!(wm.spawns.borrow().as_slice(), ["music".to_string()]);
-        // The launch above dismissed the menu; reopen for the inert-button
-        // probe below.
-        m.open = true;
-        // Any other button is inert: no launch, no pin flip, menu stays open.
-        let v = view(&m);
-        let msg = by_id(&v, "app_files")
-            .expect("files row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_MIDDLE)
-            .expect("a pointer-up handler");
-        assert!(matches!(msg, LauncherMsg::Ignore));
-        let cmd = update(&mut m, msg);
-        assert!(matches!(cmd, Cmd::None));
-        assert_eq!(wm.spawns.borrow().len(), 1);
-        assert!(!m.pins.is_pinned("files"));
-        assert!(m.open);
     }
 
     #[test]
@@ -3121,6 +3275,332 @@ mod tests {
             duplicates.is_empty(),
             "node ids repeat on the empty-query view: {duplicates:?}"
         );
+    }
+
+    #[test]
+    fn the_app_menu_lists_exactly_the_supported_actions() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let v = context_menu_view(&m);
+        for id in [
+            "menu_open",
+            "menu_pin_start",
+            "menu_pin_taskbar",
+            "menu_file_location",
+        ] {
+            assert!(has_id(&v, id), "the app menu must offer #{id}");
+        }
+        assert!(
+            !has_id(&v, "menu_resize"),
+            "no Resize: TileGroup sizes whole groups"
+        );
+    }
+
+    #[test]
+    fn the_tile_menu_offers_unpin_only() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Tile { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let v = context_menu_view(&m);
+        assert!(has_id(&v, "menu_unpin"));
+        assert!(!has_id(&v, "menu_open"));
+    }
+
+    #[test]
+    fn a_menu_action_folds_its_message_and_closes_the_menu() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("a".into()));
+        assert!(m.taskbar_pins().is_pinned("a"));
+        assert!(m.menu().is_none(), "an action closes the menu");
+    }
+
+    /// The menu labels follow the two pin stores, so the row reads
+    /// "Unpin …" once pinned and "Pin …" once unpinned.
+    #[test]
+    fn the_app_menu_labels_follow_the_pin_stores() {
+        let (mut m, _) = seeded();
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App {
+                id: "firefox".into(),
+            },
+            anchor: (0.0, 0.0),
+        });
+        let label = |v: &View<LauncherMsg>, id: &str| {
+            by_id(v, id)
+                .and_then(|node| node.props.str(PropName::Label))
+                .map(str::to_string)
+        };
+        // firefox is pinned to Start but not to the taskbar in `seeded`.
+        let v = context_menu_view(&m);
+        assert_eq!(
+            label(&v, "menu_pin_start").as_deref(),
+            Some("Unpin from Start")
+        );
+        assert_eq!(
+            label(&v, "menu_pin_taskbar").as_deref(),
+            Some("Pin to taskbar")
+        );
+        m.taskbar_pins.pin("firefox");
+        let v = context_menu_view(&m);
+        assert_eq!(
+            label(&v, "menu_pin_taskbar").as_deref(),
+            Some("Unpin from taskbar")
+        );
+        m.pins.unpin("firefox");
+        let v = context_menu_view(&m);
+        assert_eq!(label(&v, "menu_pin_start").as_deref(), Some("Pin to Start"));
+    }
+
+    /// Right-click opens the menu at the release point for both targets;
+    /// left-click still launches and other buttons stay inert.
+    #[test]
+    fn right_click_opens_the_menu_at_the_click_point_and_left_click_launches() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+
+        let (mut m, wm) = seeded();
+        let v = view(&m);
+        let msg = by_id(&v, "app_music")
+            .expect("music row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 7.0, BTN_RIGHT)
+            .expect("a pointer-up handler");
+        assert!(
+            matches!(
+                msg,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::App { ref id },
+                    at: (4.0, 7.0),
+                } if id == "music"
+            ),
+            "right-click on a row opens its app menu at the click point"
+        );
+        let tile_view = view(&m);
+        let msg = by_id(&tile_view, "tile_firefox")
+            .expect("firefox tile")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 1.0, 2.0, BTN_RIGHT)
+            .expect("a pointer-up handler");
+        assert!(
+            matches!(
+                msg,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Tile { ref id },
+                    at: (1.0, 2.0),
+                } if id == "firefox"
+            ),
+            "right-click on a tile opens its tile menu"
+        );
+        // Left release launches.
+        m.open = true;
+        let v = view(&m);
+        let msg = by_id(&v, "app_music")
+            .expect("music row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_LEFT)
+            .expect("a pointer-up handler");
+        assert!(matches!(
+            msg,
+            LauncherMsg::ActivateResult {
+                kind: ProviderKind::App,
+                ..
+            }
+        ));
+        let _ = update(&mut m, msg);
+        assert_eq!(wm.spawns.borrow().as_slice(), ["music".to_string()]);
+        // The launch above dismissed the menu; reopen for the inert-button
+        // probe below.
+        m.open = true;
+        let v = view(&m);
+        let msg = by_id(&v, "app_files")
+            .expect("files row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_MIDDLE)
+            .expect("a pointer-up handler");
+        assert!(matches!(msg, LauncherMsg::Ignore));
+        let cmd = update(&mut m, msg);
+        assert!(matches!(cmd, Cmd::None));
+        assert_eq!(wm.spawns.borrow().len(), 1);
+        assert!(m.open);
+    }
+
+    /// Opening the menu returns the popup command the toolkit needs: the
+    /// click point becomes a 1x1 anchor rect, the positioner is the menu
+    /// shape, and the snapshot body carries the action rows independent of
+    /// later model changes.
+    #[test]
+    fn opening_the_menu_emits_a_popup_at_the_click_point() {
+        let (mut m, _) = seeded();
+        let cmd = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (12.0, 34.0),
+            },
+        );
+        let Cmd::OpenPopup {
+            anchor,
+            positioner,
+            view: body_fn,
+        } = cmd
+        else {
+            panic!("the menu opens a popup");
+        };
+        let PopupAnchorPoint::Rect(rect) = anchor else {
+            panic!("the anchor is the click point as a rect");
+        };
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (12.0, 34.0, 1.0, 1.0)
+        );
+        assert_eq!(positioner.size, MENU_SIZE);
+        assert_eq!(positioner.anchor_rect, rect);
+        let body = body_fn();
+        for id in [
+            "launcher_menu",
+            "menu_open",
+            "menu_pin_start",
+            "menu_pin_taskbar",
+            "menu_file_location",
+        ] {
+            assert!(has_id(&body, id), "the popup body offers #{id}");
+        }
+        // The body is a snapshot: dismissing the model's menu does not
+        // change what the already-open popup renders.
+        let _ = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(
+            has_id(&body_fn(), "menu_open"),
+            "the snapshot outlives the model's menu"
+        );
+    }
+
+    /// Escape with a menu open folds `ContextMenuDismissed`; with none it
+    /// keeps the existing close-the-launcher behaviour.
+    #[test]
+    fn escape_dismisses_an_open_menu_before_the_launcher() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::keyboard::Mods;
+
+        let event = KeyEvent {
+            keycode: 0,
+            keysym: xkb::Keysym::Escape,
+            base: xkb::Keysym::Escape,
+            utf8: None,
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let (mut m, _) = seeded();
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let open = view(&m);
+        let msg = open
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the root key map");
+        assert!(matches!(msg, LauncherMsg::ContextMenuDismissed));
+        m.menu = None;
+        let closed = view(&m);
+        let msg = closed
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the root key map");
+        assert!(matches!(msg, LauncherMsg::Close));
+    }
+
+    /// The live popup's key is what an action (and Escape) closes; a
+    /// compositor dismissal only clears the matching key.
+    #[test]
+    fn an_action_closes_the_live_popup_surface_by_its_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(7);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (1.0, 2.0),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        let cmd = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
+        assert!(
+            matches!(cmd, Cmd::ClosePopup(k) if k == key),
+            "the action closes the live popup: {cmd:?}"
+        );
+        assert!(m.menu.is_none());
+        assert!(m.menu_key.is_none());
+        assert!(m.taskbar_pins().is_pinned("music"));
+    }
+
+    #[test]
+    fn escape_closes_the_live_popup_surface_by_its_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(4);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        let cmd = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key));
+        assert!(m.menu.is_none());
+    }
+
+    #[test]
+    fn the_popup_lifecycle_maps_onto_the_menu_messages() {
+        let key = PopupKey::from_raw(5);
+        assert!(matches!(
+            menu_popup_message(PopupEvent::Opened(key)),
+            Some(LauncherMsg::MenuPopupOpened(k)) if k == key
+        ));
+        assert!(matches!(
+            menu_popup_message(PopupEvent::Dismissed(key)),
+            Some(LauncherMsg::MenuPopupDismissed(k)) if k == key
+        ));
+    }
+
+    #[test]
+    fn a_compositor_dismissal_only_clears_the_matching_menu_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(3);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        // A stale dismissal for a replaced popup must not close the live one.
+        let _ = update(
+            &mut m,
+            LauncherMsg::MenuPopupDismissed(PopupKey::from_raw(9)),
+        );
+        assert!(m.menu.is_some());
+        let _ = update(&mut m, LauncherMsg::MenuPopupDismissed(key));
+        assert!(m.menu.is_none());
+        assert!(m.menu_key.is_none());
     }
 
     #[test]

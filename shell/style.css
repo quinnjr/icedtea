@@ -142,3 +142,17 @@
 #launcher button.active {
     font-weight: bold;
 }
+
+/* B1 Task 6: the right-click context menu, a popup surface
+   (`launcher_view::context_menu_view`). It paints its own dark column over
+   whatever it covers, matching the launcher chrome above. */
+#launcher_menu {
+    background-color: rgba(28, 28, 34, 0.98);
+    color: #e6e6e6;
+    padding: 4px;
+}
+
+#launcher_menu button {
+    padding: 4px 12px;
+    margin: 1px 0;
+}
