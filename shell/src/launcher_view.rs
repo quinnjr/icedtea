@@ -134,6 +134,25 @@ pub enum LauncherMsg {
     /// The power row: `icedtea-session` CLI calls per `launcher::power_argv`,
     /// logout via the compositor quit path.
     Power(PowerAction),
+    /// The `All apps ›` control: switch the middle content to the A–Z list.
+    AllAppsToggled,
+    /// The `‹ Back` control: return to the pinned grid.
+    BackToPinned,
+    /// Open the context menu for a row or tile at the click point.
+    ContextMenuOpened {
+        /// The row or tile the menu acts on.
+        target: MenuTarget,
+        /// The click point, for the popup positioner.
+        at: (f64, f64),
+    },
+    /// Dismiss the open context menu (Escape, a click elsewhere).
+    ContextMenuDismissed,
+    /// Pin an app id to the taskbar.
+    PinToTaskbar(String),
+    /// Unpin an app id from the taskbar.
+    UnpinFromTaskbar(String),
+    /// Open the `.desktop`'s directory through the injected file opener.
+    OpenFileLocation(String),
     /// Escape or the Start button toggling shut. No *keyboard* focus-loss
     /// path exists under `Exclusive` on a compliant compositor; a
     /// compositor-driven unmap/kill is covered by the supervisor's
@@ -173,6 +192,56 @@ pub struct AppSection {
     pub ids: Vec<String>,
 }
 
+/// What a context menu is about: an app row or a tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuTarget {
+    /// An app row; the id is the app id.
+    App { id: String },
+    /// A tile; the id is the app id the tile renders.
+    Tile { id: String },
+}
+
+/// The open right-click menu: what it targets and where it was opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextMenu {
+    /// The row or tile the menu acts on.
+    pub target: MenuTarget,
+    /// The click point, for the popup positioner.
+    pub anchor: (f64, f64),
+}
+
+/// The app ids pinned to the taskbar, in pin order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskbarPins {
+    pinned: Vec<String>,
+}
+
+impl TaskbarPins {
+    /// Pin `id` to the end when it is not already pinned.
+    pub fn pin(&mut self, id: &str) {
+        if !self.is_pinned(id) {
+            self.pinned.push(id.to_string());
+        }
+    }
+
+    /// Unpin `id`.
+    pub fn unpin(&mut self, id: &str) {
+        self.pinned.retain(|existing| existing != id);
+    }
+
+    /// Whether `id` is pinned.
+    #[must_use]
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pinned.iter().any(|existing| existing == id)
+    }
+
+    /// The pinned ids in order.
+    #[must_use]
+    pub fn ids(&self) -> &[String] {
+        &self.pinned
+    }
+}
+
 /// The launcher's model: the pure core's stores plus the view state.
 ///
 /// `wm` is `Rc`, not `Arc`: like the panel's, it never crosses a thread —
@@ -185,6 +254,10 @@ pub struct LauncherModel {
     query: String,
     /// Which middle view is showing. Never persisted.
     mode: Mode,
+    /// The open context menu, if any. Never persisted.
+    menu: Option<ContextMenu>,
+    /// The taskbar pin list (config-persisted; see `seed`/`snapshot`).
+    taskbar_pins: TaskbarPins,
     selected: Option<usize>,
     open: bool,
     status: Option<String>,
@@ -420,6 +493,8 @@ impl LauncherModel {
             recency: RecencyStore::default(),
             query: String::new(),
             mode: Mode::Pinned,
+            menu: None,
+            taskbar_pins: TaskbarPins::default(),
             selected: None,
             open: false,
             status: None,
@@ -495,6 +570,18 @@ impl LauncherModel {
     #[must_use]
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The open context menu, if any.
+    #[must_use]
+    pub fn menu(&self) -> Option<&ContextMenu> {
+        self.menu.as_ref()
+    }
+
+    /// The taskbar pin list.
+    #[must_use]
+    pub fn taskbar_pins(&self) -> &TaskbarPins {
+        &self.taskbar_pins
     }
 
     /// The empty-query sections: the most recently recorded apps, then the
@@ -703,6 +790,28 @@ impl LauncherModel {
         }
     }
 
+    /// Open the directory holding `id`'s `.desktop` file, through the same
+    /// `file_open` seam a file result uses (`xdg-open` opens a directory
+    /// exactly as it opens a file). An unknown id is a status line, never a
+    /// panic, and never a silent no-op.
+    fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
+        let Some(path) = desktop_paths(&self.dirs)
+            .into_iter()
+            .find(|path| path.file_stem().is_some_and(|stem| stem == id))
+        else {
+            self.status = Some(format!("No .desktop file for {id}"));
+            return Cmd::None;
+        };
+        let dir = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(err) = (self.file_open)(&dir) {
+            self.status = Some(format!("Could not open {dir}: {err}"));
+        }
+        Cmd::None
+    }
+
     /// The pin/tile/recency stores as one persistable config section: what
     /// [`LauncherModel::close`] hands to `on_persist`, and what
     /// [`LauncherModel::seed`] reads back on the next open.
@@ -732,6 +841,7 @@ impl LauncherModel {
     /// menu shuts without a launch (Escape, power action).
     fn close(&mut self) -> Cmd<LauncherMsg> {
         self.open = false;
+        self.menu = None;
         if let Some(persist) = self.on_persist.clone() {
             persist(self.snapshot());
         }
@@ -818,6 +928,36 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.pins.pin(&id);
             }
             Cmd::None
+        }
+        LauncherMsg::AllAppsToggled => {
+            m.mode = Mode::AllApps;
+            Cmd::None
+        }
+        LauncherMsg::BackToPinned => {
+            m.mode = Mode::Pinned;
+            Cmd::None
+        }
+        LauncherMsg::ContextMenuOpened { target, at } => {
+            m.menu = Some(ContextMenu { target, anchor: at });
+            Cmd::None
+        }
+        LauncherMsg::ContextMenuDismissed => {
+            m.menu = None;
+            Cmd::None
+        }
+        LauncherMsg::PinToTaskbar(id) => {
+            m.taskbar_pins.pin(&id);
+            m.menu = None;
+            Cmd::None
+        }
+        LauncherMsg::UnpinFromTaskbar(id) => {
+            m.taskbar_pins.unpin(&id);
+            m.menu = None;
+            Cmd::None
+        }
+        LauncherMsg::OpenFileLocation(id) => {
+            m.menu = None;
+            m.open_file_location(&id)
         }
         LauncherMsg::Ignore => Cmd::None,
         LauncherMsg::LetterJump(letter) => {
@@ -2491,6 +2631,167 @@ mod tests {
             "the failure surfaces: {status}"
         );
         assert!(by_id(&view(&m), "launcher_status").is_some());
+    }
+
+    #[test]
+    fn all_apps_toggles_mode_and_back_returns_to_pinned() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        assert_eq!(m.mode(), Mode::AllApps);
+        let _ = update(&mut m, LauncherMsg::BackToPinned);
+        assert_eq!(m.mode(), Mode::Pinned);
+    }
+
+    #[test]
+    fn a_context_menu_opens_on_its_target_and_dismisses() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App {
+                    id: "firefox".into(),
+                },
+                at: (10.0, 20.0),
+            },
+        );
+        assert_eq!(
+            m.menu().map(|menu| &menu.target),
+            Some(&MenuTarget::App {
+                id: "firefox".into()
+            })
+        );
+        let _ = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(m.menu().is_none());
+    }
+
+    #[test]
+    fn pin_to_taskbar_toggles_the_store_both_ways() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        assert!(m.taskbar_pins().is_pinned("firefox"));
+        let _ = update(&mut m, LauncherMsg::UnpinFromTaskbar("firefox".into()));
+        assert!(!m.taskbar_pins().is_pinned("firefox"));
+    }
+
+    #[test]
+    fn open_file_location_opens_the_desktop_directory_through_the_seam() {
+        let dir = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-{}-{}",
+            std::process::id(),
+            "found"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
+        )
+        .expect("fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![dir.clone()];
+        m.open = true;
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenFileLocation("firefox".into()));
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [dir.to_string_lossy().into_owned()],
+            "the .desktop's directory reaches the opener"
+        );
+        assert!(
+            m.status.is_none(),
+            "a successful locate leaves no status: {:?}",
+            m.status
+        );
+        assert!(m.menu.is_none(), "opening the location dismisses the menu");
+        assert!(!quits(&cmd), "the menu stays open on a locate");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn open_file_location_unknown_id_is_a_status_line_and_never_opens() {
+        let (mut m, _) = seeded();
+        m.dirs = vec![std::path::PathBuf::from("/nonexistent-icedtea-locate")];
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenFileLocation("ghost-app".into()));
+        assert!(
+            opened.borrow().is_empty(),
+            "an unknown id never reaches the opener"
+        );
+        let status = m.status.clone().expect("a status line");
+        assert!(status.contains("ghost-app"), "names the id: {status}");
+        assert!(!quits(&cmd));
+    }
+
+    #[test]
+    fn open_file_location_failure_reports_a_status_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-{}-{}",
+            std::process::id(),
+            "fail"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
+        )
+        .expect("fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![dir.clone()];
+        m.open = true;
+        m.file_open = Rc::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no registered handler",
+            ))
+        });
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("firefox".into()));
+        let status = m.status.clone().expect("a status line");
+        assert!(
+            status.contains("Could not open"),
+            "the failure surfaces: {status}"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_taskbar_action_or_close_clears_the_open_menu() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let open_menu = |m: &mut LauncherModel| {
+            let _ = update(
+                m,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Tile {
+                        id: "firefox".into(),
+                    },
+                    at: (3.0, 4.0),
+                },
+            );
+            assert!(m.menu.is_some());
+        };
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        assert!(m.menu.is_none(), "pin dismisses the menu");
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::UnpinFromTaskbar("firefox".into()));
+        assert!(m.menu.is_none(), "unpin dismisses the menu");
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::Close);
+        assert!(m.menu.is_none(), "close clears the menu");
     }
 
     #[test]
