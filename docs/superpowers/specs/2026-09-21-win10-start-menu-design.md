@@ -221,24 +221,35 @@ kind is needed — the existing pointer-button path carries the button.
 persisted through the same `on_persist` write-back. The panel renders
 **pinned-but-not-running** apps in its window area **before** the live windows:
 
-- A pinned app with no live window renders one button (its `.desktop` name)
-  whose click calls the compositor `spawn_app` path — the same call
-  `LauncherModel::launch` makes, reached from the panel. The panel gains a
-  narrow `spawn_app` seam (injected like the launcher's `wm`, so tests never
-  exec).
+- A pinned app with no live window renders one button whose label is its app
+  id — the panel has no desktop index to resolve a display name — and whose
+  click calls the compositor `spawn_app` path: the same call
+  `LauncherModel::launch` makes, reached from the panel. The panel reuses its
+  existing `wm: Rc<dyn CompositorCommands>` seam (the one window commands
+  already use) rather than adding a second injected closure, so tests never
+  exec.
 - A pinned app **with** a live window is not duplicated: the live window button
   is the entry (deduped by app id).
+- Duplicate ids in the stored pin list render one button, not two.
 - Order: pinned-not-running entries first, then live windows, matching Win10.
 
 `TaskbarModel` itself is untouched — the panel composes its pinned prefix from
 config + the live window list, so no compositor protocol changes.
 
+The prefix is not frozen at login: the launcher supervisor reports each close's
+pin list to the panel as `Msg::TaskbarPinsChanged` (through the same panel inbox
+`Msg::LauncherClosed` uses), and the panel folds it into
+`model.taskbar_pinned`. A pin/unpin made in the Start menu therefore updates the
+bar in the session it was made, not at the next login.
+
 ## Error handling
 
 - A power action's failure keeps today's behaviour: a launcher status line
   (`m.status`), never a panic.
-- A taskbar-pin spawn failure sets the launcher's status line the same way a
-  launch failure does (`Could not launch <name>`), and is not silent.
+- A taskbar-pin spawn failure warns and logs (`tracing::warn!`) rather than
+  panicking. The panel has no status surface, so it degrades the way
+  `Msg::StartClicked`'s dead-supervisor warning does, not the way the
+  launcher's status line does.
 - A context-menu action on a target that has vanished (a tile whose app left
   the index) closes the menu and sets a status line rather than panicking.
 - Write-back failures keep the existing retry-with-backoff and sticky streak
@@ -257,7 +268,7 @@ config + the live window list, so no compositor protocol changes.
 - **Context menus:** the app menu lists exactly the supported set and each item
   dispatches its message; the tile menu lists Unpin; dismissal closes.
 - **Panel:** a pinned-not-running app appears before live windows; a running
-  pinned app appears once.
+  pinned app appears once; a pin reported mid-session re-renders the bar.
 - **Pixels:** the new chrome (rail, user chip, group headers, grid) in the
   repo's `widget_pixels` style, dark and light.
 - **Regression:** every existing `launcher_view.rs` and `launcher/` test passes
@@ -269,9 +280,10 @@ config + the live window list, so no compositor protocol changes.
   launcher has never driven it; a `.desktop` whose `Icon` is a bare name needs
   `IconTheme` lookup roots, and a missing icon must fall back to a text glyph,
   not an empty box. Bounded to the launcher's row/tile builders.
-- **The panel grows a seam.** `spawn_app` from the panel is a new dependency
-  direction (panel on the compositor command contract, already used for window
-  commands), kept injected so tests stay hermetic.
+- **The panel's command surface grows `spawn_app`.** Calling it from the panel
+  is a new dependency direction (panel on the compositor command contract,
+  already used for window commands); reusing the existing injected `wm` keeps
+  tests hermetic.
 - **640×600 on small outputs.** The panel is a `Layer::Top` surface with no
   exclusive zone; on an output shorter than 600px it would clip. The VM's
   output is 1920×1080; a genuinely small output is out of scope, but the size

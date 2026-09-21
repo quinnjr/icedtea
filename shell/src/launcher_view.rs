@@ -2268,10 +2268,20 @@ fn run_surface(
     // the launcher table on every close. Failures warn and drop — a dead
     // or locked DB must degrade to "the menu never persists", never a
     // panic on this foreign thread, and never the panel.
+    let pins_tx = panel_tx.clone();
     model.on_persist = Some(Rc::new(move |launcher| {
         if let Err(err) = persist_launcher_config(&db_path, &launcher) {
             tracing::warn!(%err, "launcher write-back failed; reopen may show stale pins/recency");
         }
+        // The bar's pinned prefix tracks the launcher live, not just at
+        // login: report this close's pin list to the panel through the same
+        // inbox `Msg::LauncherClosed` uses, so a pin/unpin made this session
+        // shows up in the bar without a restart. Sent even when the write-back
+        // failed — the session's pins are still what the bar should show. A
+        // dropped receiver means the panel is gone; ignore it, as `notify` does.
+        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
+            launcher.taskbar_pinned.clone(),
+        ));
     }));
     model.open();
     let window = match icedtea_ui::window::Window::open(

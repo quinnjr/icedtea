@@ -178,9 +178,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // source of truth for what a frame publishes.
     let mut model = PanelModel::new(wm, clip);
     model.launcher_ctl = Some(launcher_tx);
-    // Task 7: the taskbar's pinned prefix comes from the launcher's persisted
-    // config, the same `taskbar_pinned` list the launcher seeds and writes
-    // back. A pin made later this session reaches the bar on the next launch.
+    // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
+    // config; the launcher reports later pin/unpin changes as
+    // `Msg::TaskbarPinsChanged`, so the bar tracks them live.
     model.taskbar_pinned = config.launcher.taskbar_pinned.clone();
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();
