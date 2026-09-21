@@ -1457,6 +1457,12 @@ fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
 ///
 /// The content is the icon first, the name second (both view children of
 /// the button, not the `Label` prop, so the icon can lead the row).
+///
+/// Because neither `Label` nor `Icon` is a prop, `ButtonC` sets neither
+/// `.text-button` nor `.image-button`; the `.launcher-entry` class is what
+/// the launcher sheet targets to restore the Adwaita text-button inset and
+/// the icon/label gap (see `shell/style.css`). Without it every row and tile
+/// loses its horizontal padding and the icon abuts the name.
 fn row_button(
     prefix: &str,
     key: u64,
@@ -1468,6 +1474,7 @@ fn row_button(
     let pin_id = entry.id.clone();
     let mut row = button_from(entry_icon(prefix, entry))
         .child(label(&entry.name))
+        .class("launcher-entry")
         .key(key)
         .id(&format!("{prefix}_{id}"))
         .on_pointer_up_with_button(move |_, _, pressed| {
@@ -2484,15 +2491,43 @@ mod tests {
         let mut m = LauncherModel::new(wm);
         let mut with_icon = entry("a", "Alpha");
         with_icon.icon = Some("firefox".into());
-        m.index = DesktopIndex::from_entries(vec![with_icon, entry("b", "Beta")]);
+        let mut absolute_path = entry("c", "Gamma");
+        absolute_path.icon = Some("/usr/share/icons/hicolor/48x48/apps/x.png".into());
+        let mut empty_name = entry("d", "Delta");
+        empty_name.icon = Some(String::new());
+        m.index = DesktopIndex::from_entries(vec![
+            with_icon,
+            entry("b", "Beta"),
+            absolute_path,
+            empty_name,
+        ]);
         let v = view(&m);
         assert!(
             has_id(&v, "app_a_image"),
             "an icon name renders an image node"
         );
+        assert_eq!(
+            by_id(&v, "app_a_image").map(|node| node.kind),
+            Some(icedtea_ui::view::Kind::Image),
+            "the themed-icon case renders a Kind::Image, not a label"
+        );
         assert!(
             has_id(&v, "app_b_glyph"),
             "an entry with no icon renders a text glyph"
+        );
+        assert!(
+            has_id(&v, "app_c_glyph"),
+            "an absolute-path icon falls back to the glyph"
+        );
+        assert!(
+            has_id(&v, "app_d_glyph"),
+            "an empty icon name falls back to the glyph"
+        );
+        // The class the launcher sheet's inset/gap rule targets; dropping it
+        // silently returns rows to the 9px base padding and zero icon gap.
+        assert!(
+            classes(&v, "app_a").contains(&"launcher-entry".to_string()),
+            "row buttons carry .launcher-entry so the content rule keeps matching"
         );
     }
 

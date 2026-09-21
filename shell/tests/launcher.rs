@@ -158,6 +158,45 @@ fn launcher_rest_state_lays_out_in_light_and_dark() {
     }
 }
 
+/// B1 Task 5 fix (Important 1): a row/tile renders its icon and name as view
+/// children, so `ButtonC` gives it neither `.text-button` nor `.image-button`
+/// and the Adwaita content rules stop matching. The launcher's own
+/// `.launcher-entry` rule must restore both the 16px text-button inset and
+/// the 8px icon/label gap. Asserted from the real offscreen allocation under
+/// the compiled sheet, so the rule cannot silently stop matching.
+///
+/// Unpinned: the pixel result (the probe carries allocations, not pixels), and
+/// the inset on a tile at a non-default group size — `app_firefox` is the
+/// shared `row_button` path, which is what carries the class for both.
+#[test]
+fn launcher_rows_restore_the_text_button_inset_and_icon_label_gap() {
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let probe = probe(Theme::Dark, model);
+    let row = node_by_id(&probe, "app_firefox");
+    let alloc = probe
+        .allocation(&row)
+        .expect("#app_firefox has an allocation");
+    assert!(
+        alloc.padding[1] >= 16.0 && alloc.padding[3] >= 16.0,
+        "the row must keep the 16px text-button inset, got padding {:?}",
+        alloc.padding
+    );
+    // The fixture has no `Icon=`, so the row is a glyph label then the name
+    // label; the name label (last child) carries the 8px leading gap.
+    let children = row.children();
+    assert_eq!(children.len(), 2, "a row is icon/glyph + name");
+    assert_eq!(children[1].name().as_ref(), "label", "the name is a label");
+    let name_alloc = probe
+        .allocation(&children[1])
+        .expect("the row's name label has an allocation");
+    assert!(
+        name_alloc.padding[3] >= 8.0,
+        "the name label must keep an 8px leading gap from the icon, got padding {:?}",
+        name_alloc.padding
+    );
+}
+
 /// Spec §1: the rail's actions sit at its top and Power is pinned to its
 /// bottom, not stacked under the actions. Child order in the view is not
 /// enough to prove this — the toolkit's `Box` centres its children as a

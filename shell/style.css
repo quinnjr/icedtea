@@ -118,6 +118,23 @@
     margin: 0 2px;
 }
 
+/* B1 Task 5: row/tile buttons carry their content as view children
+   (`button_from` + `entry_icon`), not `Label`/`Icon` props, so `ButtonC`
+   adds neither `.text-button` nor `.image-button`. The Adwaita content
+   rules that a plain labelled button gets — `button.text-button`'s 16px
+   inset and `button.text-button.image-button label`'s 8px icon/label gap —
+   therefore stop matching. This scoped rule restores both; the class is set
+   by `launcher_view::row_button`, so removing it silently drops the row
+   back to `button { padding: 4px 9px }` and abuts the icon to the name. */
+#launcher button.launcher-entry {
+    padding-left: 16px;
+    padding-right: 16px;
+}
+
+#launcher button.launcher-entry label:last-child {
+    padding: 0 8px;
+}
+
 /* The keyboard selection: the same `active` vocabulary `#workspaces
    button.active` uses for the same "this is the one" meaning. Tiles are
    plain buttons too (carrying DnD), so this rule covers them and the tiles
