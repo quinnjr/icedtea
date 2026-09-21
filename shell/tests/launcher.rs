@@ -10,6 +10,7 @@
 mod support;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use icedtea_shell::compositor_client::CompositorCommands;
@@ -700,6 +701,7 @@ fn the_context_menu_popup_opens_and_closes_offscreen() {
                         id: "firefox".into(),
                     },
                     at: (8.0, 8.0),
+                    node: "tile_firefox".into(),
                 }),
                 ScriptStep::Capture,
                 ScriptStep::Message(LauncherMsg::ContextMenuDismissed),
@@ -715,5 +717,85 @@ fn the_context_menu_popup_opens_and_closes_offscreen() {
     assert!(
         !frames_differ(&frames, 0, 2),
         "dismissing the menu must restore the frame"
+    );
+}
+
+/// The first node reachable from `v` whose id is `id`.
+fn view_by_id<'a>(
+    v: &'a icedtea_ui::view::View<LauncherMsg>,
+    id: &str,
+) -> Option<&'a icedtea_ui::view::View<LauncherMsg>> {
+    if v.props.str(icedtea_ui::view::PropName::Id) == Some(id) {
+        return Some(v);
+    }
+    v.children.iter().find_map(|c| view_by_id(c, id))
+}
+
+/// Critical fix: the handler's click point is node-local, so the menu must
+/// anchor in **window-frame** space. This runs the real offscreen layout, the
+/// production `publish_menu_boxes`, the real row handler and the real
+/// `update`, then checks the emitted anchor is the row's window origin plus
+/// the local point — not the local point alone.
+#[test]
+fn the_context_menu_anchor_is_in_window_frame_space() {
+    use icedtea_ui::view::{Cmd, EventKind};
+    use icedtea_ui::window::pointer::BTN_RIGHT;
+    use icedtea_ui::window::popup::PopupAnchorPoint;
+
+    let dir = app_dir();
+    // The real laid-out tree gives every row's window-frame border box.
+    let (model, _) = seeded_model(&dir);
+    let laid = probe(Theme::Dark, model);
+    let boxes = RefCell::new(HashMap::new());
+    launcher_view::publish_menu_boxes(
+        laid.root(),
+        |id| laid.allocation(&node_by_id(&laid, id)),
+        &boxes,
+    );
+    // A row genuinely below the surface top.
+    let (node, row_box) = boxes
+        .borrow()
+        .iter()
+        .filter(|(id, b)| id.starts_with("app_") && b.y > 40.0)
+        .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
+        .map(|(id, b)| (id.clone(), *b))
+        .expect("a low app row is published");
+    assert!(
+        row_box.y > 40.0,
+        "the chosen row sits below the surface top: {row_box:?}"
+    );
+
+    // A second model carrying the published boxes, so the real handler folds
+    // the anchor through the real `update`.
+    let (mut model, _) = seeded_model(&dir);
+    model
+        .menu_boxes
+        .borrow_mut()
+        .extend(boxes.borrow().iter().map(|(k, v)| (k.clone(), *v)));
+    let (local_x, local_y) = (4.0_f64, 7.0_f64);
+    let v = launcher_view::view(&model);
+    let msg = view_by_id(&v, &node)
+        .expect("the published row is in the view")
+        .handlers
+        .fire_pair_button(EventKind::PointerUp, local_x, local_y, BTN_RIGHT)
+        .expect("a pointer-up handler");
+    let cmd = launcher_view::update(&mut model, msg);
+    let Cmd::OpenPopup { anchor, .. } = cmd else {
+        panic!("the menu opens a popup: {cmd:?}");
+    };
+    let PopupAnchorPoint::Rect(rect) = anchor else {
+        panic!("the anchor is a rect");
+    };
+    assert_eq!(
+        (f64::from(rect.x), f64::from(rect.y)),
+        (
+            f64::from(row_box.x) + local_x,
+            f64::from(row_box.y) + local_y
+        ),
+        "the anchor must lift the local point by the row's window-frame origin"
+    );
+    assert!(
+        rect.y > 40.0,
+        "the anchor is in window space, not the local y ({local_y})"
     );
 }

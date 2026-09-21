@@ -177,15 +177,27 @@ clipboard popover already uses (a `PopupKey`, a view payload, `PopoverOpened` /
 ```rust
 struct ContextMenu {
     target: MenuTarget,               // App { id } | Tile { id }
-    anchor: PopupAnchorPoint,         // the click point, for the positioner
+    anchor: (f64, f64),               // window-frame click point, for the positioner
 }
 ```
 
-`PopupAnchorPoint` is the type `Cmd::OpenPopup` already takes
-(`ui/src/view/cmd.rs`); the popup's `Positioner` places the menu at that point,
-the same way the clipboard popover is placed.
+`ContextMenu::anchor` is a plain window-frame point rather than a
+`PopupAnchorPoint` (`ui/src/view/cmd.rs`): `PopupAnchorPoint` has only the
+`Node`/`Rect` variants, no point variant, so the call site wraps the point in a
+1x1 `Rect` (`PopupAnchorPoint::Rect(Rect { x, y, width: 1.0, height: 1.0 })`),
+exactly as the panel's clipboard popover does; the popup's `Positioner` then
+places the menu there.
 
-`Msg::ContextMenuOpened { target, at }` opens it, `ContextMenuDismissed`
+**The anchor is in window-frame space, not the handler's node-local space.**
+`on_pointer_up_with_button` reports the point in the clicked row's/tile's own
+border-box space, while `Positioner::anchor_rect` is window space; the launcher
+therefore publishes every row/tile's border box in window space once a frame
+through the `App::on_frame` hook (keyed by node id, the panel's `#clip`
+discipline — `ui/src/window/mod.rs`'s `Window::allocation`) and lifts the local
+point by the clicked node's origin before opening. Anchoring the raw local point
+would place a menu opened near the window's bottom near its top.
+
+`Msg::ContextMenuOpened { target, at, node }` opens it, `ContextMenuDismissed`
 closes it, and every action closes it. The menus:
 
 - **App row** — `Open` (`launch`), `Pin to Start` / `Unpin from Start`
