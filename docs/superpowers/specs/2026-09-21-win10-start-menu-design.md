@@ -191,11 +191,15 @@ places the menu there.
 **The anchor is in window-frame space, not the handler's node-local space.**
 `on_pointer_up_with_button` reports the point in the clicked row's/tile's own
 border-box space, while `Positioner::anchor_rect` is window space; the launcher
-therefore publishes every row/tile's border box in window space once a frame
-through the `App::on_frame` hook (keyed by node id, the panel's `#clip`
-discipline — `ui/src/window/mod.rs`'s `Window::allocation`) and lifts the local
-point by the clicked node's origin before opening. Anchoring the raw local point
-would place a menu opened near the window's bottom near its top.
+therefore publishes the clicked row's/tile's border box in window space through
+the `App::on_frame` hook (keyed by node id, the panel's `#clip` discipline —
+`ui/src/window/mod.rs`'s `Window::allocation`) and lifts the local point by the
+clicked node's origin before opening. The publication is on demand, gated by a
+shared menu-open cell (the panel's `open_popover_cell` pattern): the hook does
+no work while no menu is pending or open, so the All-apps list's hundreds of
+rows cost nothing per frame, and the popup opens one frame later from a
+`MenuAnchorReady` message once the box is published. Anchoring the raw local
+point would place a menu opened near the window's bottom near its top.
 
 `Msg::ContextMenuOpened { target, at, node }` opens it, `ContextMenuDismissed`
 closes it, and every action closes it. The menus:

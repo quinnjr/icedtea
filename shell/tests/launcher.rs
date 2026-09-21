@@ -703,6 +703,10 @@ fn the_context_menu_popup_opens_and_closes_offscreen() {
                     at: (8.0, 8.0),
                     node: "tile_firefox".into(),
                 }),
+                // The frame hook's anchor handshake, driven by hand: the
+                // offscreen loop runs no `on_frame` hooks, so with no
+                // published box the anchor falls back to the local point.
+                ScriptStep::Message(LauncherMsg::MenuAnchorReady),
                 ScriptStep::Capture,
                 ScriptStep::Message(LauncherMsg::ContextMenuDismissed),
                 ScriptStep::Capture,
@@ -743,43 +747,46 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
     use icedtea_ui::window::popup::PopupAnchorPoint;
 
     let dir = app_dir();
-    // The real laid-out tree gives every row's window-frame border box.
+    // The real laid-out tree gives each row's window-frame border box.
     let (model, _) = seeded_model(&dir);
     let laid = probe(Theme::Dark, model);
-    let boxes = RefCell::new(HashMap::new());
-    launcher_view::publish_menu_boxes(
-        laid.root(),
-        |id| laid.allocation(&node_by_id(&laid, id)),
-        &boxes,
-    );
+    let mut boxes = HashMap::new();
+    for id in ["app_firefox", "app_firetools", "app_music"] {
+        if let Some(alloc) = laid.allocation(&node_by_id(&laid, id)) {
+            boxes.insert(id.to_string(), alloc.border_box);
+        }
+    }
     // A row genuinely below the surface top.
     let (node, row_box) = boxes
-        .borrow()
         .iter()
-        .filter(|(id, b)| id.starts_with("app_") && b.y > 40.0)
+        .filter(|(_, b)| b.y > 40.0)
         .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
         .map(|(id, b)| (id.clone(), *b))
-        .expect("a low app row is published");
+        .expect("a low app row is laid out");
     assert!(
         row_box.y > 40.0,
         "the chosen row sits below the surface top: {row_box:?}"
     );
 
-    // A second model carrying the published boxes, so the real handler folds
-    // the anchor through the real `update`.
+    // A second model carrying the published box, so the real handler folds the
+    // anchor through the real `update` (the frame hook's
+    // `MenuAnchorReady` handshake, driven by hand here because `run_offscreen`
+    // runs no frame hooks).
     let (mut model, _) = seeded_model(&dir);
-    model
-        .menu_boxes
-        .borrow_mut()
-        .extend(boxes.borrow().iter().map(|(k, v)| (k.clone(), *v)));
+    model.menu_boxes.borrow_mut().insert(node.clone(), row_box);
     let (local_x, local_y) = (4.0_f64, 7.0_f64);
     let v = launcher_view::view(&model);
     let msg = view_by_id(&v, &node)
-        .expect("the published row is in the view")
+        .expect("the laid-out row is in the view")
         .handlers
         .fire_pair_button(EventKind::PointerUp, local_x, local_y, BTN_RIGHT)
         .expect("a pointer-up handler");
-    let cmd = launcher_view::update(&mut model, msg);
+    let requested = launcher_view::update(&mut model, msg);
+    assert!(
+        matches!(requested, Cmd::None),
+        "the popup waits for the frame hook's anchor"
+    );
+    let cmd = launcher_view::update(&mut model, LauncherMsg::MenuAnchorReady);
     let Cmd::OpenPopup { anchor, .. } = cmd else {
         panic!("the menu opens a popup: {cmd:?}");
     };

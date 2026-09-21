@@ -13,7 +13,7 @@
 //! (logout takes the compositor quit path); every failure surfaces as
 //! `status`, never silently.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -23,17 +23,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use icedtea_ui::css::node::Node;
-use icedtea_ui::layout::{Allocation, Rect};
+use icedtea_ui::layout::Rect;
 use icedtea_ui::view::builders::{
     SearchEntryExt, box_, button, button_from, image_named, label, search_entry,
 };
-use icedtea_ui::view::{Cmd, PopupEvent, View};
+use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::keyboard::KeyEvent;
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_RIGHT};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
-use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec};
+use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
@@ -163,6 +162,11 @@ pub enum LauncherMsg {
     },
     /// Dismiss the open context menu (Escape, a click elsewhere).
     ContextMenuDismissed,
+    /// The frame hook has published the pending menu's window-frame box;
+    /// `update` folds this into `Cmd::OpenPopup`. It arrives one frame after
+    /// `ContextMenuOpened`, which cannot know the clicked node's allocation
+    /// (only the loop's `on_frame` hook can see the layout).
+    MenuAnchorReady,
     /// Unconditionally unpin an app id from Start. The tile menu's action,
     /// where "Unpin from Start" must not toggle (a tile need not be pinned,
     /// so a toggle would pin it).
@@ -238,6 +242,10 @@ pub struct ContextMenu {
     pub anchor: (f64, f64),
 }
 
+/// The clicked node id plus the node-local click point, awaiting the
+/// window-frame border box the frame hook publishes for it.
+type MenuPending = Rc<RefCell<Option<(String, (f64, f64))>>>;
+
 /// The app ids pinned to the taskbar, in pin order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TaskbarPins {
@@ -287,11 +295,19 @@ pub struct LauncherModel {
     /// The live menu popup's key (`PopupEvent::Opened`), so an action or
     /// Escape can close the surface. Never persisted.
     menu_key: Option<PopupKey>,
-    /// Every menu-eligible row/tile's window-frame border box, keyed by node
-    /// id and republished once a frame by the `App::on_frame` hook
-    /// ([`publish_menu_boxes`]) — the launcher's analogue of the panel's
-    /// `#clip` publication (P5-D9). `update` reads it to lift the handler's
-    /// node-local click point into the window-frame space
+    /// Whether a context menu is requested or open: the frame hook's gate
+    /// (it cannot see the model, so this rides a shared cell — the panel's
+    /// `open_popover_cell` pattern). With no menu pending or open the hook
+    /// does no work at all.
+    menu_open: Rc<Cell<bool>>,
+    /// The clicked node id plus the node-local click point, awaiting the
+    /// window-frame box the frame hook publishes. Set by `ContextMenuOpened`;
+    /// consumed by `MenuAnchorReady`. Never persisted.
+    menu_pending: MenuPending,
+    /// The pending menu node's window-frame border box, published on demand
+    /// by the frame hook ([`menu_frame_hook`]) — not every frame, and never
+    /// while no menu is pending or open. `update` reads it to lift the
+    /// handler's node-local click point into the window-frame space
     /// [`Positioner::anchor_rect`] needs. `pub` so hermetic gates can seed it
     /// from a laid-out `Probe`.
     pub menu_boxes: Rc<RefCell<HashMap<String, Rect>>>,
@@ -535,6 +551,8 @@ impl LauncherModel {
             mode: Mode::Pinned,
             menu: None,
             menu_key: None,
+            menu_open: Rc::new(Cell::new(false)),
+            menu_pending: Rc::new(RefCell::new(None)),
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
             selected: None,
@@ -627,6 +645,8 @@ impl LauncherModel {
     /// ([`LauncherMsg::MenuPopupDismissed`]), so this is then a no-op.
     fn close_menu(&mut self) -> Cmd<LauncherMsg> {
         self.menu = None;
+        self.menu_pending.borrow_mut().take();
+        self.menu_open.set(false);
         match self.menu_key.take() {
             Some(key) => Cmd::ClosePopup(key),
             None => Cmd::None,
@@ -907,8 +927,11 @@ impl LauncherModel {
         self.open = false;
         self.menu = None;
         // Symmetry with `close_menu`: a closed launcher holds no live popup
-        // key. The surface dies with the window, but the model stays truthful.
+        // key, no pending anchor and no open menu gate. The surface dies with
+        // the window, but the model stays truthful.
         self.menu_key = None;
+        self.menu_pending.borrow_mut().take();
+        self.menu_open.set(false);
         if let Some(persist) = self.on_persist.clone() {
             persist(self.snapshot());
         }
@@ -1044,20 +1067,40 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 Some(key) => Cmd::ClosePopup(key),
                 None => Cmd::None,
             };
-            // The handler's point is node-local; lift it into the window frame
-            // the positioner uses, via the border box the frame hook published
-            // for this node. An unpublished node (unit tests, before the first
-            // frame) falls back to the local point, logged for diagnosis.
+            // The popup cannot open yet: the handler's point is node-local,
+            // and the clicked node's window-frame box is something only the
+            // loop's `on_frame` hook can look up. Record the request (the gate
+            // cell makes the hook publish on demand) and open from
+            // `MenuAnchorReady` next frame.
+            m.menu = Some(ContextMenu { target, anchor: at });
+            *m.menu_pending.borrow_mut() = Some((node, at));
+            m.menu_open.set(true);
+            // The reopened menu gets a fresh key from the toolkit's `Opened`.
+            m.menu_key = None;
+            close_old
+        }
+        LauncherMsg::ContextMenuDismissed => m.close_menu(),
+        LauncherMsg::MenuAnchorReady => {
+            // The hook published the pending node's box (or an empty map when
+            // it is not laid out). Open only for a still-pending menu: an
+            // action, Escape or the compositor may have closed it while the
+            // anchor was being resolved.
+            if m.menu.is_none() || m.menu_key.is_some() {
+                return Cmd::None;
+            }
+            let Some((node, at)) = m.menu_pending.borrow_mut().take() else {
+                return Cmd::None;
+            };
             let anchor = m.menu_boxes.borrow().get(&node).map_or_else(
                 || {
-                    tracing::debug!(%node, "no published menu box; anchoring to the local point");
+                    tracing::warn!(%node, "no published menu box; anchoring to the local point");
                     at
                 },
                 |row| menu_anchor_point(*row, at),
             );
-            m.menu = Some(ContextMenu { target, anchor });
-            // The reopened menu gets a fresh key from the toolkit's `Opened`.
-            m.menu_key = None;
+            if let Some(menu) = m.menu.as_mut() {
+                menu.anchor = anchor;
+            }
             // The menu body cannot borrow the model inside the popup closure
             // (the loop re-runs the closure each frame), so snapshot the
             // target + pin state now and hand the closure that owned copy --
@@ -1069,14 +1112,12 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 width: 1.0,
                 height: 1.0,
             };
-            let open = Cmd::OpenPopup {
+            Cmd::OpenPopup {
                 anchor: PopupAnchorPoint::Rect(anchor_rect),
                 positioner: Positioner::menu(anchor_rect, MENU_SIZE),
                 view: Rc::new(move || menu_body(snapshot.as_ref())),
-            };
-            followed_by(close_old, open)
+            }
         }
-        LauncherMsg::ContextMenuDismissed => m.close_menu(),
         LauncherMsg::MenuPopupOpened(key) => {
             m.menu_key = Some(key);
             Cmd::None
@@ -1088,6 +1129,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             if m.menu_key == Some(key) {
                 m.menu_key = None;
                 m.menu = None;
+                m.menu_pending.borrow_mut().take();
+                m.menu_open.set(false);
             }
             Cmd::None
         }
@@ -1298,38 +1341,56 @@ fn menu_anchor_point(row: Rect, local: (f64, f64)) -> (f64, f64) {
     (f64::from(row.x) + local.0, f64::from(row.y) + local.1)
 }
 
-/// Republish every menu-eligible row/tile's window-frame border box into
-/// `boxes`, keyed by node id. The `App::on_frame` hook calls this once a
-/// frame with `Window::root` and `Window::allocation`; the right-click
-/// handler cannot name its own allocation, so `update` reads what this
-/// publishes (the panel's `#clip` pattern, P5-D9).
+/// Decide what the frame hook publishes for a pending menu: `None` when the
+/// gate is closed (no menu requested or open) or nothing is pending, else the
+/// one clicked node's window-frame border box — an empty map when the node
+/// has not been laid out, in which case `MenuAnchorReady` logs and anchors to
+/// the local point.
 ///
-/// Eligibility is the `.launcher-entry` class `row_button` sets on every app
-/// row and tile; the popup menu's own buttons live on a different surface
-/// and never appear here. Pure over `root` + `allocation` so a hermetic gate
-/// can drive it from a laid-out `Probe`.
-pub fn publish_menu_boxes(
-    root: &Node,
-    allocation: impl Fn(&str) -> Option<Allocation>,
-    boxes: &RefCell<HashMap<String, Rect>>,
-) {
-    let mut published = HashMap::new();
-    for node in root.descendants() {
-        if !node
-            .classes()
-            .iter()
-            .any(|c| c.as_str() == "launcher-entry")
-        {
-            continue;
-        }
-        let Some(id) = node.id() else {
-            continue;
-        };
-        if let Some(alloc) = allocation(id.as_str()) {
-            published.insert(id.as_str().to_string(), alloc.border_box);
-        }
+/// Pure over the gate + the toolkit's border-box lookup so the "no menu, no
+/// work" rule is testable without a `Window`, and on-demand (one node, one
+/// lookup) rather than a full per-row scan every frame.
+fn pending_menu_boxes(
+    open: bool,
+    pending: Option<&str>,
+    border_box: impl Fn(&str) -> Option<Rect>,
+) -> Option<HashMap<String, Rect>> {
+    if !open {
+        return None;
     }
-    *boxes.borrow_mut() = published;
+    let node = pending?;
+    Some(
+        border_box(node)
+            .map(|bbox| HashMap::from([(node.to_string(), bbox)]))
+            .unwrap_or_default(),
+    )
+}
+
+/// The `App::on_frame` hook: when a context menu is pending, publish the
+/// clicked node's window-frame border box and ask `update` to open the popup
+/// (`MenuAnchorReady`). The gate cell is the panel's `open_popover_cell`
+/// pattern — the hook cannot see the model — so with no menu pending or open
+/// it does no work at all.
+///
+/// On demand, not every frame: the whole point is to avoid the O(rows x tree)
+/// scan a per-frame republish would cost on the All-apps list.
+pub fn menu_frame_hook(
+    menu_open: Rc<Cell<bool>>,
+    pending: MenuPending,
+    boxes: Rc<RefCell<HashMap<String, Rect>>>,
+    tx: InboxSender<LauncherMsg>,
+) -> impl FnMut(&Window) {
+    move |w: &Window| {
+        let node = pending.borrow().as_ref().map(|(node, _)| node.clone());
+        let published = pending_menu_boxes(menu_open.get(), node.as_deref(), |id| {
+            w.allocation(id).map(|alloc| alloc.border_box)
+        });
+        let Some(published) = published else {
+            return;
+        };
+        *boxes.borrow_mut() = published;
+        let _ = tx.send(LauncherMsg::MenuAnchorReady);
+    }
 }
 
 fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
@@ -2229,8 +2290,12 @@ fn run_surface(
         path.set_extension("launchers");
         path
     });
-    // The frame hook needs the boxes after the model is moved into the App.
+    // The frame hook needs the boxes, gate and inbox sender after the model
+    // and inbox move into the App.
     let menu_boxes = Rc::clone(&model.menu_boxes);
+    let menu_open = Rc::clone(&model.menu_open);
+    let menu_pending = Rc::clone(&model.menu_pending);
+    let frame_tx = inbox.sender();
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
         .with_autofocus_first(true)
@@ -2239,10 +2304,17 @@ fn run_surface(
         // tore the surface down. Without this hook the launcher never hears
         // either, and the popup would outlive its model.
         .on_popup(menu_popup_message)
-        // Republish every row/tile's window-frame border box once a frame, so
-        // a right-click can lift its node-local point into the window space
-        // the popup positioner uses (the panel's `#clip` pattern, P5-D9).
-        .on_frame(move |w| publish_menu_boxes(w.root(), |id| w.allocation(id), &menu_boxes));
+        // Publish the clicked row/tile's window-frame border box on demand,
+        // gated so no work runs while no menu is pending or open. A
+        // right-click cannot resolve its own window-frame anchor (the
+        // handler's point is node-local); this hook does, then asks `update`
+        // to open the popup.
+        .on_frame(menu_frame_hook(
+            menu_open,
+            menu_pending,
+            menu_boxes,
+            frame_tx,
+        ));
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);
     }
@@ -3572,9 +3644,45 @@ mod tests {
                 .any(|c| matches!(c, Cmd::ClosePopup(k) if *k == first)),
             "the previous popup must be closed: {flat:?}"
         );
+        // The new popup opens from the anchor-ready fold, not the request.
+        let open = update(&mut m, LauncherMsg::MenuAnchorReady).flatten();
         assert!(
-            flat.iter().any(|c| matches!(c, Cmd::OpenPopup { .. })),
-            "the new popup must still open: {flat:?}"
+            open.iter().any(|c| matches!(c, Cmd::OpenPopup { .. })),
+            "the new popup must still open: {open:?}"
+        );
+    }
+
+    /// Finding (a): the frame hook does no work with no menu pending or open,
+    /// and on demand publishes exactly the one clicked node.
+    #[test]
+    fn the_frame_hook_short_circuits_when_no_menu_is_open() {
+        let row_box = Rect {
+            x: 30.0,
+            y: 300.0,
+            width: 200.0,
+            height: 40.0,
+        };
+        let lookup = |id: &str| (id == "app_music").then_some(row_box);
+        // Gate closed: no publication at all, even with a pending node.
+        assert!(
+            pending_menu_boxes(false, Some("app_music"), lookup).is_none(),
+            "no menu open means no per-row work"
+        );
+        // Gate open but nothing pending (the menu is anchored): no work.
+        assert!(
+            pending_menu_boxes(true, None, lookup).is_none(),
+            "an already-anchored menu does no per-frame work"
+        );
+        // Gate open and pending: exactly the one node's window-frame box.
+        let published = pending_menu_boxes(true, Some("app_music"), lookup)
+            .expect("a pending menu publishes its node");
+        assert_eq!(published.len(), 1, "one lookup, one entry");
+        assert_eq!(published.get("app_music"), Some(&row_box));
+        // A node the toolkit has not laid out publishes an empty map (the
+        // caller logs and falls back to the local point).
+        assert_eq!(
+            pending_menu_boxes(true, Some("app_music"), |_| None),
+            Some(HashMap::new())
         );
     }
 
@@ -3708,15 +3816,16 @@ mod tests {
         assert!(m.open);
     }
 
-    /// Opening the menu returns the popup command the toolkit needs. With no
-    /// published border box for the node (the unit-test case), the anchor
+    /// Opening the menu is two folds: `ContextMenuOpened` records the pending
+    /// anchor, then the frame hook's `MenuAnchorReady` opens the popup. With
+    /// no published border box for the node (the unit-test case), the anchor
     /// falls back to the raw click point; the window-frame lift is covered by
     /// `the_menu_anchor_lifts_the_local_click_point_into_window_space` and the
     /// integration gate.
     #[test]
     fn opening_the_menu_emits_a_popup_at_the_click_point() {
         let (mut m, _) = seeded();
-        let cmd = update(
+        let opened = update(
             &mut m,
             LauncherMsg::ContextMenuOpened {
                 target: MenuTarget::App { id: "music".into() },
@@ -3724,6 +3833,11 @@ mod tests {
                 node: "app_music".into(),
             },
         );
+        assert!(
+            matches!(opened, Cmd::None),
+            "the popup waits for the frame hook to publish the anchor"
+        );
+        let cmd = update(&mut m, LauncherMsg::MenuAnchorReady);
         let Cmd::OpenPopup {
             anchor,
             positioner,
