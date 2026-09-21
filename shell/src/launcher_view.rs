@@ -2676,6 +2676,14 @@ mod tests {
         assert_eq!(sections.len(), 2, "two headers once recency exists");
         assert_eq!(sections[0].title, "Recently added");
         assert_eq!(sections[1].title, "Most used");
+        let most_used: Vec<&str> = sections[1].ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            most_used,
+            vec!["app2", "app3", "app0", "app1", "app10", "app11"],
+            "Most used ranks by adaptive_score, not last-seen: the 5x batch \
+             first (app2/app3 edge app0/app1 on decay), then the freshest \
+             once-launched apps"
+        );
         assert!(
             sections[0].ids.iter().all(|id| !ids[0..4].contains(id)),
             "the most-recently-recorded set is the last batch, not the most used"
@@ -2697,15 +2705,20 @@ mod tests {
         let mut m = LauncherModel::new(wm);
         m.index = DesktopIndex::from_entries(vec![
             entry("z", "zed"),
-            entry("a2", "beta"),
-            entry("a1", "Alpha"),
+            entry("a2", "Atlas"),
+            entry("a1", "Apple"),
+            entry("b1", "Bravo"),
             entry("n", "7zip"),
         ]);
         let alphabet = m.alphabet();
         let letters: Vec<char> = alphabet.iter().map(|(c, _)| *c).collect();
         assert_eq!(letters, vec!['A', 'B', 'Z', '#'], "ascending, '#' last");
         let a: Vec<&String> = alphabet[0].1.iter().collect();
-        assert_eq!(a, vec!["a1"], "within a letter, index order");
+        assert_eq!(
+            a,
+            vec!["a2", "a1"],
+            "two apps under 'A' stay in index order, not name or id order"
+        );
         let hash: Vec<&String> = alphabet[3].1.iter().collect();
         assert_eq!(hash, vec!["n"], "a non-alphabetic name buckets under '#'");
     }

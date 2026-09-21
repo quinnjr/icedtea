@@ -144,7 +144,7 @@ Two derived collections, rebuilt when the index rescans (the same
   `"Most used"` (the highest `adaptive_score`s), each capped to a fixed small
   count. Empty when the store is empty, so a fresh install shows no headers
   rather than empty ones.
-- `alphabet: Vec<(char, Vec<usize>)>` — apps grouped by the uppercased first
+- `alphabet: Vec<(char, Vec<String>)>` — apps grouped by the uppercased first
   character of `name`, in `DesktopIndex` order, letters in ascending order.
   Non-alphabetic names bucket under `'#'` last.
 
