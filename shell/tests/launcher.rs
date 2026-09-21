@@ -158,6 +158,43 @@ fn launcher_rest_state_lays_out_in_light_and_dark() {
     }
 }
 
+/// Spec §1: the rail's actions sit at its top and Power is pinned to its
+/// bottom, not stacked under the actions. Child order in the view is not
+/// enough to prove this — the toolkit's `Box` centres its children as a
+/// group — so this asserts the real offscreen allocation: Power's box starts
+/// below the actions' box with a positive gap, and reaches the rail's lower
+/// edge.
+#[test]
+fn power_is_pinned_to_the_bottom_of_the_left_rail() {
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let probe = probe(Theme::Dark, model);
+    let rail = probe
+        .allocation(&node_by_id(&probe, "launcher_rail"))
+        .expect("#launcher_rail has an allocation")
+        .border_box;
+    let actions = probe
+        .allocation(&node_by_id(&probe, "launcher_rail_actions"))
+        .expect("#launcher_rail_actions has an allocation")
+        .border_box;
+    let power = probe
+        .allocation(&node_by_id(&probe, "launcher_power"))
+        .expect("#launcher_power has an allocation")
+        .border_box;
+    let gap = power.y - (actions.y + actions.height);
+    assert!(
+        gap > 1.0,
+        "Power must sit below the rail actions with a gap (a spacer absorbs \
+         the rail's free space), got {gap}: actions {actions:?}, power {power:?}"
+    );
+    let rail_bottom = rail.y + rail.height;
+    let power_bottom = power.y + power.height;
+    assert!(
+        (rail_bottom - power_bottom).abs() < 1.0,
+        "Power's lower edge must reach the rail's bottom: rail {rail:?}, power {power:?}"
+    );
+}
+
 #[test]
 fn search_narrows_the_all_apps_list_offscreen() {
     let dir = app_dir();

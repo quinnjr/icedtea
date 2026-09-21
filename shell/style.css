@@ -92,6 +92,12 @@
     margin-right: 8px;
 }
 
+/* The rail's entries (Files / Settings): the `.rail` class `rail_action`
+   sets, kept tight so the icon column reads as a column. */
+#launcher_rail .rail {
+    padding: 4px 6px;
+}
+
 #launcher_power {
     margin-top: 8px;
 }

@@ -1185,12 +1185,14 @@ fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
 
 /// The mode-selected middle content.
 fn content(m: &LauncherModel) -> View<LauncherMsg> {
-    let results = m.results();
-    let top = results.first().map(|result| result.id.clone());
     match m.mode() {
         Mode::AllApps => all_apps(m),
         // `Results` uses the same ranked list the old `All` pane rendered.
-        Mode::Pinned | Mode::Results => pinned_content(m, &results, top.as_deref()),
+        Mode::Pinned | Mode::Results => {
+            let results = m.results();
+            let top = results.first().map(|result| result.id.clone());
+            pinned_content(m, &results, top.as_deref())
+        }
     }
 }
 
@@ -1234,6 +1236,11 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
 /// The left rail: Files and Settings at the top, Power pinned to the bottom
 /// so the power actions keep the panel's lower-left corner the way Win10's
 /// Start does.
+///
+/// The [`rail_spacer`] is what pins Power: the toolkit's `Box` centres its
+/// children as a group (`justify_content: center`, `ui/src/layout.rs`), so
+/// without a flexible child the actions and power would sit stacked in the
+/// rail's vertical centre.
 fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
     box_(
         Orientation::Vertical,
@@ -1246,10 +1253,20 @@ fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
                 ],
             )
             .id("launcher_rail_actions"),
+            rail_spacer(),
             rail_power(),
         ],
     )
     .id("launcher_rail")
+}
+
+/// A flexible gap that absorbs the rail's free vertical space, pushing the
+/// power row to the rail's bottom (`vexpand` is the plain-child growth prop,
+/// `ui/src/widgets/mod.rs`).
+fn rail_spacer() -> View<LauncherMsg> {
+    box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0])
+        .id("launcher_rail_spacer")
+        .vexpand(true)
 }
 
 /// One rail entry: an icon-led button.
@@ -2009,6 +2026,33 @@ mod tests {
         assert!(
             has_id(&v, "launcher_user"),
             "the user chip is in the top strip"
+        );
+        // `has_id` walks the whole tree, so it would pass with Power as a
+        // sibling of the rail. Scope to the rail: Power must be a descendant
+        // of `#launcher_rail` and come *after* `#launcher_rail_actions` in
+        // the rail's children order (the rail is a column; that order is
+        // what pins Power under the actions).
+        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
+        assert!(
+            by_id(rail, "launcher_power").is_some(),
+            "power must be a descendant of #launcher_rail, not a sibling"
+        );
+        let order: Vec<Option<&str>> = rail
+            .children
+            .iter()
+            .map(|child| child.props.str(PropName::Id))
+            .collect();
+        let actions = order
+            .iter()
+            .position(|id| *id == Some("launcher_rail_actions"))
+            .expect("#launcher_rail_actions is a rail child");
+        let power = order
+            .iter()
+            .position(|id| *id == Some("launcher_power"))
+            .expect("#launcher_power is a rail child");
+        assert!(
+            power > actions,
+            "power must appear after the rail actions: {order:?}"
         );
     }
 
