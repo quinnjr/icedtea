@@ -5,8 +5,9 @@
 //! module owns the surface: [`spec()`] (corner-anchored `Layer::Top` with
 //! exclusive keyboard focus), [`LauncherModel`]/[`LauncherMsg`]/[`update`]
 //! (search → filter → Enter-to-launch, arrows across panes, Escape close,
-//! right-click pin/unpin) and [`view()`] (search box, pinned rail, All-apps
-//! list, tiles pane, power row).
+//! right-click pin/unpin) and [`view()`] (a top strip with the search box
+//! and user chip, a left icon rail with power at its bottom, then the
+//! mode-dispatched content: the pinned grid + tiles, or the A–Z list).
 //!
 //! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`
 //! (logout takes the compositor quit path); every failure surfaces as
@@ -38,13 +39,12 @@ use crate::launcher::{
     rank_results, run_power_command as core_run_power_command,
 };
 
-/// The launcher's initial surface size: a menu, not a bar — fixed, modest,
-/// content-laid-out inside it. Fixed so the layer surface never resizes
-/// under the compositor mid-session.
-pub const LAUNCHER_SIZE: (u32, u32) = (400, 500);
+/// The launcher's surface size: a Win10-Start-shaped menu. Fixed so the
+/// layer surface never resizes under the compositor mid-session.
+pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
 
 /// One tile grid unit in px: a size-`n` tile requests `n` units of width.
-/// 96px keeps a 1x1 tile finger-sized without overflowing the 400px menu.
+/// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
 pub const TILE_PX: i32 = 96;
 
 /// Ceiling for a tile group's span in [`TILE_PX`] units. `size` is
@@ -1127,24 +1127,47 @@ fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
 
 /// The whole menu. `#launcher` is what `style.css`'s launcher rule names.
 ///
-/// Layout is the spec's Win7 left rail + Win10 right pane: search box on
-/// top, pinned rail over the alphabetical All-apps list on the left, the
-/// tile groups on the right, the power row at the bottom. The status line
+/// Layout is the spec's Win10 Start shape: a top strip (search box + user
+/// chip), then the middle — the left icon rail (Files/Settings, then Power
+/// pinned at the bottom) beside the mode-dispatched content. The status line
 /// renders only while some failure owns one. The top hit carries
 /// `.suggested-action` (existing toolkit vocabulary — no new theme
 /// machinery); the keyboard selection carries `active`, the same class the
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
-    let results = m.results();
-    let top = results.first().map(|result| result.id.clone());
-    let mut children = vec![search_box(m), body(m, &results, top.as_deref())];
+    let mut children = vec![top_strip(m), body(m)];
     if let Some(status) = &m.status {
         children.push(label(status).id("launcher_status"));
     }
-    children.push(power_row());
     box_(Orientation::Vertical, children)
         .id("launcher")
         .on_key(root_key)
+}
+
+/// The search box across the width, with the user chip at its trailing edge.
+fn top_strip(m: &LauncherModel) -> View<LauncherMsg> {
+    box_(Orientation::Horizontal, [search_box(m), user_chip()]).id("launcher_top")
+}
+
+/// A display-only chip: the user's initial and login name. There is no user
+/// menu in this pass.
+fn user_chip() -> View<LauncherMsg> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let initial = user
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('U');
+    box_(
+        Orientation::Horizontal,
+        [label(&initial.to_string()), label(&user)],
+    )
+    .id("launcher_user")
+}
+
+/// The middle: the left icon rail beside the content for the current mode.
+fn body(m: &LauncherModel) -> View<LauncherMsg> {
+    box_(Orientation::Horizontal, [left_rail(m), content(m)]).id("launcher_body")
 }
 
 /// The IME-capable search box (M6.1 Spec 2, the same `SearchEntry` the
@@ -1160,18 +1183,88 @@ fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
         .on_activate(LauncherMsg::SearchActivated)
 }
 
-/// The menu body: left rail (pinned, then All results) beside the tiles pane.
-fn body(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+/// The mode-selected middle content.
+fn content(m: &LauncherModel) -> View<LauncherMsg> {
+    let results = m.results();
+    let top = results.first().map(|result| result.id.clone());
+    match m.mode() {
+        Mode::AllApps => all_apps(m),
+        // `Results` uses the same ranked list the old `All` pane rendered.
+        Mode::Pinned | Mode::Results => pinned_content(m, &results, top.as_deref()),
+    }
+}
+
+/// The pinned grid + tiles: the old two-column body, re-housed.
+fn pinned_content(
+    m: &LauncherModel,
+    results: &[SearchResult],
+    top: Option<&str>,
+) -> View<LauncherMsg> {
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
     box_(
         Orientation::Horizontal,
-        [left_rail(m, results, top), tiles_pane(m, results, &ids)],
+        [
+            left_rail_list(m, results, top),
+            tiles_pane(m, results, &ids),
+        ],
     )
-    .id("launcher_body")
+    .id("launcher_content")
+}
+
+/// The A–Z list. Filled in by the All-apps task; a real view already so the
+/// mode dispatch is honest.
+fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
+    let rows: Vec<View<LauncherMsg>> = m
+        .alphabet()
+        .into_iter()
+        .flat_map(|(letter, ids)| {
+            let mut group =
+                vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
+            group.extend(
+                ids.iter()
+                    .filter_map(|id| m.index.find(id))
+                    .map(|entry| app_row(entry, RowKind::All, false, None)),
+            );
+            group
+        })
+        .collect();
+    box_(Orientation::Vertical, rows).id("launcher_allapps")
+}
+
+/// The left rail: Files and Settings at the top, Power pinned to the bottom
+/// so the power actions keep the panel's lower-left corner the way Win10's
+/// Start does.
+fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
+    box_(
+        Orientation::Vertical,
+        [
+            box_(
+                Orientation::Horizontal,
+                [
+                    rail_action("files", "Files"),
+                    rail_action("settings", "Settings"),
+                ],
+            )
+            .id("launcher_rail_actions"),
+            rail_power(),
+        ],
+    )
+    .id("launcher_rail")
+}
+
+/// One rail entry: an icon-led button.
+fn rail_action(id: &str, name: &str) -> View<LauncherMsg> {
+    button(name)
+        .id(&format!("launcher_rail_{id}"))
+        .class("rail")
 }
 
 /// Pinned rail over the scrollable All-results list.
-fn left_rail(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+fn left_rail_list(
+    m: &LauncherModel,
+    results: &[SearchResult],
+    top: Option<&str>,
+) -> View<LauncherMsg> {
     let pinned_rows: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
@@ -1400,12 +1493,12 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     row
 }
 
-/// The bottom row: lock / log out / suspend / restart / shut down.
+/// The rail's bottom row: lock / log out / suspend / restart / shut down.
 /// View-only: each button folds `LauncherMsg::Power`, which [`update`]
 /// routes through [`power_argv`] (the `icedtea-session` CLI via `power_run`,
 /// logout via the compositor quit path with a confirm press); every failure
 /// surfaces as `status`, never silently.
-fn power_row() -> View<LauncherMsg> {
+fn rail_power() -> View<LauncherMsg> {
     box_(
         Orientation::Horizontal,
         [
@@ -1874,6 +1967,49 @@ mod tests {
             .filter_map(|c| c.props.str(PropName::Id))
             .map(str::to_string)
             .collect()
+    }
+
+    /// Walk a view tree and collect every node id carrying `id`.
+    fn has_id(view: &View<LauncherMsg>, want: &str) -> bool {
+        fn walk(v: &View<LauncherMsg>, want: &str) -> bool {
+            let here = v
+                .props
+                .get(icedtea_ui::view::PropName::Id)
+                .and_then(|prop| match prop {
+                    icedtea_ui::view::Prop::Str(s) => Some(&**s),
+                    _ => None,
+                })
+                .is_some_and(|id| id == want);
+            here || v.children.iter().any(|child| walk(child, want))
+        }
+        walk(view, want)
+    }
+
+    #[test]
+    fn the_panel_is_the_win10_size() {
+        assert_eq!(LAUNCHER_SIZE, (640, 600));
+    }
+
+    #[test]
+    fn the_view_is_three_regions_with_a_rail_and_power_at_its_bottom() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        let v = view(&m);
+        for id in [
+            "launcher",
+            "launcher_top",
+            "launcher_body",
+            "launcher_rail",
+            "launcher_content",
+        ] {
+            assert!(has_id(&v, id), "the view must carry #{id}");
+        }
+        assert!(has_id(&v, "launcher_power"), "power lives in the rail");
+        assert!(
+            has_id(&v, "launcher_user"),
+            "the user chip is in the top strip"
+        );
     }
 
     #[test]

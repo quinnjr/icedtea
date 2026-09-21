@@ -67,7 +67,7 @@
 /* contrast: unverified — rest gates assert layout only */
 /* B1 Task 5: the launcher menu. A floating `Layer::Top` surface with no
    exclusive zone (`launcher_view::spec`), so unlike `#bar` it needs no
-   width floor and no zero-padding discipline: its 400x500 committed size
+   width floor and no zero-padding discipline: its 640x600 committed size
    (`LAUNCHER_SIZE`) is all its own. Colours follow the bar's own dark
    chrome; the per-theme Adwaita stack underneath still owns every widget's
    own paint (buttons, entries, `.suggested-action`'s accent). */
@@ -77,8 +77,19 @@
     padding: 8px;
 }
 
-#launcher_search {
+#launcher_top {
     margin-bottom: 8px;
+}
+
+#launcher_user {
+    margin-left: 8px;
+    padding: 4px 8px;
+    color: #b8b8be;
+}
+
+#launcher_rail {
+    padding-right: 8px;
+    margin-right: 8px;
 }
 
 #launcher_power {
