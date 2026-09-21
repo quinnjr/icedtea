@@ -81,6 +81,17 @@
     margin-bottom: 8px;
 }
 
+#launcher_pinned_header,
+#launcher_allapps_header {
+    margin-bottom: 6px;
+}
+
+#launcher_section_Recently\ added,
+#launcher_section_Most\ used {
+    color: #9a9aa2;
+    margin-top: 6px;
+}
+
 #launcher_user {
     margin-left: 8px;
     padding: 4px 8px;

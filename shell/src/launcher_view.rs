@@ -1196,40 +1196,73 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
     }
 }
 
-/// The pinned grid + tiles: the old two-column body, re-housed.
+/// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
+/// empty-query sections (only when the query is empty and recency exists),
+/// then the old two-column body (pinned rail + tiles), re-housed.
 fn pinned_content(
     m: &LauncherModel,
     results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
-    box_(
-        Orientation::Horizontal,
-        [
-            left_rail_list(m, results, top),
-            tiles_pane(m, results, &ids),
-        ],
-    )
-    .id("launcher_content")
+    let mut rows: Vec<View<LauncherMsg>> = vec![
+        box_(
+            Orientation::Horizontal,
+            [
+                label("Pinned"),
+                button("All apps \u{203a}")
+                    .id("launcher_all_toggle")
+                    .on_click(LauncherMsg::AllAppsToggled),
+            ],
+        )
+        .id("launcher_pinned_header"),
+    ];
+    if m.query.trim().is_empty() {
+        for section in m.sections() {
+            rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
+            rows.extend(
+                section
+                    .ids
+                    .iter()
+                    .filter_map(|id| m.index.find(id))
+                    .map(|entry| app_row(entry, RowKind::All, false, top)),
+            );
+        }
+    }
+    rows.push(
+        box_(
+            Orientation::Horizontal,
+            [
+                left_rail_list(m, results, top),
+                tiles_pane(m, results, &ids),
+            ],
+        )
+        .id("launcher_content"),
+    );
+    box_(Orientation::Vertical, rows).id("launcher_pinned")
 }
 
-/// The A–Z list. Filled in by the All-apps task; a real view already so the
-/// mode dispatch is honest.
+/// The A–Z list: the `‹ Back` control, then one letter header and its app
+/// rows per `alphabet()` bucket (letters ascending, `'#'` last).
 fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
-    let rows: Vec<View<LauncherMsg>> = m
-        .alphabet()
-        .into_iter()
-        .flat_map(|(letter, ids)| {
-            let mut group =
-                vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
-            group.extend(
-                ids.iter()
-                    .filter_map(|id| m.index.find(id))
-                    .map(|entry| app_row(entry, RowKind::All, false, None)),
-            );
-            group
-        })
-        .collect();
+    let mut rows: Vec<View<LauncherMsg>> = vec![
+        box_(
+            Orientation::Horizontal,
+            [button("\u{2039} Back")
+                .id("launcher_back")
+                .on_click(LauncherMsg::BackToPinned)],
+        )
+        .id("launcher_allapps_header"),
+    ];
+    rows.extend(m.alphabet().into_iter().flat_map(|(letter, ids)| {
+        let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
+        group.extend(
+            ids.iter()
+                .filter_map(|id| m.index.find(id))
+                .map(|entry| app_row(entry, RowKind::All, false, None)),
+        );
+        group
+    }));
     box_(Orientation::Vertical, rows).id("launcher_allapps")
 }
 
@@ -2841,6 +2874,35 @@ mod tests {
         assert!(m.selected.is_none(), "no stale results selection survives");
         let _ = update(&mut m, LauncherMsg::BackToPinned);
         assert_eq!(m.mode(), Mode::Pinned);
+    }
+
+    #[test]
+    fn the_all_apps_toggle_appears_only_in_pinned_and_back_only_in_all_apps() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        assert!(
+            by_id(&view(&m), "launcher_all_toggle").is_some(),
+            "Pinned offers the toggle"
+        );
+        m.mode = Mode::AllApps;
+        assert!(
+            by_id(&view(&m), "launcher_back").is_some(),
+            "All apps offers the back control"
+        );
+        assert!(by_id(&view(&m), "launcher_all_toggle").is_none());
+    }
+
+    #[test]
+    fn sections_render_only_on_an_empty_query() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        m.recency.record("a");
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        m.query = "al".into();
+        m.mode = Mode::Results;
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
     }
 
     #[test]
