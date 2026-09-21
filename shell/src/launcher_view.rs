@@ -21,7 +21,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use icedtea_ui::view::builders::{SearchEntryExt, box_, button, label, search_entry};
+use icedtea_ui::view::builders::{
+    SearchEntryExt, box_, button, button_from, image_named, label, search_entry,
+};
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::window::keyboard::KeyEvent;
@@ -1418,21 +1420,54 @@ enum RowKind {
     Section(String),
 }
 
+/// The icon for one entry: a themed `image` for a non-empty `Icon` name,
+/// else a single-letter text glyph so a missing icon is never an empty box.
+///
+/// `.desktop` files carry either a theme name or an absolute path; this
+/// pass renders the theme-name case (`image_named`) and falls back to the
+/// glyph for everything else, including an absolute path — decoding an
+/// arbitrary path through the toolkit is a separate concern with its own
+/// error path, and the glyph is always correct, never blank.
+///
+/// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
+/// `section_…`): the same app renders in several panes at once, so the icon
+/// node must carry the row's prefix or the empty-query view repeats ids.
+fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
+    match entry.icon.as_deref() {
+        Some(name) if !name.is_empty() && !name.contains('/') => {
+            image_named(name).id(&format!("{prefix}_{}_image", entry.id))
+        }
+        _ => {
+            let glyph = entry
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or('?');
+            label(&glyph.to_string()).id(&format!("{prefix}_{}_glyph", entry.id))
+        }
+    }
+}
+
 /// One row button: click launches, right-click pins/unpins, any other
 /// button is inert. Exactly one handler (`on_pointer_up_with_button`) so a
 /// left release can never double-fire through a second `on_click`
 /// (M5-D5 §5). `width` is `Some` for tiles (group-size units), `None` for
 /// plain app rows.
+///
+/// The content is the icon first, the name second (both view children of
+/// the button, not the `Label` prop, so the icon can lead the row).
 fn row_button(
     prefix: &str,
     key: u64,
-    name: &str,
-    id: &str,
+    entry: &DesktopEntry,
     width: Option<i32>,
 ) -> View<LauncherMsg> {
-    let launch_id = id.to_string();
-    let pin_id = id.to_string();
-    let mut row = button(name)
+    let id = entry.id.as_str();
+    let launch_id = entry.id.clone();
+    let pin_id = entry.id.clone();
+    let mut row = button_from(entry_icon(prefix, entry))
+        .child(label(&entry.name))
         .key(key)
         .id(&format!("{prefix}_{id}"))
         .on_pointer_up_with_button(move |_, _, pressed| {
@@ -1466,7 +1501,7 @@ fn app_row(
         RowKind::All => "app",
         RowKind::Section(prefix) => prefix.as_str(),
     };
-    let mut row = row_button(prefix, stable_key(&entry.id), &entry.name, &entry.id, None);
+    let mut row = row_button(prefix, stable_key(&entry.id), entry, None);
     if top == Some(entry.id.as_str()) {
         row = row.class("suggested-action");
     }
@@ -1546,8 +1581,7 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     let mut row = row_button(
         "tile",
         stable_key(&format!("tile:{}", entry.id)),
-        &entry.name,
-        &entry.id,
+        entry,
         Some(width),
     )
     .drag_source(&source)
@@ -2442,6 +2476,24 @@ mod tests {
         assert_eq!(wm.spawns.borrow().len(), 1);
         assert!(!m.pins.is_pinned("files"));
         assert!(m.open);
+    }
+
+    #[test]
+    fn a_row_with_an_icon_renders_an_image_and_a_fallback_still_renders() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let mut with_icon = entry("a", "Alpha");
+        with_icon.icon = Some("firefox".into());
+        m.index = DesktopIndex::from_entries(vec![with_icon, entry("b", "Beta")]);
+        let v = view(&m);
+        assert!(
+            has_id(&v, "app_a_image"),
+            "an icon name renders an image node"
+        );
+        assert!(
+            has_id(&v, "app_b_glyph"),
+            "an entry with no icon renders a text glyph"
+        );
     }
 
     #[test]

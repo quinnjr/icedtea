@@ -204,6 +204,9 @@ fn search_narrows_the_all_apps_list_offscreen() {
     let mut rows: Vec<String> = probe
         .root()
         .descendants()
+        // Row buttons only: each row's icon/glyph is an `image`/`label`
+        // child of the button and shares its `app_` id prefix.
+        .filter(|n| n.name().as_ref() == "button")
         .filter_map(|n| n.id())
         .map(|id| id.as_str().to_string())
         .filter(|id| id.starts_with("app_"))
@@ -391,6 +394,8 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
     let order: Vec<String> = probe
         .root()
         .descendants()
+        // Tile buttons only, not each tile's icon/glyph child.
+        .filter(|n| n.name().as_ref() == "button")
         .filter_map(|n| n.id())
         .map(|id| id.as_str().to_string())
         .filter(|id| id.starts_with("tile_") && !id.starts_with("tile_group_"))
@@ -595,6 +600,8 @@ fn typing_at_open_reaches_the_search_box_without_a_prior_tab() {
     let mut rows: Vec<String> = probe
         .root()
         .descendants()
+        // Row buttons only, not each row's icon/glyph child.
+        .filter(|n| n.name().as_ref() == "button")
         .filter_map(|n| n.id())
         .map(|id| id.as_str().to_string())
         .filter(|id| id.starts_with("app_"))
