@@ -160,16 +160,13 @@ tile of size `n` occupies `n` columns. A tile is a button carrying an icon
 class selection and the existing keyboard index space are preserved. The tiles
 pane keeps whatever DnD it has today; this design adds no new drag behaviour.
 
-`TileStore` gains one mutator:
-
-```rust
-pub fn resize(&mut self, app_id: &str, size: u32) -> bool
-```
-
-which sets the tile's size in its group, returning whether anything changed
-(false for an absent tile or an unchanged size). The size is already part of
-`TileGroup`, so `LauncherConfig.tile_groups` persists a resize with no schema
-change.
+**No tile resizing.** `TileGroup` carries a single `size` for the whole group
+(`config/src/lib.rs`), and there is no per-tile size anywhere in the schema, so
+a Win10-style per-tile Resize cannot be expressed without a storage change.
+Rather than ship a Resize that would resize a tile's neighbours, the tile
+context menu omits Resize entirely; tiles render at their stored `group.size`
+as they do today. Per-tile sizing is a candidate for its own spec (it is a
+config-schema change with a migration path for the live redb).
 
 ### 5. Context menus
 
@@ -196,8 +193,7 @@ closes it, and every action closes it. The menus:
   `Open file location` (the `.desktop`'s directory through the **existing**
   `file_open` seam — `xdg-open` opens a directory exactly as it opens a file,
   so no new seam is introduced).
-- **Tile** — `Resize ▸ Small / Medium / Wide` (`TileStore::resize`),
-  `Unpin from Start` (`PinStore`).
+- **Tile** — `Unpin from Start` (`PinStore`). (No Resize: see §4.)
 
 Right-click plumbing: the launcher's rows and tiles already receive pointer
 events; a right-button press opens the menu at the click point. No new event
@@ -229,7 +225,6 @@ config + the live window list, so no compositor protocol changes.
   launch failure does (`Could not launch <name>`), and is not silent.
 - A context-menu action on a target that has vanished (a tile whose app left
   the index) closes the menu and sets a status line rather than panicking.
-- `resize` on an absent tile is a no-op returning `false`.
 - Write-back failures keep the existing retry-with-backoff and sticky streak
   counter; `taskbar_pinned` joins the same snapshot.
 
@@ -238,14 +233,13 @@ config + the live window list, so no compositor protocol changes.
 - **Pure model (no compositor):** `Mode` transitions (`Pinned ⇄ AllApps`,
   `Results` entered/left on the query); `sections` derivation (recent vs most
   used, capped, empty when the store is empty); `alphabet` bucketing
-  (ascending, `'#'` last, index order within a letter); `TileStore::resize`
-  (sets, no-ops on absent/unchanged).
+  (ascending, `'#'` last, index order within a letter).
 - **Structural view:** one test per mode asserting the middle content (grid +
   tiles vs A–Z list vs results), the rail's presence with Power at its bottom,
   the `All apps ›` toggle only in `Pinned`, and the sections only when the
   query is empty.
 - **Context menus:** the app menu lists exactly the supported set and each item
-  dispatches its message; the tile menu lists Resize/Unpin; dismissal closes.
+  dispatches its message; the tile menu lists Unpin; dismissal closes.
 - **Panel:** a pinned-not-running app appears before live windows; a running
   pinned app appears once.
 - **Pixels:** the new chrome (rail, user chip, group headers, grid) in the
@@ -274,8 +268,8 @@ config + the live window list, so no compositor protocol changes.
 
 The work splits into independently verifiable units:
 
-1. **Model + geometry** — `Mode`, `sections`, `alphabet`, `TileStore::resize`,
-   `ContextMenu` state and `Msg`s, all unit tested with no compositor.
+1. **Model + geometry** — `Mode`, `sections`, `alphabet`, `ContextMenu` state
+   and `Msg`s, all unit tested with no compositor.
 2. **View rebuild** — the 640×600 three-region layout, rail with Power at its
    bottom, pinned grid, grouped tiles, A–Z list, results re-housing, sections;
    structural and pixel tests.
