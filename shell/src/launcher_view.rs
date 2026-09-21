@@ -152,6 +152,27 @@ const _: fn() = || {
 /// Opens one file result; injected so tests never exec `xdg-open`.
 pub type FileOpener = Rc<dyn Fn(&str) -> std::io::Result<()>>;
 
+/// Which middle view the panel shows: the pinned grid + tiles (default),
+/// the alphabetical All-apps list, or ranked search results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Pinned,
+    AllApps,
+    Results,
+}
+
+/// How many apps a derived section lists before it stops.
+pub const SECTION_CAP: usize = 6;
+
+/// One derived section in the empty-query `Pinned` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSection {
+    /// `"Recently added"` or `"Most used"`.
+    pub title: &'static str,
+    /// Member app ids, best first.
+    pub ids: Vec<String>,
+}
+
 /// The launcher's model: the pure core's stores plus the view state.
 ///
 /// `wm` is `Rc`, not `Arc`: like the panel's, it never crosses a thread —
@@ -162,6 +183,8 @@ pub struct LauncherModel {
     tiles: TileStore,
     recency: RecencyStore,
     query: String,
+    /// Which middle view is showing. Never persisted.
+    mode: Mode,
     selected: Option<usize>,
     open: bool,
     status: Option<String>,
@@ -396,6 +419,7 @@ impl LauncherModel {
             tiles: TileStore::default(),
             recency: RecencyStore::default(),
             query: String::new(),
+            mode: Mode::Pinned,
             selected: None,
             open: false,
             status: None,
@@ -450,6 +474,7 @@ impl LauncherModel {
             self.scanned = current;
         }
         self.query.clear();
+        self.mode = Mode::Pinned;
         self.selected = None;
         self.status = None;
         self.logout_armed = false;
@@ -464,6 +489,79 @@ impl LauncherModel {
         Matcher::new(&self.index)
             .with_recency(&self.recency)
             .rank(&self.query)
+    }
+
+    /// Which middle view is showing.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The empty-query sections: the most recently recorded apps, then the
+    /// highest adaptive scores. Empty when nothing has been recorded, so a
+    /// fresh install shows no headers.
+    #[must_use]
+    pub fn sections(&self) -> Vec<AppSection> {
+        if self.recency.is_empty() {
+            return Vec::new();
+        }
+        let snapshot = self.recency.snapshot();
+        let mut recent: Vec<(String, u64)> = snapshot
+            .iter()
+            .map(|(id, (_, seen))| (id.clone(), *seen))
+            .collect();
+        recent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut used: Vec<(String, u64)> = snapshot
+            .keys()
+            .map(|id| (id.clone(), self.recency.adaptive_score(id)))
+            .collect();
+        used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        vec![
+            AppSection {
+                title: "Recently added",
+                ids: recent
+                    .into_iter()
+                    .take(SECTION_CAP)
+                    .map(|(id, _)| id)
+                    .collect(),
+            },
+            AppSection {
+                title: "Most used",
+                ids: used
+                    .into_iter()
+                    .take(SECTION_CAP)
+                    .map(|(id, _)| id)
+                    .collect(),
+            },
+        ]
+    }
+
+    /// The A–Z index over the whole app list: ids bucketed by the uppercased
+    /// first character of the display name, letters ascending with a
+    /// non-alphabetic `'#'` bucket last, index order within a letter.
+    #[must_use]
+    pub fn alphabet(&self) -> Vec<(char, Vec<String>)> {
+        let mut buckets: Vec<(char, Vec<String>)> = Vec::new();
+        for app in self.index.apps() {
+            let letter = app
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .filter(char::is_ascii_alphabetic)
+                .unwrap_or('#');
+            match buckets.iter_mut().find(|(c, _)| *c == letter) {
+                Some((_, ids)) => ids.push(app.id.clone()),
+                None => buckets.push((letter, vec![app.id.clone()])),
+            }
+        }
+        buckets.sort_by(|a, b| {
+            // `'#'` is not alphabetic, so it sorts before letters by default;
+            // map it past 'Z' explicitly so it lands last.
+            let rank = |c: char| if c == '#' { char::MAX } else { c };
+            rank(a.0).cmp(&rank(b.0))
+        });
+        buckets
     }
 
     /// The ranked result list the All pane renders and the keyboard selection
@@ -2529,5 +2627,86 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().expect("supervisor thread");
+    }
+
+    #[test]
+    fn a_fresh_model_opens_in_pinned_mode() {
+        let wm = Rc::new(MockWm::ok());
+        let m = LauncherModel::new(wm);
+        assert_eq!(
+            m.mode(),
+            Mode::Pinned,
+            "the default empty-query view is Pinned"
+        );
+    }
+
+    #[test]
+    fn sections_are_empty_until_something_is_recorded() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha"), entry("b", "Beta")]);
+        assert!(
+            m.sections().is_empty(),
+            "an untouched recency store yields no section headers, not empty ones"
+        );
+    }
+
+    #[test]
+    fn sections_split_recent_from_most_used_and_cap() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let ids: Vec<String> = (0..12).map(|i| format!("app{i}")).collect();
+        let entries: Vec<DesktopEntry> =
+            ids.iter().map(|id| entry(id, &id.to_uppercase())).collect();
+        m.index = DesktopIndex::from_entries(entries);
+        // app0..app3 launched many times (most used); app4..app11 launched
+        // last (recent). Order of `record` drives `seen`; repeat count
+        // drives `adaptive_score`. The recent batch must outnumber
+        // SECTION_CAP, or the top-SECTION_CAP window spills back into the
+        // most-used batch and the two sections overlap.
+        for _ in 0..5 {
+            for id in &ids[0..4] {
+                m.recency.record(id);
+            }
+        }
+        for id in &ids[4..12] {
+            m.recency.record(id);
+        }
+        let sections = m.sections();
+        assert_eq!(sections.len(), 2, "two headers once recency exists");
+        assert_eq!(sections[0].title, "Recently added");
+        assert_eq!(sections[1].title, "Most used");
+        assert!(
+            sections[0].ids.iter().all(|id| !ids[0..4].contains(id)),
+            "the most-recently-recorded set is the last batch, not the most used"
+        );
+        assert_eq!(
+            sections[0].ids.len(),
+            SECTION_CAP,
+            "a recent batch larger than the cap truncates to SECTION_CAP"
+        );
+        assert!(
+            sections[0].ids.len() <= SECTION_CAP && sections[1].ids.len() <= SECTION_CAP,
+            "each section is capped"
+        );
+    }
+
+    #[test]
+    fn alphabet_buckets_by_first_letter_ascending_with_hash_last() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("z", "zed"),
+            entry("a2", "beta"),
+            entry("a1", "Alpha"),
+            entry("n", "7zip"),
+        ]);
+        let alphabet = m.alphabet();
+        let letters: Vec<char> = alphabet.iter().map(|(c, _)| *c).collect();
+        assert_eq!(letters, vec!['A', 'B', 'Z', '#'], "ascending, '#' last");
+        let a: Vec<&String> = alphabet[0].1.iter().collect();
+        assert_eq!(a, vec!["a1"], "within a letter, index order");
+        let hash: Vec<&String> = alphabet[3].1.iter().collect();
+        assert_eq!(hash, vec!["n"], "a non-alphabetic name buckets under '#'");
     }
 }
