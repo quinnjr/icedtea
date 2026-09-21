@@ -86,6 +86,7 @@ fn seeded_model(dir: &TempDir) -> (LauncherModel, Rc<MockWm>) {
             size: 2,
         }],
         recency: std::collections::HashMap::new(),
+        taskbar_pinned: Vec::new(),
     });
     model.open();
     (model, wm)
@@ -388,6 +389,7 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
                 size: 1,
             }],
             recency: std::collections::HashMap::new(),
+            taskbar_pinned: Vec::new(),
         });
         model.open();
         let path = db_path.clone();

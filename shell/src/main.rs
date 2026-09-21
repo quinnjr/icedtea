@@ -102,9 +102,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `load_or_default` never fails (missing/corrupt/locked DB -> defaults),
     // so the bar always opens; a store the settings app currently holds
     // locked reads back as defaults until the next restart.
-    let bar_position = icedtea_config::load_or_default(&icedtea_config::default_db_path())
-        .appearance
-        .bar_position;
+    let config = icedtea_config::load_or_default(&icedtea_config::default_db_path());
+    let bar_position = config.appearance.bar_position.clone();
     // Parse once at the config boundary: warn here on unrecognized values
     // (panel::spec would warn again on its own &str path, which is why the
     // binary calls spec_for with the already-parsed position instead).
@@ -179,6 +178,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // source of truth for what a frame publishes.
     let mut model = PanelModel::new(wm, clip);
     model.launcher_ctl = Some(launcher_tx);
+    // Task 7: the taskbar's pinned prefix comes from the launcher's persisted
+    // config, the same `taskbar_pinned` list the launcher seeds and writes
+    // back. A pin made later this session reaches the bar on the next launch.
+    model.taskbar_pinned = config.launcher.taskbar_pinned.clone();
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();
     let bar_width = model.bar_width;

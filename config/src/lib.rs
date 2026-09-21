@@ -141,6 +141,9 @@ pub struct LauncherConfig {
     pub tile_groups: Vec<TileGroup>,
     #[serde(default)]
     pub recency: HashMap<String, (u64, u64)>,
+    /// App ids pinned to the taskbar, in pin order. Absent means none.
+    #[serde(default)]
+    pub taskbar_pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -904,6 +907,17 @@ mod tests {
         let loaded = load_or_default(&path);
         assert_eq!(loaded.launcher.pinned, vec!["firefox".to_string()]);
         assert_eq!(loaded.launcher.recency.get("firefox"), Some(&(2, 5)));
+    }
+
+    #[test]
+    fn launcher_config_round_trips_taskbar_pins_and_defaults_empty() {
+        let cfg = LauncherConfig::default();
+        assert!(cfg.taskbar_pinned.is_empty(), "absent means no pins");
+        let mut cfg = LauncherConfig::default();
+        cfg.taskbar_pinned.push("firefox".into());
+        let json = serde_json::to_string(&cfg).expect("serialise");
+        let back: LauncherConfig = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back.taskbar_pinned, vec!["firefox".to_string()]);
     }
 
     #[test]

@@ -311,8 +311,9 @@ pub struct LauncherModel {
     /// [`Positioner::anchor_rect`] needs. `pub` so hermetic gates can seed it
     /// from a laid-out `Probe`.
     pub menu_boxes: Rc<RefCell<HashMap<String, Rect>>>,
-    /// The taskbar pin list. Not yet persisted: the config field and the
-    /// `seed`/`snapshot` round-trip arrive with the taskbar-pins work.
+    /// The taskbar pin list. Persisted as part of the launcher's config
+    /// section: [`LauncherModel::seed`] reads `taskbar_pinned` back and
+    /// [`LauncherModel::snapshot`] writes it out.
     taskbar_pins: TaskbarPins,
     selected: Option<usize>,
     open: bool,
@@ -585,6 +586,9 @@ impl LauncherModel {
                 .ingest(&group.name, &group.ids, group.size.clamp(1, MAX_TILE_SPAN));
         }
         self.recency.restore(&config.recency);
+        for id in &config.taskbar_pinned {
+            self.taskbar_pins.pin(id);
+        }
     }
 
     /// Open (or re-open) the menu: mtime-gated rescan, then a blank query,
@@ -913,6 +917,7 @@ impl LauncherModel {
                 })
                 .collect(),
             recency: self.recency.snapshot(),
+            taskbar_pinned: self.taskbar_pins.ids().to_vec(),
         }
     }
 
@@ -3114,6 +3119,7 @@ mod tests {
                 size: 2,
             }],
             recency,
+            taskbar_pinned: Vec::new(),
         });
         assert!(m.pins.is_pinned("music"));
         let groups = m.tiles.groups();
@@ -3121,6 +3127,42 @@ mod tests {
         assert_eq!(groups[0].name, "Media");
         assert_eq!(groups[0].size, 2);
         assert_eq!(m.recency.count("music"), 3);
+    }
+
+    #[test]
+    fn seed_loads_taskbar_pins_from_config() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.seed(&icedtea_config::LauncherConfig {
+            pinned: Vec::new(),
+            tile_groups: Vec::new(),
+            recency: std::collections::HashMap::new(),
+            taskbar_pinned: vec!["firefox".to_string()],
+        });
+        assert!(
+            m.taskbar_pins().is_pinned("firefox"),
+            "the seeded config's taskbar pins reach the store"
+        );
+    }
+
+    #[test]
+    fn close_persists_taskbar_pins_through_the_write_back() {
+        let (mut m, _) = seeded();
+        let saved: Rc<RefCell<Vec<icedtea_config::LauncherConfig>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let probe = saved.clone();
+        m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
+        m.open = true;
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        let _ = update(&mut m, LauncherMsg::Close);
+        let snapshots = saved.borrow();
+        assert_eq!(snapshots.len(), 1, "one close, one write-back");
+        assert_eq!(
+            snapshots[0].taskbar_pinned,
+            vec!["firefox".to_string()],
+            "a taskbar pin persists: {:?}",
+            snapshots[0].taskbar_pinned
+        );
     }
 
     #[test]
@@ -3155,6 +3197,7 @@ mod tests {
                 size: 0,
             }],
             recency: std::collections::HashMap::new(),
+            taskbar_pinned: Vec::new(),
         });
         assert_eq!(
             m.tiles.groups()[0].size,
