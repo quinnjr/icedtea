@@ -33,9 +33,9 @@ use crate::compositor_client::CompositorCommands;
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
-    RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    desktop_paths, power_argv, power_error_message, rank_results,
-    run_power_command as core_run_power_command,
+    RecencyStore, SHOW_IN_ENV, SearchProvider, SearchResult, SettingsProvider, TileStore,
+    default_dirs, desktop_paths, parse_entry_with_id, power_argv, power_error_message,
+    rank_results, run_power_command as core_run_power_command,
 };
 
 /// The launcher's initial surface size: a menu, not a bar — fixed, modest,
@@ -256,7 +256,8 @@ pub struct LauncherModel {
     mode: Mode,
     /// The open context menu, if any. Never persisted.
     menu: Option<ContextMenu>,
-    /// The taskbar pin list (config-persisted; see `seed`/`snapshot`).
+    /// The taskbar pin list. Not yet persisted: the config field and the
+    /// `seed`/`snapshot` round-trip arrive with the taskbar-pins work.
     taskbar_pins: TaskbarPins,
     selected: Option<usize>,
     open: bool,
@@ -794,11 +795,20 @@ impl LauncherModel {
     /// `file_open` seam a file result uses (`xdg-open` opens a directory
     /// exactly as it opens a file). An unknown id is a status line, never a
     /// panic, and never a silent no-op.
+    ///
+    /// The match mirrors [`DesktopIndex::scan`]'s predicate and first-dir
+    /// precedence: a `NoDisplay`/filtered user-dir copy is skipped so the
+    /// visible system copy the menu actually shows is the one opened. An id
+    /// whose every copy is filtered is not in the index, and reports like
+    /// an unknown id.
     fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
-        let Some(path) = desktop_paths(&self.dirs)
-            .into_iter()
-            .find(|path| path.file_stem().is_some_and(|stem| stem == id))
-        else {
+        let Some(path) = desktop_paths(&self.dirs).into_iter().find(|path| {
+            path.file_stem().is_some_and(|stem| stem == id)
+                && std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| parse_entry_with_id(id, &text))
+                    .is_some_and(|entry| entry.visible_in(SHOW_IN_ENV))
+        }) else {
             self.status = Some(format!("No .desktop file for {id}"));
             return Cmd::None;
         };
@@ -927,10 +937,13 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             } else {
                 m.pins.pin(&id);
             }
+            m.menu = None;
             Cmd::None
         }
         LauncherMsg::AllAppsToggled => {
             m.mode = Mode::AllApps;
+            m.query.clear();
+            m.selected = None;
             Cmd::None
         }
         LauncherMsg::BackToPinned => {
@@ -2637,8 +2650,15 @@ mod tests {
     fn all_apps_toggles_mode_and_back_returns_to_pinned() {
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(m.query, "fire");
         let _ = update(&mut m, LauncherMsg::AllAppsToggled);
         assert_eq!(m.mode(), Mode::AllApps);
+        assert!(
+            m.query.is_empty(),
+            "All apps resets the search query so the A-Z list is self-consistent"
+        );
+        assert!(m.selected.is_none(), "no stale results selection survives");
         let _ = update(&mut m, LauncherMsg::BackToPinned);
         assert_eq!(m.mode(), Mode::Pinned);
     }
@@ -2674,6 +2694,32 @@ mod tests {
         assert!(m.taskbar_pins().is_pinned("firefox"));
         let _ = update(&mut m, LauncherMsg::UnpinFromTaskbar("firefox".into()));
         assert!(!m.taskbar_pins().is_pinned("firefox"));
+    }
+
+    #[test]
+    fn taskbar_pins_are_idempotent_and_keep_insertion_order() {
+        let mut pins = TaskbarPins::default();
+        pins.pin("firefox");
+        pins.pin("firefox");
+        pins.pin("music");
+        pins.pin("files");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "music", "files"].map(String::from),
+            "one entry per id, in pin order"
+        );
+        pins.unpin("music");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "files"].map(String::from),
+            "unpin removes only the named id and preserves order"
+        );
+        pins.unpin("ghost");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "files"].map(String::from),
+            "an unknown id is a no-op"
+        );
     }
 
     #[test]
@@ -2792,6 +2838,74 @@ mod tests {
         open_menu(&mut m);
         let _ = update(&mut m, LauncherMsg::Close);
         assert!(m.menu.is_none(), "close clears the menu");
+    }
+
+    #[test]
+    fn pin_from_the_context_menu_clears_it_and_takes_effect() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (5.0, 6.0),
+            },
+        );
+        assert!(m.menu.is_some());
+        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        assert!(
+            m.menu.is_none(),
+            "the menu's Pin to Start / Unpin from Start closes it"
+        );
+        assert!(m.pins.is_pinned("music"), "the pin took effect");
+        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        assert!(!m.pins.is_pinned("music"), "the toggled unpin took effect");
+    }
+
+    #[test]
+    fn open_file_location_skips_a_hidden_user_copy_for_the_visible_system_copy() {
+        let base = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-shadow-{}",
+            std::process::id()
+        ));
+        let user = base.join("user");
+        let system = base.join("system");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&user).expect("user dir");
+        std::fs::create_dir_all(&system).expect("system dir");
+        std::fs::write(
+            user.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+        )
+        .expect("user fixture");
+        std::fs::write(
+            system.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser\nExec=browser\n",
+        )
+        .expect("system fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![user.clone(), system.clone()];
+        m.open = true;
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        // Sanity: the index shows the visible system copy, not the hidden
+        // user copy, so that is the file the menu's icon belongs to.
+        assert!(
+            DesktopIndex::scan(&m.dirs)
+                .iter()
+                .any(|e| e.id == "browser")
+        );
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("browser".into()));
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [system.to_string_lossy().into_owned()],
+            "the visible system copy's directory opens, not the hidden user copy"
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
