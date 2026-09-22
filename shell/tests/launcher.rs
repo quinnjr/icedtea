@@ -198,6 +198,93 @@ fn launcher_rest_state_lays_out_in_light_and_dark() {
     }
 }
 
+/// Spec Testing: the new Win10 chrome (rail, user chip, group header, grid)
+/// paints in both themes, laid out by the same view at the same size. The
+/// `Probe` gives each chrome box and `run_offscreen` gives the pixels, so the
+/// probe's boxes index the frame. A chrome element that stopped painting (a
+/// dropped rule, a class that no longer matches) leaves nothing but the
+/// launcher's own background in its box and fails here.
+#[test]
+fn the_new_chrome_paints_in_light_and_dark() {
+    const CHROME: &[&str] = &[
+        "launcher_rail",
+        "launcher_user_initial",
+        "tile_group_header_Web",
+        "launcher_tiles",
+    ];
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = app_dir();
+        let (model, _) = seeded_model(&dir);
+        let probe = probe(theme, model);
+        let launcher_box = border_box_of(&probe, "launcher");
+        let rects: Vec<(String, icedtea_ui::layout::Rect)> = CHROME
+            .iter()
+            .map(|id| ((*id).to_string(), border_box_of(&probe, id)))
+            .collect();
+
+        let dir = app_dir();
+        let (model, _) = seeded_model(&dir);
+        let clock = Rc::new(ManualClock::new());
+        let frames = App::new(model, launcher_view::update, launcher_view::view)
+            .with_sheet(style::sheet_for(theme))
+            .with_fonts(FontDatabase::new())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(LAUNCHER_SIZE, clock, vec![ScriptStep::Capture])
+            .expect("the rest frame renders offscreen");
+
+        // The launcher's own background: inside its 8px padding, before any
+        // child, so a chrome box that painted nothing reads as background.
+        let bg_x = (launcher_box.x + 2.0).max(0.0) as u32;
+        let bg_y = (launcher_box.y + 2.0).max(0.0) as u32;
+        let background = frames
+            .pixel(0, bg_x, bg_y)
+            .expect("the launcher paints its own background");
+
+        for (id, rect) in &rects {
+            assert!(
+                rect.width > 0.0 && rect.height > 0.0,
+                "{theme:?}: #{id} lays out empty"
+            );
+            assert!(
+                rect_paints(&frames, *rect, background),
+                "{theme:?}: #{id} must paint something other than the launcher background"
+            );
+        }
+    }
+}
+
+/// Whether any pixel inside `rect` differs from `background` within the
+/// screencopy tolerance — the offscreen `Frames` counterpart of
+/// `support::paints_something`.
+fn rect_paints(
+    frames: &Frames,
+    rect: icedtea_ui::layout::Rect,
+    background: (u8, u8, u8, u8),
+) -> bool {
+    let close = |a: u8, b: u8| a.abs_diff(b) <= 12;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a laid-out coordinate is clamped into the surface's u32 pixel grid"
+    )]
+    let clamp = |v: f32, max: u32| -> u32 { (v.max(0.0) as u32).min(max) };
+    let (w, h) = frames.size();
+    let x0 = clamp(rect.x, w);
+    let y0 = clamp(rect.y, h);
+    let x1 = clamp(rect.x + rect.width, w);
+    let y1 = clamp(rect.y + rect.height, h);
+    (y0..y1).any(|y| {
+        (x0..x1).any(|x| {
+            frames.pixel(0, x, y).is_some_and(|px| {
+                !(close(px.0, background.0)
+                    && close(px.1, background.1)
+                    && close(px.2, background.2)
+                    && close(px.3, background.3))
+            })
+        })
+    })
+}
+
 /// B1 Task 5 fix (Important 1): a row/tile renders its icon and name as view
 /// children, so `ButtonC` gives it neither `.text-button` nor `.image-button`
 /// and the Adwaita content rules stop matching. The launcher's own
@@ -750,6 +837,77 @@ fn the_context_menu_popup_opens_and_closes_offscreen() {
     assert!(
         !frames_differ(&frames, 0, 2),
         "dismissing the menu must restore the frame"
+    );
+}
+
+/// Critical 3: an open popup holds the seat's keyboard grab, so the seat's
+/// keys route to the popup tree, not the launcher root. This drives the real
+/// offscreen loop: the menu opens, the compositor hands the popup surface the
+/// keyboard (`KeyboardEnter { target: Popup }`), Escape arrives there, and the
+/// popup must dismiss itself — the frame returns to the launcher rest frame.
+#[test]
+fn escape_reaches_the_open_popup_and_dismisses_it() {
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    use icedtea_ui::window::popup::PopupKey;
+    use icedtea_ui::window::{InputEvent, SurfaceTarget};
+
+    fn escape() -> InputEvent {
+        InputEvent::Key(KeyEvent {
+            keycode: 0,
+            keysym: xkbcommon::xkb::Keysym::from(xkbcommon::xkb::keysyms::KEY_Escape),
+            base: xkbcommon::xkb::Keysym::from(xkbcommon::xkb::keysyms::KEY_Escape),
+            utf8: None,
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        })
+    }
+
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let clock = Rc::new(ManualClock::new());
+    let frames = App::new(model, launcher_view::update, launcher_view::view)
+        .with_autofocus_first(true)
+        .with_sheet(style::sheet_for(Theme::Dark))
+        .with_fonts(FontDatabase::new())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+        .on_popup(launcher_view::menu_popup_message)
+        .run_offscreen(
+            LAUNCHER_SIZE,
+            clock,
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+                    target: launcher_view::MenuTarget::Tile {
+                        id: "firefox".into(),
+                    },
+                    at: (8.0, 8.0),
+                    node: "tile_firefox".into(),
+                }),
+                ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+                ScriptStep::Capture,
+                // The compositor hands the popup surface the keyboard: the
+                // first offscreen popup is key 0 (`rt.next_popup_key`).
+                ScriptStep::Event(InputEvent::KeyboardEnter {
+                    serial: 1,
+                    target: SurfaceTarget::Popup(PopupKey::from_raw(0)),
+                }),
+                ScriptStep::Event(escape()),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("the open → escape script runs offscreen");
+    assert_eq!(frames.len(), 3);
+    assert!(
+        frames_differ(&frames, 0, 1),
+        "the menu must paint over the launcher frame"
+    );
+    assert!(
+        !frames_differ(&frames, 0, 2),
+        "Escape on the popup must dismiss it and restore the launcher frame"
     );
 }
 

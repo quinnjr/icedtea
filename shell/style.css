@@ -98,6 +98,18 @@
     color: #b8b8be;
 }
 
+/* Spec §1: the user chip's initial is a fixed-size circular badge, not a
+   bare label. `min-width`/`min-height` keep it square (so the 50% radius is
+   a circle) around the single glyph. */
+#launcher_user .user-initial {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 50%;
+    background-color: #3a3a44;
+    color: #e6e6e6;
+    padding: 0;
+}
+
 #launcher_rail {
     padding-right: 8px;
     margin-right: 8px;

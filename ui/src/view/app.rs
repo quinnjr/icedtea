@@ -1182,6 +1182,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                             rt.queue.push_back(msg);
                         }
                     }
+                    // Escape on the popup surface dismisses it client-side
+                    // (`Binding::Dismiss`); the popup's own tree may hold no
+                    // focused node, so this cannot wait for a route.
+                    if let Some(key) = dismiss_popup_on_escape(&mut rt, &ev)
+                        && let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key))
+                    {
+                        rt.queue.push_back(msg);
+                    }
                     let produced = route(
                         &mut rt,
                         &ev,
@@ -1570,6 +1578,35 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
     if let Some(index) = rt.popups.iter().position(|p| p.key == key) {
         rt.popups.truncate(index);
     }
+}
+
+/// Escape on a popup surface dismisses it client-side, the popup half of
+/// [`crate::window::focus::Binding::Dismiss`] ("a popup destroys itself
+/// client-side; a window ignores it").
+///
+/// A popup holds the seat's keyboard grab, so the seat's keys target the
+/// popup surface ([`SurfaceTarget::Popup`]) — but keys are routed only to the
+/// *focused* node, and a popup that focused nothing would drop every key,
+/// Escape included. Dismissal therefore cannot depend on a widget in the
+/// popup handling the key: the surface closes here, and the caller folds the
+/// returned [`PopupEvent::Dismissed`] into the app's popup hook the same way
+/// a compositor `PopupDone` is folded. Returns the closed key, or `None` when
+/// the event is not an Escape addressed to a live popup.
+fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Option<PopupKey> {
+    let InputEvent::Key(key) = event else {
+        return None;
+    };
+    if !matches!(window_binding(key), Some(Binding::Dismiss)) {
+        return None;
+    }
+    let SurfaceTarget::Popup(popup) = rt.keyboard_target else {
+        return None;
+    };
+    if rt.popups.iter().all(|p| p.key != popup) {
+        return None;
+    }
+    close_popup(rt, popup);
+    Some(popup)
 }
 
 /// Ask the app's popup hook for a message, if it has one.
@@ -2550,6 +2587,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     close_popup(&mut rt, *key);
                     window.close_popup(*key);
                     if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(*key)) {
+                        rt.queue.push_back(msg);
+                    }
+                }
+                // Escape on a popup's surface dismisses it client-side
+                // (`Binding::Dismiss`). The popup holds the keyboard grab but
+                // may hold no focused node, so this cannot wait for a route:
+                // close the Wl surface and tell the model through the same
+                // popup hook a compositor `PopupDone` uses.
+                if let Some(key) = dismiss_popup_on_escape(&mut rt, event) {
+                    window.close_popup(key);
+                    if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key)) {
                         rt.queue.push_back(msg);
                     }
                 }
