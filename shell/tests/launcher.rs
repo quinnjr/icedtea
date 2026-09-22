@@ -124,14 +124,19 @@ fn node_by_id(probe: &Probe<LauncherMsg>, id: &str) -> Node {
         })
 }
 
-/// The window-frame border box of laid-out node `id` — what a shape
-/// assertion needs, with [`node_by_id`]'s helpful panic when the id is
-/// missing and an equal one when it lays out empty.
-fn border_box_of(probe: &Probe<LauncherMsg>, id: &str) -> icedtea_ui::layout::Rect {
+/// The layout of node `id`, looked up by name, with [`node_by_id`]'s helpful
+/// panic when the id is missing and an equal one when it lays out empty — the
+/// single idiom for id-based allocation lookups in this file.
+fn allocation_of(probe: &Probe<LauncherMsg>, id: &str) -> icedtea_ui::layout::Allocation {
     probe
         .allocation(&node_by_id(probe, id))
         .unwrap_or_else(|| panic!("#{id} has no allocation"))
-        .border_box
+}
+
+/// The window-frame border box of laid-out node `id` — the geometry a shape
+/// assertion needs.
+fn border_box_of(probe: &Probe<LauncherMsg>, id: &str) -> icedtea_ui::layout::Rect {
+    allocation_of(probe, id).border_box
 }
 
 /// Whether the laid-out tree carries node `id` at all — the negative
@@ -142,6 +147,22 @@ fn has_id(probe: &Probe<LauncherMsg>, id: &str) -> bool {
         .root()
         .descendants()
         .any(|n| n.id().is_some_and(|got| got.as_str() == id))
+}
+
+/// Assert `left` is laid out *beside* `right`: overlapping `right`'s vertical
+/// band and ending at or before `right` begins horizontally — the Win10
+/// body's horizontal-column relation. x-separation alone would pass for two
+/// boxes in the same left-to-right order but different vertical bands, so the
+/// band overlap is checked first.
+fn assert_beside(left: icedtea_ui::layout::Rect, right: icedtea_ui::layout::Rect, what: &str) {
+    assert!(
+        left.y < right.y + right.height && right.y < left.y + left.height,
+        "{what}: the boxes must share a vertical band, not sit one above the other: {left:?} vs {right:?}"
+    );
+    assert!(
+        left.x + left.width <= right.x + 1.0,
+        "{what}: the left box must end at or before the right box begins: {left:?} vs {right:?}"
+    );
 }
 
 /// Ids the launcher must have painted something into at rest.
@@ -168,12 +189,9 @@ fn launcher_rest_state_lays_out_in_light_and_dark() {
         let (model, _) = seeded_model(&dir);
         let probe = probe(theme, model);
         for id in REST_IDS {
-            let node = node_by_id(&probe, id);
-            let alloc = probe
-                .allocation(&node)
-                .unwrap_or_else(|| panic!("{theme:?}: #{id} has no allocation"));
+            let bbox = border_box_of(&probe, id);
             assert!(
-                alloc.border_box.width > 0.0 && alloc.border_box.height > 0.0,
+                bbox.width > 0.0 && bbox.height > 0.0,
                 "{theme:?}: #{id} lays out empty"
             );
         }
@@ -196,9 +214,7 @@ fn launcher_rows_restore_the_text_button_inset_and_icon_label_gap() {
     let (model, _) = seeded_model(&dir);
     let probe = probe(Theme::Dark, model);
     let row = node_by_id(&probe, "app_firefox");
-    let alloc = probe
-        .allocation(&row)
-        .expect("#app_firefox has an allocation");
+    let alloc = allocation_of(&probe, "app_firefox");
     assert!(
         alloc.padding[1] >= 16.0 && alloc.padding[3] >= 16.0,
         "the row must keep the 16px text-button inset, got padding {:?}",
@@ -230,18 +246,9 @@ fn power_is_pinned_to_the_bottom_of_the_left_rail() {
     let dir = app_dir();
     let (model, _) = seeded_model(&dir);
     let probe = probe(Theme::Dark, model);
-    let rail = probe
-        .allocation(&node_by_id(&probe, "launcher_rail"))
-        .expect("#launcher_rail has an allocation")
-        .border_box;
-    let actions = probe
-        .allocation(&node_by_id(&probe, "launcher_rail_actions"))
-        .expect("#launcher_rail_actions has an allocation")
-        .border_box;
-    let power = probe
-        .allocation(&node_by_id(&probe, "launcher_power"))
-        .expect("#launcher_power has an allocation")
-        .border_box;
+    let rail = border_box_of(&probe, "launcher_rail");
+    let actions = border_box_of(&probe, "launcher_rail_actions");
+    let power = border_box_of(&probe, "launcher_power");
     let gap = power.y - (actions.y + actions.height);
     assert!(
         gap > 1.0,
@@ -774,9 +781,7 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
     let laid = probe(Theme::Dark, model);
     let mut boxes = HashMap::new();
     for id in ["app_firefox", "app_firetools", "app_music"] {
-        if let Some(alloc) = laid.allocation(&node_by_id(&laid, id)) {
-            boxes.insert(id.to_string(), alloc.border_box);
-        }
+        boxes.insert(id.to_string(), border_box_of(&laid, id));
     }
     // A row genuinely below the surface top.
     let (node, row_box) = boxes
@@ -851,9 +856,10 @@ fn win10_panel_shape_carries_the_rail_the_toggle_and_the_az_list_across_the_swit
     let pinned = probe(Theme::Dark, pinned_model);
     let rail = border_box_of(&pinned, "launcher_rail");
     let content = border_box_of(&pinned, "launcher_content");
-    assert!(
-        rail.x + rail.width <= content.x + 1.0,
-        "the rail is a left column beside the pinned content: rail {rail:?}, content {content:?}"
+    assert_beside(
+        rail,
+        content,
+        "the rail is a left column beside the pinned content",
     );
     assert!(
         border_box_of(&pinned, "launcher_all_toggle").width > 0.0,
@@ -876,20 +882,39 @@ fn win10_panel_shape_carries_the_rail_the_toggle_and_the_az_list_across_the_swit
     assert_eq!(model.mode(), launcher_view::Mode::AllApps);
 
     // All apps, laid out: the A–Z list is the content column beside the rail,
-    // one letter header per alphabet bucket (F: Firefox, Fire Tools; M: Music),
-    // with the toggle gone.
+    // one letter header per `alphabet()` bucket in its order (letters
+    // ascending, `'#'` last), with the toggle gone. Capture the model's
+    // buckets before `probe` consumes it, so the laid-out headers must match
+    // the model exactly — a dropped, extra or misplaced bucket fails, not just
+    // a sample of two.
+    let expected_letters: Vec<char> = model.alphabet().iter().map(|(letter, _)| *letter).collect();
     let allapps = probe(Theme::Dark, model);
     let rail = border_box_of(&allapps, "launcher_rail");
     let az = border_box_of(&allapps, "launcher_allapps");
-    assert!(
-        rail.x + rail.width <= az.x + 1.0,
-        "the A–Z list is the content column beside the rail: rail {rail:?}, list {az:?}"
+    assert_beside(
+        rail,
+        az,
+        "the A–Z list is the content column beside the rail",
     );
     assert!(
         border_box_of(&allapps, "launcher_back").width > 0.0,
         "All apps lays out the Back control"
     );
-    for letter in ['F', 'M'] {
+    let laid_letters: Vec<char> = allapps
+        .root()
+        .descendants()
+        .filter_map(|n| n.id())
+        .filter_map(|id| {
+            id.as_str()
+                .strip_prefix("launcher_letter_")
+                .and_then(|bucket| bucket.chars().next())
+        })
+        .collect();
+    assert_eq!(
+        laid_letters, expected_letters,
+        "the A–Z list lays out every `alphabet()` bucket, in order, and nothing else"
+    );
+    for letter in &expected_letters {
         assert!(
             border_box_of(&allapps, &format!("launcher_letter_{letter}")).width > 0.0,
             "the {letter} bucket header lays out"
@@ -932,9 +957,10 @@ fn the_rendered_back_control_restores_the_laid_out_pinned_shape() {
     let pinned = probe(Theme::Dark, model);
     let rail = border_box_of(&pinned, "launcher_rail");
     let content = border_box_of(&pinned, "launcher_content");
-    assert!(
-        rail.x + rail.width <= content.x + 1.0,
-        "the restored Pinned menu is still rail-beside-content: rail {rail:?}, content {content:?}"
+    assert_beside(
+        rail,
+        content,
+        "the restored Pinned menu is still rail-beside-content",
     );
     assert!(
         border_box_of(&pinned, "launcher_all_toggle").width > 0.0,
