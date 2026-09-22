@@ -124,6 +124,26 @@ fn node_by_id(probe: &Probe<LauncherMsg>, id: &str) -> Node {
         })
 }
 
+/// The window-frame border box of laid-out node `id` — what a shape
+/// assertion needs, with [`node_by_id`]'s helpful panic when the id is
+/// missing and an equal one when it lays out empty.
+fn border_box_of(probe: &Probe<LauncherMsg>, id: &str) -> icedtea_ui::layout::Rect {
+    probe
+        .allocation(&node_by_id(probe, id))
+        .unwrap_or_else(|| panic!("#{id} has no allocation"))
+        .border_box
+}
+
+/// Whether the laid-out tree carries node `id` at all — the negative
+/// companion to [`node_by_id`], for asserting a mode does *not* render a
+/// thing (a panic there would read as a failure of the wrong kind).
+fn has_id(probe: &Probe<LauncherMsg>, id: &str) -> bool {
+    probe
+        .root()
+        .descendants()
+        .any(|n| n.id().is_some_and(|got| got.as_str() == id))
+}
+
 /// Ids the launcher must have painted something into at rest.
 ///
 /// Deliberately the leaves a user can see and touch, not every container:
@@ -806,5 +826,122 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
     assert!(
         rect.y > 40.0,
         "the anchor is in window space, not the local y ({local_y})"
+    );
+}
+
+/// Acceptance (spec §1–§2): the Win10 shape end to end. Pinned rests as a left
+/// rail beside the pinned body with the `All apps ›` toggle on the header; the
+/// rendered toggle's own click folds through the real `update` into `AllApps`;
+/// the All-apps view then lays the A–Z list out as the content column beside
+/// the same rail, one letter header per alphabet bucket, with the toggle gone.
+///
+/// The unit suite pins each piece separately; what this adds is the real
+/// offscreen allocation at both ends and the shape surviving a mode switch
+/// driven by the rendered control, so a dispatch that renders the right ids in
+/// the wrong place (or a rail that stops being a left column) fails here.
+#[test]
+fn win10_panel_shape_carries_the_rail_the_toggle_and_the_az_list_across_the_switch() {
+    use icedtea_ui::view::EventKind;
+
+    let dir = app_dir();
+
+    // Pinned, laid out: rail left of the pinned content, toggle on the header,
+    // no A–Z list.
+    let (pinned_model, _) = seeded_model(&dir);
+    let pinned = probe(Theme::Dark, pinned_model);
+    let rail = border_box_of(&pinned, "launcher_rail");
+    let content = border_box_of(&pinned, "launcher_content");
+    assert!(
+        rail.x + rail.width <= content.x + 1.0,
+        "the rail is a left column beside the pinned content: rail {rail:?}, content {content:?}"
+    );
+    assert!(
+        border_box_of(&pinned, "launcher_all_toggle").width > 0.0,
+        "Pinned lays out the All-apps toggle"
+    );
+    assert!(
+        !has_id(&pinned, "launcher_allapps"),
+        "Pinned does not render the A–Z list"
+    );
+
+    // The switch itself, through the rendered toggle and the real `update`.
+    let (mut model, _) = seeded_model(&dir);
+    let msg = view_by_id(&launcher_view::view(&model), "launcher_all_toggle")
+        .expect("the toggle is in the Pinned view")
+        .handlers
+        .fire_unit(EventKind::Click)
+        .expect("the toggle carries a click handler");
+    assert!(matches!(msg, LauncherMsg::AllAppsToggled));
+    let _ = launcher_view::update(&mut model, msg);
+    assert_eq!(model.mode(), launcher_view::Mode::AllApps);
+
+    // All apps, laid out: the A–Z list is the content column beside the rail,
+    // one letter header per alphabet bucket (F: Firefox, Fire Tools; M: Music),
+    // with the toggle gone.
+    let allapps = probe(Theme::Dark, model);
+    let rail = border_box_of(&allapps, "launcher_rail");
+    let az = border_box_of(&allapps, "launcher_allapps");
+    assert!(
+        rail.x + rail.width <= az.x + 1.0,
+        "the A–Z list is the content column beside the rail: rail {rail:?}, list {az:?}"
+    );
+    assert!(
+        border_box_of(&allapps, "launcher_back").width > 0.0,
+        "All apps lays out the Back control"
+    );
+    for letter in ['F', 'M'] {
+        assert!(
+            border_box_of(&allapps, &format!("launcher_letter_{letter}")).width > 0.0,
+            "the {letter} bucket header lays out"
+        );
+    }
+    assert!(
+        !has_id(&allapps, "launcher_all_toggle"),
+        "All apps does not render the toggle"
+    );
+}
+
+/// Acceptance (spec §2): the `All apps ›` and `‹ Back` controls are the mode
+/// transitions, and they round-trip. Driven through the rendered views'
+/// handlers and the real `update`, then laid out, so the restored Pinned menu
+/// is the full shape, not merely a `mode` write.
+#[test]
+fn the_rendered_back_control_restores_the_laid_out_pinned_shape() {
+    use icedtea_ui::view::EventKind;
+
+    let dir = app_dir();
+    let (mut model, _) = seeded_model(&dir);
+
+    let fire = |model: &mut LauncherModel, id: &str| {
+        let v = launcher_view::view(model);
+        view_by_id(&v, id)
+            .unwrap_or_else(|| panic!("#{id} is in the view"))
+            .handlers
+            .fire_unit(EventKind::Click)
+            .unwrap_or_else(|| panic!("#{id} carries a click handler"))
+    };
+
+    let msg = fire(&mut model, "launcher_all_toggle");
+    let _ = launcher_view::update(&mut model, msg);
+    assert_eq!(model.mode(), launcher_view::Mode::AllApps);
+    let msg = fire(&mut model, "launcher_back");
+    assert!(matches!(msg, LauncherMsg::BackToPinned));
+    let _ = launcher_view::update(&mut model, msg);
+    assert_eq!(model.mode(), launcher_view::Mode::Pinned);
+
+    let pinned = probe(Theme::Dark, model);
+    let rail = border_box_of(&pinned, "launcher_rail");
+    let content = border_box_of(&pinned, "launcher_content");
+    assert!(
+        rail.x + rail.width <= content.x + 1.0,
+        "the restored Pinned menu is still rail-beside-content: rail {rail:?}, content {content:?}"
+    );
+    assert!(
+        border_box_of(&pinned, "launcher_all_toggle").width > 0.0,
+        "the restored Pinned menu offers the toggle again"
+    );
+    assert!(
+        !has_id(&pinned, "launcher_allapps"),
+        "the A–Z list is gone after Back"
     );
 }
