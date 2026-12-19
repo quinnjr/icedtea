@@ -69,10 +69,12 @@ impl Drop for SettingsProc {
 /// The directory cargo put this test binary in, which is also where it put
 /// `icedtea-settings`.
 fn target_profile_dir() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop(); // deps/
-    path.pop(); // debug/ or release/
-    path
+    // Cargo's own answer: where a test executable sits relative to the
+    // binaries is cargo's business and has changed between releases.
+    std::path::Path::new(env!("CARGO_BIN_EXE_icedtea-settings"))
+        .parent()
+        .expect("a built binary has a parent directory")
+        .to_path_buf()
 }
 
 /// Spawn the real settings binary on `comp`'s socket, with a private config db

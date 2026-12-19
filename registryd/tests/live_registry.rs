@@ -29,10 +29,12 @@ impl Drop for ChildGuard {
 }
 
 fn target_profile_dir() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path
+    // Cargo's own answer: where a test executable sits relative to the
+    // binaries is cargo's business and has changed between releases.
+    std::path::Path::new(env!("CARGO_BIN_EXE_icedtea-registryd"))
+        .parent()
+        .expect("a built binary has a parent directory")
+        .to_path_buf()
 }
 
 fn daemon_binary() -> PathBuf {

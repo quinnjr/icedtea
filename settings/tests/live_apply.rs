@@ -64,10 +64,12 @@ impl Drop for ChildGuard {
 /// every workspace binary -- so `icedtea-compositor` sits right next to it
 /// regardless of any `CARGO_TARGET_DIR` override.
 fn target_profile_dir() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop(); // deps/
-    path.pop(); // debug/ or release/
-    path
+    // Cargo's own answer: where a test executable sits relative to the
+    // binaries is cargo's business and has changed between releases.
+    std::path::Path::new(env!("CARGO_BIN_EXE_icedtea-settings"))
+        .parent()
+        .expect("a built binary has a parent directory")
+        .to_path_buf()
 }
 
 /// Path to the `icedtea-compositor` binary, building it first if this
