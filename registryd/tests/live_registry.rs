@@ -164,15 +164,20 @@ fn live_set_get_watch_and_spec() {
     registry
         .set("/apps/icedtea-registry-test/other", &Value::Uint(1))
         .expect("set to trigger watch");
-    let (changes, _seq) = rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("a Changed signal for the watched prefix");
-    assert!(
-        changes
+    // The signal for an earlier write may still be in flight when the watch
+    // lands, so wait for this path's, not for the first to arrive.
+    let deadline = Instant::now() + SIGNAL_TIMEOUT;
+    loop {
+        let (changes, _seq) = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("a Changed signal naming the changed path");
+        if changes
             .iter()
-            .any(|(path, present)| path == "/apps/icedtea-registry-test/other" && *present),
-        "the signal names the changed path: {changes:?}"
-    );
+            .any(|(path, present)| path == "/apps/icedtea-registry-test/other" && *present)
+        {
+            break;
+        }
+    }
 
     // Clean up the test's own keys.
     let _ = registry.reset("/apps/icedtea-registry-test");
