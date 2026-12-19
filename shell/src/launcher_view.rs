@@ -20,10 +20,9 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use icedtea_ui::layout::Rect;
+use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
     ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
     scrolled_window, search_entry,
@@ -362,68 +361,22 @@ pub struct LauncherModel {
     /// power action, Escape); `run_surface` points it at the config DB,
     /// so a reopened menu still shows the pins and recency. `None` (unit
     /// tests) means no write-back.
-    pub on_persist: Option<Rc<dyn Fn(icedtea_config::LauncherConfig)>>,
+    pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
 }
 
-/// Consecutive launcher write-back failures, sticky across closes: the
-/// final fallback only warns and drops, so the streak rides along in the
-/// message instead of vanishing with the dismissed menu.
-static WRITE_BACK_FAILURES: AtomicU32 = AtomicU32::new(0);
-
-/// True when a write-back failure message looks like lock/busy contention
-/// (another writer holds the config DB) rather than corruption or I/O:
-/// only contention is worth a retry with backoff.
-fn is_lock_busy(message: &str) -> bool {
-    message.contains("Cannot acquire lock") || message.contains("still in progress")
-}
-
-/// Persist one launcher snapshot through the scoped
-/// [`icedtea_config::Config::save_launcher`] (launcher table only — never
-/// a full [`icedtea_config::Config::save`], which would clobber a
-/// concurrent settings-app edit with this process's stale in-memory
-/// copy). Reads the current file first so the other sections survive;
-/// every failure comes back as `Err`, never a panic.
+/// Persist one launcher snapshot through the registry's scoped launcher save.
 ///
-/// A lock/busy failure (the settings app or compositor holds the DB)
-/// retries with a short backoff before giving up; the streak of
-/// consecutive failures rides in the returned message, and the caller
-/// keeps warn-and-drop as the final fallback.
+/// The old lock/busy retry is gone by construction: the daemon is the sole
+/// writer, so a second writer cannot hold the file. The only failure left is
+/// the registry being unreachable, which the caller warn-and-drops.
 pub fn persist_launcher_config(
-    db_path: &std::path::Path,
-    launcher: &icedtea_config::LauncherConfig,
+    registry: &icedtea_registry::Registry,
+    launcher: &icedtea_registry_schema::LauncherConfig,
 ) -> Result<(), String> {
-    const ATTEMPTS: u32 = 3;
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        match persist_launcher_config_once(db_path, launcher) {
-            Ok(()) => {
-                WRITE_BACK_FAILURES.store(0, Ordering::Relaxed);
-                return Ok(());
-            }
-            Err(err) if attempt < ATTEMPTS && is_lock_busy(&err) => {
-                std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
-            }
-            Err(err) => {
-                let streak = WRITE_BACK_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-                return Err(format!("{err} (write-back failure #{streak})"));
-            }
-        }
-    }
-}
-
-/// One write-back attempt: what [`persist_launcher_config`] retries.
-fn persist_launcher_config_once(
-    db_path: &std::path::Path,
-    launcher: &icedtea_config::LauncherConfig,
-) -> Result<(), String> {
-    let mut full = icedtea_config::load_or_default(db_path);
-    full.launcher = launcher.clone();
-    let db = icedtea_config::open(db_path)
-        .map_err(|err| format!("launcher write-back: cannot open config db: {err}"))?;
-    full.save_launcher(&db)
-        .map_err(|err| format!("launcher write-back: cannot save: {err}"))?;
-    Ok(())
+    launcher
+        .save(registry)
+        .map(|_| ())
+        .map_err(|err| format!("launcher write-back: {err}"))
 }
 
 /// The one real power invocation: `program` + `args` is exactly
@@ -591,7 +544,7 @@ impl LauncherModel {
     /// Seed the pin/tile/recency stores from the persisted config (read
     /// path; the write-back is [`LauncherModel::close`] → `on_persist` →
     /// [`persist_launcher_config`], wired in `run_surface`).
-    pub fn seed(&mut self, config: &icedtea_config::LauncherConfig) {
+    pub fn seed(&mut self, config: &icedtea_registry_schema::LauncherConfig) {
         for id in &config.pinned {
             self.pins.pin(id);
         }
@@ -945,14 +898,14 @@ impl LauncherModel {
     /// The pin/tile/recency stores as one persistable config section: what
     /// [`LauncherModel::close`] hands to `on_persist`, and what
     /// [`LauncherModel::seed`] reads back on the next open.
-    pub fn snapshot(&self) -> icedtea_config::LauncherConfig {
-        icedtea_config::LauncherConfig {
+    pub fn snapshot(&self) -> icedtea_registry_schema::LauncherConfig {
+        icedtea_registry_schema::LauncherConfig {
             pinned: self.pins.pinned().to_vec(),
             tile_groups: self
                 .tiles
                 .groups()
                 .iter()
-                .map(|group| icedtea_config::TileGroup {
+                .map(|group| icedtea_registry_schema::TileGroup {
                     name: group.name.clone(),
                     ids: group.ids.clone(),
                     size: group.size,
@@ -1574,12 +1527,20 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     }
     box_(Orientation::Vertical, children)
         .id("launcher")
+        // The panel is its whole surface, whatever the mode has to show.
+        .halign(Align::Fill)
+        .vexpand(true)
         .on_key(move |ev: &KeyEvent| root_key(ev, menu_open))
 }
 
 /// The search box across the width, with the user chip at its trailing edge.
 fn top_strip(m: &LauncherModel) -> View<LauncherMsg> {
-    box_(Orientation::Horizontal, [search_box(m), user_chip()]).id("launcher_top")
+    box_(
+        Orientation::Horizontal,
+        [search_box(m).hexpand(true), user_chip()],
+    )
+    .id("launcher_top")
+    .halign(Align::Fill)
 }
 
 /// A display-only chip: the user's initial and login name (spec §1). The
@@ -1606,7 +1567,10 @@ fn user_chip() -> View<LauncherMsg> {
 
 /// The middle: the left icon rail beside the content for the current mode.
 fn body(m: &LauncherModel) -> View<LauncherMsg> {
-    box_(Orientation::Horizontal, [left_rail(m), content(m)]).id("launcher_body")
+    box_(Orientation::Horizontal, [left_rail(m), content(m)])
+        .id("launcher_body")
+        .halign(Align::Fill)
+        .vexpand(true)
 }
 
 /// The IME-capable search box (M6.1 Spec 2, the same `SearchEntry` the
@@ -1661,8 +1625,8 @@ fn pinned_content(
                 .on_click(LauncherMsg::AllAppsToggled),
         );
     }
-    let mut rows: Vec<View<LauncherMsg>> =
-        vec![box_(Orientation::Horizontal, header).id("launcher_pinned_header")];
+    let header = box_(Orientation::Horizontal, header).id("launcher_pinned_header");
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     if m.query.trim().is_empty() {
         for section in m.sections() {
             rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
@@ -1688,28 +1652,82 @@ fn pinned_content(
         )
         .id("launcher_content"),
     );
-    box_(Orientation::Vertical, rows).id("launcher_pinned")
+    // Every app is listed here too (and every match, in `Results`), so this
+    // scrolls for the same reason the A–Z list does.
+    let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
+    content_column(
+        header,
+        scrolling(
+            list,
+            "launcher_pinned_scroll",
+            m.selected.and_then(|index| results.get(index)),
+        ),
+    )
+    .id("launcher_pinned")
+}
+
+/// A content view: its header, fixed, over the list that scrolls under it.
+fn content_column(header: View<LauncherMsg>, list: View<LauncherMsg>) -> View<LauncherMsg> {
+    box_(Orientation::Vertical, [header, list])
+        .hexpand(true)
+        .valign(Align::Fill)
+}
+
+/// The node id of `id`'s row in the All pane, for every kind of result: apps
+/// by [`row_button`]'s `app_` prefix, the rest as [`result_button`] hashes
+/// them.
+fn result_node_id(kind: ProviderKind, id: &str) -> String {
+    match kind {
+        ProviderKind::App => format!("app_{id}"),
+        ProviderKind::Settings => format!("settings_{}", stable_key(id)),
+        ProviderKind::File => format!("file_{}", stable_key(id)),
+    }
+}
+
+/// `list` in a viewport filling the rest of its column, kept scrolled to the
+/// keyboard-selected result.
+///
+/// The lists are usually several pages long, so a selection that moved
+/// off-screen would look like nothing had happened.
+fn scrolling(
+    list: View<LauncherMsg>,
+    id: &str,
+    selected: Option<&SearchResult>,
+) -> View<LauncherMsg> {
+    let scroller = scrolled_window(list)
+        .id(id)
+        .hscrollbar_policy(Policy::Never)
+        .vscrollbar_policy(Policy::Automatic)
+        .halign(Align::Fill)
+        .vexpand(true);
+    match selected {
+        Some(result) => scroller.scroll_to(&result_node_id(result.kind, &result.id)),
+        None => scroller,
+    }
 }
 
 /// The A–Z list: the `‹ Back` control, then one letter header and its app
 /// rows per `alphabet()` bucket (letters ascending, `'#'` last).
+///
+/// The keyboard selection (letter jump, arrows) is highlighted here as in the
+/// other panes.
 fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
-    let mut rows: Vec<View<LauncherMsg>> = vec![
-        box_(
-            Orientation::Horizontal,
-            [button("\u{2039} Back")
-                .id("launcher_back")
-                .on_click(LauncherMsg::BackToPinned)],
-        )
-        .id("launcher_allapps_header"),
-    ];
+    let results = m.results();
+    let selected = m.selected.and_then(|index| results.get(index));
+    let header = box_(
+        Orientation::Horizontal,
+        [button("\u{2039} Back")
+            .id("launcher_back")
+            .on_click(LauncherMsg::BackToPinned)],
+    )
+    .id("launcher_allapps_header");
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     rows.extend(m.alphabet().into_iter().flat_map(|(letter, ids)| {
         let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
-        group.extend(
-            ids.iter()
-                .filter_map(|id| m.index.find(id))
-                .map(|entry| app_row(entry, RowKind::All, false, None)),
-        );
+        group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
+            let active = selected.is_some_and(|result| result.id == entry.id);
+            app_row(entry, RowKind::All, active, None)
+        }));
         group
     }));
     // Spec §2: the letter jump lives in the A–Z list. `AllAppsToggled` clears
@@ -1729,12 +1747,10 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
                 _ => None,
             }
         });
-    // Spec §2: "a single scrollable A–Z list". The toolkit's scroll container
-    // supplies the viewport and bars; the letter headers and the letter-jump
-    // handler stay on the list inside it.
-    scrolled_window(list)
-        .id("launcher_allapps_scroll")
-        .vscrollbar_policy(Policy::Automatic)
+    // Spec §2: "a single scrollable A–Z list". The letter headers and the
+    // letter-jump handler stay on the list inside the viewport.
+    content_column(header, scrolling(list, "launcher_allapps_scroll", selected))
+        .id("launcher_allapps_view")
 }
 
 /// The left rail: Files and Settings at the top, Power pinned to the bottom
@@ -1750,18 +1766,20 @@ fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
         Orientation::Vertical,
         [
             box_(
-                Orientation::Horizontal,
+                Orientation::Vertical,
                 [
                     rail_action("files", "Files", LauncherMsg::OpenHome),
                     rail_action("settings", "Settings", LauncherMsg::OpenSettings),
                 ],
             )
-            .id("launcher_rail_actions"),
+            .id("launcher_rail_actions")
+            .halign(Align::Fill),
             rail_spacer(),
             rail_power(),
         ],
     )
     .id("launcher_rail")
+    .valign(Align::Fill)
 }
 
 /// A flexible gap that absorbs the rail's free vertical space, pushing the
@@ -1779,6 +1797,7 @@ fn rail_action(id: &str, name: &str, msg: LauncherMsg) -> View<LauncherMsg> {
     button(name)
         .id(&format!("launcher_rail_{id}"))
         .class("rail")
+        .halign(Align::Fill)
         .on_click(msg)
 }
 
@@ -2042,7 +2061,7 @@ fn result_button(
     let id = result.id.clone();
     let mut row = button(&result.title)
         .key(stable_key(&format!("{prefix}:{}", result.id)))
-        .id(&format!("{prefix}_{}", stable_key(&result.id)))
+        .id(&result_node_id(result.kind, &result.id))
         .on_click(LauncherMsg::ActivateResult {
             kind: result.kind,
             id,
@@ -2099,32 +2118,31 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     row
 }
 
-/// The rail's bottom row: lock / log out / suspend / restart / shut down.
+/// The rail's bottom block: lock / log out / suspend / restart / shut down,
+/// stacked so the rail stays a narrow column (spec §1) and the content keeps
+/// the panel's width.
 /// View-only: each button folds `LauncherMsg::Power`, which [`update`]
 /// routes through [`power_argv`] (the `icedtea-session` CLI via `power_run`,
 /// logout via the compositor quit path with a confirm press); every failure
 /// surfaces as `status`, never silently.
 fn rail_power() -> View<LauncherMsg> {
+    let action = |name: &str, id: &str, action: PowerAction| {
+        button(name)
+            .id(id)
+            .halign(Align::Fill)
+            .on_click(LauncherMsg::Power(action))
+    };
     box_(
-        Orientation::Horizontal,
+        Orientation::Vertical,
         [
-            button("Lock")
-                .id("power_lock")
-                .on_click(LauncherMsg::Power(PowerAction::Lock)),
-            button("Log out")
-                .id("power_logout")
-                .on_click(LauncherMsg::Power(PowerAction::Logout)),
-            button("Suspend")
-                .id("power_suspend")
-                .on_click(LauncherMsg::Power(PowerAction::Suspend)),
-            button("Restart")
-                .id("power_reboot")
-                .on_click(LauncherMsg::Power(PowerAction::Reboot)),
-            button("Shut down")
-                .id("power_off")
-                .on_click(LauncherMsg::Power(PowerAction::PowerOff)),
+            action("Lock", "power_lock", PowerAction::Lock),
+            action("Log out", "power_logout", PowerAction::Logout),
+            action("Suspend", "power_suspend", PowerAction::Suspend),
+            action("Restart", "power_reboot", PowerAction::Reboot),
+            action("Shut down", "power_off", PowerAction::PowerOff),
         ],
     )
+    .halign(Align::Fill)
     .id("launcher_power")
 }
 
@@ -2393,27 +2411,39 @@ fn run_surface(
         }
     };
     let mut model = LauncherModel::new(wm);
-    let db_path = icedtea_config::default_db_path();
-    model.seed(&icedtea_config::load_or_default(&db_path).launcher);
+    // The launcher's pins/tiles/recency live in the registry; an unreachable
+    // daemon degrades to the defaults and no write-back, never a panic.
+    let registry = icedtea_registry_schema::connect().ok();
+    let launcher_config = registry
+        .as_ref()
+        .map(|reg| icedtea_registry_schema::Config::load_or_default(reg).launcher)
+        .unwrap_or_default();
+    model.seed(&launcher_config);
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
     model.on_close = Some(notify.clone());
-    // Write-back for the next open: pin/unpin + recency mutations reach
-    // the launcher table on every close. Failures warn and drop — a dead
-    // or locked DB must degrade to "the menu never persists", never a
-    // panic on this foreign thread, and never the panel.
+    // Write-back for the next open: pin/unpin + recency mutations reach the
+    // launcher keys on every close. Failures warn and drop — an unreachable
+    // registry must degrade to "the menu never persists", never a panic on
+    // this foreign thread, and never the panel.
     let pins_tx = panel_tx.clone();
     model.on_persist = Some(Rc::new(move |launcher| {
-        if let Err(err) = persist_launcher_config(&db_path, &launcher) {
-            tracing::warn!(%err, "launcher write-back failed; reopen may show stale pins/recency");
+        if let Some(registry) = &registry
+            && let Err(err) = persist_launcher_config(registry, &launcher)
+        {
+            tracing::warn!(
+                %err,
+                "launcher write-back failed; reopen may show stale pins/recency"
+            );
         }
         // The bar's pinned prefix tracks the launcher live, not just at
         // login: report this close's pin list to the panel through the same
         // inbox `Msg::LauncherClosed` uses, so a pin/unpin made this session
-        // shows up in the bar without a restart. Sent even when the write-back
-        // failed — the session's pins are still what the bar should show. A
-        // dropped receiver means the panel is gone; ignore it, as `notify` does.
+        // shows up in the bar without a restart. Sent even when the registry
+        // is unreachable or the write-back failed — the session's pins are
+        // still what the bar should show. A dropped receiver means the panel
+        // is gone; ignore it, as `notify` does.
         let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
             launcher.taskbar_pinned.clone(),
         ));
@@ -3167,7 +3197,7 @@ mod tests {
     #[test]
     fn close_persists_pins_tiles_and_recency_for_reopen() {
         let (mut m, _) = seeded();
-        let saved: Rc<RefCell<Vec<icedtea_config::LauncherConfig>>> =
+        let saved: Rc<RefCell<Vec<icedtea_registry_schema::LauncherConfig>>> =
             Rc::new(RefCell::new(Vec::new()));
         let probe = saved.clone();
         m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
@@ -3256,9 +3286,9 @@ mod tests {
         let mut m = LauncherModel::new(wm);
         let mut recency = HashMap::new();
         recency.insert("music".to_string(), (3u64, 7u64));
-        m.seed(&icedtea_config::LauncherConfig {
+        m.seed(&icedtea_registry_schema::LauncherConfig {
             pinned: vec!["music".to_string()],
-            tile_groups: vec![icedtea_config::TileGroup {
+            tile_groups: vec![icedtea_registry_schema::TileGroup {
                 name: "Media".to_string(),
                 ids: vec!["music".to_string()],
                 size: 2,
@@ -3278,7 +3308,7 @@ mod tests {
     fn seed_loads_taskbar_pins_from_config() {
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm);
-        m.seed(&icedtea_config::LauncherConfig {
+        m.seed(&icedtea_registry_schema::LauncherConfig {
             pinned: Vec::new(),
             tile_groups: Vec::new(),
             recency: std::collections::HashMap::new(),
@@ -3293,7 +3323,7 @@ mod tests {
     #[test]
     fn close_persists_taskbar_pins_through_the_write_back() {
         let (mut m, _) = seeded();
-        let saved: Rc<RefCell<Vec<icedtea_config::LauncherConfig>>> =
+        let saved: Rc<RefCell<Vec<icedtea_registry_schema::LauncherConfig>>> =
             Rc::new(RefCell::new(Vec::new()));
         let probe = saved.clone();
         m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
@@ -3334,9 +3364,9 @@ mod tests {
         m.index = DesktopIndex::from_entries(vec![entry("music", "Music")]);
         // A 0 span in hand-editable redb: the seed clamps it to one unit,
         // so the tile still paints instead of collapsing to zero width.
-        m.seed(&icedtea_config::LauncherConfig {
+        m.seed(&icedtea_registry_schema::LauncherConfig {
             pinned: Vec::new(),
-            tile_groups: vec![icedtea_config::TileGroup {
+            tile_groups: vec![icedtea_registry_schema::TileGroup {
                 name: "Media".to_string(),
                 ids: vec!["music".to_string()],
                 size: 0,
@@ -4786,14 +4816,20 @@ mod tests {
     fn the_az_list_is_wrapped_in_a_scroll_container() {
         let (m, _) = seeded();
         let allapps = all_apps(&m);
+        let scroller =
+            by_id(&allapps, "launcher_allapps_scroll").expect("#launcher_allapps_scroll");
         assert_eq!(
-            allapps.kind,
+            scroller.kind,
             Kind::ScrolledWindow,
-            "the A–Z list's outer node must be a scroll container"
+            "the A–Z list must sit in a scroll container"
         );
         assert!(
-            by_id(&allapps, "launcher_allapps").is_some(),
+            by_id(scroller, "launcher_allapps").is_some(),
             "the list (letter headers, letter-jump key map) stays inside the scroller"
+        );
+        assert!(
+            by_id(scroller, "launcher_back").is_none(),
+            "the way back must not scroll out of reach"
         );
     }
 

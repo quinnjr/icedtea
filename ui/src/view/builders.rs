@@ -508,6 +508,9 @@ pub trait ScrolledWindowExt<Msg>: Sized {
     /// `GtkScrolledWindow:overlay-scrolling`.
     #[must_use]
     fn overlay_scrolling(self, v: impl Into<Prop>) -> Self;
+    /// Bring the descendant with this id into view when the id changes.
+    #[must_use]
+    fn scroll_to(self, id: &str) -> Self;
 }
 
 impl<Msg: Clone + 'static> ScrolledWindowExt<Msg> for View<Msg> {
@@ -543,6 +546,9 @@ impl<Msg: Clone + 'static> ScrolledWindowExt<Msg> for View<Msg> {
     }
     fn overlay_scrolling(self, v: impl Into<Prop>) -> Self {
         self.prop(PropName::OverlayScrolling, v)
+    }
+    fn scroll_to(self, id: &str) -> Self {
+        self.prop(PropName::ScrollTo, id)
     }
 }
 

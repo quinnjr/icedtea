@@ -270,6 +270,9 @@ pub enum PropName {
     /// `text/plain`, or a `Prop::Str` comma-separated MIME list.
     /// Presence makes the node a drop target.
     DropAccept,
+    /// `Prop::Str`: the id of the descendant a `ScrolledWindow` should bring
+    /// into view. Acts once per change, so the user can scroll away again.
+    ScrollTo,
 }
 
 impl PropName {
@@ -486,6 +489,13 @@ impl PropName {
     pub fn all_m6() -> &'static [PropName] {
         use PropName::*;
         &[DragSource, DropAccept]
+    }
+
+    /// Every `PropName` added for scroll viewports, in declaration order.
+    #[must_use]
+    pub fn all_scroll() -> &'static [PropName] {
+        use PropName::*;
+        &[ScrollTo]
     }
 }
 
@@ -1879,6 +1889,7 @@ mod tests {
             PropName::all_m6(),
             &[PropName::DragSource, PropName::DropAccept]
         );
+        assert_eq!(PropName::all_scroll(), &[PropName::ScrollTo]);
         assert_eq!(PropName::ALL.len(), 97);
     }
 

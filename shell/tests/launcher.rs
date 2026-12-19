@@ -24,6 +24,8 @@ use icedtea_ui::icons::IconTheme;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, Probe};
 use icedtea_ui::view::{App, ScriptStep};
+use icedtea_ui::window::InputEvent;
+use icedtea_ui::window::pointer::{BTN_LEFT, Scroll, ScrollSource};
 use support::TempDir;
 
 /// A recording [`CompositorCommands`]. Single-threaded (`RefCell`, not
@@ -78,9 +80,9 @@ fn seeded_model(dir: &TempDir) -> (LauncherModel, Rc<MockWm>) {
     let mut model = LauncherModel::new(wm.clone());
     model.dirs = vec![dir.path().to_path_buf()];
     // Seed through the real config path: one pin, one size-2 tile group.
-    model.seed(&icedtea_config::LauncherConfig {
+    model.seed(&icedtea_registry_schema::LauncherConfig {
         pinned: vec!["firefox".to_string()],
-        tile_groups: vec![icedtea_config::TileGroup {
+        tile_groups: vec![icedtea_registry_schema::TileGroup {
             name: "Web".to_string(),
             ids: vec!["firefox".to_string()],
             size: 2,
@@ -90,6 +92,17 @@ fn seeded_model(dir: &TempDir) -> (LauncherModel, Rc<MockWm>) {
     });
     model.open();
     (model, wm)
+}
+
+/// A direct (no-bus) registry over a temp store — what keeps these tests
+/// hermetic now that the launcher persists through `org.icedtea.Registry`.
+fn direct_registry(dir: &TempDir) -> icedtea_registry::Registry {
+    let store = icedtea_registry::Store::open(
+        &dir.path().join("registry.redb"),
+        icedtea_registry_schema::schema(),
+    )
+    .expect("open the test store");
+    icedtea_registry::Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
 }
 
 /// Lay the launcher out offscreen under `theme`, exactly as the running
@@ -420,7 +433,7 @@ fn pin_and_recency_survive_close_and_reopen() {
 
     let dir = app_dir();
     let db_dir = TempDir::new("launcher-persist");
-    let db_path = db_dir.path().join("cfg.redb");
+    let registry = direct_registry(&db_dir);
 
     // Session 1: pin first (no close yet), then launch — the successful
     // launch closes the menu, and the close writes pins + recency back.
@@ -432,9 +445,9 @@ fn pin_and_recency_survive_close_and_reopen() {
         let mut model = LauncherModel::new(wm);
         model.dirs = vec![dir.path().to_path_buf()];
         model.open();
-        let path = db_path.clone();
+        let reg = registry.clone();
         model.on_persist = Some(Rc::new(move |cfg| {
-            persist_launcher_config(&path, &cfg).expect("test write-back")
+            persist_launcher_config(&reg, &cfg).expect("test write-back")
         }));
         let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("music".into()));
         let _ = launcher_view::update(
@@ -446,7 +459,7 @@ fn pin_and_recency_survive_close_and_reopen() {
         );
     }
 
-    let stored = icedtea_config::load_or_default(&db_path).launcher;
+    let stored = icedtea_registry_schema::Config::load_or_default(&registry).launcher;
     assert!(
         stored.pinned.contains(&"music".to_string()),
         "the pin survived the close: {:?}",
@@ -481,7 +494,7 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
 
     let dir = app_dir();
     let db_dir = TempDir::new("launcher-reorder");
-    let db_path = db_dir.path().join("cfg.redb");
+    let registry = direct_registry(&db_dir);
 
     // Session 1: reorder, then close to write the stores back.
     {
@@ -491,9 +504,9 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
         });
         let mut model = LauncherModel::new(wm);
         model.dirs = vec![dir.path().to_path_buf()];
-        model.seed(&icedtea_config::LauncherConfig {
+        model.seed(&icedtea_registry_schema::LauncherConfig {
             pinned: Vec::new(),
-            tile_groups: vec![icedtea_config::TileGroup {
+            tile_groups: vec![icedtea_registry_schema::TileGroup {
                 name: "Web".to_string(),
                 ids: vec![
                     "firefox".to_string(),
@@ -506,9 +519,9 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
             taskbar_pinned: Vec::new(),
         });
         model.open();
-        let path = db_path.clone();
+        let reg = registry.clone();
         model.on_persist = Some(Rc::new(move |cfg| {
-            persist_launcher_config(&path, &cfg).expect("test write-back")
+            persist_launcher_config(&reg, &cfg).expect("test write-back")
         }));
         let _ = launcher_view::update(
             &mut model,
@@ -520,7 +533,7 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
         let _ = launcher_view::update(&mut model, LauncherMsg::Close);
     }
 
-    let stored = icedtea_config::load_or_default(&db_path).launcher;
+    let stored = icedtea_registry_schema::Config::load_or_default(&registry).launcher;
     let web = stored
         .tile_groups
         .iter()
@@ -593,7 +606,7 @@ fn open_type_launch_reaches_the_compositor_and_records_recency() {
 
     let dir = app_dir();
     let db_dir = TempDir::new("launcher-launch-e2e");
-    let db_path = db_dir.path().join("cfg.redb");
+    let registry = direct_registry(&db_dir);
 
     let wm = Rc::new(MockWm {
         spawns: RefCell::new(Vec::new()),
@@ -602,9 +615,9 @@ fn open_type_launch_reaches_the_compositor_and_records_recency() {
     let mut model = LauncherModel::new(wm.clone());
     model.dirs = vec![dir.path().to_path_buf()];
     model.open();
-    let path = db_path.clone();
+    let reg = registry.clone();
     model.on_persist = Some(Rc::new(move |cfg| {
-        persist_launcher_config(&path, &cfg).expect("test write-back")
+        persist_launcher_config(&reg, &cfg).expect("test write-back")
     }));
 
     let clock = Rc::new(ManualClock::new());
@@ -649,7 +662,7 @@ fn open_type_launch_reaches_the_compositor_and_records_recency() {
         "typing 'mus' then Enter launches Music"
     );
     // The success closed the menu, and the close persisted the recency.
-    let stored = icedtea_config::load_or_default(&db_path).launcher;
+    let stored = icedtea_registry_schema::Config::load_or_default(&registry).launcher;
     assert_eq!(
         stored.recency.get("music").map(|(count, _)| *count),
         Some(1),
@@ -1128,4 +1141,174 @@ fn the_rendered_back_control_restores_the_laid_out_pinned_shape() {
         !has_id(&pinned, "launcher_allapps"),
         "the A–Z list is gone after Back"
     );
+}
+
+/// A model in All-apps mode over enough apps for several pages.
+fn long_all_apps_model() -> (LauncherModel, Rc<MockWm>) {
+    let wm = Rc::new(MockWm {
+        spawns: RefCell::new(Vec::new()),
+        succeed: Cell::new(true),
+    });
+    let mut model = LauncherModel::new(wm.clone());
+    let dir = TempDir::new("launcher-long");
+    for letter in 'A'..='Z' {
+        for n in 0..2 {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{}{n}.desktop", letter.to_ascii_lowercase())),
+                format!("[Desktop Entry]\nType=Application\nName={letter} app {n}\nExec=true\n"),
+            )
+            .expect("write a desktop entry");
+        }
+    }
+    // `open` scans the directory; the model keeps the index, not the files.
+    model.dirs = vec![dir.path().to_path_buf()];
+    model.open();
+    let _ = launcher_view::update(&mut model, LauncherMsg::AllAppsToggled);
+    (model, wm)
+}
+
+/// Every list is longer than the panel, so it must scroll inside it: the
+/// panel keeps its size, and its chrome and the list's own header stay put.
+#[test]
+fn a_long_list_stays_inside_the_panel_in_every_mode() {
+    for (message, header, scroller, list) in [
+        (
+            LauncherMsg::BackToPinned,
+            "launcher_all_toggle",
+            "launcher_pinned_scroll",
+            "launcher_pinned_list",
+        ),
+        (
+            LauncherMsg::AllAppsToggled,
+            "launcher_back",
+            "launcher_allapps_scroll",
+            "launcher_allapps",
+        ),
+        (
+            LauncherMsg::SearchChanged("app".to_string()),
+            "launcher_pinned_header",
+            "launcher_pinned_scroll",
+            "launcher_pinned_list",
+        ),
+    ] {
+        let (mut model, _) = long_all_apps_model();
+        let _ = launcher_view::update(&mut model, message.clone());
+        let probe = probe(Theme::Dark, model);
+        let panel = border_box_of(&probe, "launcher");
+        assert_eq!(
+            (panel.width, panel.height),
+            (LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32),
+            "{message:?}: the panel is not its whole surface"
+        );
+        let view = border_box_of(&probe, scroller);
+        let content = border_box_of(&probe, list);
+        assert!(
+            view.height > 400.0 && view.width > 400.0,
+            "{message:?}: the list should fill what the chrome leaves: {view:?}"
+        );
+        assert!(
+            content.height > 2.0 * view.height,
+            "{message:?}: {content:?}"
+        );
+        for id in [
+            "launcher_top",
+            "launcher_search",
+            "launcher_rail",
+            "launcher_power",
+            header,
+            scroller,
+        ] {
+            let rect = border_box_of(&probe, id);
+            assert!(
+                rect.x >= panel.x
+                    && rect.y >= panel.y
+                    && rect.right() <= panel.right()
+                    && rect.bottom() <= panel.bottom(),
+                "{message:?}: #{id} left the panel: {rect:?}"
+            );
+        }
+    }
+}
+
+/// Spec §1: the search box is stretched across the width and the rail is a
+/// narrow column, so the content gets the panel.
+#[test]
+fn the_search_box_and_content_get_the_width_not_the_rail() {
+    let dir = app_dir();
+    let probe = probe(Theme::Dark, seeded_model(&dir).0);
+    let panel = LAUNCHER_SIZE.0 as f32;
+    assert!(border_box_of(&probe, "launcher_search").width > panel / 2.0);
+    assert!(border_box_of(&probe, "launcher_rail").width < panel / 4.0);
+    let tiles = border_box_of(&probe, "launcher_tiles");
+    assert!(
+        tiles.right() <= panel,
+        "the tiles run off the panel: {tiles:?}"
+    );
+}
+
+/// The wheel reaches the last app, and clicking it launches it.
+#[test]
+fn the_last_app_is_reachable_with_the_wheel() {
+    let (model, wm) = long_all_apps_model();
+    let rect = border_box_of(
+        &probe(Theme::Dark, long_all_apps_model().0),
+        "launcher_allapps_scroll",
+    );
+    // Input, not pixels: a bare sheet paints in a fraction of the theme's time.
+    let sheet = icedtea_ui::css::cascade::CompiledSheet::compile("button { min-height: 30px; }");
+    let (x, y) = (
+        f64::from(rect.x + rect.width / 2.0),
+        f64::from(rect.bottom() - 10.0),
+    );
+    let button = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 1,
+            time_ms: 0,
+        })
+    };
+    App::new(model, launcher_view::update, launcher_view::view)
+        .with_sheet(sheet)
+        .with_fonts(FontDatabase::new())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+        .run_offscreen(
+            LAUNCHER_SIZE,
+            Rc::new(ManualClock::new()),
+            vec![
+                // One layout first: there is nothing to point at before it.
+                ScriptStep::Capture,
+                ScriptStep::Event(InputEvent::pointer_enter(x, y, 1)),
+                ScriptStep::Event(InputEvent::Scroll(Scroll {
+                    dx: 0.0,
+                    dy: 100_000.0,
+                    source: ScrollSource::Wheel,
+                    stop: false,
+                    time_ms: 0,
+                })),
+                // The button lands on what the last frame showed.
+                ScriptStep::Capture,
+                button(true),
+                button(false),
+            ],
+        )
+        .expect("the launcher runs offscreen");
+    assert_eq!(*wm.spawns.borrow(), vec!["z1".to_string()]);
+}
+
+/// A letter jump highlights its row and scrolls it into view.
+#[test]
+fn a_letter_jump_shows_the_row_it_selected() {
+    let (mut model, _) = long_all_apps_model();
+    let _ = launcher_view::update(&mut model, LauncherMsg::LetterJump('t'));
+    let probe = probe(Theme::Dark, model);
+    let view = border_box_of(&probe, "launcher_allapps_scroll");
+    let row = border_box_of(&probe, "app_t0");
+    assert!(
+        row.y >= view.y && row.bottom() <= view.bottom(),
+        "the selected row {row:?} is outside the list {view:?}"
+    );
+    let classes = node_by_id(&probe, "app_t0").classes();
+    assert!(classes.iter().any(|c| c.as_str() == "active"));
 }

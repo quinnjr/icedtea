@@ -183,7 +183,7 @@ impl ScrollbarC {
     }
 
     /// The value a pointer at `local` (trough space) selects.
-    fn value_for(&self, local: (f32, f32), trough: Rect, grab: f32) -> f64 {
+    pub(crate) fn value_for(&self, local: (f32, f32), trough: Rect, grab: f32) -> f64 {
         let (pos, span) = match self.orientation {
             Orientation::Horizontal => (local.0 - grab, trough.width),
             Orientation::Vertical => (local.1 - grab, trough.height),

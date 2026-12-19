@@ -99,7 +99,7 @@ pub fn spec_for(position: BarPosition) -> SurfaceSpec {
 /// Left+Right+Top, `"bottom"` anchors Left+Right+Bottom. The settings UI
 /// restricts the value to that domain, but the contract type is a plain
 /// `String`: anything unrecognized warns and falls back to `"bottom"`, the
-/// config default (`config/src/defaults.rs`), so a hand-edited value can
+/// config default (`registry-schema/src/lib.rs`), so a hand-edited value can
 /// never produce an unanchored (floating) surface.
 ///
 /// Public and in the library (P5 Task 12) so the integration harness drives

@@ -99,10 +99,15 @@ fn clock_tick(tx: InboxSender<Msg>) -> std::thread::JoinHandle<()> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // B1 Task 3: the anchored edge follows `Appearance.bar_position`.
-    // `load_or_default` never fails (missing/corrupt/locked DB -> defaults),
-    // so the bar always opens; a store the settings app currently holds
-    // locked reads back as defaults until the next restart.
-    let config = icedtea_config::load_or_default(&icedtea_config::default_db_path());
+    // An unreachable registry or a missing value reads as the default, so the
+    // bar always opens.
+    let config = match icedtea_registry_schema::connect() {
+        Ok(registry) => icedtea_registry_schema::Config::load_or_default(&registry),
+        Err(err) => {
+            tracing::warn!(%err, "registry unavailable; using the default configuration");
+            icedtea_registry_schema::default_config()
+        }
+    };
     let bar_position = config.appearance.bar_position.clone();
     // Parse once at the config boundary: warn here on unrecognized values
     // (panel::spec would warn again on its own &str path, which is why the

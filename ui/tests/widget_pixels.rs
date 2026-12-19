@@ -997,9 +997,11 @@ fn clicking_into_a_masked_entry_places_the_caret_in_the_buffer_not_the_mask() {
         },
         (200, 40),
         vec![
-            // The centre of a bare, intrinsically-sized entry centred in this
-            // window: between bullets, so the caret lands mid-mask.
-            ScriptStep::Event(InputEvent::pointer_enter(100.0, 20.0, 1)),
+            // Just right of the centre of a bare, intrinsically-sized entry
+            // centred in this window: the right half of the middle bullet, so
+            // the nearest caret stop is the one after it. Dead centre is
+            // equally far from both, and which wins depends on the font.
+            ScriptStep::Event(InputEvent::pointer_enter(102.0, 20.0, 1)),
             ScriptStep::Event(InputEvent::PointerButton {
                 button: BTN_LEFT,
                 pressed: true,
@@ -2728,4 +2730,51 @@ fn a_homogeneous_box_gives_every_child_the_same_main_axis_extent() {
         !region_inked(&frames, 0, 160, 200, 0, 3),
         "homogeneous expansion must not stretch the cross axis"
     );
+}
+
+/// A raw release handler on a button fires wherever on the button the click
+/// lands, its child labels included.
+///
+/// Mutation check: let `ButtonC::on_event` act in `Phase::Capture` and the
+/// click on the label reports nothing.
+#[test]
+fn a_buttons_release_handler_fires_for_a_click_on_its_label() {
+    use std::cell::RefCell;
+
+    use icedtea_ui::layout::Align;
+    use icedtea_ui::view::builders::{button_from, label};
+    use icedtea_ui::window::pointer::BTN_LEFT;
+
+    for x in [5.0, 100.0] {
+        let seen: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let press = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let _ = run(
+            seen.clone(),
+            |seen: &mut Rc<RefCell<Vec<u32>>>, button: u32| {
+                seen.borrow_mut().push(button);
+                Cmd::None
+            },
+            |_: &Rc<RefCell<Vec<u32>>>| {
+                button_from(label("a wide enough name"))
+                    .halign(Align::Fill)
+                    .vexpand(true)
+                    .on_pointer_up_with_button(|_, _, button| button)
+            },
+            (200, 40),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(x, 20.0, 1)),
+                press(true),
+                press(false),
+                ScriptStep::Capture,
+            ],
+        );
+        assert_eq!(*seen.borrow(), vec![BTN_LEFT], "clicked at x={x}");
+    }
 }

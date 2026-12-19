@@ -153,6 +153,8 @@
    pane needs no bespoke class. */
 #launcher button.active {
     font-weight: bold;
+    background-color: #3a5a8a;
+    background-image: none;
 }
 
 /* B1 Task 6: the right-click context menu, a popup surface

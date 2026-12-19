@@ -14,30 +14,38 @@
 //! `undershoot` (GTK's brief "tried to scroll past the edge with no elastic
 //! pull" flash) is not driven by anything this task exercises -- it is
 //! always absent, which the fixture's optional bracket already allows.
+//!
+//! The geometry is the layout tree's: this controller records a
+//! [`Viewport`] (offset, size policy, content bounds) for its node, the tree
+//! lays the child out at its own size behind it, and
+//! [`LayoutTree::viewport_extent`] reports back how much there is to scroll.
 
 use std::time::Duration;
 
 use crate::css::node::Node;
-use crate::layout::{BoxDirection, Container};
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree, Rect, Viewport};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::scrollbar::ScrollbarC;
 use crate::widgets::types::Policy;
-use crate::widgets::{Universal, prop_bool, prop_u16};
-use crate::window::pointer::{Kinetic, Scroll, ScrollSource};
+use crate::widgets::{Orientation, Universal, local_rect, prop_bool, prop_u16};
+use crate::window::focus::FocusCause;
+use crate::window::pointer::{BTN_LEFT, Kinetic, Scroll, ScrollSource};
 
 /// How far past the end a drag may pull, in px, before it stops moving.
 const MAX_OVERSHOOT: f32 = 64.0;
 /// Spring-back time from a full overshoot.
 const SPRING: Duration = Duration::from_millis(200);
 
+/// Width of a classic (non-overlay) bar, px: the cross axis
+/// [`ScrollbarC`]'s own `measure` resolves Adwaita's slider rules to.
+const CLASSIC_BAR: f32 = 14.0;
+/// Space left beyond a child that focus or `scroll_to` brings into view, px.
+const REVEAL_MARGIN: f32 = 4.0;
+
 /// Content-size hints GTK derives layout from (`GtkScrolledWindow`'s
-/// `min/max-content-{width,height}` and `propagate-natural-{width,height}`).
-///
-/// Nothing in this crate's layout tree yet accepts a content-size override
-/// from outside the CSS cascade (`ui/src/layout.rs`'s own min/max sizing is
-/// P6-off-limits except Task 1's additions, and this task adds none), so
-/// these are recorded for a future part to consume rather than applied.
+/// `min/max-content-{width,height}` and `propagate-natural-{width,height}`),
+/// handed to the layout tree through [`Viewport`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ContentBounds {
     min_width: Option<f32>,
@@ -72,9 +80,14 @@ pub struct ScrolledWindowC {
     overlay: bool,
     /// `GtkScrolledWindow:kinetic-scrolling`.
     kinetic_enabled: bool,
-    /// Content-size hints; recorded, not yet wired to layout (see
-    /// [`ContentBounds`]).
+    /// Content-size hints (see [`ContentBounds`]).
     content: ContentBounds,
+    /// The bar being dragged: `(vertical, grab offset within the slider)`.
+    drag: Option<(bool, f32)>,
+    /// The `scroll_to` id not yet brought into view.
+    reveal: Option<std::rc::Rc<str>>,
+    /// A frame is owed: the offset or extent moved after the last layout.
+    dirty: bool,
     /// This controller's own root node.
     root: Node,
     /// The `scrollbar.horizontal`/`scrollbar.vertical` nodes themselves --
@@ -125,6 +138,11 @@ impl ScrolledWindowC {
         let over = (
             (wanted.0 - clamped.0).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT),
             (wanted.1 - clamped.1).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT),
+        );
+        // An axis with nothing to scroll has no end to pull past.
+        let over = (
+            if max_x > 0.0 { over.0 } else { 0.0 },
+            if max_y > 0.0 { over.1 } else { 0.0 },
         );
         self.offset = clamped;
         self.overshoot = over;
@@ -185,8 +203,235 @@ impl ScrolledWindowC {
             .map_or((false, false), |c| c.visible_bars())
     }
 
-    /// Create or remove the `scrollbar`/`junction` chrome nodes and keep
-    /// their overlay class in step with `self.overlay`.
+    /// Record this frame's scroll state for the layout tree.
+    fn publish_viewport(&self) {
+        let propagate = |policy: Policy, natural: bool| policy == Policy::Never || natural;
+        let (hbar, vbar) = if self.overlay {
+            (false, false)
+        } else {
+            self.visible_bars()
+        };
+        let bar = |on: bool| if on { CLASSIC_BAR } else { 0.0 };
+        crate::widgets::set_viewport(
+            &self.root,
+            Viewport {
+                offset: self.offset,
+                propagate: (
+                    propagate(self.policy.0, self.content.propagate_natural_width),
+                    propagate(self.policy.1, self.content.propagate_natural_height),
+                ),
+                min_content: (
+                    self.content.min_width.unwrap_or(0.0),
+                    self.content.min_height.unwrap_or(0.0),
+                ),
+                max_content: (self.content.max_width, self.content.max_height),
+                reserved: (bar(vbar), bar(hbar)),
+            },
+        );
+    }
+
+    /// Take the extents the last layout computed, clamping the offset when
+    /// the content shrank under it.
+    fn adopt_extent(&mut self, tree: &LayoutTree) {
+        let Some(extent) = tree.viewport_extent(&self.root) else {
+            return;
+        };
+        if extent != self.extent {
+            self.extent = extent;
+            let (max_x, max_y) = self.max_offset();
+            self.offset = (
+                self.offset.0.clamp(0.0, max_x),
+                self.offset.1.clamp(0.0, max_y),
+            );
+            self.dirty = true;
+        }
+    }
+
+    /// Scroll just far enough that `node`, a descendant of the content, is
+    /// inside the viewport. Returns whether the node could be located.
+    fn reveal_node(&mut self, tree: &LayoutTree, node: &Node) -> bool {
+        let (Some(clip), Some(alloc)) = (tree.viewport_clip(&self.root), tree.allocation(node))
+        else {
+            return false;
+        };
+        let (max_x, max_y) = self.max_offset();
+        let axis = |offset: f32, max: f32, start: f32, size: f32, page_start: f32, page: f32| {
+            let lead = start - REVEAL_MARGIN - page_start;
+            let trail = (start + size + REVEAL_MARGIN) - (page_start + page);
+            // Something taller than the page shows its leading edge.
+            let delta = if lead < 0.0 || size + 2.0 * REVEAL_MARGIN > page {
+                lead
+            } else {
+                trail.max(0.0)
+            };
+            (offset + delta).clamp(0.0, max)
+        };
+        let target = alloc.border_box;
+        let wanted = (
+            axis(
+                self.offset.0,
+                max_x,
+                target.x,
+                target.width,
+                clip.x,
+                clip.width,
+            ),
+            axis(
+                self.offset.1,
+                max_y,
+                target.y,
+                target.height,
+                clip.y,
+                clip.height,
+            ),
+        );
+        if wanted != self.offset {
+            self.offset = wanted;
+            self.kinetic.cancel();
+            self.kinetic_active = false;
+            self.dirty = true;
+        }
+        true
+    }
+
+    /// The bar under `local`, with its trough in this node's own space.
+    fn bar_at(&self, tree: &LayoutTree, local: (f32, f32)) -> Option<(bool, Rect)> {
+        [(true, &self.vbar_node), (false, &self.hbar_node)]
+            .into_iter()
+            .find_map(|(vertical, node)| {
+                let rect = local_rect(tree, &self.root, node.as_ref()?)?;
+                let inside = local.0 >= rect.x
+                    && local.0 < rect.right()
+                    && local.1 >= rect.y
+                    && local.1 < rect.bottom();
+                inside.then_some((vertical, rect))
+            })
+    }
+
+    /// Move the dragged slider so the point it was grabbed at follows
+    /// `local`.
+    fn drag_to(&mut self, tree: &LayoutTree, local: (f32, f32)) {
+        let Some((vertical, grab)) = self.drag else {
+            return;
+        };
+        let (bar, node) = if vertical {
+            (&self.vbar, &self.vbar_node)
+        } else {
+            (&self.hbar, &self.hbar_node)
+        };
+        let (Some(bar), Some(node)) = (bar, node) else {
+            return;
+        };
+        let Some(trough) = local_rect(tree, &self.root, node) else {
+            return;
+        };
+        let value = bar.value_for((local.0 - trough.x, local.1 - trough.y), trough, grab) as f32;
+        let (max_x, max_y) = self.max_offset();
+        if vertical {
+            self.offset.1 = value.clamp(0.0, max_y);
+        } else {
+            self.offset.0 = value.clamp(0.0, max_x);
+        }
+        self.dirty = true;
+    }
+
+    /// Begin dragging whichever bar is under `local`.
+    fn press_bar(&mut self, tree: &LayoutTree, local: (f32, f32)) -> bool {
+        let Some((vertical, trough)) = self.bar_at(tree, local) else {
+            return false;
+        };
+        let (bar, orientation) = if vertical {
+            (&self.vbar, Orientation::Vertical)
+        } else {
+            (&self.hbar, Orientation::Horizontal)
+        };
+        let Some(bar) = bar else { return false };
+        let slider = bar.slider_rect(trough, orientation);
+        let (point, start, len) = if vertical {
+            (local.1, slider.y, slider.height)
+        } else {
+            (local.0, slider.x, slider.width)
+        };
+        // A press off the slider jumps it under the pointer, centred.
+        let grab = if point >= start && point <= start + len {
+            point - start
+        } else {
+            len / 2.0
+        };
+        self.kinetic.cancel();
+        self.kinetic_active = false;
+        self.drag = Some((vertical, grab));
+        self.sync_drag_class();
+        self.drag_to(tree, local);
+        true
+    }
+
+    fn sync_drag_class(&self) {
+        for (vertical, node) in [(true, &self.vbar_node), (false, &self.hbar_node)] {
+            let Some(node) = node else { continue };
+            if self.drag.is_some_and(|(dragged, _)| dragged == vertical) {
+                node.add_class("dragging");
+            } else {
+                node.remove_class("dragging");
+            }
+        }
+    }
+
+    /// Place each bar's slider over its trough for the current adjustment.
+    ///
+    /// The bars' `range > trough > slider` are real nodes, so the theme paints
+    /// them; only the slider's length and position come from here.
+    fn place_sliders(&self, tree: &LayoutTree) {
+        for (vertical, bar, node) in [
+            (true, &self.vbar, &self.vbar_node),
+            (false, &self.hbar, &self.hbar_node),
+        ] {
+            let (Some(bar), Some(node)) = (bar, node) else {
+                continue;
+            };
+            let (Some(trough), Some(slider)) =
+                (tree.allocation(node), tree.allocation(&bar.slider))
+            else {
+                continue;
+            };
+            let trough = trough.content_box;
+            let orientation = if vertical {
+                Orientation::Vertical
+            } else {
+                Orientation::Horizontal
+            };
+            let rect = bar.slider_rect(
+                Rect::new(0.0, 0.0, trough.width, trough.height),
+                orientation,
+            );
+            // A size request floors the content box; take the chrome off.
+            let chrome = |a: usize, b: usize| {
+                slider.border[a] + slider.border[b] + slider.padding[a] + slider.padding[b]
+            };
+            let (margin, request) = if vertical {
+                (
+                    [rect.y, 0.0, 0.0, 0.0],
+                    (0.0, (rect.height - chrome(0, 2)).max(0.0)),
+                )
+            } else {
+                (
+                    [0.0, 0.0, 0.0, rect.x],
+                    ((rect.width - chrome(1, 3)).max(0.0), 0.0),
+                )
+            };
+            crate::widgets::set_child_layout(
+                &bar.slider,
+                ChildLayout {
+                    halign: Align::Start,
+                    valign: Align::Start,
+                    margin,
+                    ..ChildLayout::default()
+                },
+            );
+            crate::widgets::set_size_request(&bar.slider, request.0, request.1);
+        }
+    }
+
     /// The chrome subnodes, in the sibling order GTK's own node block (this
     /// module's doc comment) and `fixtures/gtk4.22-node-trees/
     /// scrolled_window.txt` declare: overshoot, then the horizontal bar,
@@ -238,7 +483,10 @@ impl ScrolledWindowC {
         }
     }
 
+    /// Create or remove the `scrollbar`/`junction` chrome nodes and keep
+    /// their overlay class in step with `self.overlay`.
     fn sync_bars(&mut self) {
+        self.publish_viewport();
         let (want_h, want_v) = self.visible_bars();
         self.sync_one_bar(want_h, false);
         self.sync_one_bar(want_v, true);
@@ -272,7 +520,21 @@ impl ScrolledWindowC {
                     bar.add_class("overlay-indicator");
                 }
                 self.root.append_child(&bar);
-                *slot = Some(ScrollbarC::for_node(&bar, vertical));
+                let controller = ScrollbarC::for_node(&bar, vertical);
+                // Stretch the trough along the bar; `for_node`'s nodes ask for
+                // nothing and would collapse round the slider. Only the long
+                // axis: expanding zeroes the basis, and the bar's thickness
+                // comes from the slider's.
+                for node in [&controller.range, &controller.trough] {
+                    crate::widgets::set_child_layout(
+                        node,
+                        ChildLayout {
+                            hexpand: !vertical,
+                            ..ChildLayout::default()
+                        },
+                    );
+                }
+                *slot = Some(controller);
                 *node_slot = Some(bar);
             }
             (false, Some(bar)) => {
@@ -339,6 +601,13 @@ impl ScrolledWindowC {
             "top",
             "bottom",
         );
+        // The glow is as deep as the pull.
+        if let Some(node) = &self.overshoot_x_node {
+            crate::widgets::set_size_request(node, self.overshoot.0.abs(), 0.0);
+        }
+        if let Some(node) = &self.overshoot_y_node {
+            crate::widgets::set_size_request(node, 0.0, self.overshoot.1.abs());
+        }
         self.restack_chrome();
     }
 
@@ -403,6 +672,32 @@ impl ScrolledWindowC {
     }
 }
 
+impl ScrolledWindowC {
+    /// Bring the chrome and the recorded viewport up to date after the offset
+    /// may have moved from `before`, and report the move.
+    fn settle<Msg: Clone + 'static>(
+        &mut self,
+        before: (f32, f32),
+        cx: &EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        let bars = (self.hbar.is_some(), self.vbar.is_some());
+        self.sync_bars();
+        // A bar that just appeared needs a layout before its slider can be
+        // placed.
+        if bars != (self.hbar.is_some(), self.vbar.is_some()) {
+            self.dirty = true;
+        }
+        if self.offset == before {
+            return Vec::new();
+        }
+        self.dirty = true;
+        cx.handlers
+            .fire_float(EventKind::Scrolled, f64::from(self.offset.1))
+            .into_iter()
+            .collect()
+    }
+}
+
 impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
     fn kind(&self) -> Kind {
         Kind::ScrolledWindow
@@ -442,6 +737,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             overlay: props.bool(PropName::OverlayScrolling, true),
             kinetic_enabled: props.bool(PropName::Kinetic, true),
             content: ContentBounds::default(),
+            drag: None,
+            reveal: match props.get(PropName::ScrollTo) {
+                Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
+                _ => None,
+            },
+            dirty: true,
             root: node.clone(),
             hbar_node: None,
             vbar_node: None,
@@ -451,6 +752,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             kinetic_active: false,
             universal: Universal::new(node, Kind::ScrolledWindow),
         };
+        for name in [
+            PropName::MinContentWidth,
+            PropName::MinContentHeight,
+            PropName::MaxContentWidth,
+            PropName::MaxContentHeight,
+            PropName::PropagateNaturalWidth,
+            PropName::PropagateNaturalHeight,
+        ] {
+            if let Some(value) = props.get(name) {
+                me.set_content_bound(name, value);
+            }
+        }
         me.sync_bars();
         me
     }
@@ -475,6 +788,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             | PropName::PropagateNaturalWidth
             | PropName::PropagateNaturalHeight => {
                 self.set_content_bound(name, value);
+            }
+            PropName::ScrollTo => {
+                self.reveal = match value {
+                    Prop::Str(id) => Some(std::rc::Rc::from(&**id)),
+                    _ => None,
+                };
+                self.dirty = true;
                 return;
             }
             other => {
@@ -487,9 +807,53 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        let Event::Scroll(scroll) = ev else {
+        // Capture visits the outermost container first: acting there would
+        // take the wheel away from a scroller nested inside this one.
+        if cx.phase == Phase::Capture {
             return Vec::new();
+        }
+        self.adopt_extent(cx.tree);
+        let scroll = match ev {
+            Event::Scroll(scroll) => scroll,
+            Event::PointerDown { local, button, .. }
+                if *button == BTN_LEFT && cx.phase == Phase::Target =>
+            {
+                let before = self.offset;
+                if !self.press_bar(cx.tree, *local) {
+                    return Vec::new();
+                }
+                cx.handled = true;
+                return self.settle(before, cx);
+            }
+            Event::PointerMotion { local } if self.drag.is_some() => {
+                let before = self.offset;
+                self.drag_to(cx.tree, *local);
+                cx.handled = true;
+                return self.settle(before, cx);
+            }
+            Event::PointerUp { .. } if self.drag.is_some() => {
+                self.drag = None;
+                self.sync_drag_class();
+                cx.handled = true;
+                return Vec::new();
+            }
+            // Focus moved to something inside by keyboard or program: bring
+            // it into view. A click already landed on something visible.
+            Event::FocusIn { cause } if *cause != FocusCause::Pointer => {
+                let before = self.offset;
+                if let Some(node) = cx.focus.focus()
+                    && !node.ptr_eq(&self.root)
+                {
+                    self.reveal_node(cx.tree, &node);
+                }
+                return self.settle(before, cx);
+            }
+            _ => return Vec::new(),
         };
+        if self.max_offset() == (0.0, 0.0) {
+            // Nothing to scroll here; let an enclosing scroller have it.
+            return Vec::new();
+        }
         let now = cx.clock.now();
         let before = self.offset;
         self.scroll_by((scroll.dx, scroll.dy), now);
@@ -504,18 +868,32 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         if self.overlay && overlayable {
             self.hovering_until = Some(now + Duration::from_secs(1));
         }
-        self.sync_bars();
         cx.handled = true;
-        if self.offset == before {
-            return Vec::new();
-        }
-        cx.handlers
-            .fire_float(EventKind::Scrolled, f64::from(self.offset.1))
-            .into_iter()
-            .collect()
+        self.settle(before, cx)
     }
 
-    fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+    fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        // Cleared before the work, as `ListViewC::tick` does: this frame pays
+        // off what the last one owed, and anything below may owe another.
+        self.dirty = false;
+        let before = self.offset;
+        self.adopt_extent(cx.tree);
+        if cx.tree.viewport_extent(&self.root).is_some()
+            && let Some(id) = self.reveal.take()
+        {
+            let target = self
+                .root
+                .descendants()
+                .into_iter()
+                .find(|node| node.id().is_some_and(|have| have.as_str() == &*id));
+            if let Some(node) = target
+                && !self.reveal_node(cx.tree, &node)
+            {
+                // Reconciled in, but not laid out yet: try again next frame.
+                self.reveal = Some(id);
+                self.dirty = true;
+            }
+        }
         if let Some(delta) = self.kinetic.sample(now) {
             self.scroll_by(delta, now);
             self.kinetic_active = true;
@@ -535,12 +913,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         if self.hovering_until.is_some_and(|until| now >= until) {
             self.hovering_until = None;
         }
-        self.sync_bars();
-        Vec::new()
+        let out = self.settle(before, cx);
+        self.place_sliders(cx.tree);
+        out
     }
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        let kinetic = self.kinetic_active.then_some(Duration::ZERO);
+        let kinetic = (self.kinetic_active || self.dirty).then_some(Duration::ZERO);
         let spring = self.spring_started.map(|s| {
             let end = s + SPRING;
             if now >= end {

@@ -24,7 +24,7 @@ use selectors::OpaqueElement;
 use taffy::prelude::{
     AlignItems, AlignSelf, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
     JustifyItems, LengthPercentage, LengthPercentageAuto, Position, Size, Style, TaffyAuto as _,
-    TaffyTree, auto, fr, length, line, percent, span,
+    TaffyTree, auto, fr, length, line, min_content, minmax, percent, span,
 };
 
 use crate::css::computed::{ComputedStyle, ResolveEnv};
@@ -109,6 +109,18 @@ impl Rect {
     #[must_use]
     pub fn to_skia(&self) -> skia_rs_safe::core::Rect {
         skia_rs_safe::core::Rect::from_xywh(self.x, self.y, self.width, self.height)
+    }
+
+    /// The area `self` and `other` share; empty where they do not overlap.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Self::new(
+            x,
+            y,
+            (self.right().min(other.right()) - x).max(0.0),
+            (self.bottom().min(other.bottom()) - y).max(0.0),
+        )
     }
 
     /// Whether `self` and `other` share any area -- `GtkFlowBox`'s
@@ -279,6 +291,53 @@ pub struct GridPlacement {
     pub row_span: u16,
 }
 
+/// A scroll container's half of the layout contract: `GtkScrolledWindow`.
+///
+/// Recorded per node by [`LayoutTree::set_viewport`]. The node's application
+/// child is laid out at its own size inside an anonymous box that clips it,
+/// and every descendant's [`Allocation`] is shifted by the scroll offset -- so
+/// painting, hit testing, focus order, popup anchors and accessibility bounds
+/// all see where the content actually is.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Viewport {
+    /// How far the content is scrolled, `(x, y)` px. Clamped to the real
+    /// extent by [`LayoutTree::compute`], so a stale offset never leaves the
+    /// content scrolled past its end.
+    pub offset: (f32, f32),
+    /// Whether each axis requests the *content's* size from the parent
+    /// (`Policy::Never`, `propagate-natural-*`) instead of being sized by the
+    /// parent alone, which is GTK's default for a scrollable axis.
+    pub propagate: (bool, bool),
+    /// `min-content-width`/`min-content-height`, px.
+    pub min_content: (f32, f32),
+    /// `max-content-width`/`max-content-height`, px: a cap on a propagating
+    /// axis.
+    pub max_content: (Option<f32>, Option<f32>),
+    /// Space kept clear of the content for classic (non-overlay) bars: the
+    /// vertical bar's width and the horizontal bar's height, px.
+    pub reserved: (f32, f32),
+}
+
+/// One viewport's live state in the taffy tree.
+struct ViewportState {
+    spec: Viewport,
+    /// The anonymous taffy node between the viewport and its content.
+    frame: taffy::NodeId,
+    /// `spec.offset` clamped to the extent and snapped to whole pixels, so
+    /// glyphs stay on the pixel grid.
+    offset: (f32, f32),
+}
+
+/// Whether `node` is one of the subnodes a `scrolledwindow` draws itself
+/// (bars, junction, overshoot glow) rather than its application child.
+#[must_use]
+pub fn is_viewport_chrome(node: &Node) -> bool {
+    matches!(
+        &*node.name(),
+        "scrollbar" | "overshoot" | "undershoot" | "junction"
+    )
+}
+
 /// `v` if it is finite, else `0.0`. Every geometry number that reaches taffy
 /// from a `Props` value passes through here.
 fn finite(v: f32) -> f32 {
@@ -356,6 +415,10 @@ pub struct LayoutTree {
     tree: TaffyTree<NodeCtx>,
     ids: HashMap<OpaqueElement, taffy::NodeId>,
     root: Option<taffy::NodeId>,
+    /// Scroll containers, by the taffy id of the `scrolledwindow` node.
+    viewports: HashMap<taffy::NodeId, ViewportState>,
+    /// The reverse of [`ViewportState::frame`].
+    frames: HashMap<taffy::NodeId, taffy::NodeId>,
     /// `(root.tree_id(), root.generation())` as of the last successful
     /// [`sync`](Self::sync). Keyed on both, the same ABA fix as
     /// `css::select::MatchCx`: a generation counter alone can collide across
@@ -381,6 +444,8 @@ impl LayoutTree {
             tree: TaffyTree::new(),
             ids: HashMap::new(),
             root: None,
+            viewports: HashMap::new(),
+            frames: HashMap::new(),
             synced_generation: None,
             env: ResolveEnv::default(),
         }
@@ -427,6 +492,10 @@ impl LayoutTree {
         for (key, id) in stale {
             self.ids.remove(&key);
             self.tree.remove(id)?;
+            if let Some(viewport) = self.viewports.remove(&id) {
+                self.frames.remove(&viewport.frame);
+                self.tree.remove(viewport.frame)?;
+            }
         }
 
         self.synced_generation = Some((root.tree_id(), root.generation()));
@@ -465,12 +534,262 @@ impl LayoutTree {
 
         let mut children = Vec::with_capacity(node.child_count());
         for child in node.children() {
-            children.push(self.sync_node(&child, live)?);
+            children.push((self.sync_node(&child, live)?, is_viewport_chrome(&child)));
         }
-        if self.tree.children(id)? != children {
-            self.tree.set_children(id, &children)?;
-        }
+        self.attach_children(id, &children)?;
         Ok(id)
+    }
+
+    /// Make `children` (each with its [`is_viewport_chrome`] flag) `id`'s
+    /// taffy children, routing a viewport's application child through its
+    /// anonymous frame.
+    fn attach_children(
+        &mut self,
+        id: taffy::NodeId,
+        children: &[(taffy::NodeId, bool)],
+    ) -> Result<(), LayoutError> {
+        let frame = self.viewports.get(&id).map(|viewport| viewport.frame);
+        let direct: Vec<taffy::NodeId> = match frame {
+            Some(frame) => std::iter::once(frame)
+                .chain(children.iter().filter(|(_, chrome)| *chrome).map(|c| c.0))
+                .collect(),
+            None => children.iter().map(|c| c.0).collect(),
+        };
+        if self.tree.children(id)? != direct {
+            self.tree.set_children(id, &direct)?;
+        }
+        if let Some(frame) = frame {
+            let content: Vec<taffy::NodeId> = children
+                .iter()
+                .filter(|(_, chrome)| !*chrome)
+                .map(|c| c.0)
+                .collect();
+            if self.tree.children(frame)? != content {
+                self.tree.set_children(frame, &content)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make `node` a scroll container, or update the one it already is.
+    ///
+    /// A controller calls this through the widget side table every frame, the
+    /// same as every other layout decision here.
+    pub fn set_viewport(&mut self, node: &Node, spec: Viewport) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            tracing::debug!(node = %node.name(), "set_viewport on an unsynced node");
+            return;
+        };
+        if let Err(err) = self.write_viewport(node, id, spec) {
+            tracing::debug!(node = %node.name(), %err, "taffy rejected a viewport");
+        }
+    }
+
+    fn write_viewport(
+        &mut self,
+        node: &Node,
+        id: taffy::NodeId,
+        spec: Viewport,
+    ) -> Result<(), LayoutError> {
+        let frame = match self.viewports.get_mut(&id) {
+            Some(state) => {
+                state.spec = spec;
+                state.frame
+            }
+            None => {
+                let frame = self.tree.new_leaf(Style::default())?;
+                self.frames.insert(frame, id);
+                self.viewports.insert(
+                    id,
+                    ViewportState {
+                        spec,
+                        frame,
+                        offset: (0.0, 0.0),
+                    },
+                );
+                let children: Vec<(taffy::NodeId, bool)> = node
+                    .children()
+                    .iter()
+                    .filter_map(|child| {
+                        let id = *self.ids.get(&child.opaque())?;
+                        Some((id, is_viewport_chrome(child)))
+                    })
+                    .collect();
+                self.attach_children(id, &children)?;
+                // Their placement depends on the parent being a viewport.
+                for (child, _) in children {
+                    self.write_taffy_style(child);
+                }
+                frame
+            }
+        };
+        self.tree.set_style(frame, Self::frame_style(&spec))?;
+        self.write_taffy_style(id);
+        Ok(())
+    }
+
+    /// The anonymous frame: one grid cell that is the viewport's size or the
+    /// content's minimum, whichever is larger.
+    ///
+    /// What differs per axis is what the frame asks of its parent. An axis
+    /// that propagates keeps the frame in flow, so the content's size reaches
+    /// the parent; one that does not must contribute nothing, which a zero
+    /// flex basis does along the main axis and `position: absolute` does on
+    /// both at once.
+    fn frame_style(spec: &Viewport) -> Style {
+        let (right, bottom) = (
+            finite(spec.reserved.0).max(0.0),
+            finite(spec.reserved.1).max(0.0),
+        );
+        let mut style = Style {
+            display: Display::Grid,
+            grid_template_columns: vec![minmax(min_content(), fr(1.0))],
+            grid_template_rows: vec![minmax(min_content(), fr(1.0))],
+            overflow: taffy::geometry::Point {
+                x: taffy::style::Overflow::Scroll,
+                y: taffy::style::Overflow::Scroll,
+            },
+            ..Style::default()
+        };
+        if spec.propagate == (false, false) {
+            style.position = Position::Absolute;
+            style.inset = taffy::geometry::Rect {
+                top: length(0.0),
+                right: length(right),
+                bottom: length(bottom),
+                left: length(0.0),
+            };
+        } else {
+            style.flex_grow = 1.0;
+            style.align_self = Some(AlignSelf::STRETCH);
+            if spec.propagate != (true, true) {
+                style.flex_basis = Dimension::length(0.0);
+            }
+            style.margin = taffy::geometry::Rect {
+                top: length(0.0),
+                right: length(right),
+                bottom: length(bottom),
+                left: length(0.0),
+            };
+        }
+        style
+    }
+
+    /// The viewport node's own style, over its CSS box.
+    fn viewport_style(spec: &Viewport, size_floor: (f32, f32), out: &mut Style) {
+        out.display = Display::Flex;
+        // The non-propagating axis is the main one: see `frame_style`.
+        out.flex_direction = if spec.propagate == (false, true) {
+            FlexDirection::Row
+        } else {
+            FlexDirection::Column
+        };
+        out.align_items = Some(AlignItems::STRETCH);
+        out.justify_content = Some(JustifyContent::START);
+        // A scroll container may shrink below its content; that is its job.
+        out.overflow = taffy::geometry::Point {
+            x: taffy::style::Overflow::Scroll,
+            y: taffy::style::Overflow::Scroll,
+        };
+        let floor = |content: f32, request: f32| finite(content).max(request);
+        if spec.min_content.0 > 0.0 {
+            out.min_size.width = length(floor(spec.min_content.0, size_floor.0));
+        }
+        if spec.min_content.1 > 0.0 {
+            out.min_size.height = length(floor(spec.min_content.1, size_floor.1));
+        }
+        if let (true, Some(max)) = (spec.propagate.0, spec.max_content.0) {
+            out.max_size.width = length(finite(max).max(0.0));
+        }
+        if let (true, Some(max)) = (spec.propagate.1, spec.max_content.1) {
+            out.max_size.height = length(finite(max).max(0.0));
+        }
+    }
+
+    /// Pin a viewport's own chrome to its edges, out of flow: overlay bars
+    /// and the overshoot glow float over the content.
+    fn chrome_style(node: &Node, out: &mut Style) {
+        let classes = node.classes();
+        let has = |name: &str| classes.iter().any(|c| c.as_str() == name);
+        let (top, right, bottom, left) = match &*node.name() {
+            "scrollbar" if has("vertical") => (true, true, true, false),
+            "scrollbar" => (false, true, true, true),
+            "junction" => (false, true, true, false),
+            _ if has("top") => (true, true, false, true),
+            _ if has("bottom") => (false, true, true, true),
+            _ if has("left") => (true, false, true, true),
+            _ => (true, true, true, false),
+        };
+        let side = |pinned: bool| if pinned { length(0.0) } else { auto() };
+        out.position = Position::Absolute;
+        out.inset = taffy::geometry::Rect {
+            top: side(top),
+            right: side(right),
+            bottom: side(bottom),
+            left: side(left),
+        };
+    }
+
+    /// `(content, page)` extents of a viewport as last computed, px.
+    ///
+    /// `None` for a node that is not a viewport, or has no content yet.
+    #[must_use]
+    pub fn viewport_extent(&self, node: &Node) -> Option<((f32, f32), (f32, f32))> {
+        self.extent_of(self.viewports.get(self.ids.get(&node.opaque())?)?)
+    }
+
+    fn extent_of(&self, viewport: &ViewportState) -> Option<((f32, f32), (f32, f32))> {
+        let page = self.tree.layout(viewport.frame).ok()?.size;
+        let content = *self.tree.children(viewport.frame).ok()?.first()?;
+        let content = self.tree.layout(content).ok()?;
+        let far = |start: f32, size: f32, margin: f32| start + size + margin.max(0.0);
+        Some((
+            (
+                far(content.location.x, content.size.width, content.margin.right).max(page.width),
+                far(
+                    content.location.y,
+                    content.size.height,
+                    content.margin.bottom,
+                )
+                .max(page.height),
+            ),
+            (page.width, page.height),
+        ))
+    }
+
+    /// The region a viewport's content may paint in, in the same coordinates
+    /// as [`allocation`](Self::allocation). `None` when `node` is not one.
+    #[must_use]
+    pub fn viewport_clip(&self, node: &Node) -> Option<Rect> {
+        let viewport = self.viewports.get(self.ids.get(&node.opaque())?)?;
+        let size = self.tree.layout(viewport.frame).ok()?.size;
+        let (x, y) = self.absolute_origin(viewport.frame)?;
+        Some(Rect::new(x, y, size.width, size.height))
+    }
+
+    /// Where a taffy node's border box starts, scroll offsets included.
+    ///
+    /// taffy reports each node's `location` relative to its parent, so this
+    /// walks the parent chain and accumulates the offsets.
+    fn absolute_origin(&self, id: taffy::NodeId) -> Option<(f32, f32)> {
+        let own = self.tree.layout(id).ok()?.location;
+        let (mut x, mut y) = (own.x, own.y);
+        let mut cursor = id;
+        while let Some(parent) = self.tree.parent(cursor) {
+            let location = self.tree.layout(parent).ok()?.location;
+            x += location.x;
+            y += location.y;
+            if let Some(viewport) = self
+                .frames
+                .get(&parent)
+                .and_then(|id| self.viewports.get(id))
+            {
+                x -= viewport.offset.0;
+                y -= viewport.offset.1;
+            }
+            cursor = parent;
+        }
+        Some((x, y))
     }
 
     /// The taffy `Style` currently attached to `node`, if it is in the tree.
@@ -525,10 +844,21 @@ impl LayoutTree {
             tracing::debug!(node = %node.name(), "set_container on an unsynced node");
             return;
         };
-        if let Some(ctx) = self.tree.get_node_context_mut(id) {
-            ctx.container = container;
-        }
+        let Some(ctx) = self.tree.get_node_context_mut(id) else {
+            return;
+        };
+        let changed = std::mem::replace(&mut ctx.container, container) != container;
         self.write_taffy_style(id);
+        if changed {
+            // How a child is placed depends on what its parent is (a flex
+            // line or a grid cell), and nothing orders a parent's container
+            // before its children's own placement.
+            for child in node.children() {
+                if let Some(&child) = self.ids.get(&child.opaque()) {
+                    self.write_taffy_style(child);
+                }
+            }
+        }
     }
 
     /// Place `node` inside its parent.
@@ -828,7 +1158,21 @@ impl LayoutTree {
         );
         let mut taffy_style = Self::box_model_style(&style, &env, gap_floor, size_floor);
         Self::container_style(container, node.direction(), &mut taffy_style);
-        if let Some(child) = child {
+        if let Some(viewport) = self.viewports.get(&id) {
+            Self::viewport_style(&viewport.spec, size_floor, &mut taffy_style);
+        }
+        let in_viewport = node
+            .parent()
+            .and_then(|p| self.ids.get(&p.opaque()).copied())
+            .is_some_and(|p| self.viewports.contains_key(&p));
+        if in_viewport && is_viewport_chrome(&node) {
+            Self::chrome_style(&node, &mut taffy_style);
+        } else if in_viewport && child.is_none() {
+            // Full width, and packed at the top when it is shorter than the
+            // page: content that asked for nothing must not float centred.
+            taffy_style.align_self = Some(AlignSelf::START);
+            taffy_style.justify_self = Some(AlignSelf::STRETCH);
+        } else if let Some(child) = child {
             let parent_container = node.parent().map(|p| self.container(&p));
             let parent_is_row = matches!(
                 parent_container,
@@ -841,7 +1185,9 @@ impl LayoutTree {
                     }
                 )
             );
-            let parent_is_grid = matches!(parent_container, Some(Container::Grid { .. }));
+            // A viewport's frame is a one-cell grid (`frame_style`).
+            let parent_is_grid =
+                in_viewport || matches!(parent_container, Some(Container::Grid { .. }));
             Self::child_style(child, parent_is_row, parent_is_grid, &mut taffy_style);
         }
         // Last, so it survives `container_style`'s own `display` write: a
@@ -1049,26 +1395,38 @@ impl LayoutTree {
                     },
                 )
             })?;
+        let offsets: Vec<(taffy::NodeId, (f32, f32))> = self
+            .viewports
+            .iter()
+            .map(|(id, viewport)| {
+                let clamp = |offset: f32, content: f32, page: f32| {
+                    finite(offset)
+                        .clamp(0.0, finite(content - page).max(0.0))
+                        .round()
+                };
+                let offset = self.extent_of(viewport).map_or((0.0, 0.0), |(c, p)| {
+                    let (x, y) = viewport.spec.offset;
+                    (clamp(x, c.0, p.0), clamp(y, c.1, p.1))
+                });
+                (*id, offset)
+            })
+            .collect();
+        for (id, offset) in offsets {
+            if let Some(viewport) = self.viewports.get_mut(&id) {
+                viewport.offset = offset;
+            }
+        }
         Ok(())
     }
 
-    /// `node`'s allocation in absolute, tree-origin coordinates.
-    ///
-    /// taffy reports each node's `location` relative to its parent, so this
-    /// walks the taffy parent chain and accumulates the offsets.
+    /// `node`'s allocation in absolute, tree-origin coordinates, with every
+    /// enclosing [`Viewport`]'s scroll offset applied.
     #[must_use]
     pub fn allocation(&self, node: &Node) -> Option<Allocation> {
         let id = *self.ids.get(&node.opaque())?;
         let layout = self.tree.layout(id).ok()?;
 
-        let (mut abs_x, mut abs_y) = (layout.location.x, layout.location.y);
-        let mut cursor = id;
-        while let Some(parent) = self.tree.parent(cursor) {
-            let parent_layout = self.tree.layout(parent).ok()?;
-            abs_x += parent_layout.location.x;
-            abs_y += parent_layout.location.y;
-            cursor = parent;
-        }
+        let (abs_x, abs_y) = self.absolute_origin(id)?;
 
         let border = [
             layout.border.top,

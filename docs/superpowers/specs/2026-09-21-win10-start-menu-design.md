@@ -70,7 +70,7 @@ Three outcomes define success:
 - `launcher/entry.rs`: `DesktopEntry { id, name, exec, icon: Option<String>,
   categories, keywords, nodisplay, only_show_in, not_show_in }`. The `icon`
   name is parsed and **never drawn**.
-- `config/src/lib.rs`: `LauncherConfig { pinned: Vec<String>, tile_groups:
+- `registry-schema/src/launcher.rs`: `LauncherConfig { pinned: Vec<String>, tile_groups:
   Vec<TileGroup>, recency: HashMap<String,(u64,u64)> }`.
 - `shell/src/taskbar.rs`: `TaskbarModel { windows: Vec<WindowInfo>, workspaces }`
   built purely from compositor updates. `shell/src/panel.rs`'s `windows(m)`
@@ -161,7 +161,7 @@ class selection and the existing keyboard index space are preserved. The tiles
 pane keeps whatever DnD it has today; this design adds no new drag behaviour.
 
 **No tile resizing.** `TileGroup` carries a single `size` for the whole group
-(`config/src/lib.rs`), and there is no per-tile size anywhere in the schema, so
+(`registry-schema/src/launcher.rs`), and there is no per-tile size anywhere in the schema, so
 a Win10-style per-tile Resize cannot be expressed without a storage change.
 Rather than ship a Resize that would resize a tile's neighbours, the tile
 context menu omits Resize entirely; tiles render at their stored `group.size`
