@@ -1173,6 +1173,9 @@ pub struct State {
     /// Whether `layer_focus` got the keyboard after the top of
     /// `or_keyboard_stack`, when there are both: it is the last one's.
     layer_over_menus: bool,
+    /// An X11 menu with the keyboard that turned into this window, which has
+    /// the keyboard over the menus beneath while it is focused.
+    window_over_menus: Option<WindowId>,
     /// The `DISPLAY` name (`:N`) Xwayland last advertised, captured on
     /// `xwayland_ready`. `None` until Xwayland is up (or on a build/host with no
     /// Xwayland at all). Read back by the test-only `DbCommand::XwaylandDisplay`
@@ -1603,6 +1606,7 @@ impl State {
             override_redirect: HashMap::new(),
             or_keyboard_stack: Vec::new(),
             layer_over_menus: false,
+            window_over_menus: None,
             xwayland_display: None,
             input_popup_nodes: HashMap::new(),
             preedit_overlay: None,
@@ -2548,6 +2552,7 @@ impl State {
     fn set_layer_focus(&mut self, id: wlr::LayerSurfaceId) {
         self.layer_focus = Some(id);
         self.layer_over_menus = true;
+        self.window_over_menus = None;
     }
 
     /// The popups that are on screen and asked for a grab, last opened first.
@@ -3492,6 +3497,7 @@ impl State {
         if let Some(id) = self.layer_focus
             && layer_holds_keyboard_focus(self.layer_focus, &self.layers)
             && menu.is_none()
+            && !self.promoted_window_has_keyboard()
         {
             self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id));
             return;
@@ -3990,6 +3996,7 @@ impl State {
             self.or_keyboard_stack.retain(|&id| id != sid);
             self.or_keyboard_stack.push(sid);
             self.layer_over_menus = false;
+            self.window_over_menus = None;
         }
     }
 
@@ -3998,9 +4005,18 @@ impl State {
     fn menu_with_keyboard(&self) -> Option<wlr::XwaylandSurfaceId> {
         let layer_has_it =
             self.layer_over_menus && layer_holds_keyboard_focus(self.layer_focus, &self.layers);
-        let menu = self.or_keyboard_stack.last().filter(|_| !layer_has_it);
+        let over = layer_has_it || self.promoted_window_has_keyboard();
+        let menu = self.or_keyboard_stack.last().filter(|_| !over);
         menu.copied()
             .filter(|sid| self.override_redirect.contains_key(sid))
+    }
+
+    /// Whether the window that an X11 menu turned into has the keyboard, over
+    /// the menus and layer surfaces that it had it over.
+    fn promoted_window_has_keyboard(&self) -> bool {
+        self.window_over_menus.is_some_and(|id| {
+            self.window_manager.get(id).is_some() && self.focused_id() == Some(id)
+        })
     }
 
     /// Drop a mapped OR pop-up from the side-table, if present, and reconcile the
@@ -8528,13 +8544,13 @@ impl wlr::ToplevelHandler for State {
                 // must keep it now that it is a managed toplevel. `add_managed_x11`
                 // focuses it in the model, but `sync_seat_focus` prefers a parent
                 // menu still on the OR stack, or a layer surface, so the new
-                // window would be focused yet keyboard-dead: those go. When `sid`
-                // was *not* the holder, a parent menu legitimately keeps the
-                // keyboard and we leave the seat alone.
+                // window would be focused yet keyboard-dead: it comes before them
+                // while focused, and they get it back after. When `sid` was *not*
+                // the holder, a parent menu legitimately keeps the keyboard and we
+                // leave the seat alone.
                 if was_holder && let Some(&wid) = self.xwayland_windows.get(&sid) {
-                    self.or_keyboard_stack.clear();
+                    self.window_over_menus = Some(wid);
                     self.window_manager.focus(wid);
-                    self.release_layer_focus();
                     self.sync_seat_focus();
                 }
             }
@@ -11395,6 +11411,21 @@ mod tests {
         assert_eq!(state.menu_with_keyboard(), None);
         // It is the last one's again when the layer surface is gone.
         state.layers.remove(&layer);
+        assert_eq!(state.menu_with_keyboard(), Some(menus[0]));
+
+        // A window that a submenu turned into comes before it while focused,
+        // and gives it back as it goes.
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        let window = state.window_manager.add_window("x.app", "x", 0, geometry);
+        state.window_over_menus = Some(window);
+        state.window_manager.focus(window);
+        assert_eq!(state.menu_with_keyboard(), None);
+        state.window_manager.remove_window(window);
         assert_eq!(state.menu_with_keyboard(), Some(menus[0]));
     }
 
