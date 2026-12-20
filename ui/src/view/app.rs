@@ -2866,6 +2866,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // paints once, and `paint_with`'s own `wl_surface.frame` request
         // arms every iteration after this one.
         let mut first_iteration = true;
+        // Input that waits for what came before it: see below.
+        let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
             let mut wait = frame_deadline(
@@ -2881,6 +2883,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             if std::mem::take(&mut first_iteration) {
                 wait = Some(wait.unwrap_or(Duration::ZERO));
             }
+            if !backlog.is_empty() {
+                wait = Some(Duration::ZERO);
+            }
             let events = window.pump(wait)?;
 
             // M5-D2 §3: inbox first, then `on_fd`, then the input batch.
@@ -2895,7 +2900,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
             }
 
-            for event in &events {
+            backlog.extend(events);
+            while let Some(event) = backlog.pop_front() {
+                let event = &event;
                 if matches!(event, InputEvent::Close) {
                     rt.quit = true;
                 }
@@ -2933,6 +2940,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     )
                 };
                 rt.queue.extend(produced);
+                // A key or a click the app has something to do for decides what
+                // the next one means: which widget has the focus, what Enter
+                // does. Those that arrived with it are routed once it is done.
+                if matches!(event, InputEvent::Key(_) | InputEvent::PointerButton { .. })
+                    && !(rt.queue.is_empty() && rt.cmds.is_empty())
+                {
+                    break;
+                }
             }
 
             let now = clock.now();
@@ -3072,6 +3087,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     &mut rt.layout,
                     (w, h),
                 )?;
+            }
+
+            // Painting can wait until the input has been caught up with.
+            if !backlog.is_empty() {
+                continue;
             }
 
             if let Some(path) = self.probe_report.as_deref() {

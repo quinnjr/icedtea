@@ -501,6 +501,16 @@ impl SettingsDriver {
         false
     }
 
+    /// Whether the app last said its model has unsaved changes.
+    #[must_use]
+    pub fn unsaved(&self) -> bool {
+        self.lines()
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("status "))
+            .is_some_and(|status| status.trim() == "Unsaved changes")
+    }
+
     /// Wait for the model's dirty state to *change from* `before` and return
     /// the new state: `Some(true)` for dirty (`Unsaved changes`), `Some(false)`
     /// for clean (`""`), `None` if it never changed.

@@ -151,56 +151,28 @@ fn apply_reaches_reload_config_on_the_mock() {
 
     let mut driver = SettingsDriver::open_on_bus(TEST_THEME, "behavior", Some(&bus.address));
 
-    // Dirty the model: toggle a switch, which enables Revert and Apply.
+    // Dirty the model with a switch, which enables Apply, and click that.
     //
-    // A `GtkSwitch` **alternates**: every delivered click flips the model
-    // between dirty and clean. A naive "click, then wait for `Unsaved changes`,
-    // retry" loop is therefore wrong -- when a retry lands after a second
-    // delivered click it reads the state back as clean, and the loop burns its
-    // attempts toggling back and forth (the race this test used to lose). Only
-    // the *first* click races asynchronous pointer-focus assignment on a
-    // freshly-booted window (the race `SettingsDriver`'s settle loop
-    // documents); once the pointer has been over the switch, clicks land. So
-    // click, wait for a *decided* status (dirty or clean), and stop as soon as
-    // the model is dirty -- a click that lands while dirty would clean it
-    // again, so parity is what we wait on, not a fixed retry count. The app's
-    // own `status` line is appended on the fold that flips the model and so is
-    // independent of geometry.
-    let switch = driver.alloc("behavior_raise_on_focus");
-    let mut dirty = false;
-    let mut before = String::new();
-    for _ in 0..8 {
-        driver.click(switch.x + switch.w / 2, switch.y + switch.h / 2);
-        match driver.wait_for_status_change(&before, Duration::from_secs(3)) {
-            Some(state) => {
-                dirty = state;
-                if dirty {
-                    break;
-                }
-                // The click landed and left the model clean; the next click
-                // flips it back to dirty.
-                before = String::new();
-            }
-            // No transition: the click did not land (the first-click focus
-            // race). Stay on the clean state and click again.
-            None => before = String::new(),
-        }
-    }
-    assert!(dirty, "the switch toggle never left the model dirty");
-
+    // A `GtkSwitch` alternates, and a frame can take seconds here: a click
+    // taken for lost may only be late, and the retry then undoes it. Apply is
+    // insensitive on the clean model that leaves, however often it is clicked.
+    // So every round starts from what the app says its model is, and is given
+    // up once the app has said "clean" for a while without having applied.
+    //
     // The action cluster leads the footer (`#status` follows with `hexpand`),
     // so the buttons' positions do not depend on the status text — the
     // invariant the footer regression broke. Assert Apply is fully inside the
     // window, then click it.
-    //
-    // `status` is written from the fold, before Apply's `sensitive` (a view
-    // property) has repainted, so the first click can land on the previous,
-    // insensitive button. Apply is *not* a toggle -- re-clicking after it has
-    // taken effect re-sends the same request -- so retry the click until the
-    // compositor records exactly one call, re-reading the allocation each time
-    // in case the repaint moved it.
+    const SETTLED: Duration = Duration::from_secs(10);
+    let switch = driver.alloc("behavior_raise_on_focus");
     let mut called = false;
-    for _ in 0..5 {
+    for _ in 0..8 {
+        if !driver.unsaved() {
+            driver.click(switch.x + switch.w / 2, switch.y + switch.h / 2);
+            if driver.wait_for_status_change("", SETTLED) != Some(true) {
+                continue;
+            }
+        }
         let apply = driver.alloc("apply");
         assert!(
             apply.x + apply.w <= driver.window_right(),
@@ -209,7 +181,14 @@ fn apply_reaches_reload_config_on_the_mock() {
         );
         driver.click(apply.x + apply.w / 2, apply.y + apply.h / 2);
         let deadline = Instant::now() + REACT;
-        while Instant::now() < deadline && calls.load(Ordering::SeqCst) == 0 {
+        let mut unsaved = Instant::now();
+        while Instant::now() < deadline
+            && unsaved.elapsed() < SETTLED
+            && calls.load(Ordering::SeqCst) == 0
+        {
+            if driver.unsaved() {
+                unsaved = Instant::now();
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
         if calls.load(Ordering::SeqCst) > 0 {
