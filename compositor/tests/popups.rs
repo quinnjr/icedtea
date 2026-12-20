@@ -1879,3 +1879,116 @@ fn a_dismissed_menu_that_stays_open_does_not_count_for_the_next() {
     a.detach();
     b.detach();
 }
+
+/// A click in a popup is not one on the window that is behind it.
+#[test]
+fn a_click_in_a_panels_popup_does_not_focus_the_window_behind_it() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut behind = TestClient::map_toplevel(&comp.socket, "behind.app", "behind");
+    behind.request_maximize(true);
+    assert!(behind.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w > 1000)));
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    assert_eq!(focused_app_id(&comp).as_deref(), Some("a.app"));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    panel.open_popup(menu(serial).anchor_rect(1100, 10, 20, 20));
+    assert!(panel.wait_until(|p| p.popup_has_keyboard()));
+    let at = (1120, 60);
+    let windows = comp.snapshot().windows;
+    let hit = windows.iter().filter(|w| w.geometry.contains(at.0, at.1));
+    let hit: Vec<&str> = hit.map(|w| w.app_id.as_str()).collect();
+    assert_eq!(
+        hit,
+        ["behind.app"],
+        "the popup is not over that window only"
+    );
+
+    click_at(&comp, &mut vp, at);
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 4));
+    assert_eq!(focused_app_id(&comp).as_deref(), Some("a.app"));
+    panel.destroy_popup();
+    assert!(
+        a.wait_until(TestClient::toplevel_has_keyboard),
+        "the window did not get the keyboard back"
+    );
+    a.detach();
+    behind.detach();
+}
+
+/// A drag ends the grab of the menu that it started in, and the menu's client
+/// is told.
+#[test]
+fn a_menu_is_told_that_a_drag_from_it_ended_its_grab() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (content.x + 100, content.y + 5);
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+
+    let (ow, oh) = comp.output_size();
+    let item = (content.x + 20, content.y + 40);
+    vp.motion_absolute(f64::from(item.0), f64::from(item.1), ow as u32, oh as u32);
+    vp.frame();
+    let buttons = a.pointer_buttons().len();
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    assert!(a.wait_until(|c| c.pointer_buttons().len() > buttons));
+    let serial = a.last_pointer_serial().expect("pressed");
+    a.start_drag_text_from_popup("text/plain", b"dragged", serial);
+    assert!(!a.popup_done());
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    assert!(
+        a.wait_until(|c| c.popup_done()),
+        "the menu takes its grab to be there still"
+    );
+    a.destroy_popup();
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    a.detach();
+}
+
+/// The user went to another window while the menu was open, so its client is
+/// not the one that they are using any more.
+#[test]
+fn a_window_that_was_left_with_its_menu_open_cannot_take_the_keyboard_back() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+
+    let windows = comp.snapshot().windows;
+    let other = windows.iter().find(|w| w.app_id == "b.app").expect("b");
+    comp.send(icedtea_compositor::dbus::DbCommand::Focus(other.id));
+    assert!(wait_for_focus(&comp, "b.app", Duration::from_secs(5)));
+    a.destroy_popup();
+    assert!(b.wait_until(TestClient::toplevel_has_keyboard));
+
+    a.open_popup(menu(serial));
+    assert!(
+        a.wait_until(|c| c.popup_done()),
+        "the popup was let have it"
+    );
+    assert!(!a.popup_has_keyboard(0));
+    assert!(b.wait_until(TestClient::toplevel_has_keyboard));
+    a.detach();
+    b.detach();
+}

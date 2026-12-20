@@ -464,6 +464,9 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                     )]
                     Rect::new(m.bar_width as f32 - 1.0, 0.0, 1.0, m.bar_height as f32)
                 });
+                // A new search each time.
+                m.clip_query.clear();
+                m.clip_query_cell.borrow_mut().clear();
                 let history = m.history.clone();
                 let query = m.clip_query_cell.clone();
                 Cmd::OpenPopup {
@@ -1823,6 +1826,11 @@ mod tests {
             .expect("a change handler");
         let _ = update(&mut m, change);
         assert_eq!(m.clip_query, "second", "the query folds into the model");
+        m.open_popover = None;
+        let _ = update(&mut m, Msg::ClipButtonClicked);
+        assert_eq!(m.clip_query, "", "the popover opens with the last search");
+        assert_eq!(*m.clip_query_cell.borrow(), "");
+        let _ = update(&mut m, Msg::ClipSearch("second".to_owned()));
         let body = popover_body(&m);
         assert!(by_id(&body, "history_11").is_some());
         assert!(

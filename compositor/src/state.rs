@@ -5934,6 +5934,50 @@ impl State {
         }
     }
 
+    /// Click-to-focus window `id`. `None` if there is no such window.
+    fn focus_pressed_window(&mut self, id: WindowId) -> Option<()> {
+        let previous = self.focused_id();
+        self.window_manager.focus(id)?;
+        // Re-review finding Important-1: click-to-focus is an explicit
+        // toplevel-focus assertion -- see `release_layer_focus`'s own doc.
+        // Round-2 finding Important-2: after the `?`, not before -- an
+        // early return here (an unknown `id`) must leave `layer_focus`
+        // untouched, not clear it for a focus assertion that never
+        // actually happened.
+        self.release_layer_focus();
+        // Focus changes the client's activation state, so it has to reach
+        // the client too (C1) -- both ends of the transition, not just the
+        // new one (New-1).
+        self.sync_focus_change(previous);
+        // Task 11 re-review round 3 #2: flush right after `focus()`
+        // mutates, before any of the `?`-early-returns below (e.g.
+        // `decoration_action_for` returning `None` for a fullscreen
+        // window) can skip the trailing `emit_pending()` call at the end
+        // of this function and leave the focus event sitting queued until
+        // some unrelated later flush.
+        self.emit_pending();
+        Some(())
+    }
+
+    /// Whether a press at `(x, y)` goes to a popup, a layer surface or an X11
+    /// menu and not to the window [`Self::window_at_point`] finds there, and if
+    /// so, the window that it belongs to, if that is known.
+    fn press_above_windows(&self, x: f64, y: f64) -> Option<Option<WindowId>> {
+        let rt = self.wayland.runtime()?;
+        if let Some(popup) = rt.popup_at(x, y) {
+            let entry = self.popups.get(&crate::wayland::PopupKey::new(popup));
+            return Some(entry.and_then(|entry| match entry.root {
+                PopupRoot::Window(id) => Some(id),
+                PopupRoot::Layer(_) => None,
+            }));
+        }
+        let (px, py) = (x as i32, y as i32);
+        let mut menus = self.override_redirect.values();
+        let above = rt.layer_surface_at(x, y).is_some()
+            || menus.any(|menu| Self::rect_contains_saturating(menu.geometry, px, py));
+        above.then_some(None)
+    }
+
     /// Pointer button press at `pointer` (output logical coordinates) on
     /// window `id`: focuses the window (click-to-focus), then, if the press
     /// hits the title bar's move area, begins a drag; otherwise applies
@@ -5973,26 +6017,7 @@ impl State {
             );
             return None;
         }
-        let previous = self.focused_id();
-        self.window_manager.focus(id)?;
-        // Re-review finding Important-1: click-to-focus is an explicit
-        // toplevel-focus assertion -- see `release_layer_focus`'s own doc.
-        // Round-2 finding Important-2: after the `?`, not before -- an
-        // early return here (an unknown `id`) must leave `layer_focus`
-        // untouched, not clear it for a focus assertion that never
-        // actually happened.
-        self.release_layer_focus();
-        // Focus changes the client's activation state, so it has to reach
-        // the client too (C1) -- both ends of the transition, not just the
-        // new one (New-1).
-        self.sync_focus_change(previous);
-        // Task 11 re-review round 3 #2: flush right after `focus()`
-        // mutates, before any of the `?`-early-returns below (e.g.
-        // `decoration_action_for` returning `None` for a fullscreen
-        // window) can skip the trailing `emit_pending()` call at the end
-        // of this function and leave the focus event sitting queued until
-        // some unrelated later flush.
-        self.emit_pending();
+        self.focus_pressed_window(id)?;
         let geo = self.window_manager.get(id)?.geometry;
         // Despite its parameter name, `decoration_action_for`/`hit_test`
         // compares against `title_bar_rect`/`button_rects`, which are
@@ -8955,11 +8980,20 @@ impl wlr::SeatHandler for State {
                 // the scene knows nothing about workspaces or minimization, and
                 // `window_at_point` is already MRU-ordered, which is a correct
                 // topmost-first order (review finding I1).
-                let Some(id) = self.window_at_point(pointer) else {
-                    return;
-                };
+                // It does not know of what else is above the windows, though.
                 let unmoved = self.focus_at_popup == self.model_focus();
-                self.handle_pointer(PointerEvent::Press { id, pointer });
+                match self.press_above_windows(x, y) {
+                    Some(Some(id)) => {
+                        self.focus_pressed_window(id);
+                    }
+                    Some(None) => return,
+                    None => {
+                        let Some(id) = self.window_at_point(pointer) else {
+                            return;
+                        };
+                        self.handle_pointer(PointerEvent::Press { id, pointer });
+                    }
+                }
                 if unmoved {
                     // Not what a menu that this closes gives the focus to.
                     self.focus_at_popup = self.model_focus();

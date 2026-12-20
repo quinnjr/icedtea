@@ -3858,6 +3858,23 @@ impl TestClient {
     }
 
     pub fn start_drag_text(&mut self, mime: &str, payload: &[u8], serial: u32) {
+        let origin = self.surface.clone();
+        self.start_drag_text_from(&origin, mime, payload, serial);
+    }
+
+    /// As [`Self::start_drag_text`], from the topmost popup.
+    pub fn start_drag_text_from_popup(&mut self, mime: &str, payload: &[u8], serial: u32) {
+        let origin = self.popups.last().expect("no popup open").surface.clone();
+        self.start_drag_text_from(&origin, mime, payload, serial);
+    }
+
+    fn start_drag_text_from(
+        &mut self,
+        origin: &wl_surface::WlSurface,
+        mime: &str,
+        payload: &[u8],
+        serial: u32,
+    ) {
         let manager = self
             .state
             .data_device_manager
@@ -3869,7 +3886,7 @@ impl TestClient {
         let source = manager.create_data_source(&self.qh, ());
         source.offer(mime.to_string());
         source.set_actions(wl_data_device_manager::DndAction::Copy);
-        device.start_drag(Some(&source), &self.surface, None, serial);
+        device.start_drag(Some(&source), origin, None, serial);
         self.state.data_source = Some(source);
         self.conn.flush().expect("flush start_drag");
         let _ = self.queue.roundtrip(&mut self.state);
