@@ -257,6 +257,47 @@ pub fn navigate(
     }
 }
 
+/// The focus candidate a line below `from`, or above it, and of those on that
+/// line the one nearest to `from`'s left edge. Wraps around, and starts at the
+/// first line, or the last, when `from` is not in the tree.
+#[must_use]
+pub fn navigate_line(
+    root: &Node,
+    tree: &LayoutTree,
+    from: Option<&Node>,
+    down: bool,
+) -> Option<Node> {
+    let mut ring = Vec::new();
+    collect(root, tree, FocusDirection::TabForward, &mut ring, 0);
+    // Left edge, centre, and the edge a move in this direction leaves by.
+    // Negated for up, so that further on is greater either way.
+    let mut spots: Vec<(Node, f32, f32, f32)> = ring
+        .into_iter()
+        .filter_map(|node| {
+            let b = tree.allocation(&node)?.border_box;
+            let centre = b.y + b.height / 2.0;
+            Some(if down {
+                (node, b.x, centre, b.y + b.height)
+            } else {
+                (node, b.x, -centre, -b.y)
+            })
+        })
+        .collect();
+    let current = from.and_then(|from| spots.iter().find(|spot| spot.0.ptr_eq(from)));
+    let (x, edge) = current.map_or((0.0, f32::MIN), |spot| (spot.1, spot.3));
+    // Rows may overlap a little, so it is the centre that has to be past it.
+    if spots.iter().any(|spot| spot.2 > edge) {
+        spots.retain(|spot| spot.2 > edge);
+    }
+    spots
+        .into_iter()
+        .min_by(|a, b| {
+            let aside = |spot: &(Node, f32, f32, f32)| (spot.1 - x).abs();
+            a.2.total_cmp(&b.2).then(aside(a).total_cmp(&aside(b)))
+        })
+        .map(|spot| spot.0)
+}
+
 /// Every focus candidate under `parent`, in `dir` order, depth first.
 fn collect(
     parent: &Node,
@@ -337,7 +378,7 @@ pub fn window_binding(ev: &KeyEvent) -> Option<Binding> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FOCUSABLE_CLASS, FocusDirection, focus_sort, is_focusable};
+    use super::{FOCUSABLE_CLASS, FocusDirection, focus_sort, is_focusable, navigate_line};
     use crate::css::cascade::CompiledSheet;
     use crate::css::computed::ResolveEnv;
     use crate::css::node::{Direction, Node, PseudoStates};
@@ -491,6 +532,26 @@ mod tests {
             vec!["b", "d", "a", "c"],
             "and it really is different from tree order"
         );
+    }
+
+    #[test]
+    fn a_line_up_or_down_is_the_nearest_on_the_next_row_and_wraps() {
+        // From left to right: b, d, a, c; b and a above d and c.
+        let grid = grid();
+        let next = |from: &str, down| {
+            let nodes = grid.container.children();
+            let from = nodes
+                .iter()
+                .find(|n| ids(std::slice::from_ref(*n)) == [from]);
+            let to = navigate_line(&grid.root, &grid.tree, from, down);
+            ids(to.as_slice()).concat()
+        };
+        assert_eq!(next("b", true), "d");
+        assert_eq!(next("c", false), "a");
+        assert_eq!(next("c", true), "a", "past the last row is the first");
+        assert_eq!(next("b", false), "d", "past the first row is the last");
+        assert_eq!(next("", true), "b");
+        assert_eq!(next("", false), "d");
     }
 
     #[test]

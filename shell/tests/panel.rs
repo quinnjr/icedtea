@@ -11,6 +11,7 @@ mod support;
 use std::sync::Arc;
 
 use icedtea_contract::WorkspaceInfo;
+use icedtea_harness::{TestClient, VirtualKeyboardClient};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
@@ -444,6 +445,64 @@ fn the_clipboard_popover_opens_pastes_and_dismisses() {
         "dismissing must not have pressed anything: {:?}",
         panel.clip_calls()
     );
+}
+
+/// The clipboard popover's search box can be typed in, though the panel takes
+/// no keyboard itself: the popover borrows it from the focused window, which
+/// sees none of the keys and has it back afterwards. Down goes to the entries.
+#[test]
+fn typing_in_the_clipboard_popover_searches_the_history() {
+    /// `KEY_S`: only the second entry has one.
+    const KEY_S: u32 = 31;
+    const KEY_ENTER: u32 = 28;
+    const KEY_DOWN: u32 = 108;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    let mut window = TestClient::map_toplevel(&panel.compositor.socket, "editor", "editor");
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    panel.send(Msg::Clip(Arc::new(ClipUpdate::History(vec![
+        clip_entry(10, "copied text"),
+        clip_entry(11, "second entry"),
+    ]))));
+    let (out_w, _) = panel.output();
+    panel.wait_until(
+        |lines| {
+            let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+            bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                .is_some_and(|w| (w - out_w as f32).abs() <= 2.0)
+        },
+        "the bar spans the output",
+    );
+
+    panel.open_clipboard("history_open_10");
+    let (x, y) = panel.popup_point("clip_search");
+    panel.click(x, y);
+    assert!(
+        window.wait_until(|w| !w.toplevel_has_keyboard()),
+        "the popover did not take the keyboard"
+    );
+    let keys = window.key_events();
+    keyboard.key_press(KEY_S);
+    panel.wait_until(
+        |lines| {
+            let has = |row: &str| lines.iter().any(|l| l.starts_with(row));
+            has("popup history_open_11 ") && !has("popup history_open_10 ")
+        },
+        "the search left only the entry that matches",
+    );
+
+    keyboard.key_press(KEY_DOWN);
+    keyboard.key_press(KEY_ENTER);
+    panel.wait_for_clip_calls(
+        |calls| calls == [("activate".to_string(), 11, false)],
+        "Down and Enter paste the entry that is left",
+    );
+    assert!(
+        window.wait_until(TestClient::toplevel_has_keyboard),
+        "the window did not get the keyboard back"
+    );
+    assert_eq!(window.key_events(), keys, "the window saw what was typed");
+    window.detach();
 }
 
 /// Every widget the panel puts on screen paints something at rest.

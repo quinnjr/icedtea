@@ -191,7 +191,7 @@ pub struct Panel {
     _panel: JoinHandle<()>,
     // Dropped last: killing the compositor first would take the panel's
     // connection out from under it mid-assertion.
-    _compositor: Compositor,
+    pub compositor: Compositor,
 }
 
 impl Panel {
@@ -303,7 +303,7 @@ impl Panel {
             background: (0, 0, 0),
             _dir: dir,
             _panel: panel_thread,
-            _compositor: compositor,
+            compositor,
         };
         let _ = panel.wait_for("alloc bar ");
 

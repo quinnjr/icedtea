@@ -1082,6 +1082,8 @@ struct ClientState {
     /// an actual key press/release delivered to this client, which is exactly
     /// what M4.4's lock-isolation test needs to observe.
     key_events: u32,
+    /// The surface that has the keyboard, from `wl_keyboard.enter`/`leave`.
+    keyboard_focus: Option<wl_surface::WlSurface>,
     /// What this client's own clipboard data source answers `send` with. The
     /// `wl_data_source` and clipboard `zwlr_data_control_source_v1` handlers read
     /// these; the *primary* data-control source has its own pair below so one
@@ -2068,7 +2070,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
         // `enter` (on focus) is the one this harness relies on. The `keymap`
         // event's fd is dropped with the event.
         match event {
-            wl_keyboard::Event::Enter { serial, .. } => state.last_serial = Some(serial),
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.last_serial = Some(serial);
+                state.keyboard_focus = Some(surface);
+            }
+            wl_keyboard::Event::Leave { .. } => state.keyboard_focus = None,
             wl_keyboard::Event::Key { serial, .. } => {
                 state.last_serial = Some(serial);
                 state.key_events = state.key_events.saturating_add(1);
@@ -4208,6 +4216,18 @@ impl TestClient {
         self.state.key_events
     }
 
+    /// Whether this client's toplevel, rather than a popup of it or another
+    /// client, has the keyboard.
+    pub fn toplevel_has_keyboard(&self) -> bool {
+        self.state.keyboard_focus.as_ref() == Some(&self.surface)
+    }
+
+    /// Whether the popup at `depth` (0 is the outermost) has the keyboard.
+    pub fn popup_has_keyboard(&self, depth: usize) -> bool {
+        let popup = self.popups.get(depth).map(|popup| &popup.surface);
+        popup.is_some() && self.state.keyboard_focus.as_ref() == popup
+    }
+
     /// One `roundtrip`, exposed so a transfer helper can drive an owner client
     /// whose data source must answer `send`.
     pub fn pump(&mut self) {
@@ -4528,6 +4548,31 @@ impl LayerPanelClient {
     /// `xdg_popup.configure`, in the **panel surface's** coordinates.
     pub fn popup_configured(&self) -> Option<(i32, i32, i32, i32)> {
         self.state.popup_geometries.first().copied().flatten()
+    }
+
+    /// Whether this panel's popup has the keyboard.
+    pub fn popup_has_keyboard(&self) -> bool {
+        let popup = self.popup.as_ref().map(|popup| &popup.surface);
+        popup.is_some() && self.state.keyboard_focus.as_ref() == popup
+    }
+
+    /// Whether the panel surface itself has the keyboard.
+    pub fn panel_has_keyboard(&self) -> bool {
+        self.state.keyboard_focus.as_ref() == Some(&self.surface)
+    }
+
+    /// How many `wl_keyboard.key` events this client has received, ever.
+    pub fn key_events(&self) -> u32 {
+        self.state.key_events
+    }
+
+    /// Destroy the panel's popup. No-op if none is open.
+    pub fn destroy_popup(&mut self) {
+        if let Some(popup) = self.popup.take() {
+            popup.destroy();
+            self.conn.flush().expect("flush popup destroy");
+            let _ = self.queue.roundtrip(&mut self.state);
+        }
     }
 
     /// Whether this panel's popup has received `xdg_popup.popup_done`.
@@ -5225,6 +5270,13 @@ impl SessionLockClient {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// How many `wl_keyboard.key` events this client has received, ever,
+    /// after one roundtrip.
+    pub fn key_events(&mut self) -> u32 {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.key_events
     }
 
     /// Whether `finished` has arrived on the active lock.
@@ -6031,6 +6083,11 @@ impl TextInputClient {
         let mut this = TextInputClient { client, text_input };
         this.pump();
         this
+    }
+
+    /// The client behind this text input, to open popups with.
+    pub fn client(&mut self) -> &mut TestClient {
+        &mut self.client
     }
 
     /// Enable text input on the current surface and commit.

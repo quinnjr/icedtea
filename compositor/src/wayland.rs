@@ -936,8 +936,9 @@ impl Wayland {
     pub(crate) fn popup_geometry(&self, popup: PopupKey) -> Option<Rectangle> {
         let runtime = self.runtime.as_ref()?;
         let handle = runtime.popup(popup.0)?;
-        let (x, y) = handle.toplevel_coords(0, 0);
         let geometry = handle.geometry();
+        // The library counts from the popup's parent.
+        let (x, y) = handle.toplevel_coords(geometry.x, geometry.y);
         Some(Rectangle {
             x,
             y,
@@ -968,6 +969,13 @@ impl Wayland {
         self.runtime
             .as_ref()
             .is_some_and(|runtime| runtime.popup_is_grabbing(popup.0))
+    }
+
+    /// Point the seat's keyboard at `popup`, past the grab its client took.
+    /// `None` if it did not take one or is not on screen, or if the session is
+    /// locked.
+    pub(crate) fn focus_popup_keyboard(runtime: &wlr::Runtime, popup: PopupKey) -> Option<()> {
+        runtime.focus_popup_keyboard(popup.0)
     }
 
     /// Send `xdg_popup.popup_done` to `popup` and, deepest-first, to every

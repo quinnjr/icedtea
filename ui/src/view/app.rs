@@ -22,7 +22,7 @@ use crate::view::render::{
 };
 use crate::view::{EventKind, Handlers, Kind, View};
 use crate::window::focus::{
-    Binding, FocusCause, FocusDirection, FocusRing, navigate, window_binding,
+    Binding, FocusCause, FocusDirection, FocusRing, navigate, navigate_line, window_binding,
 };
 use crate::window::pointer::{ImplicitGrab, hit_chain};
 use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
@@ -2204,6 +2204,16 @@ fn route_surface<Msg: Clone + 'static>(
     // resulting `FocusOut` like any other move.
     prune_hidden_focus(rt);
 
+    let in_popup =
+        matches!(event, InputEvent::Key(_)) && rt.keyboard_target != SurfaceTarget::Window;
+    // A popup has the keyboard from the start, and nothing in it the focus.
+    // Until something has, its keys go to its root.
+    let unfocused_popup = in_popup
+        && rt
+            .focus
+            .focus()
+            .is_none_or(|node| path_to(&rt.instances, &node).is_empty());
+
     let mut pending: Vec<(Node, Event)> = Vec::new();
     match event {
         InputEvent::PointerEnter { x, y, .. } | InputEvent::PointerMotion { x, y, .. } => {
@@ -2458,8 +2468,10 @@ fn route_surface<Msg: Clone + 'static>(
                 if next.is_some() {
                     rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
                 }
-            } else if let Some(node) = rt.focus.focus() {
+            } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
                 pending.push((node, Event::Key(key.clone())));
+            } else if unfocused_popup && let Some(root) = rt.instances.first() {
+                pending.push((root.node.clone(), Event::Key(key.clone())));
             }
         }
         InputEvent::Configure { size, states } => {
@@ -2537,6 +2549,7 @@ fn route_surface<Msg: Clone + 'static>(
         // was not what the user focused.
         if let Event::Key(key) = &ev
             && !handled
+            && !unfocused_popup
             && !key.repeat
             // A button that its own action greyed out still has the focus.
             && !is_insensitive(&node)
@@ -2551,6 +2564,20 @@ fn route_surface<Msg: Clone + 'static>(
                 &Event::Activate,
                 &mut cx,
             ));
+        }
+        // Up and Down go through a popup's rows the same way, as in a menu.
+        if let Event::Key(key) = &ev
+            && !handled
+            && in_popup
+            && let Some(Binding::Move(dir @ (FocusDirection::Up | FocusDirection::Down))) =
+                window_binding(key)
+        {
+            let from = rt.focus.focus();
+            let down = dir == FocusDirection::Down;
+            let next = navigate_line(&rt.root, &rt.layout, from.as_ref(), down);
+            if next.is_some() {
+                rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
+            }
         }
     }
 
