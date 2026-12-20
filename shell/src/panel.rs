@@ -715,6 +715,9 @@ fn windows(m: &PanelModel) -> View<Msg> {
         // config/client string before text-shaping (see `clamp_label`).
         buttons.push(
             button(&clamp_label(id))
+                // Its own node, or a pin leaving the row mid-click hands its
+                // press to the next one.
+                .key(id.as_str())
                 .id(&format!("pinned_{id}"))
                 .class("pinned")
                 .on_click(Msg::PinnedAppClicked(id.clone())),
@@ -1183,6 +1186,18 @@ mod tests {
             !panel_has_id(&windows(&m), "pinned_firefox"),
             "a running pinned app is the live window, not a duplicate"
         );
+    }
+
+    /// A pin leaves the row when its app opens a window, perhaps mid-click.
+    #[test]
+    fn a_pinned_button_keeps_its_identity_when_another_leaves() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec!["firefox".into(), "foot".into()];
+        let key = |m: &PanelModel, id: &str| by_id(&windows(m), id).expect(id).key.clone();
+        let (firefox, foot) = (key(&m, "pinned_firefox"), key(&m, "pinned_foot"));
+        assert!(foot.is_some() && firefox != foot);
+        m.taskbar_pinned.remove(0);
+        assert_eq!(key(&m, "pinned_foot"), foot);
     }
 
     #[test]

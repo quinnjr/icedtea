@@ -114,6 +114,23 @@ fn record_to_tile_group(
     Ok(TileGroup { name, ids, size })
 }
 
+/// One recency row's `(count, last_seq)`.
+fn recency_of(value: Value, path: &str) -> Result<(u64, u64), RegistryError> {
+    let Value::Record(row) = value else {
+        return Err(RegistryError::TypeMismatch {
+            path: path.to_string(),
+            expected: Tag::Record,
+            got: value.tag(),
+        });
+    };
+    let field = |name: &str| {
+        row.get(name)
+            .cloned()
+            .map_or(Ok(0), |value| as_u64(value, path))
+    };
+    Ok((field("count")?, field("last_seq")?))
+}
+
 impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let (pinned, _) = reg.get(PINNED)?;
@@ -132,34 +149,28 @@ impl LauncherConfig {
                 .strip_prefix(&format!("{RECENCY_ROOT}/"))
                 .unwrap_or(&path)
                 .to_string();
+            // No spec guards these rows. A bad one costs that app its launch
+            // count, not the user every pin; the next save drops it.
             let (value, _) = reg.get(&path)?;
-            let Value::Record(row) = value else {
-                return Err(RegistryError::TypeMismatch {
-                    path: path.clone(),
-                    expected: Tag::Record,
-                    got: value.tag(),
-                });
-            };
-            let count = row
-                .get("count")
-                .cloned()
-                .map(|v| as_u64(v, &path))
-                .transpose()?
-                .unwrap_or(0);
-            let last_seq = row
-                .get("last_seq")
-                .cloned()
-                .map(|v| as_u64(v, &path))
-                .transpose()?
-                .unwrap_or(0);
-            recency.insert(app_id, (count, last_seq));
+            match recency_of(value, &path) {
+                Ok(row) => {
+                    recency.insert(app_id, row);
+                }
+                Err(err) => tracing::warn!(%path, %err, "skipping an unreadable recency row"),
+            }
         }
         Ok(LauncherConfig {
             pinned: as_str_list(pinned, PINNED)?,
             tile_groups: as_record_list(groups, TILE_GROUPS)?
                 .into_iter()
-                .map(record_to_tile_group)
-                .collect::<Result<_, _>>()?,
+                .filter_map(|row| {
+                    record_to_tile_group(row)
+                        .inspect_err(
+                            |err| tracing::warn!(%err, "skipping an unreadable tile group"),
+                        )
+                        .ok()
+                })
+                .collect(),
             recency,
             taskbar_pinned,
         })
@@ -226,6 +237,43 @@ mod tests {
                 .unwrap()
                 .taskbar_pinned
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_row_costs_only_itself() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let group = TileGroup {
+            name: "Web".into(),
+            ids: vec!["firefox".into()],
+            size: 2,
+        };
+        let config = LauncherConfig {
+            pinned: vec!["firefox".into()],
+            tile_groups: vec![group.clone()],
+            recency: HashMap::from([("foot".to_string(), (3, 7))]),
+            ..LauncherConfig::default()
+        };
+        config.save(&reg).unwrap();
+        let mut bad = tile_group_to_record(&group);
+        bad.insert("size".to_string(), Value::Str("big".into()));
+        reg.set_many(&[
+            (recency_path("bad"), Value::Str("not a record".into())),
+            (
+                TILE_GROUPS.to_string(),
+                Value::RecordList(vec![bad, tile_group_to_record(&group)]),
+            ),
+        ])
+        .unwrap();
+        let back = LauncherConfig::load(&reg).unwrap();
+        assert_eq!(back.pinned, config.pinned);
+        assert_eq!(back.tile_groups, config.tile_groups);
+        assert_eq!(back.recency, config.recency);
+        back.save(&reg).unwrap();
+        assert!(
+            reg.get(&recency_path("bad")).is_err(),
+            "and saving drops it"
         );
     }
 
