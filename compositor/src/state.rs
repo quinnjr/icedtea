@@ -2610,6 +2610,9 @@ impl State {
                 self.release_layer_focus();
                 if self.window_manager.focus(id).is_some() {
                     self.sync_focus_change(previous);
+                } else {
+                    // It is not on screen.
+                    self.sync_seat_focus();
                 }
                 self.emit_pending();
             }
@@ -2651,6 +2654,8 @@ impl State {
         }
         if self.focus_before_popup == Some(root) {
             self.focus_before_popup = None;
+            // The keyboard may be on a popup that is gone with it.
+            self.seat_sync_owed = true;
         }
     }
 

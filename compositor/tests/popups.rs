@@ -1516,6 +1516,49 @@ fn a_launcher_keeps_the_keyboard_from_what_comes_up_during_its_menu() {
     assert!(!note.panel_has_keyboard());
 }
 
+/// The window that has the focus gets the keyboard back from the menu of one
+/// that goes away, or off screen.
+#[test]
+fn the_focused_window_has_the_keyboard_after_a_menu_whose_window_goes() {
+    for destroy in [true, false] {
+        let comp = Compositor::spawn();
+        let mut vp = VirtualPointerClient::spawn(&comp.socket);
+        let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+        let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+        let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+        let windows = comp.snapshot().windows;
+        let b_id = windows.iter().find(|w| w.app_id == "b.app").expect("b").id;
+        let content = content_rect_of(&comp, "a.app");
+        let inside = (
+            content.x + content.width / 2,
+            content.y + content.height / 2,
+        );
+        let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+        a.open_popup(menu(serial));
+        assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+        comp.send(icedtea_compositor::dbus::DbCommand::Focus(b_id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let b_focused = |comp: &Compositor| {
+            let windows = comp.snapshot().windows;
+            windows.iter().any(|w| w.id == b_id && w.focused)
+        };
+        while !b_focused(&comp) {
+            assert!(std::time::Instant::now() < deadline, "b is not focused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if destroy {
+            a.destroy_toplevel();
+        } else {
+            a.unmap();
+        }
+        assert!(
+            b.wait_until(TestClient::toplevel_has_keyboard),
+            "the keyboard is on nothing (destroyed: {destroy})"
+        );
+        b.detach();
+    }
+}
+
 /// A client that nobody did anything in cannot take the keyboard from the one
 /// being typed in by opening a menu: wlroots lets it have the grab.
 #[test]
