@@ -1743,3 +1743,30 @@ fn a_second_button_does_not_revive_the_click_that_closed_the_menu() {
         "{log:?}"
     );
 }
+
+/// Typing searches wherever the focus is: a click on "All apps" and back
+/// leaves it on that button.
+#[test]
+fn typing_searches_after_a_click_took_the_focus() {
+    use icedtea_ui::window::SurfaceTarget;
+    use xkbcommon::xkb::keysyms::{KEY_a, KEY_p};
+    let toggle = middle_of("launcher_all_toggle");
+    let mut steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::KeyboardEnter {
+            serial: 1,
+            target: SurfaceTarget::Window,
+        }),
+    ];
+    steps.extend(click(toggle));
+    steps.push(ScriptStep::Message(LauncherMsg::BackToPinned));
+    steps.push(ScriptStep::Capture);
+    steps.extend([key(KEY_a, Some("a")), ScriptStep::Capture]);
+    steps.extend([key(KEY_p, Some("p")), ScriptStep::Capture]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(log.contains(&r#"Typed("a")"#.to_string()), "{log:?}");
+    assert!(
+        log.contains(&r#"SearchChanged("ap")"#.to_string()),
+        "{log:?}"
+    );
+}

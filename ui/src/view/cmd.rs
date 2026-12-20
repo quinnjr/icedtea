@@ -56,6 +56,9 @@ pub enum Cmd<Msg> {
     ClosePopup(PopupKey),
     /// Move the focus.
     Focus(Node),
+    /// Move the focus to the window's widget with this id, which is how an
+    /// app's `update` names one: it never sees a [`Node`].
+    FocusId(String),
     /// Set the toplevel title.
     SetTitle(String),
     /// Minimise the toplevel.
@@ -123,6 +126,7 @@ impl<Msg> std::fmt::Debug for Cmd<Msg> {
                 .finish_non_exhaustive(),
             Cmd::ClosePopup(key) => f.debug_tuple("ClosePopup").field(key).finish(),
             Cmd::Focus(node) => write!(f, "Focus({})", node.name()),
+            Cmd::FocusId(id) => f.debug_tuple("FocusId").field(id).finish(),
             Cmd::SetTitle(title) => f.debug_tuple("SetTitle").field(title).finish(),
             Cmd::Minimize => f.write_str("Minimize"),
             Cmd::ToggleMaximized => f.write_str("ToggleMaximized"),

@@ -2628,6 +2628,18 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+            Cmd::FocusId(id) => {
+                let node = rt
+                    .root
+                    .descendants()
+                    .find(|node| node.id().is_some_and(|have| have.as_str() == id));
+                match node {
+                    Some(node) => rt
+                        .focus
+                        .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+                    None => tracing::warn!(%id, "no widget to focus"),
+                }
+            }
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
             // (M5-D3). Not window-bound, so it is never returned to `run`.

@@ -29,7 +29,7 @@ use icedtea_ui::view::builders::{
 };
 use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
 use icedtea_ui::widgets::{Orientation, Policy};
-use icedtea_ui::window::keyboard::KeyEvent;
+use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_RIGHT};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
@@ -114,6 +114,9 @@ pub enum LauncherMsg {
     SearchChanged(String),
     /// Enter inside the search box.
     SearchActivated,
+    /// Text typed while something other than the search box had the focus. It
+    /// is a search all the same, and the box takes over from here.
+    Typed(String),
     /// Arrow keys: Up/Down move within the filtered list, Left/Right jump
     /// across panes (pinned / all-apps / tiles section starts).
     MoveUp,
@@ -179,6 +182,8 @@ pub enum LauncherMsg {
     /// The keyboard focus moved, which takes over from the arrow keys'
     /// selection: Enter goes to whichever of the two was set last.
     FocusMoved,
+    /// The search box got or lost the keyboard focus.
+    SearchFocused(bool),
     /// Dismiss the open context menu (Escape).
     ContextMenuDismissed,
     /// The frame hook has published the pending menu's window-frame box;
@@ -334,6 +339,8 @@ pub struct LauncherModel {
     /// section: [`LauncherModel::seed`] reads `taskbar_pinned` back and
     /// [`LauncherModel::snapshot`] writes it out.
     taskbar_pins: TaskbarPins,
+    /// Whether the search box has the keyboard focus, and so takes text itself.
+    search_focused: bool,
     selected: Option<usize>,
     /// Which pane the selection is in: an app can have a row in several, and
     /// this is the one the arrows move from and the list scrolls to.
@@ -534,6 +541,7 @@ impl LauncherModel {
             menu_pending: Rc::new(RefCell::new(None)),
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
+            search_focused: false,
             selected: None,
             selected_pane: Section::All,
             selections: 0,
@@ -1049,6 +1057,11 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.selected = None;
             Cmd::None
         }
+        LauncherMsg::Typed(text) => {
+            let query = format!("{}{text}", m.query);
+            let _ = update(m, LauncherMsg::SearchChanged(query));
+            Cmd::FocusId("launcher_search".to_string())
+        }
         LauncherMsg::SearchActivated | LauncherMsg::ActivateSelected => m.launch_selected(),
         LauncherMsg::MoveUp | LauncherMsg::MoveDown => {
             move_vertical(m, matches!(msg, LauncherMsg::MoveUp))
@@ -1139,6 +1152,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             // The reopened menu gets a fresh key from the toolkit's `Opened`.
             m.menu_key = None;
             close_old
+        }
+        LauncherMsg::SearchFocused(focused) => {
+            m.search_focused = focused;
+            Cmd::None
         }
         LauncherMsg::FocusMoved => {
             m.selected = None;
@@ -1593,6 +1610,7 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
+    let typing = m.mode() != Mode::AllApps && !m.search_focused;
     let selected = m.selected.is_some();
     box_(Orientation::Vertical, [top_strip(m), body(m)])
         .id("launcher")
@@ -1600,7 +1618,7 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         .halign(Align::Fill)
         .vexpand(true)
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected))
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, typing))
 }
 
 /// The search box across the width, with the user chip at its trailing edge.
@@ -1665,6 +1683,8 @@ fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
         .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
         .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
         .on_activate(LauncherMsg::SearchActivated)
+        .on_focus_in(LauncherMsg::SearchFocused(true))
+        .on_focus_out(LauncherMsg::SearchFocused(false))
 }
 
 /// The mode-selected middle content.
@@ -2311,9 +2331,9 @@ fn rail_power() -> View<LauncherMsg> {
 /// Enter launches, Escape dismisses an open context menu (else closes the
 /// launcher).
 ///
-/// `on_key` sits on the root so keys bubble here from anywhere the
-/// `SearchEntry` does not consume them itself: it eats text and caret keys,
-/// while arrows-up/down, Enter (as `Activate`) and Escape reach this map.
+/// `on_key` sits on the root, which sees every key before the focused widget
+/// does: what this map declines goes on to it, text to the `SearchEntry` above
+/// all.
 ///
 /// Precondition: some node must hold the keyboard focus — with an empty
 /// focus ring `App` drops keys before any view sees them. `Exclusive`
@@ -2333,7 +2353,12 @@ fn rail_power() -> View<LauncherMsg> {
 /// (dismiss it), so the close-the-launcher fold only sees the key when no
 /// menu is up. So is `selected`: with nothing selected Enter is declined, and
 /// the toolkit presses the focused button with it.
-fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool) -> Option<LauncherMsg> {
+///
+/// `typing` is whether text is a search the box will not see: a click on a row
+/// or a button takes the focus off it. Not in the A–Z list, where a letter
+/// jumps, and not Space, which presses the button. With the focus in the box
+/// the text must be declined, since this map sees every key first.
+fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool, typing: bool) -> Option<LauncherMsg> {
     match ev.keysym {
         xkb::Keysym::Escape if menu_open => Some(LauncherMsg::ContextMenuDismissed),
         xkb::Keysym::Escape => Some(LauncherMsg::Close),
@@ -2344,6 +2369,13 @@ fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool) -> Option<LauncherMs
         xkb::Keysym::Down | xkb::Keysym::KP_Down => Some(LauncherMsg::MoveDown),
         xkb::Keysym::Left | xkb::Keysym::KP_Left => Some(LauncherMsg::MoveLeft),
         xkb::Keysym::Right | xkb::Keysym::KP_Right => Some(LauncherMsg::MoveRight),
+        _ if typing && !menu_open && !ev.mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) => ev
+            .utf8
+            .as_deref()
+            .filter(|text| {
+                !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+            })
+            .map(|text| LauncherMsg::Typed(text.to_string())),
         _ => None,
     }
 }

@@ -236,13 +236,19 @@ impl TextEditState {
 
     /// Replace the buffer from a prop, without recording an undo step — the
     /// model, not the user, made this change. A model write supersedes any
-    /// in-flight composition, so a pending preedit is dropped with it.
+    /// in-flight composition, so a pending preedit is dropped with it. A caret
+    /// at the end stays at the end, to go on typing after the new text.
     pub fn set_text(&mut self, text: &str, cx: &mut BuildCx<'_>) {
         if self.buffer == text {
             return;
         }
+        let at_end = self.cursor >= self.buffer.len();
         self.buffer = text.to_owned();
-        self.cursor = clamp_to_boundary(&self.buffer, self.cursor);
+        self.cursor = if at_end {
+            self.buffer.len()
+        } else {
+            clamp_to_boundary(&self.buffer, self.cursor)
+        };
         self.anchor = None;
         self.preedit = None;
         self.reshape(cx);
