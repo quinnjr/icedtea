@@ -8158,7 +8158,12 @@ impl wlr::ToplevelHandler for State {
             entry.mapped = true;
         }
         self.refresh_popup_geometry(key);
-        if self.wayland.popup_is_grabbing(key) && !self.wayland.popup_has_grab(key) {
+        let has_grab = self.wayland.popup_has_grab(key);
+        if let Some(entry) = self.popups.get_mut(&key) {
+            // It can also ask between its first commit and now.
+            entry.grabbing |= has_grab;
+        }
+        if self.wayland.popup_is_grabbing(key) && !has_grab {
             // Denied, for one because the user did nothing in its client, or
             // over already. xdg-shell has the popup dismissed then.
             tracing::debug!(popup = ?key, "dismissing a popup that has no grab any more");

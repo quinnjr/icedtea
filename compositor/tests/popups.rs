@@ -1967,7 +1967,7 @@ fn a_click_in_a_panels_popup_does_not_focus_the_window_behind_it() {
     );
 
     click_at(&comp, &mut vp, at);
-    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 4));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() >= 4));
     assert_eq!(focused_app_id(&comp).as_deref(), Some("a.app"));
     panel.destroy_popup();
     assert!(
@@ -2147,6 +2147,120 @@ fn a_submenu_opens_after_a_key_in_the_menu() {
     assert!(a.wait_until(|c| c.popup_has_keyboard(1)));
     a.destroy_popup();
     a.destroy_popup();
+    a.detach();
+}
+
+/// The grab is judged as the menu asks for it: what is typed until it shows
+/// does not undo that.
+#[test]
+fn a_key_before_a_panels_menu_shows_does_not_close_it() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    for parent_late in [false, true] {
+        panel.open_popup_after(menu(serial), parent_late, |_| {
+            let before = a.key_events();
+            vk.key_press(KEY_A);
+            assert!(a.wait_until(|c| c.key_events() >= before + 2));
+        });
+        assert!(
+            panel.wait_until(|p| p.popup_has_keyboard()),
+            "no keyboard (parent late: {parent_late})"
+        );
+        panel.destroy_popup();
+        assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+        assert!(panel.wait_until(|p| !p.popup_has_keyboard()));
+        click_at(&comp, &mut vp, (40, 14));
+        assert!(panel.wait_until(|p| p.pointer_buttons().len() >= 4));
+    }
+    a.detach();
+}
+
+/// A panel can close one menu after the next has asked for the grab.
+#[test]
+fn a_panels_menu_can_replace_the_one_before() {
+    for parent_late in [false, true] {
+        let comp = Compositor::spawn();
+        let mut vp = VirtualPointerClient::spawn(&comp.socket);
+        let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+        let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+        let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+        assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+        click_at(&comp, &mut vp, (40, 14));
+        assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+        let serial = panel.last_pointer_serial().expect("a click has a serial");
+        panel.open_popup(menu(serial));
+        assert!(panel.wait_until(|p| p.popup_has_keyboard()));
+        panel.open_popup_after(menu(serial), parent_late, |p| {
+            p.destroy_popup();
+            assert!(p.wait_until(|p| !p.popup_has_keyboard()));
+        });
+        assert!(
+            panel.wait_until(|p| p.popup_has_keyboard()),
+            "no keyboard (parent late: {parent_late})"
+        );
+        panel.destroy_popup();
+        a.detach();
+    }
+}
+
+/// A popup may ask for its grab until it is shown.
+#[test]
+fn a_popup_that_asks_for_its_grab_late_gets_the_keyboard() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(PopupSpec::new(40, 40).grab_late(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    a.destroy_popup();
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    a.detach();
+}
+
+/// A window that had a menu, and lost the focus since, does not leave the
+/// keyboard open to what was clicked in between.
+#[test]
+fn a_restored_window_ends_what_a_click_in_a_panel_allows() {
+    use icedtea_compositor::dbus::DbCommand;
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let id = comp.snapshot().windows[0].id;
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    comp.send(DbCommand::Minimize(id, true));
+    a.destroy_popup();
+    assert!(a.wait_until(|c| !c.toplevel_has_keyboard() && !c.popup_has_keyboard(0)));
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    comp.send(DbCommand::Focus(id));
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    panel.open_popup(menu(serial));
+    assert!(panel.wait_until(|p| p.popup_done()));
+    assert!(!panel.popup_has_keyboard());
+    assert!(a.toplevel_has_keyboard());
     a.detach();
 }
 

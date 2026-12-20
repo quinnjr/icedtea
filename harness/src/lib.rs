@@ -2665,6 +2665,8 @@ pub struct PopupSpec {
     /// first commit, as xdg-shell requires. The serial must come from
     /// [`TestClient::last_pointer_serial`] after a button press.
     pub grab: Option<u32>,
+    /// Whether `grab` is only sent after the first commit.
+    pub grab_late: bool,
     pub reactive: bool,
 }
 
@@ -2682,6 +2684,7 @@ impl PopupSpec {
             constraint_adjustment: PopupConstraint::empty(),
             offset: (0, 0),
             grab: None,
+            grab_late: false,
             reactive: false,
         }
     }
@@ -2712,6 +2715,15 @@ impl PopupSpec {
         PopupSpec {
             grab: Some(serial),
             ..self
+        }
+    }
+
+    /// As [`Self::grab`], after the first commit, which is allowed until the
+    /// popup is shown.
+    pub fn grab_late(self, serial: u32) -> Self {
+        PopupSpec {
+            grab_late: true,
+            ..self.grab(serial)
         }
     }
 
@@ -3727,7 +3739,7 @@ impl TestClient {
         let surface = compositor.create_surface(&self.qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(depth));
         let popup = xdg_surface.get_popup(Some(parent), &positioner, &self.qh, PopupRole(depth));
-        if let Some(serial) = spec.grab {
+        if let Some(serial) = spec.grab.filter(|_| !spec.grab_late) {
             let seat = self.state.seat.clone().expect("no wl_seat");
             // Before the first commit, per xdg-shell.
             popup.grab(&seat, serial);
@@ -3751,6 +3763,11 @@ impl TestClient {
             self.queue
                 .roundtrip(&mut self.state)
                 .expect("popup configure roundtrip");
+        }
+
+        if let Some(serial) = spec.grab.filter(|_| spec.grab_late) {
+            let seat = self.state.seat.clone().expect("no wl_seat");
+            popup.grab(&seat, serial);
         }
 
         let (_, _, cw, ch) = self.state.popup_geometries[depth].expect("just checked above");
@@ -4613,6 +4630,19 @@ impl LayerPanelClient {
             self.popup.is_none(),
             "open_popup called with a previous popup still live"
         );
+        self.open_popup_after(spec, false, |_| {});
+    }
+
+    /// As [`Self::open_popup`], with `between` run once the popup has asked for
+    /// its grab and is not shown yet. The layer surface only becomes its parent
+    /// after that if `parent_late`. A popup that is open yet is for `between` to
+    /// destroy.
+    pub fn open_popup_after(
+        &mut self,
+        spec: PopupSpec,
+        parent_late: bool,
+        between: impl FnOnce(&mut Self),
+    ) {
         let (w, h) = spec.size;
         assert!(w > 0 && h > 0, "popup size ({w}, {h}) must be positive");
 
@@ -4640,10 +4670,19 @@ impl LayerPanelClient {
         let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
         // NULL xdg parent, then reparented onto the layer surface.
         let popup = xdg_surface.get_popup(None, &positioner, &self.qh, PopupRole(0));
-        self.layer_surface.get_popup(&popup);
+        if !parent_late {
+            self.layer_surface.get_popup(&popup);
+        }
         if let Some(serial) = spec.grab {
             let seat = self.state.seat.clone().expect("no wl_seat");
             popup.grab(&seat, serial);
+        }
+        self.queue
+            .roundtrip(&mut self.state)
+            .expect("panel popup grab roundtrip");
+        between(self);
+        if parent_late {
+            self.layer_surface.get_popup(&popup);
         }
         self.state.ensure_popup_depth(0);
         self.state.popup_geometries[0] = None;
