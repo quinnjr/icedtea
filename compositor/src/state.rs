@@ -2202,13 +2202,14 @@ impl State {
     /// Finish `record_popup`'s grab bookkeeping once `Popup::grab_requested`
     /// is actually trustworthy (see `record_popup`'s doc on why it cannot be
     /// read at `new_popup` time). A no-op unless the popup both requested a
-    /// grab and `record_popup` has not already been corrected for it --
-    /// guards re-entry, since a popup can commit more than once.
+    /// grab, and has it still, and `record_popup` has not already been
+    /// corrected for it -- guards re-entry, since a popup can commit more than
+    /// once.
     fn reconcile_popup_grab(&mut self, popup: &wlr::Popup<'_>) {
-        if !popup.grab_requested() {
+        let key = crate::wayland::PopupKey::new(popup.id());
+        if !self.wayland.popup_has_grab(key) {
             return;
         }
-        let key = crate::wayland::PopupKey::new(popup.id());
         if let Some(entry) = self.popups.get_mut(&key) {
             entry.grabbing = true;
         }
@@ -2498,14 +2499,13 @@ impl State {
     /// An open menu would keep it, so that closes, as for a click elsewhere,
     /// and its parent does not get the focus back. One of the surface's own
     /// stays, as does any if the surface only takes keys on demand, and hands
-    /// the keyboard on when it closes.
+    /// the keyboard on when it closes. So does a drag when it ends.
     fn focus_new_layer(&mut self, id: wlr::LayerSurfaceId) -> Option<bool> {
         let menus = self.popups.values().filter(|entry| entry.grabbing);
         let mut roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
-        let mut stays = roots.remove(&PopupRoot::Layer(id));
+        roots.remove(&PopupRoot::Layer(id));
         let rt = self.wayland.runtime();
         if !rt.is_none_or(|rt| rt.layer_surface_wants_keyboard_now(id)) {
-            stays |= !roots.is_empty();
             roots.clear();
         }
         for root in &roots {
@@ -2516,7 +2516,7 @@ impl State {
                 self.focus_before_popup = None;
             }
         }
-        if stays && self.runtime_has_explicit_grab() {
+        if self.runtime_has_explicit_grab() {
             self.seat_sync_owed = true;
             return Some(true);
         }
@@ -2558,12 +2558,10 @@ impl State {
         if nothing_to_do || self.runtime_has_explicit_grab() {
             return;
         }
-        for entry in self.popups.values_mut().filter(|entry| entry.grabbing) {
-            // Not on screen yet: its grab is still to come.
-            if entry.mapped {
-                entry.grabbing = false;
-                entry.took_keyboard = false;
-            }
+        // Also one that is not on screen yet: its grab began as it asked.
+        for entry in self.popups.values_mut() {
+            entry.grabbing = false;
+            entry.took_keyboard = false;
         }
         self.restore_focus_after_popups();
     }
@@ -2615,7 +2613,10 @@ impl State {
                 }
                 self.emit_pending();
             }
-            PopupRoot::Layer(id) if self.layers.get(&id).is_some_and(|l| l.interactive) => {
+            PopupRoot::Layer(id)
+                if self.layers.get(&id).is_some_and(|l| l.interactive)
+                    && (self.layer_over_menus || self.or_keyboard_stack.is_empty()) =>
+            {
                 // Through the focus helper: restoring layer focus can itself
                 // move the seat off a composing text input.
                 let took = self
@@ -3976,7 +3977,10 @@ impl State {
             rt.activate_xwayland_surface(sid, true);
             rt.focus_xwayland_surface_keyboard(sid)
         });
-        if focused.is_some_and(|focused| focused.is_some()) {
+        // It is in the way only for now; see `sync_seat_focus`.
+        let later = focused == Some(None) && self.runtime_has_explicit_grab();
+        self.seat_sync_owed |= later;
+        if later || focused.is_some_and(|focused| focused.is_some()) {
             // Push onto the keyboard stack as the new top holder; move it up if
             // it was already present (a re-focus), so the stack never grows a
             // duplicate and `last()` always names the true current holder.
@@ -8142,6 +8146,13 @@ impl wlr::ToplevelHandler for State {
             entry.mapped = true;
         }
         self.refresh_popup_geometry(key);
+        if self.wayland.popup_is_grabbing(key) && !self.wayland.popup_has_grab(key) {
+            // Denied, for one because the user did nothing in its client, or
+            // over already. xdg-shell has the popup dismissed then.
+            tracing::debug!(popup = ?key, "dismissing a popup that has no grab any more");
+            self.popups_dismissed += self.wayland.dismiss_popup(key);
+            return;
+        }
         self.sync_popup_focus();
     }
 
@@ -8498,20 +8509,16 @@ impl wlr::ToplevelHandler for State {
                 self.add_managed_x11(surface);
                 // If the promoted surface had held the keyboard as a pop-up, it
                 // must keep it now that it is a managed toplevel. `add_managed_x11`
-                // focuses it in the model, but its `sync_seat_focus` is blocked by
-                // any parent menu still on the OR stack (the guard keeps the
-                // keyboard on an OR holder), so the new window would be focused yet
-                // keyboard-dead. Assert the seat directly. When `sid` was *not* the
-                // holder, a parent menu legitimately keeps the keyboard and we
-                // leave the seat alone.
+                // focuses it in the model, but `sync_seat_focus` prefers a parent
+                // menu still on the OR stack, or a layer surface, so the new
+                // window would be focused yet keyboard-dead: those go. When `sid`
+                // was *not* the holder, a parent menu legitimately keeps the
+                // keyboard and we leave the seat alone.
                 if was_holder && let Some(&wid) = self.xwayland_windows.get(&sid) {
+                    self.or_keyboard_stack.clear();
                     self.window_manager.focus(wid);
-                    // Same helper as every other focus push: keeping the seat
-                    // while promoted must not strand a composing overlay.
-                    let key = self.wayland.focus_key(Some(wid));
-                    self.change_keyboard_focus(|rt| {
-                        crate::wayland::Wayland::apply_focus_key(rt, key)
-                    });
+                    self.release_layer_focus();
+                    self.sync_seat_focus();
                 }
             }
         }

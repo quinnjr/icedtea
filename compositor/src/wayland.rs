@@ -957,18 +957,17 @@ impl Wayland {
     }
 
     /// Whether the client sent `xdg_popup.grab` for this popup.
-    ///
-    /// `#[allow(dead_code)]`: unlike its five neighbours this one has no
-    /// `state.rs` caller. wlroots owns the popup grab's whole lifetime
-    /// (contract §1.6), so the compositor's policy code asks
-    /// [`Self::has_explicit_grab`] -- "is *some* grab up?" -- rather than
-    /// per-popup. It is kept as the per-popup read the seam owes the model
-    /// for popup-level grab decisions (e.g. which chain to dismiss first).
     #[allow(dead_code)]
     pub(crate) fn popup_is_grabbing(&self, popup: PopupKey) -> bool {
         self.runtime
             .as_ref()
             .is_some_and(|runtime| runtime.popup_is_grabbing(popup.0))
+    }
+
+    /// Whether the grab that `popup` asked for was let have, and is not over.
+    pub(crate) fn popup_has_grab(&self, popup: PopupKey) -> bool {
+        let runtime = self.runtime();
+        runtime.is_some_and(|runtime| runtime.popup_has_grab(popup.0))
     }
 
     /// Where the surface with the keyboard is, in layout space, as drawn.

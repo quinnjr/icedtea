@@ -1125,6 +1125,53 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     behind.detach();
 }
 
+/// An X11 launcher that comes up while a Wayland menu is open has the keyboard
+/// once that closes, which is not its window's again then.
+#[test]
+fn an_override_redirect_launcher_gets_the_keyboard_after_a_wayland_menu() {
+    const BTN_LEFT: u32 = 0x110;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the OR launcher test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = icedtea_harness::VirtualKeyboardClient::spawn(&comp.socket);
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let frame = comp.snapshot().windows[0].geometry;
+    let at = (
+        f64::from(frame.x + frame.width / 2),
+        f64::from(frame.y + frame.height / 2),
+    );
+    let (width, height) = comp.output_size();
+    vp.motion_absolute(at.0, at.1, width as u32, height as u32);
+    vp.frame();
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    assert!(a.wait_until(|c| c.pointer_buttons().len() == 2));
+    let serial = a.last_pointer_serial().expect("a click has a serial");
+    a.open_grabbing_popup(serial, 60, 40);
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+
+    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    let launcher = poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1);
+    let launcher = launcher.expect("the launcher never appeared");
+    assert!(!launcher[0].keyboard_focused, "the menu lost the keyboard");
+    a.destroy_popup();
+    let has_it = poll_or(&comp, Duration::from_secs(5), |ps| ps[0].keyboard_focused);
+    assert!(has_it.is_some(), "the launcher has no keyboard");
+    a.detach();
+}
+
 /// M3 — window-type placement. A managed transient dialog (`WM_TRANSIENT_FOR` a
 /// parent, `_NET_WM_WINDOW_TYPE_DIALOG`) is centered over its parent's frame,
 /// rather than being cascade-placed like an ordinary top-level. Asserts against

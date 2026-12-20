@@ -3628,6 +3628,27 @@ impl TestClient {
         self.push_popup(&parent, spec);
     }
 
+    /// Ask for a popup with a grab, over the topmost popup if there is one, and
+    /// never show it.
+    pub fn request_popup(&mut self, serial: u32) {
+        let state = &self.state;
+        let compositor = state.compositor.clone().expect("no wl_compositor");
+        let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
+        let seat = state.seat.clone().expect("no wl_seat");
+        let depth = self.popups.len();
+        let parent = self.popups.last().map(|popup| &popup.xdg_surface);
+        let parent = parent.unwrap_or(&self.xdg_surface).clone();
+        let positioner = self.positioner_for(PopupSpec::new(40, 40));
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(depth));
+        let popup = xdg_surface.get_popup(Some(&parent), &positioner, &self.qh, PopupRole(depth));
+        popup.grab(&seat, serial);
+        self.state.ensure_popup_depth(depth);
+        surface.commit();
+        self.conn.flush().expect("flush popup request");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Open a child popup of this client's current topmost popup, so a test
     /// can build a nested menu chain.
     ///
