@@ -1770,3 +1770,17 @@ fn typing_searches_after_a_click_took_the_focus() {
         "{log:?}"
     );
 }
+
+/// The A–Z list's letters work from the rail's buttons as well.
+#[test]
+fn a_letter_jumps_with_the_focus_on_a_power_button() {
+    use xkbcommon::xkb::keysyms::KEY_t;
+    let mut steps = vec![ScriptStep::Capture];
+    steps.extend(click(middle_of("launcher_all_toggle")));
+    steps.push(ScriptStep::Capture);
+    steps.extend(click(middle_of("power_logout")));
+    steps.extend([ScriptStep::Capture, key(KEY_t, Some("t"))]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(log.contains(&"Power(Logout)".to_string()), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("LetterJump('t')"));
+}

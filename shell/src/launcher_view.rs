@@ -1610,7 +1610,11 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
-    let typing = m.mode() != Mode::AllApps && !m.search_focused;
+    let text_key: fn(&str) -> Option<LauncherMsg> = match m.mode() {
+        _ if m.search_focused || menu_open => |_| None,
+        Mode::AllApps => letter_jump,
+        Mode::Pinned | Mode::Results => typed,
+    };
     let selected = m.selected.is_some();
     box_(Orientation::Vertical, [top_strip(m), body(m)])
         .id("launcher")
@@ -1618,7 +1622,7 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         .halign(Align::Fill)
         .vexpand(true)
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, typing))
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key))
 }
 
 /// The search box across the width, with the user chip at its trailing edge.
@@ -1848,13 +1852,9 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
         }));
         group
     }));
-    // Spec §2: the letter jump lives in the A–Z list. `AllAppsToggled` clears
-    // the query, so it is armed here; the guard mirrors the root's own rule
-    // and keeps letters in the search box while a query is active.
-    let query_empty = m.query.trim().is_empty();
     let list = box_(Orientation::Vertical, rows).id("launcher_allapps");
-    // Spec §2: "a single scrollable A–Z list". The letter jump is on the whole
-    // view, header included: clicking `All apps ›` leaves the focus there.
+    // Spec §2: "a single scrollable A–Z list". Its letter jump is in
+    // [`root_key`], to work wherever the focus is.
     content_column(
         header,
         scrolling(
@@ -1865,17 +1865,6 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
         ),
     )
     .id("launcher_allapps_view")
-    .on_key(move |ev: &KeyEvent| {
-        if !query_empty {
-            return None;
-        }
-        let mut chars = ev.utf8.as_deref().unwrap_or("").chars();
-        match (chars.next(), chars.next()) {
-            // Enter, Escape and Space carry text too, and are not letters.
-            (Some(c), None) if c.is_alphanumeric() => Some(LauncherMsg::LetterJump(c)),
-            _ => None,
-        }
-    })
 }
 
 /// The left rail: Files and Settings at the top, Power pinned to the bottom
@@ -2336,29 +2325,24 @@ fn rail_power() -> View<LauncherMsg> {
 /// all.
 ///
 /// Precondition: some node must hold the keyboard focus — with an empty
-/// focus ring `App` drops keys before any view sees them. `Exclusive`
-/// gives the *surface* the seat's focus on open, but no *open-time* focus
-/// path is wired yet: focusing needs a post-layout `Node` handle after
-/// `KeyboardEnter` on the new surface, which is non-trivial and owned by
-/// Task 6. The focus mechanism itself exists — `Cmd::Focus(node)` moves
-/// the ring (`ui/src/view/app.rs`, with the `KeyboardEnter`-when-empty
-/// precedent in `ui/src/bin/window-probe.rs`) — it is the open-time
-/// wiring, not the mechanism, that is missing. Until that lands (pinned
-/// by the ignored
-/// `typing_at_open_reaches_the_search_box_without_a_prior_tab` gate) one
-/// Tab — first focusable in reading order — or one click focuses search,
-/// and everything below holds from there.
+/// focus ring `App` drops keys before any view sees them. `run_surface` opts
+/// in to [`App::with_autofocus_first`](icedtea_ui::view::App), which focuses
+/// the search box on open.
 ///
 /// `menu_open` is captured at view time: an open context menu owns Escape
 /// (dismiss it), so the close-the-launcher fold only sees the key when no
 /// menu is up. So is `selected`: with nothing selected Enter is declined, and
 /// the toolkit presses the focused button with it.
 ///
-/// `typing` is whether text is a search the box will not see: a click on a row
-/// or a button takes the focus off it. Not in the A–Z list, where a letter
-/// jumps, and not Space, which presses the button. With the focus in the box
-/// the text must be declined, since this map sees every key first.
-fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool, typing: bool) -> Option<LauncherMsg> {
+/// `text_key` is what text does here: a [`letter_jump`] in the A–Z list, a
+/// search ([`typed`]) elsewhere. It declines everything while the search box
+/// has the focus, since this map sees every key first.
+fn root_key(
+    ev: &KeyEvent,
+    menu_open: bool,
+    selected: bool,
+    text_key: fn(&str) -> Option<LauncherMsg>,
+) -> Option<LauncherMsg> {
     match ev.keysym {
         xkb::Keysym::Escape if menu_open => Some(LauncherMsg::ContextMenuDismissed),
         xkb::Keysym::Escape => Some(LauncherMsg::Close),
@@ -2369,13 +2353,27 @@ fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool, typing: bool) -> Opt
         xkb::Keysym::Down | xkb::Keysym::KP_Down => Some(LauncherMsg::MoveDown),
         xkb::Keysym::Left | xkb::Keysym::KP_Left => Some(LauncherMsg::MoveLeft),
         xkb::Keysym::Right | xkb::Keysym::KP_Right => Some(LauncherMsg::MoveRight),
-        _ if typing && !menu_open && !ev.mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) => ev
-            .utf8
-            .as_deref()
-            .filter(|text| {
-                !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control())
-            })
-            .map(|text| LauncherMsg::Typed(text.to_string())),
+        _ if !ev.mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) => {
+            ev.utf8.as_deref().and_then(text_key)
+        }
+        _ => None,
+    }
+}
+
+/// Text typed outside the search box starts a search. Not Space: it presses
+/// the focused button.
+fn typed(text: &str) -> Option<LauncherMsg> {
+    let searches =
+        !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control());
+    searches.then(|| LauncherMsg::Typed(text.to_string()))
+}
+
+/// Spec §2: a single letter jumps to its place in the A–Z list. Enter, Escape
+/// and Space carry text too, and are not letters.
+fn letter_jump(text: &str) -> Option<LauncherMsg> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_alphanumeric() => Some(LauncherMsg::LetterJump(c)),
         _ => None,
     }
 }
@@ -3847,8 +3845,8 @@ mod tests {
         // The A–Z list carries the jump (spec §2: it moved into the A–Z list).
         m.mode = Mode::AllApps;
         let all_apps = view(&m);
-        let msg = by_id(&all_apps, "launcher_allapps_view")
-            .expect("#launcher_allapps_view")
+        let msg = by_id(&all_apps, "launcher")
+            .expect("#launcher")
             .handlers
             .fire_key(EventKind::KeyPressed, &event)
             .expect("the A–Z list carries the letter jump");
@@ -3859,8 +3857,8 @@ mod tests {
             ..event.clone()
         };
         assert!(
-            by_id(&all_apps, "launcher_allapps_view")
-                .expect("#launcher_allapps_view")
+            by_id(&all_apps, "launcher")
+                .expect("#launcher")
                 .handlers
                 .fire_key(EventKind::KeyPressed, &enter)
                 .is_none()
