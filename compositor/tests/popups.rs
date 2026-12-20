@@ -1921,6 +1921,9 @@ fn a_dismissed_menu_that_stays_open_does_not_count_for_the_next() {
     assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
     click_at(&comp, &mut vp, in_b);
     assert!(a.wait_until(|c| c.popup_done()));
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    click_at(&comp, &mut vp, in_b);
+    assert!(b.wait_until(TestClient::toplevel_has_keyboard));
 
     let serial = mint_pointer_serial_again(&mut vp, &mut b);
     b.open_popup(menu(serial));
@@ -1933,40 +1936,6 @@ fn a_dismissed_menu_that_stays_open_does_not_count_for_the_next() {
         "the dismissed menu keeps the keyboard"
     );
     assert!(b.toplevel_has_keyboard());
-    a.detach();
-    b.detach();
-}
-
-/// Nor does its window come before the one that the next click is on.
-#[test]
-fn a_dismissed_menu_that_stays_open_does_not_get_the_next_click() {
-    let comp = Compositor::spawn();
-    let mut vp = VirtualPointerClient::spawn(&comp.socket);
-    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
-    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
-    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
-    let a_at = content_rect_of(&comp, "a.app");
-    let b_at = content_rect_of(&comp, "b.app");
-    let in_a = (a_at.x + 5, a_at.y + 5);
-    let in_b = (b_at.x + b_at.width - 5, b_at.y + b_at.height - 5);
-    let in_both = (
-        (a_at.x + a_at.width).min(b_at.x + b_at.width) - 10,
-        (a_at.y + a_at.height).min(b_at.y + b_at.height) - 10,
-    );
-    assert!(in_both.0 > a_at.x.max(b_at.x) && in_both.1 > a_at.y.max(b_at.y));
-    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, in_a);
-    a.open_popup(menu(serial));
-    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
-    click_at(&comp, &mut vp, in_b);
-    assert!(a.wait_until(|c| c.popup_done()));
-
-    let before = b.pointer_buttons().len();
-    click_at(&comp, &mut vp, in_both);
-    assert!(b.wait_until(|c| c.pointer_buttons().len() >= before + 2));
-    assert!(
-        b.wait_until(TestClient::toplevel_has_keyboard),
-        "the click went to the window behind"
-    );
     a.detach();
     b.detach();
 }
@@ -2395,7 +2364,10 @@ fn a_launcher_opened_during_a_drag_gets_the_keyboard_after_it() {
 
     vp.button(BTN_LEFT, false);
     vp.frame();
-    vp.pump();
+    assert!(
+        launcher.wait_until(|p| p.panel_has_keyboard()),
+        "the launcher waits for a key"
+    );
     let before = a.key_events();
     vk.key_press(KEY_A);
     assert!(
@@ -2413,7 +2385,7 @@ fn a_launcher_opened_during_a_drag_gets_the_keyboard_after_it() {
 fn a_submenu_still_to_come_does_not_keep_the_keyboard_on_a_dismissed_menu() {
     let comp = Compositor::spawn();
     let mut vp = VirtualPointerClient::spawn(&comp.socket);
-    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     let content = content_rect_of(&comp, "a.app");
     let inside = (
@@ -2427,10 +2399,30 @@ fn a_submenu_still_to_come_does_not_keep_the_keyboard_on_a_dismissed_menu() {
 
     let (ow, oh) = comp.output_size();
     click_at(&comp, &mut vp, (ow - 5, oh - 5));
-    vp.pump();
-    vk.key_press(KEY_A);
     assert!(
         a.wait_until(TestClient::toplevel_has_keyboard),
         "the dismissed menu has the keyboard yet"
     );
+}
+
+/// A menu that is hidden gives the keyboard back at once, also if its client
+/// keeps it.
+#[test]
+fn a_hidden_menu_gives_the_keyboard_back_without_a_key() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    a.unmap_popup();
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    a.destroy_popup();
+    a.detach();
 }

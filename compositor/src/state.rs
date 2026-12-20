@@ -2555,22 +2555,6 @@ impl State {
         popups
     }
 
-    /// Notice that the popups' grab is over, as it is from a click outside on,
-    /// without waiting for their client to close them: until then they would
-    /// still get the keys. To be called before a key or a press is handled.
-    fn end_popup_grabs(&mut self) {
-        let nothing_to_do = self.focus_before_popup.is_none() && !self.seat_sync_owed;
-        if nothing_to_do || self.runtime_has_explicit_grab() {
-            return;
-        }
-        // Also one that is not on screen yet: its grab began as it asked.
-        for entry in self.popups.values_mut() {
-            entry.grabbing = false;
-            entry.took_keyboard = false;
-        }
-        self.restore_focus_after_popups();
-    }
-
     /// Hand keyboard focus back to the chain's root once no popup of it has a
     /// grab any more; a tooltip may outlive the menu.
     ///
@@ -2586,7 +2570,7 @@ impl State {
     /// moved by something other than a click while the menu was up.
     fn restore_focus_after_popups(&mut self) {
         // Still up while the last popup goes off screen, for one. Later then:
-        // when that is destroyed, or at the next key or click.
+        // in `grab_ended`.
         if self.runtime_has_explicit_grab() {
             return;
         }
@@ -8879,7 +8863,6 @@ impl State {
 
 impl wlr::SeatHandler for State {
     fn key(&mut self, event: &wlr::KeyEvent<'_>) -> bool {
-        self.end_popup_grabs();
         let m = event.modifiers();
         let mods = to_model_modifiers(m.logo(), m.ctrl(), m.alt(), m.shift());
 
@@ -8962,14 +8945,6 @@ impl wlr::SeatHandler for State {
         // early return this gate gives everything past it.
         const BTN_LEFT: u32 = 0x110;
 
-        // What the press is on, before the next may raise another window there.
-        let above = pressed.then(|| self.press_above_windows(x, y)).flatten();
-        let window = self.window_at_point((x as i32, y as i32));
-        // Before this press focuses anything, not by the next key after it.
-        if pressed {
-            self.end_popup_grabs();
-        }
-
         // Set before any routing (Deviation 8): `begin_client_move`/
         // `begin_client_resize` gate an interactive move/resize on this, and
         // it must already reflect *this* event by the time anything below
@@ -9014,13 +8989,13 @@ impl wlr::SeatHandler for State {
                 // topmost-first order (review finding I1).
                 // It does not know of what else is above the windows, though.
                 let unmoved = self.focus_at_popup == self.model_focus();
-                match above {
+                match self.press_above_windows(x, y) {
                     Some(Some(id)) => {
                         self.focus_pressed_window(id);
                     }
                     Some(None) => return,
                     None => {
-                        let Some(id) = window else {
+                        let Some(id) = self.window_at_point(pointer) else {
                             return;
                         };
                         self.handle_pointer(PointerEvent::Press { id, pointer });
@@ -9051,8 +9026,22 @@ impl wlr::SeatHandler for State {
     /// wlr gap -- deliberately not worked around here.)
     fn touch_down(&mut self, _id: wlr::TouchId) {
         self.touch_active = true;
-        // It may have ended one, and what it starts may move the focus.
-        self.end_popup_grabs();
+    }
+
+    /// A popup's or drag's grab is over: what had to wait for that is due. The
+    /// popups' is over from a click outside on, and their client may be slow to
+    /// close them: until then they would still get the keys.
+    fn grab_ended(&mut self) {
+        let nothing_to_do = self.focus_before_popup.is_none() && !self.seat_sync_owed;
+        if nothing_to_do || self.runtime_has_explicit_grab() {
+            return;
+        }
+        // Also one that is not on screen yet: its grab began as it asked.
+        for entry in self.popups.values_mut() {
+            entry.grabbing = false;
+            entry.took_keyboard = false;
+        }
+        self.restore_focus_after_popups();
     }
 
     /// M7: a touch point went up. Re-derived rather than cleared: other
