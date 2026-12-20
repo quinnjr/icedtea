@@ -387,8 +387,7 @@ fn the_clipboard_popover_opens_pastes_and_dismisses() {
     );
 
     // 5. Open the popover and assert two rows.
-    let (cx, cy) = panel.point("clip");
-    panel.click(cx, cy);
+    panel.open_clipboard("history_open_10");
     panel.wait_until(
         |lines| {
             lines
@@ -417,15 +416,7 @@ fn the_clipboard_popover_opens_pastes_and_dismisses() {
 
     // 7. Reopen, replace the history underneath it, and assert one row — the
     //    open surface tracks the model (contract §6 P5-D2).
-    panel.click(cx, cy);
-    panel.wait_until(
-        |lines| {
-            lines
-                .iter()
-                .any(|l| l.starts_with("popup history_open_10 "))
-        },
-        "the popover reopened",
-    );
+    panel.open_clipboard("history_open_10");
     panel.send(Msg::Clip(Arc::new(ClipUpdate::History(vec![clip_entry(
         12, "only",
     )]))));

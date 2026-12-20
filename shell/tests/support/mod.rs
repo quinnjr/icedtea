@@ -552,6 +552,28 @@ impl Panel {
         panic!("{what} within 3 click attempts");
     }
 
+    /// Click the clipboard button until its popover shows `row`, for the same
+    /// reason as [`click_until_calls`](Self::click_until_calls).
+    ///
+    /// # Panics
+    ///
+    /// If no attempt opens it within budget.
+    pub fn open_clipboard(&mut self, row: &str) {
+        let prefix = format!("popup {row} ");
+        for _ in 0..3 {
+            let (x, y) = self.point("clip");
+            self.click(x, y);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if self.popup_report().iter().any(|l| l.starts_with(&prefix)) {
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        panic!("the popover did not show {row} within 3 click attempts");
+    }
+
     /// The `ClipCommands` counterpart.
     ///
     /// # Panics
