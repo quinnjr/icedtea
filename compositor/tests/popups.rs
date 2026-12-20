@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use icedtea_contract::Rectangle;
 use icedtea_harness::{
-    Compositor, InputMethodClient, PopupAnchor, PopupConstraint, PopupGravity, PopupSpec,
-    SessionLockClient, TestClient, TextInputClient, VirtualKeyboardClient, VirtualPointerClient,
+    Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
+    PopupGravity, PopupSpec, SessionLockClient, TestClient, TextInputClient, TouchClient,
+    VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1049,6 +1050,8 @@ fn destroying_a_parent_destroys_its_popup_chain_without_a_double_free() {
 
 /// `KEY_A`.
 const KEY_A: u32 = 30;
+/// evdev `KEY_LEFTSHIFT`.
+const KEY_LEFTSHIFT: u32 = 42;
 
 /// A menu: small, below its parent's top-left corner, and grabbing.
 fn menu(serial: u32) -> PopupSpec {
@@ -1314,14 +1317,22 @@ fn an_input_method_does_not_see_what_is_typed_at_the_lock_screen() {
         im.pump();
     }
 
+    vk.key_down(KEY_LEFTSHIFT);
+    assert!(im.wait_until(|im| im.grab_held() == (&[KEY_LEFTSHIFT], 1)));
+
     let mut locker = SessionLockClient::spawn(&comp.socket);
     locker.lock();
     assert!(locker.wait_locked(), "the session never locked");
-    im.pump();
+    vk.key_up(KEY_LEFTSHIFT);
+    vk.pump();
+    assert!(
+        im.wait_until(|im| im.grab_held() == (&[], 0)),
+        "the input method takes Shift to be down still"
+    );
     let before = im.grab_key_events();
     vk.key_press(KEY_A);
     vk.pump();
-    assert_eq!(locker.key_events(), 2, "the lock screen got no key");
+    assert_eq!(locker.key_events(), 3, "the lock screen got no key");
     im.pump();
     assert_eq!(im.grab_key_events(), before, "the input method read a key");
 
@@ -1442,4 +1453,139 @@ fn a_launcher_has_the_keyboard_back_after_a_panels_popup() {
         launcher.wait_until(|l| l.panel_has_keyboard()),
         "the launcher did not get the keyboard back"
     );
+}
+
+/// A client that nobody did anything in cannot take the keyboard from the one
+/// being typed in by opening a menu: wlroots lets it have the grab.
+#[test]
+fn an_uninvited_popup_does_not_get_the_keyboard() {
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut thief = TestClient::map_toplevel(&comp.socket, "thief.app", "thief");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    vk.key_press(KEY_A);
+    assert!(a.wait_until(|c| c.key_events() == 2));
+
+    thief.open_popup(menu(1));
+    vk.key_press(KEY_A);
+    assert!(
+        a.wait_until(|c| c.key_events() == 4),
+        "the window typed in lost its keys"
+    );
+    assert!(!thief.popup_has_keyboard(0));
+    thief.detach();
+    a.detach();
+}
+
+/// Nor does a menu get in the way of the lock screen: the first input ends it.
+#[test]
+fn a_popup_opened_while_locked_is_closed() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+
+    a.open_popup(menu(1));
+    click_at(&comp, &mut vp, (200, 200));
+    assert!(
+        a.wait_until(|c| c.popup_done()),
+        "the menu has its grab yet"
+    );
+    assert_eq!(
+        locker.pointer_buttons(),
+        2,
+        "the click was not the locker's"
+    );
+    vk.key_press(KEY_A);
+    vk.pump();
+    assert_eq!(locker.key_events(), 2);
+    a.detach();
+}
+
+/// A game that had the pointer locked has it again after the session was,
+/// without a click.
+#[test]
+fn a_locked_pointer_works_again_after_a_session_lock() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut game = PointerConstraintsClient::spawn(&comp.socket);
+    let content = content_rect_of(&comp, "icedtea-harness-pointer-constraints");
+    let (x, y) = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let (ow, oh) = comp.output_size();
+    vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+    vp.frame();
+    vp.pump();
+    game.pump();
+    game.lock_pointer();
+    game.pump();
+    let moves = |vp: &mut VirtualPointerClient, game: &mut PointerConstraintsClient| {
+        let before = game.relative_motion_events();
+        for _ in 0..3 {
+            vp.motion(3.0, 3.0);
+            vp.frame();
+            vp.pump();
+            game.pump();
+        }
+        game.relative_motion_events() - before
+    };
+    assert_eq!(moves(&mut vp, &mut game), 3);
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    assert_eq!(moves(&mut vp, &mut game), 0, "it sees the lock screen's");
+    locker.unlock();
+    moves(&mut vp, &mut game);
+    assert_eq!(moves(&mut vp, &mut game), 3, "the pointer is dead");
+}
+
+/// Locking ends a drag for its source too, and takes touch points from the
+/// window they are on.
+#[test]
+fn locking_cancels_drags_and_touches() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut source = TestClient::map_toplevel(&comp.socket, "popup.app", "popup");
+    let content = content_rect_of(&comp, "popup.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    mint_pointer_serial(&comp, &mut vp, &mut source, inside);
+    let buttons = source.pointer_buttons().len();
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    assert!(source.wait_until(|c| c.pointer_buttons().len() > buttons));
+    let serial = source.last_pointer_serial().expect("pressed");
+    source.start_drag_text("text/plain", b"dragged", serial);
+    source.pump();
+    assert_eq!(source.source_cancels(), 0);
+
+    let mut touched = TouchClient::spawn(&comp.socket, "touch.app", "touch");
+    let touch = content_rect_of(&comp, "touch.app");
+    let at = (f64::from(touch.x + 20), f64::from(touch.y + 20));
+    comp.inject_touch_down(at.0, at.1, 1, 0).expect("a touch");
+    assert!(touched.wait_until(|c| c.touch_downs().len() == 1));
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    assert!(
+        source.wait_until(|c| c.source_cancels() == 1),
+        "the source takes the drag to be going on"
+    );
+    assert!(touched.wait_until(|c| c.touch_cancels() == 1));
+    let moves = touched.touch_motions().len();
+    comp.inject_touch_motion(at.0 + 9.0, at.1 + 9.0, 1, 10);
+    touched.pump();
+    assert_eq!(touched.touch_motions().len(), moves);
+    comp.inject_touch_up(1, 20);
+    source.detach();
 }

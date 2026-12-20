@@ -1389,6 +1389,10 @@ struct ClientState {
     /// How many `zwp_input_method_keyboard_grab_v2.key` events this client has
     /// received -- the count test 9 asserts a grab intercepts.
     im_grab_key_events: u32,
+    /// Keycodes the keyboard grab was told are down, and not since up.
+    im_grab_held: Vec<u32>,
+    /// The depressed modifiers the keyboard grab was last told.
+    im_grab_depressed: u32,
     /// How many `zwp_input_method_keyboard_grab_v2.modifiers` events this
     /// client has received.
     im_grab_modifier_events: u32,
@@ -2528,10 +2532,17 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
         // Count the two events test 9 asserts a grab intercepts; keymap and
         // repeat_info carry nothing this harness needs.
         match event {
-            zwp_input_method_keyboard_grab_v2::Event::Key { .. } => {
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                key, state: down, ..
+            } => {
+                state.im_grab_held.retain(|held| *held != key);
+                if down == WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    state.im_grab_held.push(key);
+                }
                 state.im_grab_key_events = state.im_grab_key_events.saturating_add(1);
             }
-            zwp_input_method_keyboard_grab_v2::Event::Modifiers { .. } => {
+            zwp_input_method_keyboard_grab_v2::Event::Modifiers { mods_depressed, .. } => {
+                state.im_grab_depressed = mods_depressed;
                 state.im_grab_modifier_events = state.im_grab_modifier_events.saturating_add(1);
             }
             _ => {}
@@ -5296,6 +5307,13 @@ impl SessionLockClient {
         self.state.key_events
     }
 
+    /// How many `wl_pointer.button` events this client has received, ever,
+    /// after one roundtrip.
+    pub fn pointer_buttons(&mut self) -> usize {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.pointer_buttons.len()
+    }
+
     /// Whether `finished` has arrived on the active lock.
     pub fn is_finished(&self) -> bool {
         self.state.session_finished
@@ -6362,6 +6380,11 @@ impl InputMethodClient {
     /// How many `key` events the keyboard grab has intercepted.
     pub fn grab_key_events(&self) -> u32 {
         self.state.im_grab_key_events
+    }
+
+    /// The keycodes the keyboard grab takes to be down, and the modifiers.
+    pub fn grab_held(&self) -> (&[u32], u32) {
+        (&self.state.im_grab_held, self.state.im_grab_depressed)
     }
 
     /// How many `modifiers` events the keyboard grab has intercepted.
