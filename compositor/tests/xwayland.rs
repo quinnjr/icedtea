@@ -49,7 +49,10 @@ static X11_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// "the managed X11 window never entered the model" failures. Since the tests
 /// are serialized (see [`X11_TEST_LOCK`]) only one boot is ever in flight, so a
 /// long ceiling costs nothing on the happy path — a mapped window is observed in
-/// well under a second — and only ever bites a genuinely stuck one.
+/// well under a second — and only ever bites a genuinely stuck one. The
+/// windows that used to miss even this deadline were stuck rather than slow:
+/// wlroots left their `MapRequest` in libxcb's queue until other X traffic came
+/// along, which the `wlr` crate now works around (its `xwm_wake` module).
 /// `ICEDTEA_HARNESS_TIMEOUT_SECS` overrides the base budget, so a saturated
 /// host (a whole-workspace `cargo test` with many binaries in flight) can be
 /// given more room without editing the suite; the floor stays the historical
