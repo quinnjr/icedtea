@@ -37,8 +37,8 @@ const MAX_OVERSHOOT: f32 = 64.0;
 /// Spring-back time from a full overshoot.
 const SPRING: Duration = Duration::from_millis(200);
 
-/// Width of a classic (non-overlay) bar, px: the cross axis
-/// [`ScrollbarC`]'s own `measure` resolves Adwaita's slider rules to.
+/// Thickness of a classic (non-overlay) bar until the first layout says what
+/// the theme makes it, px.
 const CLASSIC_BAR: f32 = 14.0;
 /// Space left beyond a child that focus or `scroll_to` brings into view, px.
 const REVEAL_MARGIN: f32 = 4.0;
@@ -73,6 +73,8 @@ struct ContentBounds {
 
 /// `GtkScrolledWindow`.
 pub struct ScrolledWindowC {
+    /// The vertical bar's width and the horizontal bar's height, px.
+    thickness: (f32, f32),
     /// Current scroll offset, px, always within `0..=max`.
     pub offset: (f32, f32),
     /// `(content, page)` extents, px.
@@ -228,7 +230,7 @@ impl ScrolledWindowC {
         } else {
             self.visible_bars()
         };
-        let bar = |on: bool| if on { CLASSIC_BAR } else { 0.0 };
+        let bar = |on: bool, thickness: f32| if on { thickness } else { 0.0 };
         crate::widgets::set_viewport(
             &self.root,
             Viewport {
@@ -242,7 +244,7 @@ impl ScrolledWindowC {
                     self.content.min_height.unwrap_or(0.0),
                 ),
                 max_content: (self.content.max_width, self.content.max_height),
-                reserved: (bar(vbar), bar(hbar)),
+                reserved: (bar(vbar, self.thickness.0), bar(hbar, self.thickness.1)),
             },
         );
     }
@@ -261,6 +263,18 @@ impl ScrolledWindowC {
         let Some(extent) = self.shown_extent(tree) else {
             return;
         };
+        let measure = |bar: &Option<Node>, size: fn(Rect) -> f32| {
+            let allocation = tree.allocation(bar.as_ref()?)?;
+            Some(size(allocation.border_box)).filter(|size| *size > 0.0)
+        };
+        let thickness = (
+            measure(&self.vbar_node, |bar| bar.width).unwrap_or(self.thickness.0),
+            measure(&self.hbar_node, |bar| bar.height).unwrap_or(self.thickness.1),
+        );
+        if thickness != self.thickness {
+            self.thickness = thickness;
+            self.dirty = true;
+        }
         if extent != self.extent {
             self.extent = extent;
             let (max_x, max_y) = self.max_offset();
@@ -729,6 +743,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         let mut me = Self {
             offset: (0.0, 0.0),
             extent: ((0.0, 0.0), (0.0, 0.0)),
+            thickness: (CLASSIC_BAR, CLASSIC_BAR),
             kinetic: Kinetic::default(),
             overshoot: (0.0, 0.0),
             hbar: None,

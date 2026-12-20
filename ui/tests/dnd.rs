@@ -620,4 +620,18 @@ fn a_drag_from_a_childs_label_drags_the_button_around_it() {
         ["released"],
         "without a drag it is still a click"
     );
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            motion(120.0, 12.0),
+            event(InputEvent::Key(Headless::key("Escape"))),
+            button(false),
+            button(true),
+            button(false),
+        ]),
+        ["released"],
+        "only the click after a cancelled drag is one"
+    );
 }

@@ -976,17 +976,23 @@ impl LauncherModel {
         }
     }
 
-    /// Launch the selection, else the top hit; nothing when there is neither.
-    /// The A–Z list marks no top hit, so there Enter would start an app nobody
-    /// chose. A stale selection (list shrank under it) falls back to the top
-    /// hit rather than launching nothing. Works over the merged result list,
-    /// so Enter on a settings or file result opens that too.
+    /// The result Enter opens when none is selected, and the one row marked as
+    /// such: the best match of a search. Without a search nothing ranks one app
+    /// over another, so there is none, on the home view or the A–Z list.
+    fn top_hit<'a>(&self, results: &'a [SearchResult]) -> Option<&'a SearchResult> {
+        results.first().filter(|_| self.mode() == Mode::Results)
+    }
+
+    /// Launch the selection, else the [`top_hit`](Self::top_hit); nothing when
+    /// there is neither. A stale selection (list shrank under it) falls back
+    /// to the top hit rather than launching nothing. Works over the merged
+    /// result list, so Enter on a settings or file result opens that too.
     fn launch_selected(&mut self) -> Cmd<LauncherMsg> {
         let results = self.results();
         let Some(result) = self
             .selected
             .and_then(|i| results.get(i))
-            .or_else(|| results.first().filter(|_| self.mode() != Mode::AllApps))
+            .or_else(|| self.top_hit(&results))
         else {
             return Cmd::None;
         };
@@ -1668,7 +1674,7 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
         // `Results` uses the same ranked list the old `All` pane rendered.
         Mode::Pinned | Mode::Results => {
             let results = m.results();
-            let top = results.first().map(|result| result.id.clone());
+            let top = m.top_hit(&results).map(|result| result.id.clone());
             pinned_content(m, &results, top.as_deref())
         }
     }
@@ -3129,6 +3135,7 @@ mod tests {
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         m.on_close = Some(Rc::new(move || flag.set(true)));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("firefox".into()));
         assert!(
             classes(&view(&m), "app_firefox").contains(&"suggested-action".to_string()),
             "the row Enter launches is marked"
@@ -3142,17 +3149,20 @@ mod tests {
         assert!(closed.get(), "the panel is notified through on_close");
     }
 
-    /// The A–Z list marks no row as the top hit, so Enter has nothing to
-    /// launch there until one is selected.
+    /// Without a search no row is marked as the top hit, on the home view or
+    /// the A–Z list, so Enter has nothing to launch until one is selected.
     #[test]
-    fn enter_in_the_a_to_z_list_launches_only_a_selection() {
+    fn enter_without_a_search_launches_only_a_selection() {
         let (mut m, wm) = seeded();
         m.open = true;
-        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
-        assert_eq!(m.mode(), Mode::AllApps);
-        assert!(!classes(&view(&m), "app_firefox").contains(&"suggested-action".to_string()));
-        let _ = update(&mut m, LauncherMsg::SearchActivated);
-        assert!(wm.spawns.borrow().is_empty() && m.open);
+        for mode in [Mode::Pinned, Mode::AllApps] {
+            assert_eq!(m.mode(), mode);
+            let first = format!("app_{}", m.results()[0].id);
+            assert!(!classes(&view(&m), &first).contains(&"suggested-action".to_string()));
+            let _ = update(&mut m, LauncherMsg::SearchActivated);
+            assert!(wm.spawns.borrow().is_empty() && m.open, "{mode:?}");
+            let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        }
         let _ = update(&mut m, LauncherMsg::MoveDown);
         let _ = update(&mut m, LauncherMsg::SearchActivated);
         assert_eq!(wm.spawns.borrow().len(), 1);

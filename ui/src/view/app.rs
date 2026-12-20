@@ -644,7 +644,8 @@ struct Runtime<Msg> {
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
-    /// The buttons whose press went into dismissing a popup, until released;
+    /// The buttons whose press went into dismissing a popup, or a drag since
+    /// cancelled, until released: that release is not the end of a click;
     /// see [`dismiss_popup_on_press`].
     spent_clicks: Vec<u32>,
     /// The last pointer position in window-frame space, so a button event
@@ -2007,6 +2008,7 @@ fn route<Msg: Clone + 'static>(
         && rt.spent_clicks.contains(button)
     {
         if !pressed {
+            rt.grab.release(*button);
             rt.spent_clicks.retain(|spent| spent != button);
         }
         return Vec::new();
@@ -2405,6 +2407,7 @@ fn route_surface<Msg: Clone + 'static>(
                 && let Some(drag) = rt.dnd.take()
                 && drag.session.is_dragging()
             {
+                rt.spent_clicks.push(crate::window::layer::BTN_LEFT);
                 let ActiveDrag {
                     source, mut target, ..
                 } = drag;

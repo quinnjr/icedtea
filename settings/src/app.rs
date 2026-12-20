@@ -753,8 +753,11 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             // The switcher is wider than a default-sized window. Scrolling it
             // keeps that width its own: otherwise every page is laid out as
             // wide as the switcher, with its right edge off the surface.
+            // The bar gets its own space: over the tabs it would take clicks
+            // on their lower edge.
             scrolled_window(nav(m))
                 .vscrollbar_policy(Policy::Never)
+                .overlay_scrolling(false)
                 .halign(Align::Fill),
             stack([
                 page("appearance", "Appearance", pages::appearance::view(m)),
@@ -1358,6 +1361,28 @@ pub(crate) mod tests {
                 std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
             )
             .expect("the settings tree lays out")
+    }
+
+    /// The switcher is wider than the window, so it has a scrollbar, which
+    /// must not cover the tabs: it would take the clicks meant for them.
+    #[test]
+    fn the_switchers_scrollbar_is_below_the_tabs() {
+        let (m, _dir, _workers) = model();
+        let probe = probe_of(m);
+        let nav = probe
+            .root()
+            .descendants()
+            .find(|node| node.id().is_some_and(|id| id.as_str() == "nav"))
+            .expect("the switcher");
+        let scroller = nav.parent().expect("its scroller");
+        let bar = scroller
+            .children()
+            .into_iter()
+            .find(|node| &*node.name() == "scrollbar")
+            .expect("a scrollbar");
+        let rect = |node| probe.allocation(node).expect("laid out").border_box;
+        let (nav, bar) = (rect(&nav), rect(&bar));
+        assert!(bar.height > 0.0 && bar.y >= nav.bottom(), "{bar:?} {nav:?}");
     }
 
     /// The frame every page hangs off. Mutation check: drop `footer(m)` from
