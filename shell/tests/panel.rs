@@ -505,6 +505,45 @@ fn typing_in_the_clipboard_popover_searches_the_history() {
     window.detach();
 }
 
+/// A history longer than the popover scrolls: the arrow keys show where they
+/// go, past the entries below the edge.
+#[test]
+fn the_arrow_keys_scroll_a_long_clipboard_history() {
+    const KEY_ENTER: u32 = 28;
+    const KEY_UP: u32 = 103;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+    let mut window = TestClient::map_toplevel(&panel.compositor.socket, "editor", "editor");
+    assert!(window.wait_until(TestClient::toplevel_has_keyboard));
+    let entries = (10..40).map(|id| clip_entry(id, &format!("entry {id}")));
+    panel.send(Msg::Clip(Arc::new(ClipUpdate::History(entries.collect()))));
+    panel.open_clipboard("history_open_10");
+    let (_, clear) = panel.popup_point("clip_clear");
+    let (_, last) = panel.popup_point("history_open_39");
+    assert!(last > clear, "the history is not long enough for this");
+
+    assert!(window.wait_until(|w| !w.toplevel_has_keyboard()));
+    // Up from nothing is the last line, "Clear", and the next the last entry.
+    keyboard.key_press(KEY_UP);
+    keyboard.key_press(KEY_UP);
+    panel.wait_until(
+        |lines| {
+            let at = |row: &str| {
+                let line = lines.iter().rev().find(|l| l.starts_with(row))?;
+                line.split_whitespace().nth(3)?.parse::<f32>().ok()
+            };
+            at("popup history_open_39 ").is_some_and(|y| y < clear as f32)
+        },
+        "the last entry scrolled into view",
+    );
+    keyboard.key_press(KEY_ENTER);
+    panel.wait_for_clip_calls(
+        |calls| calls == [("activate".to_string(), 39, false)],
+        "Enter pastes the entry that was scrolled to",
+    );
+    window.detach();
+}
+
 /// Every widget the panel puts on screen paints something at rest.
 ///
 /// The gallery gate's rule, applied to an app: sample each reported

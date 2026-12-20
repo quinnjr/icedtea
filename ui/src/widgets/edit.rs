@@ -424,7 +424,8 @@ impl TextEditState {
     /// the controller should keep going (pointer, key, …).
     ///
     /// An IME session follows the focus: `FocusIn` enables (with the
-    /// buffer's current state), `FocusOut` disables. Composition applies to
+    /// buffer's current state), as does `TextInputEnter`, when the surface gets
+    /// the keyboard back; `FocusOut` disables. Composition applies to
     /// the engine; only a real buffer change fires `Change` (and re-syncs
     /// the new surrounding text back to the IME, which is what lets the
     /// relay re-forward it).
@@ -436,7 +437,7 @@ impl TextEditState {
         purpose: ContentPurpose,
     ) -> Option<Vec<Msg>> {
         match ev {
-            Event::FocusIn { .. } => {
+            Event::FocusIn { .. } | Event::TextInputEnter => {
                 let tree = cx.tree;
                 let node = cx.node;
                 cx.cmds

@@ -97,6 +97,9 @@ pub enum Event {
     },
     /// This node lost the focus.
     FocusOut,
+    /// The surface can have an IME session (again), where this node has the
+    /// focus. Whatever was enabled before is forgotten.
+    TextInputEnter,
     /// An IME `preedit_string` landed for the focused node: display-only
     /// composing text, never written to the buffer.
     ImePreedit {

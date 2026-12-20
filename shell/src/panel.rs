@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use icedtea_contract::ClipEntry;
 use icedtea_ui::layout::{Align, Rect};
-use icedtea_ui::view::builders::{SearchEntryExt, box_, button, center_box, search_entry};
+use icedtea_ui::view::builders::{
+    ScrolledWindowExt, SearchEntryExt, box_, button, center_box, scrolled_window, search_entry,
+};
 use icedtea_ui::view::{Cmd, InboxSender, View};
-use icedtea_ui::widgets::Orientation;
+use icedtea_ui::widgets::{Orientation, Policy};
 use icedtea_ui::window::pointer::BTN_MIDDLE;
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
@@ -868,11 +870,18 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
                 .id("clip_search")
                 .placeholder("Search clipboard")
                 .on_change(|text: &str| Msg::ClipSearch(text.to_owned())),
-            box_(Orientation::Vertical, rows).id("history"),
+            scrolled_window(box_(Orientation::Vertical, rows).id("history"))
+                .id("history_scroller")
+                .hscrollbar_policy(Policy::Never)
+                .vscrollbar_policy(Policy::Automatic)
+                .scroll_reset(query)
+                .halign(Align::Fill)
+                .vexpand(true),
             button("Clear").id("clip_clear").on_click(Msg::ClipCleared),
         ],
     )
     .id("popover")
+    .vexpand(true)
 }
 
 /// Contract §3.4's spelling, for callers that do hold the model.

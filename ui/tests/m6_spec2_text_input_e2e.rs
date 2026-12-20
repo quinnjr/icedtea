@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_harness::{Compositor, InputMethodClient, VirtualKeyboardClient, VirtualPointerClient};
+use icedtea_harness::{
+    Compositor, InputMethodClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+};
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::text_input::{ContentHint, ContentPurpose, Snapshot};
@@ -336,5 +338,22 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
             .is_some_and(|(text, _, _)| text == "にちa")),
         "the relay never re-forwarded the typed surrounding, saw {:?}",
         im.surroundings()
+    );
+
+    // Another window has the keyboard for a while. Composition goes on when it
+    // comes back, to the entry that had the focus all along.
+    let other = TestClient::map_toplevel(&socket, "other.app", "other");
+    assert!(
+        poll_until(Instant::now() + Duration::from_secs(20), || {
+            !compositor.input_method_active()
+        }),
+        "the entry kept its session without the keyboard"
+    );
+    drop(other);
+    assert!(
+        poll_until(Instant::now() + Duration::from_secs(20), || {
+            compositor.input_method_active()
+        }),
+        "the entry has the keyboard again, but no session"
     );
 }

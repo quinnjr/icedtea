@@ -11,7 +11,7 @@
 //! until then every mutation here behaves exactly as it does in any test
 //! that never binds a toplevel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use std::time::Instant;
@@ -229,12 +229,8 @@ pub struct PopupEntry {
     /// The client sent `xdg_popup.grab`. Observed, never driven: wlroots owns
     /// the grab's whole lifetime (contract §1.6).
     pub grabbing: bool,
-    /// Whether no other popup on this `root` was recorded yet when this one
-    /// was. Captured once, at record time, for `reconcile_popup_grab` to
-    /// finish the "only the chain's first popup parks a restore target"
-    /// decision `record_popup` starts -- see that field's use there for why
-    /// it cannot finish the decision itself.
-    chain_was_empty_at_record: bool,
+    /// Its grab is over, though the client has not closed it yet.
+    grab_over: bool,
     /// Whether the popup currently has a buffer on screen.
     pub mapped: bool,
     /// Where the popup is, in its `root`'s surface coordinates. Committed
@@ -2166,9 +2162,6 @@ impl State {
         let output = self.popup_output_of_root(root);
         let sequence = self.next_popup_sequence;
         self.next_popup_sequence += 1;
-        // Read before the insert: "was this chain empty" must not count the
-        // popup being recorded.
-        let chain_was_empty = !self.popups.values().any(|entry| entry.root == root);
         self.popups.insert(
             popup,
             PopupEntry {
@@ -2177,7 +2170,7 @@ impl State {
                 output,
                 sequence,
                 grabbing,
-                chain_was_empty_at_record: chain_was_empty,
+                grab_over: false,
                 // False until `popup_mapped`, exactly as `LayerEntry::mapped`
                 // is: a popup with no buffer yet is not on screen and must not
                 // answer `popup_at_point`.
@@ -2191,10 +2184,9 @@ impl State {
             },
         );
         self.popup_stack.push(popup);
-        // Deviation D3: only a grabbing chain parks a restore target, and only
-        // its first popup does -- a submenu opening over a menu must not
-        // overwrite the window the whole chain came from.
-        if grabbing && chain_was_empty {
+        // Deviation D3: only a grabbing chain parks a restore target. The whole
+        // chain has the one root, so a submenu parks what its menu did.
+        if grabbing {
             self.focus_before_popup = Some(root);
         }
     }
@@ -2212,19 +2204,14 @@ impl State {
         let Some(entry) = self.popups.get(&key) else {
             return;
         };
-        if entry.grabbing {
+        if entry.grabbing || entry.grab_over {
             return;
         }
         let root = entry.root;
-        let chain_was_empty = entry.chain_was_empty_at_record;
         if let Some(entry) = self.popups.get_mut(&key) {
             entry.grabbing = true;
         }
-        // Same condition `record_popup` applies, just evaluated now that the
-        // grab is known for certain.
-        if chain_was_empty {
-            self.focus_before_popup = Some(root);
-        }
+        self.focus_before_popup = Some(root);
     }
 
     /// Drop `popup` from the model. A no-op, panic-free, on a key this
@@ -2466,6 +2453,23 @@ impl State {
         }
     }
 
+    /// Give the keyboard to a layer surface that just came to ask for it.
+    /// `None` without a runtime, `Some(false)` if it could not have it.
+    ///
+    /// An open menu would keep it, so that closes, as for a click elsewhere,
+    /// and its parent does not get the focus back.
+    fn focus_new_layer(&mut self, id: wlr::LayerSurfaceId) -> Option<bool> {
+        let menus = self.popups.values().filter(|entry| entry.grabbing);
+        let roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
+        for root in roots {
+            for popup in self.popup_chain(root) {
+                self.popups_dismissed += self.wayland.dismiss_popup(popup);
+            }
+            self.focus_before_popup = None;
+        }
+        self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id).is_some())
+    }
+
     /// The popup the keyboard belongs to: the last opened of those that are on
     /// screen and have a grab.
     fn keyboard_popup(&self) -> Option<crate::wayland::PopupKey> {
@@ -2480,8 +2484,25 @@ impl State {
         })
     }
 
-    /// Hand keyboard focus back to the chain's root once a grabbing chain has
-    /// fully emptied.
+    /// Notice that the popups' grab is over, as it is from a click outside on,
+    /// without waiting for their client to close them: until then they would
+    /// still get the keys. To be called before a key or a press is handled.
+    fn end_popup_grabs(&mut self) {
+        if self.focus_before_popup.is_none() || self.runtime_has_explicit_grab() {
+            return;
+        }
+        for entry in self.popups.values_mut().filter(|entry| entry.grabbing) {
+            // Not on screen yet: its grab is still to come.
+            if entry.mapped {
+                entry.grabbing = false;
+                entry.grab_over = true;
+            }
+        }
+        self.restore_focus_after_popups();
+    }
+
+    /// Hand keyboard focus back to the chain's root once no popup of it has a
+    /// grab any more; a tooltip may outlive the menu.
     ///
     /// Only a grabbing chain ever parks a target (deviation D3), so this is a
     /// no-op for tooltips and non-modal popovers. Points focus at the
@@ -2493,9 +2514,19 @@ impl State {
     /// menu) drops the target and re-derives the seat from the model instead,
     /// and so does a panel that takes no keyboard itself.
     fn restore_focus_after_popups(&mut self) {
-        let Some(root) = self.focus_before_popup.take() else {
+        let Some(root) = self.focus_before_popup else {
             return;
         };
+        // Still up while the last popup goes off screen, for one. Later then:
+        // when that is destroyed, or at the next key or click.
+        if self.runtime_has_explicit_grab() {
+            return;
+        }
+        let mut popups = self.popups.values();
+        if popups.any(|entry| entry.root == root && entry.grabbing) {
+            return;
+        }
+        self.focus_before_popup = None;
         match root {
             PopupRoot::Window(id) if self.window_manager.get(id).is_some() => {
                 let previous = self.focused_id();
@@ -2848,11 +2879,7 @@ impl State {
             // `wlr::Runtime`; with one attached, only an actual grab
             // records the claim. Through the focus helper, so taking the
             // keyboard off a composing text input hides its overlay.
-            let took = match self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id)) {
-                Some(took) => took.is_some(),
-                None => true,
-            };
-            if took {
+            if self.focus_new_layer(id).unwrap_or(true) {
                 self.layer_focus = Some(id);
             } else {
                 // Finding 8, errors: mirrors `layer_surface_mapped`'s own
@@ -3374,7 +3401,12 @@ impl State {
         // keyboard focus end-to-end, for a harness limitation documented
         // on `arrange_layers_leaves_layer_focus_alone_and_unmap_clears_it`
         // (this file's `mod tests`).
-        if layer_holds_keyboard_focus(self.layer_focus, &self.layers) {
+        // Put back rather than left alone, though: a lock or a popup may have
+        // taken the keyboard in between, and this is how it returns.
+        if let Some(id) = self.layer_focus
+            && layer_holds_keyboard_focus(self.layer_focus, &self.layers)
+        {
+            self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id));
             return;
         }
         // An override-redirect pop-up that took the keyboard (a keyboard-
@@ -3385,11 +3417,10 @@ impl State {
         // stack is the current holder; the OR unmap/destroy/flip paths pop it
         // (handing the keyboard to the parent menu beneath, or, when the stack
         // empties, calling this so the model's focus is restored).
-        if self
-            .or_keyboard_stack
-            .last()
-            .is_some_and(|id| self.override_redirect.contains_key(id))
+        if let Some(&sid) = self.or_keyboard_stack.last()
+            && self.override_redirect.contains_key(&sid)
         {
+            self.change_keyboard_focus(|rt| rt.focus_xwayland_surface_keyboard(sid));
             return;
         }
         let focused = self
@@ -7865,10 +7896,10 @@ impl wlr::ToplevelHandler for State {
         // off a composing text input hides its overlay. No runtime (every
         // unit test) returns silently, exactly like the old early return —
         // only a live miss logs.
-        let Some(took) = self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id)) else {
+        let Some(took) = self.focus_new_layer(id) else {
             return;
         };
-        if took.is_some() {
+        if took {
             self.layer_focus = Some(id);
         } else {
             // Finding 8, errors: an interactive panel that just mapped and
@@ -8009,7 +8040,11 @@ impl wlr::ToplevelHandler for State {
     fn popup_unmapped(&mut self, id: wlr::PopupId) {
         if let Some(entry) = self.popups.get_mut(&crate::wayland::PopupKey::new(id)) {
             entry.mapped = false;
+            // Its grab ends with that, and cannot be had again.
+            entry.grab_over |= entry.grabbing;
+            entry.grabbing = false;
         }
+        self.restore_focus_after_popups();
         self.sync_popup_focus();
     }
 
@@ -8030,17 +8065,12 @@ impl wlr::ToplevelHandler for State {
     /// told about -- contract §1.3's caveat, the same posture
     /// `layer_surface_destroyed` takes.
     ///
-    /// When this empties the chain, focus goes back to the chain's root
+    /// When this was the last with a grab, focus goes back to the chain's root
     /// (focus rule 3, deviation D3).
     fn popup_destroyed(&mut self, id: wlr::PopupId) {
         let key = crate::wayland::PopupKey::new(id);
-        let Some(root) = self.popup_root(key) else {
-            return;
-        };
         self.forget_popup(key);
-        if self.popup_chain(root).is_empty() {
-            self.restore_focus_after_popups();
-        }
+        self.restore_focus_after_popups();
         self.sync_popup_focus();
     }
 
@@ -8708,6 +8738,7 @@ impl State {
 
 impl wlr::SeatHandler for State {
     fn key(&mut self, event: &wlr::KeyEvent<'_>) -> bool {
+        self.end_popup_grabs();
         let m = event.modifiers();
         let mods = to_model_modifiers(m.logo(), m.ctrl(), m.alt(), m.shift());
 
@@ -8789,6 +8820,11 @@ impl wlr::SeatHandler for State {
         // below (review: state.rs:2050-2056) -- both need it before the
         // early return this gate gives everything past it.
         const BTN_LEFT: u32 = 0x110;
+
+        // Before this press focuses anything, not by the next key after it.
+        if pressed {
+            self.end_popup_grabs();
+        }
 
         // Set before any routing (Deviation 8): `begin_client_move`/
         // `begin_client_resize` gate an interactive move/resize on this, and

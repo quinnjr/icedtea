@@ -443,6 +443,18 @@ mod tests {
         assert!(sync, "FocusIn must sync surrounding, saw {:?}", cx.cmds);
     }
 
+    /// A popup that closes gives the keyboard back to its window, whose entry
+    /// had the focus all along; its session has to be started again.
+    #[test]
+    fn a_surface_that_gets_the_ime_back_enables_it_again() {
+        let (mut hx, built) = entry_hi();
+        let mut c = built.controller;
+        let mut cx = hx.event_cx::<String>(&built.node);
+        c.on_event(&Event::TextInputEnter, &mut cx);
+        let (enable, sync, _) = ime_cmds(cx.cmds);
+        assert!(enable && sync, "saw {:?}", cx.cmds);
+    }
+
     #[test]
     fn focus_out_disables_ime() {
         // mutation: drop the `FocusOut` arm and the IME session leaks across

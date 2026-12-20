@@ -6,7 +6,7 @@
 //! Overlay's layers are all laid out in an order their tree does not describe.
 
 use crate::css::node::{Direction, Node, PseudoStates};
-use crate::layout::LayoutTree;
+use crate::layout::{LayoutTree, Rect};
 use crate::window::keyboard::{KeyEvent, Mods};
 use xkbcommon::xkb;
 
@@ -269,33 +269,39 @@ pub fn navigate_line(
 ) -> Option<Node> {
     let mut ring = Vec::new();
     collect(root, tree, FocusDirection::TabForward, &mut ring, 0);
-    // Left edge, centre, and the edge a move in this direction leaves by.
-    // Negated for up, so that further on is greater either way.
-    let mut spots: Vec<(Node, f32, f32, f32)> = ring
-        .into_iter()
-        .filter_map(|node| {
-            let b = tree.allocation(&node)?.border_box;
-            let centre = b.y + b.height / 2.0;
-            Some(if down {
-                (node, b.x, centre, b.y + b.height)
-            } else {
-                (node, b.x, -centre, -b.y)
-            })
-        })
-        .collect();
-    let current = from.and_then(|from| spots.iter().find(|spot| spot.0.ptr_eq(from)));
-    let (x, edge) = current.map_or((0.0, f32::MIN), |spot| (spot.1, spot.3));
-    // Rows may overlap a little, so it is the centre that has to be past it.
-    if spots.iter().any(|spot| spot.2 > edge) {
-        spots.retain(|spot| spot.2 > edge);
+    if !down {
+        ring.reverse();
     }
-    spots
-        .into_iter()
-        .min_by(|a, b| {
-            let aside = |spot: &(Node, f32, f32, f32)| (spot.1 - x).abs();
-            a.2.total_cmp(&b.2).then(aside(a).total_cmp(&aside(b)))
-        })
-        .map(|spot| spot.0)
+    // What is scrolled out of view may lie level with something outside the
+    // scroller, so those two are on one line only within the same one.
+    let scroller = |node: &Node| node.ancestors().find(|n| tree.viewport_clip(n).is_some());
+    let level = |a: &Node, b: &Node| {
+        let (Some(a_box), Some(b_box)) = (tree.allocation(a), tree.allocation(b)) else {
+            return false;
+        };
+        let (a_box, b_box) = (a_box.border_box, b_box.border_box);
+        let within = |inner: Rect, outer: Rect| {
+            let centre = inner.y + inner.height / 2.0;
+            centre > outer.y && centre < outer.y + outer.height
+        };
+        let same_scroller = match (scroller(a), scroller(b)) {
+            (Some(a), Some(b)) => a.ptr_eq(&b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_scroller && (within(a_box, b_box) || within(b_box, a_box))
+    };
+    let from = from.and_then(|from| ring.iter().position(|node| node.ptr_eq(from)));
+    let next = from.and_then(|at| (at + 1..ring.len()).find(|i| !level(&ring[at], &ring[*i])));
+    let start = next.unwrap_or(0);
+    let left = |node: &Node| tree.allocation(node).map_or(0.0, |a| a.border_box.x);
+    let x = from.map_or(0.0, |at| left(&ring[at]));
+    let first = ring.get(start)?;
+    ring[start..]
+        .iter()
+        .take_while(|node| node.ptr_eq(first) || level(first, node))
+        .min_by(|a, b| (left(a) - x).abs().total_cmp(&(left(b) - x).abs()))
+        .cloned()
 }
 
 /// Every focus candidate under `parent`, in `dir` order, depth first.

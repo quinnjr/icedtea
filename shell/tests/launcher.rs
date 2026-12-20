@@ -1601,6 +1601,50 @@ fn the_arrow_keys_go_through_the_menu() {
     assert!(pressed_after(&[KEY_Up, KEY_Down]).starts_with("ActivateResult"));
 }
 
+/// Going through a menu and closing it leaves the launcher as it was: its
+/// search box never lost the focus, and the selected app is still selected.
+#[test]
+fn a_cancelled_menu_leaves_the_selection() {
+    use icedtea_ui::window::SurfaceTarget;
+    use icedtea_ui::window::popup::PopupKey;
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Escape};
+    let keyboard = |target| ScriptStep::Event(InputEvent::KeyboardEnter { serial: 1, target });
+    let (_, log) = run_logged(
+        pinned_model(),
+        vec![
+            ScriptStep::Capture,
+            keyboard(SurfaceTarget::Window),
+            key(KEY_Down, None),
+            ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+                target: launcher_view::MenuTarget::App { id: "app1".into() },
+                at: (8.0, 8.0),
+                node: "app_app1".into(),
+            }),
+            ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+            ScriptStep::Capture,
+            keyboard(SurfaceTarget::Popup(PopupKey::from_raw(0))),
+            key(KEY_Down, None),
+            ScriptStep::Capture,
+            key(KEY_Escape, None),
+            ScriptStep::Capture,
+            keyboard(SurfaceTarget::Window),
+            ScriptStep::Capture,
+        ],
+    );
+    let opened = log.iter().position(|msg| msg == "MenuAnchorReady");
+    let after = &log[opened.expect("the menu was opened")..];
+    assert!(
+        after
+            .iter()
+            .any(|msg| msg.starts_with("MenuPopupDismissed")),
+        "Escape did not close the menu: {log:?}"
+    );
+    assert!(
+        !after.iter().any(|msg| msg == "FocusMoved"),
+        "the focus never left the search box: {log:?}"
+    );
+}
+
 /// The pointer was on the menu when it closed. Its position there means
 /// nothing in the launcher, so no launcher button lights up.
 #[test]

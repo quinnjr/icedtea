@@ -3743,6 +3743,14 @@ impl TestClient {
         self.popups.len()
     }
 
+    /// Take the topmost popup off screen without destroying it.
+    pub fn unmap_popup(&mut self) {
+        let popup = self.popups.last().expect("unmap_popup with no popup open");
+        popup.surface.attach(None, 0, 0);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup unmap");
+    }
+
     /// Destroy the topmost popup -- the reverse-creation order xdg-shell
     /// requires. A no-op when there is none.
     pub fn destroy_popup(&mut self) {
@@ -4548,6 +4556,15 @@ impl LayerPanelClient {
     /// `xdg_popup.configure`, in the **panel surface's** coordinates.
     pub fn popup_configured(&self) -> Option<(i32, i32, i32, i32)> {
         self.state.popup_geometries.first().copied().flatten()
+    }
+
+    /// Ask for the keyboard, exclusively, as a launcher does, or give it up.
+    pub fn set_takes_keyboard(&mut self, takes: bool) {
+        use zwlr_layer_surface_v1::KeyboardInteractivity::{Exclusive, None};
+        let mode = if takes { Exclusive } else { None };
+        self.layer_surface.set_keyboard_interactivity(mode);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
     }
 
     /// Whether this panel's popup has the keyboard.

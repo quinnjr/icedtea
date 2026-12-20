@@ -637,6 +637,11 @@ struct Runtime<Msg> {
     /// been announced; this is the announced half, and the difference between
     /// the two is exactly one `FocusOut`/`FocusIn` pair (see [`sync_focus`]).
     focused: Option<Node>,
+    /// The window's node that was told it has the focus, while something in a
+    /// popup has it: to the window, that is only for as long as the popup is up.
+    focused_below: Option<Node>,
+    /// The window's own root, which is not in `root` while a popup is routed to.
+    window_root: Node,
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
@@ -1160,8 +1165,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut clipboard = Clipboard::offscreen();
         let dyn_clock: Rc<dyn Clock> = clock.clone();
 
+        let root = Node::with_classes(Kind::Window.css_name(), Kind::Window.base_classes());
         let mut rt = Runtime {
-            root: Node::with_classes(Kind::Window.css_name(), Kind::Window.base_classes()),
+            window_root: root.clone(),
+            root,
             instances: Vec::new(),
             styles: StyleMap::new(),
             anims: Animations::new(),
@@ -1174,6 +1181,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
+            focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
@@ -1818,17 +1826,38 @@ fn sync_focus<Msg: Clone + 'static>(
     if same {
         return Vec::new();
     }
+    let in_window = |node: &Node| rt.window_root.is_ancestor_of(node);
     let mut pending: Vec<(Node, Event)> = Vec::new();
     if let Some(old) = rt.focused.take() {
-        pending.push((old, Event::FocusOut));
+        if current.as_ref().is_some_and(|new| !in_window(new)) && in_window(&old) {
+            rt.focused_below = Some(old);
+        } else {
+            pending.push((old, Event::FocusOut));
+        }
+    }
+    let mut returns = false;
+    if current.as_ref().is_none_or(in_window)
+        && let Some(below) = rt.focused_below.take()
+    {
+        returns = current.as_ref().is_some_and(|new| new.ptr_eq(&below));
+        if !returns {
+            pending.push((below, Event::FocusOut));
+        }
     }
     if let Some(new) = current {
-        pending.push((new.clone(), Event::FocusIn { cause }));
+        if !returns {
+            pending.push((new.clone(), Event::FocusIn { cause }));
+        }
         rt.focused = Some(new);
     }
 
     let mut out = Vec::new();
     for (node, ev) in pending {
+        // The one that had the focus may be in another tree than the new one.
+        let elsewhere = rt.popups.iter().position(|p| p.root.is_ancestor_of(&node));
+        if let Some(index) = elsewhere {
+            swap_popup_tree(rt, index);
+        }
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -1842,6 +1871,9 @@ fn sync_focus<Msg: Clone + 'static>(
             cmds: &mut rt.cmds,
         };
         out.extend(deliver(&mut rt.instances, &path, &ev, &mut cx));
+        if let Some(index) = elsewhere {
+            swap_popup_tree(rt, index);
+        }
     }
     out
 }
@@ -2080,6 +2112,8 @@ fn route<Msg: Clone + 'static>(
             was
         }
         InputEvent::Key(_) => rt.keyboard_target,
+        // Comes before the keyboard does, so it names the surface itself.
+        InputEvent::TextInputEnter { target } => *target,
         // Composition lands on the keyboard-focused surface's focused
         // widget, exactly like a key does.
         InputEvent::ImePreedit { .. } | InputEvent::ImeCommit(_) | InputEvent::ImeDelete { .. } => {
@@ -2490,6 +2524,11 @@ fn route_surface<Msg: Clone + 'static>(
                 pending.push((node, Event::PopupDone));
             }
         }
+        InputEvent::TextInputEnter { .. } => {
+            if let Some(node) = rt.focus.focus() {
+                pending.push((node, Event::TextInputEnter));
+            }
+        }
         // IME batches land on the focused node; with no focus they belong
         // to no widget and are dropped rather than misdelivered.
         InputEvent::ImePreedit {
@@ -2828,6 +2867,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let clock: Rc<dyn Clock> = Rc::clone(window.clock());
 
         let mut rt = Runtime {
+            window_root: window.root().clone(),
             root: window.root().clone(),
             instances: Vec::new(),
             styles: StyleMap::new(),
@@ -2841,6 +2881,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
+            focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
@@ -3574,6 +3615,7 @@ mod tests {
     /// A `Runtime` over `root`/`instances` with everything else empty.
     fn runtime<Msg>(root: Node, instances: Vec<Instance<Msg>>) -> Runtime<Msg> {
         Runtime {
+            window_root: root.clone(),
             root,
             instances,
             styles: StyleMap::new(),
@@ -3587,6 +3629,7 @@ mod tests {
             hovered: None,
             focused: None,
             window_focus: None,
+            focused_below: None,
             spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
