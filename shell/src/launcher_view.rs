@@ -2598,11 +2598,11 @@ fn run_surface(
         }
         // The bar's pinned prefix tracks the launcher live, not just at
         // login. Sent even when the write-back failed -- the session's pins
-        // are still what the bar should show -- but not when they were never
-        // read and never touched: that empty list is nobody's choice. A
-        // dropped receiver means the panel is gone; ignore it, as `notify`
-        // does.
-        if registry.is_some() || !launcher.taskbar_pinned.is_empty() {
+        // are still what the bar should show -- but not when the config was
+        // never read: this list replaces the bar's, which has the saved pins
+        // this session knows nothing of. A dropped receiver means the panel
+        // is gone; ignore it, as `notify` does.
+        if registry.is_some() {
             let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
                 crate::launcher::resolve_taskbar_pins(
                     &launcher.taskbar_pinned,

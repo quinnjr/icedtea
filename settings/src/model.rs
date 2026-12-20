@@ -7,7 +7,9 @@
 //! module, so the logic here can be unit-tested without one.
 
 use icedtea_registry::Registry;
-use icedtea_registry_schema::{Config, KeyCombo, MODIFIER_TOKENS, keysym_to_key_name};
+use icedtea_registry_schema::{
+    Config, DisplayConfig, KeyCombo, LauncherConfig, MODIFIER_TOKENS, keysym_to_key_name,
+};
 
 /// The working-copy state the settings UI edits: `working` is what the
 /// widgets are bound to, `saved` is a snapshot of what's actually on disk
@@ -70,10 +72,11 @@ impl Model {
 /// pins, tiles and recency while Settings is open, and no page here edits them.
 pub fn apply(cfg: &Config, registry: &Registry) -> Result<(), String> {
     // Not `load_or_default`: defaults here would be saved over both sections.
-    let on_disk = Config::load(registry)?;
+    // Nor all of `Config::load`: an unreadable value in a section this is
+    // about to write must not keep it from being repaired.
     let mut cfg = cfg.clone();
-    cfg.displays = on_disk.displays;
-    cfg.launcher = on_disk.launcher;
+    cfg.displays = DisplayConfig::load_all(registry).map_err(|err| err.to_string())?;
+    cfg.launcher = LauncherConfig::load(registry).map_err(|err| err.to_string())?;
     cfg.save(registry)
 }
 
@@ -478,8 +481,6 @@ mod tests {
     /// though the caller's working copy carried a stale (empty) `displays`.
     #[test]
     fn apply_preserves_on_disk_displays() {
-        use icedtea_registry_schema::DisplayConfig;
-
         let registry = direct();
 
         // The compositor persisted a layout on its side.
@@ -554,5 +555,22 @@ mod tests {
         apply(&stale, &registry).unwrap();
         let after = Config::load(&registry).unwrap();
         assert_eq!(after.launcher.taskbar_pinned, ["firefox"]);
+    }
+
+    /// A value no page can read is one Apply should write over, not one that
+    /// stops it.
+    #[test]
+    fn apply_repairs_an_unreadable_section_it_owns() {
+        let registry = direct();
+        let cfg = icedtea_registry_schema::default_config();
+        registry
+            .set(
+                &icedtea_registry_schema::keybindings::path_for("close"),
+                &icedtea_registry::Value::Str("not a record".into()),
+            )
+            .unwrap();
+        assert!(Config::load(&registry).is_err());
+        apply(&cfg, &registry).unwrap();
+        assert!(Config::load(&registry).is_ok());
     }
 }

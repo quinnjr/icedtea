@@ -531,3 +531,37 @@ fn a_repeated_request_scrolls_back_to_the_same_child() {
         shown
     );
 }
+
+/// A strip of tabs wider than the window, in a page taller than it: the wheel
+/// moves the strip sideways where the pointer is on it, and the page elsewhere.
+#[test]
+fn a_plain_wheel_scrolls_a_sideways_scroller() {
+    let shape = |_: &Model| {
+        let tabs = box_(
+            Orientation::Horizontal,
+            (0..6).map(|i| button("").id(&format!("tab{i}")).width_request(100)),
+        );
+        let strip = scrolled_window(tabs)
+            .vscrollbar_policy(Policy::Never)
+            .halign(Align::Fill);
+        framed(scrolled_window(box_(
+            Orientation::Vertical,
+            [strip, rows(ROWS)],
+        )))
+    };
+    let start = run(shape, settle()).2;
+    let after = |y| {
+        run(
+            shape,
+            steps(vec![settle(), vec![at(50.0, y), wheel(40.0)], settle()]),
+        )
+        .2
+    };
+    let (tab, row) = (alloc(&start, "tab0"), alloc(&start, "row0"));
+    let over_strip = after(tab.1 + tab.3 / 2.0);
+    assert_eq!(alloc(&over_strip, "tab0").0, tab.0 - 40.0);
+    assert_eq!(alloc(&over_strip, "row0").1, row.1);
+    let over_rows = after(row.1 + row.3 / 2.0);
+    assert_eq!(alloc(&over_rows, "tab0").0, tab.0);
+    assert_eq!(alloc(&over_rows, "row0").1, row.1 - 40.0);
+}

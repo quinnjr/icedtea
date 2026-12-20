@@ -870,14 +870,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             }
             _ => return Vec::new(),
         };
-        if self.max_offset() == (0.0, 0.0) {
-            // Nothing to scroll here; let an enclosing scroller have it.
+        let (max_x, max_y) = self.max_offset();
+        let mut scroll = *scroll;
+        if max_y == 0.0 && scroll.dx == 0.0 && scroll.source != ScrollSource::Finger {
+            // Most wheels only turn one way. Over something that only moves
+            // sideways, that is the way they move it.
+            scroll.dx = std::mem::take(&mut scroll.dy);
+        }
+        // The end of a touchpad gesture carries no motion, only the stop.
+        let lifted = scroll.stop && scroll.dx == 0.0 && scroll.dy == 0.0;
+        let movable = (scroll.dx != 0.0 && max_x > 0.0) || (scroll.dy != 0.0 && max_y > 0.0);
+        if !movable && !lifted {
+            // Nothing to scroll that way; let an enclosing scroller have it.
             return Vec::new();
         }
         let now = cx.clock.now();
         let before = self.offset;
         self.scroll_by((scroll.dx, scroll.dy), now);
-        self.feed_kinetic(scroll, now);
+        self.feed_kinetic(&scroll, now);
         // A fade timer only means something for a bar that can actually
         // hide again: an `Always`-policy bar is GTK's classic reserved-space
         // bar, never overlaid, so scrolling past it never arms one, and
@@ -888,7 +898,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         if self.overlay && overlayable {
             self.hovering_until = Some(now + Duration::from_secs(1));
         }
-        cx.handled = true;
+        // An enclosing scroller may have been the one to follow the gesture.
+        cx.handled = !lifted;
         self.settle(before, cx)
     }
 
