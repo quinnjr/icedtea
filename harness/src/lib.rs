@@ -3662,8 +3662,9 @@ impl TestClient {
     }
 
     /// As [`Self::request_popup`], which asks for the grab once more. That is an
-    /// error: the client is only good for dropping after.
-    pub fn request_popup_twice(&mut self, serial: u32) {
+    /// error: the client is only good for dropping after. The popup has no
+    /// parent if `orphan`.
+    pub fn request_popup_twice(&mut self, serial: u32, orphan: bool) {
         let state = &self.state;
         let compositor = state.compositor.clone().expect("no wl_compositor");
         let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
@@ -3672,7 +3673,7 @@ impl TestClient {
         let positioner = self.positioner_for(PopupSpec::new(40, 40));
         let surface = compositor.create_surface(&self.qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
-        let parent = Some(&self.xdg_surface);
+        let parent = (!orphan).then_some(&self.xdg_surface);
         let popup = xdg_surface.get_popup(parent, &positioner, &self.qh, PopupRole(0));
         popup.grab(&seat, serial);
         popup.grab(&seat, serial);

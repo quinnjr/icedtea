@@ -1937,6 +1937,40 @@ fn a_dismissed_menu_that_stays_open_does_not_count_for_the_next() {
     b.detach();
 }
 
+/// Nor does its window come before the one that the next click is on.
+#[test]
+fn a_dismissed_menu_that_stays_open_does_not_get_the_next_click() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let a_at = content_rect_of(&comp, "a.app");
+    let b_at = content_rect_of(&comp, "b.app");
+    let in_a = (a_at.x + 5, a_at.y + 5);
+    let in_b = (b_at.x + b_at.width - 5, b_at.y + b_at.height - 5);
+    let in_both = (
+        (a_at.x + a_at.width).min(b_at.x + b_at.width) - 10,
+        (a_at.y + a_at.height).min(b_at.y + b_at.height) - 10,
+    );
+    assert!(in_both.0 > a_at.x.max(b_at.x) && in_both.1 > a_at.y.max(b_at.y));
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, in_a);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    click_at(&comp, &mut vp, in_b);
+    assert!(a.wait_until(|c| c.popup_done()));
+
+    let before = b.pointer_buttons().len();
+    click_at(&comp, &mut vp, in_both);
+    assert!(b.wait_until(|c| c.pointer_buttons().len() >= before + 2));
+    assert!(
+        b.wait_until(TestClient::toplevel_has_keyboard),
+        "the click went to the window behind"
+    );
+    a.detach();
+    b.detach();
+}
+
 /// A click in a popup is not one on the window that is behind it.
 #[test]
 fn a_click_in_a_panels_popup_does_not_focus_the_window_behind_it() {
@@ -2117,12 +2151,44 @@ fn a_popup_that_asks_for_its_grab_twice_only_ends_its_client() {
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     assert!(a.wait_until(TestClient::toplevel_has_keyboard));
     assert!(b.wait_until(|c| !c.toplevel_has_keyboard()));
-    a.request_popup_twice(1);
+    a.request_popup_twice(1, false);
     assert!(
         b.wait_until(TestClient::toplevel_has_keyboard),
         "its client is there yet"
     );
     b.detach();
+}
+
+/// Nor does that take the pointer from a menu that is open.
+#[test]
+fn a_menu_keeps_the_pointer_when_another_asks_for_its_grab_twice() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut thief = TestClient::map_toplevel(&comp.socket, "thief.app", "thief");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    thief.request_popup_twice(1, true);
+    assert!(
+        wait_for_window_count(&comp, 1, Duration::from_secs(5)),
+        "the client is there yet"
+    );
+    let before = a.pointer_buttons().len();
+    click_at(&comp, &mut vp, inside);
+    assert!(
+        a.wait_until(|c| c.popup_done() || c.pointer_buttons().len() >= before + 2),
+        "the click went nowhere"
+    );
+    assert!(!a.popup_done(), "the click closed the menu");
+    a.destroy_popup();
+    a.detach();
 }
 
 /// A key typed while a panel's menu is open does not close the next submenu.

@@ -8962,6 +8962,9 @@ impl wlr::SeatHandler for State {
         // early return this gate gives everything past it.
         const BTN_LEFT: u32 = 0x110;
 
+        // What the press is on, before the next may raise another window there.
+        let above = pressed.then(|| self.press_above_windows(x, y)).flatten();
+        let window = self.window_at_point((x as i32, y as i32));
         // Before this press focuses anything, not by the next key after it.
         if pressed {
             self.end_popup_grabs();
@@ -9011,13 +9014,13 @@ impl wlr::SeatHandler for State {
                 // topmost-first order (review finding I1).
                 // It does not know of what else is above the windows, though.
                 let unmoved = self.focus_at_popup == self.model_focus();
-                match self.press_above_windows(x, y) {
+                match above {
                     Some(Some(id)) => {
                         self.focus_pressed_window(id);
                     }
                     Some(None) => return,
                     None => {
-                        let Some(id) = self.window_at_point(pointer) else {
+                        let Some(id) = window else {
                             return;
                         };
                         self.handle_pointer(PointerEvent::Press { id, pointer });
