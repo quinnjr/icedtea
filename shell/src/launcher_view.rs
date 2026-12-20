@@ -120,7 +120,8 @@ pub enum LauncherMsg {
     MoveDown,
     MoveLeft,
     MoveRight,
-    /// Enter outside the search box: launch the selection, else the top hit.
+    /// Enter outside the search box: launch the selection, else a search's top
+    /// hit.
     ActivateSelected,
     /// Activate one result: an app (id), a settings page (name), or a file
     /// (absolute path). Left-click on any row folds this, and the `kind`
@@ -976,16 +977,18 @@ impl LauncherModel {
         }
     }
 
-    /// Launch the selection, else the top hit; nothing when the list is
-    /// empty. A stale selection (list shrank under it) falls back to the
-    /// top hit rather than launching nothing. Works over the merged result
-    /// list, so Enter on a settings or file result opens that too.
+    /// Launch the selection, else a search's top hit; nothing when there is
+    /// neither. Only a search has a top hit: with an empty query no row is
+    /// marked as one, and Enter would start an app nobody chose. A stale
+    /// selection (list shrank under it) falls back to the top hit rather than
+    /// launching nothing. Works over the merged result list, so Enter on a
+    /// settings or file result opens that too.
     fn launch_selected(&mut self) -> Cmd<LauncherMsg> {
         let results = self.results();
         let Some(result) = self
             .selected
             .and_then(|i| results.get(i))
-            .or_else(|| results.first())
+            .or_else(|| results.first().filter(|_| self.mode() == Mode::Results))
         else {
             return Cmd::None;
         };
@@ -3121,6 +3124,7 @@ mod tests {
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         m.on_close = Some(Rc::new(move || flag.set(true)));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("firefox".into()));
         let cmd = update(&mut m, LauncherMsg::ActivateSelected);
         assert_eq!(wm.spawns.borrow().as_slice(), ["firefox".to_string()]);
         assert_eq!(m.recency.count("firefox"), 1);
@@ -3128,6 +3132,23 @@ mod tests {
         assert!(quits(&cmd), "dismissal leaves the loop");
         run_tasks(cmd);
         assert!(closed.get(), "the panel is notified through on_close");
+    }
+
+    /// With nothing typed no row is marked as the top hit, on the home view
+    /// or the A–Z list, so Enter has nothing to launch until one is selected.
+    #[test]
+    fn enter_with_no_query_and_no_selection_launches_nothing() {
+        let (mut m, wm) = seeded();
+        m.open = true;
+        for mode in [Mode::Pinned, Mode::AllApps] {
+            assert_eq!(m.mode(), mode);
+            let _ = update(&mut m, LauncherMsg::SearchActivated);
+            assert!(wm.spawns.borrow().is_empty() && m.open, "{mode:?}");
+            let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        }
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        let _ = update(&mut m, LauncherMsg::SearchActivated);
+        assert_eq!(wm.spawns.borrow().len(), 1);
     }
 
     #[test]
