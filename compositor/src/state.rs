@@ -9775,7 +9775,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut contents = None;
         while std::time::Instant::now() < deadline {
-            if let Ok(s) = std::fs::read_to_string(&out_path) {
+            // The shell creates the file before the probe writes to it.
+            if let Ok(s) = std::fs::read_to_string(&out_path)
+                && s.lines().count() >= 2
+            {
                 contents = Some(s);
                 break;
             }
