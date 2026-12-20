@@ -170,26 +170,41 @@ impl Config {
     /// leaves no stale row — the registry equivalent of the old `save` wiping
     /// its keybindings table.
     pub fn save(&self, reg: &Registry) -> Result<(), String> {
-        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
         reg.reset(displays::ROOT).map_err(|e| e.to_string())?;
         reg.reset(launcher::RECENCY_ROOT)
             .map_err(|e| e.to_string())?;
-        let mut entries = self.appearance.entries();
+        let mut entries = self.launcher.entries();
+        entries.extend(self.displays.iter().flat_map(|d| d.entries()));
+        self.write_user_settings(reg, entries)
+    }
+
+    /// Persist the sections a user edits as settings, and neither read nor
+    /// touch the two other processes own: the compositor's displays and the
+    /// shell's launcher (the settings app's scoped write).
+    pub fn save_user_settings(&self, reg: &Registry) -> Result<(), String> {
+        self.write_user_settings(reg, Vec::new())
+    }
+
+    /// Write the settings sections, and `entries` in the same batch.
+    fn write_user_settings(
+        &self,
+        reg: &Registry,
+        mut entries: Vec<(String, Value)>,
+    ) -> Result<(), String> {
+        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
+        entries.extend(self.appearance.entries());
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
         entries.push((
             workspaces::NAMES.to_string(),
             Value::StrList(self.workspace_names.clone()),
         ));
-        entries.extend(self.launcher.entries());
-        entries.extend(self.displays.iter().flat_map(|d| d.entries()));
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        if !entries.is_empty() {
-            reg.set_many(&entries).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        reg.set_many(&entries)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Persist only the displays section (the compositor's scoped write).

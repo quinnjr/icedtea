@@ -644,6 +644,9 @@ struct Runtime<Msg> {
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
+    /// The button whose press went into dismissing a popup, until its release;
+    /// see [`dismiss_popup_on_press`].
+    spent_click: Option<u32>,
     /// The last pointer position in window-frame space, so a button event
     /// (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -939,8 +942,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     }
 
     /// Close every open popup when the pointer is pressed on the window, as a
-    /// context menu should. The popup hook hears [`PopupEvent::Dismissed`]
-    /// before the press is delivered, so the press still does its own job.
+    /// context menu should. That is all the click does: what it landed on is
+    /// not pressed. The right button is the exception, to open the next menu
+    /// in one go; the popup hook hears [`PopupEvent::Dismissed`] before it.
     ///
     /// Off by default: a popover opened by a toggle button would be dismissed
     /// by the press and opened again by the click.
@@ -1173,6 +1177,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
+            spent_click: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1698,16 +1703,27 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
 ///
 /// The compositor's grab only ends on a click in *another* client: one on the
 /// popup's own parent is delivered normally, and no `PopupDone` follows.
-/// Returns the bottom popup's key; the ones above it close with it.
+/// Returns the bottom popup's key; the ones above it close with it. Unless it
+/// is the right button, [`route`] then drops the click.
 fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Option<PopupKey> {
-    if !rt.press_dismisses_popups
-        || rt.pointer_target != SurfaceTarget::Window
-        || !matches!(event, InputEvent::PointerButton { pressed: true, .. })
-    {
+    let InputEvent::PointerButton {
+        button,
+        pressed: true,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    // A new press, so the release of any earlier one is past.
+    rt.spent_click = None;
+    if !rt.press_dismisses_popups || rt.pointer_target != SurfaceTarget::Window {
         return None;
     }
     let key = rt.popups.first()?.key;
     close_popup(rt, key);
+    if *button != crate::window::pointer::BTN_RIGHT {
+        rt.spent_click = Some(*button);
+    }
     Some(key)
 }
 
@@ -1959,6 +1975,16 @@ fn route<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> Vec<Msg> {
+    if let InputEvent::PointerButton {
+        button, pressed, ..
+    } = event
+        && rt.spent_click == Some(*button)
+    {
+        if !pressed {
+            rt.spent_click = None;
+        }
+        return Vec::new();
+    }
     let target = match event {
         InputEvent::PointerEnter { target, .. } => {
             rt.pointer_target = *target;
@@ -2736,6 +2762,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
+            spent_click: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -3452,6 +3479,7 @@ mod tests {
             hovered: None,
             focused: None,
             window_focus: None,
+            spent_click: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,

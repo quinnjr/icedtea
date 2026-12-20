@@ -7,9 +7,7 @@
 //! module, so the logic here can be unit-tested without one.
 
 use icedtea_registry::Registry;
-use icedtea_registry_schema::{
-    Config, DisplayConfig, KeyCombo, LauncherConfig, MODIFIER_TOKENS, keysym_to_key_name,
-};
+use icedtea_registry_schema::{Config, KeyCombo, MODIFIER_TOKENS, keysym_to_key_name};
 
 /// The working-copy state the settings UI edits: `working` is what the
 /// widgets are bound to, `saved` is a snapshot of what's actually on disk
@@ -65,19 +63,11 @@ impl Model {
 /// `Config` the settings app loaded at startup carries a snapshot of `displays`
 /// that is already stale the moment the compositor writes a new layout, so
 /// saving the whole working copy here would clobber the compositor-owned
-/// layout on any unrelated Apply (an accent-color change, say). To keep the
-/// persisted displays authoritative we reload the current on-disk `displays`
-/// immediately before saving and write those, leaving every other section to
-/// the caller's edits. `cfg.launcher` is the same: the launcher writes its
-/// pins, tiles and recency while Settings is open, and no page here edits them.
+/// layout on any unrelated Apply (an accent-color change, say).
+/// `cfg.launcher` is the same: the launcher writes its pins, tiles and recency
+/// while Settings is open, and no page here edits them.
 pub fn apply(cfg: &Config, registry: &Registry) -> Result<(), String> {
-    // Not `load_or_default`: defaults here would be saved over both sections.
-    // Nor all of `Config::load`: an unreadable value in a section this is
-    // about to write must not keep it from being repaired.
-    let mut cfg = cfg.clone();
-    cfg.displays = DisplayConfig::load_all(registry).map_err(|err| err.to_string())?;
-    cfg.launcher = LauncherConfig::load(registry).map_err(|err| err.to_string())?;
-    cfg.save(registry)
+    cfg.save_user_settings(registry)
 }
 
 /// Toolkit-free stand-in for a raw key-event modifier mask -- the
@@ -484,7 +474,7 @@ mod tests {
         let registry = direct();
 
         // The compositor persisted a layout on its side.
-        let persisted = vec![DisplayConfig {
+        let persisted = vec![icedtea_registry_schema::DisplayConfig {
             name: "DP-1".into(),
             enabled: true,
             width: 2560,
@@ -557,20 +547,26 @@ mod tests {
         assert_eq!(after.launcher.taskbar_pinned, ["firefox"]);
     }
 
-    /// A value no page can read is one Apply should write over, not one that
-    /// stops it.
+    /// An unreadable value never stops Apply: one in a section it writes is
+    /// replaced, one in a section it does not is left for its owner.
     #[test]
-    fn apply_repairs_an_unreadable_section_it_owns() {
+    fn apply_works_around_unreadable_values() {
+        use icedtea_registry::Value;
+        use icedtea_registry_schema::{displays, keybindings};
+
         let registry = direct();
         let cfg = icedtea_registry_schema::default_config();
+        let junk = Value::Str("not a record".into());
+        let display = format!("{}/DP-1", displays::ROOT);
+        registry.set(&display, &junk).unwrap();
         registry
-            .set(
-                &icedtea_registry_schema::keybindings::path_for("close"),
-                &icedtea_registry::Value::Str("not a record".into()),
-            )
+            .set(&keybindings::path_for("close"), &junk)
             .unwrap();
-        assert!(Config::load(&registry).is_err());
         apply(&cfg, &registry).unwrap();
-        assert!(Config::load(&registry).is_ok());
+        assert_eq!(
+            keybindings::load_all(&registry).unwrap().len(),
+            cfg.keybindings.len()
+        );
+        assert_eq!(registry.get(&display).unwrap().0, junk);
     }
 }

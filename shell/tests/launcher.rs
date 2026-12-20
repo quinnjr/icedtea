@@ -1668,3 +1668,36 @@ fn a_click_works_after_the_menu_closed_under_a_held_button() {
     );
     assert_eq!(log.last().map(String::as_str), Some("AllAppsToggled"));
 }
+
+/// A click away from the menu is only that, whatever it lands on: an app does
+/// not start and "Suspend" does not suspend. The click after it is a click.
+#[test]
+fn the_click_that_closes_the_menu_presses_nothing() {
+    let toggle = middle_of("launcher_all_toggle");
+    let log_after = |clicks: usize| {
+        let mut steps = vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+                target: launcher_view::MenuTarget::App { id: "app1".into() },
+                at: (8.0, 8.0),
+                node: "app_app1".into(),
+            }),
+            ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+            ScriptStep::Capture,
+        ];
+        for _ in 0..clicks {
+            steps.extend(click(toggle));
+        }
+        run_logged(pinned_model(), steps).1
+    };
+    let first = log_after(1);
+    assert!(
+        first
+            .iter()
+            .any(|msg| msg.starts_with("MenuPopupDismissed"))
+            && !first.iter().any(|msg| msg == "AllAppsToggled"),
+        "{first:?}"
+    );
+    let second = log_after(2);
+    assert_eq!(second.last().map(String::as_str), Some("AllAppsToggled"));
+}
