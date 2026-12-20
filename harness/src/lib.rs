@@ -3762,6 +3762,14 @@ impl TestClient {
         self.conn.flush().expect("flush popup unmap");
     }
 
+    /// Destroy the window's `xdg_toplevel` and nothing else: not its popups,
+    /// which the compositor has to see to. Only good for dropping after.
+    pub fn destroy_toplevel(&mut self) {
+        self.toplevel.destroy();
+        self.conn.flush().expect("flush toplevel destroy");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Show the topmost popup again after [`Self::unmap_popup`], with a new
     /// grab.
     pub fn remap_popup(&mut self, serial: u32) {
@@ -4430,6 +4438,11 @@ impl LayerPanelClient {
             conn,
             popup: None,
         }
+    }
+
+    /// One `roundtrip`. The layer-shell twin of [`TestClient::pump`].
+    pub fn pump(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
     }
 
     /// Pump the client queue until `pred(self)` holds or `TIMEOUT`
@@ -6393,6 +6406,14 @@ impl InputMethodClient {
         let grab = self.input_method.grab_keyboard(&self.qh, ());
         self.grab = Some(grab);
         self.flush();
+    }
+
+    /// Let go of the keyboard and grab it anew.
+    pub fn regrab_keyboard(&mut self) {
+        if let Some(grab) = self.grab.take() {
+            grab.release();
+        }
+        self.grab_keyboard();
     }
 
     /// The most recent `text_input_rectangle` the popup was told, or `None`

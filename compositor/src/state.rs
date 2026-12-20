@@ -1102,6 +1102,9 @@ pub struct State {
     /// What [`Self::model_focus`] was when `focus_before_popup` was parked, or
     /// after the last click since.
     focus_at_popup: (Option<WindowId>, Option<wlr::LayerSurfaceId>),
+    /// [`Self::sync_seat_focus`] could do nothing, for a grab. It is to be
+    /// called again when that is over.
+    seat_sync_owed: bool,
     /// Rasterized button-glyph pixels, keyed by `(button index, width,
     /// height, fg)`. Unlike `title_rasters` this needs no per-window entry
     /// or generation counter: a glyph's pixels are a pure function of that
@@ -1161,6 +1164,10 @@ pub struct State {
     /// focus come back. A middle entry closing is simply spliced out, leaving the
     /// current holder untouched.
     or_keyboard_stack: Vec<wlr::XwaylandSurfaceId>,
+
+    /// Whether `layer_focus` got the keyboard after the top of
+    /// `or_keyboard_stack`, when there are both: it is the last one's.
+    layer_over_menus: bool,
     /// The `DISPLAY` name (`:N`) Xwayland last advertised, captured on
     /// `xwayland_ready`. `None` until Xwayland is up (or on a build/host with no
     /// Xwayland at all). Read back by the test-only `DbCommand::XwaylandDisplay`
@@ -1583,12 +1590,14 @@ impl State {
             next_popup_sequence: 0,
             focus_before_popup: None,
             focus_at_popup: (None, None),
+            seat_sync_owed: false,
             button_glyph_cache: HashMap::new(),
             ssd_hover: None,
             ssd_press: None,
             xwayland_windows: HashMap::new(),
             override_redirect: HashMap::new(),
             or_keyboard_stack: Vec::new(),
+            layer_over_menus: false,
             xwayland_display: None,
             input_popup_nodes: HashMap::new(),
             preedit_overlay: None,
@@ -2487,17 +2496,36 @@ impl State {
     /// `None` without a runtime, `Some(false)` if it could not have it.
     ///
     /// An open menu would keep it, so that closes, as for a click elsewhere,
-    /// and its parent does not get the focus back.
+    /// and its parent does not get the focus back. One of the surface's own
+    /// stays, and hands the keyboard on when it closes.
     fn focus_new_layer(&mut self, id: wlr::LayerSurfaceId) -> Option<bool> {
         let menus = self.popups.values().filter(|entry| entry.grabbing);
-        let roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
-        for root in roots {
-            for popup in self.popup_chain(root) {
+        let mut roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
+        let own = roots.remove(&PopupRoot::Layer(id));
+        for root in &roots {
+            for popup in self.popup_chain(*root) {
                 self.popups_dismissed += self.wayland.dismiss_popup(popup);
             }
-            self.focus_before_popup = None;
+            if self.focus_before_popup == Some(*root) {
+                self.focus_before_popup = None;
+            }
         }
-        self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id).is_some())
+        if own && self.runtime_has_explicit_grab() {
+            self.seat_sync_owed = true;
+            return Some(true);
+        }
+        let took = self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id).is_some());
+        if took == Some(false) && !roots.is_empty() {
+            // The menus' window, then, if not at once.
+            self.sync_seat_focus();
+        }
+        took
+    }
+
+    /// Note that layer surface `id` was given the keyboard.
+    fn set_layer_focus(&mut self, id: wlr::LayerSurfaceId) {
+        self.layer_focus = Some(id);
+        self.layer_over_menus = true;
     }
 
     /// The popups that are on screen and asked for a grab, last opened first.
@@ -2520,7 +2548,8 @@ impl State {
     /// without waiting for their client to close them: until then they would
     /// still get the keys. To be called before a key or a press is handled.
     fn end_popup_grabs(&mut self) {
-        if self.focus_before_popup.is_none() || self.runtime_has_explicit_grab() {
+        let nothing_to_do = self.focus_before_popup.is_none() && !self.seat_sync_owed;
+        if nothing_to_do || self.runtime_has_explicit_grab() {
             return;
         }
         for entry in self.popups.values_mut().filter(|entry| entry.grabbing) {
@@ -2547,14 +2576,19 @@ impl State {
     /// and so does a panel that takes no keyboard itself, or a focus that was
     /// moved by something other than a click while the menu was up.
     fn restore_focus_after_popups(&mut self) {
-        let Some(root) = self.focus_before_popup else {
-            return;
-        };
         // Still up while the last popup goes off screen, for one. Later then:
         // when that is destroyed, or at the next key or click.
         if self.runtime_has_explicit_grab() {
             return;
         }
+        let Some(root) = self.focus_before_popup else {
+            // The window is gone, or its popup never had the keyboard, but its
+            // grab was in the way of somebody else's.
+            if self.seat_sync_owed {
+                self.sync_seat_focus();
+            }
+            return;
+        };
         let mut popups = self.popups.values();
         if popups.any(|entry| entry.root == root && entry.grabbing) {
             return;
@@ -2582,7 +2616,7 @@ impl State {
                     .change_keyboard_focus(|rt| rt.focus_layer_keyboard(id))
                     .is_some_and(|took| took.is_some());
                 if took {
-                    self.layer_focus = Some(id);
+                    self.set_layer_focus(id);
                 } else {
                     self.sync_seat_focus();
                 }
@@ -2917,7 +2951,7 @@ impl State {
             // records the claim. Through the focus helper, so taking the
             // keyboard off a composing text input hides its overlay.
             if self.focus_new_layer(id).unwrap_or(true) {
-                self.layer_focus = Some(id);
+                self.set_layer_focus(id);
             } else {
                 // Finding 8, errors: mirrors `layer_surface_mapped`'s own
                 // trace for the same failure -- a keyboard grab that
@@ -3414,8 +3448,13 @@ impl State {
         // chain's keyboard is `sync_popup_focus`'s business until
         // `restore_focus_after_popups` puts it back.
         if self.runtime_has_explicit_grab() {
+            self.seat_sync_owed = true;
             return;
         }
+        self.seat_sync_owed = false;
+        // The top of the OR keyboard stack; see below.
+        let menu = self.or_keyboard_stack.last().copied();
+        let menu = menu.filter(|sid| self.override_redirect.contains_key(sid));
         // Review finding J3: this used to be unconditional, which meant
         // *any* `sync_window_to_scene`-driven resync -- a drag-motion
         // frame, a title change, a workspace switch, `arrange_layers`
@@ -3442,6 +3481,7 @@ impl State {
         // taken the keyboard in between, and this is how it returns.
         if let Some(id) = self.layer_focus
             && layer_holds_keyboard_focus(self.layer_focus, &self.layers)
+            && (self.layer_over_menus || menu.is_none())
         {
             self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id));
             return;
@@ -3454,9 +3494,7 @@ impl State {
         // stack is the current holder; the OR unmap/destroy/flip paths pop it
         // (handing the keyboard to the parent menu beneath, or, when the stack
         // empties, calling this so the model's focus is restored).
-        if let Some(&sid) = self.or_keyboard_stack.last()
-            && self.override_redirect.contains_key(&sid)
-        {
+        if let Some(sid) = menu {
             self.change_keyboard_focus(|rt| rt.focus_xwayland_surface_keyboard(sid));
             return;
         }
@@ -3938,6 +3976,7 @@ impl State {
             // duplicate and `last()` always names the true current holder.
             self.or_keyboard_stack.retain(|&id| id != sid);
             self.or_keyboard_stack.push(sid);
+            self.layer_over_menus = false;
         }
     }
 
@@ -3959,7 +3998,11 @@ impl State {
         let was_holder = self.or_keyboard_stack.last() == Some(&sid);
         self.or_keyboard_stack.retain(|&id| id != sid);
         if was_holder {
-            if let Some(&parent) = self.or_keyboard_stack.last() {
+            let layer_has_it =
+                self.layer_over_menus && layer_holds_keyboard_focus(self.layer_focus, &self.layers);
+            if let Some(&parent) = self.or_keyboard_stack.last()
+                && !layer_has_it
+            {
                 // Hand the keyboard back to the still-open parent menu.
                 self.focus_override_redirect(parent);
             } else {
@@ -7937,7 +7980,7 @@ impl wlr::ToplevelHandler for State {
             return;
         };
         if took {
-            self.layer_focus = Some(id);
+            self.set_layer_focus(id);
         } else {
             // Finding 8, errors: an interactive panel that just mapped and
             // failed to take keyboard focus used to fail silently, leaving
@@ -11251,6 +11294,33 @@ mod tests {
             state.or_keyboard_stack.is_empty(),
             "closing the last OR pop-up must empty the keyboard stack"
         );
+    }
+
+    /// A layer surface and an X11 menu can both be there to take keys. It is
+    /// the later one that does.
+    #[test]
+    fn an_x11_menu_closing_under_a_layer_leaves_the_keyboard_to_that() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let menus = [1, 2].map(wlr::XwaylandSurfaceId::dangling_nth_for_test);
+        for menu in menus {
+            let entry = OverrideRedirectSurface { geometry };
+            state.override_redirect.insert(menu, entry);
+        }
+        state.or_keyboard_stack = menus.to_vec();
+        assert!(!state.layer_over_menus);
+
+        let layer = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(layer, top_panel_entry(30, true));
+        state.set_layer_focus(layer);
+        assert!(state.layer_over_menus);
+        state.remove_override_redirect(menus[1]);
+        assert!(state.layer_over_menus, "the menu beneath took the keyboard");
     }
 
     /// Review finding #6: a dialog centered over a transient parent that lives

@@ -1911,6 +1911,14 @@ fn drags_itself<Msg: Clone + 'static>(rt: &Runtime<Msg>, source: &Node) -> bool 
         .any(|instance| instance.controller.is_dragging())
 }
 
+/// The node that has the focus in the tree that is in the window's slots, also
+/// while a popup over it has the focus proper, or had it until it closed.
+fn focus_in_tree<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
+    let inside = |node: &Node| rt.root.is_ancestor_of(node);
+    let below = || rt.focused_below.clone().filter(inside);
+    rt.focus.focus().filter(inside).or_else(below)
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -2525,12 +2533,12 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::TextInputEnter { .. } => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = focus_in_tree(rt) {
                 pending.push((node, Event::TextInputEnter));
             }
         }
         InputEvent::TextInputLeave { .. } => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = focus_in_tree(rt) {
                 pending.push((node, Event::TextInputLeave));
             }
         }
@@ -3654,6 +3662,25 @@ mod tests {
 
     /// Nothing but [`sync_focus`] constructs `Event::FocusIn`/`FocusOut`, so
     /// without it `View::on_focus_in`/`on_focus_out` can never fire.
+    /// The window's text field has its IME session back though the popup that
+    /// had the focus is not cleaned up yet: both arrive in one batch.
+    #[test]
+    fn the_windows_focus_is_found_under_a_popups() {
+        let window = Node::new("window");
+        let entry = Node::new("entry");
+        window.append_child(&entry);
+        let popup = Node::new("popover");
+        let item = Node::new("button");
+        popup.append_child(&item);
+        let mut rt = runtime::<()>(window, Vec::new());
+        rt.focus.set_focus(Some(&item), FocusCause::Programmatic);
+        assert!(focus_in_tree(&rt).is_none());
+        rt.focused_below = Some(entry.clone());
+        assert!(focus_in_tree(&rt).is_some_and(|node| node.ptr_eq(&entry)));
+        rt.root = popup;
+        assert!(focus_in_tree(&rt).is_some_and(|node| node.ptr_eq(&item)));
+    }
+
     #[test]
     fn moving_the_focus_fires_focus_out_then_focus_in() {
         #[derive(Debug, Clone, PartialEq)]

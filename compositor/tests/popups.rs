@@ -1358,6 +1358,13 @@ fn an_input_method_does_not_see_what_is_typed_at_the_lock_screen() {
     assert_eq!(locker.key_events(), 3, "the lock screen got no key");
     im.pump();
     assert_eq!(im.grab_key_events(), before, "the input method read a key");
+    vk.key_down(KEY_LEFTSHIFT);
+    vk.pump();
+    im.regrab_keyboard();
+    im.pump();
+    assert_eq!(im.grab_held(), (&[][..], 0), "a new grab tells of Shift");
+    vk.key_up(KEY_LEFTSHIFT);
+    vk.pump();
 
     locker.unlock();
     vk.key_press(KEY_A);
@@ -1787,4 +1794,88 @@ fn locking_cancels_drags_and_touches() {
     assert_eq!(touched.touch_motions().len(), moves);
     comp.inject_touch_up(1, 20);
     source.detach();
+}
+
+/// A window that goes with its menu open leaves the keyboard to the next one.
+#[test]
+fn closing_a_window_under_its_menu_hands_the_keyboard_on() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    assert!(b.wait_until(|c| !c.toplevel_has_keyboard()));
+    a.destroy_toplevel();
+    assert!(
+        b.wait_until(TestClient::toplevel_has_keyboard),
+        "the keyboard went with the window"
+    );
+    b.detach();
+}
+
+/// A panel that asks for the keyboard as it opens its menu keeps the menu, and
+/// has the keyboard after it.
+#[test]
+fn a_panel_can_ask_for_the_keyboard_with_its_own_menu_open() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    panel.open_popup(menu(serial));
+    assert!(panel.wait_until(|p| p.popup_has_keyboard()));
+
+    panel.set_takes_keyboard(true);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(50));
+        panel.pump();
+        assert!(!panel.popup_done(), "the panel's own menu was closed");
+    }
+    assert!(panel.popup_has_keyboard());
+    panel.destroy_popup();
+    assert!(panel.wait_until(|p| p.panel_has_keyboard()));
+}
+
+/// A client that is slow to close a dismissed menu does not keep the keyboard
+/// from the window of the next one.
+#[test]
+fn a_dismissed_menu_that_stays_open_does_not_count_for_the_next() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let a_at = content_rect_of(&comp, "a.app");
+    let b_at = content_rect_of(&comp, "b.app");
+    let in_a = (a_at.x + 5, a_at.y + 5);
+    let in_b = (b_at.x + b_at.width - 5, b_at.y + b_at.height - 5);
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, in_a);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    click_at(&comp, &mut vp, in_b);
+    assert!(a.wait_until(|c| c.popup_done()));
+
+    let serial = mint_pointer_serial_again(&mut vp, &mut b);
+    b.open_popup(menu(serial));
+    assert!(b.wait_until(|c| c.popup_has_keyboard(0)));
+    b.destroy_popup();
+    let before = b.key_events();
+    vk.key_press(KEY_A);
+    assert!(
+        b.wait_until(|c| c.key_events() == before + 2),
+        "the dismissed menu keeps the keyboard"
+    );
+    assert!(b.toplevel_has_keyboard());
+    a.detach();
+    b.detach();
 }
