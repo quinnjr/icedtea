@@ -474,6 +474,11 @@ fn layer_axis_placement(
     (size, pos)
 }
 
+/// Whether surfaces on `layer` cover windows, rather than being covered.
+fn layer_is_above_windows(layer: wlr::Layer) -> bool {
+    matches!(layer, wlr::Layer::Top | wlr::Layer::Overlay)
+}
+
 fn layer_holds_keyboard_focus(
     layer_focus: Option<wlr::LayerSurfaceId>,
     layers: &HashMap<wlr::LayerSurfaceId, LayerEntry>,
@@ -3459,9 +3464,7 @@ impl State {
             return;
         }
         self.seat_sync_owed = false;
-        // The top of the OR keyboard stack; see below.
-        let menu = self.or_keyboard_stack.last().copied();
-        let menu = menu.filter(|sid| self.override_redirect.contains_key(sid));
+        let menu = self.menu_with_keyboard();
         // Review finding J3: this used to be unconditional, which meant
         // *any* `sync_window_to_scene`-driven resync -- a drag-motion
         // frame, a title change, a workspace switch, `arrange_layers`
@@ -3488,7 +3491,7 @@ impl State {
         // taken the keyboard in between, and this is how it returns.
         if let Some(id) = self.layer_focus
             && layer_holds_keyboard_focus(self.layer_focus, &self.layers)
-            && (self.layer_over_menus || menu.is_none())
+            && menu.is_none()
         {
             self.change_keyboard_focus(|rt| rt.focus_layer_keyboard(id));
             return;
@@ -3990,6 +3993,16 @@ impl State {
         }
     }
 
+    /// The OR pop-up that is to have the keyboard: the last that took it, unless
+    /// a layer surface did after it.
+    fn menu_with_keyboard(&self) -> Option<wlr::XwaylandSurfaceId> {
+        let layer_has_it =
+            self.layer_over_menus && layer_holds_keyboard_focus(self.layer_focus, &self.layers);
+        let menu = self.or_keyboard_stack.last().filter(|_| !layer_has_it);
+        menu.copied()
+            .filter(|sid| self.override_redirect.contains_key(sid))
+    }
+
     /// Drop a mapped OR pop-up from the side-table, if present, and reconcile the
     /// keyboard stack (review finding #7). Idempotent against an id that was never
     /// an OR surface (a managed window, or one we were never told about), so the
@@ -4008,11 +4021,7 @@ impl State {
         let was_holder = self.or_keyboard_stack.last() == Some(&sid);
         self.or_keyboard_stack.retain(|&id| id != sid);
         if was_holder {
-            let layer_has_it =
-                self.layer_over_menus && layer_holds_keyboard_focus(self.layer_focus, &self.layers);
-            if let Some(&parent) = self.or_keyboard_stack.last()
-                && !layer_has_it
-            {
+            if let Some(parent) = self.menu_with_keyboard() {
                 // Hand the keyboard back to the still-open parent menu.
                 self.focus_override_redirect(parent);
             } else {
@@ -5982,7 +5991,10 @@ impl State {
             }));
         }
         let menu = rt.xwayland_surface_at(x, y);
-        let above = rt.layer_surface_at(x, y).is_some()
+        // One below them shows where a window's client leaves a part of it free.
+        let layer = rt.layer_surface_at(x, y);
+        let layer = layer.and_then(|id| self.layers.get(&id));
+        let above = layer.is_some_and(|entry| layer_is_above_windows(entry.layer))
             || menu.is_some_and(|sid| self.override_redirect.contains_key(&sid));
         above.then_some(None)
     }
@@ -8495,7 +8507,7 @@ impl wlr::ToplevelHandler for State {
             if self.override_redirect.remove(&sid).is_some() {
                 // Whether the surface flipping to managed was the OR keyboard
                 // holder (top of the stack) matters below.
-                let was_holder = self.or_keyboard_stack.last() == Some(&sid);
+                let was_holder = self.menu_with_keyboard() == Some(sid);
                 // Drop it from the keyboard stack without restoring model focus
                 // here — `add_managed_x11` below reseats focus itself, so a
                 // `sync_seat_focus` now would only churn.
@@ -11367,6 +11379,10 @@ mod tests {
         assert!(state.layer_over_menus);
         state.remove_override_redirect(menus[1]);
         assert!(state.layer_over_menus, "the menu beneath took the keyboard");
+        assert_eq!(state.menu_with_keyboard(), None);
+        // It is the last one's again when the layer surface is gone.
+        state.layers.remove(&layer);
+        assert_eq!(state.menu_with_keyboard(), Some(menus[0]));
     }
 
     /// Review finding #6: a dialog centered over a transient parent that lives

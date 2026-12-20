@@ -2061,18 +2061,51 @@ fn an_uninvited_popup_that_is_never_shown_does_not_freeze_the_focus() {
     let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
     assert!(a.wait_until(TestClient::toplevel_has_keyboard));
 
+    let windows = comp.snapshot().windows;
+    let id_of = |app: &str| windows.iter().find(|w| w.app_id == app).expect("it").id;
     thief.request_popup(1);
     assert!(thief.wait_until(|c| c.popup_done()));
-    let windows = comp.snapshot().windows;
-    let other = windows.iter().find(|w| w.app_id == "b.app").expect("b");
-    comp.send(icedtea_compositor::dbus::DbCommand::Focus(other.id));
+    comp.send(icedtea_compositor::dbus::DbCommand::Focus(id_of("b.app")));
     assert!(
         b.wait_until(TestClient::toplevel_has_keyboard),
         "the focus does not move"
     );
+
+    thief.request_orphan_popup(1);
+    comp.send(icedtea_compositor::dbus::DbCommand::Focus(id_of("a.app")));
+    assert!(b.wait_until(|c| !c.toplevel_has_keyboard()));
+    assert!(
+        a.wait_until(TestClient::toplevel_has_keyboard),
+        "a popup without a parent freezes the focus"
+    );
     thief.detach();
     a.detach();
     b.detach();
+}
+
+/// Nor does it close a menu that is about to show.
+#[test]
+fn an_uninvited_popup_does_not_close_a_menu_still_to_come() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut thief = TestClient::map_toplevel(&comp.socket, "thief.app", "thief");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.request_popup(serial);
+    thief.request_popup(1);
+    assert!(thief.wait_until(|c| c.popup_done()));
+    assert!(
+        !a.wait_until_timeout(Duration::from_millis(200), |c| c.popup_done()),
+        "the menu was closed"
+    );
+    drop(a);
+    thief.detach();
 }
 
 /// Press in `source` at `from` and start a drag, which goes on.

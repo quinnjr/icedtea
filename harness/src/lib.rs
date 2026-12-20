@@ -3649,6 +3649,22 @@ impl TestClient {
         let _ = self.queue.roundtrip(&mut self.state);
     }
 
+    /// As [`Self::request_popup`], for a popup that has no parent at all.
+    pub fn request_orphan_popup(&mut self, serial: u32) {
+        let state = &self.state;
+        let compositor = state.compositor.clone().expect("no wl_compositor");
+        let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
+        let seat = state.seat.clone().expect("no wl_seat");
+        self.state.ensure_popup_depth(0);
+        let positioner = self.positioner_for(PopupSpec::new(40, 40));
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
+        let popup = xdg_surface.get_popup(None, &positioner, &self.qh, PopupRole(0));
+        popup.grab(&seat, serial);
+        self.conn.flush().expect("flush popup request");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Open a child popup of this client's current topmost popup, so a test
     /// can build a nested menu chain.
     ///
