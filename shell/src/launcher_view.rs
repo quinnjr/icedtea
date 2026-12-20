@@ -33,6 +33,7 @@ use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_RIGHT};
 use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
+use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
@@ -208,6 +209,8 @@ pub enum LauncherMsg {
     /// The compositor dismissed the menu popup (an outside click). The
     /// surface is already gone, so this only drops the model's copy.
     MenuPopupDismissed(PopupKey),
+    /// The menu's popup could not be opened, so there is no menu.
+    MenuPopupFailed,
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -1226,6 +1229,14 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.menu_key = Some(key);
             Cmd::None
         }
+        LauncherMsg::MenuPopupFailed => {
+            // Not if another menu has been asked for since: its own popup may
+            // well open.
+            if m.menu_pending.borrow().is_none() {
+                let _ = m.close_menu();
+            }
+            Cmd::None
+        }
         LauncherMsg::MenuPopupDismissed(key) => {
             // The compositor already destroyed the surface; only drop the
             // model's copy, and only for the key it still holds -- a stale
@@ -2085,8 +2096,7 @@ const TILE_UNIT_CHARS: usize = 7;
 /// A list is as wide as its widest row, so one unbounded name (a file's, say)
 /// would push the tiles, and every other row's centred text, off the panel.
 fn row_text(text: &str, max: usize) -> String {
-    // Hangul Jamo is where the full-width scripts begin.
-    let cells = |c: char| if c >= '\u{1100}' { 2 } else { 1 };
+    let cells = |c: char| c.width().unwrap_or(0);
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if text.chars().map(cells).sum::<usize>() <= max {
         return text;
@@ -2587,6 +2597,7 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
     match ev {
         PopupEvent::Opened(key) => Some(LauncherMsg::MenuPopupOpened(key)),
         PopupEvent::Dismissed(key) => Some(LauncherMsg::MenuPopupDismissed(key)),
+        PopupEvent::OpenFailed => Some(LauncherMsg::MenuPopupFailed),
         // `PopupEvent` is `#[non_exhaustive]`; an event this launcher does
         // not know stays unmapped.
         _ => None,
@@ -5302,6 +5313,8 @@ mod tests {
         assert_eq!(row_text("Firefox", 7), "Firefox");
         assert_eq!(row_text("Firefox ESR", 7), "Firefo\u{2026}");
         assert_eq!(row_text("a\nb", 7), "ab");
+        assert_eq!(row_text("Tiếng Việt", 10), "Tiếng Việt");
+        assert_eq!(row_text("A–B’s “C”", 9), "A–B’s “C”");
         assert_eq!(row_text("日本語", 6), "日本語");
         assert_eq!(row_text("日本語版", 6), "日本\u{2026}");
     }
@@ -5472,6 +5485,30 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// A menu that did not open is not there to dismiss: typing and Escape
+    /// are the launcher's again.
+    #[test]
+    fn a_menu_popup_that_fails_to_open_leaves_no_menu() {
+        use icedtea_ui::view::PopupEvent;
+        let open = |id: &str| LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::App { id: id.into() },
+            at: (0.0, 0.0),
+            node: format!("app_{id}"),
+        };
+        let failed = || menu_popup_message(PopupEvent::OpenFailed).expect("mapped");
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, open("a"));
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, failed());
+        assert!(m.menu.is_none() && !m.menu_open.get());
+        // One asked for in the meantime is unaffected.
+        let _ = update(&mut m, open("a"));
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, open("b"));
+        let _ = update(&mut m, failed());
+        assert!(m.menu.is_some() && m.menu_open.get());
     }
 
     /// The prompt says what the next press does: a click elsewhere moves the

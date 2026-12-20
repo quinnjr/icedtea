@@ -566,6 +566,8 @@ pub enum PopupEvent {
     /// click, a grab break, or the parent going away. The surface is already
     /// gone by the time the message reaches `update`.
     Dismissed(PopupKey),
+    /// `Cmd::OpenPopup` failed: there is no popup, and no key for one.
+    OpenFailed,
 }
 
 pub struct App<M, Msg> {
@@ -3000,7 +3002,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                                 rt.queue.push_back(msg);
                             }
                         }
-                        Err(error) => tracing::warn!(?error, "opening a popup failed"),
+                        Err(error) => {
+                            tracing::warn!(?error, "opening a popup failed");
+                            if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
+                                rt.queue.push_back(msg);
+                            }
+                        }
                     },
                     Cmd::ClosePopup(key) => {
                         close_popup(&mut rt, key);
