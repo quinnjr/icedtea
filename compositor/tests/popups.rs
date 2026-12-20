@@ -2265,6 +2265,29 @@ fn a_popup_that_asks_for_its_grab_late_gets_the_keyboard() {
     a.detach();
 }
 
+/// A launcher closes such a popup too, if it comes up before that shows.
+#[test]
+fn a_launcher_closes_a_menu_that_asked_for_its_grab_late() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut launcher = TestClient::map_layer_panel(&comp.socket, 28);
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    let late = PopupSpec::new(40, 40).grab_late(serial);
+    panel.open_popup_after(late, false, |_| {
+        launcher.set_takes_keyboard(true);
+        launcher.pump();
+    });
+    assert!(
+        launcher.wait_until(|p| p.panel_has_keyboard()),
+        "the launcher has no keyboard"
+    );
+    assert!(!panel.popup_has_keyboard());
+}
+
 /// A window that had a menu, and lost the focus since, does not leave the
 /// keyboard open to what was clicked in between.
 #[test]

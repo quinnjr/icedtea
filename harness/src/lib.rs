@@ -4674,14 +4674,17 @@ impl LayerPanelClient {
         if !parent_late {
             self.layer_surface.get_popup(&popup);
         }
-        if let Some(serial) = spec.grab {
+        if let Some(serial) = spec.grab.filter(|_| !spec.grab_late) {
             let seat = self.state.seat.clone().expect("no wl_seat");
             popup.grab(&seat, serial);
         }
         self.queue
             .roundtrip(&mut self.state)
             .expect("panel popup grab roundtrip");
-        between(self);
+        let mut between = Some(between);
+        if !spec.grab_late {
+            between.take().expect("not run yet")(self);
+        }
         if parent_late {
             self.layer_surface.get_popup(&popup);
         }
@@ -4701,6 +4704,17 @@ impl LayerPanelClient {
             self.queue
                 .roundtrip(&mut self.state)
                 .expect("panel popup configure roundtrip");
+        }
+
+        if let Some(between) = between {
+            if let Some(serial) = spec.grab {
+                let seat = self.state.seat.clone().expect("no wl_seat");
+                popup.grab(&seat, serial);
+            }
+            self.queue
+                .roundtrip(&mut self.state)
+                .expect("panel popup late grab roundtrip");
+            between(self);
         }
 
         let (_, _, cw, ch) = self.state.popup_geometries[0].expect("just checked above");

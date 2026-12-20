@@ -2506,8 +2506,11 @@ impl State {
     /// stays, as does any if the surface only takes keys on demand, and hands
     /// the keyboard on when it closes. So does a drag when it ends.
     fn focus_new_layer(&mut self, id: wlr::LayerSurfaceId) -> Option<bool> {
-        let menus = self.popups.values().filter(|entry| entry.grabbing);
-        let mut roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
+        // One that asked for its grab late is only noted as it shows.
+        let popups = self.popups.iter();
+        let menus =
+            popups.filter(|(key, entry)| entry.grabbing || self.wayland.popup_has_grab(**key));
+        let mut roots: HashSet<PopupRoot> = menus.map(|(_, entry)| entry.root).collect();
         roots.remove(&PopupRoot::Layer(id));
         let rt = self.wayland.runtime();
         if !rt.is_none_or(|rt| rt.layer_surface_wants_keyboard_now(id)) {
