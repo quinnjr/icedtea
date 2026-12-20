@@ -140,7 +140,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             }
             return Vec::new();
         }
-        if matches!(ev, Event::PointerDown { .. }) {
+        if matches!(
+            ev,
+            Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+        ) {
             self.drag = Some(0.0);
         }
         let clicked = self.pointer.observe(cx.node, ev, bounds);
@@ -148,7 +154,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             self.drag = None;
             self.apply(cx.node);
         }
-        if matches!(ev, Event::PointerUp { .. }) {
+        if matches!(
+            ev,
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+        ) {
             let dragged = self.drag.take().is_some();
             let next = if dragged && (self.slide - if self.active { 1.0 } else { 0.0 }).abs() > 0.25
             {

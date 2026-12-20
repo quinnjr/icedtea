@@ -771,3 +771,47 @@ fn a_slider_keeps_its_drag_from_the_row_around_it() {
     assert_eq!(log.len(), 3, "a press and two moves: {log:?}");
     assert!(!log.contains(&"drag".to_owned()), "{log:?}");
 }
+
+/// A slider follows the left button: another one pressed and let go of in the
+/// meantime does not end the drag, nor start one.
+#[test]
+fn another_button_does_not_take_part_in_a_slider_drag() {
+    const BTN_RIGHT: u32 = 0x111;
+    let right = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_RIGHT,
+            pressed,
+            serial: 3,
+            time_ms: 0,
+        })
+    };
+    let slider: fn() -> View<String> = || {
+        icedtea_ui::widgets::scale::scale(0.0, 100.0)
+            .on_value_changed(|value| format!("{value:.0}"))
+    };
+    let (log, _) = in_a_draggable_row(
+        slider,
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            step(true),
+            right(true),
+            right(false),
+            to(130.0, 24.0),
+            step(false),
+        ],
+    );
+    assert_eq!(log.len(), 2, "the press and the move: {log:?}");
+    assert!(!log.contains(&"drag".to_owned()), "{log:?}");
+    let (log, _) = in_a_draggable_row(
+        slider,
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            right(true),
+            to(130.0, 24.0),
+            right(false),
+        ],
+    );
+    assert!(log.is_empty(), "{log:?}");
+}

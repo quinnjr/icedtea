@@ -368,7 +368,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
                 }
             }
             Event::PointerCancel => self.drag = None,
-            Event::PointerUp { .. } if self.drag.is_some() => {
+            Event::PointerUp { button, .. }
+                if *button == crate::window::layer::BTN_LEFT && self.drag.is_some() =>
+            {
                 self.drag = None;
                 cx.handled = true;
                 return out;

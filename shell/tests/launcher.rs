@@ -1642,7 +1642,7 @@ fn a_click_works_after_the_menu_closed_under_a_held_button() {
         ScriptStep::Message(LauncherMsg::MenuAnchorReady),
         ScriptStep::Capture,
         ScriptStep::Event(InputEvent::PointerEnter {
-            x: f64::from(launcher_view::MENU_SIZE.0) / 2.0,
+            x: f64::from(launcher_view::MENU_WIDTH) / 2.0,
             y: 71.0,
             serial: 1,
             target: popup,
@@ -1783,4 +1783,31 @@ fn a_letter_jumps_with_the_focus_on_a_power_button() {
     let (_, log) = run_logged(pinned_model(), steps);
     assert!(log.contains(&"Power(Logout)".to_string()), "{log:?}");
     assert_eq!(log.last().map(String::as_str), Some("LetterJump('t')"));
+}
+
+/// The box takes over at the end of the text, wherever its caret was left.
+#[test]
+fn typing_goes_on_at_the_end_of_the_search() {
+    use xkbcommon::xkb::keysyms::{KEY_Home, KEY_a, KEY_b, KEY_c};
+    let mut steps = vec![ScriptStep::Capture];
+    steps.extend(click(middle_of("launcher_search")));
+    steps.extend([
+        key(KEY_a, Some("a")),
+        ScriptStep::Capture,
+        key(KEY_Home, None),
+    ]);
+    steps.extend(click(middle_of("power_logout")));
+    steps.extend([
+        ScriptStep::Capture,
+        key(KEY_b, Some("b")),
+        ScriptStep::Capture,
+        key(KEY_c, Some("c")),
+    ]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(log.contains(&r#"Typed("b")"#.to_string()), "{log:?}");
+    assert_eq!(
+        log.last().map(String::as_str),
+        Some(r#"SearchChanged("abc")"#),
+        "{log:?}"
+    );
 }

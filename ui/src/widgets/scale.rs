@@ -366,12 +366,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             cx.handled = true;
         };
         match &local_ev {
-            Event::PointerDown { local, .. } => {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
                 self.drag = Some(self.value);
                 commit(self, *local, cx);
             }
             Event::PointerMotion { local } if self.drag.is_some() => commit(self, *local, cx),
-            Event::PointerUp { .. } | Event::PointerCancel => {
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => {
                 self.drag = None;
                 self.fine_tune = false;
                 self.apply(cx.node);

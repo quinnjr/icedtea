@@ -178,7 +178,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {
-            Event::PointerDown { local, .. } => {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
                 self.drag = Some(self.axis_of(*local) - self.position);
                 self.separator.set_state(PseudoStates::ACTIVE, true);
                 cx.handled = true;
@@ -195,7 +197,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                     cx.handled = true;
                 }
             }
-            Event::PointerUp { .. } | Event::PointerCancel => {
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => {
                 self.drag = None;
                 self.separator.set_state(PseudoStates::ACTIVE, false);
             }

@@ -49,8 +49,15 @@ use crate::launcher::{
 /// layer surface never resizes under the compositor mid-session.
 pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
 
-/// The context menu's surface size: a narrow column of action rows.
-pub const MENU_SIZE: (u32, u32) = (200, 180);
+/// The context menu's surface width: a narrow column of action rows.
+pub const MENU_WIDTH: u32 = 200;
+
+/// The context menu's surface height for `rows` actions. It has to fit: a
+/// click on an empty part of the popup is a click on the menu, which then
+/// stays open.
+fn menu_height(rows: usize) -> u32 {
+    8 + 36 * u32::try_from(rows).unwrap_or(1)
+}
 
 /// One tile grid unit in px: a size-`n` tile requests `n` units of width.
 /// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
@@ -1034,10 +1041,17 @@ fn followed_by(first: Cmd<LauncherMsg>, second: Cmd<LauncherMsg>) -> Cmd<Launche
 /// proxy maps every bus failure to `false`, never a panic, so the fold
 /// never blocks longer than a local D-Bus round trip.
 pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
-    // A logout press arms; anything else disarms, so a stale arming can
-    // never surprise a later menu.
-    if !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
+    // A logout press arms; anything else the user does disarms, so a stale
+    // arming can never surprise a later menu. The prompt goes with it. A moved
+    // focus and the search box's echo are not something the user did.
+    let incidental = match &msg {
+        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) => true,
+        LauncherMsg::SearchChanged(query) => *query == m.query,
+        _ => false,
+    };
+    if m.logout_armed && !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
         m.logout_armed = false;
+        m.status = None;
     }
     match msg {
         // The search box reports an edit twice, at once and debounced. The
@@ -1196,13 +1210,19 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 width: 1.0,
                 height: 1.0,
             };
+            let rows = menu_body(snapshot.as_ref()).children.len();
             Cmd::OpenPopup {
                 anchor: PopupAnchorPoint::Rect(anchor_rect),
-                positioner: Positioner::menu(anchor_rect, MENU_SIZE),
+                positioner: Positioner::menu(anchor_rect, (MENU_WIDTH, menu_height(rows))),
                 view: Rc::new(move || menu_body(snapshot.as_ref())),
             }
         }
         LauncherMsg::MenuPopupOpened(key) => {
+            // The menu may have been closed, or asked for elsewhere, between
+            // `MenuAnchorReady` and the popup opening: then this is not it.
+            if m.menu.is_none() || m.menu_pending.borrow().is_some() {
+                return Cmd::ClosePopup(key);
+            }
             m.menu_key = Some(key);
             Cmd::None
         }
@@ -1588,6 +1608,7 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
     }
     box_(Orientation::Vertical, rows)
         .id("launcher_menu")
+        .halign(Align::Fill)
         .on_key(menu_root_key)
 }
 
@@ -4092,6 +4113,7 @@ mod tests {
                 node: "app_a".into(),
             },
         );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
         let _ = update(&mut m, LauncherMsg::MenuPopupOpened(first));
         let cmd = update(
             &mut m,
@@ -4336,7 +4358,7 @@ mod tests {
             (rect.x, rect.y, rect.width, rect.height),
             (12.0, 34.0, 1.0, 1.0)
         );
-        assert_eq!(positioner.size, MENU_SIZE);
+        assert_eq!(positioner.size, (MENU_WIDTH, menu_height(4)));
         assert_eq!(positioner.anchor_rect, rect);
         let body = body_fn();
         for id in [
@@ -4419,6 +4441,7 @@ mod tests {
                 node: "app_music".into(),
             },
         );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
         let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
         let cmd = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
         assert!(
@@ -4442,6 +4465,7 @@ mod tests {
                 node: "app_a".into(),
             },
         );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
         let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
         let cmd = update(&mut m, LauncherMsg::ContextMenuDismissed);
         assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key));
@@ -4473,6 +4497,7 @@ mod tests {
                 node: "app_a".into(),
             },
         );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
         let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
         // A stale dismissal for a replaced popup must not close the live one.
         let _ = update(
@@ -5372,5 +5397,103 @@ mod tests {
             let _ = update(&mut m, msg);
             assert_eq!(m.selected, None);
         }
+    }
+
+    /// Nothing of the popup is left over around the rows, and no row is cut
+    /// off, whatever the menu holds.
+    #[test]
+    fn the_menu_popup_is_as_tall_as_its_rows() {
+        use icedtea_ui::anim::{Clock, ManualClock};
+        use icedtea_ui::gallery::Theme;
+        for theme in [Theme::Dark, Theme::Light] {
+            for target in [
+                MenuTarget::App { id: "a".into() },
+                MenuTarget::Tile { id: "a".into() },
+            ] {
+                let (mut m, _) = seeded();
+                m.menu = Some(ContextMenu {
+                    target,
+                    anchor: (0.0, 0.0),
+                });
+                let rows = context_menu_view(&m).children.len();
+                let height = menu_height(rows);
+                let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+                let probe = icedtea_ui::view::App::new(m, update, context_menu_view)
+                    .probe(
+                        (MENU_WIDTH, height),
+                        crate::style::sheet_for(theme),
+                        icedtea_ui::text::FontDatabase::new(),
+                        icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                        clock,
+                    )
+                    .expect("the menu lays out offscreen");
+                let boxes: Vec<Rect> = probe
+                    .root()
+                    .descendants()
+                    .filter(|n| n.id().is_some_and(|id| id.as_str().starts_with("menu_")))
+                    .filter_map(|n| probe.allocation(&n).map(|a| a.border_box))
+                    .collect();
+                assert_eq!(boxes.len(), rows);
+                let (first, last) = (boxes[0], boxes[rows - 1]);
+                assert!(first.y >= 0.0 && first.y <= 12.0, "{first:?} of {height}");
+                let below = height as f32 - last.bottom();
+                assert!((0.0..=12.0).contains(&below), "{last:?} of {height}");
+                assert!(first.width >= MENU_WIDTH as f32 - 24.0, "{first:?}");
+            }
+        }
+    }
+
+    /// The popup opens after the fold that asked for it. A menu closed or
+    /// asked for elsewhere in that fold must not get it.
+    #[test]
+    fn a_menu_popup_that_opens_too_late_is_closed() {
+        let open = |id: &str| LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::App { id: id.into() },
+            at: (0.0, 0.0),
+            node: format!("app_{id}"),
+        };
+        for then in [LauncherMsg::ContextMenuDismissed, open("b")] {
+            let (mut m, _) = seeded();
+            let _ = update(&mut m, open("a"));
+            assert!(matches!(
+                update(&mut m, LauncherMsg::MenuAnchorReady),
+                Cmd::OpenPopup { .. }
+            ));
+            let _ = update(&mut m, then);
+            let key = PopupKey::from_raw(1);
+            let cmd = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+            assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key), "{cmd:?}");
+            assert!(m.menu_key.is_none());
+            // The second menu still opens.
+            if m.menu.is_some() {
+                assert!(matches!(
+                    update(&mut m, LauncherMsg::MenuAnchorReady),
+                    Cmd::OpenPopup { .. }
+                ));
+            }
+        }
+    }
+
+    /// The prompt says what the next press does: a click elsewhere moves the
+    /// focus and leaves both, anything else takes both away.
+    #[test]
+    fn the_logout_prompt_is_there_exactly_while_it_is_armed() {
+        let (mut m, wm) = seeded();
+        let logout = || LauncherMsg::Power(PowerAction::Logout);
+        let _ = update(&mut m, logout());
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert!(m.status.is_none(), "{:?}", m.status);
+        let _ = update(&mut m, logout());
+        for msg in [
+            LauncherMsg::FocusMoved,
+            LauncherMsg::SearchFocused(true),
+            LauncherMsg::SearchChanged(String::new()),
+        ] {
+            let _ = update(&mut m, msg);
+        }
+        assert!(m.status.is_some());
+        assert_eq!(wm.quits.get(), 0);
+        let _ = update(&mut m, logout());
+        assert_eq!(wm.quits.get(), 1);
     }
 }

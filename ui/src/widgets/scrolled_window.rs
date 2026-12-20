@@ -883,7 +883,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.sync_drag_class();
                 return Vec::new();
             }
-            Event::PointerUp { .. } if self.drag.is_some() => {
+            Event::PointerUp { button, .. } if *button == BTN_LEFT && self.drag.is_some() => {
                 self.drag = None;
                 self.sync_drag_class();
                 cx.handled = true;

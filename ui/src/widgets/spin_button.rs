@@ -296,7 +296,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             ] {
                 let shifted = shift_event(ev, rect);
                 let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
-                if let Event::PointerDown { local, .. } = shifted
+                if let Event::PointerDown {
+                    button: crate::window::layer::BTN_LEFT,
+                    local,
+                    ..
+                } = shifted
                     && local.0 >= 0.0
                     && local.1 >= 0.0
                     && local.0 <= bounds.width
@@ -319,7 +323,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 self.pointer.observe(&node, &shifted, Some(bounds));
             }
         }
-        if matches!(ev, Event::PointerUp { .. } | Event::PointerCancel) {
+        if matches!(
+            ev,
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            } | Event::PointerCancel
+        ) {
             self.repeat = None;
             self.direction = 0;
         }

@@ -369,7 +369,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
 
         let mut emitted = None;
         match &local_ev {
-            Event::PointerDown { local, .. } => {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
                 let slider = self.slider_rect(
                     Rect::new(0.0, 0.0, trough.width, trough.height),
                     self.orientation,
@@ -403,7 +405,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
                     cx.handled = true;
                 }
             }
-            Event::PointerUp { .. } | Event::PointerCancel => {
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => {
                 self.drag = None;
                 self.fine_tune = false;
                 self.apply(cx.node);
