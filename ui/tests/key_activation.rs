@@ -16,7 +16,7 @@ use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::{InputEvent, SurfaceTarget};
 use xkbcommon::xkb::{Keysym, keysyms};
 
-fn key(sym: u32, pressed: bool, repeat: bool, mods: Mods) -> ScriptStep<&'static str> {
+fn key<Msg>(sym: u32, pressed: bool, repeat: bool, mods: Mods) -> ScriptStep<Msg> {
     ScriptStep::Event(InputEvent::Key(KeyEvent {
         keycode: 0,
         keysym: Keysym::from(sym),
@@ -90,4 +90,41 @@ fn other_keys_and_shortcuts_do_not() {
 fn a_key_handler_around_the_button_comes_first() {
     let keys = vec![key(keysyms::KEY_Return, true, false, Mods::empty())];
     assert_eq!(run(true, keys), ["captured"]);
+}
+
+/// Apply greys itself out when it has saved, and keeps the focus.
+#[test]
+fn a_button_that_became_insensitive_is_not_pressed() {
+    let presses = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&presses);
+    let press = || key(keysyms::KEY_Return, true, false, Mods::empty());
+    App::new(
+        true,
+        move |sensitive: &mut bool, ()| {
+            count.set(count.get() + 1);
+            *sensitive = false;
+            Cmd::None
+        },
+        |sensitive| button("apply").sensitive(*sensitive).on_click(()),
+    )
+    .with_autofocus_first(true)
+    .with_sheet(CompiledSheet::compile("button { min-height: 30px; }"))
+    .with_fonts(FontDatabase::probe_only())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+    .run_offscreen(
+        (100, 60),
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(InputEvent::KeyboardEnter {
+                serial: 1,
+                target: SurfaceTarget::Window,
+            }),
+            press(),
+            ScriptStep::Capture,
+            press(),
+        ],
+    )
+    .expect("the offscreen loop runs");
+    assert_eq!(presses.get(), 1);
 }

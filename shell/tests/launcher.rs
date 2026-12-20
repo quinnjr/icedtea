@@ -1512,3 +1512,39 @@ fn a_press_elsewhere_in_the_launcher_closes_the_context_menu() {
     );
     assert!(!frames_differ(&frames, 0, 2), "the menu is still painted");
 }
+
+/// A menu item takes the focus with the click on it, then goes away with its
+/// popup. Likewise a tile that unpins itself. The keyboard must go on working.
+#[test]
+fn the_keyboard_works_after_a_menu_action() {
+    use icedtea_ui::window::SurfaceTarget;
+    use icedtea_ui::window::popup::PopupKey;
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Tab};
+    let popup = SurfaceTarget::Popup(PopupKey::from_raw(0));
+    let keyboard = |target| ScriptStep::Event(InputEvent::KeyboardEnter { serial: 1, target });
+    let mut steps = vec![ScriptStep::Capture, keyboard(SurfaceTarget::Window)];
+    steps.extend(click(middle_of("launcher_content_title")));
+    steps.extend([
+        ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+            target: launcher_view::MenuTarget::App { id: "app1".into() },
+            at: (8.0, 8.0),
+            node: "app_app1".into(),
+        }),
+        ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+        ScriptStep::Capture,
+        keyboard(popup),
+        key(KEY_Tab, None),
+        key(KEY_Tab, None),
+        ScriptStep::Capture,
+        key(xkbcommon::xkb::keysyms::KEY_Return, None),
+        ScriptStep::Capture,
+        keyboard(SurfaceTarget::Window),
+        key(KEY_Down, None),
+    ]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(
+        log.iter().any(|msg| msg.starts_with("TogglePin")),
+        "the menu item was not pressed: {log:?}"
+    );
+    assert_eq!(log.last().map(String::as_str), Some("MoveDown"), "{log:?}");
+}

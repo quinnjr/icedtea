@@ -624,6 +624,9 @@ struct Runtime<Msg> {
     /// been announced; this is the announced half, and the difference between
     /// the two is exactly one `FocusOut`/`FocusIn` pair (see [`sync_focus`]).
     focused: Option<Node>,
+    /// The window's own last focus, to return to when a popup that took the
+    /// focus closes; see [`repair_focus`].
+    window_focus: Option<Node>,
     /// The last pointer position in window-frame space, so a button event
     /// (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -1152,6 +1155,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             seat: self.drag_seat.take(),
             hovered: None,
             focused: None,
+            window_focus: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1307,6 +1311,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     other => tracing::debug!(?other, "command has no effect offscreen"),
                 }
             }
+            repair_focus(&mut rt);
             // `Cmd::Focus` moves the ring inside `drain`; announce it too.
             let moved = sync_focus(
                 &mut rt,
@@ -1813,6 +1818,43 @@ pub fn is_hidden(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
         current = node.parent();
     }
     false
+}
+
+/// Move the focus off a node that is gone: the row an action removed, or the
+/// menu item that closed its own popup. Left there it would swallow every key,
+/// and count as a focus for `KeyboardEnter` to leave alone.
+///
+/// It returns to the window's own last focus, or where that is gone as well,
+/// for an app that autofocuses, to the first widget.
+fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
+    if let Some(node) = rt.focus.focus() {
+        if rt.root.is_ancestor_of(&node) {
+            rt.window_focus = Some(node);
+            return;
+        }
+        if rt.popups.iter().any(|p| p.root.is_ancestor_of(&node)) {
+            return;
+        }
+        let next = rt
+            .window_focus
+            .take()
+            .filter(|node| rt.root.is_ancestor_of(node))
+            .or_else(|| {
+                rt.autofocus_first
+                    .then(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
+                    .flatten()
+            });
+        rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
+    }
+}
+
+/// Whether `node` is insensitive, itself or through a container.
+fn is_insensitive(node: &Node) -> bool {
+    let disabled = |node: &Node| {
+        node.states()
+            .contains(crate::css::node::PseudoStates::DISABLED)
+    };
+    disabled(node) || node.ancestors().any(|node| disabled(&node))
 }
 
 /// Drop the focus when its owner has been hidden.
@@ -2394,6 +2436,8 @@ fn route_surface<Msg: Clone + 'static>(
         if let Event::Key(key) = &ev
             && !handled
             && !key.repeat
+            // A button that its own action greyed out still has the focus.
+            && !is_insensitive(&node)
             && matches!(
                 window_binding(key),
                 Some(Binding::Activate | Binding::ActivateDefault)
@@ -2655,6 +2699,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             seat: self.drag_seat.take(),
             hovered: None,
             focused: None,
+            window_focus: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -2870,6 +2915,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
             }
             {
+                repair_focus(&mut rt);
                 // `Cmd::Focus` moves the ring inside `drain`; announce it too.
                 let clipboard = window.clipboard();
                 let moved = sync_focus(
@@ -3369,6 +3415,7 @@ mod tests {
             seat: None,
             hovered: None,
             focused: None,
+            window_focus: None,
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
