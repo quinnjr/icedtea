@@ -565,3 +565,43 @@ fn a_plain_wheel_scrolls_a_sideways_scroller() {
     assert_eq!(alloc(&over_rows, "tab0").0, tab.0);
     assert_eq!(alloc(&over_rows, "row0").1, row.1 - 40.0);
 }
+
+/// A tab left scrolled is still scrolled when it is shown again.
+#[test]
+fn a_hidden_page_keeps_its_scroll_position() {
+    let shape = |m: &Model| {
+        let shown = if m.reveal.is_empty() {
+            "list"
+        } else {
+            m.reveal
+        };
+        framed(
+            stack([
+                stack_page(
+                    "list",
+                    "List",
+                    scrolled_window(rows(ROWS))
+                        .halign(Align::Fill)
+                        .vexpand(true),
+                ),
+                stack_page("other", "Other", label("other")),
+            ])
+            .visible_child(shown),
+        )
+    };
+    let start = run(shape, settle()).2;
+    let end = run(
+        shape,
+        steps(vec![
+            settle(),
+            vec![at(50.0, 100.0), wheel(90.0)],
+            settle(),
+            vec![ScriptStep::Message(Msg::Reveal("other"))],
+            settle(),
+            vec![ScriptStep::Message(Msg::Reveal("list"))],
+            settle(),
+        ]),
+    )
+    .2;
+    assert_eq!(alloc(&end, "row0").1, alloc(&start, "row0").1 - 90.0);
+}

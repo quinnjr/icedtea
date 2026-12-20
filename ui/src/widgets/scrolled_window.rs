@@ -247,10 +247,18 @@ impl ScrolledWindowC {
         );
     }
 
+    /// The `(content, page)` extents the last layout computed, unless it gave
+    /// this no room at all, as for a hidden widget.
+    fn shown_extent(&self, tree: &LayoutTree) -> Option<((f32, f32), (f32, f32))> {
+        tree.viewport_extent(&self.root)
+            .filter(|(_, page)| *page != (0.0, 0.0))
+    }
+
     /// Take the extents the last layout computed, clamping the offset when
-    /// the content shrank under it.
+    /// the content shrank under it. A hidden one (a stack's other page) keeps
+    /// the extents, and so the offset, it had when it was last shown.
     fn adopt_extent(&mut self, tree: &LayoutTree) {
-        let Some(extent) = tree.viewport_extent(&self.root) else {
+        let Some(extent) = self.shown_extent(tree) else {
             return;
         };
         if extent != self.extent {
@@ -909,7 +917,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         self.dirty = false;
         let before = self.offset;
         self.adopt_extent(cx.tree);
-        if cx.tree.viewport_extent(&self.root).is_some()
+        if self.shown_extent(cx.tree).is_some()
             && let Some(id) = self.reveal.take()
         {
             let target = self

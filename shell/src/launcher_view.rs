@@ -1407,8 +1407,9 @@ struct MenuSnapshot {
     /// Whether the app is currently pinned to the taskbar; drives both the
     /// label and which message the row fires.
     bar_pinned: bool,
-    /// "Pin to taskbar" / "Unpin from taskbar"; unused by a tile.
-    bar_label: &'static str,
+    /// "Pin to taskbar" / "Unpin from taskbar"; `None` for a tile, and for an
+    /// app the compositor would not launch from there.
+    bar_label: Option<&'static str>,
 }
 
 /// Lift a click point in a row's border-box-local space into window-frame
@@ -1490,9 +1491,12 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
                 },
                 bar_pinned,
                 bar_label: if bar_pinned {
-                    "Unpin from taskbar"
+                    Some("Unpin from taskbar")
                 } else {
-                    "Pin to taskbar"
+                    m.index
+                        .find(id)
+                        .is_none_or(DesktopEntry::launchable)
+                        .then_some("Pin to taskbar")
                 },
             })
         }
@@ -1500,7 +1504,7 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
             target: target.clone(),
             pin_label: "Unpin from Start",
             bar_pinned: false,
-            bar_label: "",
+            bar_label: None,
         }),
     }
 }
@@ -1542,11 +1546,9 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
             } else {
                 LauncherMsg::PinToTaskbar(id.clone())
             };
-            rows.push(
-                button(snapshot.bar_label)
-                    .id("menu_pin_taskbar")
-                    .on_click(bar_msg),
-            );
+            if let Some(bar_label) = snapshot.bar_label {
+                rows.push(button(bar_label).id("menu_pin_taskbar").on_click(bar_msg));
+            }
             rows.push(
                 button("Open file location")
                     .id("menu_file_location")
@@ -2756,6 +2758,9 @@ mod tests {
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             wm_class: None,
+            terminal: false,
+            try_exec: None,
+            symlink: false,
         }
     }
 
@@ -4146,6 +4151,12 @@ mod tests {
             label(&v, "menu_pin_taskbar").as_deref(),
             Some("Pin to taskbar")
         );
+        // An app the bar could not launch can only be taken off it.
+        m.index = DesktopIndex::from_entries(vec![DesktopEntry {
+            terminal: true,
+            ..entry("firefox", "Firefox")
+        }]);
+        assert!(by_id(&context_menu_view(&m), "menu_pin_taskbar").is_none());
         m.taskbar_pins.pin("firefox");
         let v = context_menu_view(&m);
         assert_eq!(
