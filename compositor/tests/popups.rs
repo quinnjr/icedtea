@@ -2108,6 +2108,48 @@ fn an_uninvited_popup_does_not_close_a_menu_still_to_come() {
     thief.detach();
 }
 
+/// wlroots goes round in circles for ever at a popup that asks twice.
+#[test]
+fn a_popup_that_asks_for_its_grab_twice_only_ends_its_client() {
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    assert!(a.wait_until(TestClient::toplevel_has_keyboard));
+    assert!(b.wait_until(|c| !c.toplevel_has_keyboard()));
+    a.request_popup_twice(1);
+    assert!(
+        b.wait_until(TestClient::toplevel_has_keyboard),
+        "its client is there yet"
+    );
+    b.detach();
+}
+
+/// A key typed while a panel's menu is open does not close the next submenu.
+#[test]
+fn a_submenu_opens_after_a_key_in_the_menu() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+    let before = a.key_events();
+    vk.key_press(KEY_A);
+    assert!(a.wait_until(|c| c.key_events() >= before + 2));
+    a.open_popup_from_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(1)));
+    a.destroy_popup();
+    a.destroy_popup();
+    a.detach();
+}
+
 /// Press in `source` at `from` and start a drag, which goes on.
 fn begin_drag(
     comp: &Compositor,

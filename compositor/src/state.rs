@@ -8504,10 +8504,10 @@ impl wlr::ToplevelHandler for State {
             // OR → managed. Only meaningful if it was actually an OR surface;
             // for anything else (already managed, or unknown) there is nothing
             // to migrate.
+            // Whether the surface flipping to managed was the OR keyboard holder
+            // (top of the stack) matters below.
+            let was_holder = self.menu_with_keyboard() == Some(sid);
             if self.override_redirect.remove(&sid).is_some() {
-                // Whether the surface flipping to managed was the OR keyboard
-                // holder (top of the stack) matters below.
-                let was_holder = self.menu_with_keyboard() == Some(sid);
                 // Drop it from the keyboard stack without restoring model focus
                 // here — `add_managed_x11` below reseats focus itself, so a
                 // `sync_seat_focus` now would only churn.
