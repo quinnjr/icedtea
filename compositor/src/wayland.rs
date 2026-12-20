@@ -971,6 +971,22 @@ impl Wayland {
             .is_some_and(|runtime| runtime.popup_is_grabbing(popup.0))
     }
 
+    /// Where the surface with the keyboard is, in layout space, as drawn.
+    pub(crate) fn keyboard_focus_position(&self) -> Option<(i32, i32)> {
+        self.runtime.as_ref()?.keyboard_focus_position()
+    }
+
+    /// How far into its surface the window geometry of `id` starts. An X11
+    /// window has no such thing.
+    pub(crate) fn geometry_offset(&self, id: WindowId) -> (i32, i32) {
+        let toplevel = self.window_to_toplevel.get(&id);
+        self.runtime
+            .as_ref()
+            .zip(toplevel)
+            .and_then(|(runtime, key)| runtime.toplevel_geometry_offset(key.0))
+            .unwrap_or_default()
+    }
+
     /// Point the seat's keyboard at `popup`, past the grab its client took.
     /// `None` if it did not take one or is not on screen, or if the session is
     /// locked.

@@ -425,7 +425,8 @@ impl TextEditState {
     ///
     /// An IME session follows the focus: `FocusIn` enables (with the
     /// buffer's current state), as does `TextInputEnter`, when the surface gets
-    /// the keyboard back; `FocusOut` disables. Composition applies to
+    /// the keyboard back; `FocusOut` disables, and like `TextInputLeave` drops
+    /// what was being composed. Composition applies to
     /// the engine; only a real buffer change fires `Change` (and re-syncs
     /// the new surrounding text back to the IME, which is what lets the
     /// relay re-forward it).
@@ -445,7 +446,12 @@ impl TextEditState {
                 Some(Vec::new())
             }
             Event::FocusOut => {
+                self.apply_ime_preedit(None);
                 cx.cmds.push(Cmd::ImeDisable);
+                Some(Vec::new())
+            }
+            Event::TextInputLeave => {
+                self.apply_ime_preedit(None);
                 Some(Vec::new())
             }
             Event::ImePreedit {

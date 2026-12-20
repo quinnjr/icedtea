@@ -150,6 +150,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // while editing (a commit outside it would write a buffer the model
         // never learns). Focus loss always ends the session, editing or not.
         if matches!(ev, Event::FocusOut) {
+            self.edit.apply_ime_preedit(None);
             cx.cmds.push(Cmd::ImeDisable);
             return Vec::new();
         }

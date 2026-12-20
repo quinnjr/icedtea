@@ -88,9 +88,14 @@ fn window_ime_calls_drive_the_relay() {
     );
     // An unmapped surface never takes keyboard focus, and without focus the
     // relay never enters: paint the first frame so the surface maps, then
-    // pump once so any `enter` lands before the enable below.
+    // pump until the `enter` lands, before which an enable does nothing.
     window.render().expect("the first frame paints");
-    let _ = window.pump(Some(Duration::from_millis(500)));
+    window.ime_enable(ContentHint::NONE.wire(), ContentPurpose::Normal.wire());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !window.text_input_entered() {
+        assert!(Instant::now() < deadline, "the text input never entered");
+        let _ = window.pump(Some(Duration::from_millis(50)));
+    }
     let socket = comp.socket.clone();
     let mut im = InputMethodClient::spawn(&socket);
 

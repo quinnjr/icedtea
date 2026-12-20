@@ -3762,6 +3762,42 @@ impl TestClient {
         self.conn.flush().expect("flush popup unmap");
     }
 
+    /// Show the topmost popup again after [`Self::unmap_popup`], with a new
+    /// grab.
+    pub fn remap_popup(&mut self, serial: u32) {
+        let depth = self.popups.len() - 1;
+        let seat = self.state.seat.clone().expect("no wl_seat");
+        self.state.popup_acked[depth] = false;
+        let popup = self.popups.last().expect("remap_popup with no popup open");
+        popup.popup.grab(&seat, serial);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup remap");
+        assert!(
+            self.wait_until(|c| c.state.popup_acked[depth]),
+            "no configure for a popup that is shown again"
+        );
+        let popup = self.popups.last().expect("just checked above");
+        popup.surface.attach(Some(&popup.buffer), 0, 0);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup remap");
+    }
+
+    /// Have the window and its popups say that the outer pixels of their
+    /// surfaces are a shadow: how many, and of what `(width, height)`.
+    pub fn set_margins(&mut self, window: (i32, (i32, i32)), popup: (i32, (i32, i32))) {
+        let set = |xdg_surface: &xdg_surface::XdgSurface, (margin, (w, h)): (i32, (i32, i32))| {
+            xdg_surface.set_window_geometry(margin, margin, w - 2 * margin, h - 2 * margin);
+        };
+        set(&self.xdg_surface, window);
+        self.surface.commit();
+        for handles in &self.popups {
+            set(&handles.xdg_surface, popup);
+            handles.surface.commit();
+        }
+        self.conn.flush().expect("flush margins");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Destroy the topmost popup -- the reverse-creation order xdg-shell
     /// requires. A no-op when there is none.
     pub fn destroy_popup(&mut self) {

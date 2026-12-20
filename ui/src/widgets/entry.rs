@@ -455,6 +455,32 @@ mod tests {
         assert!(enable && sync, "saw {:?}", cx.cmds);
     }
 
+    /// What was being composed goes with the session: the input method will
+    /// not say so.
+    #[test]
+    fn the_end_of_an_ime_session_drops_the_preedit() {
+        for end in [Event::TextInputLeave, Event::FocusOut] {
+            let (mut hx, built) = entry_hi();
+            let mut c = built.controller;
+            let mut cx = hx.event_cx::<String>(&built.node);
+            c.on_event(
+                &Event::ImePreedit {
+                    text: "に".to_owned(),
+                    cursor_begin: 3,
+                    cursor_end: 3,
+                },
+                &mut cx,
+            );
+            let preedit = |c: &dyn crate::view::Controller<String>| {
+                let entry = (c as &dyn std::any::Any).downcast_ref::<super::EntryC>();
+                entry.expect("an entry").edit.preedit.clone()
+            };
+            assert!(preedit(c.as_ref()).is_some());
+            c.on_event(&end, &mut cx);
+            assert_eq!(preedit(c.as_ref()), None, "after {end:?}");
+        }
+    }
+
     #[test]
     fn focus_out_disables_ime() {
         // mutation: drop the `FocusOut` arm and the IME session leaks across

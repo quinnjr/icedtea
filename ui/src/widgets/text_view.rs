@@ -492,8 +492,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 cx.cmds.extend(self.ime_enable_cmds(tree, node));
             }
             Event::FocusOut => {
+                self.preedit = None;
                 cx.cmds.push(Cmd::ImeDisable);
             }
+            Event::TextInputLeave => self.preedit = None,
             Event::ImePreedit {
                 text,
                 cursor_begin,

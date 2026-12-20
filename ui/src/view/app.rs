@@ -2113,7 +2113,7 @@ fn route<Msg: Clone + 'static>(
         }
         InputEvent::Key(_) => rt.keyboard_target,
         // Comes before the keyboard does, so it names the surface itself.
-        InputEvent::TextInputEnter { target } => *target,
+        InputEvent::TextInputEnter { target } | InputEvent::TextInputLeave { target } => *target,
         // Composition lands on the keyboard-focused surface's focused
         // widget, exactly like a key does.
         InputEvent::ImePreedit { .. } | InputEvent::ImeCommit(_) | InputEvent::ImeDelete { .. } => {
@@ -2527,6 +2527,11 @@ fn route_surface<Msg: Clone + 'static>(
         InputEvent::TextInputEnter { .. } => {
             if let Some(node) = rt.focus.focus() {
                 pending.push((node, Event::TextInputEnter));
+            }
+        }
+        InputEvent::TextInputLeave { .. } => {
+            if let Some(node) = rt.focus.focus() {
+                pending.push((node, Event::TextInputLeave));
             }
         }
         // IME batches land on the focused node; with no focus they belong
