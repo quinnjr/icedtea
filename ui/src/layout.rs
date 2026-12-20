@@ -757,6 +757,13 @@ impl LayoutTree {
         ))
     }
 
+    /// How far a viewport's content is scrolled in this layout, which is what
+    /// the allocations in it include. The viewport's owner may have moved on.
+    #[must_use]
+    pub fn viewport_offset(&self, node: &Node) -> Option<(f32, f32)> {
+        Some(self.viewports.get(self.ids.get(&node.opaque())?)?.offset)
+    }
+
     /// The region a viewport's content may paint in, in the same coordinates
     /// as [`allocation`](Self::allocation). `None` when `node` is not one.
     #[must_use]

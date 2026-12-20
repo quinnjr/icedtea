@@ -1644,12 +1644,21 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
         // The hover goes with it: `last_pointer` is in the popup's space, and
         // the leave that would clear the hover is for a surface that is gone.
         // The window's own enter sets both again.
-        if let Some(node) = &rt.hovered
-            && rt.popups[index..]
+        let closing = |node: &Node| {
+            rt.popups[index..]
                 .iter()
                 .any(|popup| popup.root.is_ancestor_of(node))
-        {
+        };
+        if rt.hovered.as_ref().is_some_and(closing) {
             rt.hovered = None;
+        }
+        // So does a button held on it, whose release will never arrive: the
+        // grab would send everything after it to the dead node.
+        if rt.grab.target().is_some_and(|node| closing(&node)) {
+            rt.grab = ImplicitGrab::default();
+        }
+        if rt.dnd.as_ref().is_some_and(|drag| closing(&drag.source)) {
+            rt.dnd = None;
         }
         rt.popups.truncate(index);
     }

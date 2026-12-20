@@ -43,6 +43,21 @@ const CLASSIC_BAR: f32 = 14.0;
 /// Space left beyond a child that focus or `scroll_to` brings into view, px.
 const REVEAL_MARGIN: f32 = 4.0;
 
+/// The offset nearest `offset` that shows `(start, size)` on a page `page`
+/// long. `start` is in the content's own space, so it stays true however many
+/// times the offset has moved since the layout it came from.
+fn revealing_offset(offset: f32, max: f32, (start, size): (f32, f32), page: f32) -> f32 {
+    let lead = start - REVEAL_MARGIN - offset;
+    let trail = start + size + REVEAL_MARGIN - (offset + page);
+    // Something taller than the page shows its leading edge.
+    let delta = if lead < 0.0 || size + 2.0 * REVEAL_MARGIN > page {
+        lead
+    } else {
+        trail.max(0.0)
+    };
+    (offset + delta).clamp(0.0, max)
+}
+
 /// Content-size hints GTK derives layout from (`GtkScrolledWindow`'s
 /// `min/max-content-{width,height}` and `propagate-natural-{width,height}`),
 /// handed to the layout tree through [`Viewport`].
@@ -252,38 +267,26 @@ impl ScrolledWindowC {
     /// Scroll just far enough that `node`, a descendant of the content, is
     /// inside the viewport. Returns whether the node could be located.
     fn reveal_node(&mut self, tree: &LayoutTree, node: &Node) -> bool {
-        let (Some(clip), Some(alloc)) = (tree.viewport_clip(&self.root), tree.allocation(node))
-        else {
+        let (Some(clip), Some(applied), Some(alloc)) = (
+            tree.viewport_clip(&self.root),
+            tree.viewport_offset(&self.root),
+            tree.allocation(node),
+        ) else {
             return false;
         };
         let (max_x, max_y) = self.max_offset();
-        let axis = |offset: f32, max: f32, start: f32, size: f32, page_start: f32, page: f32| {
-            let lead = start - REVEAL_MARGIN - page_start;
-            let trail = (start + size + REVEAL_MARGIN) - (page_start + page);
-            // Something taller than the page shows its leading edge.
-            let delta = if lead < 0.0 || size + 2.0 * REVEAL_MARGIN > page {
-                lead
-            } else {
-                trail.max(0.0)
-            };
-            (offset + delta).clamp(0.0, max)
-        };
         let target = alloc.border_box;
         let wanted = (
-            axis(
+            revealing_offset(
                 self.offset.0,
                 max_x,
-                target.x,
-                target.width,
-                clip.x,
+                (target.x - clip.x + applied.0, target.width),
                 clip.width,
             ),
-            axis(
+            revealing_offset(
                 self.offset.1,
                 max_y,
-                target.y,
-                target.height,
-                clip.y,
+                (target.y - clip.y + applied.1, target.height),
                 clip.height,
             ),
         );
@@ -1014,6 +1017,19 @@ mod tests {
                 time_ms: 0,
             }
         }
+    }
+
+    /// Several focus moves can come between two layouts, all measured in the
+    /// first. Each must end where it would have alone.
+    #[test]
+    fn revealing_does_not_depend_on_what_was_revealed_before() {
+        use super::{REVEAL_MARGIN, revealing_offset};
+        let reveal = |offset, start| revealing_offset(offset, 900.0, (start, 30.0), 100.0);
+        let shown = 330.0 + REVEAL_MARGIN - 100.0;
+        assert_eq!(reveal(0.0, 300.0), shown);
+        assert_eq!(reveal(shown, 300.0), shown, "already visible");
+        assert_eq!(reveal(reveal(0.0, 270.0), 300.0), shown);
+        assert_eq!(reveal(800.0, 300.0), 300.0 - REVEAL_MARGIN, "from below");
     }
 
     const FIXTURE: &str = "scrolledwindow[.frame]\n├── <child>\n\

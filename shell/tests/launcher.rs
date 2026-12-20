@@ -1565,7 +1565,7 @@ fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
     use icedtea_ui::window::popup::PopupKey;
     let popup = SurfaceTarget::Popup(PopupKey::from_raw(0));
     // The overlap of two buttons, each in its own surface's space: the rail's
-    // Settings (0 to 74 across) and the menu's third item, centred on x 100.
+    // Settings (0 to 74 across) and a menu item, centred on x 100.
     let (x, y) = (65.0, middle_of("launcher_rail_settings").1 + 10.0);
     let steps = vec![
         ScriptStep::Capture,
@@ -1594,4 +1594,77 @@ fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
         !frames_differ(&frames, 0, 3),
         "something in the launcher is lit"
     );
+}
+
+/// "Log out" asks for a second click. Nothing may move under the pointer in
+/// between, with "Suspend" right below it.
+#[test]
+fn a_status_line_does_not_move_the_power_buttons() {
+    let ids = ["power_lock", "power_logout", "power_suspend", "power_off"];
+    let boxes = |model| {
+        let probe = probe(Theme::Dark, model);
+        let status =
+            has_id(&probe, "launcher_status").then(|| border_box_of(&probe, "launcher_status"));
+        (ids.map(|id| border_box_of(&probe, id)), status)
+    };
+    let (before, none) = boxes(pinned_model());
+    assert!(none.is_none());
+    let mut model = pinned_model();
+    // "No .desktop file for …", at length.
+    let _ = launcher_view::update(
+        &mut model,
+        LauncherMsg::OpenFileLocation("a long name ".repeat(20)),
+    );
+    let (after, status) = boxes(model);
+    assert_eq!(before, after);
+    let status = status.expect("the status line is laid out");
+    let (width, height) = (LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32);
+    assert!(
+        status.height > 0.0 && status.right() <= width && status.bottom() <= height,
+        "the status line does not fit: {status:?}"
+    );
+}
+
+/// Escape can close the menu while a button is held on it, and then the
+/// release goes nowhere. The next click must work all the same.
+#[test]
+fn a_click_works_after_the_menu_closed_under_a_held_button() {
+    use icedtea_ui::window::SurfaceTarget;
+    use icedtea_ui::window::popup::PopupKey;
+    let popup = SurfaceTarget::Popup(PopupKey::from_raw(0));
+    let mut steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+            target: launcher_view::MenuTarget::App { id: "app1".into() },
+            at: (8.0, 8.0),
+            node: "app_app1".into(),
+        }),
+        ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::PointerEnter {
+            x: f64::from(launcher_view::MENU_SIZE.0) / 2.0,
+            y: 71.0,
+            serial: 1,
+            target: popup,
+        }),
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            serial: 2,
+            time_ms: 0,
+        }),
+        ScriptStep::Event(InputEvent::KeyboardEnter {
+            serial: 3,
+            target: popup,
+        }),
+        key(xkbcommon::xkb::keysyms::KEY_Escape, None),
+        ScriptStep::Event(InputEvent::PointerLeave),
+    ];
+    steps.extend(click(middle_of("launcher_all_toggle")));
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(
+        log.iter().any(|msg| msg.starts_with("MenuPopupDismissed")),
+        "{log:?}"
+    );
+    assert_eq!(log.last().map(String::as_str), Some("AllAppsToggled"));
 }

@@ -24,7 +24,7 @@ use std::time::SystemTime;
 
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
+    LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
     scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
@@ -697,7 +697,7 @@ impl LauncherModel {
 
     /// The A–Z index over the whole app list: ids bucketed by the uppercased
     /// first character of the display name, letters ascending with a
-    /// non-alphabetic `'#'` bucket last, index order within a letter.
+    /// non-alphabetic `'#'` bucket last, by name within a letter.
     ///
     /// `char::is_alphabetic`, not `is_ascii_alphabetic`: the spec's
     /// non-alphabetic bucket is about letters, so "Émile" belongs under `'É'`,
@@ -706,7 +706,10 @@ impl LauncherModel {
     #[must_use]
     pub fn alphabet(&self) -> Vec<(char, Vec<String>)> {
         let mut buckets: Vec<(char, Vec<String>)> = Vec::new();
-        for app in self.index.apps() {
+        let mut apps: Vec<&DesktopEntry> = self.index.apps().iter().collect();
+        // Stable, so equal names keep the index's id order.
+        apps.sort_by_cached_key(|app| app.name.to_lowercase());
+        for app in apps {
             let letter = app
                 .name
                 .chars()
@@ -1209,10 +1212,17 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 return Cmd::None;
             }
             let needle = letter.to_lowercase().to_string();
-            m.selected = m
-                .filtered()
-                .iter()
-                .position(|e| e.name.to_lowercase().starts_with(&needle));
+            // The first one on screen, not in the index.
+            let first = m
+                .alphabet()
+                .into_iter()
+                .flat_map(|(_, ids)| ids)
+                .find(|id| {
+                    m.index
+                        .find(id)
+                        .is_some_and(|app| app.name.to_lowercase().starts_with(&needle))
+                });
+            m.selected = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
             m.selected_pane = Section::All;
             m.selections += 1;
             Cmd::None
@@ -1573,11 +1583,7 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
     let selected = m.selected.is_some();
-    let mut children = vec![top_strip(m), body(m)];
-    if let Some(status) = &m.status {
-        children.push(label(status).id("launcher_status"));
-    }
-    box_(Orientation::Vertical, children)
+    box_(Orientation::Vertical, [top_strip(m), body(m)])
         .id("launcher")
         // The panel is its whole surface, whatever the mode has to show.
         .halign(Align::Fill)
@@ -1620,7 +1626,18 @@ fn user_chip() -> View<LauncherMsg> {
 
 /// The middle: the left icon rail beside the content for the current mode.
 fn body(m: &LauncherModel) -> View<LauncherMsg> {
-    box_(Orientation::Horizontal, [left_rail(m), content(m)])
+    let mut column = vec![content(m).halign(Align::Fill).vexpand(true)];
+    if let Some(status) = &m.status {
+        // Beside the rail, not under it: there it would push the power
+        // buttons up, and the click confirming "Log out" would land on
+        // "Suspend".
+        column.push(label(status).wrap(true).id("launcher_status"));
+    }
+    let column = box_(Orientation::Vertical, column)
+        .id("launcher_column")
+        .hexpand(true)
+        .valign(Align::Fill);
+    box_(Orientation::Horizontal, [left_rail(m), column])
         .id("launcher_body")
         .halign(Align::Fill)
         .vexpand(true)
@@ -4851,8 +4868,8 @@ mod tests {
         let a: Vec<&String> = alphabet[0].1.iter().collect();
         assert_eq!(
             a,
-            vec!["a2", "a1"],
-            "two apps under 'A' stay in index order, not name or id order"
+            vec!["a1", "a2"],
+            "two apps under 'A' go by name, not in index order"
         );
         let hash: Vec<&String> = alphabet[3].1.iter().collect();
         assert_eq!(hash, vec!["n"], "a non-alphabetic name buckets under '#'");

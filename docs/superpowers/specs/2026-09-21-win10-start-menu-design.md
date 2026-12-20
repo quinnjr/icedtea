@@ -260,7 +260,7 @@ bar in the session it was made, not at the next login.
 - **Pure model (no compositor):** `Mode` transitions (`Pinned ⇄ AllApps`,
   `Results` entered/left on the query); `sections` derivation (recent vs most
   used, capped, empty when the store is empty); `alphabet` bucketing
-  (ascending, `'#'` last, index order within a letter).
+  (ascending, `'#'` last, by name within a letter).
 - **Structural view:** one test per mode asserting the middle content (grid +
   tiles vs A–Z list vs results), the rail's presence with Power at its bottom,
   the `All apps ›` toggle only in `Pinned`, and the sections only when the
