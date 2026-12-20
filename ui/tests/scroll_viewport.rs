@@ -499,3 +499,35 @@ fn different_content_starts_at_the_top() {
     );
     assert_eq!(alloc(&report, "row0").1, HEADER);
 }
+
+/// Asking for the same row again finds it again, scrolled away from or not.
+#[test]
+fn a_repeated_request_scrolls_back_to_the_same_child() {
+    let shape = |m: &Model| {
+        let seen = m.seen.borrow();
+        let asked = seen.iter().filter(|msg| matches!(msg, Msg::Reveal(_)));
+        framed(
+            scrolled_window(rows(ROWS))
+                .scroll_to(m.reveal)
+                .scroll_request(asked.count() as i64)
+                .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let ask = || vec![ScriptStep::Message(Msg::Reveal("row15"))];
+    let after = |parts| alloc(&run(shape, steps(parts)).2, "row15").1;
+    let shown = after(vec![settle(), ask(), settle()]);
+    let away = || vec![at(50.0, 100.0), wheel(-10_000.0)];
+    assert!(after(vec![settle(), ask(), settle(), away(), settle()]) > f64::from(SIZE.1));
+    assert_eq!(
+        after(vec![
+            settle(),
+            ask(),
+            settle(),
+            away(),
+            settle(),
+            ask(),
+            settle()
+        ]),
+        shown
+    );
+}

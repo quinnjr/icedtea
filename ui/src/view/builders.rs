@@ -511,6 +511,10 @@ pub trait ScrolledWindowExt<Msg>: Sized {
     /// Bring the descendant with this id into view when the id changes.
     #[must_use]
     fn scroll_to(self, id: &str) -> Self;
+    /// Repeat [`scroll_to`](Self::scroll_to) when `n` changes, even for the
+    /// same id: the user may have scrolled away from it.
+    #[must_use]
+    fn scroll_request(self, n: i64) -> Self;
     /// Go back to the start when `content` changes: name what is being shown,
     /// and different content in the same scroller does not open part-way down.
     #[must_use]
@@ -553,6 +557,9 @@ impl<Msg: Clone + 'static> ScrolledWindowExt<Msg> for View<Msg> {
     }
     fn scroll_to(self, id: &str) -> Self {
         self.prop(PropName::ScrollTo, id)
+    }
+    fn scroll_request(self, n: i64) -> Self {
+        self.prop(PropName::ScrollRequest, Prop::Int(n))
     }
     fn scroll_reset(self, content: &str) -> Self {
         self.prop(PropName::ScrollReset, content)

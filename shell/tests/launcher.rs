@@ -1378,7 +1378,8 @@ fn run_logged(
 
 fn small_sheet() -> icedtea_ui::css::cascade::CompiledSheet {
     icedtea_ui::css::cascade::CompiledSheet::compile(
-        "button { min-height: 30px; } popup { background-color: #ff0000; }",
+        "button { min-height: 30px; } button:hover { background-color: #00ff00; }
+         popup { background-color: #ff0000; }",
     )
 }
 
@@ -1554,4 +1555,43 @@ fn the_keyboard_works_after_a_menu_action() {
         "the menu item was not pressed: {log:?}"
     );
     assert_eq!(log.last().map(String::as_str), Some("MoveDown"), "{log:?}");
+}
+
+/// The pointer was on the menu when it closed. Its position there means
+/// nothing in the launcher, so no launcher button lights up.
+#[test]
+fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
+    use icedtea_ui::window::SurfaceTarget;
+    use icedtea_ui::window::popup::PopupKey;
+    let popup = SurfaceTarget::Popup(PopupKey::from_raw(0));
+    // The overlap of two buttons, each in its own surface's space: the rail's
+    // Settings (0 to 74 across) and the menu's third item, centred on x 100.
+    let (x, y) = (65.0, middle_of("launcher_rail_settings").1 + 10.0);
+    let steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+            target: launcher_view::MenuTarget::App { id: "app1".into() },
+            at: (8.0, 8.0),
+            node: "app_app1".into(),
+        }),
+        ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::PointerEnter {
+            x,
+            y,
+            serial: 1,
+            target: popup,
+        }),
+        ScriptStep::Capture,
+        ScriptStep::Message(LauncherMsg::ContextMenuDismissed),
+        // The compositor's leave for the surface that went away.
+        ScriptStep::Event(InputEvent::PointerLeave),
+        ScriptStep::Capture,
+    ];
+    let (frames, _) = run_logged(pinned_model(), steps);
+    assert!(frames_differ(&frames, 1, 2), "a menu item was hovered");
+    assert!(
+        !frames_differ(&frames, 0, 3),
+        "something in the launcher is lit"
+    );
 }

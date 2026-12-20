@@ -86,6 +86,8 @@ pub struct ScrolledWindowC {
     drag: Option<(bool, f32)>,
     /// The `scroll_to` id not yet brought into view.
     reveal: Option<std::rc::Rc<str>>,
+    /// The `scroll_to` id itself, for `scroll_request` to ask for again.
+    scroll_to: Option<std::rc::Rc<str>>,
     /// A frame is owed: the offset or extent moved after the last layout.
     dirty: bool,
     /// This controller's own root node.
@@ -742,6 +744,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
             },
+            scroll_to: match props.get(PropName::ScrollTo) {
+                Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
+                _ => None,
+            },
             dirty: true,
             root: node.clone(),
             hbar_node: None,
@@ -789,6 +795,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             | PropName::PropagateNaturalHeight => {
                 self.set_content_bound(name, value);
             }
+            PropName::ScrollRequest => {
+                self.reveal = self.scroll_to.clone();
+                self.dirty = true;
+            }
             PropName::ScrollReset => {
                 self.offset = (0.0, 0.0);
                 self.kinetic.cancel();
@@ -796,10 +806,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.dirty = true;
             }
             PropName::ScrollTo => {
-                self.reveal = match value {
+                self.scroll_to = match value {
                     Prop::Str(id) => Some(std::rc::Rc::from(&**id)),
                     _ => None,
                 };
+                self.reveal = self.scroll_to.clone();
                 self.dirty = true;
                 return;
             }

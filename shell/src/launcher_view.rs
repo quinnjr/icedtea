@@ -338,6 +338,9 @@ pub struct LauncherModel {
     /// Which pane the selection is in: an app can have a row in several, and
     /// this is the one the arrows move from and the list scrolls to.
     selected_pane: Section,
+    /// Counts the keys that set the selection. Each scrolls to it, though it
+    /// may be the row it already was and the list scrolled away since.
+    selections: i64,
     /// The icons the theme has, so a scan can drop the ones it has not.
     /// `None`, where nothing has asked the theme, keeps every name.
     pub icon_names: Option<std::collections::HashSet<String>>,
@@ -533,6 +536,7 @@ impl LauncherModel {
             taskbar_pins: TaskbarPins::default(),
             selected: None,
             selected_pane: Section::All,
+            selections: 0,
             icon_names: None,
             open: false,
             status: None,
@@ -918,10 +922,9 @@ impl LauncherModel {
             .parent()
             .map(|parent| parent.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Err(err) = (self.file_open)(&dir) {
-            self.status = Some(format!("Could not open {dir}: {err}"));
-        }
-        Cmd::None
+        // Closes on success, like any other open: this surface holds the
+        // keyboard exclusively, so the file manager could not be typed in.
+        self.open_file(&dir)
     }
 
     /// The pin/tile/recency stores as one persistable config section: what
@@ -1211,6 +1214,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 .iter()
                 .position(|e| e.name.to_lowercase().starts_with(&needle));
             m.selected_pane = Section::All;
+            m.selections += 1;
             Cmd::None
         }
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
@@ -1302,6 +1306,7 @@ fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     .unwrap_or(current);
     m.selected_pane = rows[landing].0;
     m.selected = Some(rows[landing].1);
+    m.selections += 1;
     Cmd::None
 }
 
@@ -1330,6 +1335,7 @@ fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
         (None, false) => 0,
     };
     m.selected = pane.get(next).copied();
+    m.selections += 1;
     Cmd::None
 }
 
@@ -1765,7 +1771,7 @@ fn scrolling(
         .halign(Align::Fill)
         .vexpand(true);
     match selected {
-        Some(node) => scroller.scroll_to(&node),
+        Some(node) => scroller.scroll_to(&node).scroll_request(m.selections),
         None => scroller,
     }
 }
@@ -4469,7 +4475,7 @@ mod tests {
             m.status
         );
         assert!(m.menu.is_none(), "opening the location dismisses the menu");
-        assert!(!quits(&cmd), "the menu stays open on a locate");
+        assert!(quits(&cmd), "the launcher makes way for the file manager");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

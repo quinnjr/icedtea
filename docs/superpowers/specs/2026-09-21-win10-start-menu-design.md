@@ -209,7 +209,7 @@ closes it, and every action closes it. The menus:
   `Open file location` (the `.desktop`'s directory through the **existing**
   `file_open` seam — `xdg-open` opens a directory exactly as it opens a file,
   so no new seam is introduced).
-- **Tile** — `Unpin from Start` (`PinStore`). (No Resize: see §4.)
+- **Tile** — `Unpin from Start` (removes it from the `TileStore`). (No Resize: see §4.)
 
 Right-click plumbing: the launcher's rows and tiles already receive pointer
 events; a right-button press opens the menu at the click point. No new event

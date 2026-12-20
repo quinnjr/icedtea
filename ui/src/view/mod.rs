@@ -276,6 +276,9 @@ pub enum PropName {
     /// `Prop::Str`: what a `ScrolledWindow` is showing. A change scrolls it
     /// back to the start.
     ScrollReset,
+    /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
+    /// same id scrolled out of view since.
+    ScrollRequest,
 }
 
 impl PropName {
@@ -498,7 +501,7 @@ impl PropName {
     #[must_use]
     pub fn all_scroll() -> &'static [PropName] {
         use PropName::*;
-        &[ScrollTo, ScrollReset]
+        &[ScrollTo, ScrollReset, ScrollRequest]
     }
 }
 
@@ -1894,7 +1897,11 @@ mod tests {
         );
         assert_eq!(
             PropName::all_scroll(),
-            &[PropName::ScrollTo, PropName::ScrollReset]
+            &[
+                PropName::ScrollTo,
+                PropName::ScrollReset,
+                PropName::ScrollRequest
+            ]
         );
         assert_eq!(PropName::ALL.len(), 97);
     }

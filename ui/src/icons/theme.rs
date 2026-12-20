@@ -327,7 +327,8 @@ impl IconTheme {
         found
     }
 
-    /// The name of every icon installed for this theme chain.
+    /// The name of every icon this theme chain has and can draw, which
+    /// leaves out the ones that are only an `.xpm`.
     ///
     /// For a caller with many names and its own answer to a missing one:
     /// [`lookup`](Self::lookup) never says that it fell back to
@@ -350,7 +351,10 @@ impl IconTheme {
             .filter_map(Result::ok)
             .filter_map(|file| {
                 let path = file.path();
-                IconFormat::from_extension(path.extension()?.to_str()?)?;
+                let format = IconFormat::from_extension(path.extension()?.to_str()?)?;
+                if format == IconFormat::Xpm {
+                    return None;
+                }
                 Some(path.file_stem()?.to_str()?.to_owned())
             })
             .collect()

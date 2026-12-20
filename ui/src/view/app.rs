@@ -1641,6 +1641,16 @@ fn open_popup<Msg: Clone + 'static>(
 /// rule so a `ClosePopup` on the root never leaves an orphan.
 fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
     if let Some(index) = rt.popups.iter().position(|p| p.key == key) {
+        // The hover goes with it: `last_pointer` is in the popup's space, and
+        // the leave that would clear the hover is for a surface that is gone.
+        // The window's own enter sets both again.
+        if let Some(node) = &rt.hovered
+            && rt.popups[index..]
+                .iter()
+                .any(|popup| popup.root.is_ancestor_of(node))
+        {
+            rt.hovered = None;
+        }
         rt.popups.truncate(index);
     }
 }
@@ -3474,16 +3484,12 @@ mod tests {
                 clock: &clock,
                 env: &env,
             };
-            // `Kind::MenuButton`: still `GenericC` (unlike `Kind::Button`
-            // since Task 19), whose fallback focus handling this test means
-            // to exercise — no P5/P6 widget controller forwards
-            // `FocusIn`/`FocusOut` on its own.
             reconcile(
                 &root,
                 &mut instances,
                 vec![
-                    widget::<F>(Kind::MenuButton).key("a").on_focus_out(F::Out),
-                    widget::<F>(Kind::MenuButton).key("b").on_focus_in(F::In),
+                    widget::<F>(Kind::Button).key("a").on_focus_out(F::Out),
+                    widget::<F>(Kind::Button).key("b").on_focus_in(F::In),
                 ],
                 &mut cx,
             );

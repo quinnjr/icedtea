@@ -428,5 +428,17 @@ mod tests {
             assert_eq!(found.path.file_stem().unwrap().to_str().unwrap(), name);
         }
         assert!(!names.contains("no-such-icon"));
+
+        // An `.xpm` is found by a search but has no decoder.
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["only.xpm", "both.xpm", "both.png"] {
+            std::fs::write(dir.path().join(file), b"").unwrap();
+        }
+        let theme = IconTheme::with_name_roots_and_pixmaps(
+            "hicolor",
+            Vec::new(),
+            vec![dir.path().to_path_buf()],
+        );
+        assert_eq!(theme.installed_names(), ["both".to_string()].into());
     }
 }
