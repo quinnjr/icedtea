@@ -1082,6 +1082,8 @@ struct ClientState {
     /// an actual key press/release delivered to this client, which is exactly
     /// what M4.4's lock-isolation test needs to observe.
     key_events: u32,
+    /// The surface that has the keyboard, from `wl_keyboard.enter`/`leave`.
+    keyboard_focus: Option<wl_surface::WlSurface>,
     /// What this client's own clipboard data source answers `send` with. The
     /// `wl_data_source` and clipboard `zwlr_data_control_source_v1` handlers read
     /// these; the *primary* data-control source has its own pair below so one
@@ -1387,6 +1389,10 @@ struct ClientState {
     /// How many `zwp_input_method_keyboard_grab_v2.key` events this client has
     /// received -- the count test 9 asserts a grab intercepts.
     im_grab_key_events: u32,
+    /// Keycodes the keyboard grab was told are down, and not since up.
+    im_grab_held: Vec<u32>,
+    /// The depressed modifiers the keyboard grab was last told.
+    im_grab_depressed: u32,
     /// How many `zwp_input_method_keyboard_grab_v2.modifiers` events this
     /// client has received.
     im_grab_modifier_events: u32,
@@ -2068,7 +2074,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
         // `enter` (on focus) is the one this harness relies on. The `keymap`
         // event's fd is dropped with the event.
         match event {
-            wl_keyboard::Event::Enter { serial, .. } => state.last_serial = Some(serial),
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.last_serial = Some(serial);
+                state.keyboard_focus = Some(surface);
+            }
+            wl_keyboard::Event::Leave { .. } => state.keyboard_focus = None,
             wl_keyboard::Event::Key { serial, .. } => {
                 state.last_serial = Some(serial);
                 state.key_events = state.key_events.saturating_add(1);
@@ -2520,10 +2532,17 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
         // Count the two events test 9 asserts a grab intercepts; keymap and
         // repeat_info carry nothing this harness needs.
         match event {
-            zwp_input_method_keyboard_grab_v2::Event::Key { .. } => {
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                key, state: down, ..
+            } => {
+                state.im_grab_held.retain(|held| *held != key);
+                if down == WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    state.im_grab_held.push(key);
+                }
                 state.im_grab_key_events = state.im_grab_key_events.saturating_add(1);
             }
-            zwp_input_method_keyboard_grab_v2::Event::Modifiers { .. } => {
+            zwp_input_method_keyboard_grab_v2::Event::Modifiers { mods_depressed, .. } => {
+                state.im_grab_depressed = mods_depressed;
                 state.im_grab_modifier_events = state.im_grab_modifier_events.saturating_add(1);
             }
             _ => {}
@@ -2646,6 +2665,8 @@ pub struct PopupSpec {
     /// first commit, as xdg-shell requires. The serial must come from
     /// [`TestClient::last_pointer_serial`] after a button press.
     pub grab: Option<u32>,
+    /// Whether `grab` is only sent after the first commit.
+    pub grab_late: bool,
     pub reactive: bool,
 }
 
@@ -2663,6 +2684,7 @@ impl PopupSpec {
             constraint_adjustment: PopupConstraint::empty(),
             offset: (0, 0),
             grab: None,
+            grab_late: false,
             reactive: false,
         }
     }
@@ -2693,6 +2715,15 @@ impl PopupSpec {
         PopupSpec {
             grab: Some(serial),
             ..self
+        }
+    }
+
+    /// As [`Self::grab`], after the first commit, which is allowed until the
+    /// popup is shown.
+    pub fn grab_late(self, serial: u32) -> Self {
+        PopupSpec {
+            grab_late: true,
+            ..self.grab(serial)
         }
     }
 
@@ -3609,6 +3640,63 @@ impl TestClient {
         self.push_popup(&parent, spec);
     }
 
+    /// Ask for a popup with a grab, over the topmost popup if there is one, and
+    /// never show it.
+    pub fn request_popup(&mut self, serial: u32) {
+        let state = &self.state;
+        let compositor = state.compositor.clone().expect("no wl_compositor");
+        let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
+        let seat = state.seat.clone().expect("no wl_seat");
+        let depth = self.popups.len();
+        let parent = self.popups.last().map(|popup| &popup.xdg_surface);
+        let parent = parent.unwrap_or(&self.xdg_surface).clone();
+        let positioner = self.positioner_for(PopupSpec::new(40, 40));
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(depth));
+        let popup = xdg_surface.get_popup(Some(&parent), &positioner, &self.qh, PopupRole(depth));
+        popup.grab(&seat, serial);
+        self.state.ensure_popup_depth(depth);
+        surface.commit();
+        self.conn.flush().expect("flush popup request");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
+    /// As [`Self::request_popup`], which asks for the grab once more. That is an
+    /// error: the client is only good for dropping after. The popup has no
+    /// parent if `orphan`.
+    pub fn request_popup_twice(&mut self, serial: u32, orphan: bool) {
+        let state = &self.state;
+        let compositor = state.compositor.clone().expect("no wl_compositor");
+        let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
+        let seat = state.seat.clone().expect("no wl_seat");
+        self.state.ensure_popup_depth(0);
+        let positioner = self.positioner_for(PopupSpec::new(40, 40));
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
+        let parent = (!orphan).then_some(&self.xdg_surface);
+        let popup = xdg_surface.get_popup(parent, &positioner, &self.qh, PopupRole(0));
+        popup.grab(&seat, serial);
+        popup.grab(&seat, serial);
+        let _ = self.conn.flush();
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
+    /// As [`Self::request_popup`], for a popup that has no parent at all.
+    pub fn request_orphan_popup(&mut self, serial: u32) {
+        let state = &self.state;
+        let compositor = state.compositor.clone().expect("no wl_compositor");
+        let wm_base = state.wm_base.clone().expect("no xdg_wm_base");
+        let seat = state.seat.clone().expect("no wl_seat");
+        self.state.ensure_popup_depth(0);
+        let positioner = self.positioner_for(PopupSpec::new(40, 40));
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
+        let popup = xdg_surface.get_popup(None, &positioner, &self.qh, PopupRole(0));
+        popup.grab(&seat, serial);
+        self.conn.flush().expect("flush popup request");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Open a child popup of this client's current topmost popup, so a test
     /// can build a nested menu chain.
     ///
@@ -3652,7 +3740,7 @@ impl TestClient {
         let surface = compositor.create_surface(&self.qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(depth));
         let popup = xdg_surface.get_popup(Some(parent), &positioner, &self.qh, PopupRole(depth));
-        if let Some(serial) = spec.grab {
+        if let Some(serial) = spec.grab.filter(|_| !spec.grab_late) {
             let seat = self.state.seat.clone().expect("no wl_seat");
             // Before the first commit, per xdg-shell.
             popup.grab(&seat, serial);
@@ -3676,6 +3764,11 @@ impl TestClient {
             self.queue
                 .roundtrip(&mut self.state)
                 .expect("popup configure roundtrip");
+        }
+
+        if let Some(serial) = spec.grab.filter(|_| spec.grab_late) {
+            let seat = self.state.seat.clone().expect("no wl_seat");
+            popup.grab(&seat, serial);
         }
 
         let (_, _, cw, ch) = self.state.popup_geometries[depth].expect("just checked above");
@@ -3735,6 +3828,58 @@ impl TestClient {
         self.popups.len()
     }
 
+    /// Take the topmost popup off screen without destroying it.
+    pub fn unmap_popup(&mut self) {
+        let popup = self.popups.last().expect("unmap_popup with no popup open");
+        popup.surface.attach(None, 0, 0);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup unmap");
+    }
+
+    /// Destroy the window's `xdg_toplevel` and nothing else: not its popups,
+    /// which the compositor has to see to. Only good for dropping after.
+    pub fn destroy_toplevel(&mut self) {
+        self.toplevel.destroy();
+        self.conn.flush().expect("flush toplevel destroy");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
+    /// Show the topmost popup again after [`Self::unmap_popup`], with a new
+    /// grab.
+    pub fn remap_popup(&mut self, serial: u32) {
+        let depth = self.popups.len() - 1;
+        let seat = self.state.seat.clone().expect("no wl_seat");
+        self.state.popup_acked[depth] = false;
+        let popup = self.popups.last().expect("remap_popup with no popup open");
+        popup.popup.grab(&seat, serial);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup remap");
+        assert!(
+            self.wait_until(|c| c.state.popup_acked[depth]),
+            "no configure for a popup that is shown again"
+        );
+        let popup = self.popups.last().expect("just checked above");
+        popup.surface.attach(Some(&popup.buffer), 0, 0);
+        popup.surface.commit();
+        self.conn.flush().expect("flush popup remap");
+    }
+
+    /// Have the window and its popups say that the outer pixels of their
+    /// surfaces are a shadow: how many, and of what `(width, height)`.
+    pub fn set_margins(&mut self, window: (i32, (i32, i32)), popup: (i32, (i32, i32))) {
+        let set = |xdg_surface: &xdg_surface::XdgSurface, (margin, (w, h)): (i32, (i32, i32))| {
+            xdg_surface.set_window_geometry(margin, margin, w - 2 * margin, h - 2 * margin);
+        };
+        set(&self.xdg_surface, window);
+        self.surface.commit();
+        for handles in &self.popups {
+            set(&handles.xdg_surface, popup);
+            handles.surface.commit();
+        }
+        self.conn.flush().expect("flush margins");
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Destroy the topmost popup -- the reverse-creation order xdg-shell
     /// requires. A no-op when there is none.
     pub fn destroy_popup(&mut self) {
@@ -3787,6 +3932,23 @@ impl TestClient {
     }
 
     pub fn start_drag_text(&mut self, mime: &str, payload: &[u8], serial: u32) {
+        let origin = self.surface.clone();
+        self.start_drag_text_from(&origin, mime, payload, serial);
+    }
+
+    /// As [`Self::start_drag_text`], from the topmost popup.
+    pub fn start_drag_text_from_popup(&mut self, mime: &str, payload: &[u8], serial: u32) {
+        let origin = self.popups.last().expect("no popup open").surface.clone();
+        self.start_drag_text_from(&origin, mime, payload, serial);
+    }
+
+    fn start_drag_text_from(
+        &mut self,
+        origin: &wl_surface::WlSurface,
+        mime: &str,
+        payload: &[u8],
+        serial: u32,
+    ) {
         let manager = self
             .state
             .data_device_manager
@@ -3798,7 +3960,7 @@ impl TestClient {
         let source = manager.create_data_source(&self.qh, ());
         source.offer(mime.to_string());
         source.set_actions(wl_data_device_manager::DndAction::Copy);
-        device.start_drag(Some(&source), &self.surface, None, serial);
+        device.start_drag(Some(&source), origin, None, serial);
         self.state.data_source = Some(source);
         self.conn.flush().expect("flush start_drag");
         let _ = self.queue.roundtrip(&mut self.state);
@@ -4208,6 +4370,18 @@ impl TestClient {
         self.state.key_events
     }
 
+    /// Whether this client's toplevel, rather than a popup of it or another
+    /// client, has the keyboard.
+    pub fn toplevel_has_keyboard(&self) -> bool {
+        self.state.keyboard_focus.as_ref() == Some(&self.surface)
+    }
+
+    /// Whether the popup at `depth` (0 is the outermost) has the keyboard.
+    pub fn popup_has_keyboard(&self, depth: usize) -> bool {
+        let popup = self.popups.get(depth).map(|popup| &popup.surface);
+        popup.is_some() && self.state.keyboard_focus.as_ref() == popup
+    }
+
     /// One `roundtrip`, exposed so a transfer helper can drive an owner client
     /// whose data source must answer `send`.
     pub fn pump(&mut self) {
@@ -4357,6 +4531,11 @@ impl LayerPanelClient {
         }
     }
 
+    /// One `roundtrip`. The layer-shell twin of [`TestClient::pump`].
+    pub fn pump(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+
     /// Pump the client queue until `pred(self)` holds or `TIMEOUT`
     /// elapses. Mirrors [`TestClient::wait_until`] exactly.
     pub fn wait_until(&mut self, pred: impl Fn(&LayerPanelClient) -> bool) -> bool {
@@ -4452,6 +4631,19 @@ impl LayerPanelClient {
             self.popup.is_none(),
             "open_popup called with a previous popup still live"
         );
+        self.open_popup_after(spec, false, |_| {});
+    }
+
+    /// As [`Self::open_popup`], with `between` run once the popup has asked for
+    /// its grab and is not shown yet. The layer surface only becomes its parent
+    /// after that if `parent_late`. A popup that is open yet is for `between` to
+    /// destroy.
+    pub fn open_popup_after(
+        &mut self,
+        spec: PopupSpec,
+        parent_late: bool,
+        between: impl FnOnce(&mut Self),
+    ) {
         let (w, h) = spec.size;
         assert!(w > 0 && h > 0, "popup size ({w}, {h}) must be positive");
 
@@ -4479,10 +4671,22 @@ impl LayerPanelClient {
         let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, PopupRole(0));
         // NULL xdg parent, then reparented onto the layer surface.
         let popup = xdg_surface.get_popup(None, &positioner, &self.qh, PopupRole(0));
-        self.layer_surface.get_popup(&popup);
-        if let Some(serial) = spec.grab {
+        if !parent_late {
+            self.layer_surface.get_popup(&popup);
+        }
+        if let Some(serial) = spec.grab.filter(|_| !spec.grab_late) {
             let seat = self.state.seat.clone().expect("no wl_seat");
             popup.grab(&seat, serial);
+        }
+        self.queue
+            .roundtrip(&mut self.state)
+            .expect("panel popup grab roundtrip");
+        let mut between = Some(between);
+        if !spec.grab_late {
+            between.take().expect("not run yet")(self);
+        }
+        if parent_late {
+            self.layer_surface.get_popup(&popup);
         }
         self.state.ensure_popup_depth(0);
         self.state.popup_geometries[0] = None;
@@ -4500,6 +4704,17 @@ impl LayerPanelClient {
             self.queue
                 .roundtrip(&mut self.state)
                 .expect("panel popup configure roundtrip");
+        }
+
+        if let Some(between) = between {
+            if let Some(serial) = spec.grab {
+                let seat = self.state.seat.clone().expect("no wl_seat");
+                popup.grab(&seat, serial);
+            }
+            self.queue
+                .roundtrip(&mut self.state)
+                .expect("panel popup late grab roundtrip");
+            between(self);
         }
 
         let (_, _, cw, ch) = self.state.popup_geometries[0].expect("just checked above");
@@ -4528,6 +4743,48 @@ impl LayerPanelClient {
     /// `xdg_popup.configure`, in the **panel surface's** coordinates.
     pub fn popup_configured(&self) -> Option<(i32, i32, i32, i32)> {
         self.state.popup_geometries.first().copied().flatten()
+    }
+
+    /// Ask for the keyboard, exclusively, as a launcher does, or give it up.
+    pub fn set_takes_keyboard(&mut self, takes: bool) {
+        use zwlr_layer_surface_v1::KeyboardInteractivity::{Exclusive, None};
+        let mode = if takes { Exclusive } else { None };
+        self.layer_surface.set_keyboard_interactivity(mode);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
+    /// Let the surface have the keyboard, if the compositor sees fit.
+    pub fn set_takes_keyboard_on_demand(&mut self) {
+        let mode = zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand;
+        self.layer_surface.set_keyboard_interactivity(mode);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
+    /// Whether this panel's popup has the keyboard.
+    pub fn popup_has_keyboard(&self) -> bool {
+        let popup = self.popup.as_ref().map(|popup| &popup.surface);
+        popup.is_some() && self.state.keyboard_focus.as_ref() == popup
+    }
+
+    /// Whether the panel surface itself has the keyboard.
+    pub fn panel_has_keyboard(&self) -> bool {
+        self.state.keyboard_focus.as_ref() == Some(&self.surface)
+    }
+
+    /// How many `wl_keyboard.key` events this client has received, ever.
+    pub fn key_events(&self) -> u32 {
+        self.state.key_events
+    }
+
+    /// Destroy the panel's popup. No-op if none is open.
+    pub fn destroy_popup(&mut self) {
+        if let Some(popup) = self.popup.take() {
+            popup.destroy();
+            self.conn.flush().expect("flush popup destroy");
+            let _ = self.queue.roundtrip(&mut self.state);
+        }
     }
 
     /// Whether this panel's popup has received `xdg_popup.popup_done`.
@@ -5225,6 +5482,20 @@ impl SessionLockClient {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// How many `wl_keyboard.key` events this client has received, ever,
+    /// after one roundtrip.
+    pub fn key_events(&mut self) -> u32 {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.key_events
+    }
+
+    /// How many `wl_pointer.button` events this client has received, ever,
+    /// after one roundtrip.
+    pub fn pointer_buttons(&mut self) -> usize {
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.pointer_buttons.len()
     }
 
     /// Whether `finished` has arrived on the active lock.
@@ -6033,6 +6304,11 @@ impl TextInputClient {
         this
     }
 
+    /// The client behind this text input, to open popups with.
+    pub fn client(&mut self) -> &mut TestClient {
+        &mut self.client
+    }
+
     /// Enable text input on the current surface and commit.
     pub fn enable(&mut self) {
         self.text_input.enable();
@@ -6267,6 +6543,14 @@ impl InputMethodClient {
         self.flush();
     }
 
+    /// Let go of the keyboard and grab it anew.
+    pub fn regrab_keyboard(&mut self) {
+        if let Some(grab) = self.grab.take() {
+            grab.release();
+        }
+        self.grab_keyboard();
+    }
+
     /// The most recent `text_input_rectangle` the popup was told, or `None`
     /// until the compositor sends one. The popup half of A6.2 test 8.
     pub fn popup_text_input_rectangle(&self) -> Option<(i32, i32, i32, i32)> {
@@ -6288,6 +6572,11 @@ impl InputMethodClient {
     /// How many `key` events the keyboard grab has intercepted.
     pub fn grab_key_events(&self) -> u32 {
         self.state.im_grab_key_events
+    }
+
+    /// The keycodes the keyboard grab takes to be down, and the modifiers.
+    pub fn grab_held(&self) -> (&[u32], u32) {
+        (&self.state.im_grab_held, self.state.im_grab_depressed)
     }
 
     /// How many `modifiers` events the keyboard grab has intercepted.

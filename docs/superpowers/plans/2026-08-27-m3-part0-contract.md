@@ -370,17 +370,17 @@ toplevel quartet; `drop_all_popups` runs from `run_inner` when `run_all` returns
 
 wlroots builds `wlr_xdg_popup_grab` itself on `xdg_popup.grab` and installs
 three seat grabs (pointer, keyboard, touch), routes delivery to the chain,
-dismisses the chain on a press outside it, and restores the pre-grab keyboard
-focus when the grab ends. There is no API to create, inspect or end one, and no
+and dismisses the chain on a press outside it. It does not move the keyboard
+focus, neither to the popup nor back: its grab keeps the focus where it is and
+drops every `wlr_seat_keyboard_notify_enter`. There is no API to create, inspect or end one, and no
 grab-start/grab-end signal.
 
 * P1 **must not** call `wlr_seat_pointer_start_grab` / `_keyboard_start_grab` /
   `_end_grab` for a popup. A second `start_grab` displaces wlroots' own and
   breaks chain dismissal.
-* P1 **must not** add a "focus the popup" call.
-  `wlr_seat_keyboard_notify_enter` routes *through* the active keyboard grab,
-  so `Runtime::focus_toplevel_keyboard` (`runtime.rs:7909`) already does the
-  right thing by construction.
+* `Runtime::focus_popup_keyboard` gives a grabbing popup the keyboard, as
+  xdg-shell requires. It uses `wlr_seat_keyboard_enter`, which goes past the
+  grab.
 * The implicit-pointer-grab code (`grab_still_applies` `backend.rs:6834`,
   `pointer_motion_to_focus` `:6897`, `on_pointer_button` `:7171`) is **not
   touched**. An xdg-popup grab is exactly the "explicit grab" those three sites
@@ -390,9 +390,9 @@ grab-start/grab-end signal.
   than fight.
 * Non-grabbing popups (`grab_requested() == false`: tooltips, non-modal
   popovers) get no grab and no focus restore; P2 decides their focus explicitly.
-* If P1 adds `Runtime::focus_popup_keyboard`, it mirrors
-  `focus_toplevel_keyboard`'s two gates verbatim (`is_session_locked()`
-  `runtime.rs:7915`, `(*surface).mapped` `:7936`).
+* `Runtime::focus_popup_keyboard` mirrors `focus_toplevel_keyboard`'s two gates
+  verbatim (`is_session_locked()` `runtime.rs:7915`, `(*surface).mapped`
+  `:7936`).
 
 ### 1.7 Events
 
@@ -556,9 +556,9 @@ any layer surface in a band above the root's band; among siblings, higher
 never calls `wlr_scene_node_place_*` for popups.
 
 **Focus rules (normative).**
-1. `grabbing == true`: the compositor does nothing. wlroots' popup grab takes
-   keyboard focus, dismisses the chain on an outside press, and restores the
-   pre-grab focus. `sync_seat_focus` (`state.rs:2288`) gains a **fourth** early
+1. `grabbing == true`: the topmost such popup has the keyboard. The compositor
+   gives it when a popup maps, and again to the next one when one goes.
+   wlroots' popup grab dismisses the chain on an outside press. `sync_seat_focus` (`state.rs:2288`) gains a **fourth** early
    return, before the layer check: `if self.runtime_has_explicit_grab() { return; }`.
 2. `grabbing == false`: keyboard focus does not move at all; the popup is a
    visual overlay that takes pointer focus normally.

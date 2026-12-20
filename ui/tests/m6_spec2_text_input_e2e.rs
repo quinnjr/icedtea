@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_harness::{Compositor, InputMethodClient, VirtualKeyboardClient, VirtualPointerClient};
+use icedtea_harness::{
+    Compositor, InputMethodClient, TestClient, VirtualKeyboardClient, VirtualPointerClient,
+};
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::text_input::{ContentHint, ContentPurpose, Snapshot};
@@ -86,9 +88,14 @@ fn window_ime_calls_drive_the_relay() {
     );
     // An unmapped surface never takes keyboard focus, and without focus the
     // relay never enters: paint the first frame so the surface maps, then
-    // pump once so any `enter` lands before the enable below.
+    // pump until the `enter` lands, before which an enable does nothing.
     window.render().expect("the first frame paints");
-    let _ = window.pump(Some(Duration::from_millis(500)));
+    window.ime_enable(ContentHint::NONE.wire(), ContentPurpose::Normal.wire());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !window.text_input_entered() {
+        assert!(Instant::now() < deadline, "the text input never entered");
+        let _ = window.pump(Some(Duration::from_millis(50)));
+    }
     let socket = comp.socket.clone();
     let mut im = InputMethodClient::spawn(&socket);
 
@@ -336,5 +343,22 @@ fn an_ime_commit_reaches_a_toolkit_entry_through_the_relay() {
             .is_some_and(|(text, _, _)| text == "にちa")),
         "the relay never re-forwarded the typed surrounding, saw {:?}",
         im.surroundings()
+    );
+
+    // Another window has the keyboard for a while. Composition goes on when it
+    // comes back, to the entry that had the focus all along.
+    let other = TestClient::map_toplevel(&socket, "other.app", "other");
+    assert!(
+        poll_until(Instant::now() + Duration::from_secs(20), || {
+            !compositor.input_method_active()
+        }),
+        "the entry kept its session without the keyboard"
+    );
+    drop(other);
+    assert!(
+        poll_until(Instant::now() + Duration::from_secs(20), || {
+            compositor.input_method_active()
+        }),
+        "the entry has the keyboard again, but no session"
     );
 }

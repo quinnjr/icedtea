@@ -486,14 +486,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         // buffer above. Only a real buffer change fires `Change` (and
         // re-syncs the new surrounding text back to the IME).
         match ev {
-            Event::FocusIn { .. } => {
+            Event::FocusIn { .. } | Event::TextInputEnter => {
                 let tree = cx.tree;
                 let node = cx.node;
                 cx.cmds.extend(self.ime_enable_cmds(tree, node));
             }
             Event::FocusOut => {
+                self.preedit = None;
                 cx.cmds.push(Cmd::ImeDisable);
             }
+            Event::TextInputLeave => self.preedit = None,
             Event::ImePreedit {
                 text,
                 cursor_begin,

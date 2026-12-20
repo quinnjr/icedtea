@@ -640,6 +640,16 @@ pub enum InputEvent {
         /// Selection end within `text`.
         cursor_end: i32,
     },
+    /// The compositor lets the text field focused on `target` start an IME
+    /// session. Enables sent before are void.
+    TextInputEnter {
+        target: SurfaceTarget,
+    },
+    /// The IME session of the text field focused on `target` is over, and what
+    /// was being composed is dropped.
+    TextInputLeave {
+        target: SurfaceTarget,
+    },
     /// An IME `commit_string` for the focused text field.
     ImeCommit(String),
     /// An IME `delete_surrounding_text` for the focused text field, as
@@ -1781,9 +1791,17 @@ impl Window {
     ///
     /// A no-op without a text-input (the compositor never advertised
     /// `zwp_text_input_manager_v3`): typing works everywhere, composition
-    /// just never starts. Enable is fresh state for the relay, so the last
-    /// commit is forgotten and the sync that follows always sends.
+    /// just never starts. Nor while no surface of this window has the text
+    /// input: the compositor would ignore the `enable`, and then take the one
+    /// after the next enter for a repeat. [`InputEvent::TextInputEnter`] is the
+    /// time to call this again.
+    ///
+    /// Enable is fresh state for the relay, so the last commit is forgotten and
+    /// the sync that follows always sends.
     pub fn ime_enable(&mut self, hint: u32, purpose: u32) {
+        if !self.state.text_input_entered {
+            return;
+        }
         let Some(text_input) = self.state.text_input.clone() else {
             return;
         };
@@ -3306,12 +3324,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
     /// Record-only: these callbacks run on Wayland dispatch, so they never
     /// `unwrap`/`expect` — `pump` drains the recorded events and the app
     /// asserts after the run. Untrusted strings default rather than panic
-    /// (the protocol allows null preedit/commit strings); `enter`/`leave`
-    /// mirror the compositor's keyboard focus, which is the focus ring's
-    /// own job to track, so they never surface.
+    /// (the protocol allows null preedit/commit strings).
     fn event(
         state: &mut Self,
-        _: &zwp_text_input_v3::ZwpTextInputV3,
+        text_input: &zwp_text_input_v3::ZwpTextInputV3,
         event: zwp_text_input_v3::Event,
         _: &(),
         _: &Connection,
@@ -3342,8 +3358,22 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
             zwp_text_input_v3::Event::Done { serial } => {
                 state.ime_done_serials.push(serial);
             }
-            zwp_text_input_v3::Event::Enter { .. } => state.text_input_entered = true,
-            zwp_text_input_v3::Event::Leave { .. } => state.text_input_entered = false,
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input_entered = true;
+                let target = state.target_of(&surface);
+                state.events.push(InputEvent::TextInputEnter { target });
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                state.text_input_entered = false;
+                let target = state.target_of(&surface);
+                state.events.push(InputEvent::TextInputLeave { target });
+                // wlroots takes an `enable` after the next enter for no change,
+                // and starts no session, unless this ended the last one.
+                if std::mem::take(&mut state.ime_enabled) {
+                    text_input.disable();
+                    text_input.commit();
+                }
+            }
             _ => {}
         }
     }

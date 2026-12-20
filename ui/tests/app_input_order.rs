@@ -39,7 +39,7 @@ enum Msg {
     /// `o`: open the popup, with one button until it is widened.
     Open,
     Opened,
-    /// `w`: give the popup a second button.
+    /// `w`, in the popup: give it a second button.
     Widen,
     First,
     Second,
@@ -87,7 +87,14 @@ fn run(window: Window, log: Arc<Mutex<Vec<Msg>>>, frames: Arc<AtomicUsize>) {
                     return Cmd::OpenPopup {
                         anchor: PopupAnchorPoint::Rect(anchor),
                         positioner: Positioner::menu(anchor, (120, 80)),
-                        view: Rc::new(move || buttons(rows.get())),
+                        // It has the keyboard while it is open.
+                        view: Rc::new(move || {
+                            buttons(rows.get()).on_key(|ev: &KeyEvent| match ev.keysym {
+                                Keysym::b => Some(Msg::Busy),
+                                Keysym::w => Some(Msg::Widen),
+                                _ => None,
+                            })
+                        }),
                     };
                 }
                 Msg::Opened | Msg::First | Msg::Second => {}
@@ -100,7 +107,6 @@ fn run(window: Window, log: Arc<Mutex<Vec<Msg>>>, frames: Arc<AtomicUsize>) {
                 Keysym::b => Some(Msg::Busy),
                 Keysym::o => Some(Msg::Open),
                 Keysym::s => Some(Msg::Step),
-                Keysym::w => Some(Msg::Widen),
                 _ => None,
             })
         },

@@ -6,7 +6,7 @@
 //! Overlay's layers are all laid out in an order their tree does not describe.
 
 use crate::css::node::{Direction, Node, PseudoStates};
-use crate::layout::LayoutTree;
+use crate::layout::{LayoutTree, Rect};
 use crate::window::keyboard::{KeyEvent, Mods};
 use xkbcommon::xkb;
 
@@ -257,6 +257,53 @@ pub fn navigate(
     }
 }
 
+/// The focus candidate a line below `from`, or above it, and of those on that
+/// line the one nearest to `from`'s left edge. Wraps around, and starts at the
+/// first line, or the last, when `from` is not in the tree.
+#[must_use]
+pub fn navigate_line(
+    root: &Node,
+    tree: &LayoutTree,
+    from: Option<&Node>,
+    down: bool,
+) -> Option<Node> {
+    let mut ring = Vec::new();
+    collect(root, tree, FocusDirection::TabForward, &mut ring, 0);
+    if !down {
+        ring.reverse();
+    }
+    // What is scrolled out of view may lie level with something outside the
+    // scroller, so those two are on one line only within the same one.
+    let scroller = |node: &Node| node.ancestors().find(|n| tree.viewport_clip(n).is_some());
+    let level = |a: &Node, b: &Node| {
+        let (Some(a_box), Some(b_box)) = (tree.allocation(a), tree.allocation(b)) else {
+            return false;
+        };
+        let (a_box, b_box) = (a_box.border_box, b_box.border_box);
+        let within = |inner: Rect, outer: Rect| {
+            let centre = inner.y + inner.height / 2.0;
+            centre > outer.y && centre < outer.y + outer.height
+        };
+        let same_scroller = match (scroller(a), scroller(b)) {
+            (Some(a), Some(b)) => a.ptr_eq(&b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_scroller && (within(a_box, b_box) || within(b_box, a_box))
+    };
+    let from = from.and_then(|from| ring.iter().position(|node| node.ptr_eq(from)));
+    let next = from.and_then(|at| (at + 1..ring.len()).find(|i| !level(&ring[at], &ring[*i])));
+    let start = next.unwrap_or(0);
+    let left = |node: &Node| tree.allocation(node).map_or(0.0, |a| a.border_box.x);
+    let x = from.map_or(0.0, |at| left(&ring[at]));
+    let first = ring.get(start)?;
+    ring[start..]
+        .iter()
+        .take_while(|node| node.ptr_eq(first) || level(first, node))
+        .min_by(|a, b| (left(a) - x).abs().total_cmp(&(left(b) - x).abs()))
+        .cloned()
+}
+
 /// Every focus candidate under `parent`, in `dir` order, depth first.
 fn collect(
     parent: &Node,
@@ -337,7 +384,7 @@ pub fn window_binding(ev: &KeyEvent) -> Option<Binding> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FOCUSABLE_CLASS, FocusDirection, focus_sort, is_focusable};
+    use super::{FOCUSABLE_CLASS, FocusDirection, focus_sort, is_focusable, navigate_line};
     use crate::css::cascade::CompiledSheet;
     use crate::css::computed::ResolveEnv;
     use crate::css::node::{Direction, Node, PseudoStates};
@@ -491,6 +538,26 @@ mod tests {
             vec!["b", "d", "a", "c"],
             "and it really is different from tree order"
         );
+    }
+
+    #[test]
+    fn a_line_up_or_down_is_the_nearest_on_the_next_row_and_wraps() {
+        // From left to right: b, d, a, c; b and a above d and c.
+        let grid = grid();
+        let next = |from: &str, down| {
+            let nodes = grid.container.children();
+            let from = nodes
+                .iter()
+                .find(|n| ids(std::slice::from_ref(*n)) == [from]);
+            let to = navigate_line(&grid.root, &grid.tree, from, down);
+            ids(to.as_slice()).concat()
+        };
+        assert_eq!(next("b", true), "d");
+        assert_eq!(next("c", false), "a");
+        assert_eq!(next("c", true), "a", "past the last row is the first");
+        assert_eq!(next("b", false), "d", "past the first row is the last");
+        assert_eq!(next("", true), "b");
+        assert_eq!(next("", false), "d");
     }
 
     #[test]

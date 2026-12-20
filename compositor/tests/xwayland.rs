@@ -49,7 +49,10 @@ static X11_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// "the managed X11 window never entered the model" failures. Since the tests
 /// are serialized (see [`X11_TEST_LOCK`]) only one boot is ever in flight, so a
 /// long ceiling costs nothing on the happy path — a mapped window is observed in
-/// well under a second — and only ever bites a genuinely stuck one.
+/// well under a second — and only ever bites a genuinely stuck one. The
+/// windows that used to miss even this deadline were stuck rather than slow:
+/// wlroots left their `MapRequest` in libxcb's queue until other X traffic came
+/// along, which the `wlr` crate now works around (its `xwm_wake` module).
 /// `ICEDTEA_HARNESS_TIMEOUT_SECS` overrides the base budget, so a saturated
 /// host (a whole-workspace `cargo test` with many binaries in flight) can be
 /// given more room without editing the suite; the floor stays the historical
@@ -76,7 +79,9 @@ fn x11_test_guard() -> MutexGuard<'static, ()> {
 
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
-use icedtea_harness::{Compositor, DataControlClient, VirtualPointerClient, advertised_globals};
+use icedtea_harness::{
+    Compositor, DataControlClient, TestClient, VirtualPointerClient, advertised_globals,
+};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -1040,6 +1045,134 @@ fn override_redirect_popup_is_an_unmanaged_placed_focused_pop_up() {
     conn.destroy_window(managed)
         .expect("destroy managed window");
     conn.flush().expect("flush destroy");
+}
+
+/// A click in an X11 menu is not one on the window behind it, unless the X11
+/// window lets clicks through.
+#[test]
+fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
+    const BTN_LEFT: u32 = 0x110;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the OR click test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut behind = TestClient::map_toplevel(&comp.socket, "behind.app", "behind");
+    behind.request_maximize(true);
+    assert!(behind.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w > 1000)));
+    let front = TestClient::map_toplevel(&comp.socket, "front.app", "front");
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    assert!(poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1).is_some());
+
+    let at = (1040, 440);
+    let windows = comp.snapshot().windows;
+    let hit = windows.iter().filter(|w| w.geometry.contains(at.0, at.1));
+    let hit: Vec<&str> = hit.map(|w| w.app_id.as_str()).collect();
+    assert_eq!(hit, ["behind.app"], "the menu is not over that window only");
+    let (width, height) = comp.output_size();
+    let mut click = || {
+        vp.motion_absolute(
+            f64::from(at.0),
+            f64::from(at.1),
+            width as u32,
+            height as u32,
+        );
+        vp.frame();
+        vp.button(BTN_LEFT, true);
+        vp.frame();
+        vp.button(BTN_LEFT, false);
+        vp.frame();
+        vp.pump();
+    };
+    let focused = || {
+        let windows = comp.snapshot().windows;
+        let focused = windows.into_iter().find(|w| w.focused);
+        focused.map(|w| w.app_id)
+    };
+    // It can be hit from its first buffer on.
+    std::thread::sleep(Duration::from_millis(500));
+    click();
+    assert_eq!(focused().as_deref(), Some("front.app"));
+
+    // An empty input shape.
+    x11rb::protocol::shape::ConnectionExt::shape_rectangles(
+        &conn,
+        x11rb::protocol::shape::SO::SET,
+        x11rb::protocol::shape::SK::INPUT,
+        x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+        menu,
+        0,
+        0,
+        &[],
+    )
+    .expect("set an input shape");
+    conn.flush().expect("flush shape");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while focused().as_deref() != Some("behind.app") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the window under a click-through one cannot be focused"
+        );
+        click();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    front.detach();
+    behind.detach();
+}
+
+/// An X11 launcher that comes up while a Wayland menu is open has the keyboard
+/// once that closes, which is not its window's again then.
+#[test]
+fn an_override_redirect_launcher_gets_the_keyboard_after_a_wayland_menu() {
+    const BTN_LEFT: u32 = 0x110;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the OR launcher test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = icedtea_harness::VirtualKeyboardClient::spawn(&comp.socket);
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let frame = comp.snapshot().windows[0].geometry;
+    let at = (
+        f64::from(frame.x + frame.width / 2),
+        f64::from(frame.y + frame.height / 2),
+    );
+    let (width, height) = comp.output_size();
+    vp.motion_absolute(at.0, at.1, width as u32, height as u32);
+    vp.frame();
+    vp.button(BTN_LEFT, true);
+    vp.frame();
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    assert!(a.wait_until(|c| c.pointer_buttons().len() == 2));
+    let serial = a.last_pointer_serial().expect("a click has a serial");
+    a.open_grabbing_popup(serial, 60, 40);
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+
+    map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    let launcher = poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1);
+    let launcher = launcher.expect("the launcher never appeared");
+    assert!(!launcher[0].keyboard_focused, "the menu lost the keyboard");
+    a.destroy_popup();
+    let has_it = poll_or(&comp, Duration::from_secs(5), |ps| ps[0].keyboard_focused);
+    assert!(has_it.is_some(), "the launcher has no keyboard");
+    a.detach();
 }
 
 /// M3 — window-type placement. A managed transient dialog (`WM_TRANSIENT_FOR` a
