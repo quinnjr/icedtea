@@ -1348,31 +1348,66 @@ fn the_tiles_stay_on_screen_beside_a_long_list() {
     );
 }
 
-/// `All apps ›` keeps the focus on the header button it is reused as, so the
-/// letter jump has to work from there.
-#[test]
-fn a_letter_jumps_right_after_all_apps_is_clicked() {
-    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+/// The launcher under a sheet just big enough to lay it out, with every
+/// message it folds.
+fn run_logged(
+    model: LauncherModel,
+    steps: Vec<ScriptStep<LauncherMsg>>,
+) -> (icedtea_ui::view::Frames, Vec<String>) {
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = log.clone();
+    let frames = App::new(
+        model,
+        move |m: &mut LauncherModel, msg| {
+            sink.borrow_mut().push(format!("{msg:?}"));
+            launcher_view::update(m, msg)
+        },
+        launcher_view::view,
+    )
+    .with_autofocus_first(true)
+    .with_popups_dismissed_by_press(true)
+    .on_popup(launcher_view::menu_popup_message)
+    .with_sheet(small_sheet())
+    .with_fonts(FontDatabase::new())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+    .run_offscreen(LAUNCHER_SIZE, Rc::new(ManualClock::new()), steps)
+    .expect("the launcher runs offscreen");
+    let log = log.borrow().clone();
+    (frames, log)
+}
+
+fn small_sheet() -> icedtea_ui::css::cascade::CompiledSheet {
+    icedtea_ui::css::cascade::CompiledSheet::compile(
+        "button { min-height: 30px; } popup { background-color: #ff0000; }",
+    )
+}
+
+/// The middle of a node in the pinned view, as [`run_logged`] lays it out.
+fn middle_of(id: &str) -> (f64, f64) {
+    let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+    let probe = App::new(pinned_model(), launcher_view::update, launcher_view::view)
+        .probe(
+            LAUNCHER_SIZE,
+            small_sheet(),
+            FontDatabase::new(),
+            IconTheme::with_name_and_roots("hicolor", vec![]),
+            clock,
+        )
+        .expect("the launcher lays out offscreen");
+    let rect = border_box_of(&probe, id);
+    (
+        f64::from(rect.x + rect.width / 2.0),
+        f64::from(rect.y + rect.height / 2.0),
+    )
+}
+
+fn pinned_model() -> LauncherModel {
     let (mut model, _) = long_all_apps_model();
     let _ = launcher_view::update(&mut model, LauncherMsg::BackToPinned);
-    let jumped: Rc<RefCell<Vec<char>>> = Rc::default();
-    let sink = jumped.clone();
-    let sheet = || icedtea_ui::css::cascade::CompiledSheet::compile("button { min-height: 30px; }");
-    let toggle = {
-        let (mut model, _) = long_all_apps_model();
-        let _ = launcher_view::update(&mut model, LauncherMsg::BackToPinned);
-        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
-        let probe = App::new(model, launcher_view::update, launcher_view::view)
-            .probe(
-                LAUNCHER_SIZE,
-                sheet(),
-                FontDatabase::new(),
-                IconTheme::with_name_and_roots("hicolor", vec![]),
-                clock,
-            )
-            .expect("the launcher lays out offscreen");
-        border_box_of(&probe, "launcher_all_toggle")
-    };
+    model
+}
+
+fn click((x, y): (f64, f64)) -> Vec<ScriptStep<LauncherMsg>> {
     let button = |pressed| {
         ScriptStep::Event(InputEvent::PointerButton {
             button: BTN_LEFT,
@@ -1381,47 +1416,99 @@ fn a_letter_jumps_right_after_all_apps_is_clicked() {
             time_ms: 0,
         })
     };
-    let keysym = xkbcommon::xkb::Keysym::from(xkbcommon::xkb::keysyms::KEY_t);
-    App::new(
-        model,
-        move |m: &mut LauncherModel, msg| {
-            if let LauncherMsg::LetterJump(letter) = &msg {
-                sink.borrow_mut().push(*letter);
-            }
-            launcher_view::update(m, msg)
-        },
-        launcher_view::view,
-    )
-    .with_sheet(sheet())
-    .with_fonts(FontDatabase::new())
-    .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
-    .run_offscreen(
-        LAUNCHER_SIZE,
-        Rc::new(ManualClock::new()),
-        vec![
-            ScriptStep::Capture,
-            ScriptStep::Event(InputEvent::pointer_enter(
-                f64::from(toggle.x + toggle.width / 2.0),
-                f64::from(toggle.y + toggle.height / 2.0),
-                1,
-            )),
-            button(true),
-            button(false),
-            ScriptStep::Capture,
-            ScriptStep::Event(InputEvent::Key(KeyEvent {
-                keycode: 0,
-                keysym,
-                base: keysym,
-                utf8: Some("t".to_string()),
-                mods: Mods::empty(),
-                consumed: Mods::empty(),
-                pressed: true,
-                repeat: false,
-                serial: 0,
-                time_ms: 0,
-            })),
-        ],
-    )
-    .expect("the launcher runs offscreen");
-    assert_eq!(*jumped.borrow(), ['t']);
+    vec![
+        ScriptStep::Event(InputEvent::pointer_enter(x, y, 1)),
+        button(true),
+        button(false),
+        ScriptStep::Capture,
+    ]
+}
+
+fn key(keysym: u32, text: Option<&str>) -> ScriptStep<LauncherMsg> {
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    let keysym = xkbcommon::xkb::Keysym::from(keysym);
+    ScriptStep::Event(InputEvent::Key(KeyEvent {
+        keycode: 0,
+        keysym,
+        base: keysym,
+        utf8: text.map(str::to_string),
+        mods: Mods::empty(),
+        consumed: Mods::empty(),
+        pressed: true,
+        repeat: false,
+        serial: 0,
+        time_ms: 0,
+    }))
+}
+
+/// `All apps ›` keeps the focus on the header button it is reused as, so the
+/// letter jump has to work from there, and Enter then launches the app it
+/// jumped to rather than pressing the button.
+#[test]
+fn a_letter_then_enter_works_right_after_all_apps_is_clicked() {
+    use xkbcommon::xkb::keysyms::{KEY_Return, KEY_t};
+    let mut steps = vec![ScriptStep::Capture];
+    steps.extend(click(middle_of("launcher_all_toggle")));
+    steps.extend([
+        key(KEY_t, Some("t")),
+        ScriptStep::Capture,
+        key(KEY_Return, Some("\r")),
+    ]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(log.contains(&"LetterJump('t')".to_string()), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("ActivateSelected"));
+}
+
+/// With nothing selected Enter presses the focused button; it does not launch
+/// the first app behind it.
+#[test]
+fn enter_presses_the_focused_button() {
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Return};
+    let mut steps = vec![ScriptStep::Capture];
+    steps.extend(click(middle_of("launcher_all_toggle")));
+    // The same button is `‹ Back` now.
+    steps.extend([
+        key(KEY_Return, Some("\r")),
+        ScriptStep::Capture,
+        key(KEY_Down, None),
+        ScriptStep::Capture,
+        key(KEY_Return, Some("\r")),
+    ]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert_eq!(
+        log.iter()
+            .filter(|msg| *msg != "FocusMoved")
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "AllAppsToggled",
+            "BackToPinned",
+            "MoveDown",
+            "ActivateSelected"
+        ]
+    );
+}
+
+/// The compositor's popup grab does not end for a click on the menu's own
+/// parent surface, so the launcher dismisses it itself.
+#[test]
+fn a_press_elsewhere_in_the_launcher_closes_the_context_menu() {
+    let mut steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+            target: launcher_view::MenuTarget::App { id: "app1".into() },
+            at: (8.0, 8.0),
+            node: "app_app1".into(),
+        }),
+        ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+        ScriptStep::Capture,
+    ];
+    steps.extend(click(middle_of("launcher_content_title")));
+    let (frames, log) = run_logged(pinned_model(), steps);
+    assert!(frames_differ(&frames, 0, 1), "the menu opened");
+    assert!(
+        log.iter().any(|msg| msg.starts_with("MenuPopupDismissed")),
+        "{log:?}"
+    );
+    assert!(!frames_differ(&frames, 0, 2), "the menu is still painted");
 }

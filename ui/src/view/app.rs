@@ -211,10 +211,21 @@ pub fn deliver<Msg: Clone + 'static>(
     event: &Event,
     cx: &mut Dispatch<'_, Msg>,
 ) -> Vec<Msg> {
+    deliver_reporting(roots, path, event, cx).0
+}
+
+/// [`deliver`], also saying whether any node marked the event handled.
+fn deliver_reporting<Msg: Clone + 'static>(
+    roots: &mut [Instance<Msg>],
+    path: &[Node],
+    event: &Event,
+    cx: &mut Dispatch<'_, Msg>,
+) -> (Vec<Msg>, bool) {
     if path.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut out = Vec::new();
+    let mut handled = false;
     let last = path.len() - 1;
     // P0-D8's bubble pass, and the capture pass before it, hand the *same*
     // `Event` to every node on the path — and `local` is relative to the node
@@ -302,11 +313,12 @@ pub fn deliver<Msg: Clone + 'static>(
             // reaches, so a handled capture never lets the event descend to
             // the target and a handled target never lets it bubble.
             if ecx.handled {
+                handled = true;
                 break 'phases;
             }
         }
     }
-    out
+    (out, handled)
 }
 
 /// Run every controller's `tick`, deepest last, and collect what they say.
@@ -572,6 +584,8 @@ pub struct App<M, Msg> {
     /// launcher surface boot sets this (via
     /// [`App::with_autofocus_first`]).
     autofocus_first: bool,
+    /// Opt-in, see [`App::with_popups_dismissed_by_press`].
+    press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
     #[allow(
         clippy::type_complexity,
@@ -648,6 +662,8 @@ struct Runtime<Msg> {
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
     autofocus_first: bool,
+    /// Opt-in, see [`App::with_popups_dismissed_by_press`].
+    press_dismisses_popups: bool,
 }
 
 /// One window's in-flight drag: the position machine plus the nodes.
@@ -793,6 +809,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             autofocus_first: false,
+            press_dismisses_popups: false,
             drag_seat: None,
         }
     }
@@ -898,6 +915,18 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_autofocus_first(mut self, on: bool) -> Self {
         self.autofocus_first = on;
+        self
+    }
+
+    /// Close every open popup when the pointer is pressed on the window, as a
+    /// context menu should. The popup hook hears [`PopupEvent::Dismissed`]
+    /// before the press is delivered, so the press still does its own job.
+    ///
+    /// Off by default: a popover opened by a toggle button would be dismissed
+    /// by the press and opened again by the click.
+    #[must_use]
+    pub fn with_popups_dismissed_by_press(mut self, on: bool) -> Self {
+        self.press_dismisses_popups = on;
         self
     }
 
@@ -1135,6 +1164,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            press_dismisses_popups: self.press_dismisses_popups,
         };
 
         let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(
@@ -1186,6 +1216,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     // (`Binding::Dismiss`); the popup's own tree may hold no
                     // focused node, so this cannot wait for a route.
                     if let Some(key) = dismiss_popup_on_escape(&mut rt, &ev)
+                        .or_else(|| dismiss_popup_on_press(&mut rt, &ev))
                         && let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key))
                     {
                         rt.queue.push_back(msg);
@@ -1619,6 +1650,24 @@ fn dismiss_popup_on_escape<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Op
     }
     close_popup(rt, popup);
     Some(popup)
+}
+
+/// A press on the window while a popup is open dismisses the popup, for an app
+/// that asked for it ([`App::with_popups_dismissed_by_press`]).
+///
+/// The compositor's grab only ends on a click in *another* client: one on the
+/// popup's own parent is delivered normally, and no `PopupDone` follows.
+/// Returns the bottom popup's key; the ones above it close with it.
+fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Option<PopupKey> {
+    if !rt.press_dismisses_popups
+        || rt.pointer_target != SurfaceTarget::Window
+        || !matches!(event, InputEvent::PointerButton { pressed: true, .. })
+    {
+        return None;
+    }
+    let key = rt.popups.first()?.key;
+    close_popup(rt, key);
+    Some(key)
 }
 
 /// Ask the app's popup hook for a message, if it has one.
@@ -2249,7 +2298,8 @@ fn route_surface<Msg: Clone + 'static>(
             // arrows, Space, Return and Escape `window_binding` also names
             // belong to widgets that already read them for themselves (a
             // `ListView`'s row cursor, a `SpinButton`'s step), and stealing
-            // them at the window would break those.
+            // them at the window would break those. Space and Return get their
+            // window meaning below, after the widgets have declined them.
             let tab = match window_binding(key) {
                 Some(Binding::Move(
                     dir @ (FocusDirection::TabForward | FocusDirection::TabBackward),
@@ -2335,7 +2385,27 @@ fn route_surface<Msg: Clone + 'static>(
             env: &rt.env,
             cmds: &mut rt.cmds,
         };
-        out.extend(deliver(&mut rt.instances, &path, &ev, &mut cx));
+        let (msgs, handled) = deliver_reporting(&mut rt.instances, &path, &ev, &mut cx);
+        out.extend(msgs);
+        // Space and Return press the focused widget, once nothing on the way
+        // up had its own use for the key (an entry's text, a list's cursor, a
+        // shortcut being captured). To the widget alone: a container around it
+        // was not what the user focused.
+        if let Event::Key(key) = &ev
+            && !handled
+            && !key.repeat
+            && matches!(
+                window_binding(key),
+                Some(Binding::Activate | Binding::ActivateDefault)
+            )
+        {
+            out.extend(deliver(
+                &mut rt.instances,
+                std::slice::from_ref(&node),
+                &Event::Activate,
+                &mut cx,
+            ));
+        }
     }
 
     // A controller may have moved the focus while handling the event above
@@ -2597,6 +2667,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            press_dismisses_popups: self.press_dismisses_popups,
         };
 
         rebuild(&mut self, &mut rt, &sheet, &mut fonts, &mut icons, &clock);
@@ -2687,7 +2758,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // may hold no focused node, so this cannot wait for a route:
                 // close the Wl surface and tell the model through the same
                 // popup hook a compositor `PopupDone` uses.
-                if let Some(key) = dismiss_popup_on_escape(&mut rt, event) {
+                if let Some(key) = dismiss_popup_on_escape(&mut rt, event)
+                    .or_else(|| dismiss_popup_on_press(&mut rt, event))
+                {
                     window.close_popup(key);
                     if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(key)) {
                         rt.queue.push_back(msg);
@@ -3308,6 +3381,7 @@ mod tests {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: false,
+            press_dismisses_popups: false,
         }
     }
 

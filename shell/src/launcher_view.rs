@@ -176,7 +176,10 @@ pub enum LauncherMsg {
         /// the positioner expects.
         node: String,
     },
-    /// Dismiss the open context menu (Escape, a click elsewhere).
+    /// The keyboard focus moved, which takes over from the arrow keys'
+    /// selection: Enter goes to whichever of the two was set last.
+    FocusMoved,
+    /// Dismiss the open context menu (Escape).
     ContextMenuDismissed,
     /// The frame hook has published the pending menu's window-frame box;
     /// `update` folds this into `Cmd::OpenPopup`. It arrives one frame after
@@ -1100,6 +1103,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::BackToPinned => {
             m.mode = Mode::Pinned;
+            // It named a row of the list being left.
+            m.selected = None;
             Cmd::None
         }
         LauncherMsg::ContextMenuOpened { target, at, node } => {
@@ -1121,6 +1126,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             // The reopened menu gets a fresh key from the toolkit's `Opened`.
             m.menu_key = None;
             close_old
+        }
+        LauncherMsg::FocusMoved => {
+            m.selected = None;
+            Cmd::None
         }
         LauncherMsg::ContextMenuDismissed => m.close_menu(),
         LauncherMsg::MenuAnchorReady => {
@@ -1557,6 +1566,7 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
+    let selected = m.selected.is_some();
     let mut children = vec![top_strip(m), body(m)];
     if let Some(status) = &m.status {
         children.push(label(status).id("launcher_status"));
@@ -1566,7 +1576,8 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         // The panel is its whole surface, whatever the mode has to show.
         .halign(Align::Fill)
         .vexpand(true)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open))
+        .on_focus_in(LauncherMsg::FocusMoved)
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected))
 }
 
 /// The search box across the width, with the user chip at its trailing edge.
@@ -2081,13 +2092,17 @@ fn row_button(
     target: MenuTarget,
 ) -> View<LauncherMsg> {
     let id = entry.id.as_str();
-    let launch_id = entry.id.clone();
+    let launch = LauncherMsg::ActivateResult {
+        kind: ProviderKind::App,
+        id: entry.id.clone(),
+    };
     let node = format!("{prefix}_{id}");
     let mut row = button_from(entry_icon(prefix, entry))
         .child(label(&row_text(&entry.name, max_chars)))
         .class("launcher-entry")
         .key(key)
         .id(&node)
+        .on_activate(launch.clone())
         .on_pointer_up_with_button(move |x, y, pressed| {
             if pressed == BTN_RIGHT {
                 LauncherMsg::ContextMenuOpened {
@@ -2096,10 +2111,7 @@ fn row_button(
                     node: node.clone(),
                 }
             } else if pressed == BTN_LEFT {
-                LauncherMsg::ActivateResult {
-                    kind: ProviderKind::App,
-                    id: launch_id.clone(),
-                }
+                launch.clone()
             } else {
                 LauncherMsg::Ignore
             }
@@ -2285,13 +2297,14 @@ fn rail_power() -> View<LauncherMsg> {
 ///
 /// `menu_open` is captured at view time: an open context menu owns Escape
 /// (dismiss it), so the close-the-launcher fold only sees the key when no
-/// menu is up.
-fn root_key(ev: &KeyEvent, menu_open: bool) -> Option<LauncherMsg> {
+/// menu is up. So is `selected`: with nothing selected Enter is declined, and
+/// the toolkit presses the focused button with it.
+fn root_key(ev: &KeyEvent, menu_open: bool, selected: bool) -> Option<LauncherMsg> {
     match ev.keysym {
         xkb::Keysym::Escape if menu_open => Some(LauncherMsg::ContextMenuDismissed),
         xkb::Keysym::Escape => Some(LauncherMsg::Close),
         xkb::Keysym::Return | xkb::Keysym::KP_Enter | xkb::Keysym::ISO_Enter => {
-            Some(LauncherMsg::ActivateSelected)
+            selected.then_some(LauncherMsg::ActivateSelected)
         }
         xkb::Keysym::Up | xkb::Keysym::KP_Up => Some(LauncherMsg::MoveUp),
         xkb::Keysym::Down | xkb::Keysym::KP_Down => Some(LauncherMsg::MoveDown),
@@ -2606,6 +2619,7 @@ fn run_surface(
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
         .with_autofocus_first(true)
+        .with_popups_dismissed_by_press(true)
         // The menu popup's lifecycle: `Opened` records the key Escape and a
         // menu action close, `Dismissed` folds the outside-click that already
         // tore the surface down. Without this hook the launcher never hears
@@ -5233,5 +5247,19 @@ mod tests {
         let v = view(&m);
         assert!(by_id(&v, "app_here_image").is_some());
         assert!(by_id(&v, "app_gone_glyph").is_some());
+    }
+
+    /// Enter must not launch a row chosen in a list that is gone, or before
+    /// the focus went to something else.
+    #[test]
+    fn leaving_the_list_or_moving_the_focus_drops_the_selection() {
+        for msg in [LauncherMsg::BackToPinned, LauncherMsg::FocusMoved] {
+            let (mut m, _) = seeded();
+            let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+            let _ = update(&mut m, LauncherMsg::LetterJump('m'));
+            assert!(m.selected.is_some());
+            let _ = update(&mut m, msg);
+            assert_eq!(m.selected, None);
+        }
     }
 }
