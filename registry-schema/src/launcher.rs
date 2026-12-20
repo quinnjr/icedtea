@@ -115,14 +115,10 @@ fn record_to_tile_group(
 }
 
 /// One recency row's `(count, last_seq)`.
-fn recency_of(value: Value, path: &str) -> Result<(u64, u64), RegistryError> {
-    let Value::Record(row) = value else {
-        return Err(RegistryError::TypeMismatch {
-            path: path.to_string(),
-            expected: Tag::Record,
-            got: value.tag(),
-        });
-    };
+fn recency_of(
+    row: &std::collections::BTreeMap<String, Value>,
+    path: &str,
+) -> Result<(u64, u64), RegistryError> {
     let field = |name: &str| {
         row.get(name)
             .cloned()
@@ -143,22 +139,9 @@ impl LauncherConfig {
             Err(err) => return Err(err),
         };
         let (groups, _) = reg.get(TILE_GROUPS)?;
-        let mut recency = HashMap::new();
-        for (path, _) in reg.list(RECENCY_ROOT, false)? {
-            let app_id = path
-                .strip_prefix(&format!("{RECENCY_ROOT}/"))
-                .unwrap_or(&path)
-                .to_string();
-            // No spec guards these rows. A bad one costs that app its launch
-            // count, not the user every pin; the next save drops it.
-            let (value, _) = reg.get(&path)?;
-            match recency_of(value, &path) {
-                Ok(row) => {
-                    recency.insert(app_id, row);
-                }
-                Err(err) => tracing::warn!(%path, %err, "skipping an unreadable recency row"),
-            }
-        }
+        let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
+            .into_iter()
+            .collect();
         Ok(LauncherConfig {
             pinned: as_str_list(pinned, PINNED)?,
             tile_groups: as_record_list(groups, TILE_GROUPS)?

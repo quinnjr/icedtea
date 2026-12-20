@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
+use icedtea_registry::{KeySpec, Registry, RegistryError, Value};
 
 use crate::{as_str, as_str_list};
 
@@ -65,23 +65,16 @@ impl KeyCombo {
 
 /// Every stored binding, as `(action, combo)`.
 pub fn load_all(reg: &Registry) -> Result<Vec<(String, KeyCombo)>, RegistryError> {
-    let mut out = Vec::new();
-    for (path, _) in reg.list(ROOT, false)? {
-        let Some(encoded) = path.strip_prefix(&format!("{ROOT}/")) else {
-            continue;
-        };
-        let action = icedtea_registry::path::decode_segment(encoded);
-        let (value, _) = reg.get(&path)?;
-        let Value::Record(row) = value else {
-            return Err(RegistryError::TypeMismatch {
-                path: path.clone(),
-                expected: Tag::Record,
-                got: value.tag(),
-            });
-        };
-        out.push((action.to_string(), KeyCombo::from_record(&row, &path)?));
-    }
-    Ok(out)
+    let rows = crate::rows(reg, ROOT, |_, row, path| KeyCombo::from_record(&row, path))?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, combo)| {
+            (
+                icedtea_registry::path::decode_segment(&name).to_string(),
+                combo,
+            )
+        })
+        .collect())
 }
 
 pub fn set(reg: &Registry, action: &str, combo: &KeyCombo) -> Result<u64, RegistryError> {

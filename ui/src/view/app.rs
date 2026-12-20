@@ -644,9 +644,9 @@ struct Runtime<Msg> {
     /// The window's own last focus, to return to when a popup that took the
     /// focus closes; see [`repair_focus`].
     window_focus: Option<Node>,
-    /// The button whose press went into dismissing a popup, until its release;
+    /// The buttons whose press went into dismissing a popup, until released;
     /// see [`dismiss_popup_on_press`].
-    spent_click: Option<u32>,
+    spent_clicks: Vec<u32>,
     /// The last pointer position in window-frame space, so a button event
     /// (which carries none) can be aimed and localised.
     last_pointer: (f32, f32),
@@ -1177,7 +1177,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
-            spent_click: None,
+            spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -1270,20 +1270,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         fired.into_iter().map(|(_, f)| f).collect()
                     };
                     rt.queue.extend(due.iter().map(|f| f()));
-                    let ticked = {
-                        let mut cx = Dispatch {
-                            styles: &rt.styles,
-                            tree: &rt.layout,
-                            focus: &mut rt.focus,
-                            clipboard: &mut clipboard,
-                            icons: &mut icons,
-                            fonts: &mut fonts,
-                            clock: &dyn_clock,
-                            env: &rt.env,
-                            cmds: &mut rt.cmds,
-                        };
-                        tick_all(&mut rt.instances, now, &mut cx)
-                    };
+                    let ticked = tick_surfaces(
+                        &mut rt,
+                        now,
+                        &mut fonts,
+                        &mut icons,
+                        &mut clipboard,
+                        &dyn_clock,
+                    );
                     rt.queue.extend(ticked);
                 }
             }
@@ -1714,15 +1708,15 @@ fn dismiss_popup_on_press<Msg>(rt: &mut Runtime<Msg>, event: &InputEvent) -> Opt
     else {
         return None;
     };
-    // A new press, so the release of any earlier one is past.
-    rt.spent_click = None;
+    // A new press, so this button's last release is past.
+    rt.spent_clicks.retain(|spent| spent != button);
     if !rt.press_dismisses_popups || rt.pointer_target != SurfaceTarget::Window {
         return None;
     }
     let key = rt.popups.first()?.key;
     close_popup(rt, key);
     if *button != crate::window::pointer::BTN_RIGHT {
-        rt.spent_click = Some(*button);
+        rt.spent_clicks.push(*button);
     }
     Some(key)
 }
@@ -1939,6 +1933,38 @@ fn swap_popup_tree<Msg>(rt: &mut Runtime<Msg>, index: usize) {
     std::mem::swap(layout, &mut popup.layout);
 }
 
+/// [`tick_all`] over the window's controllers, then each open popup's.
+fn tick_surfaces<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    now: Duration,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) -> Vec<Msg> {
+    let mut tick = |rt: &mut Runtime<Msg>| {
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard: &mut *clipboard,
+            icons: &mut *icons,
+            fonts: &mut *fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        tick_all(&mut rt.instances, now, &mut cx)
+    };
+    let mut out = tick(rt);
+    for index in 0..rt.popups.len() {
+        swap_popup_tree(rt, index);
+        out.extend(tick(rt));
+        swap_popup_tree(rt, index);
+    }
+    out
+}
+
 /// Lend every open popup's laid-out tree to the `Window`, or take it back.
 ///
 /// The frame hook's mirror of [`swap_popup_tree`]: each popup's tree lives on
@@ -1978,10 +2004,10 @@ fn route<Msg: Clone + 'static>(
     if let InputEvent::PointerButton {
         button, pressed, ..
     } = event
-        && rt.spent_click == Some(*button)
+        && rt.spent_clicks.contains(button)
     {
         if !pressed {
-            rt.spent_click = None;
+            rt.spent_clicks.retain(|spent| spent != button);
         }
         return Vec::new();
     }
@@ -2762,7 +2788,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             hovered: None,
             focused: None,
             window_focus: None,
-            spent_click: None,
+            spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,
@@ -2823,7 +2849,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 window.next_deadline(),
                 rt.anims.next_deadline(now),
                 &rt.timers,
-                next_controller_deadline(&rt.instances, now),
+                std::iter::once(&rt.instances)
+                    .chain(rt.popups.iter().map(|popup| &popup.instances))
+                    .filter_map(|instances| next_controller_deadline(instances, now))
+                    .min(),
                 now,
             );
             if std::mem::take(&mut first_iteration) {
@@ -2893,21 +2922,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             };
             rt.queue.extend(due);
 
-            let ticked = {
-                let clipboard = window.clipboard();
-                let mut cx = Dispatch {
-                    styles: &rt.styles,
-                    tree: &rt.layout,
-                    focus: &mut rt.focus,
-                    clipboard,
-                    icons: &mut icons,
-                    fonts: &mut fonts,
-                    clock: &clock,
-                    env: &rt.env,
-                    cmds: &mut rt.cmds,
-                };
-                tick_all(&mut rt.instances, now, &mut cx)
-            };
+            let ticked = tick_surfaces(
+                &mut rt,
+                now,
+                &mut fonts,
+                &mut icons,
+                window.clipboard(),
+                &clock,
+            );
             rt.queue.extend(ticked);
 
             // The window-bound pass runs *after* `drain`, not before it:
@@ -3479,7 +3501,7 @@ mod tests {
             hovered: None,
             focused: None,
             window_focus: None,
-            spent_click: None,
+            spent_clicks: Vec::new(),
             last_pointer: (0.0, 0.0),
             pointer_target: SurfaceTarget::Window,
             keyboard_target: SurfaceTarget::Window,

@@ -1701,3 +1701,45 @@ fn the_click_that_closes_the_menu_presses_nothing() {
     let second = log_after(2);
     assert_eq!(second.last().map(String::as_str), Some("AllAppsToggled"));
 }
+
+/// Nor does its release, when another button goes down before it comes up.
+#[test]
+fn a_second_button_does_not_revive_the_click_that_closed_the_menu() {
+    use icedtea_ui::window::pointer::BTN_RIGHT;
+    let press = |button, pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button,
+            pressed,
+            serial: 9,
+            time_ms: 0,
+        })
+    };
+    let (x, y) = middle_of("app_a0");
+    let mut steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+            target: launcher_view::MenuTarget::App { id: "app1".into() },
+            at: (8.0, 8.0),
+            node: "app_app1".into(),
+        }),
+        ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+        ScriptStep::Capture,
+    ];
+    steps.extend(
+        click((x, y))
+            .into_iter()
+            .filter(|step| !matches!(step, ScriptStep::Event(InputEvent::PointerButton { .. }))),
+    );
+    steps.extend([
+        press(BTN_LEFT, true),
+        press(BTN_RIGHT, true),
+        press(BTN_LEFT, false),
+        press(BTN_RIGHT, false),
+    ]);
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(
+        log.iter().any(|msg| msg.starts_with("MenuPopupDismissed"))
+            && !log.iter().any(|msg| msg.starts_with("Activate")),
+        "{log:?}"
+    );
+}

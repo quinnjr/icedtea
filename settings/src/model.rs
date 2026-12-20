@@ -568,5 +568,7 @@ mod tests {
             cfg.keybindings.len()
         );
         assert_eq!(registry.get(&display).unwrap().0, junk);
+        // And what was saved is what the next start reads.
+        assert_eq!(Config::load(&registry).unwrap(), cfg);
     }
 }

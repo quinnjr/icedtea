@@ -363,6 +363,41 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
     }
 }
 
+/// Every row directly under a dynamic `root`, as `(name, parsed)`.
+///
+/// Nothing type-checks these rows on the way in, so one that does not parse is
+/// skipped and logged: it must not take the whole config down with it. Only
+/// failing to read the registry at all is an error.
+pub(crate) fn rows<T>(
+    reg: &Registry,
+    root: &str,
+    parse: impl Fn(&str, BTreeMap<String, Value>, &str) -> Result<T, RegistryError>,
+) -> Result<Vec<(String, T)>, RegistryError> {
+    let mut out = Vec::new();
+    for (path, _) in reg.list(root, false)? {
+        let Some(name) = path
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let (value, _) = reg.get(&path)?;
+        let parsed = match value {
+            Value::Record(row) => parse(name, row, &path),
+            other => Err(RegistryError::TypeMismatch {
+                path: path.clone(),
+                expected: icedtea_registry::Tag::Record,
+                got: other.tag(),
+            }),
+        };
+        match parsed {
+            Ok(parsed) => out.push((name.to_string(), parsed)),
+            Err(err) => tracing::warn!(%path, %err, "skipping an unreadable registry row"),
+        }
+    }
+    Ok(out)
+}
+
 fn wrong(path: &str, expected: &str, got: Value) -> RegistryError {
     RegistryError::TypeMismatch {
         path: path.to_string(),

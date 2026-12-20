@@ -394,3 +394,74 @@ fn an_open_popup_is_rebuilt_from_the_model_every_fold() {
         "the second click must reach the rebuilt row 9, not the stale row 1"
     );
 }
+
+/// A button pressed by key looks pressed for a moment, in a popup too.
+#[test]
+fn a_popup_button_stops_looking_pressed_after_a_key_press() {
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    use xkbcommon::xkb::{Keysym, keysyms};
+    let key = |sym: u32| {
+        ScriptStep::Event(InputEvent::Key(KeyEvent {
+            keycode: 0,
+            keysym: Keysym::from(sym),
+            base: Keysym::from(sym),
+            utf8: None,
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        }))
+    };
+    let app = App::new(
+        (),
+        |(): &mut (), msg: Msg| match msg {
+            Msg::Open => Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                view: Rc::new(|| {
+                    box_(
+                        Orientation::Vertical,
+                        [button::<Msg>("row").on_click(Msg::Picked(7))],
+                    )
+                }),
+            },
+            _ => Cmd::None,
+        },
+        |()| box_(Orientation::Horizontal, [button::<Msg>("clip")]),
+    )
+    .with_sheet(CompiledSheet::compile(
+        "button { min-width: 40px; min-height: 20px; background-color: #808080; } \
+         button.keyboard-activating { background-color: #ff0000; }",
+    ))
+    .with_fonts(FontDatabase::probe_only());
+    let frames = app
+        .run_offscreen(
+            (200, 60),
+            Rc::new(ManualClock::new()),
+            vec![
+                ScriptStep::Message(Msg::Open),
+                ScriptStep::Advance(Duration::from_millis(16)),
+                ScriptStep::Event(InputEvent::KeyboardEnter {
+                    serial: 1,
+                    target: SurfaceTarget::Popup(PopupKey::from_raw(0)),
+                }),
+                key(keysyms::KEY_Tab),
+                ScriptStep::Capture,
+                key(keysyms::KEY_space),
+                ScriptStep::Capture,
+                ScriptStep::Advance(Duration::from_secs(1)),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("offscreen run");
+    let popup = |frame| {
+        (20..60)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .map(|(x, y)| frames.pixel(frame, x, y))
+            .collect::<Vec<_>>()
+    };
+    assert!(popup(0) != popup(1), "the key press shows");
+    assert!(popup(0) == popup(2), "and wears off");
+}
