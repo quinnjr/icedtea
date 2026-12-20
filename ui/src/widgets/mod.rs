@@ -936,6 +936,10 @@ impl PointerState {
                 self.pressed = true;
                 node.set_state(PseudoStates::ACTIVE, true);
             }
+            Event::PointerCancel => {
+                self.pressed = false;
+                node.set_state(PseudoStates::ACTIVE, false);
+            }
             Event::PointerUp { local, button, .. } if *button == crate::window::layer::BTN_LEFT => {
                 let was = self.pressed;
                 self.pressed = false;

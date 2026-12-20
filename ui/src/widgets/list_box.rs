@@ -57,7 +57,7 @@ pub struct ListBoxC {
     dnd: DndState,
     /// The row a left press landed on, held until the release. Activation is
     /// deferred to the release so the arming press of a list-box drag source
-    /// does not also activate; `cancel_press` clears it when a
+    /// does not also activate; `PointerCancel` clears it when a
     /// drag actually begins.
     pressed_row: Option<usize>,
 }
@@ -142,12 +142,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         self.dnd.accepts(offered)
     }
 
-    fn cancel_press(&mut self, _node: &Node) {
-        // The completing release of a drag is a drop/cancel, never a row
-        // activation.
-        self.pressed_row = None;
-    }
-
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         if self.dnd.set_prop(node, name, value) {
             return;
@@ -197,6 +191,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     cx.handled = true;
                 }
             }
+            Event::PointerCancel => self.pressed_row = None,
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 // Activation lands on the release, not the arming press, so a
                 // press that turns into a drag never activates the row. A
@@ -397,7 +392,7 @@ mod tests {
 
         // A threshold-crossing motion begins the drag; `deliver` clears the
         // press latch first, exactly as it does for a real drag.
-        c.cancel_press(&node);
+        let _ = c.on_event(&Event::PointerCancel, &mut cx);
         let drag = c.on_event(&Event::DragStart, &mut cx);
         assert_eq!(drag, vec![99], "the drag-start handler still fires");
 

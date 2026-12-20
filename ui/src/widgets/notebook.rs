@@ -423,6 +423,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
         }
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {
@@ -447,6 +451,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                     // Visual-only: nothing asserts a rendered offset, so
                     // there is nothing else to update here.
                     let _ = local.0;
+                }
+            }
+            Event::PointerCancel => {
+                if let Some((from, _)) = self.drag.take() {
+                    self.tabs.borrow()[from].remove_class("dragging");
                 }
             }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {

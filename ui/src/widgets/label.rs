@@ -271,11 +271,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         self.dnd.accepts(offered)
     }
 
-    fn cancel_press(&mut self, node: &Node) {
-        self.pointer.pressed = false;
-        node.set_state(PseudoStates::ACTIVE, false);
-    }
-
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let mut this = LabelC {
             layout: TextLayout::build(

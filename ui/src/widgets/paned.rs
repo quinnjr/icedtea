@@ -171,6 +171,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
         }
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {
@@ -191,7 +195,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                     cx.handled = true;
                 }
             }
-            Event::PointerUp { .. } => {
+            Event::PointerUp { .. } | Event::PointerCancel => {
                 self.drag = None;
                 self.separator.set_state(PseudoStates::ACTIVE, false);
             }

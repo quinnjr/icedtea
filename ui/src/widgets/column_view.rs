@@ -321,6 +321,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
         }
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some() || <ListViewC as Controller<Msg>>::is_dragging(&self.list)
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         const EDGE: f32 = 4.0;
         let mut out = Vec::new();
@@ -363,6 +367,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
                     return out;
                 }
             }
+            Event::PointerCancel => self.drag = None,
             Event::PointerUp { .. } if self.drag.is_some() => {
                 self.drag = None;
                 cx.handled = true;

@@ -318,18 +318,12 @@ fn deliver_reporting<Msg: Clone + 'static>(
                 // it on.
                 out.extend(fire_focus_handlers(event, &*handlers));
             }
-            // M6: a `DragStart` means the completing release is a drop/cancel,
-            // never a click, so the pressed node clears its own press latch
-            // before the shared `DndState` records the drag.
-            if phase == Phase::Target && matches!(event, Event::DragStart) {
-                controller.cancel_press(own);
-            }
             out.extend(controller.on_event(event, &mut ecx));
             // `cx.handled` ends the whole dispatch (deviation D19, recorded in
             // §10 as P4-D19): the node that set it is the last one this event
             // reaches, so a handled capture never lets the event descend to
             // the target and a handled target never lets it bubble.
-            if ecx.handled {
+            if ecx.handled && !matches!(event, Event::PointerCancel) {
                 handled = true;
                 break 'phases;
             }
@@ -1867,6 +1861,19 @@ pub fn is_hidden(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
     false
 }
 
+/// Whether the pressed widget, or one between it and `source`, is moving
+/// something of its own: the press is its drag, not the source's.
+fn drags_itself<Msg: Clone + 'static>(rt: &Runtime<Msg>, source: &Node) -> bool {
+    let Some(pressed) = rt.grab.target() else {
+        return false;
+    };
+    path_to(&rt.instances, &pressed)
+        .iter()
+        .skip_while(|node| !node.ptr_eq(source))
+        .filter_map(|node| instance_for(&rt.instances, node))
+        .any(|instance| instance.controller.is_dragging())
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -2223,6 +2230,13 @@ fn route_surface<Msg: Clone + 'static>(
             // events. The hover/click processing above is untouched
             // (deviation D1): during a drag the source keeps its normal
             // grabbed motion events and DnD delivery is additional.
+            if rt
+                .dnd
+                .as_ref()
+                .is_some_and(|drag| !drag.session.is_dragging() && drags_itself(rt, &drag.source))
+            {
+                rt.dnd = None;
+            }
             if rt.dnd.is_some() {
                 let mut drag = rt.dnd.take().expect("presence checked above");
                 match drag.session.motion(point) {
@@ -2230,15 +2244,7 @@ fn route_surface<Msg: Clone + 'static>(
                         // The press is over for everything it reached, not
                         // just the source: no release will follow it.
                         let pressed = rt.grab.target().unwrap_or_else(|| drag.source.clone());
-                        for node in path_to(&rt.instances, &pressed) {
-                            if let Some(instance) = rt
-                                .instances
-                                .iter_mut()
-                                .find_map(|root| root.find_mut(&node))
-                            {
-                                instance.controller.cancel_press(&node);
-                            }
-                        }
+                        pending.push((pressed, Event::PointerCancel));
                         pending.push((drag.source.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The
                         // compositor's destination half (enter/motion/drop

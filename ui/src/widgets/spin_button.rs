@@ -319,7 +319,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 self.pointer.observe(&node, &shifted, Some(bounds));
             }
         }
-        if matches!(ev, Event::PointerUp { .. }) {
+        if matches!(ev, Event::PointerUp { .. } | Event::PointerCancel) {
             self.repeat = None;
             self.direction = 0;
         }

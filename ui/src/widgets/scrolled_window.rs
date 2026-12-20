@@ -849,6 +849,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
         self.sync_bars();
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // Capture visits the outermost container first: acting there would
         // take the wheel away from a scroller nested inside this one.
@@ -873,6 +877,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.drag_to(cx.tree, *local);
                 cx.handled = true;
                 return self.settle(before, cx);
+            }
+            Event::PointerCancel => {
+                self.drag = None;
+                self.sync_drag_class();
+                return Vec::new();
             }
             Event::PointerUp { .. } if self.drag.is_some() => {
                 self.drag = None;

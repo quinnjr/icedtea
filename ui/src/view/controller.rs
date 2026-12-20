@@ -82,6 +82,10 @@ pub enum Event {
         /// The input serial.
         serial: u32,
     },
+    /// The press on this node is over with nothing done: a drag-and-drop began
+    /// around it, and no [`PointerUp`](Self::PointerUp) will follow. Reaches
+    /// every node on the path, whatever any of them handles.
+    PointerCancel,
     /// An axis event reached this node.
     Scroll(Scroll),
     /// A key reached this node because it holds the focus.
@@ -267,12 +271,10 @@ pub trait Controller<Msg>: std::any::Any {
         false
     }
 
-    /// The framework is about to deliver [`Event::DragStart`] to this node.
-    /// A controller with a press latch clears it here so the completing
-    /// release is a drop/cancel, never a click. The default is a no-op: a
-    /// controller with no press gesture owes nothing.
-    fn cancel_press(&mut self, node: &Node) {
-        let _ = node;
+    /// Whether a press on this node is moving something of its own: a slider, a
+    /// divider, a rubberband. No drag-and-drop starts from around it then.
+    fn is_dragging(&self) -> bool {
+        false
     }
 
     /// Extra painting inside the node's own effect layer, after M2's box
@@ -326,26 +328,19 @@ pub trait Controller<Msg>: std::any::Any {
 /// `DropAccept` with the trait defaults and could be neither a source nor a
 /// target. Lifting the three fields and the six `Event` arms here lets a
 /// dedicated controller opt in with one field plus a two-line delegation in
-/// `set_prop`/`on_event`, while `cancel_press` clears whatever press latch
-/// that controller owns.
+/// `set_prop`/`on_event`.
 ///
 /// **Adoption recipe** — a dedicated controller becomes a drag source/target
-/// with exactly these edits; the first five are mechanical, the last is a
-/// convention the trait cannot enforce:
+/// with exactly these edits:
 ///
 /// 1. add a `dnd: DndState` field, initialised `DndState::default()`;
 /// 2. `fn drag_offer(&self) { self.dnd.offer() }`;
 /// 3. `fn drop_accepts(&self, offered: &[&str]) { self.dnd.accepts(offered) }`;
 /// 4. early-return from `set_prop` on `self.dnd.set_prop(node, name, value)`;
 /// 5. early-return from `on_event` on `self.dnd.on_event(ev, cx)`;
-/// 6. override `cancel_press` to clear the controller's own press latch and
-///    its `:active` state — the framework calls it just before `DragStart`,
-///    and a controller that skips it would fire a click from the drag's
-///    completing release.
 ///
-/// Step 6 is convention-only because the default is a no-op and the trait has
-/// no way to know which field is the latch; every opt-in controller in this
-/// crate (see `ButtonC`/`LabelC`/`EntryC`/`ListBoxC`) overrides it.
+/// Source or not, a controller with a press latch of its own clears it on
+/// [`Event::PointerCancel`]; `PointerState::observe` does so for its users.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DndState {
     /// The `DragSource` prop's payload text. `Some` makes this node a source.
@@ -432,9 +427,8 @@ impl DndState {
         match ev {
             Event::DragStart => {
                 self.drag_text.as_ref()?;
-                // The latch clear itself belongs to the controller's own
-                // press state (`Controller::cancel_press`, called by
-                // `deliver`); this only records that a drag is in flight.
+                // The press itself ended with `Event::PointerCancel`; this
+                // only records that a drag is in flight.
                 self.dragging = true;
                 cx.handled = true;
                 Some(
@@ -734,11 +728,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
         }
     }
 
-    fn cancel_press(&mut self, node: &Node) {
-        self.pressed = false;
-        node.set_state(crate::css::node::PseudoStates::ACTIVE, false);
-    }
-
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::css::node::PseudoStates;
 
@@ -787,6 +776,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 cx.node.set_state(PseudoStates::ACTIVE, true);
                 cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
                 cx.handled = true;
+                Vec::new()
+            }
+            Event::PointerCancel => {
+                self.pressed = false;
+                cx.node.set_state(PseudoStates::ACTIVE, false);
                 Vec::new()
             }
             Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {

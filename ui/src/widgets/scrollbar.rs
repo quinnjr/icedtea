@@ -344,6 +344,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
         true
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // The trough is a subnode this controller appends itself, so
         // `local_rect(cx.tree, cx.node, &self.trough)` is `None` on every
@@ -399,7 +403,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
                     cx.handled = true;
                 }
             }
-            Event::PointerUp { .. } => {
+            Event::PointerUp { .. } | Event::PointerCancel => {
                 self.drag = None;
                 self.fine_tune = false;
                 self.apply(cx.node);

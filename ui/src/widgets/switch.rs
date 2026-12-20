@@ -124,6 +124,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         view_count + 3
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let bounds = cx
             .tree
@@ -140,6 +144,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             self.drag = Some(0.0);
         }
         let clicked = self.pointer.observe(cx.node, ev, bounds);
+        if matches!(ev, Event::PointerCancel) {
+            self.drag = None;
+            self.apply(cx.node);
+        }
         if matches!(ev, Event::PointerUp { .. }) {
             let dragged = self.drag.take().is_some();
             let next = if dragged && (self.slide - if self.active { 1.0 } else { 0.0 }).abs() > 0.25

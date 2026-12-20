@@ -150,11 +150,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         self.dnd.accepts(offered)
     }
 
-    fn cancel_press(&mut self, node: &Node) {
-        self.pointer.pressed = false;
-        node.set_state(crate::css::node::PseudoStates::ACTIVE, false);
-    }
-
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let image = props.get(PropName::Icon).is_some().then(|| {
             let image = Node::new("image");
