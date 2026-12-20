@@ -1298,6 +1298,18 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     .as_deref()
                     .map(|path| (path, &mut probe_reported, &mut probe_frame)),
             )?;
+            if rehover(&mut rt, &mut fonts, &mut icons, &mut clipboard, &dyn_clock) {
+                render_once(
+                    &mut rt,
+                    &sheet,
+                    &mut fonts,
+                    &mut icons,
+                    &dyn_clock,
+                    size,
+                    &mut surface,
+                    None,
+                )?;
+            }
             render_popups(
                 &mut rt,
                 &sheet,
@@ -1904,6 +1916,77 @@ fn route<Msg: Clone + 'static>(
     out
 }
 
+/// The node an event at `(x, y)` is aimed at, and the point in its own space.
+fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node, (f32, f32))> {
+    if let Some(target) = rt.grab.target() {
+        let local = rt
+            .layout
+            .allocation(&target)
+            .map_or((x, y), |a| (x - a.border_box.x, y - a.border_box.y));
+        return Some((target, local));
+    }
+    let chain = hit_chain(&rt.root, &rt.layout, &rt.styles, (x, y));
+    // The geometrically deepest hit is often a *controller-owned* subnode
+    // -- a `DropDown`'s `button.toggle`, a `ColorDialogButton`'s
+    // `button.color` -- which no `Instance` owns. `path_to` finds no path
+    // to such a node, so `deliver` below silently drops the event and the
+    // widget never sees its own click. Flat widgets hid this: their
+    // content nodes measure to (0, 0), so their deepest hit *was* their
+    // own `Instance` root. Aim instead at the innermost node the instance
+    // tree actually knows, which for a flat widget is the same node as
+    // before and for nested chrome is the controller that built it.
+    chain
+        .iter()
+        .rev()
+        .find(|hit| !path_to(&rt.instances, &hit.node).is_empty())
+        .map(|hit| (hit.node.clone(), hit.local))
+}
+
+/// Bring the hover up to date with a new layout under a pointer that did not
+/// move: content scrolled, or a row was added or removed. Returns whether the
+/// hovered node changed, in which case the styles need another pass.
+fn rehover<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) -> bool {
+    let Some(old) = rt.hovered.clone() else {
+        return false;
+    };
+    // A popup's nodes live in its own tree, and a press keeps its target.
+    if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
+        return false;
+    }
+    let (x, y) = rt.last_pointer;
+    let target = aim(rt, x, y);
+    let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
+        return false;
+    };
+    rt.hovered = Some(new.clone());
+    for (node, ev) in [
+        (old, Event::PointerLeave),
+        (new, Event::PointerEnter { local }),
+    ] {
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let produced = deliver(&mut rt.instances, &path, &ev, &mut cx);
+        rt.queue.extend(produced);
+    }
+    true
+}
+
 /// Turn one `InputEvent` into controller events and return the messages.
 #[allow(
     clippy::too_many_arguments,
@@ -1927,32 +2010,6 @@ fn route_surface<Msg: Clone + 'static>(
     // subtree; the `sync_focus` at the end of this function announces the
     // resulting `FocusOut` like any other move.
     prune_hidden_focus(rt);
-
-    // The node an event is aimed at, and the point in its own space.
-    let aim = |rt: &Runtime<Msg>, x: f32, y: f32| -> Option<(Node, (f32, f32))> {
-        if let Some(target) = rt.grab.target() {
-            let local = rt
-                .layout
-                .allocation(&target)
-                .map_or((x, y), |a| (x - a.border_box.x, y - a.border_box.y));
-            return Some((target, local));
-        }
-        let chain = hit_chain(&rt.root, &rt.layout, &rt.styles, (x, y));
-        // The geometrically deepest hit is often a *controller-owned* subnode
-        // -- a `DropDown`'s `button.toggle`, a `ColorDialogButton`'s
-        // `button.color` -- which no `Instance` owns. `path_to` finds no path
-        // to such a node, so `deliver` below silently drops the event and the
-        // widget never sees its own click. Flat widgets hid this: their
-        // content nodes measure to (0, 0), so their deepest hit *was* their
-        // own `Instance` root. Aim instead at the innermost node the instance
-        // tree actually knows, which for a flat widget is the same node as
-        // before and for nested chrome is the controller that built it.
-        chain
-            .iter()
-            .rev()
-            .find(|hit| !path_to(&rt.instances, &hit.node).is_empty())
-            .map(|hit| (hit.node.clone(), hit.local))
-    };
 
     let mut pending: Vec<(Node, Event)> = Vec::new();
     match event {
@@ -1989,6 +2046,18 @@ fn route_surface<Msg: Clone + 'static>(
                 let mut drag = rt.dnd.take().expect("presence checked above");
                 match drag.session.motion(point) {
                     DragTransition::BeganDragging => {
+                        // The press is over for everything it reached, not
+                        // just the source: no release will follow it.
+                        let pressed = rt.grab.target().unwrap_or_else(|| drag.source.clone());
+                        for node in path_to(&rt.instances, &pressed) {
+                            if let Some(instance) = rt
+                                .instances
+                                .iter_mut()
+                                .find_map(|root| root.find_mut(&node))
+                            {
+                                instance.controller.cancel_press(&node);
+                            }
+                        }
                         pending.push((drag.source.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The
                         // compositor's destination half (enter/motion/drop
@@ -2060,9 +2129,16 @@ fn route_surface<Msg: Clone + 'static>(
                     // M6: arm a drag before `node` moves into `pending`. One
                     // drag at a time — a press while one is tracked is only
                     // a press — and only `BTN_LEFT` arms.
+                    // The source is the nearest one around the press: a
+                    // draggable tile is mostly covered by its icon and label.
                     let offer = if *button == crate::window::layer::BTN_LEFT && rt.dnd.is_none() {
-                        instance_for(&rt.instances, &node)
-                            .and_then(|instance| instance.controller.drag_offer())
+                        path_to(&rt.instances, &node)
+                            .into_iter()
+                            .rev()
+                            .find_map(|source| {
+                                let instance = instance_for(&rt.instances, &source)?;
+                                Some((source, instance.controller.drag_offer()?))
+                            })
                     } else {
                         None
                     };
@@ -2074,26 +2150,36 @@ fn route_surface<Msg: Clone + 'static>(
                             serial: *serial,
                         },
                     ));
-                    if let Some(payload) = offer {
+                    if let Some((source, payload)) = offer {
                         let mut session = DragSession::new();
                         session.begin_press((x, y), *button, *serial);
                         rt.dnd = Some(ActiveDrag {
                             session,
-                            source: node,
+                            source,
                             payload,
                             target: None,
                         });
                     }
                 } else {
                     rt.grab.release(*button);
-                    pending.push((
-                        node,
-                        Event::PointerUp {
-                            button: *button,
-                            local,
-                            serial: *serial,
-                        },
-                    ));
+                    // The release that ends a drag is a drop or a cancel, and
+                    // nothing else: a raw release handler would act on it as
+                    // the end of a click.
+                    let ends_drag = *button == crate::window::layer::BTN_LEFT
+                        && rt
+                            .dnd
+                            .as_ref()
+                            .is_some_and(|drag| drag.session.is_dragging());
+                    if !ends_drag {
+                        pending.push((
+                            node,
+                            Event::PointerUp {
+                                button: *button,
+                                local,
+                                serial: *serial,
+                            },
+                        ));
+                    }
                     // M6: settling the drag slot. Armed-only is a click, so
                     // the slot just clears; a finished drag drops onto the
                     // hovered target (if any) and always ends at the source.
@@ -2120,7 +2206,13 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::Scroll(scroll) => {
-            if let Some(node) = rt.hovered.clone() {
+            // Aimed afresh: the list may have changed under a still pointer,
+            // and the node last hovered may be gone. `hovered` still says
+            // whether the pointer is on the surface at all.
+            let (x, y) = rt.last_pointer;
+            if rt.hovered.is_some()
+                && let Some((node, _)) = aim(rt, x, y)
+            {
                 pending.push((node, Event::Scroll(*scroll)));
             }
         }
@@ -2733,6 +2825,22 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &mut rt.layout,
                 (w, h),
             )?;
+            if rehover(&mut rt, &mut fonts, &mut icons, window.clipboard(), &clock) {
+                restyle_and_layout(
+                    &rt.root,
+                    &mut rt.instances,
+                    &sheet,
+                    &rt.env,
+                    &mut fonts,
+                    &mut icons,
+                    &clock,
+                    &rt.containers,
+                    &mut rt.styles,
+                    &mut rt.anims,
+                    &mut rt.layout,
+                    (w, h),
+                )?;
+            }
 
             if let Some(path) = self.probe_report.as_deref() {
                 let lines = probe_report_lines(&rt);

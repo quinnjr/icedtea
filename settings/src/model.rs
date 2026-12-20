@@ -66,11 +66,14 @@ impl Model {
 /// layout on any unrelated Apply (an accent-color change, say). To keep the
 /// persisted displays authoritative we reload the current on-disk `displays`
 /// immediately before saving and write those, leaving every other section to
-/// the caller's edits.
+/// the caller's edits. `cfg.launcher` is the same: the launcher writes its
+/// pins, tiles and recency while Settings is open, and no page here edits them.
 pub fn apply(cfg: &Config, registry: &Registry) -> Result<(), String> {
-    let on_disk = Config::load_or_default(registry);
+    // Not `load_or_default`: defaults here would be saved over both sections.
+    let on_disk = Config::load(registry)?;
     let mut cfg = cfg.clone();
     cfg.displays = on_disk.displays;
+    cfg.launcher = on_disk.launcher;
     cfg.save(registry)
 }
 
@@ -537,5 +540,19 @@ mod tests {
         model.revert(&registry);
         assert!(!model.is_dirty());
         assert_eq!(model.working, model.saved);
+    }
+
+    /// The launcher saves its own pins while Settings is open; Apply must not
+    /// put back the ones Settings started with.
+    #[test]
+    fn apply_preserves_on_disk_launcher_state() {
+        let registry = direct();
+        let stale = icedtea_registry_schema::default_config();
+        let mut on_disk = stale.clone();
+        on_disk.launcher.taskbar_pinned = vec!["firefox".into()];
+        on_disk.save(&registry).unwrap();
+        apply(&stale, &registry).unwrap();
+        let after = Config::load(&registry).unwrap();
+        assert_eq!(after.launcher.taskbar_pinned, ["firefox"]);
     }
 }

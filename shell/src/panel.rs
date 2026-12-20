@@ -24,6 +24,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
+use crate::launcher::TaskbarPin;
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -213,7 +214,7 @@ pub struct PanelModel {
     /// with the app id as its label — the panel has no desktop index to resolve
     /// a display name. Seeded from config where the panel model is built, then
     /// updated live by `Msg::TaskbarPinsChanged`.
-    pub taskbar_pinned: Vec<String>,
+    pub taskbar_pinned: Vec<TaskbarPin>,
 }
 
 impl PanelModel {
@@ -286,7 +287,7 @@ pub enum Msg {
     /// The launcher's taskbar pins changed during the session (a pin/unpin
     /// from the Start menu, reported on close through the supervisor's panel
     /// channel). Replaces the bar's pinned prefix without a restart.
-    TaskbarPinsChanged(Vec<String>),
+    TaskbarPinsChanged(Vec<TaskbarPin>),
     PopoverOpened(PopupKey),
     PopoverDismissed(PopupKey),
     ClipActivated(u64),
@@ -699,13 +700,14 @@ pub fn next_minute_wait(second: u8) -> u64 {
 /// `attention` surfaces the compositor's refused-activation flag
 /// (`State::request_activate`), which is the whole point of the bit.
 fn windows(m: &PanelModel) -> View<Msg> {
-    let running: Vec<String> = m.taskbar.windows.iter().map(|w| w.app_id.clone()).collect();
     // The prefix is built by hand rather than iterated so a duplicate id in
     // hand-editable config (or a stale pin list) renders one button, not two.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut buttons: Vec<View<Msg>> = Vec::new();
-    for id in &m.taskbar_pinned {
-        if running.contains(id) || !seen.insert(id.as_str()) {
+    for pin in &m.taskbar_pinned {
+        let id = &pin.id;
+        let running = m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id));
+        if running || !seen.insert(id.as_str()) {
             continue;
         }
         // The label is the app id itself, not a display name: the panel has no
@@ -1207,7 +1209,7 @@ mod tests {
         );
         let cmd = update(&mut m, Msg::TaskbarPinsChanged(vec!["firefox".into()]));
         assert!(matches!(cmd, Cmd::None), "a fold-only message: {cmd:?}");
-        assert_eq!(m.taskbar_pinned, vec!["firefox".to_string()]);
+        assert_eq!(m.taskbar_pinned, vec!["firefox".into()]);
         assert!(
             panel_has_id(&windows(&m), "pinned_firefox"),
             "the bar shows the pin reported mid-session"
@@ -1223,7 +1225,7 @@ mod tests {
     fn a_pinned_label_is_clamped_like_every_other_client_string() {
         let (mut m, _wm, _clip) = panel();
         let long = "x".repeat(300);
-        m.taskbar_pinned = vec![long.clone()];
+        m.taskbar_pinned = vec![long.as_str().into()];
         let view = windows(&m);
         let label = by_id(&view, &format!("pinned_{long}"))
             .expect("the pinned button")

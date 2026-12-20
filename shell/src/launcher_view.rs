@@ -332,6 +332,9 @@ pub struct LauncherModel {
     /// [`LauncherModel::snapshot`] writes it out.
     taskbar_pins: TaskbarPins,
     selected: Option<usize>,
+    /// Which pane the selection is in: an app can have a row in several, and
+    /// this is the one the arrows move from and the list scrolls to.
+    selected_pane: Section,
     open: bool,
     status: Option<String>,
     /// Logout needs a confirm press: the first `Power(Logout)` arms (with
@@ -456,9 +459,8 @@ fn xdg_open(path: &str) -> std::io::Result<()> {
     open_detached(xdg_open_program(), path)
 }
 
-/// Spawn `program -- path`, refusing an empty or `-`-leading path before any
-/// spawn (either would read as an option) and passing `--` as defense in
-/// depth. The child is reaped off-thread; split from [`xdg_open`] so tests
+/// Spawn `program path`, refusing an empty or `-`-leading path before any
+/// spawn (either would read as an option). No `--`: `xdg-open` rejects it. The child is reaped off-thread; split from [`xdg_open`] so tests
 /// can drive a stub program hermetically.
 fn open_detached(program: &str, path: &str) -> std::io::Result<()> {
     if path.is_empty() || path.starts_with('-') {
@@ -467,10 +469,7 @@ fn open_detached(program: &str, path: &str) -> std::io::Result<()> {
             format!("refusing to open a path that starts with '-': {path:?}"),
         ));
     }
-    let child = std::process::Command::new(program)
-        .arg("--")
-        .arg(path)
-        .spawn()?;
+    let child = std::process::Command::new(program).arg(path).spawn()?;
     let path = path.to_string();
     let _ = std::thread::Builder::new()
         .name("xdg-open-reaper".into())
@@ -527,6 +526,7 @@ impl LauncherModel {
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
             selected: None,
+            selected_pane: Section::All,
             open: false,
             status: None,
             logout_armed: false,
@@ -745,6 +745,16 @@ impl LauncherModel {
     /// and its result index.
     fn visual_rows(&self, results: &[SearchResult]) -> Vec<(Section, usize)> {
         let mut rows = Vec::new();
+        if self.mode() == Mode::AllApps {
+            // One pane, in the order the A–Z list shows it.
+            return self
+                .alphabet()
+                .iter()
+                .flat_map(|(_, ids)| ids)
+                .filter_map(|id| results.iter().position(|result| &result.id == id))
+                .map(|i| (Section::All, i))
+                .collect();
+        }
         rows.extend(
             results
                 .iter()
@@ -1049,16 +1059,16 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             }
             m.close_menu()
         }
-        // The tile menu's action: an unconditional unpin. A tile lives in the
-        // `TileStore`, not the `PinStore`, so a tiled-but-unpinned app must
-        // not be *pinned* by choosing "Unpin from Start". A target the index
+        // The tile menu's action. A tile lives in the `TileStore`, not the
+        // `PinStore`, so it is the tile that goes; the app's own pin, if it
+        // has one, stays. A target the index
         // no longer holds has vanished: the spec's error-handling promises a
         // status line (and the menu still closes).
         LauncherMsg::UnpinFromStart(id) => {
             if m.index.find(&id).is_none() {
                 m.status = Some(format!("Unknown application: {id}"));
             } else {
-                m.pins.unpin(&id);
+                m.tiles.remove(&id);
             }
             m.close_menu()
         }
@@ -1171,6 +1181,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 .filtered()
                 .iter()
                 .position(|e| e.name.to_lowercase().starts_with(&needle));
+            m.selected_pane = Section::All;
             Cmd::None
         }
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
@@ -1228,9 +1239,8 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
 /// section starts of [`LauncherModel::visual_rows`] — pinned rail, then
 /// All-apps, then tiles — so the tiles pane is reachable even when every
 /// tile is also pinned. The selection stays a result index (what Up/Down,
-/// launch and highlight all address); a duplicated entry resolves to its
-/// first visual row, and every occurrence shares one id, so all of them
-/// light together.
+/// launch and highlight all address) plus the pane it landed in; every
+/// occurrence of an app shares one id, so all of them light together.
 fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     let results = m.results();
     let rows = m.visual_rows(&results);
@@ -1246,45 +1256,51 @@ fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     }
     let current = m
         .selected
-        .and_then(|selected| rows.iter().position(|&(_, i)| i == selected))
+        .and_then(|selected| {
+            rows.iter()
+                .position(|&row| row == (m.selected_pane, selected))
+                .or_else(|| rows.iter().position(|&(_, i)| i == selected))
+        })
         .unwrap_or(0);
+    // Past the last pane on either side the selection stays where it is.
+    let own = starts.iter().rposition(|&s| s <= current).unwrap_or(0);
     let landing = if right {
-        starts
-            .iter()
-            .find(|&&s| s > current)
-            .copied()
-            .unwrap_or(rows.len() - 1)
+        starts.get(own + 1)
     } else {
-        starts.iter().rfind(|&&s| s < current).copied().unwrap_or(0)
-    };
+        own.checked_sub(1).and_then(|pane| starts.get(pane))
+    }
+    .copied()
+    .unwrap_or(current);
+    m.selected_pane = rows[landing].0;
     m.selected = Some(rows[landing].1);
     Cmd::None
 }
 
-/// Up/Down within the result list (extracted from [`update`]: pure
-/// selection fold, no behavior of its own).
+/// Up/Down within the selection's pane, clamped at both ends (extracted from
+/// [`update`]: pure selection fold, no behavior of its own). With nothing
+/// selected they enter the All pane, from its near end.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let len = m.results().len();
-    m.selected = match (m.selected, len) {
-        (_, 0) => None,
-        (None, _) => {
-            if up {
-                Some(len - 1)
-            } else {
-                Some(0)
-            }
-        }
-        (Some(i), _) => {
-            // Defensive clamp: every list-shrinking path resets the
-            // selection today, but an index must never escape it.
-            let current = i.min(len - 1);
-            if up {
-                Some(current.saturating_sub(1))
-            } else {
-                Some((current + 1).min(len - 1))
-            }
-        }
+    let results = m.results();
+    if m.selected.is_none() {
+        m.selected_pane = Section::All;
+    }
+    let pane: Vec<usize> = m
+        .visual_rows(&results)
+        .into_iter()
+        .filter(|(section, _)| *section == m.selected_pane)
+        .map(|(_, index)| index)
+        .collect();
+    let last = pane.len().saturating_sub(1);
+    let current = m
+        .selected
+        .and_then(|selected| pane.iter().position(|&index| index == selected));
+    let next = match (current, up) {
+        (Some(row), true) => row.saturating_sub(1),
+        (Some(row), false) => (row + 1).min(last),
+        (None, true) => last,
+        (None, false) => 0,
     };
+    m.selected = pane.get(next).copied();
     Cmd::None
 }
 
@@ -1657,11 +1673,7 @@ fn pinned_content(
     let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
     content_column(
         header,
-        scrolling(
-            list,
-            "launcher_pinned_scroll",
-            m.selected.and_then(|index| results.get(index)),
-        ),
+        scrolling(list, "launcher_pinned_scroll", selected_node_id(m, results)),
     )
     .id("launcher_pinned")
 }
@@ -1671,6 +1683,17 @@ fn content_column(header: View<LauncherMsg>, list: View<LauncherMsg>) -> View<La
     box_(Orientation::Vertical, [header, list])
         .hexpand(true)
         .valign(Align::Fill)
+}
+
+/// The node id of the keyboard-selected row, in the pane the selection is in:
+/// one app can have a row in all three.
+fn selected_node_id(m: &LauncherModel, results: &[SearchResult]) -> Option<String> {
+    let result = results.get(m.selected?)?;
+    Some(match (result.kind, m.selected_pane) {
+        (ProviderKind::App, Section::Pinned) => format!("pinned_{}", result.id),
+        (ProviderKind::App, Section::Tiled) => format!("tile_{}", result.id),
+        _ => result_node_id(result.kind, &result.id),
+    })
 }
 
 /// The node id of `id`'s row in the All pane, for every kind of result: apps
@@ -1689,11 +1712,7 @@ fn result_node_id(kind: ProviderKind, id: &str) -> String {
 ///
 /// The lists are usually several pages long, so a selection that moved
 /// off-screen would look like nothing had happened.
-fn scrolling(
-    list: View<LauncherMsg>,
-    id: &str,
-    selected: Option<&SearchResult>,
-) -> View<LauncherMsg> {
+fn scrolling(list: View<LauncherMsg>, id: &str, selected: Option<String>) -> View<LauncherMsg> {
     let scroller = scrolled_window(list)
         .id(id)
         .hscrollbar_policy(Policy::Never)
@@ -1701,7 +1720,7 @@ fn scrolling(
         .halign(Align::Fill)
         .vexpand(true);
     match selected {
-        Some(result) => scroller.scroll_to(&result_node_id(result.kind, &result.id)),
+        Some(node) => scroller.scroll_to(&node),
         None => scroller,
     }
 }
@@ -1726,7 +1745,7 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
         let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
         group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
             let active = selected.is_some_and(|result| result.id == entry.id);
-            app_row(entry, RowKind::All, active, None)
+            app_row(entry, RowKind::Index, active, None)
         }));
         group
     }));
@@ -1734,23 +1753,29 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     // the query, so it is armed here; the guard mirrors the root's own rule
     // and keeps letters in the search box while a query is active.
     let query_empty = m.query.trim().is_empty();
-    let list = box_(Orientation::Vertical, rows)
-        .id("launcher_allapps")
-        .on_key(move |ev: &KeyEvent| {
-            if !query_empty {
-                return None;
-            }
-            let text = ev.utf8.as_deref().unwrap_or("");
-            let mut chars = text.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(LauncherMsg::LetterJump(c)),
-                _ => None,
-            }
-        });
-    // Spec §2: "a single scrollable A–Z list". The letter headers and the
-    // letter-jump handler stay on the list inside the viewport.
-    content_column(header, scrolling(list, "launcher_allapps_scroll", selected))
-        .id("launcher_allapps_view")
+    let list = box_(Orientation::Vertical, rows).id("launcher_allapps");
+    // Spec §2: "a single scrollable A–Z list". The letter jump is on the whole
+    // view, header included: clicking `All apps ›` leaves the focus there.
+    content_column(
+        header,
+        scrolling(
+            list,
+            "launcher_allapps_scroll",
+            selected_node_id(m, &results),
+        ),
+    )
+    .id("launcher_allapps_view")
+    .on_key(move |ev: &KeyEvent| {
+        if !query_empty {
+            return None;
+        }
+        let mut chars = ev.utf8.as_deref().unwrap_or("").chars();
+        match (chars.next(), chars.next()) {
+            // Enter, Escape and Space carry text too, and are not letters.
+            (Some(c), None) if c.is_alphanumeric() => Some(LauncherMsg::LetterJump(c)),
+            _ => None,
+        }
+    })
 }
 
 /// The left rail: Files and Settings at the top, Power pinned to the bottom
@@ -1827,6 +1852,7 @@ fn left_rail_list(
         ],
     )
     .id("launcher_left")
+    .valign(Align::Start)
 }
 
 /// The tiles pane: one group container per tile group, holding the member
@@ -1864,7 +1890,8 @@ fn tiles_pane(
                 box_(
                     Orientation::Vertical,
                     [
-                        label(&group.name).id(&format!("tile_group_header_{}", group.name)),
+                        label(&row_text(&group.name, NARROW_ROW_CHARS))
+                            .id(&format!("tile_group_header_{}", group.name)),
                         tile_grid(&group.name, group.size, members),
                     ],
                 )
@@ -1872,7 +1899,11 @@ fn tiles_pane(
             )
         })
         .collect();
-    box_(Orientation::Vertical, groups).id("launcher_tiles")
+    // At the top, beside the first rows: centred against a list several pages
+    // long, the tiles would open off-screen.
+    box_(Orientation::Vertical, groups)
+        .id("launcher_tiles")
+        .valign(Align::Start)
 }
 
 /// Pack one group's tiles into a row-major grid: a tile of span `size`
@@ -1910,11 +1941,56 @@ fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<Lau
 enum RowKind {
     Pinned,
     All,
+    /// A row of the A–Z list: an `All` row with the whole column to itself.
+    Index,
     /// A row inside a derived section. The prefix is per-section
     /// (`section_recently_added` / `section_most_used`) because the same app
     /// can list in both sections: one shared `"section"` prefix would still
     /// emit a duplicate node id on the empty-query view.
     Section(String),
+}
+
+impl RowKind {
+    /// How much of an app's name the row shows; see [`row_text`].
+    fn max_chars(&self) -> usize {
+        match self {
+            RowKind::Pinned | RowKind::All => NARROW_ROW_CHARS,
+            RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
+        }
+    }
+}
+
+/// Characters of a name a row beside the tiles shows.
+const NARROW_ROW_CHARS: usize = 26;
+
+/// Characters of a name a row with the content column to itself shows.
+const WIDE_ROW_CHARS: usize = 48;
+
+/// Characters of a name each unit of a tile's width shows.
+const TILE_UNIT_CHARS: usize = 7;
+
+/// `text` cut to `max` characters, with an ellipsis where it was longer. A
+/// full-width character counts as the two it is as wide as.
+///
+/// A list is as wide as its widest row, so one unbounded name (a file's, say)
+/// would push the tiles, and every other row's centred text, off the panel.
+fn row_text(text: &str, max: usize) -> String {
+    // Hangul Jamo is where the full-width scripts begin.
+    let cells = |c: char| if c >= '\u{1100}' { 2 } else { 1 };
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    if text.chars().map(cells).sum::<usize>() <= max {
+        return text;
+    }
+    let mut used = 1; // the ellipsis
+    let mut out: String = text
+        .chars()
+        .take_while(|&c| {
+            used += cells(c);
+            used <= max
+        })
+        .collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// The icon for one entry: a themed `image` for a non-empty `Icon` name,
@@ -1965,6 +2041,7 @@ fn row_button(
     prefix: &str,
     key: u64,
     entry: &DesktopEntry,
+    max_chars: usize,
     width: Option<i32>,
     target: MenuTarget,
 ) -> View<LauncherMsg> {
@@ -1972,7 +2049,7 @@ fn row_button(
     let launch_id = entry.id.clone();
     let node = format!("{prefix}_{id}");
     let mut row = button_from(entry_icon(prefix, entry))
-        .child(label(&entry.name))
+        .child(label(&row_text(&entry.name, max_chars)))
         .class("launcher-entry")
         .key(key)
         .id(&node)
@@ -2008,13 +2085,15 @@ fn app_row(
 ) -> View<LauncherMsg> {
     let prefix = match &kind {
         RowKind::Pinned => "pinned",
-        RowKind::All => "app",
+        RowKind::All | RowKind::Index => "app",
         RowKind::Section(prefix) => prefix.as_str(),
     };
     let mut row = row_button(
         prefix,
-        stable_key(&entry.id),
+        // Both derived sections share one parent and may list the same app.
+        stable_key(&format!("{prefix}:{}", entry.id)),
         entry,
+        kind.max_chars(),
         None,
         MenuTarget::App {
             id: entry.id.clone(),
@@ -2059,7 +2138,7 @@ fn result_button(
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let id = result.id.clone();
-    let mut row = button(&result.title)
+    let mut row = button(&row_text(&result.title, NARROW_ROW_CHARS))
         .key(stable_key(&format!("{prefix}:{}", result.id)))
         .id(&result_node_id(result.kind, &result.id))
         .on_click(LauncherMsg::ActivateResult {
@@ -2101,6 +2180,7 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
         "tile",
         stable_key(&format!("tile:{}", entry.id)),
         entry,
+        (size.max(1) as usize * TILE_UNIT_CHARS).min(NARROW_ROW_CHARS),
         Some(width),
         MenuTarget::Tile {
             id: entry.id.clone(),
@@ -2413,11 +2493,18 @@ fn run_surface(
     let mut model = LauncherModel::new(wm);
     // The launcher's pins/tiles/recency live in the registry; an unreachable
     // daemon degrades to the defaults and no write-back, never a panic.
-    let registry = icedtea_registry_schema::connect().ok();
-    let launcher_config = registry
-        .as_ref()
-        .map(|reg| icedtea_registry_schema::Config::load_or_default(reg).launcher)
-        .unwrap_or_default();
+    // That includes a daemon that answers but cannot be read: writing the
+    // defaults back over a config that only failed to load would erase it.
+    let loaded = icedtea_registry_schema::connect().and_then(|registry| {
+        icedtea_registry_schema::LauncherConfig::load(&registry).map(|config| (registry, config))
+    });
+    let (registry, launcher_config) = match loaded {
+        Ok((registry, config)) => (Some(registry), config),
+        Err(err) => {
+            tracing::warn!(%err, "launcher config unavailable; this session's pins are not saved");
+            (None, icedtea_registry_schema::LauncherConfig::default())
+        }
+    };
     model.seed(&launcher_config);
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
@@ -2438,15 +2525,19 @@ fn run_surface(
             );
         }
         // The bar's pinned prefix tracks the launcher live, not just at
-        // login: report this close's pin list to the panel through the same
-        // inbox `Msg::LauncherClosed` uses, so a pin/unpin made this session
-        // shows up in the bar without a restart. Sent even when the registry
-        // is unreachable or the write-back failed — the session's pins are
-        // still what the bar should show. A dropped receiver means the panel
-        // is gone; ignore it, as `notify` does.
-        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
-            launcher.taskbar_pinned.clone(),
-        ));
+        // login. Sent even when the write-back failed -- the session's pins
+        // are still what the bar should show -- but not when they were never
+        // read and never touched: that empty list is nobody's choice. A
+        // dropped receiver means the panel is gone; ignore it, as `notify`
+        // does.
+        if registry.is_some() || !launcher.taskbar_pinned.is_empty() {
+            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
+                crate::launcher::resolve_taskbar_pins(
+                    &launcher.taskbar_pinned,
+                    &crate::launcher::default_dirs(),
+                ),
+            ));
+        }
     }));
     model.open();
     let window = match icedtea_ui::window::Window::open(
@@ -2588,6 +2679,7 @@ mod tests {
             nodisplay: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
+            wm_class: None,
         }
     }
 
@@ -3612,12 +3704,24 @@ mod tests {
         // The A–Z list carries the jump (spec §2: it moved into the A–Z list).
         m.mode = Mode::AllApps;
         let all_apps = view(&m);
-        let msg = by_id(&all_apps, "launcher_allapps")
-            .expect("#launcher_allapps")
+        let msg = by_id(&all_apps, "launcher_allapps_view")
+            .expect("#launcher_allapps_view")
             .handlers
             .fire_key(EventKind::KeyPressed, &event)
             .expect("the A–Z list carries the letter jump");
         assert!(matches!(msg, LauncherMsg::LetterJump('m')));
+        // Enter carries text as well, and has its own meaning at the root.
+        let enter = KeyEvent {
+            utf8: Some("\r".to_string()),
+            ..event.clone()
+        };
+        assert!(
+            by_id(&all_apps, "launcher_allapps_view")
+                .expect("#launcher_allapps_view")
+                .handlers
+                .fire_key(EventKind::KeyPressed, &enter)
+                .is_none()
+        );
         // The pinned view's All list no longer does.
         let _ = update(&mut m, LauncherMsg::BackToPinned);
         let pinned = view(&m);
@@ -4867,7 +4971,7 @@ mod tests {
         m.status = None;
         let _ = update(&mut m, LauncherMsg::UnpinFromStart("firefox".into()));
         assert!(m.status.is_none(), "a live tile just unpins");
-        assert!(!m.pins.is_pinned("firefox"), "the unpin took effect");
+        assert!(m.tiles.groups().is_empty(), "the tile is gone");
     }
 
     /// Low 11: the `MenuAnchorReady` early return drops a stale pending
@@ -4945,5 +5049,104 @@ mod tests {
             found.iter().any(|class| class == "user-initial"),
             "the initial must carry the `.user-initial` badge class: {found:?}"
         );
+    }
+
+    /// One app pinned, listed and tiled has three rows; the arrows and the
+    /// viewport follow the one the selection is actually in.
+    #[test]
+    fn the_selection_knows_which_pane_it_is_in() {
+        let (mut m, _) = seeded();
+        let at = |m: &LauncherModel| selected_node_id(m, &m.results()).expect("a selection");
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(at(&m), "app_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(at(&m), "pinned_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "app_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "tile_firefox", "Right must not stick on the list");
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(at(&m), "tile_firefox", "one tile: Down stays in its pane");
+    }
+
+    /// The index is ordered by desktop id, the A–Z list by name.
+    #[test]
+    fn the_arrows_follow_the_a_to_z_order() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.index = DesktopIndex::from_entries(vec![
+            entry("firefox", "Firefox"),
+            entry("org.gnome.Calculator", "Calculator"),
+            entry("vlc", "VLC"),
+        ]);
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+            seen.push(m.results()[m.selected.expect("a selection")].title.clone());
+        }
+        assert_eq!(seen, ["Calculator", "Firefox", "VLC"]);
+    }
+
+    /// Sibling rows sharing a key make the reconciler rebuild one of them on
+    /// every update, dropping its focus.
+    #[test]
+    fn an_app_in_both_sections_gets_two_row_keys() {
+        let (mut m, _) = seeded();
+        m.recency.record("firefox");
+        let v = view(&m);
+        let key = |id: &str| by_id(&v, id).expect("a section row").key.clone();
+        let (recent, used) = (
+            key("section_recently_added_firefox"),
+            key("section_most_used_firefox"),
+        );
+        assert!(recent.is_some() && recent != used, "{recent:?} / {used:?}");
+    }
+
+    #[test]
+    fn unpinning_a_tile_removes_the_tile_and_keeps_the_pin() {
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::UnpinFromStart("firefox".into()));
+        assert!(by_id(&view(&m), "tile_firefox").is_none());
+        assert!(m.tiles.groups().is_empty(), "the emptied group goes too");
+        assert!(m.pins.is_pinned("firefox"));
+    }
+
+    #[test]
+    fn a_long_name_is_cut_with_an_ellipsis() {
+        assert_eq!(row_text("Firefox", 7), "Firefox");
+        assert_eq!(row_text("Firefox ESR", 7), "Firefo\u{2026}");
+        assert_eq!(row_text("a\nb", 7), "ab");
+        assert_eq!(row_text("日本語", 6), "日本語");
+        assert_eq!(row_text("日本語版", 6), "日本\u{2026}");
+    }
+
+    /// `xdg-open` exits with a syntax error on any option it does not know,
+    /// `--` included, so the path must be its only argument.
+    #[test]
+    fn the_opener_gets_the_path_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("icedtea-opener-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (stub, out) = (dir.join("open"), dir.join("args"));
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {0}.part && mv {0}.part {0}\n",
+                out.display()
+            ),
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        open_detached(stub.to_str().expect("utf-8"), "/home/user").expect("spawns");
+        let mut args = None;
+        for _ in 0..200 {
+            args = std::fs::read_to_string(&out).ok();
+            if args.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(args.as_deref(), Some("/home/user\n"));
     }
 }

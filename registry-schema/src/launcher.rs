@@ -117,7 +117,14 @@ fn record_to_tile_group(
 impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let (pinned, _) = reg.get(PINNED)?;
-        let (taskbar_pinned, _) = reg.get(TASKBAR_PINNED)?;
+        // A daemon still running from before this key existed has no default
+        // for it. That must not fail the whole config: a caller falling back
+        // to defaults could then save them over everything.
+        let taskbar_pinned = match reg.get(TASKBAR_PINNED) {
+            Ok((value, _)) => as_str_list(value, TASKBAR_PINNED)?,
+            Err(RegistryError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
         let (groups, _) = reg.get(TILE_GROUPS)?;
         let mut recency = HashMap::new();
         for (path, _) in reg.list(RECENCY_ROOT, false)? {
@@ -154,7 +161,7 @@ impl LauncherConfig {
                 .map(record_to_tile_group)
                 .collect::<Result<_, _>>()?,
             recency,
-            taskbar_pinned: as_str_list(taskbar_pinned, TASKBAR_PINNED)?,
+            taskbar_pinned,
         })
     }
 
@@ -200,6 +207,26 @@ mod tests {
         };
         let back = record_to_tile_group(tile_group_to_record(&group)).unwrap();
         assert_eq!(back, group);
+    }
+
+    /// A daemon from before the key existed has no default for it.
+    #[test]
+    fn a_daemon_without_the_taskbar_key_still_loads_the_rest() {
+        let old = icedtea_registry::Schema::new(
+            crate::first_party_schema()
+                .into_iter()
+                .filter(|spec| spec.path != TASKBAR_PINNED)
+                .collect(),
+        )
+        .unwrap();
+        let store = icedtea_registry::Store::in_memory(old).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert!(
+            LauncherConfig::load(&reg)
+                .unwrap()
+                .taskbar_pinned
+                .is_empty()
+        );
     }
 
     #[test]

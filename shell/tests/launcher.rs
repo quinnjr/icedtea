@@ -1312,3 +1312,116 @@ fn a_letter_jump_shows_the_row_it_selected() {
     let classes = node_by_id(&probe, "app_t0").classes();
     assert!(classes.iter().any(|c| c.as_str() == "active"));
 }
+
+/// With a list several pages long and a name far too long for a row, the
+/// tiles are still on screen, beside the first rows.
+#[test]
+fn the_tiles_stay_on_screen_beside_a_long_list() {
+    let (mut model, _) = long_all_apps_model();
+    let dir = TempDir::new("launcher-long-name");
+    for n in 0..60 {
+        std::fs::write(
+            dir.path().join(format!("app{n}.desktop")),
+            format!(
+                "[Desktop Entry]\nName=App {n} {}\nExec=true\n",
+                "with a very long name ".repeat(8)
+            ),
+        )
+        .expect("write a desktop entry");
+    }
+    model.dirs = vec![dir.path().to_path_buf()];
+    model.seed(&icedtea_registry_schema::LauncherConfig {
+        tile_groups: vec![icedtea_registry_schema::TileGroup {
+            name: "Work".to_string(),
+            ids: vec!["app1".to_string(), "app2".to_string()],
+            size: 1,
+        }],
+        ..icedtea_registry_schema::LauncherConfig::default()
+    });
+    model.open();
+    let probe = probe(Theme::Dark, model);
+    let view = border_box_of(&probe, "launcher_pinned_scroll");
+    let tiles = border_box_of(&probe, "launcher_tiles");
+    assert!(
+        tiles.y >= view.y && tiles.bottom() <= view.bottom() && tiles.right() <= view.right(),
+        "tiles {tiles:?} are outside the list's view {view:?}"
+    );
+}
+
+/// `All apps ›` keeps the focus on the header button it is reused as, so the
+/// letter jump has to work from there.
+#[test]
+fn a_letter_jumps_right_after_all_apps_is_clicked() {
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    let (mut model, _) = long_all_apps_model();
+    let _ = launcher_view::update(&mut model, LauncherMsg::BackToPinned);
+    let jumped: Rc<RefCell<Vec<char>>> = Rc::default();
+    let sink = jumped.clone();
+    let sheet = || icedtea_ui::css::cascade::CompiledSheet::compile("button { min-height: 30px; }");
+    let toggle = {
+        let (mut model, _) = long_all_apps_model();
+        let _ = launcher_view::update(&mut model, LauncherMsg::BackToPinned);
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+        let probe = App::new(model, launcher_view::update, launcher_view::view)
+            .probe(
+                LAUNCHER_SIZE,
+                sheet(),
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", vec![]),
+                clock,
+            )
+            .expect("the launcher lays out offscreen");
+        border_box_of(&probe, "launcher_all_toggle")
+    };
+    let button = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 1,
+            time_ms: 0,
+        })
+    };
+    let keysym = xkbcommon::xkb::Keysym::from(xkbcommon::xkb::keysyms::KEY_t);
+    App::new(
+        model,
+        move |m: &mut LauncherModel, msg| {
+            if let LauncherMsg::LetterJump(letter) = &msg {
+                sink.borrow_mut().push(*letter);
+            }
+            launcher_view::update(m, msg)
+        },
+        launcher_view::view,
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::new())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+    .run_offscreen(
+        LAUNCHER_SIZE,
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(InputEvent::pointer_enter(
+                f64::from(toggle.x + toggle.width / 2.0),
+                f64::from(toggle.y + toggle.height / 2.0),
+                1,
+            )),
+            button(true),
+            button(false),
+            ScriptStep::Capture,
+            ScriptStep::Event(InputEvent::Key(KeyEvent {
+                keycode: 0,
+                keysym,
+                base: keysym,
+                utf8: Some("t".to_string()),
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            })),
+        ],
+    )
+    .expect("the launcher runs offscreen");
+    assert_eq!(*jumped.borrow(), ['t']);
+}

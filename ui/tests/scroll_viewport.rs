@@ -416,3 +416,60 @@ fn a_scroller_fills_its_stack_page_whatever_order_layout_is_applied_in() {
         assert_eq!((rect.width, rect.height), (200.0, 200.0), "round {round}");
     }
 }
+
+/// The row under a still pointer goes away (a search narrowed the list); the
+/// wheel still scrolls what is there now.
+#[test]
+fn the_wheel_works_after_the_hovered_row_is_removed() {
+    let shape = |m: &Model| {
+        let first = if m.reveal == "narrowed" { 100 } else { 0 };
+        framed(
+            scrolled_window(box_(
+                Orientation::Vertical,
+                (first..first + ROWS).map(|i| button("").key(i).halign(Align::Fill)),
+            ))
+            .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let (_, seen, _) = run(
+        shape,
+        steps(vec![
+            settle(),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(100.0, 100.0, 1)),
+                ScriptStep::Message(Msg::Reveal("narrowed")),
+                wheel(30.0),
+            ],
+            settle(),
+        ]),
+    );
+    assert!(seen.contains(&Msg::Scrolled(30.0)), "{seen:?}");
+}
+
+/// Scrolling a page past a spin button moves the page, not the value.
+#[test]
+fn the_wheel_passes_an_unfocused_spin_button_by() {
+    let shape = |_: &Model| {
+        let spin = icedtea_ui::widgets::spin_button::spin_button(5.0, 0.0, 10.0)
+            .halign(Align::Fill)
+            .height_request(100)
+            .on_value_changed(|_| Msg::Clicked(999));
+        framed(
+            scrolled_window(box_(Orientation::Vertical, [spin, rows(ROWS)]))
+                .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let (_, seen, _) = run(
+        shape,
+        steps(vec![
+            settle(),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(60.0, 60.0, 1)),
+                wheel(30.0),
+            ],
+            settle(),
+        ]),
+    );
+    assert!(seen.contains(&Msg::Scrolled(30.0)), "{seen:?}");
+    assert!(!seen.contains(&Msg::Clicked(999)), "{seen:?}");
+}

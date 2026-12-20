@@ -324,6 +324,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             self.direction = 0;
         }
         if let Event::Scroll(scroll) = ev {
+            // Only while it is being edited: otherwise scrolling a page past a
+            // spin button would change its value instead.
+            if !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
+                return Vec::new();
+            }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
             let value = self.step_by(steps, false);
             cx.handled = true;

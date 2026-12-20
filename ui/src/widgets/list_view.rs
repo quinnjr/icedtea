@@ -1054,6 +1054,15 @@ pub(crate) mod tests {
             })
         }
 
+        /// The pointer moving to `y`, mid-view.
+        fn point(y: f64) -> ScriptStep<Msg> {
+            ScriptStep::Event(InputEvent::PointerMotion {
+                x: 100.0,
+                y,
+                time_ms: 0,
+            })
+        }
+
         /// A wheel scroll of `dy` px at the pointer's current position.
         fn wheel(dy: f32) -> ScriptStep<Msg> {
             ScriptStep::Event(InputEvent::Scroll(Scroll {
@@ -1160,14 +1169,7 @@ pub(crate) mod tests {
                     // (`set_prop` also honours `PropName::Selected` since
                     // the review-fix wave, but this test is about clicks).
                     //
-                    // The pointer stays here for the scrolls below, which is
-                    // what a real one would do -- `view::app`'s
-                    // `InputEvent::Scroll` arm delivers to `hovered`.
-                    ScriptStep::Event(InputEvent::PointerMotion {
-                        x: 100.0,
-                        y: ROW1_Y,
-                        time_ms: 0,
-                    }),
+                    point(ROW1_Y),
                     button(true),
                     button(false),
                     ScriptStep::Advance(Duration::from_millis(16)),
@@ -1176,7 +1178,14 @@ pub(crate) mod tests {
                     wheel(10_000.0),
                     ScriptStep::Advance(Duration::from_millis(16)),
                     ScriptStep::Capture,
+                    // The end of the list needs fewer rows than the middle,
+                    // so the centred view is shorter there and row 1's place
+                    // is outside it. The wheel goes to what is under the
+                    // pointer: move onto the view, and back for the hover.
+                    point(130.0),
                     wheel(-10_000.0),
+                    ScriptStep::Advance(Duration::from_millis(16)),
+                    point(ROW1_Y),
                     ScriptStep::Advance(Duration::from_millis(16)),
                     ScriptStep::Capture,
                 ],

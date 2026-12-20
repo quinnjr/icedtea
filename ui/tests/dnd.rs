@@ -548,3 +548,76 @@ fn a_sub_threshold_press_is_a_click_not_a_drag() {
         "a press that never crosses the threshold must click, never drag"
     );
 }
+
+/// A draggable button is mostly covered by its own label. A press there drags
+/// the button, and the release that ends the drag is not a click on it.
+#[test]
+fn a_drag_from_a_childs_label_drags_the_button_around_it() {
+    fn view(_: &()) -> View<String> {
+        box_(
+            Orientation::Vertical,
+            [
+                icedtea_ui::view::builders::button_from(icedtea_ui::view::builders::label(
+                    "a wide enough label",
+                ))
+                .key("chip")
+                .drag_source("payload")
+                .on_pointer_up_with_button(|_, _, _| "released".to_owned()),
+                widget(Kind::Entry)
+                    .key("target")
+                    .drop_accept("text/plain")
+                    .on_drop(|text: &str| format!("dropped:{text}")),
+            ],
+        )
+    }
+    let run = |steps| {
+        let log: Rc<RefCell<Vec<String>>> = Rc::default();
+        let sink = Rc::clone(&log);
+        App::new(
+            (),
+            move |(): &mut (), msg: String| {
+                sink.borrow_mut().push(msg);
+                Cmd::None
+            },
+            view,
+        )
+        .with_sheet(sheet())
+        .with_fonts(FontDatabase::probe_only())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+        .run_offscreen((200, 48), Rc::new(ManualClock::new()), steps)
+        .expect("the offscreen loop runs");
+        Rc::try_unwrap(log).map_or_else(|log| log.borrow().clone(), RefCell::into_inner)
+    };
+    let event = |event| ScriptStep::<String>::Event(event);
+    let button = |pressed| {
+        event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 2,
+            time_ms: 0,
+        })
+    };
+    let motion = |x, y| event(InputEvent::PointerMotion { x, y, time_ms: 0 });
+    let start = || event(InputEvent::pointer_enter(100.0, 12.0, 1));
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            motion(120.0, 12.0),
+            motion(100.0, 36.0),
+            button(false),
+        ]),
+        ["dropped:payload"]
+    );
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            button(false)
+        ]),
+        ["released"],
+        "without a drag it is still a click"
+    );
+}

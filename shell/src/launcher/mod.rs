@@ -346,6 +346,54 @@ impl PinStore {
     }
 }
 
+/// One app pinned to the taskbar, as the bar needs it: the bar has no desktop
+/// index of its own.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskbarPin {
+    /// The desktop file id, which is what launches it.
+    pub id: String,
+    /// The app id its windows report when that is not the desktop file id.
+    pub wm_class: Option<String>,
+}
+
+impl TaskbarPin {
+    /// Whether a window reporting `app_id` belongs to this app.
+    pub fn owns(&self, app_id: &str) -> bool {
+        self.id.eq_ignore_ascii_case(app_id)
+            || self
+                .wm_class
+                .as_deref()
+                .is_some_and(|class| class.eq_ignore_ascii_case(app_id))
+    }
+}
+
+impl From<&str> for TaskbarPin {
+    fn from(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            wm_class: None,
+        }
+    }
+}
+
+/// Pair each pinned id with its desktop file's `StartupWMClass`, reading only
+/// the pinned apps' files. An app with no file keeps its place, classless.
+pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
+    let paths = desktop_paths(dirs);
+    ids.iter()
+        .map(|id| TaskbarPin {
+            id: id.clone(),
+            wm_class: paths
+                .iter()
+                .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
+                .filter_map(|path| std::fs::read_to_string(path).ok())
+                .filter_map(|text| parse_entry_with_id(id, &text))
+                .find(|entry| entry.visible_in(SHOW_IN_ENV))
+                .and_then(|entry| entry.wm_class),
+        })
+        .collect()
+}
+
 /// Named tile groups (ordered) with ordered member ids.
 ///
 /// The group shape is `icedtea_registry_schema::TileGroup` (single owner: the config
@@ -431,6 +479,15 @@ impl TileStore {
         let insert_at = insert_at.min(self.groups[dst_group].ids.len());
         self.groups[dst_group].ids.insert(insert_at, moved);
         true
+    }
+
+    /// Remove `id`'s tile from every group holding it, pruning a group that
+    /// leaves empty.
+    pub fn remove(&mut self, id: &str) {
+        for group in &mut self.groups {
+            group.ids.retain(|assigned| assigned != id);
+        }
+        self.groups.retain(|group| !group.ids.is_empty());
     }
 
     /// The `(group index, member index)` of `id`, if assigned anywhere.
@@ -586,6 +643,7 @@ mod tests {
             nodisplay: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
+            wm_class: None,
         }
     }
 
@@ -1226,5 +1284,25 @@ mod tests {
         assert_eq!(dirs.len(), 2);
         assert!(dirs[0].ends_with(".local/share/applications"));
         assert!(dirs[1].ends_with("usr/share/applications"));
+    }
+
+    #[test]
+    fn a_taskbar_pin_owns_windows_by_id_or_startup_wm_class() {
+        let dir = tmpdir();
+        std::fs::write(
+            dir.join("code.desktop"),
+            "[Desktop Entry]\nName=Code\nExec=code\nStartupWMClass=code-url\n",
+        )
+        .unwrap();
+        let pins = resolve_taskbar_pins(
+            &["code".to_string(), "gone".to_string()],
+            std::slice::from_ref(&dir),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(pins[1], TaskbarPin::from("gone"), "an unknown pin stays");
+        for app_id in ["code", "Code", "Code-URL"] {
+            assert!(pins[0].owns(app_id), "{app_id}");
+        }
+        assert!(!pins[0].owns("codeblocks"));
     }
 }

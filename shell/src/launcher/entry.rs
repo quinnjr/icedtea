@@ -35,6 +35,9 @@ pub struct DesktopEntry {
     pub only_show_in: Vec<String>,
     /// Parsed `NotShowIn` list (`;`-separated in the file).
     pub not_show_in: Vec<String>,
+    /// `StartupWMClass`: the app id this app's windows report, when it is not
+    /// the desktop file id.
+    pub wm_class: Option<String>,
 }
 
 /// Field codes stripped for display (kept raw in [`DesktopEntry::exec`]).
@@ -218,6 +221,10 @@ pub fn parse_entry_with_id_and_locale(
         nodisplay,
         only_show_in,
         not_show_in,
+        wm_class: values
+            .get("StartupWMClass")
+            .filter(|class| !class.is_empty())
+            .cloned(),
     })
 }
 

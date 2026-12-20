@@ -318,7 +318,10 @@ fn run_ingress(mut window: Window, two_watches: bool, silent_watch: bool) {
         if batch_ready.len() == 2 {
             report(&format!("fd-pair {} {}", batch_ready[0], batch_ready[1]));
         }
-        if !batch_ready.is_empty() {
+        // Every watched fd, not just the first: the writer can be preempted
+        // between its two writes. Nothing drains the pipes, so a batch that
+        // caught only one is followed by a batch with both.
+        if batch_ready.len() == 1 + usize::from(id_b.is_some()) {
             seen_ready = true;
         }
         // Once the readiness has been observed, unwatch *without* draining the
