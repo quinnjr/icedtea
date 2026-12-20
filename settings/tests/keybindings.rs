@@ -257,6 +257,24 @@ impl Settings {
         None
     }
 
+    /// Wait for the layout the last `prefix` line led to. Only for one that
+    /// changes it: an unchanged layout is not reported again.
+    fn wait_for_layout_after(&self, prefix: &str) {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            let lines = self.lines();
+            let last = |prefix: &str| lines.iter().rposition(|l| l.starts_with(prefix));
+            if last(prefix).is_some_and(|at| last("probe root ") > Some(at)) {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!(
+            "no layout followed {prefix:?}; report:\n{}",
+            self.lines().join("\n")
+        );
+    }
+
     /// `alloc <id> x y w h` from the latest batch, if present.
     ///
     /// Reconciliation: only a **non-zero** rectangle counts. A page's
@@ -537,7 +555,9 @@ fn escape_cancels_a_capture() {
         s.lines().join("\n")
     );
 
-    // Positive control: re-arm and the very next key does bind.
+    // Positive control: re-arm and the very next key does bind. The button
+    // is narrower again, so not before it is where the report says.
+    s.wait_for_layout_after("msg CaptureCancelled");
     let armed_before = s.count_lines("msg CaptureArmed(\"close\")");
     s.click_id("kb_set_close");
     s.wait_for_line_after("msg CaptureArmed(\"close\")", armed_before)

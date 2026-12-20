@@ -1630,6 +1630,9 @@ fn open_popup<Msg: Clone + 'static>(
     rt.popups.push(surface);
 }
 
+/// The longest input that arrived together puts off a paint.
+const CATCH_UP: Duration = Duration::from_millis(100);
+
 /// Drop the popup `key` names, and every popup opened after it.
 ///
 /// xdg-shell destroys popups topmost-first, and a menu chain dismissed at
@@ -2868,6 +2871,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut first_iteration = true;
         // Input that waits for what came before it: see below.
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
+        // When the last paint was done.
+        let mut last_paint = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
             let mut wait = frame_deadline(
@@ -3089,8 +3094,30 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 )?;
             }
 
-            // Painting can wait until the input has been caught up with.
-            if !backlog.is_empty() {
+            for popup in &mut rt.popups {
+                let Some(size) = window.popup_size(popup.key) else {
+                    continue;
+                };
+                popup.size = size;
+                restyle_and_layout(
+                    &popup.root,
+                    &mut popup.instances,
+                    &sheet,
+                    &rt.env,
+                    &mut fonts,
+                    &mut icons,
+                    &clock,
+                    &popup.containers,
+                    &mut popup.styles,
+                    &mut popup.anims,
+                    &mut popup.layout,
+                    size,
+                )?;
+            }
+
+            // Painting can wait until the input has been caught up with, but
+            // not for long: a held key may never let that happen.
+            if !backlog.is_empty() && clock.now().saturating_sub(last_paint) < CATCH_UP {
                 continue;
             }
 
@@ -3137,26 +3164,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // (contract §10 P6-D39's second limit, closed by P7).
             for index in 0..rt.popups.len() {
                 let key = rt.popups[index].key;
-                let Some((pw, ph)) = window.popup_size(key) else {
+                if window.popup_size(key).is_none() {
                     continue;
-                };
-                {
-                    let popup = &mut rt.popups[index];
-                    popup.size = (pw, ph);
-                    restyle_and_layout(
-                        &popup.root,
-                        &mut popup.instances,
-                        &sheet,
-                        &rt.env,
-                        &mut fonts,
-                        &mut icons,
-                        &clock,
-                        &popup.containers,
-                        &mut popup.styles,
-                        &mut popup.anims,
-                        &mut popup.layout,
-                        (pw, ph),
-                    )?;
                 }
                 let images = &mut rt.images;
                 let env = &rt.env;
@@ -3191,6 +3200,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     );
                 })?;
             }
+
+            last_paint = clock.now();
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
