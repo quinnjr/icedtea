@@ -4644,6 +4644,14 @@ impl LayerPanelClient {
         self.conn.flush().expect("flush");
     }
 
+    /// Let the surface have the keyboard, if the compositor sees fit.
+    pub fn set_takes_keyboard_on_demand(&mut self) {
+        let mode = zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand;
+        self.layer_surface.set_keyboard_interactivity(mode);
+        self.surface.commit();
+        self.conn.flush().expect("flush");
+    }
+
     /// Whether this panel's popup has the keyboard.
     pub fn popup_has_keyboard(&self) -> bool {
         let popup = self.popup.as_ref().map(|popup| &popup.surface);

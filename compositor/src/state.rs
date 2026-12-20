@@ -2497,11 +2497,17 @@ impl State {
     ///
     /// An open menu would keep it, so that closes, as for a click elsewhere,
     /// and its parent does not get the focus back. One of the surface's own
-    /// stays, and hands the keyboard on when it closes.
+    /// stays, as does any if the surface only takes keys on demand, and hands
+    /// the keyboard on when it closes.
     fn focus_new_layer(&mut self, id: wlr::LayerSurfaceId) -> Option<bool> {
         let menus = self.popups.values().filter(|entry| entry.grabbing);
         let mut roots: HashSet<PopupRoot> = menus.map(|entry| entry.root).collect();
-        let own = roots.remove(&PopupRoot::Layer(id));
+        let mut stays = roots.remove(&PopupRoot::Layer(id));
+        let rt = self.wayland.runtime();
+        if !rt.is_none_or(|rt| rt.layer_surface_wants_keyboard_now(id)) {
+            stays |= !roots.is_empty();
+            roots.clear();
+        }
         for root in &roots {
             for popup in self.popup_chain(*root) {
                 self.popups_dismissed += self.wayland.dismiss_popup(popup);
@@ -2510,7 +2516,7 @@ impl State {
                 self.focus_before_popup = None;
             }
         }
-        if own && self.runtime_has_explicit_grab() {
+        if stays && self.runtime_has_explicit_grab() {
             self.seat_sync_owed = true;
             return Some(true);
         }
@@ -5971,10 +5977,9 @@ impl State {
                 PopupRoot::Layer(_) => None,
             }));
         }
-        let (px, py) = (x as i32, y as i32);
-        let mut menus = self.override_redirect.values();
+        let menu = rt.xwayland_surface_at(x, y);
         let above = rt.layer_surface_at(x, y).is_some()
-            || menus.any(|menu| Self::rect_contains_saturating(menu.geometry, px, py));
+            || menu.is_some_and(|sid| self.override_redirect.contains_key(&sid));
         above.then_some(None)
     }
 

@@ -76,7 +76,9 @@ fn x11_test_guard() -> MutexGuard<'static, ()> {
 
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
-use icedtea_harness::{Compositor, DataControlClient, VirtualPointerClient, advertised_globals};
+use icedtea_harness::{
+    Compositor, DataControlClient, TestClient, VirtualPointerClient, advertised_globals,
+};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -1040,6 +1042,87 @@ fn override_redirect_popup_is_an_unmanaged_placed_focused_pop_up() {
     conn.destroy_window(managed)
         .expect("destroy managed window");
     conn.flush().expect("flush destroy");
+}
+
+/// A click in an X11 menu is not one on the window behind it, unless the X11
+/// window lets clicks through.
+#[test]
+fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
+    const BTN_LEFT: u32 = 0x110;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the OR click test cannot run");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let mut behind = TestClient::map_toplevel(&comp.socket, "behind.app", "behind");
+    behind.request_maximize(true);
+    assert!(behind.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w > 1000)));
+    let front = TestClient::map_toplevel(&comp.socket, "front.app", "front");
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let menu = map_override_redirect_x11(&conn, screen, 1000, 400, 160, 90);
+    assert!(poll_or(&comp, Duration::from_secs(15), |ps| ps.len() == 1).is_some());
+
+    let at = (1040, 440);
+    let windows = comp.snapshot().windows;
+    let hit = windows.iter().filter(|w| w.geometry.contains(at.0, at.1));
+    let hit: Vec<&str> = hit.map(|w| w.app_id.as_str()).collect();
+    assert_eq!(hit, ["behind.app"], "the menu is not over that window only");
+    let (width, height) = comp.output_size();
+    let mut click = || {
+        vp.motion_absolute(
+            f64::from(at.0),
+            f64::from(at.1),
+            width as u32,
+            height as u32,
+        );
+        vp.frame();
+        vp.button(BTN_LEFT, true);
+        vp.frame();
+        vp.button(BTN_LEFT, false);
+        vp.frame();
+        vp.pump();
+    };
+    let focused = || {
+        let windows = comp.snapshot().windows;
+        let focused = windows.into_iter().find(|w| w.focused);
+        focused.map(|w| w.app_id)
+    };
+    // It can be hit from its first buffer on.
+    std::thread::sleep(Duration::from_millis(500));
+    click();
+    assert_eq!(focused().as_deref(), Some("front.app"));
+
+    // An empty input shape.
+    x11rb::protocol::shape::ConnectionExt::shape_rectangles(
+        &conn,
+        x11rb::protocol::shape::SO::SET,
+        x11rb::protocol::shape::SK::INPUT,
+        x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+        menu,
+        0,
+        0,
+        &[],
+    )
+    .expect("set an input shape");
+    conn.flush().expect("flush shape");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while focused().as_deref() != Some("behind.app") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the window under a click-through one cannot be focused"
+        );
+        click();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    front.detach();
+    behind.detach();
 }
 
 /// M3 — window-type placement. A managed transient dialog (`WM_TRANSIENT_FOR` a

@@ -1429,8 +1429,8 @@ fn a_touch_drag_transfers_between_two_clients() {
 ///
 /// wlroots 0.20's actual behavior for an invalid `start_drag` serial,
 /// determined empirically (a probe build logged the post-request
-/// roundtrip's `Result` and `Connection::protocol_error()`): it silently
-/// no-ops rather than raising a client protocol error. The roundtrip
+/// roundtrip's `Result` and `Connection::protocol_error()`): it does not
+/// raise a client protocol error, and `wlr` cancels the source. The roundtrip
 /// inside [`TestClient::start_drag_text`] returns `Ok`, `protocol_error()`
 /// stays `None`, and A's connection survives -- so A is detached
 /// normally at the end of this test, same as the positive test. Either
@@ -1513,6 +1513,10 @@ fn a_drag_with_an_invalid_grab_serial_is_refused() {
     // u32::MAX, but this keeps the bogus value unconditionally overflow-safe.
     let bogus_serial = real_serial.wrapping_add(BOGUS_SERIAL_OFFSET);
     a.start_drag_text("text/plain;charset=utf-8", b"dragged", bogus_serial);
+    assert!(
+        a.wait_until(|c| c.source_cancels() == 1),
+        "A was not told that there is no drag"
+    );
 
     // B maps after the (refused) drag attempt -- same ordering as the
     // positive test, so B is exactly as reachable as it would be had the

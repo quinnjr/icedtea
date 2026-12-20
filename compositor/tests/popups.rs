@@ -1712,6 +1712,28 @@ fn a_popup_opened_while_locked_is_closed() {
     a.detach();
 }
 
+/// Not even without any input, as when a fingerprint unlocks.
+#[test]
+fn a_popup_opened_while_locked_does_not_keep_the_keyboard_after() {
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut thief = TestClient::map_toplevel(&comp.socket, "thief.app", "thief");
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session never locked");
+    assert!(a.wait_until(|c| !c.toplevel_has_keyboard()));
+
+    thief.open_popup(menu(1));
+    locker.unlock();
+    assert!(
+        a.wait_until(TestClient::toplevel_has_keyboard),
+        "the window did not get the keyboard back after the lock"
+    );
+    thief.detach();
+    a.detach();
+}
+
 /// A game that had the pointer locked has it again after the session was,
 /// without a click.
 #[test]
@@ -1788,6 +1810,11 @@ fn locking_cancels_drags_and_touches() {
         "the source takes the drag to be going on"
     );
     assert!(touched.wait_until(|c| c.touch_cancels() == 1));
+    source.start_drag_text("text/plain", b"late", serial);
+    assert!(
+        source.wait_until(|c| c.source_cancels() == 2),
+        "the source of a drag that came too late waits for its end"
+    );
     let moves = touched.touch_motions().len();
     comp.inject_touch_motion(at.0 + 9.0, at.1 + 9.0, 1, 10);
     touched.pump();
@@ -1819,6 +1846,36 @@ fn closing_a_window_under_its_menu_hands_the_keyboard_on() {
         "the keyboard went with the window"
     );
     b.detach();
+}
+
+/// A notification that can take keys does not close the menu that is open.
+#[test]
+fn a_layer_that_takes_keys_on_demand_waits_for_the_menu_to_close() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut note = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let content = content_rect_of(&comp, "a.app");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let serial = mint_pointer_serial(&comp, &mut vp, &mut a, inside);
+    a.open_popup(menu(serial));
+    assert!(a.wait_until(|c| c.popup_has_keyboard(0)));
+
+    note.set_takes_keyboard_on_demand();
+    note.pump();
+    let brief = Duration::from_millis(200);
+    assert!(
+        !a.wait_until_timeout(brief, |c| c.popup_done()),
+        "the menu was closed"
+    );
+    assert!(a.popup_has_keyboard(0));
+    a.destroy_popup();
+    assert!(note.wait_until(|p| p.panel_has_keyboard()));
+    a.detach();
 }
 
 /// A panel that asks for the keyboard as it opens its menu keeps the menu, and
