@@ -273,6 +273,9 @@ pub enum PropName {
     /// `Prop::Str`: the id of the descendant a `ScrolledWindow` should bring
     /// into view. Acts once per change, so the user can scroll away again.
     ScrollTo,
+    /// `Prop::Str`: what a `ScrolledWindow` is showing. A change scrolls it
+    /// back to the start.
+    ScrollReset,
 }
 
 impl PropName {
@@ -495,7 +498,7 @@ impl PropName {
     #[must_use]
     pub fn all_scroll() -> &'static [PropName] {
         use PropName::*;
-        &[ScrollTo]
+        &[ScrollTo, ScrollReset]
     }
 }
 
@@ -1889,7 +1892,10 @@ mod tests {
             PropName::all_m6(),
             &[PropName::DragSource, PropName::DropAccept]
         );
-        assert_eq!(PropName::all_scroll(), &[PropName::ScrollTo]);
+        assert_eq!(
+            PropName::all_scroll(),
+            &[PropName::ScrollTo, PropName::ScrollReset]
+        );
         assert_eq!(PropName::ALL.len(), 97);
     }
 

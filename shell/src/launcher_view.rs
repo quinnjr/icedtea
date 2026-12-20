@@ -335,6 +335,9 @@ pub struct LauncherModel {
     /// Which pane the selection is in: an app can have a row in several, and
     /// this is the one the arrows move from and the list scrolls to.
     selected_pane: Section,
+    /// The icons the theme has, so a scan can drop the ones it has not.
+    /// `None`, where nothing has asked the theme, keeps every name.
+    pub icon_names: Option<std::collections::HashSet<String>>,
     open: bool,
     status: Option<String>,
     /// Logout needs a confirm press: the first `Power(Logout)` arms (with
@@ -527,6 +530,7 @@ impl LauncherModel {
             taskbar_pins: TaskbarPins::default(),
             selected: None,
             selected_pane: Section::All,
+            icon_names: None,
             open: false,
             status: None,
             logout_armed: false,
@@ -567,7 +571,14 @@ impl LauncherModel {
     pub fn open(&mut self) {
         let current = fingerprint(&self.dirs);
         if self.scanned != current {
-            let entries = DesktopIndex::scan(&self.dirs);
+            let mut entries = DesktopIndex::scan(&self.dirs);
+            if let Some(installed) = &self.icon_names {
+                // An icon the theme lacks would paint as a broken image; with
+                // none, `entry_icon` shows the app's initial instead.
+                for entry in &mut entries {
+                    entry.icon.take_if(|icon| !installed.contains(icon));
+                }
+            }
             if entries.is_empty() {
                 // Nothing parseable came back: say how many `.desktop`
                 // files the scan read, so an empty menu points at its
@@ -641,7 +652,12 @@ impl LauncherModel {
         if self.recency.is_empty() {
             return Vec::new();
         }
-        let snapshot = self.recency.snapshot();
+        // Recency outlives an uninstall; a section lists what can be launched.
+        let mut snapshot = self.recency.snapshot();
+        snapshot.retain(|id, _| self.index.find(id).is_some());
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
         let mut recent: Vec<(String, u64)> = snapshot
             .iter()
             .map(|(id, (_, seen))| (id.clone(), *seen))
@@ -1000,6 +1016,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         m.logout_armed = false;
     }
     match msg {
+        // The search box reports an edit twice, at once and debounced. The
+        // echo must not undo what was done in between: a selection, or a
+        // switch to the A–Z list.
+        LauncherMsg::SearchChanged(query) if query == m.query => Cmd::None,
         LauncherMsg::SearchChanged(query) => {
             // Spec §2: `Results` is entered whenever the query is non-empty
             // and left when it clears, so the `All apps ›` toggle (Pinned
@@ -1673,7 +1693,12 @@ fn pinned_content(
     let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
     content_column(
         header,
-        scrolling(list, "launcher_pinned_scroll", selected_node_id(m, results)),
+        scrolling(
+            m,
+            list,
+            "launcher_pinned_scroll",
+            selected_node_id(m, results),
+        ),
     )
     .id("launcher_pinned")
 }
@@ -1712,11 +1737,20 @@ fn result_node_id(kind: ProviderKind, id: &str) -> String {
 ///
 /// The lists are usually several pages long, so a selection that moved
 /// off-screen would look like nothing had happened.
-fn scrolling(list: View<LauncherMsg>, id: &str, selected: Option<String>) -> View<LauncherMsg> {
+///
+/// The views take turns in one scroller, so each names its content: a new
+/// view or query starts at the top.
+fn scrolling(
+    m: &LauncherModel,
+    list: View<LauncherMsg>,
+    id: &str,
+    selected: Option<String>,
+) -> View<LauncherMsg> {
     let scroller = scrolled_window(list)
         .id(id)
         .hscrollbar_policy(Policy::Never)
         .vscrollbar_policy(Policy::Automatic)
+        .scroll_reset(&format!("{:?}:{}", m.mode(), m.query))
         .halign(Align::Fill)
         .vexpand(true);
     match selected {
@@ -1759,6 +1793,7 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     content_column(
         header,
         scrolling(
+            m,
             list,
             "launcher_allapps_scroll",
             selected_node_id(m, &results),
@@ -2506,6 +2541,7 @@ fn run_surface(
         }
     };
     model.seed(&launcher_config);
+    model.icon_names = Some(icedtea_ui::icons::IconTheme::from_env().installed_names());
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
@@ -5148,5 +5184,54 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).expect("cleanup");
         assert_eq!(args.as_deref(), Some("/home/user\n"));
+    }
+
+    /// The debounced copy of an edit arrives up to 150 ms after it.
+    #[test]
+    fn a_repeated_search_text_changes_nothing() {
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
+        assert_eq!(m.selected, Some(0));
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        assert_eq!(m.mode(), Mode::AllApps);
+    }
+
+    #[test]
+    fn sections_list_only_installed_apps() {
+        let (mut m, _) = seeded();
+        m.recency.record("music");
+        for n in 0..SECTION_CAP {
+            m.recency.record(&format!("uninstalled{n}"));
+        }
+        for section in m.sections() {
+            assert_eq!(section.ids, ["music"], "{}", section.title);
+        }
+        m.index = DesktopIndex::from_entries(Vec::new());
+        assert!(m.sections().is_empty(), "no bare headers");
+    }
+
+    #[test]
+    fn an_icon_the_theme_lacks_becomes_a_letter() {
+        let dir = std::env::temp_dir().join(format!("icedtea-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for id in ["here", "gone"] {
+            std::fs::write(
+                dir.join(format!("{id}.desktop")),
+                format!("[Desktop Entry]\nName={id}\nExec=true\nIcon={id}\n"),
+            )
+            .expect("fixture");
+        }
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.dirs = vec![dir.clone()];
+        m.icon_names = Some(["here".to_string()].into());
+        m.open();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let v = view(&m);
+        assert!(by_id(&v, "app_here_image").is_some());
+        assert!(by_id(&v, "app_gone_glyph").is_some());
     }
 }

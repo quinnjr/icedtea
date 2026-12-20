@@ -415,4 +415,18 @@ mod tests {
             let _ = lookup_uncached(&theme, "document-open", size, scale, true);
         }
     }
+
+    /// The listing agrees with the search, themed icons and pixmaps alike,
+    /// except that it does not pass a miss off as `image-missing`.
+    #[test]
+    fn installed_names_are_the_ones_a_search_finds() {
+        let mut theme = IconTheme::with_name_roots_and_pixmaps("hicolor", roots(), pixmaps());
+        let names = theme.installed_names();
+        assert!(names.len() > 1, "{names:?}");
+        for name in &names {
+            let found = theme.lookup(name, 16, 1, false).expect("an installed icon");
+            assert_eq!(found.path.file_stem().unwrap().to_str().unwrap(), name);
+        }
+        assert!(!names.contains("no-such-icon"));
+    }
 }

@@ -789,6 +789,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             | PropName::PropagateNaturalHeight => {
                 self.set_content_bound(name, value);
             }
+            PropName::ScrollReset => {
+                self.offset = (0.0, 0.0);
+                self.kinetic.cancel();
+                self.kinetic_active = false;
+                self.dirty = true;
+            }
             PropName::ScrollTo => {
                 self.reveal = match value {
                     Prop::Str(id) => Some(std::rc::Rc::from(&**id)),

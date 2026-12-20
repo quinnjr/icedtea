@@ -473,3 +473,29 @@ fn the_wheel_passes_an_unfocused_spin_button_by() {
     assert!(seen.contains(&Msg::Scrolled(30.0)), "{seen:?}");
     assert!(!seen.contains(&Msg::Clicked(999)), "{seen:?}");
 }
+
+/// New content in a scroller starts at its top, not where the old one was.
+#[test]
+fn different_content_starts_at_the_top() {
+    let shape = |m: &Model| {
+        framed(
+            scrolled_window(rows(ROWS))
+                .scroll_reset(m.reveal)
+                .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let (_, _, report) = run(
+        shape,
+        steps(vec![
+            settle(),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(100.0, 100.0, 1)),
+                wheel(90.0),
+            ],
+            settle(),
+            vec![ScriptStep::Message(Msg::Reveal("other"))],
+            settle(),
+        ]),
+    );
+    assert_eq!(alloc(&report, "row0").1, HEADER);
+}

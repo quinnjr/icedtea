@@ -377,19 +377,25 @@ impl From<&str> for TaskbarPin {
 }
 
 /// Pair each pinned id with its desktop file's `StartupWMClass`, reading only
-/// the pinned apps' files. An app with no file keeps its place, classless.
+/// the pinned apps' files.
+///
+/// A pin whose app is gone is left out: its button could not launch anything,
+/// and the menu to unpin it is on a row Start no longer lists. The saved list
+/// keeps it, so the pin is back when the app is.
 pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
     let paths = desktop_paths(dirs);
     ids.iter()
-        .map(|id| TaskbarPin {
-            id: id.clone(),
-            wm_class: paths
+        .filter_map(|id| {
+            let entry = paths
                 .iter()
                 .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
                 .filter_map(|path| std::fs::read_to_string(path).ok())
                 .filter_map(|text| parse_entry_with_id(id, &text))
-                .find(|entry| entry.visible_in(SHOW_IN_ENV))
-                .and_then(|entry| entry.wm_class),
+                .find(|entry| entry.visible_in(SHOW_IN_ENV))?;
+            Some(TaskbarPin {
+                id: id.clone(),
+                wm_class: entry.wm_class,
+            })
         })
         .collect()
 }
@@ -1299,7 +1305,7 @@ mod tests {
             std::slice::from_ref(&dir),
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(pins[1], TaskbarPin::from("gone"), "an unknown pin stays");
+        assert_eq!(pins.len(), 1, "an uninstalled app has no button");
         for app_id in ["code", "Code", "Code-URL"] {
             assert!(pins[0].owns(app_id), "{app_id}");
         }
