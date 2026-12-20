@@ -176,6 +176,19 @@ fn fire_pointer_handlers<Msg: Clone + 'static>(
         .collect()
 }
 
+/// The focus half of [`fire_pointer_handlers`]: `on_focus_in`/`on_focus_out`,
+/// on the node the focus moved to or from and on every container around it.
+fn fire_focus_handlers<Msg: Clone + 'static>(
+    event: &Event,
+    handlers: &Handlers<Msg>,
+) -> Option<Msg> {
+    match event {
+        Event::FocusIn { .. } => handlers.fire_unit(EventKind::FocusIn),
+        Event::FocusOut => handlers.fire_unit(EventKind::FocusOut),
+        _ => None,
+    }
+}
+
 /// The point `event` carries, in the node's own border-box space, if it
 /// carries one at all.
 fn event_local(event: &Event) -> Option<(f32, f32)> {
@@ -300,6 +313,10 @@ fn deliver_reporting<Msg: Clone + 'static>(
             // ends the dispatch and there is no bubble to fire on.
             if phase == Phase::Target || phase == Phase::Bubble {
                 out.extend(fire_pointer_handlers(event, &*handlers));
+                // Here for the same reason: hearing that the focus moved in or
+                // out of a subtree must not depend on which controllers pass
+                // it on.
+                out.extend(fire_focus_handlers(event, &*handlers));
             }
             // M6: a `DragStart` means the completing release is a drop/cancel,
             // never a click, so the pressed node clears its own press latch

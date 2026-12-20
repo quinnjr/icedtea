@@ -815,16 +815,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             // ancestor that did, and the innermost opt-in node consumes it so
             // exactly one target highlights and exactly one source observes
             // each drag.
-            Event::FocusIn { .. } => cx
-                .handlers
-                .fire_unit(EventKind::FocusIn)
-                .into_iter()
-                .collect(),
-            Event::FocusOut => cx
-                .handlers
-                .fire_unit(EventKind::FocusOut)
-                .into_iter()
-                .collect(),
             Event::Key(key) if key.pressed => cx
                 .handlers
                 .fire_key(EventKind::KeyPressed, key)

@@ -312,26 +312,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             self.set_expanded(false);
             return Vec::new();
         }
-        // Same widget-level focus forwarding `MenuButtonC` does: taking a
-        // controller of one's own must not silently drop `on_focus_in` /
-        // `on_focus_out`, which `GenericC` fires for every fallback kind.
-        match ev {
-            Event::FocusIn { .. } => {
-                return cx
-                    .handlers
-                    .fire_unit(EventKind::FocusIn)
-                    .into_iter()
-                    .collect();
-            }
-            Event::FocusOut => {
-                return cx
-                    .handlers
-                    .fire_unit(EventKind::FocusOut)
-                    .into_iter()
-                    .collect();
-            }
-            _ => {}
-        }
         // A row click selects and closes. Every row folds the event into its
         // own retained `PointerState` (hover and `:active` track the pointer
         // even for the rows the gesture does not complete on), and the first
