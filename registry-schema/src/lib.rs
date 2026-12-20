@@ -170,26 +170,41 @@ impl Config {
     /// leaves no stale row — the registry equivalent of the old `save` wiping
     /// its keybindings table.
     pub fn save(&self, reg: &Registry) -> Result<(), String> {
-        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
         reg.reset(displays::ROOT).map_err(|e| e.to_string())?;
         reg.reset(launcher::RECENCY_ROOT)
             .map_err(|e| e.to_string())?;
-        let mut entries = self.appearance.entries();
+        let mut entries = self.launcher.entries();
+        entries.extend(self.displays.iter().flat_map(|d| d.entries()));
+        self.write_user_settings(reg, entries)
+    }
+
+    /// Persist the sections a user edits as settings, and neither read nor
+    /// touch the two other processes own: the compositor's displays and the
+    /// shell's launcher (the settings app's scoped write).
+    pub fn save_user_settings(&self, reg: &Registry) -> Result<(), String> {
+        self.write_user_settings(reg, Vec::new())
+    }
+
+    /// Write the settings sections, and `entries` in the same batch.
+    fn write_user_settings(
+        &self,
+        reg: &Registry,
+        mut entries: Vec<(String, Value)>,
+    ) -> Result<(), String> {
+        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
+        entries.extend(self.appearance.entries());
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
         entries.push((
             workspaces::NAMES.to_string(),
             Value::StrList(self.workspace_names.clone()),
         ));
-        entries.extend(self.launcher.entries());
-        entries.extend(self.displays.iter().flat_map(|d| d.entries()));
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        if !entries.is_empty() {
-            reg.set_many(&entries).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        reg.set_many(&entries)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Persist only the displays section (the compositor's scoped write).
@@ -346,6 +361,41 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
         Value::Uint(n) => Ok(Some(n)),
         other => Err(wrong(path, "uint or null", other)),
     }
+}
+
+/// Every row directly under a dynamic `root`, as `(name, parsed)`.
+///
+/// Nothing type-checks these rows on the way in, so one that does not parse is
+/// skipped and logged: it must not take the whole config down with it. Only
+/// failing to read the registry at all is an error.
+pub(crate) fn rows<T>(
+    reg: &Registry,
+    root: &str,
+    parse: impl Fn(&str, BTreeMap<String, Value>, &str) -> Result<T, RegistryError>,
+) -> Result<Vec<(String, T)>, RegistryError> {
+    let mut out = Vec::new();
+    for (path, _) in reg.list(root, false)? {
+        let Some(name) = path
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let (value, _) = reg.get(&path)?;
+        let parsed = match value {
+            Value::Record(row) => parse(name, row, &path),
+            other => Err(RegistryError::TypeMismatch {
+                path: path.clone(),
+                expected: icedtea_registry::Tag::Record,
+                got: other.tag(),
+            }),
+        };
+        match parsed {
+            Ok(parsed) => out.push((name.to_string(), parsed)),
+            Err(err) => tracing::warn!(%path, %err, "skipping an unreadable registry row"),
+        }
+    }
+    Ok(out)
 }
 
 fn wrong(path: &str, expected: &str, got: Value) -> RegistryError {

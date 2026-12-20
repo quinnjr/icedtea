@@ -89,6 +89,14 @@ fn daemon_captures_a_copy_and_repastes_it() {
         w.write_all(&[1]).unwrap();
     }
 
+    // Both of `app`'s sources are replaced by then: "first" by "second", and
+    // "second" by the daemon. A reader any earlier could be offered "second",
+    // which `app` is no longer dispatching to serve.
+    assert!(
+        app.wait_until(|c| c.source_cancels() == 2),
+        "the daemon never took the selection"
+    );
+
     // A data-control reader now sees the re-pasted bytes (served by the daemon).
     let mut reader = DataControlClient::spawn(&comp.socket);
     assert!(

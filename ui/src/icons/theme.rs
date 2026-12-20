@@ -327,6 +327,39 @@ impl IconTheme {
         found
     }
 
+    /// The name of every icon this theme chain has and can draw, which
+    /// leaves out the ones that are only an `.xpm`.
+    ///
+    /// For a caller with many names and its own answer to a missing one:
+    /// [`lookup`](Self::lookup) never says that it fell back to
+    /// `image-missing`, and probes every directory to find out. This lists
+    /// each directory once.
+    #[must_use]
+    pub fn installed_names(&self) -> std::collections::HashSet<String> {
+        let themed = self.chain.iter().flat_map(|theme| {
+            let dirs = self.index(theme).map_or(&[][..], |index| &index.dirs);
+            dirs.iter().flat_map(move |dir| {
+                self.roots
+                    .iter()
+                    .map(move |root| root.join(&**theme).join(&*dir.path))
+            })
+        });
+        themed
+            .chain(self.pixmaps.iter().cloned())
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|file| {
+                let path = file.path();
+                let format = IconFormat::from_extension(path.extension()?.to_str()?)?;
+                if format == IconFormat::Xpm {
+                    return None;
+                }
+                Some(path.file_stem()?.to_str()?.to_owned())
+            })
+            .collect()
+    }
+
     /// Empty every memo table.
     ///
     /// The chain and the parsed indexes are *not* caches: they are the

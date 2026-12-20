@@ -183,7 +183,7 @@ impl ScrollbarC {
     }
 
     /// The value a pointer at `local` (trough space) selects.
-    fn value_for(&self, local: (f32, f32), trough: Rect, grab: f32) -> f64 {
+    pub(crate) fn value_for(&self, local: (f32, f32), trough: Rect, grab: f32) -> f64 {
         let (pos, span) = match self.orientation {
             Orientation::Horizontal => (local.0 - grab, trough.width),
             Orientation::Vertical => (local.1 - grab, trough.height),
@@ -344,6 +344,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
         true
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // The trough is a subnode this controller appends itself, so
         // `local_rect(cx.tree, cx.node, &self.trough)` is `None` on every
@@ -365,7 +369,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
 
         let mut emitted = None;
         match &local_ev {
-            Event::PointerDown { local, .. } => {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
                 let slider = self.slider_rect(
                     Rect::new(0.0, 0.0, trough.width, trough.height),
                     self.orientation,
@@ -399,7 +405,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
                     cx.handled = true;
                 }
             }
-            Event::PointerUp { .. } => {
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => {
                 self.drag = None;
                 self.fine_tune = false;
                 self.apply(cx.node);

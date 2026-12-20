@@ -142,22 +142,10 @@ impl DisplayConfig {
     }
 
     pub fn load_all(reg: &Registry) -> Result<Vec<DisplayConfig>, RegistryError> {
-        let mut out = Vec::new();
-        for (path, _) in reg.list(ROOT, false)? {
-            let Some(name) = path.strip_prefix(&format!("{ROOT}/")) else {
-                continue;
-            };
-            let (value, _) = reg.get(&path)?;
-            let Value::Record(row) = value else {
-                return Err(RegistryError::TypeMismatch {
-                    path: path.clone(),
-                    expected: Tag::Record,
-                    got: value.tag(),
-                });
-            };
-            out.push(DisplayConfig::from_record(name, row)?);
-        }
-        Ok(out)
+        let rows = crate::rows(reg, ROOT, |name, row, _| {
+            DisplayConfig::from_record(name, row)
+        })?;
+        Ok(rows.into_iter().map(|(_, display)| display).collect())
     }
 
     /// Persist the whole display set, replacing the subtree so a removed output

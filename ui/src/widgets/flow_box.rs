@@ -289,6 +289,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
         self.selection.retain_below(self.children.len());
     }
 
+    fn is_dragging(&self) -> bool {
+        self.rubberband_enabled && self.press_origin.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
@@ -319,6 +323,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                     }
                     cx.handled = true;
                 }
+            }
+            Event::PointerCancel => {
+                if let Some((_, band)) = self.rubberband.take() {
+                    band.detach();
+                }
+                self.press_origin = None;
+                self.press_hit = None;
             }
             Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {

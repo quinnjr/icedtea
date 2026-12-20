@@ -511,7 +511,7 @@ fn resize_edges_from_wlr(edges: wlr::Edges) -> input::ResizeEdges {
 /// `wlr::KeyEvent` cannot be constructed outside a live seat.
 ///
 /// `logo` is the Super / Windows key, which is what this project's `SUPER`
-/// binding token means (`config/src/defaults.rs`).
+/// binding token means (`registry-schema/src/lib.rs`).
 pub fn to_model_modifiers(logo: bool, ctrl: bool, alt: bool, shift: bool) -> input::Modifiers {
     let mut out = input::Modifiers::empty();
     if logo {
@@ -9775,7 +9775,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut contents = None;
         while std::time::Instant::now() < deadline {
-            if let Ok(s) = std::fs::read_to_string(&out_path) {
+            // The shell creates the file before the probe writes to it.
+            if let Ok(s) = std::fs::read_to_string(&out_path)
+                && s.lines().count() >= 2
+            {
                 contents = Some(s);
                 break;
             }
@@ -10086,7 +10089,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         let id = state.window_manager.add_window("app", "t", 1, DEFAULT_GEO);
-        // Default config binds SUPER+q to "close" (see config/src/defaults.rs).
+        // Default config binds SUPER+q to "close" (see registry-schema/src/lib.rs).
         state
             .handle_key(input::Modifiers::SUPER, input::key_name_to_keysym("KEY_q"))
             .unwrap();
@@ -10382,7 +10385,7 @@ mod tests {
     fn workspace_out_of_range_fails_instead_of_reporting_success() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        // Default config has 4 workspaces (config/src/defaults.rs); 99 is
+        // Default config has 4 workspaces (registry-schema/src/lib.rs); 99 is
         // well out of range.
         assert_eq!(state.apply_action("workspace:99"), None);
         assert_eq!(state.window_manager.active_workspace(), 0);

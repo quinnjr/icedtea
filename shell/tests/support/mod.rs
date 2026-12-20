@@ -29,11 +29,34 @@ use icedtea_ui::gallery::Theme;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
 
-/// How long any wait in this module gives the compositor and the panel.
+/// How long any wait in this module gives the compositor and the panel, in
+/// seconds.
 ///
 /// A generous complexity bound, never a timing pin: the panel has to connect,
 /// take a configure, lay out and paint before its first report exists.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// `ICEDTEA_HARNESS_TIMEOUT_SECS` overrides the 30s default — the same knob
+/// `harness/src/lib.rs` reads, for the same reason: a saturated host (several
+/// test binaries built and run at once) can miss a budget that normally holds
+/// by milliseconds.
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// The override knob's parsed value, or [`DEFAULT_TIMEOUT_SECS`].
+fn harness_timeout_secs() -> u64 {
+    use std::sync::OnceLock;
+    static ONCE: OnceLock<u64> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+    })
+}
+
+/// The default wait for "the compositor did a thing".
+fn timeout() -> Duration {
+    Duration::from_secs(harness_timeout_secs())
+}
+
 const POLL: Duration = Duration::from_millis(50);
 
 /// A recording `CompositorCommands`, shared with the panel's thread.
@@ -261,7 +284,7 @@ impl Panel {
         });
 
         let tx = handshake_rx
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(timeout())
             .expect("the panel never opened its window");
         let screencopy = ScreencopyClient::spawn(&socket);
         let pointer = VirtualPointerClient::spawn(&socket);
@@ -376,7 +399,7 @@ impl Panel {
     ///
     /// # Panics
     ///
-    /// If the popover exposes no such point within [`TIMEOUT`].
+    /// If the popover exposes no such point within [`timeout()`].
     #[must_use]
     pub fn popup_point(&self, label: &str) -> (i32, i32) {
         let line = self.wait_for(&format!("popup {label} "));
@@ -399,10 +422,10 @@ impl Panel {
     ///
     /// # Panics
     ///
-    /// If no such line appears within [`TIMEOUT`]; the message lists what the
+    /// If no such line appears within [`timeout()`]; the message lists what the
     /// report does hold, which is what makes a renamed id a readable failure.
     pub fn wait_for(&self, prefix: &str) -> String {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout();
         while Instant::now() < deadline {
             if let Some(line) = self
                 .report()
@@ -415,7 +438,8 @@ impl Panel {
             std::thread::sleep(POLL);
         }
         panic!(
-            "no report line starting with {prefix:?} within {TIMEOUT:?}; report holds {:?}",
+            "no report line starting with {prefix:?} within {:?}; report holds {:?}",
+            timeout(),
             self.report()
         );
     }
@@ -424,9 +448,9 @@ impl Panel {
     ///
     /// # Panics
     ///
-    /// If it does not within [`TIMEOUT`].
+    /// If it does not within [`timeout()`].
     pub fn wait_until(&self, want: impl Fn(&[String]) -> bool, what: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout();
         while Instant::now() < deadline {
             if want(&self.report()) {
                 return;
@@ -434,34 +458,38 @@ impl Panel {
             std::thread::sleep(POLL);
         }
         panic!(
-            "{what} did not happen within {TIMEOUT:?}; report holds {:?}",
+            "{what} did not happen within {:?}; report holds {:?}",
+            timeout(),
             self.report()
         );
     }
 
     /// Poll `current()` until `want` accepts it, panicking with the last
-    /// observed state if [`TIMEOUT`] elapses first.
+    /// observed state if [`timeout()`] elapses first.
     ///
     /// The shared body behind [`Panel::wait_for_calls`] and
     /// [`Panel::wait_for_clip_calls`], which differ only in the state they read.
     ///
     /// # Panics
     ///
-    /// If `want` never accepts within [`TIMEOUT`].
+    /// If `want` never accepts within [`timeout()`].
     fn wait_for_state<T: std::fmt::Debug>(
         &self,
         current: impl Fn() -> T,
         want: impl Fn(&T) -> bool,
         what: &str,
     ) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout();
         loop {
             let state = current();
             if want(&state) {
                 return;
             }
             if Instant::now() >= deadline {
-                panic!("{what} did not happen within {TIMEOUT:?}; state was {state:?}");
+                panic!(
+                    "{what} did not happen within {:?}; state was {state:?}",
+                    timeout()
+                );
             }
             std::thread::sleep(POLL);
         }
@@ -471,7 +499,7 @@ impl Panel {
     ///
     /// # Panics
     ///
-    /// If it does not within [`TIMEOUT`].
+    /// If it does not within [`timeout()`].
     pub fn wait_for_calls(&self, want: impl Fn(&[(String, u32)]) -> bool, what: &str) {
         self.wait_for_state(|| self.wm_calls(), |c| want(c.as_slice()), what);
     }
@@ -502,7 +530,7 @@ impl Panel {
     /// each attempt: layout shifts and focus-assignment races both miss
     /// silently through `click_button`, so a single drive is flaky under
     /// load. Bounded at three attempts (~30s worst case, matching the old
-    /// `TIMEOUT` budget); panics only when all attempts miss.
+    /// `timeout` budget); panics only when all attempts miss.
     ///
     /// # Panics
     ///
@@ -524,11 +552,33 @@ impl Panel {
         panic!("{what} within 3 click attempts");
     }
 
+    /// Click the clipboard button until its popover shows `row`, for the same
+    /// reason as [`click_until_calls`](Self::click_until_calls).
+    ///
+    /// # Panics
+    ///
+    /// If no attempt opens it within budget.
+    pub fn open_clipboard(&mut self, row: &str) {
+        let prefix = format!("popup {row} ");
+        for _ in 0..3 {
+            let (x, y) = self.point("clip");
+            self.click(x, y);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if self.popup_report().iter().any(|l| l.starts_with(&prefix)) {
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        panic!("the popover did not show {row} within 3 click attempts");
+    }
+
     /// The `ClipCommands` counterpart.
     ///
     /// # Panics
     ///
-    /// If it does not within [`TIMEOUT`].
+    /// If it does not within [`timeout()`].
     pub fn wait_for_clip_calls(&self, want: impl Fn(&[(String, u64, bool)]) -> bool, what: &str) {
         self.wait_for_state(|| self.clip_calls(), |c| want(c.as_slice()), what);
     }
@@ -698,9 +748,9 @@ impl Panel {
     /// # Panics
     ///
     /// If the output never holds [`STABLE_STREAK`] identical captures in a
-    /// row within [`TIMEOUT`].
+    /// row within [`timeout()`].
     pub fn capture_settled(&mut self) -> CapturedFrame {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout();
         let mut previous = self.capture();
         let mut streak = 1u32;
         while Instant::now() < deadline {
@@ -716,7 +766,7 @@ impl Panel {
             }
             previous = next;
         }
-        panic!("the output never settled within {TIMEOUT:?}");
+        panic!("the output never settled within {:?}", timeout());
     }
 
     #[must_use]

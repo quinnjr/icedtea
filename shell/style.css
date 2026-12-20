@@ -67,7 +67,7 @@
 /* contrast: unverified — rest gates assert layout only */
 /* B1 Task 5: the launcher menu. A floating `Layer::Top` surface with no
    exclusive zone (`launcher_view::spec`), so unlike `#bar` it needs no
-   width floor and no zero-padding discipline: its 400x500 committed size
+   width floor and no zero-padding discipline: its 640x600 committed size
    (`LAUNCHER_SIZE`) is all its own. Colours follow the bar's own dark
    chrome; the per-theme Adwaita stack underneath still owns every widget's
    own paint (buttons, entries, `.suggested-action`'s accent). */
@@ -77,8 +77,48 @@
     padding: 8px;
 }
 
-#launcher_search {
+#launcher_top {
     margin-bottom: 8px;
+}
+
+#launcher_pinned_header,
+#launcher_allapps_header {
+    margin-bottom: 6px;
+}
+
+#launcher_section_Recently\ added,
+#launcher_section_Most\ used {
+    color: #9a9aa2;
+    margin-top: 6px;
+}
+
+#launcher_user {
+    margin-left: 8px;
+    padding: 4px 8px;
+    color: #b8b8be;
+}
+
+/* Spec §1: the user chip's initial is a fixed-size circular badge, not a
+   bare label. `min-width`/`min-height` keep it square (so the 50% radius is
+   a circle) around the single glyph. */
+#launcher_user .user-initial {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 50%;
+    background-color: #3a3a44;
+    color: #e6e6e6;
+    padding: 0;
+}
+
+#launcher_rail {
+    padding-right: 8px;
+    margin-right: 8px;
+}
+
+/* The rail's entries (Files / Settings): the `.rail` class `rail_action`
+   sets, kept tight so the icon column reads as a column. */
+#launcher_rail .rail {
+    padding: 4px 6px;
 }
 
 #launcher_power {
@@ -90,10 +130,43 @@
     margin: 0 2px;
 }
 
+/* B1 Task 5: row/tile buttons carry their content as view children
+   (`button_from` + `entry_icon`), not `Label`/`Icon` props, so `ButtonC`
+   adds neither `.text-button` nor `.image-button`. The Adwaita content
+   rules that a plain labelled button gets — `button.text-button`'s 16px
+   inset and `button.text-button.image-button label`'s 8px icon/label gap —
+   therefore stop matching. This scoped rule restores both; the class is set
+   by `launcher_view::row_button`, so removing it silently drops the row
+   back to `button { padding: 4px 9px }` and abuts the icon to the name. */
+#launcher button.launcher-entry {
+    padding-left: 16px;
+    padding-right: 16px;
+}
+
+#launcher button.launcher-entry label:last-child {
+    padding: 0 8px;
+}
+
 /* The keyboard selection: the same `active` vocabulary `#workspaces
    button.active` uses for the same "this is the one" meaning. Tiles are
    plain buttons too (carrying DnD), so this rule covers them and the tiles
    pane needs no bespoke class. */
 #launcher button.active {
     font-weight: bold;
+    background-color: #3a5a8a;
+    background-image: none;
+}
+
+/* B1 Task 6: the right-click context menu, a popup surface
+   (`launcher_view::context_menu_view`). It paints its own dark column over
+   whatever it covers, matching the launcher chrome above. */
+#launcher_menu {
+    background-color: rgba(28, 28, 34, 0.98);
+    color: #e6e6e6;
+    padding: 4px;
+}
+
+#launcher_menu button {
+    padding: 4px 12px;
+    margin: 1px 0;
 }

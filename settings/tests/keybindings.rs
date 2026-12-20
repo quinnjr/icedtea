@@ -257,6 +257,24 @@ impl Settings {
         None
     }
 
+    /// Wait for the layout the last `prefix` line led to. Only for one that
+    /// changes it: an unchanged layout is not reported again.
+    fn wait_for_layout_after(&self, prefix: &str) {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            let lines = self.lines();
+            let last = |prefix: &str| lines.iter().rposition(|l| l.starts_with(prefix));
+            if last(prefix).is_some_and(|at| last("probe root ") > Some(at)) {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!(
+            "no layout followed {prefix:?}; report:\n{}",
+            self.lines().join("\n")
+        );
+    }
+
     /// `alloc <id> x y w h` from the latest batch, if present.
     ///
     /// Reconciliation: only a **non-zero** rectangle counts. A page's
@@ -283,12 +301,9 @@ impl Settings {
     /// return it.
     ///
     /// This alone is enough for a container used only as a readiness signal
-    /// (`#nav`, `#keybindings_list`) -- their own box can legitimately be
-    /// wider or taller than the window's content area (a `scrolled_window`
-    /// reports its full, unclipped content size; `#nav`'s own linked-button
-    /// row measures itself a little wider than the window here). A rect
-    /// meant to be **clicked** needs the stronger check in
-    /// [`Settings::wait_for_click_target`].
+    /// (`#nav`, `#keybindings_list`): `#nav` scrolls inside the window and is
+    /// wider than it. A rect meant to be **clicked** needs the stronger check
+    /// in [`Settings::wait_for_click_target`].
     fn wait_for_alloc(&self, id: &str) -> (i32, i32, i32, i32) {
         let started = Instant::now();
         while started.elapsed() < REPORT_TIMEOUT {
@@ -540,7 +555,9 @@ fn escape_cancels_a_capture() {
         s.lines().join("\n")
     );
 
-    // Positive control: re-arm and the very next key does bind.
+    // Positive control: re-arm and the very next key does bind. The button
+    // is narrower again, so not before it is where the report says.
+    s.wait_for_layout_after("msg CaptureCancelled");
     let armed_before = s.count_lines("msg CaptureArmed(\"close\")");
     s.click_id("kb_set_close");
     s.wait_for_line_after("msg CaptureArmed(\"close\")", armed_before)
@@ -781,21 +798,8 @@ fn rest_state_gate(
     // the switcher's own transition frame.
     std::thread::sleep(Duration::from_millis(300));
 
-    // Reconciliation: the brief derives `(win_w, win_h)` from `#root`'s own
-    // allocation, but this layout engine's `ScrolledWindow` reports its full,
-    // unclipped content size as its natural height (documented on
-    // `Settings::wait_for_alloc` above: "a `scrolled_window` reports its
-    // full, unclipped content size"), and a plain `Box` above it has no
-    // ceiling of its own -- only a `MinWidth`/`MinHeight` floor
-    // (`ui/src/view/render.rs`'s `write_styles`, depth 0) -- so `#root`
-    // balloons to its content's natural size on a page taller than the
-    // window (confirmed empirically: `#root` reported `(0, 0, 670, 787)`
-    // against a real `640x372` client area on the Keybindings page). Using
-    // that inflated box as the clipping bound let rows genuinely below the
-    // window through the filter instead of excluding them. `content_size`
-    // -- the window's real client-area size from the compositor's own
-    // geometry -- is the correct bound: it is what `wait_for_click_target`
-    // already trusts for the same "is this actually on screen" question.
+    // The window's real client area, from the compositor's own geometry: what
+    // `wait_for_click_target` trusts for the same "is this on screen" question.
     let (win_w, win_h) = s.content_size;
     let frame = s.capture();
     // The page background: two pixels in from the client area's top-left
@@ -821,22 +825,9 @@ fn rest_state_gate(
             continue;
         }
         let (x, y, w, h) = (nums[0], nums[1], nums[2], nums[3]);
-        // Skip what the ScrolledWindow legitimately clips away.
-        //
-        // Reconciliation: the page's own `ScrolledWindow` container (id
-        // suffix `_list`) is a documented exception to the brief's full-rect
-        // containment test (`Settings::wait_for_alloc`'s own doc: "a
-        // `scrolled_window` reports its full, unclipped content size") --
-        // `#keybindings_list` legitimately reports a box taller than the
-        // window on this 19-row page, even though its top-left corner, and
-        // the rows actually on screen inside it, paint normally. Requiring
-        // full containment for that one id would make `#keybindings_list`
-        // -- a required id -- impossible to ever check on this page.
-        // Ordinary rows still need the full-rect test: a row whose *origin*
-        // is on screen but whose bottom is not is exactly what the
-        // ScrolledWindow legitimately clips away.
-        let is_list_container = id.ends_with("_list");
-        if x < 0 || y < 0 || (!is_list_container && (x + w > win_w || y + h > win_h)) {
+        // Skip rows the ScrolledWindow legitimately clips away. Every other
+        // rectangle, the scroller's own included, fits the window.
+        if x < 0 || y < 0 || x + w > win_w || y + h > win_h {
             continue;
         }
         let (sx, sy) = s.to_screen(x, y);

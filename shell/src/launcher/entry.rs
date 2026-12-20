@@ -1,16 +1,18 @@
 //! `.desktop` entry model and file parser.
 //!
-//! Pure parsing with no I/O and no Wayland imports: every malformed input
+//! Parsing does no I/O and needs no Wayland: every malformed input
 //! yields `None` (total parse, never panics).
 //!
 //! Accepted keys inside the `[Desktop Entry]` group: `Name`, `Name[xx]`
 //! (an exact `$LANG`/`$LANGUAGE` match wins, else the first variant, else
 //! plain `Name`), `Exec`, `Icon`,
-//! `Categories`, `Keywords`, `NoDisplay`, `OnlyShowIn`, `NotShowIn`.
+//! `Categories`, `Keywords`, `NoDisplay`, `OnlyShowIn`, `NotShowIn`,
+//! `StartupWMClass`, `Terminal`, `TryExec`.
 //! Everything else (including `Type`) is ignored leniently: an entry with a
 //! non-empty `Name` and `Exec` parses regardless of `Type`.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 /// A single launchable application parsed from a `.desktop` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,16 @@ pub struct DesktopEntry {
     pub only_show_in: Vec<String>,
     /// Parsed `NotShowIn` list (`;`-separated in the file).
     pub not_show_in: Vec<String>,
+    /// `StartupWMClass`: the app id this app's windows report, when it is not
+    /// the desktop file id.
+    pub wm_class: Option<String>,
+    /// Parsed `Terminal` value.
+    pub terminal: bool,
+    /// `TryExec`: the program that must be installed for this entry to work.
+    pub try_exec: Option<String>,
+    /// Whether the file is a symlink; the text cannot say, so whoever reads
+    /// the file sets it.
+    pub symlink: bool,
 }
 
 /// Field codes stripped for display (kept raw in [`DesktopEntry::exec`]).
@@ -107,6 +119,47 @@ impl DesktopEntry {
         }
         true
     }
+
+    /// Whether the compositor would launch this entry. It refuses more than
+    /// [`visible_in`](Self::visible_in) hides: programs that need a terminal
+    /// or are not installed, symlinked files, and ids that are not plain file
+    /// names. Looks for `TryExec` on disk, so ask when it matters, not for
+    /// every row.
+    // SYNC: mirrors `parse_desktop_exec` and `lookup_app_exec` in
+    // compositor/src/state.rs; the launcher_parity test is the sync gate.
+    pub fn launchable(&self) -> bool {
+        let plain_id = !self.id.is_empty()
+            && self.id.len() <= 255
+            && self.id != "."
+            && self.id != ".."
+            && self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        plain_id
+            && !self.terminal
+            && !self.symlink
+            && self.try_exec.as_deref().is_none_or(try_exec_resolves)
+    }
+}
+
+/// Whether a `TryExec` value names an executable: at that path when it has a
+/// `/`, else on `PATH`. An empty value constrains nothing.
+fn try_exec_resolves(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.is_empty() {
+        return true;
+    }
+    if program.contains('/') {
+        return executable(Path::new(program));
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| executable(&dir.join(program)))
+    })
 }
 
 /// Parse one `.desktop` file's text. Returns `None` when there is no
@@ -218,6 +271,15 @@ pub fn parse_entry_with_id_and_locale(
         nodisplay,
         only_show_in,
         not_show_in,
+        wm_class: values
+            .get("StartupWMClass")
+            .filter(|class| !class.is_empty())
+            .cloned(),
+        terminal: values
+            .get("Terminal")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        try_exec: values.get("TryExec").cloned(),
+        symlink: false,
     })
 }
 

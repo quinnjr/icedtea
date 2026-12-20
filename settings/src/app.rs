@@ -8,10 +8,11 @@ use std::rc::Rc;
 
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::builders::{
-    StackExt, StackPagesExt, box_, button, label, stack, stack_page, stack_switcher,
+    ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window, stack,
+    stack_page, stack_switcher,
 };
 use icedtea_ui::view::{Cmd, View};
-use icedtea_ui::widgets::types::Orientation;
+use icedtea_ui::widgets::types::{Orientation, Policy};
 
 use crate::compositor_reload::ReloadOutcome;
 use crate::pages;
@@ -749,21 +750,33 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     box_(
         Orientation::Vertical,
         [
-            nav(m),
+            // The switcher is wider than a default-sized window. Scrolling it
+            // keeps that width its own: otherwise every page is laid out as
+            // wide as the switcher, with its right edge off the surface.
+            // The bar gets its own space: over the tabs it would take clicks
+            // on their lower edge.
+            scrolled_window(nav(m))
+                .vscrollbar_policy(Policy::Never)
+                .overlay_scrolling(false)
+                .halign(Align::Fill),
             stack([
-                stack_page("appearance", "Appearance", pages::appearance::view(m)),
-                stack_page("behavior", "Behavior", pages::behavior::view(m)),
-                stack_page("workspaces", "Workspaces", pages::workspaces::view(m)),
+                page("appearance", "Appearance", pages::appearance::view(m)),
+                page("behavior", "Behavior", pages::behavior::view(m)),
+                page("workspaces", "Workspaces", pages::workspaces::view(m)),
+                // Scrolls itself, and its rows use the full width.
                 stack_page("keybindings", "Keybindings", pages::keybindings::view(m)),
-                stack_page("displays", "Displays", pages::displays::view(m)),
+                page("displays", "Displays", pages::displays::view(m)),
             ])
             .visible_child(m.page.name())
             .id("pages")
+            .halign(Align::Fill)
             .vexpand(true),
             footer(m),
         ],
     )
     .id("root")
+    .halign(Align::Fill)
+    .vexpand(true)
     .on_key({
         // Armed from the model each frame (deviation P3-D1): an unarmed
         // handler must decline, or `GenericC::on_event` sets `cx.handled`
@@ -772,6 +785,20 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         let armed = m.capturing.is_some();
         move |ev| pages::keybindings::capture_key(armed, ev)
     })
+}
+
+/// One stack page over a body that sizes itself: scrollable, because the
+/// window may be shorter than the body and the footer below must stay put.
+/// A body must not `vexpand`: a scroller has no spare height to hand out, and
+/// an expanding child asks for none of its own.
+fn page(name: &str, title: &str, body: View<Msg>) -> View<Msg> {
+    stack_page(
+        name,
+        title,
+        scrolled_window(body.halign(Align::Center).valign(Align::Center))
+            .halign(Align::Fill)
+            .vexpand(true),
+    )
 }
 
 /// The page switcher. `Stack` + `StackSwitcher`, not `StackSidebar` (spec D7:
@@ -790,14 +817,10 @@ fn nav(m: &SettingsModel) -> View<Msg> {
 /// Status line plus Revert and Apply. Every value here is computed from the
 /// model — there is no dirty flag and no `Rc<dyn Fn()>` to call.
 ///
-/// The action cluster leads and the status label takes the remaining width.
-/// The settings window is narrower than the nav switcher's min-content (the
-/// surface is 640px, the switcher needs ~670), so a trailing cluster sits
-/// partly off the surface and its hit target moves with the status text: a
-/// click read from a just-changed frame landed on Revert instead of Apply.
-/// Leading the cluster pins the buttons at a fixed, fully-visible position
-/// whatever the status says, and `hexpand` on the status keeps its text from
-/// shifting them.
+/// The action cluster leads and the status label takes the remaining width, so
+/// the buttons keep a fixed position whatever the status says: a trailing
+/// cluster's hit target moved with the text, and a click read from a
+/// just-changed frame landed on Revert instead of Apply.
 fn footer(m: &SettingsModel) -> View<Msg> {
     let dirty = m.is_dirty();
     box_(
@@ -1338,6 +1361,28 @@ pub(crate) mod tests {
                 std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
             )
             .expect("the settings tree lays out")
+    }
+
+    /// The switcher is wider than the window, so it has a scrollbar, which
+    /// must not cover the tabs: it would take the clicks meant for them.
+    #[test]
+    fn the_switchers_scrollbar_is_below_the_tabs() {
+        let (m, _dir, _workers) = model();
+        let probe = probe_of(m);
+        let nav = probe
+            .root()
+            .descendants()
+            .find(|node| node.id().is_some_and(|id| id.as_str() == "nav"))
+            .expect("the switcher");
+        let scroller = nav.parent().expect("its scroller");
+        let bar = scroller
+            .children()
+            .into_iter()
+            .find(|node| &*node.name() == "scrollbar")
+            .expect("a scrollbar");
+        let rect = |node| probe.allocation(node).expect("laid out").border_box;
+        let (nav, bar) = (rect(&nav), rect(&bar));
+        assert!(bar.height > 0.0 && bar.y >= nav.bottom(), "{bar:?} {nav:?}");
     }
 
     /// The frame every page hangs off. Mutation check: drop `footer(m)` from

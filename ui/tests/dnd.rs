@@ -548,3 +548,270 @@ fn a_sub_threshold_press_is_a_click_not_a_drag() {
         "a press that never crosses the threshold must click, never drag"
     );
 }
+
+/// A draggable button is mostly covered by its own label. A press there drags
+/// the button, and the release that ends the drag is not a click on it.
+#[test]
+fn a_drag_from_a_childs_label_drags_the_button_around_it() {
+    fn view(_: &()) -> View<String> {
+        box_(
+            Orientation::Vertical,
+            [
+                icedtea_ui::view::builders::button_from(icedtea_ui::view::builders::label(
+                    "a wide enough label",
+                ))
+                .key("chip")
+                .drag_source("payload")
+                .on_pointer_up_with_button(|_, _, _| "released".to_owned()),
+                widget(Kind::Entry)
+                    .key("target")
+                    .drop_accept("text/plain")
+                    .on_drop(|text: &str| format!("dropped:{text}")),
+            ],
+        )
+    }
+    let run = |steps| {
+        let log: Rc<RefCell<Vec<String>>> = Rc::default();
+        let sink = Rc::clone(&log);
+        App::new(
+            (),
+            move |(): &mut (), msg: String| {
+                sink.borrow_mut().push(msg);
+                Cmd::None
+            },
+            view,
+        )
+        .with_sheet(sheet())
+        .with_fonts(FontDatabase::probe_only())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+        .run_offscreen((200, 48), Rc::new(ManualClock::new()), steps)
+        .expect("the offscreen loop runs");
+        Rc::try_unwrap(log).map_or_else(|log| log.borrow().clone(), RefCell::into_inner)
+    };
+    let event = |event| ScriptStep::<String>::Event(event);
+    let button = |pressed| {
+        event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 2,
+            time_ms: 0,
+        })
+    };
+    let motion = |x, y| event(InputEvent::PointerMotion { x, y, time_ms: 0 });
+    let start = || event(InputEvent::pointer_enter(100.0, 12.0, 1));
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            motion(120.0, 12.0),
+            motion(100.0, 36.0),
+            button(false),
+        ]),
+        ["dropped:payload"]
+    );
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            button(false)
+        ]),
+        ["released"],
+        "without a drag it is still a click"
+    );
+    assert_eq!(
+        run(vec![
+            ScriptStep::Capture,
+            start(),
+            button(true),
+            motion(120.0, 12.0),
+            event(InputEvent::Key(Headless::key("Escape"))),
+            button(false),
+            button(true),
+            button(false),
+        ]),
+        ["released"],
+        "only the click after a cancelled drag is one"
+    );
+}
+
+/// Run `steps` with `child` filling a draggable row, against a sheet that
+/// paints whatever is held red. Also says which captured frames show red.
+fn in_a_draggable_row(
+    child: fn() -> View<String>,
+    steps: Vec<ScriptStep<String>>,
+) -> (Vec<String>, Vec<bool>) {
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = Rc::clone(&log);
+    let frames = App::new(
+        (),
+        move |(): &mut (), msg: String| {
+            sink.borrow_mut().push(msg);
+            Cmd::None
+        },
+        move |(): &()| {
+            widget(Kind::ListBoxRow)
+                .child(child().hexpand(true).vexpand(true).key("child"))
+                .drag_source("payload")
+                .on_drag_start("drag".to_owned())
+        },
+    )
+    .with_sheet(CompiledSheet::compile(
+        "* { min-width: 20px; min-height: 20px; } spinbutton { min-width: 200px; } *:active { background-color: #ff0000; }",
+    ))
+    .with_fonts(FontDatabase::probe_only())
+    .with_icons(IconTheme::with_name_and_roots("hicolor", Vec::new()))
+    .run_offscreen((200, 48), Rc::new(ManualClock::new()), steps)
+    .expect("the offscreen loop runs");
+    let red = (0..frames.len())
+        .map(|frame| {
+            (0..200).any(|x| {
+                (0..48).any(|y| {
+                    frames
+                        .pixel(frame, x, y)
+                        .is_some_and(|p| p.0 > 200 && p.1 < 50)
+                })
+            })
+        })
+        .collect();
+    (log.borrow().clone(), red)
+}
+
+fn step(pressed: bool) -> ScriptStep<String> {
+    ScriptStep::Event(InputEvent::PointerButton {
+        button: BTN_LEFT,
+        pressed,
+        serial: 2,
+        time_ms: 0,
+    })
+}
+
+fn to(x: f64, y: f64) -> ScriptStep<String> {
+    ScriptStep::Event(InputEvent::PointerMotion { x, y, time_ms: 0 })
+}
+
+fn at(x: f64, y: f64) -> ScriptStep<String> {
+    ScriptStep::Event(InputEvent::pointer_enter(x, y, 1))
+}
+
+/// The release that ends a drag never reaches the widget the press was on, so
+/// the drag itself has to end that press.
+#[test]
+fn a_widget_dragged_by_the_row_around_it_does_not_stay_pressed() {
+    use icedtea_ui::widgets::{check_button, link_button, toggle_button};
+    type Child = fn() -> View<String>;
+    let children: [(&str, Child); 3] = [
+        ("check", || check_button::check_button("a label")),
+        ("toggle", || toggle_button::toggle_button("a label")),
+        ("link", || {
+            link_button::link_button("about:blank", "a label")
+        }),
+    ];
+    for (name, child) in children {
+        let (log, red) = in_a_draggable_row(
+            child,
+            vec![
+                ScriptStep::Capture,
+                at(100.0, 24.0),
+                step(true),
+                ScriptStep::Capture,
+                to(130.0, 24.0),
+                step(false),
+                to(100.0, 24.0),
+                ScriptStep::Capture,
+            ],
+        );
+        assert_eq!(log, ["drag"], "{name}");
+        assert_eq!(red, [false, true, false], "{name}");
+    }
+}
+
+/// Holding a stepper repeats it; dragging the row away ends that.
+#[test]
+fn a_spin_button_dragged_by_the_row_around_it_stops_counting() {
+    use std::time::Duration;
+    let (log, _) = in_a_draggable_row(
+        || {
+            icedtea_ui::widgets::spin_button::spin_button(0.0, 0.0, 100.0)
+                .on_value_changed(|value| format!("{value}"))
+        },
+        vec![
+            ScriptStep::Capture,
+            at(195.0, 24.0),
+            step(true),
+            to(150.0, 24.0),
+            step(false),
+            ScriptStep::Advance(Duration::from_secs(1)),
+            ScriptStep::Advance(Duration::from_secs(1)),
+        ],
+    );
+    assert_eq!(log.len(), 2, "one step, then the drag: {log:?}");
+    assert_eq!(log[1], "drag");
+}
+
+/// A slider inside a draggable row is moved by its own drag, and let go of.
+#[test]
+fn a_slider_keeps_its_drag_from_the_row_around_it() {
+    let (log, _) = in_a_draggable_row(
+        || {
+            icedtea_ui::widgets::scale::scale(0.0, 100.0)
+                .on_value_changed(|value| format!("{value:.0}"))
+        },
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            step(true),
+            to(130.0, 24.0),
+            to(160.0, 24.0),
+            step(false),
+            to(20.0, 24.0),
+        ],
+    );
+    assert_eq!(log.len(), 3, "a press and two moves: {log:?}");
+    assert!(!log.contains(&"drag".to_owned()), "{log:?}");
+}
+
+/// A slider follows the left button: another one pressed and let go of in the
+/// meantime does not end the drag, nor start one.
+#[test]
+fn another_button_does_not_take_part_in_a_slider_drag() {
+    const BTN_RIGHT: u32 = 0x111;
+    let right = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_RIGHT,
+            pressed,
+            serial: 3,
+            time_ms: 0,
+        })
+    };
+    let slider: fn() -> View<String> = || {
+        icedtea_ui::widgets::scale::scale(0.0, 100.0)
+            .on_value_changed(|value| format!("{value:.0}"))
+    };
+    let (log, _) = in_a_draggable_row(
+        slider,
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            step(true),
+            right(true),
+            right(false),
+            to(130.0, 24.0),
+            step(false),
+        ],
+    );
+    assert_eq!(log.len(), 2, "the press and the move: {log:?}");
+    assert!(!log.contains(&"drag".to_owned()), "{log:?}");
+    let (log, _) = in_a_draggable_row(
+        slider,
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            right(true),
+            to(130.0, 24.0),
+            right(false),
+        ],
+    );
+    assert!(log.is_empty(), "{log:?}");
+}

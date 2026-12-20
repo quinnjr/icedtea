@@ -423,7 +423,8 @@ impl NodePainter for NoContent {
 /// tree into surface space, exactly as `Button::render` does.
 ///
 /// Returns the number of nodes painted; a node with no allocation (never laid
-/// out, or below [`MAX_TREE_DEPTH`]) is skipped along with its subtree.
+/// out, or below [`MAX_TREE_DEPTH`]) is skipped along with its subtree, and so
+/// is one a scroll viewport leaves wholly out of sight.
 #[allow(
     clippy::too_many_arguments,
     reason = "one recursive walker threading the whole per-frame paint context"
@@ -452,9 +453,14 @@ pub fn paint_tree(
         painter,
         &mut painted,
         0,
+        None,
     );
     painted
 }
+
+/// How far outside its border box a node may paint (shadow, outline, focus
+/// ring) and still count as out of sight, px.
+const CULL_MARGIN: f32 = 48.0;
 
 #[allow(
     clippy::too_many_arguments,
@@ -472,6 +478,10 @@ fn paint_one(
     painter: &mut dyn NodePainter,
     painted: &mut usize,
     depth: usize,
+    // The enclosing scroll viewport, in surface space. A long list is mostly
+    // outside it, and painting a row only to clip it all away costs the same
+    // as showing it.
+    visible: Option<crate::layout::Rect>,
 ) {
     if depth > MAX_TREE_DEPTH {
         return;
@@ -504,6 +514,14 @@ fn paint_one(
         border: alloc.border,
         padding: alloc.padding,
     };
+    if visible.is_some_and(|visible| {
+        !alloc
+            .border_box
+            .outset([CULL_MARGIN; 4])
+            .intersects(&visible)
+    }) {
+        return;
+    }
 
     let overrides = anims.sample(node, now);
     *painted += 1;
@@ -521,7 +539,30 @@ fn paint_one(
             // and both inside the layer `paint_node_with_children` opened, so
             // `opacity`, `transform` and `filter` reach all of it.
             painter.paint_content(node, canvas, &alloc, style, cx);
+            let viewport = tree.viewport_clip(node).map(|clip| {
+                crate::layout::Rect::new(
+                    clip.x + origin.0,
+                    clip.y + origin.1,
+                    clip.width,
+                    clip.height,
+                )
+            });
             for child in children {
+                // A scroll container's content is clipped to its viewport;
+                // its own bars and glow are painted over the top, unclipped.
+                let clip = viewport.filter(|_| !crate::layout::is_viewport_chrome(&child));
+                let visible = match (clip, visible) {
+                    (Some(clip), Some(outer)) => Some(clip.intersection(&outer)),
+                    (clip, outer) => clip.or(outer),
+                };
+                if let Some(clip) = clip {
+                    canvas.save();
+                    canvas.clip_rect(
+                        &clip.to_skia(),
+                        skia_rs_safe::canvas::ClipOp::Intersect,
+                        false,
+                    );
+                }
                 paint_one(
                     canvas,
                     &child,
@@ -534,7 +575,11 @@ fn paint_one(
                     painter,
                     painted,
                     depth + 1,
+                    visible,
                 );
+                if clip.is_some() {
+                    canvas.restore();
+                }
             }
         },
     );

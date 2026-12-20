@@ -1143,21 +1143,15 @@ mod tests {
             );
             return;
         };
-        let service_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .expect("private bus address")
-            .build()
-            .expect("service connects to the private bus");
-        let client_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .expect("private bus address")
-            .build()
-            .expect("client connects to the private bus");
-
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (_held, wake) =
             std::os::unix::net::UnixStream::pair().expect("wake pair for interface probe");
-        service_conn
-            .object_server()
-            .at(
+        // `serve_at`, not `object_server().at` afterwards: that one returns
+        // before the connection listens for calls, and a call that beats it
+        // is never answered.
+        let service_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .expect("private bus address")
+            .serve_at(
                 COMPOSITOR_PATH,
                 CompositorInterface {
                     cmd_tx,
@@ -1165,7 +1159,13 @@ mod tests {
                     reply_budget: SESSION_LOCK_REPLY_BUDGET,
                 },
             )
-            .expect("register CompositorInterface at COMPOSITOR_PATH");
+            .expect("register CompositorInterface at COMPOSITOR_PATH")
+            .build()
+            .expect("service connects to the private bus");
+        let client_conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .expect("private bus address")
+            .build()
+            .expect("client connects to the private bus");
 
         // Answer each `SessionLocked` in the order the test asks; default
         // false if the test under-feeds (never hang the dispatch thread).

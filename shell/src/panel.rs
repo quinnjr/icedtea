@@ -24,6 +24,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
+use crate::launcher::TaskbarPin;
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -99,7 +100,7 @@ pub fn spec_for(position: BarPosition) -> SurfaceSpec {
 /// Left+Right+Top, `"bottom"` anchors Left+Right+Bottom. The settings UI
 /// restricts the value to that domain, but the contract type is a plain
 /// `String`: anything unrecognized warns and falls back to `"bottom"`, the
-/// config default (`config/src/defaults.rs`), so a hand-edited value can
+/// config default (`registry-schema/src/lib.rs`), so a hand-edited value can
 /// never produce an unanchored (floating) surface.
 ///
 /// Public and in the library (P5 Task 12) so the integration harness drives
@@ -208,6 +209,12 @@ pub struct PanelModel {
     /// (unit tests, the panel-only integration harness) — the bit still
     /// folds, only the surface boot is skipped.
     pub launcher_ctl: Option<std::sync::mpsc::Sender<bool>>,
+    /// App ids pinned to the taskbar (the launcher's write-back target),
+    /// rendered before live windows when they are not running. Each renders
+    /// with the app id as its label — the panel has no desktop index to resolve
+    /// a display name. Seeded from config where the panel model is built, then
+    /// updated live by `Msg::TaskbarPinsChanged`.
+    pub taskbar_pinned: Vec<TaskbarPin>,
 }
 
 impl PanelModel {
@@ -239,6 +246,7 @@ impl PanelModel {
             clock: None,
             launcher_open: false,
             launcher_ctl: None,
+            taskbar_pinned: Vec::new(),
         }
     }
 }
@@ -269,10 +277,17 @@ pub enum Msg {
     /// The Start button was clicked (B1 Task 3): `update` toggles
     /// `launcher_open`. Task 5 opens the launcher surface itself off that bit.
     StartClicked,
+    /// A pinned-but-not-running taskbar button was clicked: launch the app
+    /// through the same compositor `spawn_app` path the launcher uses.
+    PinnedAppClicked(String),
     /// The launcher surface closed itself (B1 Task 5: Escape, successful
     /// launch), reported back by the supervisor thread through
     /// the panel inbox. Clears `launcher_open` so `#start` drops `active`.
     LauncherClosed,
+    /// The launcher's taskbar pins changed during the session (a pin/unpin
+    /// from the Start menu, reported on close through the supervisor's panel
+    /// channel). Replaces the bar's pinned prefix without a restart.
+    TaskbarPinsChanged(Vec<TaskbarPin>),
     PopoverOpened(PopupKey),
     PopoverDismissed(PopupKey),
     ClipActivated(u64),
@@ -405,6 +420,22 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::LauncherClosed => {
             m.launcher_open = false;
             Cmd::None
+        }
+        Msg::TaskbarPinsChanged(pins) => {
+            m.taskbar_pinned = pins;
+            Cmd::None
+        }
+        // A pinned app with no live window launches through the same
+        // compositor path the launcher uses. The bar has no status line, so a
+        // refused spawn only warns -- the same degrade-and-log shape as the
+        // `Offline` surface.
+        Msg::PinnedAppClicked(id) => {
+            let wm = m.wm.clone();
+            Cmd::Task(Rc::new(move || {
+                if !wm.spawn_app(&id) {
+                    tracing::warn!(app_id = %id, "pinned-app launch was refused");
+                }
+            }))
         }
         Msg::ClipButtonClicked => match m.open_popover {
             Some(key) => {
@@ -658,6 +689,10 @@ pub fn next_minute_wait(second: u8) -> u64 {
 
 /// One button per window, keyed by window id.
 ///
+/// Pinned-but-not-running apps come first, one button each, so a pinned app
+/// is always reachable; a pinned app that is running is its live window, not
+/// a duplicate.
+///
 /// `hexpand` lives here, not on a wrapper: the GTK panel kept the taskbar in
 /// its own child box only so the clipboard button survived
 /// `taskbar::render`'s clear-and-rebuild. There is no rebuild to survive.
@@ -665,34 +700,52 @@ pub fn next_minute_wait(second: u8) -> u64 {
 /// `attention` surfaces the compositor's refused-activation flag
 /// (`State::request_activate`), which is the whole point of the bit.
 fn windows(m: &PanelModel) -> View<Msg> {
-    let buttons: Vec<View<Msg>> = m
-        .taskbar
-        .windows
-        .iter()
-        .map(|w| {
-            let id = w.id.0;
-            // Both sources are unbounded, attacker-controlled strings; clamp
-            // before they reach text-shaping (see `clamp_label`). The
-            // title-then-app_id fallback is unchanged.
-            let label = if w.title.is_empty() {
-                clamp_label(&w.app_id)
-            } else {
-                clamp_label(&w.title)
-            };
-            let mut view = button(&label)
-                .key(u64::from(id))
-                .id(&format!("window_{id}"))
-                .on_click(Msg::WindowClicked(id))
-                .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
-            if w.focused {
-                view = view.class("focused");
-            }
-            if w.attention {
-                view = view.class("attention");
-            }
-            view
-        })
-        .collect();
+    // The prefix is built by hand rather than iterated so a duplicate id in
+    // hand-editable config (or a stale pin list) renders one button, not two.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut buttons: Vec<View<Msg>> = Vec::new();
+    for pin in &m.taskbar_pinned {
+        let id = &pin.id;
+        let running = m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id));
+        if running || !seen.insert(id.as_str()) {
+            continue;
+        }
+        // The label is the app id itself, not a display name: the panel has no
+        // desktop index to resolve one. It is clamped like every other
+        // config/client string before text-shaping (see `clamp_label`).
+        buttons.push(
+            button(&clamp_label(id))
+                // Its own node, or a pin leaving the row mid-click hands its
+                // press to the next one.
+                .key(id.as_str())
+                .id(&format!("pinned_{id}"))
+                .class("pinned")
+                .on_click(Msg::PinnedAppClicked(id.clone())),
+        );
+    }
+    buttons.extend(m.taskbar.windows.iter().map(|w| {
+        let id = w.id.0;
+        // Both sources are unbounded, attacker-controlled strings; clamp
+        // before they reach text-shaping (see `clamp_label`). The
+        // title-then-app_id fallback is unchanged.
+        let label = if w.title.is_empty() {
+            clamp_label(&w.app_id)
+        } else {
+            clamp_label(&w.title)
+        };
+        let mut view = button(&label)
+            .key(u64::from(id))
+            .id(&format!("window_{id}"))
+            .on_click(Msg::WindowClicked(id))
+            .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
+        if w.focused {
+            view = view.class("focused");
+        }
+        if w.attention {
+            view = view.class("attention");
+        }
+        view
+    }));
     box_(Orientation::Horizontal, buttons)
         .id("windows")
         .hexpand(true)
@@ -1069,6 +1122,151 @@ mod tests {
         let clip = Rc::new(MockClip::default());
         let model = PanelModel::new(wm.clone(), clip.clone());
         (model, wm, clip)
+    }
+
+    /// Whether any node in the view tree carries `id`.
+    fn panel_has_id(view: &View<Msg>, want: &str) -> bool {
+        fn walk(v: &View<Msg>, want: &str) -> bool {
+            let here = v
+                .props
+                .get(icedtea_ui::view::PropName::Id)
+                .and_then(|prop| match prop {
+                    icedtea_ui::view::Prop::Str(s) => Some(&**s),
+                    _ => None,
+                })
+                .is_some_and(|id| id == want);
+            here || v.children.iter().any(|child| walk(child, want))
+        }
+        walk(view, want)
+    }
+
+    #[test]
+    fn a_pinned_not_running_app_appears_before_live_windows_and_a_running_one_does_not_duplicate() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec!["firefox".into()];
+        // A live window for a *different* app: the pinned entry must still be
+        // the first button in the window area.
+        m.taskbar.windows = vec![win(1, "One")];
+        let view = windows(&m);
+        let pinned = view
+            .children
+            .iter()
+            .position(|child| panel_has_id(child, "pinned_firefox"))
+            .expect("a pinned app with no live window renders one entry");
+        let live = view
+            .children
+            .iter()
+            .position(|child| panel_has_id(child, "window_1"))
+            .expect("the live window renders");
+        assert!(
+            pinned < live,
+            "the pinned entry precedes the live window (pinned {pinned}, live {live})"
+        );
+        // Running the pinned app itself: the live window is the entry; no
+        // pinned duplicate.
+        m.taskbar.windows = vec![WindowInfo {
+            id: WindowId(1),
+            app_id: "firefox".into(),
+            title: "Mozilla Firefox".into(),
+            pid: 0,
+            workspace: 0,
+            geometry: Rectangle {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            maximized: false,
+            minimized: false,
+            fullscreen: false,
+            focused: false,
+            attention: false,
+        }];
+        assert!(
+            !panel_has_id(&windows(&m), "pinned_firefox"),
+            "a running pinned app is the live window, not a duplicate"
+        );
+    }
+
+    /// A pin leaves the row when its app opens a window, perhaps mid-click.
+    #[test]
+    fn a_pinned_button_keeps_its_identity_when_another_leaves() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec!["firefox".into(), "foot".into()];
+        let key = |m: &PanelModel, id: &str| by_id(&windows(m), id).expect(id).key.clone();
+        let (firefox, foot) = (key(&m, "pinned_firefox"), key(&m, "pinned_foot"));
+        assert!(foot.is_some() && firefox != foot);
+        m.taskbar_pinned.remove(0);
+        assert_eq!(key(&m, "pinned_foot"), foot);
+    }
+
+    #[test]
+    fn clicking_a_pinned_app_launches_it_through_the_wm() {
+        let (mut m, wm, _clip) = panel();
+        m.taskbar_pinned = vec!["firefox".into()];
+        let msg = by_id(&windows(&m), "pinned_firefox")
+            .expect("the pinned button")
+            .handlers
+            .fire_unit(EventKind::Click)
+            .expect("a click handler");
+        assert!(matches!(msg, Msg::PinnedAppClicked(ref id) if id == "firefox"));
+        let cmd = update(&mut m, msg);
+        run_tasks(cmd);
+        assert_eq!(wm.spawns.borrow().as_slice(), ["firefox".to_string()]);
+    }
+
+    #[test]
+    fn taskbar_pins_changed_updates_the_model_and_the_rendered_bar() {
+        let (mut m, _wm, _clip) = panel();
+        assert!(
+            !panel_has_id(&windows(&m), "pinned_firefox"),
+            "nothing is pinned before the launcher reports any pins"
+        );
+        let cmd = update(&mut m, Msg::TaskbarPinsChanged(vec!["firefox".into()]));
+        assert!(matches!(cmd, Cmd::None), "a fold-only message: {cmd:?}");
+        assert_eq!(m.taskbar_pinned, vec!["firefox".into()]);
+        assert!(
+            panel_has_id(&windows(&m), "pinned_firefox"),
+            "the bar shows the pin reported mid-session"
+        );
+        let _ = update(&mut m, Msg::TaskbarPinsChanged(Vec::new()));
+        assert!(
+            !panel_has_id(&windows(&m), "pinned_firefox"),
+            "a cleared pin list removes the entry"
+        );
+    }
+
+    #[test]
+    fn a_pinned_label_is_clamped_like_every_other_client_string() {
+        let (mut m, _wm, _clip) = panel();
+        let long = "x".repeat(300);
+        m.taskbar_pinned = vec![long.as_str().into()];
+        let view = windows(&m);
+        let label = by_id(&view, &format!("pinned_{long}"))
+            .expect("the pinned button")
+            .props
+            .str(PropName::Label);
+        assert_eq!(
+            label.map(str::len),
+            Some(256),
+            "a hand-editable config id is clamped before text-shaping"
+        );
+    }
+
+    #[test]
+    fn a_duplicated_pinned_id_renders_one_button() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec!["firefox".into(), "firefox".into()];
+        let view = windows(&m);
+        let count = view
+            .children
+            .iter()
+            .filter(|child| panel_has_id(child, "pinned_firefox"))
+            .count();
+        assert_eq!(
+            count, 1,
+            "a duplicate id in stored config collapses to one button"
+        );
     }
 
     #[test]

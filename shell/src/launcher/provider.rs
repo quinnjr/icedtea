@@ -682,6 +682,10 @@ mod tests {
                 nodisplay: false,
                 only_show_in: Vec::new(),
                 not_show_in: Vec::new(),
+                wm_class: None,
+                terminal: false,
+                try_exec: None,
+                symlink: false,
             },
             DesktopEntry {
                 id: "firetrap".to_string(),
@@ -693,6 +697,10 @@ mod tests {
                 nodisplay: false,
                 only_show_in: Vec::new(),
                 not_show_in: Vec::new(),
+                wm_class: None,
+                terminal: false,
+                try_exec: None,
+                symlink: false,
             },
         ]);
         let mut recency = RecencyStore::default();

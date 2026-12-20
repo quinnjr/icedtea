@@ -5,13 +5,16 @@
 //! module owns the surface: [`spec()`] (corner-anchored `Layer::Top` with
 //! exclusive keyboard focus), [`LauncherModel`]/[`LauncherMsg`]/[`update`]
 //! (search → filter → Enter-to-launch, arrows across panes, Escape close,
-//! right-click pin/unpin) and [`view()`] (search box, pinned rail, All-apps
-//! list, tiles pane, power row).
+//! right-click context menus) and [`view()`] (a top strip with the search box
+//! and user chip, a left icon rail with power at its bottom, then the
+//! mode-dispatched content: the pinned grid + tiles, or the A–Z list).
 //!
 //! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`
 //! (logout takes the compositor quit path); every failure surfaces as
 //! `status`, never silently.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -19,12 +22,18 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use icedtea_ui::view::builders::{SearchEntryExt, box_, button, label, search_entry};
-use icedtea_ui::view::{Cmd, View};
-use icedtea_ui::widgets::Orientation;
-use icedtea_ui::window::keyboard::KeyEvent;
+use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::view::builders::{
+    LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
+    scrolled_window, search_entry,
+};
+use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
+use icedtea_ui::widgets::{Orientation, Policy};
+use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::{BTN_LEFT, BTN_RIGHT};
-use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec};
+use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
+use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
+use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
@@ -32,19 +41,34 @@ use crate::compositor_client::CompositorCommands;
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
-    RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    desktop_paths, power_argv, power_error_message, rank_results,
-    run_power_command as core_run_power_command,
+    RecencyStore, SHOW_IN_ENV, SearchProvider, SearchResult, SettingsProvider, TileStore,
+    default_dirs, desktop_paths, parse_entry_with_id, power_argv, power_error_message,
+    rank_results, resolve_taskbar_pins, run_power_command as core_run_power_command,
 };
 
-/// The launcher's initial surface size: a menu, not a bar — fixed, modest,
-/// content-laid-out inside it. Fixed so the layer surface never resizes
-/// under the compositor mid-session.
-pub const LAUNCHER_SIZE: (u32, u32) = (400, 500);
+/// The launcher's surface size: a Win10-Start-shaped menu. Fixed so the
+/// layer surface never resizes under the compositor mid-session.
+pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
+
+/// The context menu's surface width: a narrow column of action rows.
+pub const MENU_WIDTH: u32 = 200;
+
+/// The context menu's surface height for `rows` actions. It has to fit: a
+/// click on an empty part of the popup is a click on the menu, which then
+/// stays open.
+fn menu_height(rows: usize) -> u32 {
+    8 + 36 * u32::try_from(rows).unwrap_or(1)
+}
 
 /// One tile grid unit in px: a size-`n` tile requests `n` units of width.
-/// 96px keeps a 1x1 tile finger-sized without overflowing the 400px menu.
+/// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
 pub const TILE_PX: i32 = 96;
+
+/// Columns in a tile row: the tiles pane sits beside the pinned list at the
+/// 640px menu width and fits two [`TILE_PX`] columns (measured, ~226px of
+/// tiles column). A tile's group `size` is its column span, so a size-2 tile
+/// fills a row and two size-1 tiles share one (spec §4's row-major grid).
+pub const TILE_COLUMNS: u32 = 2;
 
 /// Ceiling for a tile group's span in [`TILE_PX`] units. `size` is
 /// config-controlled (hand-editable redb), so the width product must clamp
@@ -98,6 +122,9 @@ pub enum LauncherMsg {
     SearchChanged(String),
     /// Enter inside the search box.
     SearchActivated,
+    /// Text typed while something other than the search box had the focus. It
+    /// is a search all the same, and the box takes over from here.
+    Typed(String),
     /// Arrow keys: Up/Down move within the filtered list, Left/Right jump
     /// across panes (pinned / all-apps / tiles section starts).
     MoveUp,
@@ -124,7 +151,8 @@ pub enum LauncherMsg {
         /// The app id the tile was dropped on.
         target: String,
     },
-    /// Right-click on an app row.
+    /// The app-row context menu's `Pin to Start` / `Unpin from Start` item:
+    /// toggles the [`PinStore`] and closes the menu.
     TogglePin(String),
     /// Any other pointer button on an app row: inert by design.
     Ignore,
@@ -133,6 +161,62 @@ pub enum LauncherMsg {
     /// The power row: `icedtea-session` CLI calls per `launcher::power_argv`,
     /// logout via the compositor quit path.
     Power(PowerAction),
+    /// The rail's Files action: open the user's home directory from `$HOME`
+    /// through the injected [`LauncherModel::file_open`] seam (the same one a
+    /// file result and Open-file-location use); an unset `$HOME` or a failed
+    /// open surfaces as a status line.
+    OpenHome,
+    /// The rail's Settings action: spawn the settings app through the
+    /// existing [`LauncherModel::spawn_settings`] path a settings search
+    /// result uses.
+    OpenSettings,
+    /// The `All apps ›` control: switch the middle content to the A–Z list.
+    AllAppsToggled,
+    /// The `‹ Back` control: return to the pinned grid.
+    BackToPinned,
+    /// Open the context menu for a row or tile at the click point.
+    ContextMenuOpened {
+        /// The row or tile the menu acts on.
+        target: MenuTarget,
+        /// The click point in the clicked node's **local** border-box space
+        /// (what `on_pointer_up_with_button` reports).
+        at: (f64, f64),
+        /// The clicked node's id (`{prefix}_{id}`): `update` uses it to look
+        /// up the node's window-frame border box in
+        /// [`LauncherModel::menu_boxes`] and lift `at` into the window frame
+        /// the positioner expects.
+        node: String,
+    },
+    /// The keyboard focus moved, which takes over from the arrow keys'
+    /// selection: Enter goes to whichever of the two was set last.
+    FocusMoved,
+    /// The search box got or lost the keyboard focus.
+    SearchFocused(bool),
+    /// Dismiss the open context menu (Escape).
+    ContextMenuDismissed,
+    /// The frame hook has published the pending menu's window-frame box;
+    /// `update` folds this into `Cmd::OpenPopup`. It arrives one frame after
+    /// `ContextMenuOpened`, which cannot know the clicked node's allocation
+    /// (only the loop's `on_frame` hook can see the layout).
+    MenuAnchorReady,
+    /// Unconditionally unpin an app id from Start. The tile menu's action,
+    /// where "Unpin from Start" must not toggle (a tile need not be pinned,
+    /// so a toggle would pin it).
+    UnpinFromStart(String),
+    /// The menu popup surface opened; this is the key Escape and a menu
+    /// action must hand back to `Cmd::ClosePopup`.
+    MenuPopupOpened(PopupKey),
+    /// The compositor dismissed the menu popup (an outside click). The
+    /// surface is already gone, so this only drops the model's copy.
+    MenuPopupDismissed(PopupKey),
+    /// The menu's popup could not be opened, so there is no menu.
+    MenuPopupFailed,
+    /// Pin an app id to the taskbar.
+    PinToTaskbar(String),
+    /// Unpin an app id from the taskbar.
+    UnpinFromTaskbar(String),
+    /// Open the `.desktop`'s directory through the injected file opener.
+    OpenFileLocation(String),
     /// Escape or the Start button toggling shut. No *keyboard* focus-loss
     /// path exists under `Exclusive` on a compliant compositor; a
     /// compositor-driven unmap/kill is covered by the supervisor's
@@ -151,6 +235,83 @@ const _: fn() = || {
 /// Opens one file result; injected so tests never exec `xdg-open`.
 pub type FileOpener = Rc<dyn Fn(&str) -> std::io::Result<()>>;
 
+/// Which middle view the panel shows: the pinned grid + tiles (default),
+/// the alphabetical All-apps list, or ranked search results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Pinned,
+    AllApps,
+    Results,
+}
+
+/// How many apps a derived section lists before it stops.
+pub const SECTION_CAP: usize = 6;
+
+/// One derived section in the empty-query `Pinned` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSection {
+    /// `"Recently added"` or `"Most used"`.
+    pub title: &'static str,
+    /// Member app ids, best first.
+    pub ids: Vec<String>,
+}
+
+/// What a context menu is about: an app row or a tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuTarget {
+    /// An app row; the id is the app id.
+    App { id: String },
+    /// A tile; the id is the app id the tile renders.
+    Tile { id: String },
+}
+
+/// The open right-click menu: what it targets and where it was opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextMenu {
+    /// The row or tile the menu acts on.
+    pub target: MenuTarget,
+    /// The click point in **window-frame** space, for the popup positioner
+    /// (lifted from the handler's node-local point via the frame hook's
+    /// published border box).
+    pub anchor: (f64, f64),
+}
+
+/// The clicked node id plus the node-local click point, awaiting the
+/// window-frame border box the frame hook publishes for it.
+type MenuPending = Rc<RefCell<Option<(String, (f64, f64))>>>;
+
+/// The app ids pinned to the taskbar, in pin order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskbarPins {
+    pinned: Vec<String>,
+}
+
+impl TaskbarPins {
+    /// Pin `id` to the end when it is not already pinned.
+    pub fn pin(&mut self, id: &str) {
+        if !self.is_pinned(id) {
+            self.pinned.push(id.to_string());
+        }
+    }
+
+    /// Unpin `id`.
+    pub fn unpin(&mut self, id: &str) {
+        self.pinned.retain(|existing| existing != id);
+    }
+
+    /// Whether `id` is pinned.
+    #[must_use]
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pinned.iter().any(|existing| existing == id)
+    }
+
+    /// The pinned ids in order.
+    #[must_use]
+    pub fn ids(&self) -> &[String] {
+        &self.pinned
+    }
+}
+
 /// The launcher's model: the pure core's stores plus the view state.
 ///
 /// `wm` is `Rc`, not `Arc`: like the panel's, it never crosses a thread —
@@ -161,7 +322,45 @@ pub struct LauncherModel {
     tiles: TileStore,
     recency: RecencyStore,
     query: String,
+    /// Which middle view is showing. Never persisted.
+    mode: Mode,
+    /// The open context menu, if any. Never persisted.
+    menu: Option<ContextMenu>,
+    /// The live menu popup's key (`PopupEvent::Opened`), so an action or
+    /// Escape can close the surface. Never persisted.
+    menu_key: Option<PopupKey>,
+    /// Whether a context menu is requested or open: the frame hook's gate
+    /// (it cannot see the model, so this rides a shared cell — the panel's
+    /// `open_popover_cell` pattern). With no menu pending or open the hook
+    /// does no work at all.
+    menu_open: Rc<Cell<bool>>,
+    /// The clicked node id plus the node-local click point, awaiting the
+    /// window-frame box the frame hook publishes. Set by `ContextMenuOpened`;
+    /// consumed by `MenuAnchorReady`. Never persisted.
+    menu_pending: MenuPending,
+    /// The pending menu node's window-frame border box, published on demand
+    /// by the frame hook ([`menu_frame_hook`]) — not every frame, and never
+    /// while no menu is pending or open. `update` reads it to lift the
+    /// handler's node-local click point into the window-frame space
+    /// [`Positioner::anchor_rect`] needs. `pub` so hermetic gates can seed it
+    /// from a laid-out `Probe`.
+    pub menu_boxes: Rc<RefCell<HashMap<String, Rect>>>,
+    /// The taskbar pin list. Persisted as part of the launcher's config
+    /// section: [`LauncherModel::seed`] reads `taskbar_pinned` back and
+    /// [`LauncherModel::snapshot`] writes it out.
+    taskbar_pins: TaskbarPins,
+    /// Whether the search box has the keyboard focus, and so takes text itself.
+    search_focused: bool,
     selected: Option<usize>,
+    /// Which pane the selection is in: an app can have a row in several, and
+    /// this is the one the arrows move from and the list scrolls to.
+    selected_pane: Section,
+    /// Counts the keys that set the selection. Each scrolls to it, though it
+    /// may be the row it already was and the list scrolled away since.
+    selections: i64,
+    /// The icons the theme has, so a scan can drop the ones it has not.
+    /// `None`, where nothing has asked the theme, keeps every name.
+    pub icon_names: Option<std::collections::HashSet<String>>,
     open: bool,
     status: Option<String>,
     /// Logout needs a confirm press: the first `Power(Logout)` arms (with
@@ -286,9 +485,8 @@ fn xdg_open(path: &str) -> std::io::Result<()> {
     open_detached(xdg_open_program(), path)
 }
 
-/// Spawn `program -- path`, refusing an empty or `-`-leading path before any
-/// spawn (either would read as an option) and passing `--` as defense in
-/// depth. The child is reaped off-thread; split from [`xdg_open`] so tests
+/// Spawn `program path`, refusing an empty or `-`-leading path before any
+/// spawn (either would read as an option). No `--`: `xdg-open` rejects it. The child is reaped off-thread; split from [`xdg_open`] so tests
 /// can drive a stub program hermetically.
 fn open_detached(program: &str, path: &str) -> std::io::Result<()> {
     if path.is_empty() || path.starts_with('-') {
@@ -297,10 +495,7 @@ fn open_detached(program: &str, path: &str) -> std::io::Result<()> {
             format!("refusing to open a path that starts with '-': {path:?}"),
         ));
     }
-    let child = std::process::Command::new(program)
-        .arg("--")
-        .arg(path)
-        .spawn()?;
+    let child = std::process::Command::new(program).arg(path).spawn()?;
     let path = path.to_string();
     let _ = std::thread::Builder::new()
         .name("xdg-open-reaper".into())
@@ -349,7 +544,18 @@ impl LauncherModel {
             tiles: TileStore::default(),
             recency: RecencyStore::default(),
             query: String::new(),
+            mode: Mode::Pinned,
+            menu: None,
+            menu_key: None,
+            menu_open: Rc::new(Cell::new(false)),
+            menu_pending: Rc::new(RefCell::new(None)),
+            menu_boxes: Rc::new(RefCell::new(HashMap::new())),
+            taskbar_pins: TaskbarPins::default(),
+            search_focused: false,
             selected: None,
+            selected_pane: Section::All,
+            selections: 0,
+            icon_names: None,
             open: false,
             status: None,
             logout_armed: false,
@@ -379,6 +585,9 @@ impl LauncherModel {
                 .ingest(&group.name, &group.ids, group.size.clamp(1, MAX_TILE_SPAN));
         }
         self.recency.restore(&config.recency);
+        for id in &config.taskbar_pinned {
+            self.taskbar_pins.pin(id);
+        }
     }
 
     /// Open (or re-open) the menu: mtime-gated rescan, then a blank query,
@@ -387,7 +596,14 @@ impl LauncherModel {
     pub fn open(&mut self) {
         let current = fingerprint(&self.dirs);
         if self.scanned != current {
-            let entries = DesktopIndex::scan(&self.dirs);
+            let mut entries = DesktopIndex::scan(&self.dirs);
+            if let Some(installed) = &self.icon_names {
+                // An icon the theme lacks would paint as a broken image; with
+                // none, `entry_icon` shows the app's initial instead.
+                for entry in &mut entries {
+                    entry.icon.take_if(|icon| !installed.contains(icon));
+                }
+            }
             if entries.is_empty() {
                 // Nothing parseable came back: say how many `.desktop`
                 // files the scan read, so an empty menu points at its
@@ -403,6 +619,7 @@ impl LauncherModel {
             self.scanned = current;
         }
         self.query.clear();
+        self.mode = Mode::Pinned;
         self.selected = None;
         self.status = None;
         self.logout_armed = false;
@@ -417,6 +634,118 @@ impl LauncherModel {
         Matcher::new(&self.index)
             .with_recency(&self.recency)
             .rank(&self.query)
+    }
+
+    /// Which middle view is showing.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The open context menu, if any.
+    #[must_use]
+    pub fn menu(&self) -> Option<&ContextMenu> {
+        self.menu.as_ref()
+    }
+
+    /// Close the context menu and, if its popup is live, ask the toolkit to
+    /// tear the surface down. App-initiated closes (Escape, a menu action)
+    /// go through here; a compositor dismissal has already destroyed the
+    /// surface and clears the key itself
+    /// ([`LauncherMsg::MenuPopupDismissed`]), so this is then a no-op.
+    fn close_menu(&mut self) -> Cmd<LauncherMsg> {
+        self.menu = None;
+        self.menu_pending.borrow_mut().take();
+        self.menu_open.set(false);
+        match self.menu_key.take() {
+            Some(key) => Cmd::ClosePopup(key),
+            None => Cmd::None,
+        }
+    }
+
+    /// The taskbar pin list.
+    #[must_use]
+    pub fn taskbar_pins(&self) -> &TaskbarPins {
+        &self.taskbar_pins
+    }
+
+    /// The empty-query sections: the most recently recorded apps, then the
+    /// highest adaptive scores. Empty when nothing has been recorded, so a
+    /// fresh install shows no headers.
+    #[must_use]
+    pub fn sections(&self) -> Vec<AppSection> {
+        if self.recency.is_empty() {
+            return Vec::new();
+        }
+        // Recency outlives an uninstall; a section lists what can be launched.
+        let mut snapshot = self.recency.snapshot();
+        snapshot.retain(|id, _| self.index.find(id).is_some());
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
+        let mut recent: Vec<(String, u64)> = snapshot
+            .iter()
+            .map(|(id, (_, seen))| (id.clone(), *seen))
+            .collect();
+        recent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut used: Vec<(String, u64)> = snapshot
+            .keys()
+            .map(|id| (id.clone(), self.recency.adaptive_score(id)))
+            .collect();
+        used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        vec![
+            AppSection {
+                title: "Recently added",
+                ids: recent
+                    .into_iter()
+                    .take(SECTION_CAP)
+                    .map(|(id, _)| id)
+                    .collect(),
+            },
+            AppSection {
+                title: "Most used",
+                ids: used
+                    .into_iter()
+                    .take(SECTION_CAP)
+                    .map(|(id, _)| id)
+                    .collect(),
+            },
+        ]
+    }
+
+    /// The A–Z index over the whole app list: ids bucketed by the uppercased
+    /// first character of the display name, letters ascending with a
+    /// non-alphabetic `'#'` bucket last, by name within a letter.
+    ///
+    /// `char::is_alphabetic`, not `is_ascii_alphabetic`: the spec's
+    /// non-alphabetic bucket is about letters, so "Émile" belongs under `'É'`,
+    /// not `'#'`. The uppercase of a character can expand to several (`'ß'` →
+    /// `"SS"`), so only its first character names the bucket.
+    #[must_use]
+    pub fn alphabet(&self) -> Vec<(char, Vec<String>)> {
+        let mut buckets: Vec<(char, Vec<String>)> = Vec::new();
+        let mut apps: Vec<&DesktopEntry> = self.index.apps().iter().collect();
+        // Stable, so equal names keep the index's id order.
+        apps.sort_by_cached_key(|app| app.name.to_lowercase());
+        for app in apps {
+            let letter = app
+                .name
+                .chars()
+                .next()
+                .filter(|c| c.is_alphabetic())
+                .map_or('#', |c| c.to_uppercase().next().unwrap_or(c));
+            match buckets.iter_mut().find(|(c, _)| *c == letter) {
+                Some((_, ids)) => ids.push(app.id.clone()),
+                None => buckets.push((letter, vec![app.id.clone()])),
+            }
+        }
+        buckets.sort_by(|a, b| {
+            // `'#'` is not alphabetic, so it sorts before letters by default;
+            // map it past 'Z' explicitly so it lands last.
+            let rank = |c: char| if c == '#' { char::MAX } else { c };
+            rank(a.0).cmp(&rank(b.0))
+        });
+        buckets
     }
 
     /// The ranked result list the All pane renders and the keyboard selection
@@ -460,6 +789,16 @@ impl LauncherModel {
     /// and its result index.
     fn visual_rows(&self, results: &[SearchResult]) -> Vec<(Section, usize)> {
         let mut rows = Vec::new();
+        if self.mode() == Mode::AllApps {
+            // One pane, in the order the A–Z list shows it.
+            return self
+                .alphabet()
+                .iter()
+                .flat_map(|(_, ids)| ids)
+                .filter_map(|id| results.iter().position(|result| &result.id == id))
+                .map(|i| (Section::All, i))
+                .collect();
+        }
         rows.extend(
             results
                 .iter()
@@ -558,6 +897,57 @@ impl LauncherModel {
         }
     }
 
+    /// The rail's Files action: open the user's home directory through the
+    /// same [`LauncherModel::file_open`] seam a file result uses (spec §1).
+    /// `$HOME` is read at fold time; unset or empty is a status line, never a
+    /// silent no-op, and a failed open surfaces the cause the same way.
+    fn open_home(&mut self) -> Cmd<LauncherMsg> {
+        match home_from_env(std::env::var("HOME")) {
+            Some(home) => self.open_file(&home),
+            None => {
+                self.status = Some("Could not open Files: HOME is not set".to_string());
+                Cmd::None
+            }
+        }
+    }
+
+    /// The rail's Settings action: the shared [`LauncherModel::spawn_settings`]
+    /// path a settings search result takes (spec §1). No page: the rail has no
+    /// specific settings page to target, so Settings opens on its default page.
+    fn open_settings(&mut self) -> Cmd<LauncherMsg> {
+        self.spawn_settings("")
+    }
+
+    /// Open the directory holding `id`'s `.desktop` file, through the same
+    /// `file_open` seam a file result uses (`xdg-open` opens a directory
+    /// exactly as it opens a file). An unknown id is a status line, never a
+    /// panic, and never a silent no-op.
+    ///
+    /// The match mirrors [`DesktopIndex::scan`]'s predicate and first-dir
+    /// precedence: a `NoDisplay`/filtered user-dir copy is skipped so the
+    /// visible system copy the menu actually shows is the one opened. An id
+    /// whose every copy is filtered is not in the index, and reports like
+    /// an unknown id.
+    fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
+        let Some(path) = desktop_paths(&self.dirs).into_iter().find(|path| {
+            path.file_stem().is_some_and(|stem| stem == id)
+                && std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| parse_entry_with_id(id, &text))
+                    .is_some_and(|entry| entry.visible_in(SHOW_IN_ENV))
+        }) else {
+            self.status = Some(format!("No .desktop file for {id}"));
+            return Cmd::None;
+        };
+        let dir = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Closes on success, like any other open: this surface holds the
+        // keyboard exclusively, so the file manager could not be typed in.
+        self.open_file(&dir)
+    }
+
     /// The pin/tile/recency stores as one persistable config section: what
     /// [`LauncherModel::close`] hands to `on_persist`, and what
     /// [`LauncherModel::seed`] reads back on the next open.
@@ -575,6 +965,7 @@ impl LauncherModel {
                 })
                 .collect(),
             recency: self.recency.snapshot(),
+            taskbar_pinned: self.taskbar_pins.ids().to_vec(),
         }
     }
 
@@ -587,6 +978,13 @@ impl LauncherModel {
     /// menu shuts without a launch (Escape, power action).
     fn close(&mut self) -> Cmd<LauncherMsg> {
         self.open = false;
+        self.menu = None;
+        // Symmetry with `close_menu`: a closed launcher holds no live popup
+        // key, no pending anchor and no open menu gate. The surface dies with
+        // the window, but the model stays truthful.
+        self.menu_key = None;
+        self.menu_pending.borrow_mut().take();
+        self.menu_open.set(false);
         if let Some(persist) = self.on_persist.clone() {
             persist(self.snapshot());
         }
@@ -596,21 +994,45 @@ impl LauncherModel {
         }
     }
 
-    /// Launch the selection, else the top hit; nothing when the list is
-    /// empty. A stale selection (list shrank under it) falls back to the
-    /// top hit rather than launching nothing. Works over the merged result
-    /// list, so Enter on a settings or file result opens that too.
+    /// The result Enter opens when none is selected, and the one row marked as
+    /// such: the best match of a search. Without a search nothing ranks one app
+    /// over another, so there is none, on the home view or the A–Z list.
+    fn top_hit<'a>(&self, results: &'a [SearchResult]) -> Option<&'a SearchResult> {
+        results.first().filter(|_| self.mode() == Mode::Results)
+    }
+
+    /// Launch the selection, else the [`top_hit`](Self::top_hit); nothing when
+    /// there is neither. A stale selection (list shrank under it) falls back
+    /// to the top hit rather than launching nothing. Works over the merged
+    /// result list, so Enter on a settings or file result opens that too.
     fn launch_selected(&mut self) -> Cmd<LauncherMsg> {
         let results = self.results();
         let Some(result) = self
             .selected
             .and_then(|i| results.get(i))
-            .or_else(|| results.first())
+            .or_else(|| self.top_hit(&results))
         else {
             return Cmd::None;
         };
         let (kind, id) = (result.kind, result.id.clone());
         self.activate(kind, &id)
+    }
+}
+
+/// `$HOME` when the environment holds a non-empty path. Pure over the
+/// environment lookup so the unset/empty rule is testable without mutating
+/// the process environment.
+fn home_from_env(var: Result<String, std::env::VarError>) -> Option<String> {
+    var.ok().filter(|home| !home.is_empty())
+}
+
+/// Sequence two commands, dropping the empty half: a menu action's own
+/// command (a launch, a file open) runs before its popup close.
+fn followed_by(first: Cmd<LauncherMsg>, second: Cmd<LauncherMsg>) -> Cmd<LauncherMsg> {
+    match (first, second) {
+        (Cmd::None, second) => second,
+        (first, Cmd::None) => first,
+        (first, second) => Cmd::Batch(vec![first, second]),
     }
 }
 
@@ -622,16 +1044,40 @@ impl LauncherModel {
 /// proxy maps every bus failure to `false`, never a panic, so the fold
 /// never blocks longer than a local D-Bus round trip.
 pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
-    // A logout press arms; anything else disarms, so a stale arming can
-    // never surprise a later menu.
-    if !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
+    // A logout press arms; anything else the user does disarms, so a stale
+    // arming can never surprise a later menu. The prompt goes with it. A moved
+    // focus and the search box's echo are not something the user did.
+    let incidental = match &msg {
+        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) => true,
+        LauncherMsg::SearchChanged(query) => *query == m.query,
+        _ => false,
+    };
+    if m.logout_armed && !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
         m.logout_armed = false;
+        m.status = None;
     }
     match msg {
+        // The search box reports an edit twice, at once and debounced. The
+        // echo must not undo what was done in between: a selection, or a
+        // switch to the A–Z list.
+        LauncherMsg::SearchChanged(query) if query == m.query => Cmd::None,
         LauncherMsg::SearchChanged(query) => {
+            // Spec §2: `Results` is entered whenever the query is non-empty
+            // and left when it clears, so the `All apps ›` toggle (Pinned
+            // only) is never offered mid-search.
+            m.mode = if query.trim().is_empty() {
+                Mode::Pinned
+            } else {
+                Mode::Results
+            };
             m.query = query;
             m.selected = None;
             Cmd::None
+        }
+        LauncherMsg::Typed(text) => {
+            let query = format!("{}{text}", m.query);
+            let _ = update(m, LauncherMsg::SearchChanged(query));
+            Cmd::FocusId("launcher_search".to_string())
         }
         LauncherMsg::SearchActivated | LauncherMsg::ActivateSelected => m.launch_selected(),
         LauncherMsg::MoveUp | LauncherMsg::MoveDown => {
@@ -640,7 +1086,12 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::MoveLeft | LauncherMsg::MoveRight => {
             move_pane(m, matches!(msg, LauncherMsg::MoveRight))
         }
-        LauncherMsg::ActivateResult { kind, id } => m.activate(kind, &id),
+        LauncherMsg::ActivateResult { kind, id } => {
+            // A menu's Open item folds this too: a failed launch must still
+            // dismiss the menu it came from.
+            let activate = m.activate(kind, &id);
+            followed_by(activate, m.close_menu())
+        }
         LauncherMsg::ReorderTile { source, target } => {
             // A user-initiated drop that changes nothing is one of: a
             // self-drop (`source == target`, deliberate), a move already
@@ -672,7 +1123,143 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             } else {
                 m.pins.pin(&id);
             }
+            m.close_menu()
+        }
+        // The tile menu's action. A tile lives in the `TileStore`, not the
+        // `PinStore`, so it is the tile that goes; the app's own pin, if it
+        // has one, stays. A target the index
+        // no longer holds has vanished: the spec's error-handling promises a
+        // status line (and the menu still closes).
+        LauncherMsg::UnpinFromStart(id) => {
+            if m.index.find(&id).is_none() {
+                m.status = Some(format!("Unknown application: {id}"));
+            } else {
+                m.tiles.remove(&id);
+            }
+            m.close_menu()
+        }
+        LauncherMsg::AllAppsToggled => {
+            m.mode = Mode::AllApps;
+            m.query.clear();
+            m.selected = None;
             Cmd::None
+        }
+        LauncherMsg::BackToPinned => {
+            m.mode = Mode::Pinned;
+            // It named a row of the list being left.
+            m.selected = None;
+            Cmd::None
+        }
+        LauncherMsg::ContextMenuOpened { target, at, node } => {
+            // A reopen over a live popup closes it first: `Window::open_popup`
+            // parents to the topmost, so an unchecked reopen would orphan the
+            // old surface.
+            let close_old = match m.menu_key.take() {
+                Some(key) => Cmd::ClosePopup(key),
+                None => Cmd::None,
+            };
+            // The popup cannot open yet: the handler's point is node-local,
+            // and the clicked node's window-frame box is something only the
+            // loop's `on_frame` hook can look up. Record the request (the gate
+            // cell makes the hook publish on demand) and open from
+            // `MenuAnchorReady` next frame.
+            m.menu = Some(ContextMenu { target, anchor: at });
+            *m.menu_pending.borrow_mut() = Some((node, at));
+            m.menu_open.set(true);
+            // The reopened menu gets a fresh key from the toolkit's `Opened`.
+            m.menu_key = None;
+            close_old
+        }
+        LauncherMsg::SearchFocused(focused) => {
+            m.search_focused = focused;
+            Cmd::None
+        }
+        LauncherMsg::FocusMoved => {
+            m.selected = None;
+            Cmd::None
+        }
+        LauncherMsg::ContextMenuDismissed => m.close_menu(),
+        LauncherMsg::MenuAnchorReady => {
+            // The hook published the pending node's box (or an empty map when
+            // it is not laid out). Open only for a still-pending menu: an
+            // action, Escape or the compositor may have closed it while the
+            // anchor was being resolved. The pending request is dropped either
+            // way, so a stale `MenuAnchorReady` cannot leave one behind.
+            if m.menu.is_none() || m.menu_key.is_some() {
+                m.menu_pending.borrow_mut().take();
+                return Cmd::None;
+            }
+            let Some((node, at)) = m.menu_pending.borrow_mut().take() else {
+                return Cmd::None;
+            };
+            let anchor = m.menu_boxes.borrow().get(&node).map_or_else(
+                || {
+                    tracing::warn!(%node, "no published menu box; anchoring to the local point");
+                    at
+                },
+                |row| menu_anchor_point(*row, at),
+            );
+            if let Some(menu) = m.menu.as_mut() {
+                menu.anchor = anchor;
+            }
+            // The menu body cannot borrow the model inside the popup closure
+            // (the loop re-runs the closure each frame), so snapshot the
+            // target + pin state now and hand the closure that owned copy --
+            // the same approach the clipboard popover's rows use.
+            let snapshot = menu_snapshot(m);
+            let anchor_rect = Rect {
+                x: anchor.0 as f32,
+                y: anchor.1 as f32,
+                width: 1.0,
+                height: 1.0,
+            };
+            let rows = menu_body(snapshot.as_ref()).children.len();
+            Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(anchor_rect),
+                positioner: Positioner::menu(anchor_rect, (MENU_WIDTH, menu_height(rows))),
+                view: Rc::new(move || menu_body(snapshot.as_ref())),
+            }
+        }
+        LauncherMsg::MenuPopupOpened(key) => {
+            // The menu may have been closed, or asked for elsewhere, between
+            // `MenuAnchorReady` and the popup opening: then this is not it.
+            if m.menu.is_none() || m.menu_pending.borrow().is_some() {
+                return Cmd::ClosePopup(key);
+            }
+            m.menu_key = Some(key);
+            Cmd::None
+        }
+        LauncherMsg::MenuPopupFailed => {
+            // Not if another menu has been asked for since: its own popup may
+            // well open.
+            if m.menu_pending.borrow().is_none() {
+                let _ = m.close_menu();
+            }
+            Cmd::None
+        }
+        LauncherMsg::MenuPopupDismissed(key) => {
+            // The compositor already destroyed the surface; only drop the
+            // model's copy, and only for the key it still holds -- a stale
+            // dismissal for a replaced popup must not close the live one.
+            if m.menu_key == Some(key) {
+                m.menu_key = None;
+                m.menu = None;
+                m.menu_pending.borrow_mut().take();
+                m.menu_open.set(false);
+            }
+            Cmd::None
+        }
+        LauncherMsg::PinToTaskbar(id) => {
+            m.taskbar_pins.pin(&id);
+            m.close_menu()
+        }
+        LauncherMsg::UnpinFromTaskbar(id) => {
+            m.taskbar_pins.unpin(&id);
+            m.close_menu()
+        }
+        LauncherMsg::OpenFileLocation(id) => {
+            let open = m.open_file_location(&id);
+            followed_by(open, m.close_menu())
         }
         LauncherMsg::Ignore => Cmd::None,
         LauncherMsg::LetterJump(letter) => {
@@ -680,12 +1267,25 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 return Cmd::None;
             }
             let needle = letter.to_lowercase().to_string();
-            m.selected = m
-                .filtered()
-                .iter()
-                .position(|e| e.name.to_lowercase().starts_with(&needle));
+            // The first one on screen, not in the index.
+            let first = m
+                .alphabet()
+                .into_iter()
+                .flat_map(|(_, ids)| ids)
+                .find(|id| {
+                    m.index
+                        .find(id)
+                        .is_some_and(|app| app.name.to_lowercase().starts_with(&needle))
+                });
+            m.selected = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
+            m.selected_pane = Section::All;
+            m.selections += 1;
             Cmd::None
         }
+        // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
+        // through the file seam, Settings takes the settings spawn path.
+        LauncherMsg::OpenHome => m.open_home(),
+        LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
         // [`power_argv`], except logout, which takes the compositor quit
         // path. A failed call surfaces as `m.status`, never silently;
@@ -737,9 +1337,8 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
 /// section starts of [`LauncherModel::visual_rows`] — pinned rail, then
 /// All-apps, then tiles — so the tiles pane is reachable even when every
 /// tile is also pinned. The selection stays a result index (what Up/Down,
-/// launch and highlight all address); a duplicated entry resolves to its
-/// first visual row, and every occurrence shares one id, so all of them
-/// light together.
+/// launch and highlight all address) plus the pane it landed in; every
+/// occurrence of an app shares one id, so all of them light together.
 fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     let results = m.results();
     let rows = m.visual_rows(&results);
@@ -755,45 +1354,53 @@ fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     }
     let current = m
         .selected
-        .and_then(|selected| rows.iter().position(|&(_, i)| i == selected))
+        .and_then(|selected| {
+            rows.iter()
+                .position(|&row| row == (m.selected_pane, selected))
+                .or_else(|| rows.iter().position(|&(_, i)| i == selected))
+        })
         .unwrap_or(0);
+    // Past the last pane on either side the selection stays where it is.
+    let own = starts.iter().rposition(|&s| s <= current).unwrap_or(0);
     let landing = if right {
-        starts
-            .iter()
-            .find(|&&s| s > current)
-            .copied()
-            .unwrap_or(rows.len() - 1)
+        starts.get(own + 1)
     } else {
-        starts.iter().rfind(|&&s| s < current).copied().unwrap_or(0)
-    };
+        own.checked_sub(1).and_then(|pane| starts.get(pane))
+    }
+    .copied()
+    .unwrap_or(current);
+    m.selected_pane = rows[landing].0;
     m.selected = Some(rows[landing].1);
+    m.selections += 1;
     Cmd::None
 }
 
-/// Up/Down within the result list (extracted from [`update`]: pure
-/// selection fold, no behavior of its own).
+/// Up/Down within the selection's pane, clamped at both ends (extracted from
+/// [`update`]: pure selection fold, no behavior of its own). With nothing
+/// selected they enter the All pane, from its near end.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let len = m.results().len();
-    m.selected = match (m.selected, len) {
-        (_, 0) => None,
-        (None, _) => {
-            if up {
-                Some(len - 1)
-            } else {
-                Some(0)
-            }
-        }
-        (Some(i), _) => {
-            // Defensive clamp: every list-shrinking path resets the
-            // selection today, but an index must never escape it.
-            let current = i.min(len - 1);
-            if up {
-                Some(current.saturating_sub(1))
-            } else {
-                Some((current + 1).min(len - 1))
-            }
-        }
+    let results = m.results();
+    if m.selected.is_none() {
+        m.selected_pane = Section::All;
+    }
+    let pane: Vec<usize> = m
+        .visual_rows(&results)
+        .into_iter()
+        .filter(|(section, _)| *section == m.selected_pane)
+        .map(|(_, index)| index)
+        .collect();
+    let last = pane.len().saturating_sub(1);
+    let current = m
+        .selected
+        .and_then(|selected| pane.iter().position(|&index| index == selected));
+    let next = match (current, up) {
+        (Some(row), true) => row.saturating_sub(1),
+        (Some(row), false) => (row + 1).min(last),
+        (None, true) => last,
+        (None, false) => 0,
     };
+    m.selected = pane.get(next).copied();
+    m.selections += 1;
     Cmd::None
 }
 
@@ -827,26 +1434,278 @@ fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
     (paths.len(), latest)
 }
 
+/// The open context menu's body, as a popup view. Reads only the menu
+/// target, so its caller can snapshot it for the popup closure.
+///
+/// `on_click` takes a `Msg` *value* (`ui/src/view/builders.rs:999`), not a
+/// closure, so each item builds the message it fires with the id cloned in.
+///
+/// Production reaches the body through the owned snapshot the popup payload
+/// needs (`menu_body`); this model-based entry point is the tests' window
+/// onto the same builder.
+#[cfg(test)]
+fn context_menu_view(m: &LauncherModel) -> View<LauncherMsg> {
+    menu_body(menu_snapshot(m).as_ref())
+}
+
+/// The owned snapshot a menu popup's closure rebuilds its body from: the
+/// model cannot be borrowed inside the payload (`App::run`'s popup closure
+/// is a plain `Fn`), so the target and the pin state are resolved once at
+/// open time. Same shape as the clipboard popover's cloned rows.
+struct MenuSnapshot {
+    target: MenuTarget,
+    /// "Pin to Start" / "Unpin from Start", from the pin store.
+    pin_label: &'static str,
+    /// Whether the app is currently pinned to the taskbar; drives both the
+    /// label and which message the row fires.
+    bar_pinned: bool,
+    /// "Pin to taskbar" / "Unpin from taskbar"; `None` for a tile, and for an
+    /// app the compositor would not launch from there.
+    bar_label: Option<&'static str>,
+}
+
+/// Lift a click point in a row's border-box-local space into window-frame
+/// space: local + the row's window origin.
+///
+/// `on_pointer_up_with_button` reports node-local coordinates
+/// (`ui/src/view/app.rs`: `point - alloc.border_box.origin`), while
+/// `Positioner::anchor_rect` is documented and used as window space
+/// (`ui/src/window/popup.rs`, `ui/src/window/mod.rs`'s `open_popup`). The
+/// two must be composed, or a right-click near the window's bottom anchors
+/// the menu near its top.
+fn menu_anchor_point(row: Rect, local: (f64, f64)) -> (f64, f64) {
+    (f64::from(row.x) + local.0, f64::from(row.y) + local.1)
+}
+
+/// Decide what the frame hook publishes for a pending menu: `None` when the
+/// gate is closed (no menu requested or open) or nothing is pending, else the
+/// one clicked node's window-frame border box — an empty map when the node
+/// has not been laid out, in which case `MenuAnchorReady` logs and anchors to
+/// the local point.
+///
+/// Pure over the gate + the toolkit's border-box lookup so the "no menu, no
+/// work" rule is testable without a `Window`, and on-demand (one node, one
+/// lookup) rather than a full per-row scan every frame.
+fn pending_menu_boxes(
+    open: bool,
+    pending: Option<&str>,
+    border_box: impl Fn(&str) -> Option<Rect>,
+) -> Option<HashMap<String, Rect>> {
+    if !open {
+        return None;
+    }
+    let node = pending?;
+    Some(
+        border_box(node)
+            .map(|bbox| HashMap::from([(node.to_string(), bbox)]))
+            .unwrap_or_default(),
+    )
+}
+
+/// The `App::on_frame` hook: when a context menu is pending, publish the
+/// clicked node's window-frame border box and ask `update` to open the popup
+/// (`MenuAnchorReady`). The gate cell is the panel's `open_popover_cell`
+/// pattern — the hook cannot see the model — so with no menu pending or open
+/// it does no work at all.
+///
+/// On demand, not every frame: the whole point is to avoid the O(rows x tree)
+/// scan a per-frame republish would cost on the All-apps list.
+pub fn menu_frame_hook(
+    menu_open: Rc<Cell<bool>>,
+    pending: MenuPending,
+    boxes: Rc<RefCell<HashMap<String, Rect>>>,
+    tx: InboxSender<LauncherMsg>,
+) -> impl FnMut(&Window) {
+    move |w: &Window| {
+        let node = pending.borrow().as_ref().map(|(node, _)| node.clone());
+        let published = pending_menu_boxes(menu_open.get(), node.as_deref(), |id| {
+            w.allocation(id).map(|alloc| alloc.border_box)
+        });
+        let Some(published) = published else {
+            return;
+        };
+        *boxes.borrow_mut() = published;
+        let _ = tx.send(LauncherMsg::MenuAnchorReady);
+    }
+}
+
+fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
+    let target = &m.menu()?.target;
+    match target {
+        MenuTarget::App { id } => {
+            let bar_pinned = m.taskbar_pins().is_pinned(id);
+            Some(MenuSnapshot {
+                target: target.clone(),
+                pin_label: if m.pins.is_pinned(id) {
+                    "Unpin from Start"
+                } else {
+                    "Pin to Start"
+                },
+                bar_pinned,
+                bar_label: if bar_pinned {
+                    Some("Unpin from taskbar")
+                } else {
+                    // The index has the first visible copy of the file; the
+                    // compositor goes on to another directory's when it would
+                    // refuse that one, and so does the pin.
+                    let launchable = m.index.find(id).is_none_or(DesktopEntry::launchable)
+                        || !resolve_taskbar_pins(std::slice::from_ref(id), &m.dirs).is_empty();
+                    launchable.then_some("Pin to taskbar")
+                },
+            })
+        }
+        MenuTarget::Tile { .. } => Some(MenuSnapshot {
+            target: target.clone(),
+            pin_label: "Unpin from Start",
+            bar_pinned: false,
+            bar_label: None,
+        }),
+    }
+}
+
+/// Build the menu column from a snapshot (or the empty container when no
+/// menu is open). Separate from [`context_menu_view`] so the popup payload
+/// can call it on its owned copy.
+///
+/// The `#launcher_menu` root carries [`menu_root_key`]: an open popup holds
+/// the seat's keyboard grab (`ui/src/window/mod.rs`'s `open_popup` →
+/// `popup.grab`), so the seat's keys route to the popup tree
+/// (`ui/src/view/app.rs`'s `route` swaps that tree in for the surface the
+/// event arrived on), where the launcher root's `on_key` cannot see them.
+/// Escape must be the popup's own to dismiss.
+fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
+    let Some(snapshot) = snapshot else {
+        return box_(Orientation::Vertical, Vec::new())
+            .id("launcher_menu")
+            .on_key(menu_root_key);
+    };
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    match &snapshot.target {
+        MenuTarget::App { id } => {
+            rows.push(
+                button("Open")
+                    .id("menu_open")
+                    .on_click(LauncherMsg::ActivateResult {
+                        kind: ProviderKind::App,
+                        id: id.clone(),
+                    }),
+            );
+            rows.push(
+                button(snapshot.pin_label)
+                    .id("menu_pin_start")
+                    .on_click(LauncherMsg::TogglePin(id.clone())),
+            );
+            let bar_msg = if snapshot.bar_pinned {
+                LauncherMsg::UnpinFromTaskbar(id.clone())
+            } else {
+                LauncherMsg::PinToTaskbar(id.clone())
+            };
+            if let Some(bar_label) = snapshot.bar_label {
+                rows.push(button(bar_label).id("menu_pin_taskbar").on_click(bar_msg));
+            }
+            rows.push(
+                button("Open file location")
+                    .id("menu_file_location")
+                    .on_click(LauncherMsg::OpenFileLocation(id.clone())),
+            );
+        }
+        MenuTarget::Tile { id } => {
+            rows.push(
+                button("Unpin from Start")
+                    .id("menu_unpin")
+                    .on_click(LauncherMsg::UnpinFromStart(id.clone())),
+            );
+        }
+    }
+    box_(Orientation::Vertical, rows)
+        .id("launcher_menu")
+        .halign(Align::Fill)
+        .on_key(menu_root_key)
+}
+
+/// The popup's key map: Escape dismisses the menu. The root key map
+/// ([`root_key`]) only sees keys while the launcher's own tree has the
+/// keyboard; once the popup grabs the seat, its tree is the one routed to,
+/// so the dismiss binding has to live here too.
+fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
+    matches!(ev.keysym, xkb::Keysym::Escape).then_some(LauncherMsg::ContextMenuDismissed)
+}
+
 /// The whole menu. `#launcher` is what `style.css`'s launcher rule names.
 ///
-/// Layout is the spec's Win7 left rail + Win10 right pane: search box on
-/// top, pinned rail over the alphabetical All-apps list on the left, the
-/// tile groups on the right, the power row at the bottom. The status line
+/// Layout is the spec's Win10 Start shape: a top strip (search box + user
+/// chip), then the middle — the left icon rail (Files/Settings, then Power
+/// pinned at the bottom) beside the mode-dispatched content. The status line
 /// renders only while some failure owns one. The top hit carries
 /// `.suggested-action` (existing toolkit vocabulary — no new theme
 /// machinery); the keyboard selection carries `active`, the same class the
 /// bar uses for the same "this is the one" meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
-    let results = m.results();
-    let top = results.first().map(|result| result.id.clone());
-    let mut children = vec![search_box(m), body(m, &results, top.as_deref())];
-    if let Some(status) = &m.status {
-        children.push(label(status).id("launcher_status"));
-    }
-    children.push(power_row());
-    box_(Orientation::Vertical, children)
+    let menu_open = m.menu.is_some();
+    let text_key: fn(&str) -> Option<LauncherMsg> = match m.mode() {
+        _ if m.search_focused || menu_open => |_| None,
+        Mode::AllApps => letter_jump,
+        Mode::Pinned | Mode::Results => typed,
+    };
+    let selected = m.selected.is_some();
+    box_(Orientation::Vertical, [top_strip(m), body(m)])
         .id("launcher")
-        .on_key(root_key)
+        // The panel is its whole surface, whatever the mode has to show.
+        .halign(Align::Fill)
+        .vexpand(true)
+        .on_focus_in(LauncherMsg::FocusMoved)
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key))
+}
+
+/// The search box across the width, with the user chip at its trailing edge.
+fn top_strip(m: &LauncherModel) -> View<LauncherMsg> {
+    box_(
+        Orientation::Horizontal,
+        [search_box(m).hexpand(true), user_chip()],
+    )
+    .id("launcher_top")
+    .halign(Align::Fill)
+}
+
+/// A display-only chip: the user's initial and login name (spec §1). The
+/// initial is a fixed-size circular badge (`#launcher_user_initial` +
+/// `.user-initial` in `shell/style.css`); there is no user menu in this pass.
+fn user_chip() -> View<LauncherMsg> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let initial = user
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('U');
+    box_(
+        Orientation::Horizontal,
+        [
+            label(&initial.to_string())
+                .id("launcher_user_initial")
+                .class("user-initial"),
+            label(&user),
+        ],
+    )
+    .id("launcher_user")
+}
+
+/// The middle: the left icon rail beside the content for the current mode.
+fn body(m: &LauncherModel) -> View<LauncherMsg> {
+    let mut column = vec![content(m).halign(Align::Fill).vexpand(true)];
+    if let Some(status) = &m.status {
+        // Beside the rail, not under it: there it would push the power
+        // buttons up, and the click confirming "Log out" would land on
+        // "Suspend".
+        column.push(label(status).wrap(true).id("launcher_status"));
+    }
+    let column = box_(Orientation::Vertical, column)
+        .id("launcher_column")
+        .hexpand(true)
+        .valign(Align::Fill);
+    box_(Orientation::Horizontal, [left_rail(m), column])
+        .id("launcher_body")
+        .halign(Align::Fill)
+        .vexpand(true)
 }
 
 /// The IME-capable search box (M6.1 Spec 2, the same `SearchEntry` the
@@ -860,20 +1719,240 @@ fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
         .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
         .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
         .on_activate(LauncherMsg::SearchActivated)
+        .on_focus_in(LauncherMsg::SearchFocused(true))
+        .on_focus_out(LauncherMsg::SearchFocused(false))
 }
 
-/// The menu body: left rail (pinned, then All results) beside the tiles pane.
-fn body(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+/// The mode-selected middle content.
+fn content(m: &LauncherModel) -> View<LauncherMsg> {
+    match m.mode() {
+        Mode::AllApps => all_apps(m),
+        // `Results` uses the same ranked list the old `All` pane rendered.
+        Mode::Pinned | Mode::Results => {
+            let results = m.results();
+            let top = m.top_hit(&results).map(|result| result.id.clone());
+            pinned_content(m, &results, top.as_deref())
+        }
+    }
+}
+
+/// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
+/// empty-query sections (only when the query is empty and recency exists),
+/// then the old two-column body (pinned rail + tiles), re-housed.
+fn pinned_content(
+    m: &LauncherModel,
+    results: &[SearchResult],
+    top: Option<&str>,
+) -> View<LauncherMsg> {
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
-    box_(
-        Orientation::Horizontal,
-        [left_rail(m, results, top), tiles_pane(m, results, &ids)],
+    // Spec §2: `Results` re-houses the ranked list, so the header names it
+    // rather than claiming "Pinned" over search results.
+    let title = if m.mode() == Mode::Results {
+        "Results"
+    } else {
+        "Pinned"
+    };
+    let mut header: Vec<View<LauncherMsg>> = vec![label(title).id("launcher_content_title")];
+    // Spec §2: the `All apps ›` toggle is offered in `Pinned` only, never in
+    // the search `Results` view.
+    if m.mode() == Mode::Pinned {
+        header.push(
+            button("All apps \u{203a}")
+                .id("launcher_all_toggle")
+                .on_click(LauncherMsg::AllAppsToggled),
+        );
+    }
+    let header = box_(Orientation::Horizontal, header).id("launcher_pinned_header");
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    if m.query.trim().is_empty() {
+        for section in m.sections() {
+            rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
+            // A per-section id prefix: the same app can list in both sections,
+            // so a shared `"section"` prefix would still emit a duplicate id.
+            let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
+            rows.extend(
+                section
+                    .ids
+                    .iter()
+                    .filter_map(|id| m.index.find(id))
+                    .map(|entry| app_row(entry, RowKind::Section(prefix.clone()), false, None)),
+            );
+        }
+    }
+    rows.push(
+        box_(
+            Orientation::Horizontal,
+            [
+                left_rail_list(m, results, top),
+                tiles_pane(m, results, &ids),
+            ],
+        )
+        .id("launcher_content"),
+    );
+    // Every app is listed here too (and every match, in `Results`), so this
+    // scrolls for the same reason the A–Z list does.
+    let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
+    content_column(
+        header,
+        scrolling(
+            m,
+            list,
+            "launcher_pinned_scroll",
+            selected_node_id(m, results),
+        ),
     )
-    .id("launcher_body")
+    .id("launcher_pinned")
+}
+
+/// A content view: its header, fixed, over the list that scrolls under it.
+fn content_column(header: View<LauncherMsg>, list: View<LauncherMsg>) -> View<LauncherMsg> {
+    box_(Orientation::Vertical, [header, list])
+        .hexpand(true)
+        .valign(Align::Fill)
+}
+
+/// The node id of the keyboard-selected row, in the pane the selection is in:
+/// one app can have a row in all three.
+fn selected_node_id(m: &LauncherModel, results: &[SearchResult]) -> Option<String> {
+    let result = results.get(m.selected?)?;
+    Some(match (result.kind, m.selected_pane) {
+        (ProviderKind::App, Section::Pinned) => format!("pinned_{}", result.id),
+        (ProviderKind::App, Section::Tiled) => format!("tile_{}", result.id),
+        _ => result_node_id(result.kind, &result.id),
+    })
+}
+
+/// The node id of `id`'s row in the All pane, for every kind of result: apps
+/// by [`row_button`]'s `app_` prefix, the rest as [`result_button`] hashes
+/// them.
+fn result_node_id(kind: ProviderKind, id: &str) -> String {
+    match kind {
+        ProviderKind::App => format!("app_{id}"),
+        ProviderKind::Settings => format!("settings_{}", stable_key(id)),
+        ProviderKind::File => format!("file_{}", stable_key(id)),
+    }
+}
+
+/// `list` in a viewport filling the rest of its column, kept scrolled to the
+/// keyboard-selected result.
+///
+/// The lists are usually several pages long, so a selection that moved
+/// off-screen would look like nothing had happened.
+///
+/// The views take turns in one scroller, so each names its content: a new
+/// view or query starts at the top.
+fn scrolling(
+    m: &LauncherModel,
+    list: View<LauncherMsg>,
+    id: &str,
+    selected: Option<String>,
+) -> View<LauncherMsg> {
+    let scroller = scrolled_window(list)
+        .id(id)
+        .hscrollbar_policy(Policy::Never)
+        .vscrollbar_policy(Policy::Automatic)
+        .scroll_reset(&format!("{:?}:{}", m.mode(), m.query))
+        .halign(Align::Fill)
+        .vexpand(true);
+    match selected {
+        Some(node) => scroller.scroll_to(&node).scroll_request(m.selections),
+        None => scroller,
+    }
+}
+
+/// The A–Z list: the `‹ Back` control, then one letter header and its app
+/// rows per `alphabet()` bucket (letters ascending, `'#'` last).
+///
+/// The keyboard selection (letter jump, arrows) is highlighted here as in the
+/// other panes.
+fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
+    let results = m.results();
+    let selected = m.selected.and_then(|index| results.get(index));
+    let header = box_(
+        Orientation::Horizontal,
+        [button("\u{2039} Back")
+            .id("launcher_back")
+            .on_click(LauncherMsg::BackToPinned)],
+    )
+    .id("launcher_allapps_header");
+    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    rows.extend(m.alphabet().into_iter().flat_map(|(letter, ids)| {
+        let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
+        group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
+            let active = selected.is_some_and(|result| result.id == entry.id);
+            app_row(entry, RowKind::Index, active, None)
+        }));
+        group
+    }));
+    let list = box_(Orientation::Vertical, rows).id("launcher_allapps");
+    // Spec §2: "a single scrollable A–Z list". Its letter jump is in
+    // [`root_key`], to work wherever the focus is.
+    content_column(
+        header,
+        scrolling(
+            m,
+            list,
+            "launcher_allapps_scroll",
+            selected_node_id(m, &results),
+        ),
+    )
+    .id("launcher_allapps_view")
+}
+
+/// The left rail: Files and Settings at the top, Power pinned to the bottom
+/// so the power actions keep the panel's lower-left corner the way Win10's
+/// Start does.
+///
+/// The [`rail_spacer`] is what pins Power: the toolkit's `Box` centres its
+/// children as a group (`justify_content: center`, `ui/src/layout.rs`), so
+/// without a flexible child the actions and power would sit stacked in the
+/// rail's vertical centre.
+fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
+    box_(
+        Orientation::Vertical,
+        [
+            box_(
+                Orientation::Vertical,
+                [
+                    rail_action("files", "Files", LauncherMsg::OpenHome),
+                    rail_action("settings", "Settings", LauncherMsg::OpenSettings),
+                ],
+            )
+            .id("launcher_rail_actions")
+            .halign(Align::Fill),
+            rail_spacer(),
+            rail_power(),
+        ],
+    )
+    .id("launcher_rail")
+    .valign(Align::Fill)
+}
+
+/// A flexible gap that absorbs the rail's free vertical space, pushing the
+/// power row to the rail's bottom (`vexpand` is the plain-child growth prop,
+/// `ui/src/widgets/mod.rs`).
+fn rail_spacer() -> View<LauncherMsg> {
+    box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0])
+        .id("launcher_rail_spacer")
+        .vexpand(true)
+}
+
+/// One rail entry: an icon-led button folding `msg` on click (spec §1: Files
+/// opens `$HOME`, Settings opens the settings app).
+fn rail_action(id: &str, name: &str, msg: LauncherMsg) -> View<LauncherMsg> {
+    button(name)
+        .id(&format!("launcher_rail_{id}"))
+        .class("rail")
+        .halign(Align::Fill)
+        .on_click(msg)
 }
 
 /// Pinned rail over the scrollable All-results list.
-fn left_rail(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+fn left_rail_list(
+    m: &LauncherModel,
+    results: &[SearchResult],
+    top: Option<&str>,
+) -> View<LauncherMsg> {
     let pinned_rows: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
@@ -883,36 +1962,24 @@ fn left_rail(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> 
         .iter()
         .map(|result| result_row(m, result, RowKind::All, results, top))
         .collect();
-    // Letter jump lives on the All list: with an empty query a single-letter
-    // key selects the first app starting with it; while filtering, letters
-    // belong to the search box instead.
-    let query_empty = m.query.trim().is_empty();
-    let all = box_(Orientation::Vertical, all_rows)
-        .id("launcher_all")
-        .on_key(move |ev: &KeyEvent| {
-            if !query_empty {
-                return None;
-            }
-            let text = ev.utf8.as_deref().unwrap_or("");
-            let mut chars = text.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(LauncherMsg::LetterJump(c)),
-                _ => None,
-            }
-        });
+    // The letter jump moved into the A–Z list (`all_apps`); the pinned view's
+    // All list is filtered through the search box instead.
+    let all = box_(Orientation::Vertical, all_rows).id("launcher_all");
     box_(
         Orientation::Vertical,
         [
-            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned"),
+            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned_rows"),
             all,
         ],
     )
     .id("launcher_left")
+    .valign(Align::Start)
 }
 
 /// The tiles pane: one group container per tile group, holding the member
-/// rows that match the filter. Each tile's width follows its group's
-/// [`TileGroup`](icedtea_registry_schema::TileGroup) `size` in [`TILE_PX`] units.
+/// rows that match the filter. Spec §4's grouped, row-major grid: each
+/// tile's width follows its group's `size` in [`TILE_PX`] columns and
+/// [`tile_grid`] packs the members into rows of [`TILE_COLUMNS`].
 /// Tiles are drag sources and drop targets, so a drop reorders them.
 fn tiles_pane(
     m: &LauncherModel,
@@ -943,47 +2010,182 @@ fn tiles_pane(
             Some(
                 box_(
                     Orientation::Vertical,
-                    [label(&group.name), box_(Orientation::Vertical, members)],
+                    [
+                        label(&row_text(&group.name, NARROW_ROW_CHARS))
+                            .id(&format!("tile_group_header_{}", group.name)),
+                        tile_grid(&group.name, group.size, members),
+                    ],
                 )
                 .id(&format!("tile_group_{}", group.name)),
             )
         })
         .collect();
-    box_(Orientation::Vertical, groups).id("launcher_tiles")
+    // At the top, beside the first rows: centred against a list several pages
+    // long, the tiles would open off-screen.
+    box_(Orientation::Vertical, groups)
+        .id("launcher_tiles")
+        .valign(Align::Start)
+}
+
+/// Pack one group's tiles into a row-major grid: a tile of span `size`
+/// occupies `size` of [`TILE_COLUMNS`] columns, and a tile that would
+/// overflow the current row starts a new one. `members` is in tile order, so
+/// the packing never reorders them. `size` is per group (`TileGroup`), so
+/// every member here shares the same span; a config-controlled span is
+/// clamped to at least one unit.
+fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
+    let span = size.clamp(1, MAX_TILE_SPAN);
+    let mut rows: Vec<Vec<View<LauncherMsg>>> = Vec::new();
+    let mut row: Vec<View<LauncherMsg>> = Vec::new();
+    let mut used = 0u32;
+    for tile in members {
+        if !row.is_empty() && used.saturating_add(span) > TILE_COLUMNS {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(tile);
+        used = used.saturating_add(span);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    let rows: Vec<View<LauncherMsg>> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| box_(Orientation::Horizontal, row).id(&format!("tile_row_{name}_{i}")))
+        .collect();
+    box_(Orientation::Vertical, rows).id(&format!("tile_grid_{name}"))
 }
 
 /// Where a row renders: the id prefix keeps probe ids unique across panes.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RowKind {
     Pinned,
     All,
+    /// A row of the A–Z list: an `All` row with the whole column to itself.
+    Index,
+    /// A row inside a derived section. The prefix is per-section
+    /// (`section_recently_added` / `section_most_used`) because the same app
+    /// can list in both sections: one shared `"section"` prefix would still
+    /// emit a duplicate node id on the empty-query view.
+    Section(String),
 }
 
-/// One row button: click launches, right-click pins/unpins, any other
-/// button is inert. Exactly one handler (`on_pointer_up_with_button`) so a
-/// left release can never double-fire through a second `on_click`
-/// (M5-D5 §5). `width` is `Some` for tiles (group-size units), `None` for
-/// plain app rows.
+impl RowKind {
+    /// How much of an app's name the row shows; see [`row_text`].
+    fn max_chars(&self) -> usize {
+        match self {
+            RowKind::Pinned | RowKind::All => NARROW_ROW_CHARS,
+            RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
+        }
+    }
+}
+
+/// Characters of a name a row beside the tiles shows.
+const NARROW_ROW_CHARS: usize = 26;
+
+/// Characters of a name a row with the content column to itself shows.
+const WIDE_ROW_CHARS: usize = 48;
+
+/// Characters of a name each unit of a tile's width shows.
+const TILE_UNIT_CHARS: usize = 7;
+
+/// `text` cut to `max` characters, with an ellipsis where it was longer. A
+/// full-width character counts as the two it is as wide as.
+///
+/// A list is as wide as its widest row, so one unbounded name (a file's, say)
+/// would push the tiles, and every other row's centred text, off the panel.
+fn row_text(text: &str, max: usize) -> String {
+    let cells = |c: char| c.width().unwrap_or(0);
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    if text.chars().map(cells).sum::<usize>() <= max {
+        return text;
+    }
+    let mut used = 1; // the ellipsis
+    let mut out: String = text
+        .chars()
+        .take_while(|&c| {
+            used += cells(c);
+            used <= max
+        })
+        .collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// The icon for one entry: a themed `image` for a non-empty `Icon` name,
+/// else a single-letter text glyph so a missing icon is never an empty box.
+///
+/// `.desktop` files carry either a theme name or an absolute path; this
+/// pass renders the theme-name case (`image_named`) and falls back to the
+/// glyph for everything else, including an absolute path — decoding an
+/// arbitrary path through the toolkit is a separate concern with its own
+/// error path, and the glyph is always correct, never blank.
+///
+/// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
+/// `section_…`): the same app renders in several panes at once, so the icon
+/// node must carry the row's prefix or the empty-query view repeats ids.
+fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
+    match entry.icon.as_deref() {
+        Some(name) if !name.is_empty() && !name.contains('/') => {
+            image_named(name).id(&format!("{prefix}_{}_image", entry.id))
+        }
+        _ => {
+            let glyph = entry
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or('?');
+            label(&glyph.to_string()).id(&format!("{prefix}_{}_glyph", entry.id))
+        }
+    }
+}
+
+/// One row button: click launches, right-click opens the row/tile context
+/// menu at the release point (`target` distinguishes an app row from a
+/// tile), any other button is inert. Exactly one handler
+/// (`on_pointer_up_with_button`) so a left release can never double-fire
+/// through a second `on_click` (M5-D5 §5). `width` is `Some` for tiles
+/// (group-size units), `None` for plain app rows.
+///
+/// The content is the icon first, the name second (both view children of
+/// the button, not the `Label` prop, so the icon can lead the row).
+///
+/// Because neither `Label` nor `Icon` is a prop, `ButtonC` sets neither
+/// `.text-button` nor `.image-button`; the `.launcher-entry` class is what
+/// the launcher sheet targets to restore the Adwaita text-button inset and
+/// the icon/label gap (see `shell/style.css`). Without it every row and tile
+/// loses its horizontal padding and the icon abuts the name.
 fn row_button(
     prefix: &str,
     key: u64,
-    name: &str,
-    id: &str,
+    entry: &DesktopEntry,
+    max_chars: usize,
     width: Option<i32>,
+    target: MenuTarget,
 ) -> View<LauncherMsg> {
-    let launch_id = id.to_string();
-    let pin_id = id.to_string();
-    let mut row = button(name)
+    let id = entry.id.as_str();
+    let launch = LauncherMsg::ActivateResult {
+        kind: ProviderKind::App,
+        id: entry.id.clone(),
+    };
+    let node = format!("{prefix}_{id}");
+    let mut row = button_from(entry_icon(prefix, entry))
+        .child(label(&row_text(&entry.name, max_chars)))
+        .class("launcher-entry")
         .key(key)
-        .id(&format!("{prefix}_{id}"))
-        .on_pointer_up_with_button(move |_, _, pressed| {
+        .id(&node)
+        .on_activate(launch.clone())
+        .on_pointer_up_with_button(move |x, y, pressed| {
             if pressed == BTN_RIGHT {
-                LauncherMsg::TogglePin(pin_id.clone())
-            } else if pressed == BTN_LEFT {
-                LauncherMsg::ActivateResult {
-                    kind: ProviderKind::App,
-                    id: launch_id.clone(),
+                LauncherMsg::ContextMenuOpened {
+                    target: target.clone(),
+                    at: (x, y),
+                    node: node.clone(),
                 }
+            } else if pressed == BTN_LEFT {
+                launch.clone()
             } else {
                 LauncherMsg::Ignore
             }
@@ -1002,11 +2204,22 @@ fn app_row(
     selected: bool,
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let prefix = match kind {
+    let prefix = match &kind {
         RowKind::Pinned => "pinned",
-        RowKind::All => "app",
+        RowKind::All | RowKind::Index => "app",
+        RowKind::Section(prefix) => prefix.as_str(),
     };
-    let mut row = row_button(prefix, stable_key(&entry.id), &entry.name, &entry.id, None);
+    let mut row = row_button(
+        prefix,
+        // Both derived sections share one parent and may list the same app.
+        stable_key(&format!("{prefix}:{}", entry.id)),
+        entry,
+        kind.max_chars(),
+        None,
+        MenuTarget::App {
+            id: entry.id.clone(),
+        },
+    );
     if top == Some(entry.id.as_str()) {
         row = row.class("suggested-action");
     }
@@ -1046,9 +2259,9 @@ fn result_button(
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let id = result.id.clone();
-    let mut row = button(&result.title)
+    let mut row = button(&row_text(&result.title, NARROW_ROW_CHARS))
         .key(stable_key(&format!("{prefix}:{}", result.id)))
-        .id(&format!("{prefix}_{}", stable_key(&result.id)))
+        .id(&result_node_id(result.kind, &result.id))
         .on_click(LauncherMsg::ActivateResult {
             kind: result.kind,
             id,
@@ -1068,9 +2281,10 @@ fn result_button(
 /// tile, not just its All twin. `ButtonC` carries DnD, so the tile keeps the
 /// theme's button chrome and needs no bespoke `.tile` rule.
 ///
-/// Left-click launches and right-click pins through the same handlers an app
-/// row uses; a drag's completing release is a drop/cancel, never a
-/// `PointerUp`, so a reorder never also launches.
+/// Left-click launches and right-click opens the tile's context menu through
+/// the same handlers an app row uses (with a `Tile` target); a drag's
+/// completing release is a drop/cancel, never a `PointerUp`, so a reorder
+/// never also launches.
 fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg> {
     // Clamped width math: `size` is config-controlled (hand-editable
     // redb), so a 0 span must still paint one unit and a huge span must
@@ -1086,9 +2300,12 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     let mut row = row_button(
         "tile",
         stable_key(&format!("tile:{}", entry.id)),
-        &entry.name,
-        &entry.id,
+        entry,
+        (size.max(1) as usize * TILE_UNIT_CHARS).min(NARROW_ROW_CHARS),
         Some(width),
+        MenuTarget::Tile {
+            id: entry.id.clone(),
+        },
     )
     .drag_source(&source)
     .drop_accept("text/plain")
@@ -1102,65 +2319,92 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     row
 }
 
-/// The bottom row: lock / log out / suspend / restart / shut down.
+/// The rail's bottom block: lock / log out / suspend / restart / shut down,
+/// stacked so the rail stays a narrow column (spec §1) and the content keeps
+/// the panel's width.
 /// View-only: each button folds `LauncherMsg::Power`, which [`update`]
 /// routes through [`power_argv`] (the `icedtea-session` CLI via `power_run`,
 /// logout via the compositor quit path with a confirm press); every failure
 /// surfaces as `status`, never silently.
-fn power_row() -> View<LauncherMsg> {
+fn rail_power() -> View<LauncherMsg> {
+    let action = |name: &str, id: &str, action: PowerAction| {
+        button(name)
+            .id(id)
+            .halign(Align::Fill)
+            .on_click(LauncherMsg::Power(action))
+    };
     box_(
-        Orientation::Horizontal,
+        Orientation::Vertical,
         [
-            button("Lock")
-                .id("power_lock")
-                .on_click(LauncherMsg::Power(PowerAction::Lock)),
-            button("Log out")
-                .id("power_logout")
-                .on_click(LauncherMsg::Power(PowerAction::Logout)),
-            button("Suspend")
-                .id("power_suspend")
-                .on_click(LauncherMsg::Power(PowerAction::Suspend)),
-            button("Restart")
-                .id("power_reboot")
-                .on_click(LauncherMsg::Power(PowerAction::Reboot)),
-            button("Shut down")
-                .id("power_off")
-                .on_click(LauncherMsg::Power(PowerAction::PowerOff)),
+            action("Lock", "power_lock", PowerAction::Lock),
+            action("Log out", "power_logout", PowerAction::Logout),
+            action("Suspend", "power_suspend", PowerAction::Suspend),
+            action("Restart", "power_reboot", PowerAction::Reboot),
+            action("Shut down", "power_off", PowerAction::PowerOff),
         ],
     )
+    .halign(Align::Fill)
     .id("launcher_power")
 }
 
 /// The root key map: typing filters, arrows move within and across panes,
-/// Enter launches, Escape closes.
+/// Enter launches, Escape dismisses an open context menu (else closes the
+/// launcher).
 ///
-/// `on_key` sits on the root so keys bubble here from anywhere the
-/// `SearchEntry` does not consume them itself: it eats text and caret keys,
-/// while arrows-up/down, Enter (as `Activate`) and Escape reach this map.
+/// `on_key` sits on the root, which sees every key before the focused widget
+/// does: what this map declines goes on to it, text to the `SearchEntry` above
+/// all.
 ///
 /// Precondition: some node must hold the keyboard focus — with an empty
-/// focus ring `App` drops keys before any view sees them. `Exclusive`
-/// gives the *surface* the seat's focus on open, but no *open-time* focus
-/// path is wired yet: focusing needs a post-layout `Node` handle after
-/// `KeyboardEnter` on the new surface, which is non-trivial and owned by
-/// Task 6. The focus mechanism itself exists — `Cmd::Focus(node)` moves
-/// the ring (`ui/src/view/app.rs`, with the `KeyboardEnter`-when-empty
-/// precedent in `ui/src/bin/window-probe.rs`) — it is the open-time
-/// wiring, not the mechanism, that is missing. Until that lands (pinned
-/// by the ignored
-/// `typing_at_open_reaches_the_search_box_without_a_prior_tab` gate) one
-/// Tab — first focusable in reading order — or one click focuses search,
-/// and everything below holds from there.
-fn root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
+/// focus ring `App` drops keys before any view sees them. `run_surface` opts
+/// in to [`App::with_autofocus_first`](icedtea_ui::view::App), which focuses
+/// the search box on open.
+///
+/// `menu_open` is captured at view time: an open context menu owns Escape
+/// (dismiss it), so the close-the-launcher fold only sees the key when no
+/// menu is up. So is `selected`: with nothing selected Enter is declined, and
+/// the toolkit presses the focused button with it.
+///
+/// `text_key` is what text does here: a [`letter_jump`] in the A–Z list, a
+/// search ([`typed`]) elsewhere. It declines everything while the search box
+/// has the focus, since this map sees every key first.
+fn root_key(
+    ev: &KeyEvent,
+    menu_open: bool,
+    selected: bool,
+    text_key: fn(&str) -> Option<LauncherMsg>,
+) -> Option<LauncherMsg> {
     match ev.keysym {
+        xkb::Keysym::Escape if menu_open => Some(LauncherMsg::ContextMenuDismissed),
         xkb::Keysym::Escape => Some(LauncherMsg::Close),
         xkb::Keysym::Return | xkb::Keysym::KP_Enter | xkb::Keysym::ISO_Enter => {
-            Some(LauncherMsg::ActivateSelected)
+            selected.then_some(LauncherMsg::ActivateSelected)
         }
         xkb::Keysym::Up | xkb::Keysym::KP_Up => Some(LauncherMsg::MoveUp),
         xkb::Keysym::Down | xkb::Keysym::KP_Down => Some(LauncherMsg::MoveDown),
         xkb::Keysym::Left | xkb::Keysym::KP_Left => Some(LauncherMsg::MoveLeft),
         xkb::Keysym::Right | xkb::Keysym::KP_Right => Some(LauncherMsg::MoveRight),
+        _ if !ev.mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) => {
+            ev.utf8.as_deref().and_then(text_key)
+        }
+        _ => None,
+    }
+}
+
+/// Text typed outside the search box starts a search. Not Space: it presses
+/// the focused button.
+fn typed(text: &str) -> Option<LauncherMsg> {
+    let searches =
+        !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control());
+    searches.then(|| LauncherMsg::Typed(text.to_string()))
+}
+
+/// Spec §2: a single letter jumps to its place in the A–Z list. Enter, Escape
+/// and Space carry text too, and are not letters.
+fn letter_jump(text: &str) -> Option<LauncherMsg> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_alphanumeric() => Some(LauncherMsg::LetterJump(c)),
         _ => None,
     }
 }
@@ -1341,6 +2585,25 @@ fn spawn_menu(
     }
 }
 
+/// Map the toolkit's popup lifecycle onto the launcher's messages. The
+/// launcher's only popup is the context menu, so both events are its:
+/// `Opened` records the key an action or Escape closes, `Dismissed` drops
+/// the model's copy after the compositor already tore the surface down.
+///
+/// `pub` so the offscreen integration gate can wire the same production
+/// mapping `run_surface` installs.
+#[must_use]
+pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
+    match ev {
+        PopupEvent::Opened(key) => Some(LauncherMsg::MenuPopupOpened(key)),
+        PopupEvent::Dismissed(key) => Some(LauncherMsg::MenuPopupDismissed(key)),
+        PopupEvent::OpenFailed => Some(LauncherMsg::MenuPopupFailed),
+        // `PopupEvent` is `#[non_exhaustive]`; an event this launcher does
+        // not know stays unmapped.
+        _ => None,
+    }
+}
+
 /// One launcher surface, start to dismissal (blocking, on its own thread).
 ///
 /// Builds the model with its own D-Bus proxy (a blocking connection per
@@ -1374,12 +2637,20 @@ fn run_surface(
     let mut model = LauncherModel::new(wm);
     // The launcher's pins/tiles/recency live in the registry; an unreachable
     // daemon degrades to the defaults and no write-back, never a panic.
-    let registry = icedtea_registry_schema::connect().ok();
-    let launcher_config = registry
-        .as_ref()
-        .map(|reg| icedtea_registry_schema::Config::load_or_default(reg).launcher)
-        .unwrap_or_default();
+    // That includes a daemon that answers but cannot be read: writing the
+    // defaults back over a config that only failed to load would erase it.
+    let loaded = icedtea_registry_schema::connect().and_then(|registry| {
+        icedtea_registry_schema::LauncherConfig::load(&registry).map(|config| (registry, config))
+    });
+    let (registry, launcher_config) = match loaded {
+        Ok((registry, config)) => (Some(registry), config),
+        Err(err) => {
+            tracing::warn!(%err, "launcher config unavailable; this session's pins are not saved");
+            (None, icedtea_registry_schema::LauncherConfig::default())
+        }
+    };
     model.seed(&launcher_config);
+    model.icon_names = Some(icedtea_ui::icons::IconTheme::from_env().installed_names());
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
@@ -1388,16 +2659,31 @@ fn run_surface(
     // launcher keys on every close. Failures warn and drop — an unreachable
     // registry must degrade to "the menu never persists", never a panic on
     // this foreign thread, and never the panel.
-    model.on_persist = registry.map(|registry| {
-        Rc::new(move |launcher| {
-            if let Err(err) = persist_launcher_config(&registry, &launcher) {
-                tracing::warn!(
-                    %err,
-                    "launcher write-back failed; reopen may show stale pins/recency"
-                );
-            }
-        }) as Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>
-    });
+    let pins_tx = panel_tx.clone();
+    model.on_persist = Some(Rc::new(move |launcher| {
+        if let Some(registry) = &registry
+            && let Err(err) = persist_launcher_config(registry, &launcher)
+        {
+            tracing::warn!(
+                %err,
+                "launcher write-back failed; reopen may show stale pins/recency"
+            );
+        }
+        // The bar's pinned prefix tracks the launcher live, not just at
+        // login. Sent even when the write-back failed -- the session's pins
+        // are still what the bar should show -- but not when the config was
+        // never read: this list replaces the bar's, which has the saved pins
+        // this session knows nothing of. A dropped receiver means the panel
+        // is gone; ignore it, as `notify` does.
+        if registry.is_some() {
+            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
+                crate::launcher::resolve_taskbar_pins(
+                    &launcher.taskbar_pinned,
+                    &crate::launcher::default_dirs(),
+                ),
+            ));
+        }
+    }));
     model.open();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
@@ -1420,9 +2706,32 @@ fn run_surface(
         path.set_extension("launchers");
         path
     });
+    // The frame hook needs the boxes, gate and inbox sender after the model
+    // and inbox move into the App.
+    let menu_boxes = Rc::clone(&model.menu_boxes);
+    let menu_open = Rc::clone(&model.menu_open);
+    let menu_pending = Rc::clone(&model.menu_pending);
+    let frame_tx = inbox.sender();
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
-        .with_autofocus_first(true);
+        .with_autofocus_first(true)
+        .with_popups_dismissed_by_press(true)
+        // The menu popup's lifecycle: `Opened` records the key Escape and a
+        // menu action close, `Dismissed` folds the outside-click that already
+        // tore the surface down. Without this hook the launcher never hears
+        // either, and the popup would outlive its model.
+        .on_popup(menu_popup_message)
+        // Publish the clicked row/tile's window-frame border box on demand,
+        // gated so no work runs while no menu is pending or open. A
+        // right-click cannot resolve its own window-frame anchor (the
+        // handler's point is node-local); this hook does, then asks `update`
+        // to open the popup.
+        .on_frame(menu_frame_hook(
+            menu_open,
+            menu_pending,
+            menu_boxes,
+            frame_tx,
+        ));
     if let Some(path) = probe_report {
         app = app.with_probe_report(path);
     }
@@ -1437,7 +2746,7 @@ fn run_surface(
 
 #[cfg(test)]
 mod tests {
-    use icedtea_ui::view::PropName;
+    use icedtea_ui::view::{Kind, PropName};
 
     use super::*;
     use std::cell::{Cell, RefCell};
@@ -1516,6 +2825,10 @@ mod tests {
             nodisplay: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
+            wm_class: None,
+            terminal: false,
+            try_exec: None,
+            symlink: false,
         }
     }
 
@@ -1568,6 +2881,16 @@ mod tests {
         v.children.iter().find_map(|c| by_id(c, id))
     }
 
+    /// Collect every node id in `v`, in tree order.
+    fn collect_ids<'a>(v: &'a View<LauncherMsg>, out: &mut Vec<&'a str>) {
+        if let Some(id) = v.props.str(PropName::Id) {
+            out.push(id);
+        }
+        for child in &v.children {
+            collect_ids(child, out);
+        }
+    }
+
     /// The `classes` of the node `id` names, as owned strings.
     fn classes(v: &View<LauncherMsg>, id: &str) -> Vec<String> {
         match by_id(v, id).expect("node").props.get(PropName::Classes) {
@@ -1587,6 +2910,76 @@ mod tests {
             .filter_map(|c| c.props.str(PropName::Id))
             .map(str::to_string)
             .collect()
+    }
+
+    /// Walk a view tree and collect every node id carrying `id`.
+    fn has_id(view: &View<LauncherMsg>, want: &str) -> bool {
+        fn walk(v: &View<LauncherMsg>, want: &str) -> bool {
+            let here = v
+                .props
+                .get(icedtea_ui::view::PropName::Id)
+                .and_then(|prop| match prop {
+                    icedtea_ui::view::Prop::Str(s) => Some(&**s),
+                    _ => None,
+                })
+                .is_some_and(|id| id == want);
+            here || v.children.iter().any(|child| walk(child, want))
+        }
+        walk(view, want)
+    }
+
+    #[test]
+    fn the_panel_is_the_win10_size() {
+        assert_eq!(LAUNCHER_SIZE, (640, 600));
+    }
+
+    #[test]
+    fn the_view_is_three_regions_with_a_rail_and_power_at_its_bottom() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        let v = view(&m);
+        for id in [
+            "launcher",
+            "launcher_top",
+            "launcher_body",
+            "launcher_rail",
+            "launcher_content",
+        ] {
+            assert!(has_id(&v, id), "the view must carry #{id}");
+        }
+        assert!(has_id(&v, "launcher_power"), "power lives in the rail");
+        assert!(
+            has_id(&v, "launcher_user"),
+            "the user chip is in the top strip"
+        );
+        // `has_id` walks the whole tree, so it would pass with Power as a
+        // sibling of the rail. Scope to the rail: Power must be a descendant
+        // of `#launcher_rail` and come *after* `#launcher_rail_actions` in
+        // the rail's children order (the rail is a column; that order is
+        // what pins Power under the actions).
+        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
+        assert!(
+            by_id(rail, "launcher_power").is_some(),
+            "power must be a descendant of #launcher_rail, not a sibling"
+        );
+        let order: Vec<Option<&str>> = rail
+            .children
+            .iter()
+            .map(|child| child.props.str(PropName::Id))
+            .collect();
+        let actions = order
+            .iter()
+            .position(|id| *id == Some("launcher_rail_actions"))
+            .expect("#launcher_rail_actions is a rail child");
+        let power = order
+            .iter()
+            .position(|id| *id == Some("launcher_power"))
+            .expect("#launcher_power is a rail child");
+        assert!(
+            power > actions,
+            "power must appear after the rail actions: {order:?}"
+        );
     }
 
     #[test]
@@ -1804,6 +3197,11 @@ mod tests {
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         m.on_close = Some(Rc::new(move || flag.set(true)));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("firefox".into()));
+        assert!(
+            classes(&view(&m), "app_firefox").contains(&"suggested-action".to_string()),
+            "the row Enter launches is marked"
+        );
         let cmd = update(&mut m, LauncherMsg::ActivateSelected);
         assert_eq!(wm.spawns.borrow().as_slice(), ["firefox".to_string()]);
         assert_eq!(m.recency.count("firefox"), 1);
@@ -1811,6 +3209,25 @@ mod tests {
         assert!(quits(&cmd), "dismissal leaves the loop");
         run_tasks(cmd);
         assert!(closed.get(), "the panel is notified through on_close");
+    }
+
+    /// Without a search no row is marked as the top hit, on the home view or
+    /// the A–Z list, so Enter has nothing to launch until one is selected.
+    #[test]
+    fn enter_without_a_search_launches_only_a_selection() {
+        let (mut m, wm) = seeded();
+        m.open = true;
+        for mode in [Mode::Pinned, Mode::AllApps] {
+            assert_eq!(m.mode(), mode);
+            let first = format!("app_{}", m.results()[0].id);
+            assert!(!classes(&view(&m), &first).contains(&"suggested-action".to_string()));
+            let _ = update(&mut m, LauncherMsg::SearchActivated);
+            assert!(wm.spawns.borrow().is_empty() && m.open, "{mode:?}");
+            let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        }
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        let _ = update(&mut m, LauncherMsg::SearchActivated);
+        assert_eq!(wm.spawns.borrow().len(), 1);
     }
 
     #[test]
@@ -1861,58 +3278,49 @@ mod tests {
     }
 
     #[test]
-    fn right_click_toggles_the_pin_left_click_launches() {
-        use icedtea_ui::view::EventKind;
-        use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
-
-        let (m, wm) = seeded();
+    fn a_row_with_an_icon_renders_an_image_and_a_fallback_still_renders() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let mut with_icon = entry("a", "Alpha");
+        with_icon.icon = Some("firefox".into());
+        let mut absolute_path = entry("c", "Gamma");
+        absolute_path.icon = Some("/usr/share/icons/hicolor/48x48/apps/x.png".into());
+        let mut empty_name = entry("d", "Delta");
+        empty_name.icon = Some(String::new());
+        m.index = DesktopIndex::from_entries(vec![
+            with_icon,
+            entry("b", "Beta"),
+            absolute_path,
+            empty_name,
+        ]);
         let v = view(&m);
-        // Right-click on an unpinned row pins it.
-        let msg = by_id(&v, "app_music")
-            .expect("music row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_RIGHT)
-            .expect("a pointer-up handler");
-        assert!(matches!(msg, LauncherMsg::TogglePin(_)));
-        let mut m = m;
-        let _ = update(&mut m, msg);
-        assert!(m.pins.is_pinned("music"));
-        // Right-click again unpins.
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
-        assert!(!m.pins.is_pinned("music"));
-        // Left release launches.
-        let v = view(&m);
-        let msg = by_id(&v, "app_music")
-            .expect("music row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_LEFT)
-            .expect("a pointer-up handler");
-        assert!(matches!(
-            msg,
-            LauncherMsg::ActivateResult {
-                kind: ProviderKind::App,
-                ..
-            }
-        ));
-        m.open = true;
-        let _ = update(&mut m, msg);
-        assert_eq!(wm.spawns.borrow().as_slice(), ["music".to_string()]);
-        // The launch above dismissed the menu; reopen for the inert-button
-        // probe below.
-        m.open = true;
-        // Any other button is inert: no launch, no pin flip, menu stays open.
-        let v = view(&m);
-        let msg = by_id(&v, "app_files")
-            .expect("files row")
-            .handlers
-            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_MIDDLE)
-            .expect("a pointer-up handler");
-        assert!(matches!(msg, LauncherMsg::Ignore));
-        let cmd = update(&mut m, msg);
-        assert!(matches!(cmd, Cmd::None));
-        assert_eq!(wm.spawns.borrow().len(), 1);
-        assert!(!m.pins.is_pinned("files"));
-        assert!(m.open);
+        assert!(
+            has_id(&v, "app_a_image"),
+            "an icon name renders an image node"
+        );
+        assert_eq!(
+            by_id(&v, "app_a_image").map(|node| node.kind),
+            Some(icedtea_ui::view::Kind::Image),
+            "the themed-icon case renders a Kind::Image, not a label"
+        );
+        assert!(
+            has_id(&v, "app_b_glyph"),
+            "an entry with no icon renders a text glyph"
+        );
+        assert!(
+            has_id(&v, "app_c_glyph"),
+            "an absolute-path icon falls back to the glyph"
+        );
+        assert!(
+            has_id(&v, "app_d_glyph"),
+            "an empty icon name falls back to the glyph"
+        );
+        // The class the launcher sheet's inset/gap rule targets; dropping it
+        // silently returns rows to the 9px base padding and zero icon gap.
+        assert!(
+            classes(&v, "app_a").contains(&"launcher-entry".to_string()),
+            "row buttons carry .launcher-entry so the content rule keeps matching"
+        );
     }
 
     #[test]
@@ -2151,6 +3559,7 @@ mod tests {
                 size: 2,
             }],
             recency,
+            taskbar_pinned: Vec::new(),
         });
         assert!(m.pins.is_pinned("music"));
         let groups = m.tiles.groups();
@@ -2158,6 +3567,42 @@ mod tests {
         assert_eq!(groups[0].name, "Media");
         assert_eq!(groups[0].size, 2);
         assert_eq!(m.recency.count("music"), 3);
+    }
+
+    #[test]
+    fn seed_loads_taskbar_pins_from_config() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.seed(&icedtea_registry_schema::LauncherConfig {
+            pinned: Vec::new(),
+            tile_groups: Vec::new(),
+            recency: std::collections::HashMap::new(),
+            taskbar_pinned: vec!["firefox".to_string()],
+        });
+        assert!(
+            m.taskbar_pins().is_pinned("firefox"),
+            "the seeded config's taskbar pins reach the store"
+        );
+    }
+
+    #[test]
+    fn close_persists_taskbar_pins_through_the_write_back() {
+        let (mut m, _) = seeded();
+        let saved: Rc<RefCell<Vec<icedtea_registry_schema::LauncherConfig>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let probe = saved.clone();
+        m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
+        m.open = true;
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        let _ = update(&mut m, LauncherMsg::Close);
+        let snapshots = saved.borrow();
+        assert_eq!(snapshots.len(), 1, "one close, one write-back");
+        assert_eq!(
+            snapshots[0].taskbar_pinned,
+            vec!["firefox".to_string()],
+            "a taskbar pin persists: {:?}",
+            snapshots[0].taskbar_pinned
+        );
     }
 
     #[test]
@@ -2192,6 +3637,7 @@ mod tests {
                 size: 0,
             }],
             recency: std::collections::HashMap::new(),
+            taskbar_pinned: Vec::new(),
         });
         assert_eq!(
             m.tiles.groups()[0].size,
@@ -2360,6 +3806,970 @@ mod tests {
     }
 
     #[test]
+    fn all_apps_toggles_mode_and_back_returns_to_pinned() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(m.query, "fire");
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        assert_eq!(m.mode(), Mode::AllApps);
+        assert!(
+            m.query.is_empty(),
+            "All apps resets the search query so the A-Z list is self-consistent"
+        );
+        assert!(m.selected.is_none(), "no stale results selection survives");
+        let _ = update(&mut m, LauncherMsg::BackToPinned);
+        assert_eq!(m.mode(), Mode::Pinned);
+    }
+
+    #[test]
+    fn the_all_apps_toggle_appears_only_in_pinned_and_back_only_in_all_apps() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        let pinned = view(&m);
+        assert!(
+            by_id(&pinned, "launcher_all_toggle").is_some(),
+            "Pinned offers the toggle"
+        );
+        assert!(
+            by_id(&pinned, "launcher_back").is_none(),
+            "Pinned offers no back control"
+        );
+        let header = by_id(&pinned, "launcher_pinned_header").expect("#launcher_pinned_header");
+        assert!(
+            by_id(header, "launcher_all_toggle").is_some(),
+            "the toggle sits under #launcher_pinned_header"
+        );
+        m.mode = Mode::AllApps;
+        let all_apps = view(&m);
+        assert!(
+            by_id(&all_apps, "launcher_back").is_some(),
+            "All apps offers the back control"
+        );
+        assert!(by_id(&all_apps, "launcher_all_toggle").is_none());
+        // Spec §2: the toggle is not offered in the search `Results` view.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
+        assert_eq!(m.mode(), Mode::Results);
+        assert!(by_id(&view(&m), "launcher_all_toggle").is_none());
+    }
+
+    #[test]
+    fn the_letter_jump_lives_on_the_az_list_not_the_pinned_all_list() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::keyboard::Mods;
+
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("m", "Music")]);
+        let event = KeyEvent {
+            keycode: 0,
+            keysym: xkb::Keysym::from(xkb::keysyms::KEY_m),
+            base: xkb::Keysym::from(xkb::keysyms::KEY_m),
+            utf8: Some("m".to_string()),
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        // The A–Z list carries the jump (spec §2: it moved into the A–Z list).
+        m.mode = Mode::AllApps;
+        let all_apps = view(&m);
+        let msg = by_id(&all_apps, "launcher")
+            .expect("#launcher")
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the A–Z list carries the letter jump");
+        assert!(matches!(msg, LauncherMsg::LetterJump('m')));
+        // Enter carries text as well, and has its own meaning at the root.
+        let enter = KeyEvent {
+            utf8: Some("\r".to_string()),
+            ..event.clone()
+        };
+        assert!(
+            by_id(&all_apps, "launcher")
+                .expect("#launcher")
+                .handlers
+                .fire_key(EventKind::KeyPressed, &enter)
+                .is_none()
+        );
+        // The pinned view's All list no longer does.
+        let _ = update(&mut m, LauncherMsg::BackToPinned);
+        let pinned = view(&m);
+        assert!(
+            by_id(&pinned, "launcher_all")
+                .expect("#launcher_all")
+                .handlers
+                .fire_key(EventKind::KeyPressed, &event)
+                .is_none(),
+            "the jump moved out of the pinned All list"
+        );
+    }
+
+    #[test]
+    fn sections_render_only_on_an_empty_query() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        m.recency.record("a");
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        // A section row is not a top hit: it never carries `.suggested-action`.
+        assert!(
+            !classes(&view(&m), "section_recently_added_a")
+                .contains(&"suggested-action".to_string()),
+            "section rows do not inherit the top-hit class"
+        );
+        // The reachable path: typing sets the query and enters `Results`, so
+        // the sections disappear.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
+        assert_eq!(m.mode(), Mode::Results, "typing enters Results");
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        // The query is the gate, not the mode: a directly-set query on Pinned
+        // is equally section-free.
+        m.mode = Mode::Pinned;
+        m.query = "al".into();
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        // Clearing the query returns to Pinned with the sections back.
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        assert_eq!(m.mode(), Mode::Pinned, "clearing the query leaves Results");
+        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+    }
+
+    #[test]
+    fn every_node_id_is_unique_on_the_empty_query_view() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("a", "Alpha"),
+            entry("b", "Beta"),
+            entry("c", "Gamma"),
+        ]);
+        // Recency puts every app in both sections; the pin and tile put them
+        // in the other panes too, so every render site collides if the ids
+        // are not namespaced per pane/section.
+        for id in ["a", "b", "c"] {
+            m.recency.record(id);
+        }
+        m.pins.pin("a");
+        m.tiles.ingest("Web", &["a".to_string()], 1);
+        let v = view(&m);
+        let mut ids: Vec<&str> = Vec::new();
+        collect_ids(&v, &mut ids);
+        let mut seen = std::collections::HashSet::new();
+        let duplicates: Vec<&str> = ids.iter().copied().filter(|id| !seen.insert(*id)).collect();
+        assert!(
+            duplicates.is_empty(),
+            "node ids repeat on the empty-query view: {duplicates:?}"
+        );
+    }
+
+    #[test]
+    fn the_app_menu_lists_exactly_the_supported_actions() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let v = context_menu_view(&m);
+        for id in [
+            "menu_open",
+            "menu_pin_start",
+            "menu_pin_taskbar",
+            "menu_file_location",
+        ] {
+            assert!(has_id(&v, id), "the app menu must offer #{id}");
+        }
+        assert!(
+            !has_id(&v, "menu_resize"),
+            "no Resize: TileGroup sizes whole groups"
+        );
+    }
+
+    #[test]
+    fn the_tile_menu_offers_unpin_only() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Tile { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let v = context_menu_view(&m);
+        assert!(has_id(&v, "menu_unpin"));
+        assert!(!has_id(&v, "menu_open"));
+    }
+
+    #[test]
+    fn a_menu_action_folds_its_message_and_closes_the_menu() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("a".into()));
+        assert!(m.taskbar_pins().is_pinned("a"));
+        assert!(m.menu().is_none(), "an action closes the menu");
+    }
+
+    /// Critical fix: the taskbar row's label and its message must agree. When
+    /// the label reads "Unpin from taskbar" the click must fold
+    /// `UnpinFromTaskbar`, never `PinToTaskbar` (which would re-pin).
+    #[test]
+    fn the_taskbar_menu_item_unpins_when_pinned() {
+        use icedtea_ui::view::EventKind;
+
+        let (mut m, _) = seeded();
+        m.taskbar_pins.pin("firefox");
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App {
+                id: "firefox".into(),
+            },
+            anchor: (0.0, 0.0),
+        });
+        let click = |m: &LauncherModel, id: &str| {
+            by_id(&context_menu_view(m), id)
+                .unwrap_or_else(|| panic!("#{id}"))
+                .handlers
+                .fire_unit(EventKind::Click)
+                .expect("a click handler")
+        };
+        assert!(matches!(
+            click(&m, "menu_pin_taskbar"),
+            LauncherMsg::UnpinFromTaskbar(ref id) if id == "firefox"
+        ));
+        let msg = click(&m, "menu_pin_taskbar");
+        let _ = update(&mut m, msg);
+        assert!(
+            !m.taskbar_pins().is_pinned("firefox"),
+            "the 'Unpin from taskbar' item must unpin, not re-pin"
+        );
+        // Unpinned again: the same item now pins.
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App {
+                id: "firefox".into(),
+            },
+            anchor: (0.0, 0.0),
+        });
+        assert!(matches!(
+            click(&m, "menu_pin_taskbar"),
+            LauncherMsg::PinToTaskbar(ref id) if id == "firefox"
+        ));
+        let msg = click(&m, "menu_pin_taskbar");
+        let _ = update(&mut m, msg);
+        assert!(m.taskbar_pins().is_pinned("firefox"));
+    }
+
+    /// Important fix: a tile need not be pinned to Start, so the tile menu's
+    /// "Unpin from Start" must be an unconditional unpin, not `TogglePin`
+    /// (which would *pin* a tiled-but-unpinned app).
+    #[test]
+    fn the_tile_menu_unpins_without_pinning() {
+        use icedtea_ui::view::EventKind;
+
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
+        m.tiles.ingest("Web", &["a".to_string()], 1);
+        assert!(!m.pins.is_pinned("a"), "a tile need not be pinned to Start");
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Tile { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        let msg = by_id(&context_menu_view(&m), "menu_unpin")
+            .expect("#menu_unpin")
+            .handlers
+            .fire_unit(EventKind::Click)
+            .expect("a click handler");
+        assert!(matches!(msg, LauncherMsg::UnpinFromStart(ref id) if id == "a"));
+        let _ = update(&mut m, msg);
+        assert!(
+            !m.pins.is_pinned("a"),
+            "Unpin from Start on a tile must never pin"
+        );
+    }
+
+    /// Critical fix: the click point the handler reports is node-local, while
+    /// the positioner's anchor is window space. Lifting a local point by the
+    /// row's window-frame origin is what the anchor fix does.
+    #[test]
+    fn the_menu_anchor_lifts_the_local_click_point_into_window_space() {
+        let row = Rect {
+            x: 100.0,
+            y: 400.0,
+            width: 200.0,
+            height: 40.0,
+        };
+        assert_eq!(
+            menu_anchor_point(row, (4.0, 7.0)),
+            (104.0, 407.0),
+            "local (4, 7) in a row at window (100, 400) is window (104, 407)"
+        );
+    }
+
+    /// Minor fix: reopening the menu over a live popup closes the old surface
+    /// first, so `Window::open_popup` cannot orphan it.
+    #[test]
+    fn reopening_the_menu_closes_the_previous_popup() {
+        let (mut m, _) = seeded();
+        let first = PopupKey::from_raw(1);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+                node: "app_a".into(),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(first));
+        let cmd = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "b".into() },
+                at: (1.0, 1.0),
+                node: "app_b".into(),
+            },
+        );
+        let flat = cmd.flatten();
+        assert!(
+            flat.iter()
+                .any(|c| matches!(c, Cmd::ClosePopup(k) if *k == first)),
+            "the previous popup must be closed: {flat:?}"
+        );
+        // The new popup opens from the anchor-ready fold, not the request.
+        let open = update(&mut m, LauncherMsg::MenuAnchorReady).flatten();
+        assert!(
+            open.iter().any(|c| matches!(c, Cmd::OpenPopup { .. })),
+            "the new popup must still open: {open:?}"
+        );
+    }
+
+    /// Finding (a): the frame hook does no work with no menu pending or open,
+    /// and on demand publishes exactly the one clicked node.
+    #[test]
+    fn the_frame_hook_short_circuits_when_no_menu_is_open() {
+        let row_box = Rect {
+            x: 30.0,
+            y: 300.0,
+            width: 200.0,
+            height: 40.0,
+        };
+        let lookup = |id: &str| (id == "app_music").then_some(row_box);
+        // Gate closed: no publication at all, even with a pending node.
+        assert!(
+            pending_menu_boxes(false, Some("app_music"), lookup).is_none(),
+            "no menu open means no per-row work"
+        );
+        // Gate open but nothing pending (the menu is anchored): no work.
+        assert!(
+            pending_menu_boxes(true, None, lookup).is_none(),
+            "an already-anchored menu does no per-frame work"
+        );
+        // Gate open and pending: exactly the one node's window-frame box.
+        let published = pending_menu_boxes(true, Some("app_music"), lookup)
+            .expect("a pending menu publishes its node");
+        assert_eq!(published.len(), 1, "one lookup, one entry");
+        assert_eq!(published.get("app_music"), Some(&row_box));
+        // A node the toolkit has not laid out publishes an empty map (the
+        // caller logs and falls back to the local point).
+        assert_eq!(
+            pending_menu_boxes(true, Some("app_music"), |_| None),
+            Some(HashMap::new())
+        );
+    }
+
+    /// Minor fix: a full close drops the tracked popup key, for symmetry with
+    /// `close_menu`.
+    #[test]
+    fn close_clears_the_tracked_menu_key() {
+        let (mut m, _) = seeded();
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+                node: "app_a".into(),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(PopupKey::from_raw(2)));
+        let _ = update(&mut m, LauncherMsg::Close);
+        assert!(m.menu_key.is_none(), "close must drop the popup key");
+    }
+
+    /// The menu labels follow the two pin stores, so the row reads
+    /// "Unpin …" once pinned and "Pin …" once unpinned.
+    #[test]
+    fn the_app_menu_labels_follow_the_pin_stores() {
+        let (mut m, _) = seeded();
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App {
+                id: "firefox".into(),
+            },
+            anchor: (0.0, 0.0),
+        });
+        let label = |v: &View<LauncherMsg>, id: &str| {
+            by_id(v, id)
+                .and_then(|node| node.props.str(PropName::Label))
+                .map(str::to_string)
+        };
+        // firefox is pinned to Start but not to the taskbar in `seeded`.
+        let v = context_menu_view(&m);
+        assert_eq!(
+            label(&v, "menu_pin_start").as_deref(),
+            Some("Unpin from Start")
+        );
+        assert_eq!(
+            label(&v, "menu_pin_taskbar").as_deref(),
+            Some("Pin to taskbar")
+        );
+        // An app the bar could not launch can only be taken off it.
+        m.index = DesktopIndex::from_entries(vec![DesktopEntry {
+            terminal: true,
+            ..entry("firefox", "Firefox")
+        }]);
+        m.dirs = vec![std::env::temp_dir().join(format!("icedtea-menu-{}", std::process::id()))];
+        assert!(by_id(&context_menu_view(&m), "menu_pin_taskbar").is_none());
+        // Unless another directory has a copy it could.
+        std::fs::create_dir_all(&m.dirs[0]).unwrap();
+        std::fs::write(
+            m.dirs[0].join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
+        )
+        .unwrap();
+        let v = context_menu_view(&m);
+        std::fs::remove_dir_all(&m.dirs[0]).unwrap();
+        assert_eq!(
+            label(&v, "menu_pin_taskbar").as_deref(),
+            Some("Pin to taskbar")
+        );
+        m.taskbar_pins.pin("firefox");
+        let v = context_menu_view(&m);
+        assert_eq!(
+            label(&v, "menu_pin_taskbar").as_deref(),
+            Some("Unpin from taskbar")
+        );
+        m.pins.unpin("firefox");
+        let v = context_menu_view(&m);
+        assert_eq!(label(&v, "menu_pin_start").as_deref(), Some("Pin to Start"));
+    }
+
+    /// Right-click opens the menu at the release point for both targets;
+    /// left-click still launches and other buttons stay inert.
+    #[test]
+    fn right_click_opens_the_menu_at_the_click_point_and_left_click_launches() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+
+        let (mut m, wm) = seeded();
+        let v = view(&m);
+        let msg = by_id(&v, "app_music")
+            .expect("music row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 7.0, BTN_RIGHT)
+            .expect("a pointer-up handler");
+        assert!(
+            matches!(
+                msg,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::App { ref id },
+                    at: (4.0, 7.0),
+                    ref node,
+                } if id == "music" && node == "app_music"
+            ),
+            "right-click on a row opens its app menu with the row's own node id"
+        );
+        let tile_view = view(&m);
+        let msg = by_id(&tile_view, "tile_firefox")
+            .expect("firefox tile")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 1.0, 2.0, BTN_RIGHT)
+            .expect("a pointer-up handler");
+        assert!(
+            matches!(
+                msg,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Tile { ref id },
+                    at: (1.0, 2.0),
+                    ref node,
+                } if id == "firefox" && node == "tile_firefox"
+            ),
+            "right-click on a tile opens its tile menu"
+        );
+        // Left release launches.
+        m.open = true;
+        let v = view(&m);
+        let msg = by_id(&v, "app_music")
+            .expect("music row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_LEFT)
+            .expect("a pointer-up handler");
+        assert!(matches!(
+            msg,
+            LauncherMsg::ActivateResult {
+                kind: ProviderKind::App,
+                ..
+            }
+        ));
+        let _ = update(&mut m, msg);
+        assert_eq!(wm.spawns.borrow().as_slice(), ["music".to_string()]);
+        // The launch above dismissed the menu; reopen for the inert-button
+        // probe below.
+        m.open = true;
+        let v = view(&m);
+        let msg = by_id(&v, "app_files")
+            .expect("files row")
+            .handlers
+            .fire_pair_button(EventKind::PointerUp, 4.0, 4.0, BTN_MIDDLE)
+            .expect("a pointer-up handler");
+        assert!(matches!(msg, LauncherMsg::Ignore));
+        let cmd = update(&mut m, msg);
+        assert!(matches!(cmd, Cmd::None));
+        assert_eq!(wm.spawns.borrow().len(), 1);
+        assert!(m.open);
+    }
+
+    /// Opening the menu is two folds: `ContextMenuOpened` records the pending
+    /// anchor, then the frame hook's `MenuAnchorReady` opens the popup. With
+    /// no published border box for the node (the unit-test case), the anchor
+    /// falls back to the raw click point; the window-frame lift is covered by
+    /// `the_menu_anchor_lifts_the_local_click_point_into_window_space` and the
+    /// integration gate.
+    #[test]
+    fn opening_the_menu_emits_a_popup_at_the_click_point() {
+        let (mut m, _) = seeded();
+        let opened = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (12.0, 34.0),
+                node: "app_music".into(),
+            },
+        );
+        assert!(
+            matches!(opened, Cmd::None),
+            "the popup waits for the frame hook to publish the anchor"
+        );
+        let cmd = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let Cmd::OpenPopup {
+            anchor,
+            positioner,
+            view: body_fn,
+        } = cmd
+        else {
+            panic!("the menu opens a popup");
+        };
+        let PopupAnchorPoint::Rect(rect) = anchor else {
+            panic!("the anchor is the click point as a rect");
+        };
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (12.0, 34.0, 1.0, 1.0)
+        );
+        assert_eq!(positioner.size, (MENU_WIDTH, menu_height(4)));
+        assert_eq!(positioner.anchor_rect, rect);
+        let body = body_fn();
+        for id in [
+            "launcher_menu",
+            "menu_open",
+            "menu_pin_start",
+            "menu_pin_taskbar",
+            "menu_file_location",
+        ] {
+            assert!(has_id(&body, id), "the popup body offers #{id}");
+        }
+        // The body is a snapshot: dismissing the model's menu does not
+        // change what the already-open popup renders.
+        let _ = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(
+            has_id(&body_fn(), "menu_open"),
+            "the snapshot outlives the model's menu"
+        );
+    }
+
+    /// Escape with a menu open folds `ContextMenuDismissed`; with none it
+    /// keeps the existing close-the-launcher behaviour.
+    ///
+    /// The open-menu half fires the **popup's** key map, not the launcher
+    /// root's: an open popup holds the seat's keyboard grab, so its tree is
+    /// what keys route to (`ui/src/view/app.rs`'s `route`), and the launcher
+    /// root's handler never sees them. Deleting `menu_body`'s `.on_key` makes
+    /// the first `fire_key` return `None` and this test fail.
+    #[test]
+    fn escape_dismisses_an_open_menu_before_the_launcher() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::keyboard::Mods;
+
+        let event = KeyEvent {
+            keycode: 0,
+            keysym: xkb::Keysym::Escape,
+            base: xkb::Keysym::Escape,
+            utf8: None,
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let (mut m, _) = seeded();
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::App { id: "a".into() },
+            anchor: (0.0, 0.0),
+        });
+        // The popup's own root key map owns Escape while the menu is open.
+        let popup = context_menu_view(&m);
+        let msg = by_id(&popup, "launcher_menu")
+            .expect("the popup root")
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the popup's key map");
+        assert!(matches!(msg, LauncherMsg::ContextMenuDismissed));
+        // With no menu open, the launcher root still maps Escape to Close.
+        m.menu = None;
+        let closed = view(&m);
+        let msg = closed
+            .handlers
+            .fire_key(EventKind::KeyPressed, &event)
+            .expect("the root key map");
+        assert!(matches!(msg, LauncherMsg::Close));
+    }
+
+    /// The live popup's key is what an action (and Escape) closes; a
+    /// compositor dismissal only clears the matching key.
+    #[test]
+    fn an_action_closes_the_live_popup_surface_by_its_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(7);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (1.0, 2.0),
+                node: "app_music".into(),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        let cmd = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
+        assert!(
+            matches!(cmd, Cmd::ClosePopup(k) if k == key),
+            "the action closes the live popup: {cmd:?}"
+        );
+        assert!(m.menu.is_none());
+        assert!(m.menu_key.is_none());
+        assert!(m.taskbar_pins().is_pinned("music"));
+    }
+
+    #[test]
+    fn escape_closes_the_live_popup_surface_by_its_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(4);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+                node: "app_a".into(),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        let cmd = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key));
+        assert!(m.menu.is_none());
+    }
+
+    #[test]
+    fn the_popup_lifecycle_maps_onto_the_menu_messages() {
+        let key = PopupKey::from_raw(5);
+        assert!(matches!(
+            menu_popup_message(PopupEvent::Opened(key)),
+            Some(LauncherMsg::MenuPopupOpened(k)) if k == key
+        ));
+        assert!(matches!(
+            menu_popup_message(PopupEvent::Dismissed(key)),
+            Some(LauncherMsg::MenuPopupDismissed(k)) if k == key
+        ));
+    }
+
+    #[test]
+    fn a_compositor_dismissal_only_clears_the_matching_menu_key() {
+        let (mut m, _) = seeded();
+        let key = PopupKey::from_raw(3);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "a".into() },
+                at: (0.0, 0.0),
+                node: "app_a".into(),
+            },
+        );
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+        // A stale dismissal for a replaced popup must not close the live one.
+        let _ = update(
+            &mut m,
+            LauncherMsg::MenuPopupDismissed(PopupKey::from_raw(9)),
+        );
+        assert!(m.menu.is_some());
+        let _ = update(&mut m, LauncherMsg::MenuPopupDismissed(key));
+        assert!(m.menu.is_none());
+        assert!(m.menu_key.is_none());
+    }
+
+    #[test]
+    fn a_context_menu_opens_on_its_target_and_dismisses() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App {
+                    id: "firefox".into(),
+                },
+                at: (10.0, 20.0),
+                node: "app_firefox".into(),
+            },
+        );
+        assert_eq!(
+            m.menu().map(|menu| &menu.target),
+            Some(&MenuTarget::App {
+                id: "firefox".into()
+            })
+        );
+        let _ = update(&mut m, LauncherMsg::ContextMenuDismissed);
+        assert!(m.menu().is_none());
+    }
+
+    #[test]
+    fn pin_to_taskbar_toggles_the_store_both_ways() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        assert!(m.taskbar_pins().is_pinned("firefox"));
+        let _ = update(&mut m, LauncherMsg::UnpinFromTaskbar("firefox".into()));
+        assert!(!m.taskbar_pins().is_pinned("firefox"));
+    }
+
+    #[test]
+    fn taskbar_pins_are_idempotent_and_keep_insertion_order() {
+        let mut pins = TaskbarPins::default();
+        pins.pin("firefox");
+        pins.pin("firefox");
+        pins.pin("music");
+        pins.pin("files");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "music", "files"].map(String::from),
+            "one entry per id, in pin order"
+        );
+        pins.unpin("music");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "files"].map(String::from),
+            "unpin removes only the named id and preserves order"
+        );
+        pins.unpin("ghost");
+        assert_eq!(
+            pins.ids().to_vec(),
+            ["firefox", "files"].map(String::from),
+            "an unknown id is a no-op"
+        );
+    }
+
+    #[test]
+    fn open_file_location_opens_the_desktop_directory_through_the_seam() {
+        let dir = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-{}-{}",
+            std::process::id(),
+            "found"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
+        )
+        .expect("fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![dir.clone()];
+        m.open = true;
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenFileLocation("firefox".into()));
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [dir.to_string_lossy().into_owned()],
+            "the .desktop's directory reaches the opener"
+        );
+        assert!(
+            m.status.is_none(),
+            "a successful locate leaves no status: {:?}",
+            m.status
+        );
+        assert!(m.menu.is_none(), "opening the location dismisses the menu");
+        assert!(quits(&cmd), "the launcher makes way for the file manager");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn open_file_location_unknown_id_is_a_status_line_and_never_opens() {
+        let (mut m, _) = seeded();
+        m.dirs = vec![std::path::PathBuf::from("/nonexistent-icedtea-locate")];
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenFileLocation("ghost-app".into()));
+        assert!(
+            opened.borrow().is_empty(),
+            "an unknown id never reaches the opener"
+        );
+        let status = m.status.clone().expect("a status line");
+        assert!(status.contains("ghost-app"), "names the id: {status}");
+        assert!(!quits(&cmd));
+    }
+
+    #[test]
+    fn open_file_location_failure_reports_a_status_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-{}-{}",
+            std::process::id(),
+            "fail"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
+        )
+        .expect("fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![dir.clone()];
+        m.open = true;
+        m.file_open = Rc::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no registered handler",
+            ))
+        });
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("firefox".into()));
+        let status = m.status.clone().expect("a status line");
+        assert!(
+            status.contains("Could not open"),
+            "the failure surfaces: {status}"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_taskbar_action_or_close_clears_the_open_menu() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let open_menu = |m: &mut LauncherModel| {
+            let _ = update(
+                m,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Tile {
+                        id: "firefox".into(),
+                    },
+                    at: (3.0, 4.0),
+                    node: "tile_firefox".into(),
+                },
+            );
+            assert!(m.menu.is_some());
+        };
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::PinToTaskbar("firefox".into()));
+        assert!(m.menu.is_none(), "pin dismisses the menu");
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::UnpinFromTaskbar("firefox".into()));
+        assert!(m.menu.is_none(), "unpin dismisses the menu");
+        open_menu(&mut m);
+        let _ = update(&mut m, LauncherMsg::Close);
+        assert!(m.menu.is_none(), "close clears the menu");
+    }
+
+    #[test]
+    fn pin_from_the_context_menu_clears_it_and_takes_effect() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::App { id: "music".into() },
+                at: (5.0, 6.0),
+                node: "app_music".into(),
+            },
+        );
+        assert!(m.menu.is_some());
+        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        assert!(
+            m.menu.is_none(),
+            "the menu's Pin to Start / Unpin from Start closes it"
+        );
+        assert!(m.pins.is_pinned("music"), "the pin took effect");
+        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        assert!(!m.pins.is_pinned("music"), "the toggled unpin took effect");
+    }
+
+    #[test]
+    fn open_file_location_skips_a_hidden_user_copy_for_the_visible_system_copy() {
+        let base = std::env::temp_dir().join(format!(
+            "icedtea-launcher-locate-shadow-{}",
+            std::process::id()
+        ));
+        let user = base.join("user");
+        let system = base.join("system");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&user).expect("user dir");
+        std::fs::create_dir_all(&system).expect("system dir");
+        std::fs::write(
+            user.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+        )
+        .expect("user fixture");
+        std::fs::write(
+            system.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser\nExec=browser\n",
+        )
+        .expect("system fixture");
+        let (mut m, _) = seeded();
+        m.dirs = vec![user.clone(), system.clone()];
+        m.open = true;
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        // Sanity: the index shows the visible system copy, not the hidden
+        // user copy, so that is the file the menu's icon belongs to.
+        assert!(
+            DesktopIndex::scan(&m.dirs)
+                .iter()
+                .any(|e| e.id == "browser")
+        );
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("browser".into()));
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [system.to_string_lossy().into_owned()],
+            "the visible system copy's directory opens, not the hidden user copy"
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
     fn opening_rescans_only_when_the_app_dirs_changed() {
         // The spec's mtime-gated rescan: steady-state opens do no I/O.
         let dir = std::env::temp_dir().join(format!("icedtea-launcher-fp-{}", std::process::id()));
@@ -2493,5 +4903,634 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().expect("supervisor thread");
+    }
+
+    #[test]
+    fn a_fresh_model_opens_in_pinned_mode() {
+        let wm = Rc::new(MockWm::ok());
+        let m = LauncherModel::new(wm);
+        assert_eq!(
+            m.mode(),
+            Mode::Pinned,
+            "the default empty-query view is Pinned"
+        );
+    }
+
+    #[test]
+    fn sections_are_empty_until_something_is_recorded() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha"), entry("b", "Beta")]);
+        assert!(
+            m.sections().is_empty(),
+            "an untouched recency store yields no section headers, not empty ones"
+        );
+    }
+
+    #[test]
+    fn sections_split_recent_from_most_used_and_cap() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let ids: Vec<String> = (0..12).map(|i| format!("app{i}")).collect();
+        let entries: Vec<DesktopEntry> =
+            ids.iter().map(|id| entry(id, &id.to_uppercase())).collect();
+        m.index = DesktopIndex::from_entries(entries);
+        // app0..app3 launched many times (most used); app4..app11 launched
+        // last (recent). Order of `record` drives `seen`; repeat count
+        // drives `adaptive_score`. The recent batch must outnumber
+        // SECTION_CAP, or the top-SECTION_CAP window spills back into the
+        // most-used batch and the two sections overlap.
+        for _ in 0..5 {
+            for id in &ids[0..4] {
+                m.recency.record(id);
+            }
+        }
+        for id in &ids[4..12] {
+            m.recency.record(id);
+        }
+        let sections = m.sections();
+        assert_eq!(sections.len(), 2, "two headers once recency exists");
+        assert_eq!(sections[0].title, "Recently added");
+        assert_eq!(sections[1].title, "Most used");
+        let most_used: Vec<&str> = sections[1].ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            most_used,
+            vec!["app2", "app3", "app0", "app1", "app10", "app11"],
+            "Most used ranks by adaptive_score, not last-seen: the 5x batch \
+             first (app2/app3 edge app0/app1 on decay), then the freshest \
+             once-launched apps"
+        );
+        assert!(
+            sections[0].ids.iter().all(|id| !ids[0..4].contains(id)),
+            "the most-recently-recorded set is the last batch, not the most used"
+        );
+        assert_eq!(
+            sections[0].ids.len(),
+            SECTION_CAP,
+            "a recent batch larger than the cap truncates to SECTION_CAP"
+        );
+        assert!(
+            sections[0].ids.len() <= SECTION_CAP && sections[1].ids.len() <= SECTION_CAP,
+            "each section is capped"
+        );
+    }
+
+    #[test]
+    fn alphabet_buckets_by_first_letter_ascending_with_hash_last() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("z", "zed"),
+            entry("a2", "Atlas"),
+            entry("a1", "Apple"),
+            entry("b1", "Bravo"),
+            entry("n", "7zip"),
+        ]);
+        let alphabet = m.alphabet();
+        let letters: Vec<char> = alphabet.iter().map(|(c, _)| *c).collect();
+        assert_eq!(letters, vec!['A', 'B', 'Z', '#'], "ascending, '#' last");
+        let a: Vec<&String> = alphabet[0].1.iter().collect();
+        assert_eq!(
+            a,
+            vec!["a1", "a2"],
+            "two apps under 'A' go by name, not in index order"
+        );
+        let hash: Vec<&String> = alphabet[3].1.iter().collect();
+        assert_eq!(hash, vec!["n"], "a non-alphabetic name buckets under '#'");
+    }
+
+    /// Low 9 / spec §3: "non-alphabetic" buckets under `'#'`, so a non-ASCII
+    /// letter buckets by its own letter rather than as `'#'`.
+    #[test]
+    fn alphabet_buckets_non_ascii_letters_by_their_own_letter() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("e", "Émile"),
+            entry("a", "Apple"),
+            entry("n", "7zip"),
+        ]);
+        let alphabet = m.alphabet();
+        let letters: Vec<char> = alphabet.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            letters,
+            vec!['A', 'É', '#'],
+            "É is a letter (own bucket); 7zip is non-alphabetic (# last)"
+        );
+        assert_eq!(alphabet[1].1, vec!["e".to_string()]);
+    }
+
+    /// Critical 1 (spec §1): the rail's Files and Settings buttons fold the
+    /// actions that reach `$HOME` and the settings app. Deleting either
+    /// `.on_click` leaves `fire_unit` `None` and fails this.
+    #[test]
+    fn the_rail_files_and_settings_actions_fold_their_messages() {
+        use icedtea_ui::view::EventKind;
+        let (m, _) = seeded();
+        let v = view(&m);
+        let files = by_id(&v, "launcher_rail_files")
+            .expect("the Files rail action")
+            .handlers
+            .fire_unit(EventKind::Click);
+        assert!(matches!(files, Some(LauncherMsg::OpenHome)));
+        let settings = by_id(&v, "launcher_rail_settings")
+            .expect("the Settings rail action")
+            .handlers
+            .fire_unit(EventKind::Click);
+        assert!(matches!(settings, Some(LauncherMsg::OpenSettings)));
+    }
+
+    /// `OpenHome` opens `$HOME` through the same injected file seam a file
+    /// result uses. Deleting the fold (or making it a no-op) fails the
+    /// recorder assertion.
+    #[test]
+    fn open_home_opens_the_home_directory_through_the_file_seam() {
+        let (mut m, _) = seeded();
+        let home = std::env::var("HOME").expect("HOME is set in the test environment");
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        m.file_open = Rc::new(move |path| {
+            sink.borrow_mut().push(path.to_string());
+            Ok(())
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenHome);
+        assert_eq!(
+            opened.borrow().as_slice(),
+            [home.as_str()],
+            "the rail's Files action must open $HOME"
+        );
+        assert!(quits(&cmd), "a successful open closes the launcher");
+    }
+
+    /// `OpenHome`'s failure path surfaces the cause as a status line (spec §1
+    /// and Error handling), never a silent no-op.
+    #[test]
+    fn open_home_failure_reports_a_status_line() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.file_open = Rc::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no registered handler",
+            ))
+        });
+        let cmd = update(&mut m, LauncherMsg::OpenHome);
+        let status = m.status.clone().expect("a status line");
+        assert!(
+            status.contains("Could not open"),
+            "the failure surfaces: {status}"
+        );
+        assert!(!quits(&cmd), "a failed open leaves the menu up");
+    }
+
+    /// The unset/empty `$HOME` guard is where the "no home" judgement is
+    /// made; it is a status line rather than a silent no-op.
+    #[test]
+    fn home_from_env_rejects_an_unset_or_empty_home() {
+        assert_eq!(home_from_env(Err(std::env::VarError::NotPresent)), None);
+        assert_eq!(home_from_env(Ok(String::new())), None);
+        assert_eq!(
+            home_from_env(Ok("/home/tester".to_string())),
+            Some("/home/tester".to_string())
+        );
+    }
+
+    /// The Settings rail action takes the same spawn path a settings search
+    /// result does (`spawn_settings` → `spawn_app`). Deleting the fold fails
+    /// the recorded spawn.
+    #[test]
+    fn the_settings_rail_action_spawns_the_settings_app() {
+        let (mut m, wm) = seeded();
+        m.open = true;
+        let cmd = update(&mut m, LauncherMsg::OpenSettings);
+        assert_eq!(wm.spawns.borrow().as_slice(), [SETTINGS_APP_ID.to_string()]);
+        assert!(
+            quits(&cmd),
+            "a successful settings spawn closes the launcher"
+        );
+    }
+
+    /// Important 2 / spec §2: the A–Z list is a single *scrollable* list, so
+    /// it is wrapped in the toolkit's scroll container. Removing the wrapper
+    /// leaves the outer node a plain box and fails this.
+    #[test]
+    fn the_az_list_is_wrapped_in_a_scroll_container() {
+        let (m, _) = seeded();
+        let allapps = all_apps(&m);
+        let scroller =
+            by_id(&allapps, "launcher_allapps_scroll").expect("#launcher_allapps_scroll");
+        assert_eq!(
+            scroller.kind,
+            Kind::ScrolledWindow,
+            "the A–Z list must sit in a scroll container"
+        );
+        assert!(
+            by_id(scroller, "launcher_allapps").is_some(),
+            "the list (letter headers, letter-jump key map) stays inside the scroller"
+        );
+        assert!(
+            by_id(scroller, "launcher_back").is_none(),
+            "the way back must not scroll out of reach"
+        );
+    }
+
+    /// Low 8: the content header names the mode rather than always claiming
+    /// "Pinned" over search results.
+    #[test]
+    fn the_content_header_titles_results_in_results_mode() {
+        let (mut m, _) = seeded();
+        let title = |m: &LauncherModel| {
+            by_id(&view(m), "launcher_content_title")
+                .and_then(|node| node.props.str(PropName::Label))
+                .map(str::to_string)
+        };
+        assert_eq!(title(&m).as_deref(), Some("Pinned"));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("mus".into()));
+        assert_eq!(m.mode(), Mode::Results);
+        assert_eq!(title(&m).as_deref(), Some("Results"));
+    }
+
+    /// Low 10: the tile menu's Unpin from Start on a target the index no
+    /// longer holds sets a status line, like the other vanished-target arms.
+    #[test]
+    fn unpin_from_start_on_a_vanished_tile_reports_a_status_line() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Tile { id: "ghost".into() },
+            anchor: (0.0, 0.0),
+        });
+        let _ = update(&mut m, LauncherMsg::UnpinFromStart("ghost".into()));
+        let status = m.status.clone().expect("a status line");
+        assert!(status.contains("ghost"), "names the vanished id: {status}");
+        assert!(m.menu.is_none(), "the menu still closes");
+        // A live id is not a status line: it just unpins.
+        m.status = None;
+        let _ = update(&mut m, LauncherMsg::UnpinFromStart("firefox".into()));
+        assert!(m.status.is_none(), "a live tile just unpins");
+        assert!(m.tiles.groups().is_empty(), "the tile is gone");
+    }
+
+    /// Low 11: the `MenuAnchorReady` early return drops a stale pending
+    /// anchor instead of leaving it behind.
+    #[test]
+    fn menu_anchor_ready_drops_a_stale_pending_anchor() {
+        let (mut m, _) = seeded();
+        *m.menu_pending.borrow_mut() = Some(("app_music".into(), (1.0, 2.0)));
+        // No menu open: the early return fires.
+        let cmd = update(&mut m, LauncherMsg::MenuAnchorReady);
+        assert!(matches!(cmd, Cmd::None));
+        assert!(
+            m.menu_pending.borrow().is_none(),
+            "the early return must clear the pending anchor"
+        );
+    }
+
+    /// Spec §4 / Minor 4: tiles pack into a row-major grid, not a vertical
+    /// stack. Two size-1 tiles share a row; a size-2 tile spans two columns
+    /// (its width request is two `TILE_PX` units).
+    #[test]
+    fn tiles_pack_into_a_row_major_grid() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        m.index = DesktopIndex::from_entries(vec![
+            entry("a", "Alpha"),
+            entry("b", "Beta"),
+            entry("big", "Big"),
+        ]);
+        m.tiles
+            .ingest("Small", &["a".to_string(), "b".to_string()], 1);
+        m.tiles.ingest("Wide", &["big".to_string()], 2);
+        let v = view(&m);
+        let grid = by_id(&v, "tile_grid_Small").expect("the Small grid");
+        assert_eq!(
+            grid.children.len(),
+            1,
+            "two size-1 tiles fit one row of {TILE_COLUMNS}"
+        );
+        let row_ids: Vec<&str> = grid.children[0]
+            .children
+            .iter()
+            .filter_map(|child| child.props.str(PropName::Id))
+            .collect();
+        assert_eq!(row_ids, ["tile_a", "tile_b"], "both tiles share the row");
+        let small = by_id(&v, "tile_a").expect("tile_a");
+        assert_eq!(
+            small.props.float(PropName::WidthRequest, 0.0),
+            f64::from(TILE_PX),
+            "a size-1 tile is one column"
+        );
+        let wide = by_id(&v, "tile_grid_Wide").expect("the Wide grid");
+        assert_eq!(wide.children.len(), 1, "a size-2 tile fills its own row");
+        let big = by_id(&v, "tile_big").expect("tile_big");
+        assert_eq!(
+            big.props.float(PropName::WidthRequest, 0.0),
+            f64::from(TILE_PX) * 2.0,
+            "a size-2 tile spans two columns"
+        );
+    }
+
+    /// Spec §1 / Minor 5: the user chip's initial is a badge, not a bare
+    /// label. Removing the class (or the CSS rule it targets) drops the
+    /// circular chrome.
+    #[test]
+    fn the_user_chip_initial_carries_the_badge_class() {
+        let (m, _) = seeded();
+        let v = view(&m);
+        assert!(
+            by_id(&v, "launcher_user_initial").is_some(),
+            "the chip renders its initial as an addressable node"
+        );
+        let found = classes(&v, "launcher_user_initial");
+        assert!(
+            found.iter().any(|class| class == "user-initial"),
+            "the initial must carry the `.user-initial` badge class: {found:?}"
+        );
+    }
+
+    /// One app pinned, listed and tiled has three rows; the arrows and the
+    /// viewport follow the one the selection is actually in.
+    #[test]
+    fn the_selection_knows_which_pane_it_is_in() {
+        let (mut m, _) = seeded();
+        let at = |m: &LauncherModel| selected_node_id(m, &m.results()).expect("a selection");
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(at(&m), "app_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(at(&m), "pinned_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "app_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "tile_firefox", "Right must not stick on the list");
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(at(&m), "tile_firefox", "one tile: Down stays in its pane");
+    }
+
+    /// The index is ordered by desktop id, the A–Z list by name.
+    #[test]
+    fn the_arrows_follow_the_a_to_z_order() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.index = DesktopIndex::from_entries(vec![
+            entry("firefox", "Firefox"),
+            entry("org.gnome.Calculator", "Calculator"),
+            entry("vlc", "VLC"),
+        ]);
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+            seen.push(m.results()[m.selected.expect("a selection")].title.clone());
+        }
+        assert_eq!(seen, ["Calculator", "Firefox", "VLC"]);
+    }
+
+    /// Sibling rows sharing a key make the reconciler rebuild one of them on
+    /// every update, dropping its focus.
+    #[test]
+    fn an_app_in_both_sections_gets_two_row_keys() {
+        let (mut m, _) = seeded();
+        m.recency.record("firefox");
+        let v = view(&m);
+        let key = |id: &str| by_id(&v, id).expect("a section row").key.clone();
+        let (recent, used) = (
+            key("section_recently_added_firefox"),
+            key("section_most_used_firefox"),
+        );
+        assert!(recent.is_some() && recent != used, "{recent:?} / {used:?}");
+    }
+
+    #[test]
+    fn unpinning_a_tile_removes_the_tile_and_keeps_the_pin() {
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::UnpinFromStart("firefox".into()));
+        assert!(by_id(&view(&m), "tile_firefox").is_none());
+        assert!(m.tiles.groups().is_empty(), "the emptied group goes too");
+        assert!(m.pins.is_pinned("firefox"));
+    }
+
+    #[test]
+    fn a_long_name_is_cut_with_an_ellipsis() {
+        assert_eq!(row_text("Firefox", 7), "Firefox");
+        assert_eq!(row_text("Firefox ESR", 7), "Firefo\u{2026}");
+        assert_eq!(row_text("a\nb", 7), "ab");
+        assert_eq!(row_text("Tiếng Việt", 10), "Tiếng Việt");
+        assert_eq!(row_text("A–B’s “C”", 9), "A–B’s “C”");
+        assert_eq!(row_text("日本語", 6), "日本語");
+        assert_eq!(row_text("日本語版", 6), "日本\u{2026}");
+    }
+
+    /// `xdg-open` exits with a syntax error on any option it does not know,
+    /// `--` included, so the path must be its only argument.
+    #[test]
+    fn the_opener_gets_the_path_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("icedtea-opener-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (stub, out) = (dir.join("open"), dir.join("args"));
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {0}.part && mv {0}.part {0}\n",
+                out.display()
+            ),
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        open_detached(stub.to_str().expect("utf-8"), "/home/user").expect("spawns");
+        let mut args = None;
+        for _ in 0..200 {
+            args = std::fs::read_to_string(&out).ok();
+            if args.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(args.as_deref(), Some("/home/user\n"));
+    }
+
+    /// The debounced copy of an edit arrives up to 150 ms after it.
+    #[test]
+    fn a_repeated_search_text_changes_nothing() {
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
+        assert_eq!(m.selected, Some(0));
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        assert_eq!(m.mode(), Mode::AllApps);
+    }
+
+    #[test]
+    fn sections_list_only_installed_apps() {
+        let (mut m, _) = seeded();
+        m.recency.record("music");
+        for n in 0..SECTION_CAP {
+            m.recency.record(&format!("uninstalled{n}"));
+        }
+        for section in m.sections() {
+            assert_eq!(section.ids, ["music"], "{}", section.title);
+        }
+        m.index = DesktopIndex::from_entries(Vec::new());
+        assert!(m.sections().is_empty(), "no bare headers");
+    }
+
+    #[test]
+    fn an_icon_the_theme_lacks_becomes_a_letter() {
+        let dir = std::env::temp_dir().join(format!("icedtea-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for id in ["here", "gone"] {
+            std::fs::write(
+                dir.join(format!("{id}.desktop")),
+                format!("[Desktop Entry]\nName={id}\nExec=true\nIcon={id}\n"),
+            )
+            .expect("fixture");
+        }
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.dirs = vec![dir.clone()];
+        m.icon_names = Some(["here".to_string()].into());
+        m.open();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let v = view(&m);
+        assert!(by_id(&v, "app_here_image").is_some());
+        assert!(by_id(&v, "app_gone_glyph").is_some());
+    }
+
+    /// Enter must not launch a row chosen in a list that is gone, or before
+    /// the focus went to something else.
+    #[test]
+    fn leaving_the_list_or_moving_the_focus_drops_the_selection() {
+        for msg in [LauncherMsg::BackToPinned, LauncherMsg::FocusMoved] {
+            let (mut m, _) = seeded();
+            let _ = update(&mut m, LauncherMsg::AllAppsToggled);
+            let _ = update(&mut m, LauncherMsg::LetterJump('m'));
+            assert!(m.selected.is_some());
+            let _ = update(&mut m, msg);
+            assert_eq!(m.selected, None);
+        }
+    }
+
+    /// Nothing of the popup is left over around the rows, and no row is cut
+    /// off, whatever the menu holds.
+    #[test]
+    fn the_menu_popup_is_as_tall_as_its_rows() {
+        use icedtea_ui::anim::{Clock, ManualClock};
+        use icedtea_ui::gallery::Theme;
+        for theme in [Theme::Dark, Theme::Light] {
+            for target in [
+                MenuTarget::App { id: "a".into() },
+                MenuTarget::Tile { id: "a".into() },
+            ] {
+                let (mut m, _) = seeded();
+                m.menu = Some(ContextMenu {
+                    target,
+                    anchor: (0.0, 0.0),
+                });
+                let rows = context_menu_view(&m).children.len();
+                let height = menu_height(rows);
+                let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+                let probe = icedtea_ui::view::App::new(m, update, context_menu_view)
+                    .probe(
+                        (MENU_WIDTH, height),
+                        crate::style::sheet_for(theme),
+                        icedtea_ui::text::FontDatabase::new(),
+                        icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                        clock,
+                    )
+                    .expect("the menu lays out offscreen");
+                let boxes: Vec<Rect> = probe
+                    .root()
+                    .descendants()
+                    .filter(|n| n.id().is_some_and(|id| id.as_str().starts_with("menu_")))
+                    .filter_map(|n| probe.allocation(&n).map(|a| a.border_box))
+                    .collect();
+                assert_eq!(boxes.len(), rows);
+                let (first, last) = (boxes[0], boxes[rows - 1]);
+                assert!(first.y >= 0.0 && first.y <= 12.0, "{first:?} of {height}");
+                let below = height as f32 - last.bottom();
+                assert!((0.0..=12.0).contains(&below), "{last:?} of {height}");
+                assert!(first.width >= MENU_WIDTH as f32 - 24.0, "{first:?}");
+            }
+        }
+    }
+
+    /// The popup opens after the fold that asked for it. A menu closed or
+    /// asked for elsewhere in that fold must not get it.
+    #[test]
+    fn a_menu_popup_that_opens_too_late_is_closed() {
+        let open = |id: &str| LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::App { id: id.into() },
+            at: (0.0, 0.0),
+            node: format!("app_{id}"),
+        };
+        for then in [LauncherMsg::ContextMenuDismissed, open("b")] {
+            let (mut m, _) = seeded();
+            let _ = update(&mut m, open("a"));
+            assert!(matches!(
+                update(&mut m, LauncherMsg::MenuAnchorReady),
+                Cmd::OpenPopup { .. }
+            ));
+            let _ = update(&mut m, then);
+            let key = PopupKey::from_raw(1);
+            let cmd = update(&mut m, LauncherMsg::MenuPopupOpened(key));
+            assert!(matches!(cmd, Cmd::ClosePopup(k) if k == key), "{cmd:?}");
+            assert!(m.menu_key.is_none());
+            // The second menu still opens.
+            if m.menu.is_some() {
+                assert!(matches!(
+                    update(&mut m, LauncherMsg::MenuAnchorReady),
+                    Cmd::OpenPopup { .. }
+                ));
+            }
+        }
+    }
+
+    /// A menu that did not open is not there to dismiss: typing and Escape
+    /// are the launcher's again.
+    #[test]
+    fn a_menu_popup_that_fails_to_open_leaves_no_menu() {
+        use icedtea_ui::view::PopupEvent;
+        let open = |id: &str| LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::App { id: id.into() },
+            at: (0.0, 0.0),
+            node: format!("app_{id}"),
+        };
+        let failed = || menu_popup_message(PopupEvent::OpenFailed).expect("mapped");
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, open("a"));
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, failed());
+        assert!(m.menu.is_none() && !m.menu_open.get());
+        // One asked for in the meantime is unaffected.
+        let _ = update(&mut m, open("a"));
+        let _ = update(&mut m, LauncherMsg::MenuAnchorReady);
+        let _ = update(&mut m, open("b"));
+        let _ = update(&mut m, failed());
+        assert!(m.menu.is_some() && m.menu_open.get());
+    }
+
+    /// The prompt says what the next press does: a click elsewhere moves the
+    /// focus and leaves both, anything else takes both away.
+    #[test]
+    fn the_logout_prompt_is_there_exactly_while_it_is_armed() {
+        let (mut m, wm) = seeded();
+        let logout = || LauncherMsg::Power(PowerAction::Logout);
+        let _ = update(&mut m, logout());
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert!(m.status.is_none(), "{:?}", m.status);
+        let _ = update(&mut m, logout());
+        for msg in [
+            LauncherMsg::FocusMoved,
+            LauncherMsg::SearchFocused(true),
+            LauncherMsg::SearchChanged(String::new()),
+        ] {
+            let _ = update(&mut m, msg);
+        }
+        assert!(m.status.is_some());
+        assert_eq!(wm.quits.get(), 0);
+        let _ = update(&mut m, logout());
+        assert_eq!(wm.quits.get(), 1);
     }
 }

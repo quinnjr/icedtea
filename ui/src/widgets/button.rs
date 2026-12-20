@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use crate::css::node::Node;
 use crate::css::value::image::IconRef;
-use crate::view::controller::{Controller, DndState, Event, EventCx};
+use crate::view::controller::{Controller, DndState, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{PointerState, Universal};
 use crate::window::focus::FocusCause;
@@ -150,11 +150,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         self.dnd.accepts(offered)
     }
 
-    fn cancel_press(&mut self, node: &Node) {
-        self.pointer.pressed = false;
-        node.set_state(crate::css::node::PseudoStates::ACTIVE, false);
-    }
-
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let image = props.get(PropName::Icon).is_some().then(|| {
             let image = Node::new("image");
@@ -232,6 +227,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        // A press on a child (a row's icon or name) passes through here on the
+        // way down too. Completing the click then would end the dispatch
+        // before the raw `on_pointer_up` handlers, which fire on the way back.
+        if cx.phase == Phase::Capture {
+            return Vec::new();
+        }
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }

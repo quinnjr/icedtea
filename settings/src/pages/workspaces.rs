@@ -93,7 +93,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     box_(
         Orientation::Vertical,
         [
-            list_box(rows).id("workspaces_list").vexpand(true),
+            list_box(rows).id("workspaces_list"),
             button("Add workspace")
                 .id("workspaces_add")
                 .halign(Align::Start)

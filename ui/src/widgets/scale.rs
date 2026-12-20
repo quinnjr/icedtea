@@ -327,6 +327,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
         self.apply(node);
     }
 
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // `trough`/`slider`/`highlight` are subnodes this controller owns
         // directly rather than `View` children (see `ProgressBarC::measure`'s
@@ -362,12 +366,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             cx.handled = true;
         };
         match &local_ev {
-            Event::PointerDown { local, .. } => {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
                 self.drag = Some(self.value);
                 commit(self, *local, cx);
             }
             Event::PointerMotion { local } if self.drag.is_some() => commit(self, *local, cx),
-            Event::PointerUp { .. } => {
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => {
                 self.drag = None;
                 self.fine_tune = false;
                 self.apply(cx.node);

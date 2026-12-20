@@ -55,6 +55,11 @@ fn hittable(node: &Node, styles: &StyleMap, respect_sensitive: bool) -> bool {
     if respect_sensitive && node.states().contains(PseudoStates::DISABLED) {
         return false;
     }
+    // A scroller's edge glow is paint, not a widget: GTK draws it in the
+    // scrolled window's own snapshot, so a click there lands on the content.
+    if matches!(&*node.name(), "overshoot" | "undershoot") {
+        return false;
+    }
     // Contract deviation 10: GTK 4 has no `visibility` property, so an
     // invisible widget reaches this layer as `opacity: 0` or as a node with no
     // allocation (checked by the caller).

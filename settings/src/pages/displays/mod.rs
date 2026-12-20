@@ -86,8 +86,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             [label(UNAVAILABLE_TEXT)
                 .id("displays_unavailable")
                 .halign(Align::Center)
-                .valign(Align::Center)
-                .vexpand(true)],
+                .valign(Align::Center)],
         )
         .id("displays");
     }
@@ -99,7 +98,6 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                 [canvas::view(m), controls::view(m)],
             )
             .spacing(12u32)
-            .vexpand(true)
             .id("displays_content"),
             footer(m),
         ],

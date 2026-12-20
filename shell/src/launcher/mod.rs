@@ -70,6 +70,14 @@ pub(crate) fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Read and parse one `.desktop` file.
+fn read_entry(id: &str, path: &Path) -> Option<DesktopEntry> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut entry = parse_entry_with_id(id, &text)?;
+    entry.symlink = path.is_symlink();
+    Some(entry)
+}
+
 /// Index of visible desktop entries.
 #[derive(Debug, Default)]
 pub struct DesktopIndex {
@@ -99,10 +107,6 @@ impl DesktopIndex {
         let mut seen: HashSet<String> = HashSet::new();
         let mut apps = Vec::new();
         for path in desktop_paths(dirs) {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
             let id = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -110,8 +114,7 @@ impl DesktopIndex {
             if id.is_empty() || seen.contains(id) {
                 continue;
             }
-            let visible =
-                parse_entry_with_id(id, &text).filter(|entry| entry.visible_in(SHOW_IN_ENV));
+            let visible = read_entry(id, &path).filter(|entry| entry.visible_in(SHOW_IN_ENV));
             if let Some(entry) = visible {
                 seen.insert(id.to_string());
                 apps.push(entry);
@@ -346,6 +349,59 @@ impl PinStore {
     }
 }
 
+/// One app pinned to the taskbar, as the bar needs it: the bar has no desktop
+/// index of its own.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskbarPin {
+    /// The desktop file id, which is what launches it.
+    pub id: String,
+    /// The app id its windows report when that is not the desktop file id.
+    pub wm_class: Option<String>,
+}
+
+impl TaskbarPin {
+    /// Whether a window reporting `app_id` belongs to this app.
+    pub fn owns(&self, app_id: &str) -> bool {
+        self.id.eq_ignore_ascii_case(app_id)
+            || self
+                .wm_class
+                .as_deref()
+                .is_some_and(|class| class.eq_ignore_ascii_case(app_id))
+    }
+}
+
+impl From<&str> for TaskbarPin {
+    fn from(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            wm_class: None,
+        }
+    }
+}
+
+/// Pair each pinned id with its desktop file's `StartupWMClass`, reading only
+/// the pinned apps' files.
+///
+/// A pin whose app is gone, or that the compositor would refuse to launch, is
+/// left out: its button could not do anything. The saved list keeps it, so the
+/// pin is back when the app is.
+pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
+    let paths = desktop_paths(dirs);
+    ids.iter()
+        .filter_map(|id| {
+            let entry = paths
+                .iter()
+                .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
+                .filter_map(|path| read_entry(id, path))
+                .find(|entry| entry.visible_in(SHOW_IN_ENV) && entry.launchable())?;
+            Some(TaskbarPin {
+                id: id.clone(),
+                wm_class: entry.wm_class,
+            })
+        })
+        .collect()
+}
+
 /// Named tile groups (ordered) with ordered member ids.
 ///
 /// The group shape is `icedtea_registry_schema::TileGroup` (single owner: the config
@@ -431,6 +487,15 @@ impl TileStore {
         let insert_at = insert_at.min(self.groups[dst_group].ids.len());
         self.groups[dst_group].ids.insert(insert_at, moved);
         true
+    }
+
+    /// Remove `id`'s tile from every group holding it, pruning a group that
+    /// leaves empty.
+    pub fn remove(&mut self, id: &str) {
+        for group in &mut self.groups {
+            group.ids.retain(|assigned| assigned != id);
+        }
+        self.groups.retain(|group| !group.ids.is_empty());
     }
 
     /// The `(group index, member index)` of `id`, if assigned anywhere.
@@ -586,6 +651,10 @@ mod tests {
             nodisplay: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
+            wm_class: None,
+            terminal: false,
+            try_exec: None,
+            symlink: false,
         }
     }
 
@@ -1226,5 +1295,53 @@ mod tests {
         assert_eq!(dirs.len(), 2);
         assert!(dirs[0].ends_with(".local/share/applications"));
         assert!(dirs[1].ends_with("usr/share/applications"));
+    }
+
+    #[test]
+    fn a_taskbar_pin_owns_windows_by_id_or_startup_wm_class() {
+        let dir = tmpdir();
+        std::fs::write(
+            dir.join("code.desktop"),
+            "[Desktop Entry]\nName=Code\nExec=code\nStartupWMClass=code-url\n",
+        )
+        .unwrap();
+        let pins = resolve_taskbar_pins(
+            &["code".to_string(), "gone".to_string()],
+            std::slice::from_ref(&dir),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(pins.len(), 1, "an uninstalled app has no button");
+        for app_id in ["code", "Code", "Code-URL"] {
+            assert!(pins[0].owns(app_id), "{app_id}");
+        }
+        assert!(!pins[0].owns("codeblocks"));
+    }
+
+    #[test]
+    fn an_app_the_compositor_would_refuse_has_no_taskbar_button() {
+        let dir = tmpdir();
+        let write = |id: &str, extra: &str| {
+            std::fs::write(
+                dir.join(format!("{id}.desktop")),
+                format!("[Desktop Entry]\nName=A\nExec=a\n{extra}"),
+            )
+            .unwrap();
+        };
+        write("plain", "TryExec=sh\n");
+        write("terminal", "Terminal=true\n");
+        write("missing", "TryExec=icedtea-no-such-binary\n");
+        write("odd name", "");
+        std::os::unix::fs::symlink(dir.join("plain.desktop"), dir.join("link.desktop")).unwrap();
+        let ids = ["plain", "terminal", "missing", "odd name", "link"].map(String::from);
+        let pins = resolve_taskbar_pins(&ids, std::slice::from_ref(&dir));
+        let index = DesktopIndex::from_entries(DesktopIndex::scan(std::slice::from_ref(&dir)));
+        let launchable = ids
+            .iter()
+            .filter(|id| index.find(id).is_some_and(DesktopEntry::launchable))
+            .collect::<Vec<_>>();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
+        assert_eq!(pinned, ["plain"]);
+        assert_eq!(launchable, ["plain"], "the index agrees");
     }
 }

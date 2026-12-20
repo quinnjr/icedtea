@@ -106,9 +106,11 @@ existing indices never move; `ALL` 21 → 27).
 
 The behavior behind `drag_offer`/`drop_accepts` and those six arms is
 `view::controller::DndState`; `GenericC` holds one, and a dedicated
-controller opts in by holding one too (see §6). `Controller::cancel_press`,
-called by `deliver` on `DragStart`, is the one per-controller hook: it clears
-that controller's own press latch so the completing release is a drop/cancel.
+controller opts in by holding one too (see §6). `Event::PointerCancel`, sent
+to everything the press reached when a drag begins, clears each controller's
+own press latch so the completing release is a drop/cancel. A widget that is
+moving something of its own (`Controller::is_dragging`: a slider, a divider)
+keeps the press, and no drag begins around it.
 
 ### 4.3 Highlight
 
@@ -148,12 +150,11 @@ clear, covered by a deletion-verified test.
   `ListBoxRow`; `Button`/`Box`/`Label` have their own controllers whose trait
   defaults kept them out). The follow-up ships: the three fields and the six
   `Event` arms live in a shared `DndState` that a dedicated controller holds,
-  and `Controller::cancel_press` clears that controller's own press latch on
+  and `Event::PointerCancel` clears that controller's own press latch before
   `DragStart` (so a drag is never also a click). Adopted: `ButtonC`, `EntryC`,
   `LabelC`, `ListBoxC`. The rest of the kind table is the same two-line
-  delegation (`self.dnd.set_prop`, `self.dnd.on_event`) plus a `cancel_press`
-  override where the controller latches a press; it is left to the widget
-  owners as the remaining mechanical work.
+  delegation (`self.dnd.set_prop`, `self.dnd.on_event`); it is left to the
+  widget owners as the remaining mechanical work.
 - **Touch drags.** Pointer only. (M4.2 covers touch crate-side; a toolkit
   touch-drag arm is a follow-up, same shape as §5's motion arm.)
 - **Drag icons / drag cursors.** No pixmap follows the pointer: `start_drag`
@@ -247,7 +248,7 @@ half, because its result does not gate in-surface routing.
      `DragStart`, click fires).
   5. a dedicated `Button` source dropping on a dedicated `Entry` target
      (per-kind adoption), and a drag released back over its source proving
-     `cancel_press` keeps it from also clicking.
+     `PointerCancel` keeps it from also clicking.
   6. a recording `DragSeat`: a `Refused` seat leaves the drag internal and
      sees the request shape (serial = the arming press serial, mimes, bytes);
      an `Accepted` seat issues the offer but leaves the toolkit's in-surface

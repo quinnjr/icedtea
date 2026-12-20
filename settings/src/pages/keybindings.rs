@@ -75,6 +75,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             .margin(16, 16, 16, 16),
     )
     .id("keybindings_list")
+    .halign(icedtea_ui::layout::Align::Fill)
     .vexpand(true)
     .hexpand(true)
 }

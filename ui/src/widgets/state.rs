@@ -61,6 +61,8 @@ struct Pending {
     /// `GtkWidget:visible` for a controller-owned node, folded into taffy by
     /// [`flush_layout`] as `display: none`.
     displayed: Option<bool>,
+    /// This node is a scroll container ([`set_viewport`]).
+    viewport: Option<crate::layout::Viewport>,
     node: Option<Node>,
 }
 
@@ -755,6 +757,17 @@ pub(crate) fn set_displayed(node: &Node, on: bool) {
     });
 }
 
+/// Record that `node` is a scroll container with this offset and these
+/// content bounds; [`flush_layout`] folds it in.
+pub(crate) fn set_viewport(node: &Node, viewport: crate::layout::Viewport) {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let entry = p.entry_mut(node);
+        entry.viewport = Some(viewport);
+        entry.node = Some(node.clone());
+    });
+}
+
 /// Record that every child of `node` should expand on `orientation`'s axis
 /// while `on` holds, applied to whatever children `node` has when
 /// [`flush_layout`] next runs.
@@ -800,6 +813,9 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
             }
             if let Some((w, h)) = entry.size_request {
                 tree.set_size_floor(node, w, h);
+            }
+            if let Some(viewport) = entry.viewport {
+                tree.set_viewport(node, viewport);
             }
             if let Some((gap, orientation)) = entry.gap {
                 // GTK's own gap property and CSS `border-spacing` both

@@ -18,6 +18,7 @@ serde.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 jiff.workspace = true
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 icedtea-harness = { path = "../harness" }

@@ -1099,6 +1099,9 @@ struct ClientState {
     /// by the `wl_data_source` and `zwlr_data_control_source_v1` send handlers,
     /// since a client owns the selection through one or the other, never both.
     source_sends: u32,
+    /// How many of this client's `wl_data_source`s the compositor has
+    /// cancelled, each because another source took the selection over.
+    source_cancels: u32,
 
     // --- data-control (M4.1) ---
     data_control_manager: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
@@ -1836,6 +1839,9 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for ClientState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(event, wl_data_source::Event::Cancelled) {
+            state.source_cancels = state.source_cancels.saturating_add(1);
+        }
         // The paste side asked for the data on `fd`: write our payload and drop
         // the fd (close), so the reader sees EOF after the bytes.
         if let wl_data_source::Event::Send { mime_type, fd } = event
@@ -4215,6 +4221,11 @@ impl TestClient {
         self.queue
             .roundtrip(&mut self.state)
             .expect("roundtrip on a live connection");
+    }
+
+    /// How many of this client's clipboard sources have been replaced.
+    pub fn source_cancels(&self) -> u32 {
+        self.state.source_cancels
     }
 
     /// How many `send` requests this client's source(s) have serviced.

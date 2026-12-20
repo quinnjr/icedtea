@@ -14,6 +14,8 @@ use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 use crate::{as_record_list, as_str, as_str_list, as_u64, spec};
 
 pub const PINNED: &str = "/org/icedtea/launcher/pinned";
+/// App ids pinned to the taskbar, in pin order.
+pub const TASKBAR_PINNED: &str = "/org/icedtea/launcher/taskbar_pinned";
 pub const TILE_GROUPS: &str = "/org/icedtea/launcher/tile_groups";
 pub const RECENCY_ROOT: &str = "/org/icedtea/launcher/recency";
 
@@ -24,6 +26,12 @@ pub fn specs() -> Vec<KeySpec> {
             Tag::StrList,
             Value::StrList(Vec::new()),
             "Pinned app ids in tile order.",
+        ),
+        spec(
+            TASKBAR_PINNED,
+            Tag::StrList,
+            Value::StrList(Vec::new()),
+            "App ids pinned to the taskbar, in pin order.",
         ),
         spec(
             TILE_GROUPS,
@@ -52,6 +60,10 @@ pub struct LauncherConfig {
     pub pinned: Vec<String>,
     pub tile_groups: Vec<TileGroup>,
     pub recency: HashMap<String, (u64, u64)>,
+    /// App ids pinned to the taskbar, in pin order. Absent (as in an imported
+    /// pre-registry database) means none.
+    #[serde(default)]
+    pub taskbar_pinned: Vec<String>,
 }
 
 /// One key per app, holding `Record{count, last_seq}`. A record at the app node
@@ -102,51 +114,58 @@ fn record_to_tile_group(
     Ok(TileGroup { name, ids, size })
 }
 
+/// One recency row's `(count, last_seq)`.
+fn recency_of(
+    row: &std::collections::BTreeMap<String, Value>,
+    path: &str,
+) -> Result<(u64, u64), RegistryError> {
+    let field = |name: &str| {
+        row.get(name)
+            .cloned()
+            .map_or(Ok(0), |value| as_u64(value, path))
+    };
+    Ok((field("count")?, field("last_seq")?))
+}
+
 impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let (pinned, _) = reg.get(PINNED)?;
+        // A daemon still running from before this key existed has no default
+        // for it. That must not fail the whole config: a caller falling back
+        // to defaults could then save them over everything.
+        let taskbar_pinned = match reg.get(TASKBAR_PINNED) {
+            Ok((value, _)) => as_str_list(value, TASKBAR_PINNED)?,
+            Err(RegistryError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
         let (groups, _) = reg.get(TILE_GROUPS)?;
-        let mut recency = HashMap::new();
-        for (path, _) in reg.list(RECENCY_ROOT, false)? {
-            let app_id = path
-                .strip_prefix(&format!("{RECENCY_ROOT}/"))
-                .unwrap_or(&path)
-                .to_string();
-            let (value, _) = reg.get(&path)?;
-            let Value::Record(row) = value else {
-                return Err(RegistryError::TypeMismatch {
-                    path: path.clone(),
-                    expected: Tag::Record,
-                    got: value.tag(),
-                });
-            };
-            let count = row
-                .get("count")
-                .cloned()
-                .map(|v| as_u64(v, &path))
-                .transpose()?
-                .unwrap_or(0);
-            let last_seq = row
-                .get("last_seq")
-                .cloned()
-                .map(|v| as_u64(v, &path))
-                .transpose()?
-                .unwrap_or(0);
-            recency.insert(app_id, (count, last_seq));
-        }
+        let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
+            .into_iter()
+            .collect();
         Ok(LauncherConfig {
             pinned: as_str_list(pinned, PINNED)?,
             tile_groups: as_record_list(groups, TILE_GROUPS)?
                 .into_iter()
-                .map(record_to_tile_group)
-                .collect::<Result<_, _>>()?,
+                .filter_map(|row| {
+                    record_to_tile_group(row)
+                        .inspect_err(
+                            |err| tracing::warn!(%err, "skipping an unreadable tile group"),
+                        )
+                        .ok()
+                })
+                .collect(),
             recency,
+            taskbar_pinned,
         })
     }
 
     pub fn entries(&self) -> Vec<(String, Value)> {
         let mut entries = vec![
             (PINNED.to_string(), Value::StrList(self.pinned.clone())),
+            (
+                TASKBAR_PINNED.to_string(),
+                Value::StrList(self.taskbar_pinned.clone()),
+            ),
             (
                 TILE_GROUPS.to_string(),
                 Value::RecordList(self.tile_groups.iter().map(tile_group_to_record).collect()),
@@ -182,5 +201,86 @@ mod tests {
         };
         let back = record_to_tile_group(tile_group_to_record(&group)).unwrap();
         assert_eq!(back, group);
+    }
+
+    /// A daemon from before the key existed has no default for it.
+    #[test]
+    fn a_daemon_without_the_taskbar_key_still_loads_the_rest() {
+        let old = icedtea_registry::Schema::new(
+            crate::first_party_schema()
+                .into_iter()
+                .filter(|spec| spec.path != TASKBAR_PINNED)
+                .collect(),
+        )
+        .unwrap();
+        let store = icedtea_registry::Store::in_memory(old).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert!(
+            LauncherConfig::load(&reg)
+                .unwrap()
+                .taskbar_pinned
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_row_costs_only_itself() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let group = TileGroup {
+            name: "Web".into(),
+            ids: vec!["firefox".into()],
+            size: 2,
+        };
+        let config = LauncherConfig {
+            pinned: vec!["firefox".into()],
+            tile_groups: vec![group.clone()],
+            recency: HashMap::from([("foot".to_string(), (3, 7))]),
+            ..LauncherConfig::default()
+        };
+        config.save(&reg).unwrap();
+        let mut bad = tile_group_to_record(&group);
+        bad.insert("size".to_string(), Value::Str("big".into()));
+        reg.set_many(&[
+            (recency_path("bad"), Value::Str("not a record".into())),
+            (
+                TILE_GROUPS.to_string(),
+                Value::RecordList(vec![bad, tile_group_to_record(&group)]),
+            ),
+        ])
+        .unwrap();
+        let back = LauncherConfig::load(&reg).unwrap();
+        assert_eq!(back.pinned, config.pinned);
+        assert_eq!(back.tile_groups, config.tile_groups);
+        assert_eq!(back.recency, config.recency);
+        back.save(&reg).unwrap();
+        assert!(
+            reg.get(&recency_path("bad")).is_err(),
+            "and saving drops it"
+        );
+    }
+
+    #[test]
+    fn taskbar_pins_round_trip_and_default_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            icedtea_registry::Store::open(&dir.path().join("registry.redb"), crate::schema())
+                .unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert!(
+            LauncherConfig::load(&reg)
+                .unwrap()
+                .taskbar_pinned
+                .is_empty()
+        );
+
+        let config = LauncherConfig {
+            taskbar_pinned: vec!["firefox".into(), "foot".into()],
+            ..LauncherConfig::default()
+        };
+        config.save(&reg).unwrap();
+        let back = LauncherConfig::load(&reg).unwrap();
+        assert_eq!(back.taskbar_pinned, config.taskbar_pinned);
+        assert!(back.pinned.is_empty(), "the taskbar's pins are their own");
     }
 }

@@ -18,11 +18,12 @@ mod support;
 use support::{assert_quiescent, spawn_app, tmpdir, wait_for, write_entry};
 
 /// Shell-side decision for one file's text: the raw `Exec` iff the entry
-/// parses and is visible in this desktop, mirroring exactly what the
-/// launcher's index keeps for launching.
+/// parses, is visible in this desktop and counts as launchable, which is what
+/// the launcher offers to pin to the taskbar.
 fn shell_decision(id: &str, text: &str) -> Option<String> {
     icedtea_shell::launcher::parse_entry_with_id(id, text)
         .filter(|entry| entry.visible_in(icedtea_shell::launcher::SHOW_IN_ENV))
+        .filter(|entry| entry.launchable())
         .map(|entry| entry.exec)
 }
 
@@ -93,6 +94,29 @@ fn parse_decisions_agree_on_both_sides() {
         (
             "[Desktop Entry]\nType=Application\nName=T\nExec=t\n",
             Some("t".to_string()),
+        ),
+        // No terminal to run these in.
+        ("[Desktop Entry]\nName=T\nExec=t\nTerminal=TRUE\n", None),
+        (
+            "[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n",
+            Some("t".to_string()),
+        ),
+        // TryExec must name an installed program, unless it is empty.
+        (
+            "[Desktop Entry]\nName=A\nExec=a\nTryExec=sh\n",
+            Some("a".to_string()),
+        ),
+        (
+            "[Desktop Entry]\nName=A\nExec=a\nTryExec=\n",
+            Some("a".to_string()),
+        ),
+        (
+            "[Desktop Entry]\nName=A\nExec=a\nTryExec=/icedtea/no/such/binary\n",
+            None,
+        ),
+        (
+            "[Desktop Entry]\nName=A\nExec=a\nTryExec=icedtea-no-such-binary\n",
+            None,
         ),
         // Comments, blank lines, and other groups never leak in.
         (

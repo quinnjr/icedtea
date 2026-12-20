@@ -159,19 +159,22 @@ mod tests {
         // from FrameC makes the child overlap the border and the pixel one
         // in from the top edge stops being the border colour.
         //
-        // Reconciliation: `Container::Box`'s children centre in their parent
-        // when they carry no per-child `ChildLayout`
-        // (`layout::Container::Box`'s doc comment). `PropName::Halign`/
-        // `Vexpand` are honored on a plain child now, but this frame requests
-        // neither, so it still sizes to its content and lands centred -- the
-        // centred *unaligned* base, not `Fill`; `(79, 15)`/`(79, 20)` are that
-        // same centred frame's own top border stroke and the background just
-        // inside it.
+        // The frame sizes to its content and lands centred, so where its top
+        // edge falls depends on the host's font. Look for the stroke itself:
+        // a row of one solid colour across the middle that is not the
+        // background the row below it shows.
         let out = frames((), update, view, (160, 60), vec![ScriptStep::Capture]);
-        let border = px(&out, 0, 79, 15);
-        let interior = px(&out, 0, 79, 20);
-        assert_ne!(
-            border, interior,
+        let solid = |y: u32| {
+            let colour = px(&out, 0, 72, y);
+            (72..88)
+                .all(|x| px(&out, 0, x, y) == colour)
+                .then_some(colour)
+        };
+        let background = px(&out, 0, 0, 0);
+        assert!(
+            (0..59).any(|y| {
+                solid(y).is_some_and(|c| c != background) && solid(y + 1) == Some(background)
+            }),
             "the frame paints a border Adwaita gives it"
         );
     }

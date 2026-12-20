@@ -275,8 +275,9 @@ mod tests {
             .expect("offscreen run");
 
         // Inside the overlay child's own 40x20 rectangle: blue only if it
-        // painted on top of the main child, as `GtkOverlay` requires.
-        let overlaid = px(&out, 0, 10, 10);
+        // painted on top of the main child, as `GtkOverlay` requires. Right
+        // in its corner, clear of the label's glyphs in any font.
+        let overlaid = px(&out, 0, 1, 1);
         // Outside that rectangle, but still inside the main child: red
         // either way, confirming the main child did paint at all.
         let main_only = px(&out, 0, 150, 50);

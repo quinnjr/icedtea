@@ -150,6 +150,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                 cx.handled = true;
             }
         }
+        // Focus given to it by the app, not a click: what was typed so far is
+        // there to be gone on with.
+        if matches!(
+            ev,
+            Event::FocusIn {
+                cause: FocusCause::Programmatic
+            }
+        ) {
+            self.edit.cursor = self.edit.buffer.len();
+            self.edit.anchor = None;
+        }
         // An IME session follows the focus; composition applies to the
         // shared engine. See `TextEditState::ime_event`.
         if let Some(msgs) = self
