@@ -2525,6 +2525,14 @@ impl State {
             }
         }
         if self.runtime_has_explicit_grab() {
+            // Not one that only takes it on demand, from one that wants it.
+            let wants = |id| rt.is_some_and(|rt| rt.layer_surface_wants_keyboard_now(id));
+            let holder = self
+                .layer_focus
+                .filter(|_| layer_holds_keyboard_focus(self.layer_focus, &self.layers));
+            if holder.is_some_and(|holder| holder != id && wants(holder)) && !wants(id) {
+                return Some(false);
+            }
             self.seat_sync_owed = true;
             return Some(true);
         }
@@ -2607,7 +2615,7 @@ impl State {
             }
             PopupRoot::Layer(id)
                 if self.layers.get(&id).is_some_and(|l| l.interactive)
-                    && (self.layer_over_menus || self.or_keyboard_stack.is_empty()) =>
+                    && self.menu_with_keyboard().is_none() =>
             {
                 // Through the focus helper: restoring layer focus can itself
                 // move the seat off a composing text input.

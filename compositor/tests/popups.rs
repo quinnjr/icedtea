@@ -1485,6 +1485,37 @@ fn a_launcher_has_the_keyboard_back_after_a_panels_popup() {
     );
 }
 
+/// Nor one that takes the keyboard only on demand, which comes up meanwhile.
+#[test]
+fn a_launcher_keeps_the_keyboard_from_what_comes_up_during_its_menu() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut note = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut launcher = TestClient::map_layer_panel(&comp.socket, 28);
+    launcher.set_takes_keyboard(true);
+    assert!(launcher.wait_until(|l| l.panel_has_keyboard()));
+    note.set_takes_keyboard_on_demand();
+    note.unmap();
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(launcher.wait_until(|l| l.pointer_buttons().len() == 2));
+    let serial = launcher
+        .last_pointer_serial()
+        .expect("a click has a serial");
+    launcher.open_popup(menu(serial));
+    assert!(launcher.wait_until(|l| l.popup_has_keyboard()));
+
+    assert!(note.remap());
+    note.pump();
+    launcher.destroy_popup();
+    assert!(
+        launcher.wait_until(|l| l.panel_has_keyboard()),
+        "the launcher did not get the keyboard back"
+    );
+    note.pump();
+    assert!(!note.panel_has_keyboard());
+}
+
 /// A client that nobody did anything in cannot take the keyboard from the one
 /// being typed in by opening a menu: wlroots lets it have the grab.
 #[test]
