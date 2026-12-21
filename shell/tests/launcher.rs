@@ -2036,6 +2036,36 @@ fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
     }
 }
 
+/// The panel's shadow has faded out by the time its room ends. One that has not
+/// is cut off there, as a straight dark edge on whatever is behind the menu.
+#[test]
+fn the_shadow_ends_inside_the_surface() {
+    let dir = app_dir();
+    let (model, _wm) = seeded_model(&dir);
+    let frames = App::new(model, launcher_view::update, launcher_view::view)
+        .with_sheet(style::sheet_for(Theme::Dark))
+        .with_fonts(FontDatabase::new())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+        .run_offscreen(
+            SURFACE_SIZE,
+            Rc::new(ManualClock::new()),
+            vec![ScriptStep::Capture],
+        )
+        .expect("the rest frame renders offscreen");
+    let (width, height) = SURFACE_SIZE;
+    let grey = |x: u32, y: u32| frames.pixel(0, x, y).expect("inside the surface").1;
+    // The corner is as far from the panel as the surface goes.
+    let backdrop = grey(width - 1, 0);
+    let panel = launcher_view::LAUNCHER_SIZE.0;
+    assert!(grey(panel + 2, height / 2) + 8 < backdrop, "there is one");
+    let right = (0..height).map(|y| grey(width - 1, y)).min();
+    let top = (0..width).map(|x| grey(x, 0)).min();
+    assert!(
+        right >= Some(backdrop - 1) && top >= Some(backdrop - 1),
+        "{right:?} and {top:?} at the edges, on {backdrop}"
+    );
+}
+
 /// With nothing pinned the apps are the tiles: four to a row, in tile size, and
 /// not a list one app wide. Searching, or a pin, brings the list back.
 #[test]

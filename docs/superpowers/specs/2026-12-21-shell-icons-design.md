@@ -82,7 +82,8 @@ Layout and behaviour follow the Win10 spec; the look changes:
   top (the layer surface draws its own shadow). The input region is the
   640×600 panel only, so clicks in the shadow reach the windows beneath.
   Panel: `#18181d`, a 1 px `rgba(255,255,255,.08)` border, and a box-shadow
-  of `0 16px 48px rgba(0,0,0,.55)`.
+  of `0 4px 20px rgba(0,0,0,.55)`, which fades out within the inset (the
+  mockup's `0 16px 48px` would be cut off there).
 - **Rail** (48 px, `#121216`), bottom-aligned, icon-only with tooltips and
   accessible names: user avatar (initial disc, `#3a5a8a`), Files
   (`folder-symbolic`), Settings (`preferences-system-symbolic`), Power
