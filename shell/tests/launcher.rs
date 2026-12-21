@@ -268,6 +268,134 @@ fn the_new_chrome_paints_in_light_and_dark() {
     }
 }
 
+/// The panel's shadow has faded out by the time its room ends. One that has not
+/// is cut off there, as a straight dark edge on whatever is behind the menu.
+#[test]
+fn the_shadow_ends_inside_the_surface() {
+    let dir = app_dir();
+    let (model, _wm) = seeded_model(&dir);
+    let frames = App::new(model, launcher_view::update, launcher_view::view)
+        .with_sheet(style::sheet_for(Theme::Dark))
+        .with_fonts(FontDatabase::new())
+        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+        .run_offscreen(
+            SURFACE_SIZE,
+            Rc::new(ManualClock::new()),
+            vec![ScriptStep::Capture],
+        )
+        .expect("the rest frame renders offscreen");
+    let (width, height) = SURFACE_SIZE;
+    let grey = |x: u32, y: u32| frames.pixel(0, x, y).expect("inside the surface").1;
+    // The corner is as far from the panel as the surface goes.
+    let backdrop = grey(width - 1, 0);
+    let panel = launcher_view::LAUNCHER_SIZE.0;
+    assert!(grey(panel + 2, height / 2) + 8 < backdrop, "there is one");
+    let right = (0..height).map(|y| grey(width - 1, y)).min();
+    let top = (0..width).map(|x| grey(x, 0)).min();
+    assert!(
+        right >= Some(backdrop - 1) && top >= Some(backdrop - 1),
+        "{right:?} and {top:?} at the edges, on {backdrop}"
+    );
+}
+
+/// With nothing pinned the apps are the tiles: four to a row, in tile size, and
+/// not a list one app wide. Searching, or a pin, brings the list back.
+#[test]
+fn with_nothing_pinned_the_apps_are_a_tile_grid() {
+    let dir = app_dir();
+    for i in 0..3 {
+        std::fs::write(
+            dir.path().join(format!("extra{i}.desktop")),
+            format!("[Desktop Entry]\nName=Extra {i}\nExec=extra{i}\n"),
+        )
+        .expect("fixture app");
+    }
+    let unpinned = || {
+        let mut model = LauncherModel::new(Rc::new(MockWm {
+            spawns: RefCell::new(Vec::new()),
+            succeed: Cell::new(true),
+        }));
+        model.dirs = vec![dir.path().to_path_buf()];
+        // A pin whose app is gone leaves nothing to show either.
+        model.seed(&icedtea_registry_schema::LauncherConfig {
+            pinned: vec!["uninstalled".to_string()],
+            tile_groups: Vec::new(),
+            recency: std::collections::HashMap::new(),
+            taskbar_pinned: Vec::new(),
+        });
+        model.open();
+        model
+    };
+    let shown = probe(Theme::Dark, unpinned());
+    let tiles: Vec<_> = [
+        "extra0",
+        "extra1",
+        "extra2",
+        "firetools",
+        "firefox",
+        "music",
+    ]
+    .map(|id| border_box_of(&shown, &format!("app_{id}")))
+    .into();
+    let row = |i: usize| border_box_of(&shown, &format!("launcher_all_row_{i}"));
+    for tile in &tiles {
+        assert_eq!((tile.width, tile.height), (126.0, 96.0), "{tile:?}");
+    }
+    let in_row = |i: usize| {
+        let row = row(i);
+        let inside = |y: f32| y >= row.y && y < row.y + row.height;
+        tiles.iter().filter(|tile| inside(tile.y)).count()
+    };
+    assert_eq!((in_row(0), in_row(1)), (4, 2), "{tiles:?}");
+    assert_eq!(row(1).y - (row(0).y + row(0).height), 8.0);
+
+    let (pinned, _wm) = seeded_model(&dir);
+    assert!(!has_id(&probe(Theme::Dark, pinned), "launcher_all_row_0"));
+    let mut searching = unpinned();
+    let _ = launcher_view::update(&mut searching, LauncherMsg::SearchChanged("e".into()));
+    let searched = probe(Theme::Dark, searching);
+    assert!(has_id(&searched, "app_extra0"));
+    assert!(!has_id(&searched, "launcher_all_row_0"));
+}
+
+/// Spec §3's flat palette, sampled from a rendered frame: the rail, the
+/// panel and a tile are their mockup colours, under either theme.
+// Mutation check: drop `background-image: none` or a tile's background and
+// the theme's button shows through.
+#[test]
+fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let model = || {
+            let mut model = pinned_model();
+            let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
+            model
+        };
+        let layout = probe(theme, model());
+        let frames = App::new(model(), launcher_view::update, launcher_view::view)
+            .with_sheet(style::sheet_for(theme))
+            .with_fonts(FontDatabase::new())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(
+                SURFACE_SIZE,
+                Rc::new(ManualClock::new()),
+                vec![ScriptStep::Capture],
+            )
+            .expect("the rest frame renders offscreen");
+        for (id, dx, dy, want) in [
+            ("launcher_rail", 4.0, 40.0, (0x12, 0x12, 0x16)),
+            ("launcher_column", 6.0, 6.0, (0x18, 0x18, 0x1d)),
+            // Clear of the tile's border, icon and name.
+            ("pinned_a0", 90.0, 40.0, (0x24, 0x24, 0x2c)),
+        ] {
+            let rect = border_box_of(&layout, id);
+            let px = frames
+                .pixel(0, (rect.x + dx) as u32, (rect.y + dy) as u32)
+                .expect("inside the frame");
+            assert_eq!((px.0, px.1, px.2), want, "{theme:?}: #{id} at {rect:?}");
+        }
+    }
+}
+
 /// Whether any pixel inside `rect` differs from `background` within the
 /// screencopy tolerance — the offscreen `Frames` counterpart of
 /// `support::paints_something`.
@@ -1996,132 +2124,4 @@ fn typing_goes_on_at_the_end_of_the_search() {
         Some(r#"SearchChanged("abc")"#),
         "{log:?}"
     );
-}
-
-/// Spec §3's flat palette, sampled from a rendered frame: the rail, the
-/// panel and a tile are their mockup colours, under either theme.
-// Mutation check: drop `background-image: none` or a tile's background and
-// the theme's button shows through.
-#[test]
-fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
-    for theme in [Theme::Light, Theme::Dark] {
-        let model = || {
-            let mut model = pinned_model();
-            let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
-            model
-        };
-        let layout = probe(theme, model());
-        let frames = App::new(model(), launcher_view::update, launcher_view::view)
-            .with_sheet(style::sheet_for(theme))
-            .with_fonts(FontDatabase::new())
-            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
-            .run_offscreen(
-                SURFACE_SIZE,
-                Rc::new(ManualClock::new()),
-                vec![ScriptStep::Capture],
-            )
-            .expect("the rest frame renders offscreen");
-        for (id, dx, dy, want) in [
-            ("launcher_rail", 4.0, 40.0, (0x12, 0x12, 0x16)),
-            ("launcher_column", 6.0, 6.0, (0x18, 0x18, 0x1d)),
-            // Clear of the tile's border, icon and name.
-            ("pinned_a0", 90.0, 40.0, (0x24, 0x24, 0x2c)),
-        ] {
-            let rect = border_box_of(&layout, id);
-            let px = frames
-                .pixel(0, (rect.x + dx) as u32, (rect.y + dy) as u32)
-                .expect("inside the frame");
-            assert_eq!((px.0, px.1, px.2), want, "{theme:?}: #{id} at {rect:?}");
-        }
-    }
-}
-
-/// The panel's shadow has faded out by the time its room ends. One that has not
-/// is cut off there, as a straight dark edge on whatever is behind the menu.
-#[test]
-fn the_shadow_ends_inside_the_surface() {
-    let dir = app_dir();
-    let (model, _wm) = seeded_model(&dir);
-    let frames = App::new(model, launcher_view::update, launcher_view::view)
-        .with_sheet(style::sheet_for(Theme::Dark))
-        .with_fonts(FontDatabase::new())
-        .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
-        .run_offscreen(
-            SURFACE_SIZE,
-            Rc::new(ManualClock::new()),
-            vec![ScriptStep::Capture],
-        )
-        .expect("the rest frame renders offscreen");
-    let (width, height) = SURFACE_SIZE;
-    let grey = |x: u32, y: u32| frames.pixel(0, x, y).expect("inside the surface").1;
-    // The corner is as far from the panel as the surface goes.
-    let backdrop = grey(width - 1, 0);
-    let panel = launcher_view::LAUNCHER_SIZE.0;
-    assert!(grey(panel + 2, height / 2) + 8 < backdrop, "there is one");
-    let right = (0..height).map(|y| grey(width - 1, y)).min();
-    let top = (0..width).map(|x| grey(x, 0)).min();
-    assert!(
-        right >= Some(backdrop - 1) && top >= Some(backdrop - 1),
-        "{right:?} and {top:?} at the edges, on {backdrop}"
-    );
-}
-
-/// With nothing pinned the apps are the tiles: four to a row, in tile size, and
-/// not a list one app wide. Searching, or a pin, brings the list back.
-#[test]
-fn with_nothing_pinned_the_apps_are_a_tile_grid() {
-    let dir = app_dir();
-    for i in 0..3 {
-        std::fs::write(
-            dir.path().join(format!("extra{i}.desktop")),
-            format!("[Desktop Entry]\nName=Extra {i}\nExec=extra{i}\n"),
-        )
-        .expect("fixture app");
-    }
-    let unpinned = || {
-        let mut model = LauncherModel::new(Rc::new(MockWm {
-            spawns: RefCell::new(Vec::new()),
-            succeed: Cell::new(true),
-        }));
-        model.dirs = vec![dir.path().to_path_buf()];
-        // A pin whose app is gone leaves nothing to show either.
-        model.seed(&icedtea_registry_schema::LauncherConfig {
-            pinned: vec!["uninstalled".to_string()],
-            tile_groups: Vec::new(),
-            recency: std::collections::HashMap::new(),
-            taskbar_pinned: Vec::new(),
-        });
-        model.open();
-        model
-    };
-    let shown = probe(Theme::Dark, unpinned());
-    let tiles: Vec<_> = [
-        "extra0",
-        "extra1",
-        "extra2",
-        "firetools",
-        "firefox",
-        "music",
-    ]
-    .map(|id| border_box_of(&shown, &format!("app_{id}")))
-    .into();
-    let row = |i: usize| border_box_of(&shown, &format!("launcher_all_row_{i}"));
-    for tile in &tiles {
-        assert_eq!((tile.width, tile.height), (126.0, 96.0), "{tile:?}");
-    }
-    let in_row = |i: usize| {
-        let row = row(i);
-        let inside = |y: f32| y >= row.y && y < row.y + row.height;
-        tiles.iter().filter(|tile| inside(tile.y)).count()
-    };
-    assert_eq!((in_row(0), in_row(1)), (4, 2), "{tiles:?}");
-    assert_eq!(row(1).y - (row(0).y + row(0).height), 8.0);
-
-    let (pinned, _wm) = seeded_model(&dir);
-    assert!(!has_id(&probe(Theme::Dark, pinned), "launcher_all_row_0"));
-    let mut searching = unpinned();
-    let _ = launcher_view::update(&mut searching, LauncherMsg::SearchChanged("e".into()));
-    let searched = probe(Theme::Dark, searching);
-    assert!(has_id(&searched, "app_extra0"));
-    assert!(!has_id(&searched, "launcher_all_row_0"));
 }
