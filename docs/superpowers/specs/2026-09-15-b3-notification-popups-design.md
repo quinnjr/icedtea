@@ -120,8 +120,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
 - A body is cut by the text it shows (400 characters), not by its markup, so
   a long link address never uses up the text behind it.
 - A body looks as its markup says: `<b>`, `<i>`, `<u>`, `<a>` (underlined) and
-  `<span foreground|weight|size>`, up to twice the size of the text around it.
-  Any other tag is dropped, its text kept. The layout
+  `<span foreground|weight|size>`, which can make text smaller but not larger
+  (a card's height is bounded by its lines). Any other tag is dropped, its text kept. The layout
   (`ui/src/text.rs`, `Styled`) measures, wraps and cuts text in the font it is
   drawn in; where the font has no bold or italic of its own, the regular one is
   drawn heavier or slanted.

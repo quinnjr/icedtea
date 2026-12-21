@@ -747,7 +747,9 @@ fn the_tallest_cards_fit_the_surface() {
             );
             n.actions[1].label = "A button label that goes on and on ".repeat(6);
             n.summary = "A summary long enough to wrap onto more lines than it may take ".repeat(4);
-            n.body = "A body long enough to wrap many, many times over. ".repeat(40);
+            n.body = "<span size='90'><b>A body long enough</b> to wrap <i>many</i> times over. \
+                      </span>"
+                .repeat(40);
             n
         })
         .collect();

@@ -1194,7 +1194,7 @@ impl Look {
             style.style = FontStyle::Italic;
         }
         if let Some(size) = span.size_px {
-            style.size_px = size.min(style.size_px * MAX_GROWTH);
+            style.size_px = size.min(style.size_px);
         }
         let matched = fonts.match_face(&style.query());
         let same = matched.as_ref() == face;
@@ -1281,10 +1281,6 @@ struct ShapedLine {
 /// without a bold is drawn, in ems.
 const SLANT: f32 = 0.2;
 const EMBOLDEN: f32 = 1.0 / 24.0;
-
-/// How many times its paragraph's size a span may be: markup comes from
-/// elsewhere, which does not get to say how tall a line is.
-const MAX_GROWTH: f32 = 2.0;
 
 /// A wrapped, ellipsized, cursor-aware paragraph over [`FontDatabase::shape`].
 ///
@@ -2034,8 +2030,9 @@ pub struct MarkupSpan {
     pub underline: bool,
     /// `<span foreground="…">`.
     pub color: Option<Rgba>,
-    /// `<span size="…">`, in px. Drawn no more than [`MAX_GROWTH`] times the
-    /// size of the text around it.
+    /// `<span size="…">`, in px. Drawn no larger than the paragraph's own
+    /// size: markup comes from elsewhere, and a line's height is the layout's
+    /// to say (a card's bounds how many fit on screen).
     pub size_px: Option<f32>,
 }
 
@@ -4195,29 +4192,27 @@ mod tests {
         assert_eq!(run.slant, own == upright, "leant only if there is none");
     }
 
-    /// Two sizes on a line share a baseline, and a size from elsewhere has
-    /// its limits.
+    /// Two sizes on a line share a baseline, and a size from elsewhere never
+    /// makes a line taller.
     ///
-    /// Mutation check: keep the first run's height for the line; leave out
-    /// the limit.
+    /// Mutation check: keep the first run's height for the line; take a
+    /// span's size as it is.
     #[test]
     fn a_line_has_room_for_its_largest_run() {
         let mut fonts = FontDatabase::new();
         let none = super::Ellipsize::None;
         let mut size = |markup: &str| marked(markup, &mut fonts, None, none);
-        let plain = size("Hill").size().1;
-        let base = ui_style("").size_px;
-        let half = format!("Hill <span size='{}'>mill</span>", base * 1.5);
-        let larger = size(&half);
-        assert!(larger.size().1 > plain * 1.3, "a taller line");
-        let line = &larger.lines[0];
+        let plain = size("Hill");
+        let mixed = size("<span size='6'>Hill</span> mill");
+        assert!((mixed.size().1 - plain.size().1).abs() < 0.5);
+        let line = &mixed.lines[0];
+        assert!(line.runs[0].shaped.size_px < line.runs[1].shaped.size_px);
         for run in &line.runs {
             let metrics = &run.shaped.metrics;
             assert!(line.baseline - metrics.ascent >= -0.01, "cut off above");
             assert!(line.baseline + metrics.descent <= line.height + 0.01);
         }
-        let huge = size("<span size='4000'>Hill</span>").size().1;
-        assert!(huge <= plain * 2.0 + 1.0, "{huge} against {plain}");
+        assert_eq!(size("<span size='4000'>Hill</span>").size(), plain.size());
     }
 
     #[test]
