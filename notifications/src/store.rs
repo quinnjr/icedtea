@@ -9,8 +9,10 @@ use icedtea_contract::{CloseReason, IconSource, Notification, NotificationAction
 pub const HISTORY_MAX: usize = 200;
 
 /// `expire_timeout == -1` (the D-Bus spec's "use the server default") resolves
-/// to this many milliseconds, matching dunst's default.
-pub const SERVER_DEFAULT_EXPIRE_MS: u64 = 5000;
+/// to this many milliseconds: how long the shell keeps a normal popup up
+/// (`timeout_for` in `shell/src/notif_view.rs`), so that a card is not closed
+/// from under a popup still showing it.
+pub const SERVER_DEFAULT_EXPIRE_MS: u64 = 8000;
 
 /// What a mutation produced, so the service layer knows which signal(s) to
 /// emit without re-deriving it from a before/after diff.
@@ -550,12 +552,12 @@ mod tests {
 
     #[test]
     fn dnd_off_gives_a_fresh_countdown_from_now_not_the_stale_deadline() {
-        // Posted under DND at t=0 with a 5s server-default timeout: its
-        // deadline is 5000. Lift DND far later (t=1_000_000): the notification
+        // Posted under DND at t=0 with the server-default timeout, which is
+        // then its deadline. Lift DND far later (t=1_000_000): the notification
         // must not be already-past-due; its countdown restarts from now.
         let mut s = store();
         s.set_dnd(true, 0);
-        let id = push(&mut s, Urgency::Normal, 0); // expire_at_ms == 5000
+        let id = push(&mut s, Urgency::Normal, 0); // due at SERVER_DEFAULT_EXPIRE_MS
         let dc = s.set_dnd(false, 1_000_000).expect("state changed");
         let (vid, new_deadline) = dc.newly_visible[0];
         assert_eq!(vid, id);
@@ -717,9 +719,9 @@ mod tests {
     #[test]
     fn close_if_due_closes_a_genuinely_due_notification() {
         let mut s = store();
-        let id = push(&mut s, Urgency::Normal, 0); // expire_at_ms == 5000
+        let id = push(&mut s, Urgency::Normal, 0); // due at SERVER_DEFAULT_EXPIRE_MS
         assert_eq!(
-            s.close_if_due(id, 5000),
+            s.close_if_due(id, SERVER_DEFAULT_EXPIRE_MS),
             Some(Change::Closed(id, CloseReason::Expired)),
             "deadline reached => Expired"
         );
@@ -731,7 +733,7 @@ mod tests {
         // Stale heap entry pops at the old deadline, but a replace-in-place
         // pushed the deadline out — the old entry must not expire it.
         let mut s = store();
-        let id = push(&mut s, Urgency::Normal, 0); // expire_at_ms == 5000
+        let id = push(&mut s, Urgency::Normal, 0); // due at SERVER_DEFAULT_EXPIRE_MS
         // Replace with a much longer timeout; new deadline 10 + 60_000.
         s.notify(
             "app".into(),
@@ -748,7 +750,7 @@ mod tests {
             10,
         );
         assert_eq!(
-            s.close_if_due(id, 5000),
+            s.close_if_due(id, SERVER_DEFAULT_EXPIRE_MS),
             None,
             "extended deadline not yet due"
         );
@@ -758,7 +760,7 @@ mod tests {
     #[test]
     fn close_if_due_skips_when_replaced_to_never_expire() {
         let mut s = store();
-        let id = push(&mut s, Urgency::Normal, 0); // expire_at_ms == 5000
+        let id = push(&mut s, Urgency::Normal, 0); // due at SERVER_DEFAULT_EXPIRE_MS
         s.notify(
             "app".into(),
             id,
@@ -798,7 +800,7 @@ mod tests {
         // A hidden (DND-suppressed) notification must not expire while hidden.
         let mut s = store();
         s.set_dnd(true, 0);
-        let id = push(&mut s, Urgency::Normal, 0); // suppressed, expire_at_ms == 5000
+        let id = push(&mut s, Urgency::Normal, 0); // suppressed
         assert_eq!(
             s.close_if_due(id, 1_000_000),
             None,

@@ -95,8 +95,9 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    freshly-`Notify()`'d deadline pushed onto the heap, or (b) pops and closes
    every entry whose deadline has passed, publishing `Change::Closed(id,
    Expired)` per entry. `expire_timeout` semantics per spec: `-1` = server
-   default (a configurable constant, defaulting to 5000ms, matching dunst's
-   default), `0` = never expire, `>0` = that many ms. **Critical urgency
+   default (a constant, 8000ms: the time the shell keeps a normal popup up,
+   see the B3 popup spec; originally 5000ms, dunst's default, which closed
+   cards from under their own popups), `0` = never expire, `>0` = that many ms. **Critical urgency
    notifications ignore all three and never auto-expire** (the universal
    convention — they wait for the user or an explicit `CloseNotification`).
 6. **Bus-name conflict is fatal, loud, and unreplaced** — same posture as
