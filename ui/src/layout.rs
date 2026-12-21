@@ -338,6 +338,20 @@ pub fn is_viewport_chrome(node: &Node) -> bool {
     )
 }
 
+/// One side of a child's margin: its CSS margin plus its widget margin
+/// (`extra`, px). A px CSS margin sums with it; a CSS percentage or `auto`
+/// cannot without `calc`, so an explicit widget margin wins over it, and
+/// with no widget margin the CSS value passes through untouched.
+fn plus_margin(css: LengthPercentageAuto, extra: f32) -> LengthPercentageAuto {
+    if extra == 0.0 {
+        return css;
+    }
+    match css.expand() {
+        taffy::style::ExpandedLengthPercentageAuto::Length(px) => length(finite(px + extra)),
+        _ => length(extra),
+    }
+}
+
 /// `v` if it is finite, else `0.0`. Every geometry number that reaches taffy
 /// from a `Props` value passes through here.
 fn finite(v: f32) -> f32 {
@@ -1104,6 +1118,18 @@ impl LayoutTree {
                 Align::Baseline => AlignSelf::BASELINE,
             })
         }
+        // The CSS margin `box_model_style` already wrote, plus the widget's
+        // own (`GtkWidget:margin-*`): GTK applies both, outside the border
+        // box. Until this sum, the widget margin *replaced* the CSS one, so
+        // a themed `margin` on any child of a container did nothing.
+        let [mt, mr, mb, ml] = child.margin.map(finite);
+        let css = out.margin;
+        let (mt, mr, mb, ml) = (
+            plus_margin(css.top, mt),
+            plus_margin(css.right, mr),
+            plus_margin(css.bottom, mb),
+            plus_margin(css.left, ml),
+        );
         if child.absolute {
             // Out of flow: every inset stays auto, so the item keeps its
             // own (measured) size and `align_self`/`justify_self` place it
@@ -1118,12 +1144,11 @@ impl LayoutTree {
         } else if parent_is_grid {
             out.align_self = to_self(child.valign);
             out.justify_self = to_self(child.halign);
-            let [mt, mr, mb, ml] = child.margin.map(finite);
             out.margin = taffy::geometry::Rect {
-                top: length(mt),
-                right: length(mr),
-                bottom: length(mb),
-                left: length(ml),
+                top: mt,
+                right: mr,
+                bottom: mb,
+                left: ml,
             };
         } else {
             let (cross, main) = if parent_is_row {
@@ -1132,10 +1157,9 @@ impl LayoutTree {
                 (child.halign, child.valign)
             };
             out.align_self = to_self(cross);
-            let [mt, mr, mb, ml] = child.margin.map(finite);
             let (mut lead, mut trail) = (
-                length(if parent_is_row { ml } else { mt }),
-                length(if parent_is_row { mr } else { mb }),
+                if parent_is_row { ml } else { mt },
+                if parent_is_row { mr } else { mb },
             );
             match main {
                 Align::Fill | Align::Baseline | Align::Start => {}
@@ -1146,10 +1170,10 @@ impl LayoutTree {
                 }
             }
             out.margin = taffy::geometry::Rect {
-                top: if parent_is_row { length(mt) } else { lead },
-                right: if parent_is_row { trail } else { length(mr) },
-                bottom: if parent_is_row { length(mb) } else { trail },
-                left: if parent_is_row { lead } else { length(ml) },
+                top: if parent_is_row { mt } else { lead },
+                right: if parent_is_row { trail } else { mr },
+                bottom: if parent_is_row { mb } else { trail },
+                left: if parent_is_row { lead } else { ml },
             };
             let expand = if parent_is_row {
                 child.hexpand
@@ -2172,6 +2196,67 @@ mod tests {
             }),
         )
         .expect("compute");
+    }
+
+    #[test]
+    fn a_box_childs_css_margin_offsets_it_and_grows_the_box() {
+        // Mutation check: `child_style` writing the widget margin alone (the
+        // old `length(mt)`, dropping the CSS one) puts `a` at y = 1 and makes
+        // the column 21 tall, not 31.
+        let root = Node::new("box");
+        let a = Node::new("label");
+        let b = Node::new("widget");
+        root.append_child(&a);
+        root.append_child(&b);
+        let mut tree = LayoutTree::new();
+        tree.sync(&root).expect("sync");
+        let env = ResolveEnv::default();
+        let sheet = CompiledSheet::compile(
+            "label { margin-top: 6px; margin-bottom: 4px; margin-left: 3px }",
+        );
+        let column = Container::Box {
+            direction: BoxDirection::Column,
+        };
+        for n in [&root, &a, &b] {
+            let style = ComputedStyle::resolve_chain(&sheet, n, &env, &mut MatchCx::new());
+            tree.set_style(n, &style, column, &env);
+        }
+        // A widget margin on top of the CSS one: GTK applies both.
+        tree.set_child_layout(
+            &a,
+            ChildLayout {
+                halign: Align::Start,
+                margin: [1.0, 0.0, 0.0, 0.0],
+                ..ChildLayout::default()
+            },
+        );
+        tree.set_child_layout(&b, ChildLayout::default());
+        tree.compute(
+            &root,
+            taffy::Size {
+                width: taffy::AvailableSpace::MaxContent,
+                height: taffy::AvailableSpace::MaxContent,
+            },
+            &mut FixedMeasure(taffy::Size {
+                width: 20.0,
+                height: 10.0,
+            }),
+        )
+        .expect("compute");
+        let a_box = tree.allocation(&a).expect("a").border_box;
+        assert_eq!(
+            (a_box.x, a_box.y),
+            (3.0, 7.0),
+            "CSS 6 + widget 1 on top, CSS 3 left"
+        );
+        let b_box = tree.allocation(&b).expect("b").border_box;
+        assert_eq!(b_box.y, 21.0, "below a's 10 and its 4px bottom margin");
+        let root_box = tree.allocation(&root).expect("root").border_box;
+        assert_eq!(
+            root_box.height, 31.0,
+            "the margins are part of the box's natural size"
+        );
+        assert_eq!(root_box.width, 23.0, "a's left margin widens it");
     }
 
     #[test]
