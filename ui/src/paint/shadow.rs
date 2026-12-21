@@ -9,9 +9,12 @@ use skia_rs_safe::canvas::{Canvas, ClipOp};
 
 use crate::css::value::{ColorValue, LengthCtx, Rgba, Shadow};
 use crate::layout::{Allocation, Rect};
-use crate::paint::blur::{blur_reach, blurred_image, sigma_for_blur_radius, sigma_within_pad};
+use crate::paint::blur::{blur_reach, blurred_image_cut, sigma_for_blur_radius, sigma_within_pad};
 use crate::paint::fill_paint;
-use crate::paint::geometry::{clip_rounded, inner_radii, rounded_rect_path, rounded_ring_path};
+use crate::paint::geometry::{
+    clip_rounded, cut_rounded, draw_clipped, inner_radii, is_pixel_aligned, rounded_rect_path,
+    rounded_ring_path,
+};
 
 /// A fill paint for a shape that is about to be box-blurred, with
 /// anti-aliasing off.
@@ -142,32 +145,41 @@ fn paint_outset(
     // border-box were opaque", and is *not painted inside the border box*.
     // Filling the whole shape instead put an opaque core under the element,
     // which shows through any translucent background.
-    let save = canvas.save();
-    clip_rounded(canvas, base, radii, ClipOp::Difference);
     if blur <= 0.0 || blur_reach(sigma_for_blur_radius(blur)) <= 0.0 {
         // A blur too small for the box approximation to resolve (under
         // ~1.2px) used to take the offscreen path, where the pre-blur shape
         // is drawn with anti-aliasing *off* and the blur then no-ops: a
         // jagged hard edge, strictly worse than no blur at all.
-        canvas.draw_path(&rounded_rect_path(shape, &shape_radii), &fill_paint(color));
-        canvas.restore_to_count(save);
+        if dx == 0.0 && dy == 0.0 && spread <= 0.0 {
+            // All of it is under the box.
+            return;
+        }
+        draw_clipped(canvas, base, radii, ClipOp::Difference, shape, |canvas| {
+            canvas.draw_path(&rounded_rect_path(shape, &shape_radii), &fill_paint(color));
+        });
         return;
     }
+    let cut = Cut {
+        rect: base,
+        radii,
+        op: ClipOp::Difference,
+    };
     let key = blur_key(
         0,
         &[
-            rect_parts(shape).as_slice(),
+            rect_parts(shape, shape).as_slice(),
             radii_parts(&shape_radii).as_slice(),
             color_parts(color).as_slice(),
             &[blur],
         ]
         .concat(),
     );
-    blit_blurred(
+    blit_blurred_cut(
         canvas,
         shape,
         blur,
         Some(key),
+        Some(&cut),
         |offscreen_canvas, offset, _surface| {
             let local = Rect::new(
                 shape.x - offset.0,
@@ -181,7 +193,6 @@ fn paint_outset(
             );
         },
     );
-    canvas.restore_to_count(save);
 }
 
 /// The smallest rectangle containing both `a` and `b`.
@@ -244,8 +255,6 @@ fn paint_inset(
     );
     let hole_radii = spread_radii(&outer_radii, -spread);
 
-    let save = canvas.save();
-    clip_rounded(canvas, outer, &outer_radii, ClipOp::Intersect);
     // CSS Backgrounds L3 §7.1.1: an inner shadow fills *everything outside*
     // the offset, spread inner rectangle, clipped to the padding box -- it
     // is not a ring bounded at the padding box. Bounding it there made
@@ -255,25 +264,38 @@ fn paint_inset(
     if blur <= 0.0 || blur_reach(sigma_for_blur_radius(blur)) <= 0.0 {
         let field = bounding(outer.outset([1.0; 4]), hole.outset([1.0; 4]));
         let outside = rounded_ring_path(field, &[[0.0, 0.0]; 4], hole, &hole_radii);
-        canvas.draw_path(&outside, &fill_paint(color));
+        draw_clipped(
+            canvas,
+            outer,
+            &outer_radii,
+            ClipOp::Intersect,
+            outer,
+            |canvas| canvas.draw_path(&outside, &fill_paint(color)),
+        );
     } else {
+        let cut = Cut {
+            rect: outer,
+            radii: &outer_radii,
+            op: ClipOp::Intersect,
+        };
         let key = blur_key(
             1,
             &[
-                rect_parts(outer).as_slice(),
+                rect_parts(outer, outer).as_slice(),
                 radii_parts(&outer_radii).as_slice(),
-                rect_parts(hole).as_slice(),
+                rect_parts(hole, outer).as_slice(),
                 radii_parts(&hole_radii).as_slice(),
                 color_parts(color).as_slice(),
                 &[blur],
             ]
             .concat(),
         );
-        blit_blurred(
+        blit_blurred_cut(
             canvas,
             outer,
             blur,
             Some(key),
+            Some(&cut),
             |offscreen_canvas, offset, surface| {
                 let local_hole = Rect::new(
                     hole.x - offset.0,
@@ -290,7 +312,6 @@ fn paint_inset(
             },
         );
     }
-    canvas.restore_to_count(save);
 }
 
 /// The most padding an offscreen blur surface is given per side.
@@ -305,6 +326,17 @@ pub(crate) const MAX_BLUR_PAD: f32 = 512.0;
 /// The largest offscreen blur surface, per axis.
 pub(crate) const MAX_BLUR_SURFACE: f32 = 8192.0;
 
+/// The box a shadow is kept out of, or inside of.
+///
+/// It is cut from the shadow's own bitmap rather than clipped to: clipping to
+/// a rounded box costs a pass over the whole surface, for every shadow of
+/// every node, on every frame. Cut once, the bitmap is cached without it.
+struct Cut<'a> {
+    rect: Rect,
+    radii: &'a [[f32; 2]; 4],
+    op: ClipOp,
+}
+
 /// Render `draw` into an offscreen surface padded for `blur`, blur it and
 /// blit it at the right place.
 ///
@@ -317,6 +349,55 @@ pub(crate) fn blit_blurred(
     shape: Rect,
     blur: f32,
     key: Option<u64>,
+    draw: impl FnOnce(&mut Canvas<'_>, (f32, f32), Rect),
+) {
+    blit_blurred_cut(canvas, shape, blur, key, None, draw);
+}
+
+/// [`blit_blurred`], less what `cut` keeps out.
+fn blit_blurred_cut(
+    canvas: &mut Canvas<'_>,
+    shape: Rect,
+    blur: f32,
+    key: Option<u64>,
+    cut: Option<&Cut<'_>>,
+    draw: impl FnOnce(&mut Canvas<'_>, (f32, f32), Rect),
+) {
+    // A bitmap that will be resampled has its box cut out on the canvas: its
+    // edge has to line up with that of the box itself.
+    let (cut, clip) = if is_pixel_aligned(canvas) {
+        (cut, None)
+    } else {
+        (None, cut)
+    };
+    let save = canvas.save();
+    if let Some(clip) = clip {
+        clip_rounded(canvas, clip.rect, clip.radii, clip.op);
+    }
+    // The box, relative to the shape already in the key, is part of what the
+    // bitmap holds.
+    let key = key.map(|key| match cut {
+        Some(cut) => blur_key(
+            2,
+            &[
+                &[(key >> 32) as u32, key as u32].map(f32::from_bits),
+                rect_parts(cut.rect, shape).as_slice(),
+                radii_parts(cut.radii).as_slice(),
+            ]
+            .concat(),
+        ),
+        None => key,
+    });
+    blit_blurred_keyed(canvas, shape, blur, key, cut, draw);
+    canvas.restore_to_count(save);
+}
+
+fn blit_blurred_keyed(
+    canvas: &mut Canvas<'_>,
+    shape: Rect,
+    blur: f32,
+    key: Option<u64>,
+    cut: Option<&Cut<'_>>,
     draw: impl FnOnce(&mut Canvas<'_>, (f32, f32), Rect),
 ) {
     let sigma = sigma_within_pad(sigma_for_blur_radius(blur), MAX_BLUR_PAD);
@@ -346,9 +427,24 @@ pub(crate) fn blit_blurred(
     let local = Rect::new(0.0, 0.0, w, h);
     #[cfg(test)]
     record_blur(BlurEvent::Rasterised);
-    let Some(image) = blurred_image(w as i32, h as i32, sigma, |offscreen| {
-        draw(offscreen, (ox, oy), local);
-    }) else {
+    let image = blurred_image_cut(
+        w as i32,
+        h as i32,
+        sigma,
+        |offscreen| draw(offscreen, (ox, oy), local),
+        |offscreen| {
+            if let Some(cut) = cut {
+                let rect = Rect::new(
+                    cut.rect.x - ox,
+                    cut.rect.y - oy,
+                    cut.rect.width,
+                    cut.rect.height,
+                );
+                cut_rounded(offscreen, rect, cut.radii, cut.op, local.outset([1.0; 4]));
+            }
+        },
+    );
+    let Some(image) = image else {
         return;
     };
     if let Some(key) = key {
@@ -478,9 +574,18 @@ fn radii_parts(radii: &[[f32; 2]; 4]) -> [f32; 8] {
     ]
 }
 
-/// A rect and a colour, flattened for [`blur_key`].
-fn rect_parts(rect: Rect) -> [f32; 4] {
-    [rect.x, rect.y, rect.width, rect.height]
+/// A rect, flattened for [`blur_key`], relative to the pixel `shape` starts in.
+///
+/// The bitmap of a shape is drawn in whole pixels from there, so the same
+/// shape a row further down has the same one: a list of rows shares it, where
+/// each having its own would be more than the cache holds.
+fn rect_parts(rect: Rect, shape: Rect) -> [f32; 4] {
+    [
+        rect.x - shape.x.floor(),
+        rect.y - shape.y.floor(),
+        rect.width,
+        rect.height,
+    ]
 }
 
 /// `color`'s four channels, flattened for [`blur_key`].
@@ -776,6 +881,49 @@ mod tests {
             elapsed < std::time::Duration::from_secs(60),
             "a large-radius box-shadow took {elapsed:?}; the box blur is not O(w * h)"
         );
+    }
+
+    /// Every row of a list casts the same shadow, and they all share it, cut
+    /// out from under the row and all.
+    // Mutation check: key the bitmap by where the shape is, and by that alone.
+    #[test]
+    fn the_same_shadow_further_down_is_the_same_bitmap() {
+        let radii = [[4.0, 4.0]; 4];
+        let paint = |boxes: &[Rect]| {
+            let mut surface = Surface::new_raster_n32_premul(60, 80).expect("raster surface");
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::TRANSPARENT);
+            for border_box in boxes {
+                paint_box_shadows(
+                    &mut canvas,
+                    &[shadow(0.0, 1.0, 8.0, 0.0, false)],
+                    false,
+                    &Allocation {
+                        border_box: *border_box,
+                        ..alloc()
+                    },
+                    &radii,
+                    black(),
+                    &ctx(),
+                );
+            }
+            drop(canvas);
+            surface
+        };
+        let row = |y: f32| Rect::new(20.0, y, 20.0, 10.0);
+        reset_blur_counts();
+        let surface = paint(&[row(15.0), row(55.0)]);
+        assert_eq!(blur_counts(), (1, 1));
+        for (x, y) in [(30, 12), (30, 27), (21, 16), (30, 20)] {
+            assert_eq!(pixel(&surface, x, y), pixel(&surface, x, y + 40));
+        }
+        assert_eq!(pixel(&surface, 30, 20), Color::TRANSPARENT, "under the box");
+
+        // Half a pixel off, or the same shadow of another box, is not.
+        let _ = paint(&[row(15.5)]);
+        assert_eq!(blur_counts(), (1, 2));
+        let _ = paint(&[Rect::new(20.0, 15.0, 20.0, 12.0)]);
+        assert_eq!(blur_counts(), (1, 3));
     }
 
     #[test]

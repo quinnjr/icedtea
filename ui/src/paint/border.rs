@@ -14,7 +14,9 @@ use crate::css::value::{
 };
 use crate::layout::{Allocation, Rect};
 use crate::paint::background::{drawable_bounds, intersect};
-use crate::paint::geometry::{Side, inner_radii, rounded_ring_path, side_wedge_path};
+use crate::paint::geometry::{
+    Side, draw_clipped_to_path, inner_radii, rounded_ring_path, side_wedge_path,
+};
 use crate::paint::{PaintCx, fill_paint, rounded_rect_path};
 
 /// Whether a `border-style` keyword paints anything at all.
@@ -66,23 +68,30 @@ pub fn paint_borders(
         if used[index] <= 0.0 {
             continue;
         }
-        let save = canvas.save();
-        canvas.clip_path(
+        let strip = match side {
+            Side::Top => Rect::new(outer.x, outer.y, outer.width, used[0]),
+            Side::Right => Rect::new(outer.right() - used[1], outer.y, used[1], outer.height),
+            Side::Bottom => Rect::new(outer.x, outer.bottom() - used[2], outer.width, used[2]),
+            Side::Left => Rect::new(outer.x, outer.y, used[3], outer.height),
+        };
+        draw_clipped_to_path(
+            canvas,
             &side_wedge_path(outer, inner, side),
             ClipOp::Intersect,
-            true,
+            strip,
+            |canvas| {
+                paint_one_side(
+                    canvas,
+                    &ring,
+                    outer,
+                    used,
+                    index,
+                    colors[index],
+                    styles[index],
+                    radii,
+                );
+            },
         );
-        paint_one_side(
-            canvas,
-            &ring,
-            outer,
-            used,
-            index,
-            colors[index],
-            styles[index],
-            radii,
-        );
-        canvas.restore_to_count(save);
     }
 }
 

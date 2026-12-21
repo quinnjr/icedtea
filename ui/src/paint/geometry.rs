@@ -7,7 +7,9 @@
 //! rounded shape in this crate is built here, out of straight segments and
 //! SVG-form elliptical arcs.
 
-use skia_rs_safe::canvas::{Canvas, ClipOp};
+use skia_rs_safe::canvas::{Canvas, ClipOp, Surface};
+use skia_rs_safe::core::Color;
+use skia_rs_safe::paint::BlendMode;
 use skia_rs_safe::path::{FillType, Path, PathBuilder};
 
 use crate::layout::Rect;
@@ -110,7 +112,135 @@ pub fn clip_rounded(canvas: &mut Canvas<'_>, rect: Rect, radii: &[[f32; 2]; 4], 
             true,
         );
     } else {
-        canvas.clip_path(&rounded_rect_path(rect, radii), op, true);
+        clip_to_path(canvas, &rounded_rect_path(rect, radii), op);
+    }
+}
+
+/// Clip `canvas` to `shape`, at the price [`clip_rounded`] avoids.
+fn clip_to_path(canvas: &mut Canvas<'_>, shape: &Path, op: ClipOp) {
+    #[cfg(test)]
+    SURFACE_CLIPS.with(|n| n.set(n.get() + 1));
+    canvas.clip_path(shape, op, true);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many clips tested every pixel of the surface: see [`clip_rounded`].
+    pub(crate) static SURFACE_CLIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `canvas` draws one of our pixels on exactly one of its own, so that
+/// an offscreen of the same size can be drawn back without resampling it.
+pub(crate) fn is_pixel_aligned(canvas: &Canvas<'_>) -> bool {
+    let m = canvas.total_matrix();
+    let unit = |v: f32| (v - 1.0).abs() < f32::EPSILON;
+    let whole = |v: f32| v.is_finite() && v.fract() == 0.0;
+    m.skew_x() == 0.0
+        && m.skew_y() == 0.0
+        && unit(m.scale_x())
+        && unit(m.scale_y())
+        && whole(m.translation().x)
+        && whole(m.translation().y)
+}
+
+/// What is cut away for only the inside of `shape` to be left in `area`.
+fn all_but(area: Rect, shape: &Path) -> Path {
+    let mut b = PathBuilder::with_fill_type(FillType::EvenOdd);
+    b.add_path(&rounded_rect_path(area, &[[0.0; 2]; 4]));
+    b.add_path(shape);
+    let mut path = b.build();
+    path.set_fill_type(FillType::EvenOdd);
+    path
+}
+
+/// Erase what `canvas` holds inside `rect` with rounded corners, or, for
+/// [`ClipOp::Intersect`], everything within `area` that is outside it.
+///
+/// What is left is what clipping to it would have let through.
+pub(crate) fn cut_rounded(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    radii: &[[f32; 2]; 4],
+    op: ClipOp,
+    area: Rect,
+) {
+    cut_path(canvas, &rounded_rect_path(rect, radii), op, area);
+}
+
+fn cut_path(canvas: &mut Canvas<'_>, shape: &Path, op: ClipOp, area: Rect) {
+    let mut paint = crate::paint::fill_paint(crate::css::value::Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    });
+    paint.set_blend_mode(BlendMode::DstOut);
+    match op {
+        ClipOp::Difference => canvas.draw_path(shape, &paint),
+        ClipOp::Intersect => canvas.draw_path(&all_but(area, shape), &paint),
+    }
+}
+
+/// Run `draw`, which stays within `area`, clipped as [`clip_rounded`] would.
+///
+/// See [`draw_clipped_to_path`].
+pub(crate) fn draw_clipped(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    radii: &[[f32; 2]; 4],
+    op: ClipOp,
+    area: Rect,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    draw_clipped_to_path(canvas, &rounded_rect_path(rect, radii), op, area, draw);
+}
+
+/// Run `draw`, which stays within `area`, clipped to `shape`, or to all but
+/// that.
+///
+/// At the cost of the box rather than of the surface: the drawing goes to an
+/// offscreen no larger than what of `area` is visible, which is then trimmed.
+/// Only for drawing that blends as `SrcOver`, which is what makes drawing it
+/// apart the same thing.
+pub(crate) fn draw_clipped_to_path(
+    canvas: &mut Canvas<'_>,
+    shape: &Path,
+    op: ClipOp,
+    area: Rect,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    let Some(visible) = crate::paint::background::drawable_bounds(canvas)
+        .and_then(|bounds| crate::paint::background::intersect(area, bounds))
+    else {
+        return;
+    };
+    let (x, y) = (visible.x.floor(), visible.y.floor());
+    let (w, h) = (visible.right().ceil() - x, visible.bottom().ceil() - y);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "no larger than the surface: `visible` was intersected with it"
+    )]
+    let offscreen = is_pixel_aligned(canvas)
+        .then(|| Surface::new_raster_n32_premul(w as i32, h as i32))
+        .flatten();
+    let Some(mut offscreen) = offscreen else {
+        let save = canvas.save();
+        clip_to_path(canvas, shape, op);
+        draw(canvas);
+        canvas.restore_to_count(save);
+        return;
+    };
+    {
+        let mut inner = offscreen.canvas();
+        inner.clear(Color::TRANSPARENT);
+        inner.translate(-x, -y);
+        draw(&mut inner);
+        // A pixel more, so that no edge of it is on the offscreen's own.
+        let area = Rect::new(x, y, w, h).outset([1.0; 4]);
+        cut_path(&mut inner, shape, op, area);
+    }
+    if let Some(image) = offscreen.make_image_snapshot() {
+        canvas.draw_image(&image, x, y, None);
     }
 }
 
@@ -220,6 +350,55 @@ mod tests {
     use skia_rs_safe::path::FillType;
 
     const SQUARE: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
+
+    /// Trimming a drawing to a shape leaves what clipping it to that would.
+    // Mutation check: skip the cut in `draw_clipped_to_path`, or cut for the
+    // other operation.
+    #[test]
+    fn a_trimmed_drawing_covers_what_a_clipped_one_does() {
+        use skia_rs_safe::canvas::{Canvas, ClipOp, Surface};
+        let paint = crate::paint::fill_paint(crate::css::value::Rgba {
+            r: 1.0,
+            g: 0.5,
+            b: 0.0,
+            a: 0.75,
+        });
+        let area = Rect::new(2.25, 3.0, 30.0, 24.5);
+        let round = [[6.0, 6.0], [2.0, 5.0], [0.0, 0.0], [9.0, 9.0]];
+        for rect in [
+            Rect::new(5.0, 6.0, 20.0, 15.0),
+            Rect::new(5.5, 6.25, 20.0, 15.5),
+        ] {
+            for op in [ClipOp::Intersect, ClipOp::Difference] {
+                let painted = |run: &dyn Fn(&mut Canvas<'_>)| {
+                    let mut surface = Surface::new_raster_n32_premul(40, 32).expect("surface");
+                    let mut canvas = surface.canvas();
+                    canvas.clear(skia_rs_safe::core::Color::WHITE);
+                    canvas.translate(1.0, -2.0);
+                    run(&mut canvas);
+                    drop(canvas);
+                    surface.pixels().to_vec()
+                };
+                let field = rounded_rect_path(area, &SQUARE);
+                let trimmed = painted(&|canvas| {
+                    super::draw_clipped(canvas, rect, &round, op, area, |canvas| {
+                        canvas.draw_path(&field, &paint);
+                    });
+                });
+                let clipped = painted(&|canvas| {
+                    super::clip_rounded(canvas, rect, &round, op);
+                    canvas.draw_path(&field, &paint);
+                });
+                // The two sample a curve's edge at different points.
+                let worst = trimmed
+                    .iter()
+                    .zip(&clipped)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(worst <= Some(24), "{op:?} {rect:?}: off by {worst:?}");
+            }
+        }
+    }
 
     /// Clipping to a square box as a rectangle covers what its path does.
     // Mutation check: always clip to the path, and the first half fails; clip

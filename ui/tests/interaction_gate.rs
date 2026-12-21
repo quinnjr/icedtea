@@ -147,16 +147,23 @@ fn a_pointer_click_focuses_without_showing_the_focus_ring() {
     let mut driver = Driver::new();
     let gallery = driver.open("light", "button");
     let (x, y) = driver.point("button", "root");
-    let rest = driver.pixel(x, y);
+    let (left, right, _) = band(&driver.allocation("button"), y);
+    // Hovered on both sides of the click: the pointer stays where it clicked,
+    // and a hovered button does not look like one at rest. The whole width of
+    // the button, because the ring is drawn at its edges.
+    let at_rest = driver.row(left, right, y);
+    driver.move_to(x, y);
+    let _ = driver.wait_row_change(left, right, y, &at_rest);
+    let hovered = settled_row(&mut driver, left, right, y);
 
     driver.click(x, y);
     assert!(gallery.wait_msg("clicked button", REACT));
-    // Back at rest: a pointer click leaves `:focus` but not `:focus-visible`,
-    // so the button must look exactly as it did before the click.
-    let after = driver.wait_pixel_settled(x, y);
+    // A pointer click leaves `:focus` but not `:focus-visible`, so the button
+    // must look exactly as it did before the click.
+    let after = settled_row(&mut driver, left, right, y);
     assert!(
-        support::matches(after, rest),
-        "a pointer click drew a focus ring: {rest:?} -> {after:?}"
+        support::row_matches(&after, &hovered),
+        "a pointer click drew a focus ring: {hovered:?} -> {after:?}"
     );
 
     // A key press makes the ring visible, which is what proves the first

@@ -12,7 +12,7 @@ use crate::css::computed::BackgroundLayer;
 use crate::css::value::image::{GradientKind, radial_radii};
 use crate::css::value::{BgSize, Gradient, Image, Keyword, LengthCtx, Position, RepeatStyle, Rgba};
 use crate::layout::{Allocation, Rect};
-use crate::paint::geometry::clip_rounded;
+use crate::paint::geometry::{clip_rounded, draw_clipped};
 use crate::paint::{PaintCx, fill_paint, radii_for_box, rounded_rect_path};
 
 /// Paint the background colour and every layer of `layers`.
@@ -61,14 +61,6 @@ fn paint_layer(
         return;
     }
 
-    let save = canvas.save();
-    clip_rounded(
-        canvas,
-        clip_rect,
-        &radii_for_box(radii, alloc, layer.clip),
-        ClipOp::Intersect,
-    );
-
     // `background-size`, `-position` and `-repeat` apply to *every* layer
     // image, not just `url()`: a gradient or an `image(<color>)` is sized and
     // tiled exactly like a bitmap (CSS Backgrounds L3 §3.5-§3.9). Only
@@ -77,7 +69,6 @@ fn paint_layer(
     // `None`.
     let origin = alloc.box_for(layer.origin);
     if origin.is_empty() {
-        canvas.restore_to_count(save);
         return;
     }
     let len_ctx = cx.base_length_ctx();
@@ -89,7 +80,6 @@ fn paint_layer(
                 .map(|img| (img.width() as f32, img.height() as f32))
             else {
                 // Recorded unresolved: paints nothing, already logged once.
-                canvas.restore_to_count(save);
                 return;
             };
             Some(size)
@@ -98,12 +88,58 @@ fn paint_layer(
     };
     let tile = layer_tile(layer, origin, intrinsic, &len_ctx);
     if tile.rect.is_empty() {
-        canvas.restore_to_count(save);
         return;
     }
     let rects = tile_positions(&tile, clip_rect, layer.repeat);
     let blend = blend_mode_for(layer.blend);
+    let clip_radii = radii_for_box(radii, alloc, layer.clip);
 
+    // One colour over the whole box, which is what most of a theme's
+    // backgrounds are, is the box in that colour: nothing to clip.
+    if let (Image::Solid(color), [rect]) = (&layer.image, rects.as_slice())
+        && rect.x <= clip_rect.x
+        && rect.y <= clip_rect.y
+        && rect.right() >= clip_rect.right()
+        && rect.bottom() >= clip_rect.bottom()
+    {
+        if let Some(rgba) = color.resolve(&cx.color_ctx(current)) {
+            let mut paint = fill_paint(rgba);
+            paint.set_blend_mode(blend);
+            canvas.draw_path(&rounded_rect_path(clip_rect, &clip_radii), &paint);
+        }
+        return;
+    }
+
+    let mut draw = |canvas: &mut Canvas<'_>| {
+        paint_tiles(canvas, layer, &rects, clip_rect, cx, current, blend);
+    };
+    if blend == BlendMode::SrcOver {
+        draw_clipped(
+            canvas,
+            clip_rect,
+            &clip_radii,
+            ClipOp::Intersect,
+            clip_rect,
+            draw,
+        );
+    } else {
+        let save = canvas.save();
+        clip_rounded(canvas, clip_rect, &clip_radii, ClipOp::Intersect);
+        draw(canvas);
+        canvas.restore_to_count(save);
+    }
+}
+
+/// Paint every copy of a layer's image; the caller clips them.
+fn paint_tiles(
+    canvas: &mut Canvas<'_>,
+    layer: &BackgroundLayer,
+    rects: &[Rect],
+    clip_rect: Rect,
+    cx: &mut PaintCx<'_>,
+    current: Rgba,
+    blend: BlendMode,
+) {
     match &layer.image {
         Image::Solid(color) => {
             if let Some(rgba) = color.resolve(&cx.color_ctx(current)) {
@@ -120,10 +156,10 @@ fn paint_layer(
                 // Each copy is its own gradient box: the gradient line is
                 // sized against the tile, and the copy is clipped to itself
                 // so `no-repeat` cannot flood the clip box.
-                let Some(piece) = intersect(rect, clip_rect) else {
+                let Some(piece) = intersect(*rect, clip_rect) else {
                     continue;
                 };
-                paint_gradient(canvas, gradient, rect, piece, cx, current, blend);
+                paint_gradient(canvas, gradient, *rect, piece, cx, current, blend);
             }
         }
         Image::Url(url) => {
@@ -141,15 +177,13 @@ fn paint_layer(
             // foreground is the node's `currentColor` -- the node's `color`
             // property, threaded in as `current` (contract §6).
             let palette = crate::icons::Palette::for_color(current);
-            for rect in &rects {
+            for rect in rects {
                 crate::paint::icon::paint_icon_image(canvas, icon, *rect, &palette, cx);
             }
         }
         // `cross-fade()` is stored by the registry and still paints nothing.
         Image::None | Image::CrossFade(_) => {}
     }
-
-    canvas.restore_to_count(save);
 }
 
 /// Resolve a `Position` against a box of `w` x `h`, in box-local px.
