@@ -210,6 +210,14 @@
     padding: 4px 2px;
 }
 
+/* The body and the close glyph sit in flat buttons, and every theme gives
+   `button` its own (light themes: dark) text colour; `.flat` clears only the
+   background, so restate the card's colour or the text vanishes into the dark
+   card. Action buttons keep the theme's button look, colours and all. */
+.notification button.flat {
+    color: #e6e6e6;
+}
+
 .notification .actions button {
     margin: 2px;
 }

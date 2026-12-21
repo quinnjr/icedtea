@@ -9,9 +9,10 @@
 //!
 //! The daemon is the source of truth: cards arrive from the
 //! [`notif_client`](crate::notif_client) worker as [`NotifUpdate`]s, and the
-//! only thing the stack decides for itself is when a card has been up long
-//! enough. Its timers then *ask* the daemon to close the card
-//! (`CloseNotification`); the card leaves when the daemon says it closed.
+//! daemon alone expires and closes notifications. The only thing the stack
+//! decides for itself is when a *popup* has been up long enough: its timer
+//! retires the popup, and the notification stays live (and in the center)
+//! until the daemon expires it or the user dismisses it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{IconSource, Notification, Urgency};
 use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{LabelExt as _, box_, button, button_from, image_named, label};
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
 use icedtea_ui::widgets::Orientation;
@@ -53,13 +55,22 @@ pub const EDGE_MARGIN: i32 = 8;
 /// panel's window titles (see `panel::clamp_label`).
 const MAX_LINE_CHARS: usize = 256;
 
+/// The most lines a card's summary and body take; longer text ends in an
+/// ellipsis. They bound a card's height, so [`MAX_SHOWN`] cards always fit
+/// the surface (gated by `notif_popups.rs`).
+const SUMMARY_LINES: i32 = 2;
+const BODY_LINES: i32 = 4;
+
 /// A card icon's side, in pixels. Every icon is drawn into this box, whatever
 /// its own size.
 const ICON_SIZE: i32 = 20;
 
-/// The longest body a card shapes. Longer than a line, since bodies are
-/// paragraphs, but still bounded for the same reason.
-const MAX_BODY_CHARS: usize = 1024;
+/// The longest body a card shapes. A card shows [`BODY_LINES`] lines of it
+/// (about 200 characters at the stack's width), and wrapping re-shapes each
+/// line's growing prefix, so every character past what can show is layout
+/// work on the stack's thread for nothing: twice the visible amount is kept,
+/// enough for the ellipsis to fall where the text really continues.
+const MAX_BODY_CHARS: usize = 400;
 
 /// The surface: top-right, above windows, no exclusive zone (an overlay never
 /// pushes windows around) and no keyboard (a card is dismissed with the
@@ -81,15 +92,16 @@ pub fn spec() -> SurfaceSpec {
     }
 }
 
-/// How long a card stays up, by urgency (the design's low ~5 s, normal ~8 s,
-/// critical ~20 s). The clock restarts whenever the pointer leaves the card.
+/// How long a card's popup stays up, by urgency (low 5 s, normal 8 s). A
+/// critical card has no popup timeout: it stays until it is dismissed or the
+/// daemon closes it. The clock restarts whenever the pointer leaves the card.
 #[must_use]
-pub fn timeout_for(urgency: Urgency) -> Duration {
+pub fn timeout_for(urgency: Urgency) -> Option<Duration> {
     match urgency {
-        Urgency::Low => Duration::from_secs(5),
-        Urgency::Critical => Duration::from_secs(20),
+        Urgency::Low => Some(Duration::from_secs(5)),
+        Urgency::Critical => None,
         // `Urgency` may grow; anything new times out like a normal card.
-        _ => Duration::from_secs(8),
+        _ => Some(Duration::from_secs(8)),
     }
 }
 
@@ -98,16 +110,17 @@ pub fn timeout_for(urgency: Urgency) -> Duration {
 pub enum NotifMsg {
     /// A delta from the notification worker.
     Update(NotifUpdate),
-    /// A card's timer ran out. `generation` tells a stale timer (one armed
-    /// before the card was last hovered or replaced) from the live one.
+    /// A card's popup timer ran out. `generation` tells a stale timer (one
+    /// armed before the card was last hovered, replaced or moved off screen)
+    /// from the live one.
     Expired { id: u32, generation: u64 },
     /// The pointer entered or left a card.
     Hover { id: u32, hovered: bool },
-    /// The card's close button was clicked.
+    /// The card's close button was clicked: the user dismissed it.
     Dismiss(u32),
-    /// The card's body was clicked: its `default` action when it has one
-    /// (the notification spec's "the notification was clicked"), otherwise
-    /// a dismissal.
+    /// The card's body (or a link in it) was clicked: its `default` action
+    /// when it has one (the notification spec's "the notification was
+    /// clicked"), otherwise a dismissal.
     Activate(u32),
     /// One of the card's action buttons was clicked.
     Action { id: u32, key: String },
@@ -153,7 +166,9 @@ impl NotifView {
         let Some(card) = self.stack.visible().iter().find(|n| n.id == id) else {
             return Cmd::None;
         };
-        let after = timeout_for(card.urgency);
+        let Some(after) = timeout_for(card.urgency) else {
+            return Cmd::None;
+        };
         self.next_generation += 1;
         let generation = self.next_generation;
         self.timers.insert(id, generation);
@@ -163,10 +178,15 @@ impl NotifView {
     /// Bring the timers and icons in line with the stack: arm every shown
     /// card that is neither timed nor hovered, decode each new card's image,
     /// forget cards that left.
+    ///
+    /// Timers and hover belong to cards on screen: a card pushed off it
+    /// loses both (its node is gone, so no pointer-leave will ever arrive for
+    /// it), and starts a fresh clock when it comes back.
     fn sync(&mut self) -> Cmd<NotifMsg> {
+        let shown: HashSet<u32> = self.shown().iter().map(|n| n.id).collect();
+        self.timers.retain(|id, _| shown.contains(id));
+        self.hovered.retain(|id| shown.contains(id));
         let visible: HashSet<u32> = self.stack.visible().iter().map(|n| n.id).collect();
-        self.timers.retain(|id, _| visible.contains(id));
-        self.hovered.retain(|id| visible.contains(id));
         self.icons.retain(|id, _| visible.contains(id));
         for card in self.stack.visible() {
             if !self.icons.contains_key(&card.id) && has_image(&card.icon) {
@@ -206,11 +226,7 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                     // from the daemon. A card that is already gone again
                     // (closed between the signal and this read) is simply
                     // not shown.
-                    if let Some(card) = m
-                        .cmds
-                        .get_active()
-                        .and_then(|active| active.into_iter().find(|n| n.id == *id))
-                    {
+                    if let Some(card) = m.cmds.get_notification(*id) {
                         // A replaced card restarts its clock and may carry
                         // a new image.
                         m.timers.remove(id);
@@ -228,11 +244,14 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.sync()
         }
         NotifMsg::Expired { id, generation } => {
-            if m.timers.get(&id) == Some(&generation) {
-                m.timers.remove(&id);
-                m.cmds.close_notification(id);
+            if m.timers.get(&id) != Some(&generation) {
+                return Cmd::None;
             }
-            Cmd::None
+            m.timers.remove(&id);
+            // The popup's time is up, not the notification's: it leaves the
+            // stack and stays live in the daemon (and the center).
+            m.stack.retire_popup(id);
+            m.sync()
         }
         NotifMsg::Hover { id, hovered } => {
             if hovered {
@@ -247,7 +266,7 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             }
         }
         NotifMsg::Dismiss(id) => {
-            m.cmds.close_notification(id);
+            m.cmds.dismiss(id);
             // The daemon confirms with `Removed`; dropping the card now keeps
             // a click from feeling ignored while that round trip runs.
             m.stack.apply_closed(id);
@@ -274,8 +293,9 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
         NotifMsg::Action { id, key } => {
             let resident = m.resident(id);
             m.cmds.invoke_action(id, &key);
+            // The daemon closes a non-resident card itself after its action
+            // (reason: dismissed); drop it here without waiting for that.
             if !resident {
-                m.cmds.close_notification(id);
                 m.stack.apply_closed(id);
             }
             m.sync()
@@ -317,6 +337,7 @@ fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
             label(&clamp_line(&n.app_name))
                 .class("app-name")
                 .xalign(0.0)
+                .ellipsize(Ellipsize::End)
                 .hexpand(true),
             button("×")
                 .id(&format!("notif_close_{id}"))
@@ -324,24 +345,41 @@ fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
                 .class("flat")
                 .on_click(NotifMsg::Dismiss(id)),
         ],
-    );
+    )
+    .halign(Align::Fill);
     let mut text = vec![
         label(&clamp_line(&n.summary))
             .class("summary")
             .xalign(0.0)
-            .wrap(true),
+            .wrap(true)
+            .lines(SUMMARY_LINES)
+            .ellipsize(Ellipsize::End)
+            .halign(Align::Fill),
     ];
     let body = clamp_body(&n.body);
     if !body.is_empty() {
         text.push(
             label(&body)
+                .id(&format!("notif_text_{id}"))
                 .class("body")
                 .xalign(0.0)
                 .wrap(true)
-                .markup(true),
+                .lines(BODY_LINES)
+                .ellipsize(Ellipsize::End)
+                .markup(true)
+                .halign(Align::Fill)
+                // A link takes its own click (the label handles it before the
+                // card's button sees it): make it the card's click too, so
+                // markup can never make the body unclickable.
+                .on_activate_link(move |_| NotifMsg::Activate(id)),
         );
     }
-    let content = button_from(box_(Orientation::Vertical, text))
+    // Every row and every text stretches across the card (`Align::Fill`): a
+    // box centres a child that asks for nothing at the child's own width,
+    // and a text's own width is its whole length on one line, so anything
+    // left centred would wrap nowhere and push the card past the surface.
+    let content = button_from(box_(Orientation::Vertical, text).halign(Align::Fill))
+        .halign(Align::Fill)
         .id(&format!("notif_body_{id}"))
         .class("notification-content")
         .class("flat")
@@ -360,7 +398,10 @@ fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
                     .into_iter()
                     .enumerate()
                     .map(|(index, action)| {
-                        button(&clamp_line(&action.label))
+                        // Ellipsized: an unwrapped label is as wide as its
+                        // text, and a long one would push the card past the
+                        // surface.
+                        button_from(label(&clamp_line(&action.label)).ellipsize(Ellipsize::End))
                             .id(&format!("notif_action_{id}_{index}"))
                             .hexpand(true)
                             .on_click(NotifMsg::Action {
@@ -370,13 +411,15 @@ fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
                     })
                     .collect::<Vec<_>>(),
             )
-            .class("actions"),
+            .class("actions")
+            .halign(Align::Fill),
         );
     }
     let mut card = box_(Orientation::Vertical, rows)
         .key(u64::from(id))
         .id(&format!("notif_{id}"))
         .class("notification")
+        .halign(Align::Fill)
         .on_hover(move |hovered| NotifMsg::Hover { id, hovered });
     if n.urgency == Urgency::Critical {
         card = card.class("critical");
@@ -529,14 +572,20 @@ fn clamp_line(s: &str) -> String {
         .collect()
 }
 
-/// A body from another process, bounded, keeping its line breaks.
+/// A body from another process, bounded, keeping its line breaks. The body
+/// is markup, so a cut never lands inside a tag or an entity: a `<` or `&`
+/// left unclosed by the cut is dropped with everything after it.
 fn clamp_body(s: &str) -> String {
-    s.chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .take(MAX_BODY_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let filtered = s.chars().filter(|c| *c == '\n' || !c.is_control());
+    let mut out: String = filtered.clone().take(MAX_BODY_CHARS).collect();
+    if filtered.count() > MAX_BODY_CHARS {
+        let open_tag = out.rfind('<').filter(|&i| !out[i..].contains('>'));
+        let open_entity = out.rfind('&').filter(|&i| !out[i..].contains(';'));
+        if let Some(cut) = open_tag.into_iter().chain(open_entity).min() {
+            out.truncate(cut);
+        }
+    }
+    out.trim().to_string()
 }
 
 /// The surface's input region for a laid-out stack: the stack's own box, or
@@ -638,6 +687,12 @@ fn run_surface(slot: &InboxSlot) {
             return;
         }
     };
+    // Subscribe before the snapshot (the worker's own rule): the inbox takes
+    // deltas from here on, queued behind the seed below, so a notification
+    // posted while the surface opens is never dropped.
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(sender.clone());
+    }
     // Seed from the daemon itself, not from the worker's first snapshot: a
     // surface that replaces a closed one has missed everything in between.
     // DND first, so the snapshot is filtered by it.
@@ -655,12 +710,12 @@ fn run_surface(slot: &InboxSlot) {
         Ok(window) => window,
         Err(err) => {
             tracing::error!(%err, "the notification stack could not open its layer surface");
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
             return;
         }
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(sender);
-    }
     let mut app = build_app(NotifView::new(cmds), inbox);
     // The stack's probe lines, beside `$ICEDTEA_PROBE_REPORT` (the panel's
     // own pattern in `main.rs`). Only a harness sets the env var.
@@ -709,9 +764,28 @@ mod tests {
 
     #[test]
     fn timeouts_scale_with_urgency() {
-        assert_eq!(timeout_for(Urgency::Low), Duration::from_secs(5));
-        assert_eq!(timeout_for(Urgency::Normal), Duration::from_secs(8));
-        assert_eq!(timeout_for(Urgency::Critical), Duration::from_secs(20));
+        assert_eq!(timeout_for(Urgency::Low), Some(Duration::from_secs(5)));
+        assert_eq!(timeout_for(Urgency::Normal), Some(Duration::from_secs(8)));
+        assert_eq!(timeout_for(Urgency::Critical), None);
+    }
+
+    #[test]
+    fn a_critical_card_is_never_timed() {
+        let mut card = mk("power", 7);
+        card.urgency = Urgency::Critical;
+        let (mut m, _mock) = view_with(vec![card]);
+        assert!(armed(&update(&mut m, added(7))).is_empty());
+        assert!(
+            armed(&update(
+                &mut m,
+                NotifMsg::Hover {
+                    id: 7,
+                    hovered: false
+                }
+            ))
+            .is_empty()
+        );
+        assert_eq!(m.stack.visible().len(), 1);
     }
 
     #[test]
@@ -733,15 +807,18 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_card_is_closed_through_the_daemon() {
+    fn an_expired_popup_leaves_the_stack_but_not_the_daemon() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         let (id, generation, _) = armed(&update(&mut m, added(7)))[0];
         update(&mut m, NotifMsg::Expired { id, generation });
-        assert_eq!(mock.closed(), vec![7]);
-        // The card stays until the daemon says it closed.
-        assert_eq!(m.stack.visible().len(), 1);
-        update(&mut m, NotifMsg::Update(NotifUpdate::Removed(7)));
+        // Only the popup's time is up: nothing is closed or dismissed, and
+        // the notification stays live for the center.
+        assert!(mock.closed().is_empty() && mock.dismissed().is_empty());
         assert!(m.stack.visible().is_empty());
+        assert_eq!(m.stack.history().len(), 1);
+        // A replace pops it again.
+        update(&mut m, added(7));
+        assert_eq!(m.stack.visible().len(), 1);
     }
 
     #[test]
@@ -757,7 +834,7 @@ mod tests {
                 generation: first,
             },
         );
-        assert!(mock.closed().is_empty());
+        assert_eq!(m.stack.visible().len(), 1, "a stale timer retires nothing");
         let rearmed = armed(&update(&mut m, NotifMsg::Hover { id, hovered: false }));
         assert_eq!(rearmed.len(), 1);
         let (_, second, after) = rearmed[0];
@@ -770,7 +847,8 @@ mod tests {
                 generation: second,
             },
         );
-        assert_eq!(mock.closed(), vec![7]);
+        assert!(m.stack.visible().is_empty());
+        assert!(mock.closed().is_empty());
     }
 
     #[test]
@@ -789,16 +867,20 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_closes_and_drops_the_card_at_once() {
+    fn dismissing_dismisses_and_drops_the_card_at_once() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         update(&mut m, added(7));
         update(&mut m, NotifMsg::Dismiss(7));
-        assert_eq!(mock.closed(), vec![7]);
+        assert_eq!(mock.dismissed(), vec![7]);
+        assert!(
+            mock.closed().is_empty(),
+            "a dismissal is not a call's close"
+        );
         assert!(m.stack.visible().is_empty());
     }
 
     #[test]
-    fn an_action_is_invoked_then_the_card_closed() {
+    fn an_action_is_invoked_and_the_card_dropped() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         update(&mut m, added(7));
         update(
@@ -809,7 +891,8 @@ mod tests {
             },
         );
         assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
-        assert_eq!(mock.closed(), vec![7]);
+        // The daemon closes a non-resident card itself after its action.
+        assert!(mock.closed().is_empty() && mock.dismissed().is_empty());
         assert!(m.stack.visible().is_empty());
     }
 
@@ -819,7 +902,7 @@ mod tests {
         update(&mut m, added(7));
         update(&mut m, NotifMsg::Activate(7));
         assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
-        assert_eq!(mock.closed(), vec![7]);
+        assert!(mock.dismissed().is_empty());
 
         let mut plain = mk("chat", 8);
         plain.actions.clear();
@@ -827,7 +910,7 @@ mod tests {
         update(&mut m, added(8));
         update(&mut m, NotifMsg::Activate(8));
         assert!(mock.invoked().is_empty());
-        assert_eq!(mock.closed(), vec![8]);
+        assert_eq!(mock.dismissed(), vec![8]);
         assert!(m.stack.visible().is_empty());
     }
 
@@ -851,7 +934,7 @@ mod tests {
 
     #[test]
     fn a_replaced_card_restarts_its_clock() {
-        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        let (mut m, _mock) = view_with(vec![mk("mail", 7)]);
         let (_, first, _) = armed(&update(&mut m, added(7)))[0];
         let again = armed(&update(&mut m, added(7)));
         assert_eq!(again.len(), 1);
@@ -862,7 +945,7 @@ mod tests {
                 generation: first,
             },
         );
-        assert!(mock.closed().is_empty(), "the old timer must be stale");
+        assert_eq!(m.stack.visible().len(), 1, "the old timer must be stale");
     }
 
     #[test]
@@ -981,6 +1064,67 @@ mod tests {
         let gone = m.shown()[0].id;
         let cmd = update(&mut m, NotifMsg::Update(NotifUpdate::Removed(gone)));
         assert_eq!(armed(&cmd).len(), 1);
+    }
+
+    #[test]
+    fn a_card_pushed_off_screen_loses_its_timer_and_hover() {
+        let apps = ["a", "b", "c", "d", "e"];
+        let cards: Vec<Notification> = (1u32..=5).map(|id| mk(apps[id as usize - 1], id)).collect();
+        let (mut m, _mock) = view_with(cards.clone());
+        // Four on screen, the oldest hovered.
+        let oldest = cards[0].id;
+        let (_, first, _) = armed(&update(&mut m, added(oldest)))[0];
+        for card in &cards[1..MAX_SHOWN] {
+            update(&mut m, added(card.id));
+        }
+        update(
+            &mut m,
+            NotifMsg::Hover {
+                id: oldest,
+                hovered: true,
+            },
+        );
+        // A fifth pushes the hovered one off screen: no pointer-leave will
+        // ever arrive for it, so it must not stay "hovered".
+        update(&mut m, added(cards[MAX_SHOWN].id));
+        assert!(!m.shown().iter().any(|n| n.id == oldest));
+        assert!(!m.hovered.contains(&oldest) && !m.timers.contains_key(&oldest));
+        // A shown card leaves; the pushed card returns and gets a fresh clock.
+        let leaving = m.shown()[0].id;
+        let cmd = update(&mut m, NotifMsg::Update(NotifUpdate::Removed(leaving)));
+        let rearmed: Vec<(u32, u64)> = armed(&cmd).iter().map(|t| (t.0, t.1)).collect();
+        assert_eq!(rearmed.len(), 1);
+        assert_eq!(rearmed[0].0, oldest);
+        assert_ne!(rearmed[0].1, first);
+    }
+
+    #[test]
+    fn an_off_screen_card_does_not_expire_unseen() {
+        let apps = ["a", "b", "c", "d", "e"];
+        let cards: Vec<Notification> = (1u32..=5).map(|id| mk(apps[id as usize - 1], id)).collect();
+        let (mut m, _mock) = view_with(cards.clone());
+        let (id, generation, _) = armed(&update(&mut m, added(1)))[0];
+        for card in &cards[1..] {
+            update(&mut m, added(card.id));
+        }
+        assert!(!m.shown().iter().any(|n| n.id == 1), "pushed off screen");
+        update(&mut m, NotifMsg::Expired { id, generation });
+        assert!(
+            m.stack.visible().iter().any(|n| n.id == 1),
+            "its old timer is stale: it waits its turn"
+        );
+    }
+
+    #[test]
+    fn a_clamped_body_never_ends_inside_markup() {
+        // Cut inside a tag: `…<i` is dropped.
+        let pad = "x".repeat(MAX_BODY_CHARS - 2);
+        assert_eq!(clamp_body(&format!("{pad}<i>long</i>")), pad);
+        // Cut inside an entity: `…&am` is dropped.
+        let pad = "x".repeat(MAX_BODY_CHARS - 4);
+        assert_eq!(clamp_body(&format!("{pad}a&amp;b")), format!("{pad}a"));
+        let short = "<b>kept</b> &amp; whole";
+        assert_eq!(clamp_body(short), short);
     }
 
     #[test]

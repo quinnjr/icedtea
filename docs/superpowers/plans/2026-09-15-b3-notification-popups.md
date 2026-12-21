@@ -14,7 +14,7 @@
 
 - Worktree `.worktrees/b3-notify`, branch `feature/b3-notification-popups` (already created off `develop` tip `8aab7a1`).
 - Never `unwrap`/`expect` on Wayland callback or D-Bus dispatch threads — record state, assert after the run.
-- The daemon is the single source of truth: no client-side expiry model, no second timeout heap; shell timers only drive dismissal *requests* (`CloseNotification`).
+- The daemon is the single source of truth: no client-side expiry model, no second timeout heap; shell popup timers only retire the popup locally (amended in Task 2: closing on popup timeout deleted persistent notifications; see the spec's Interaction section).
 - TDD, bite-sized commits, scoped review per task; whole-branch review before merge.
 - Gates per task: `cargo test --workspace -- --test-threads=1`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check`.
 - Known pre-existing failures (not yours): 3 `icedtea-ui` `gallery_gate` render tests are green since #40 — verify current state first; any unrelated red is reported, not fixed.
@@ -76,7 +76,7 @@ fn closed_removes_and_dnd_suppresses_popups_but_not_center() {
 - Consumes: Task 1 model + client.
 - Surface decision (made in implementation): one persistent `Layer::Top` surface of fixed size (380×640), transparent outside the cards, whose **input region** follows the stack (set from the frame hook only when the stack's box changes; empty when there are no cards) so the empty part passes clicks through. Chosen over resizing the surface per card count: a resize is a configure round trip per change and a visible jump; the region is one request. Needs toolkit `Window::set_input_region` and `on_hover` (hover pause) — both added for this task.
 - Icons: themed names via `image_named`; file paths/`file://` URIs and raw `image-data` (`IconSource::Pixels`) decoded once per card into a toolkit `DecodedPicture` and drawn at icon size by `picture_sized`; anything that does not decode falls back to the app's initial.
-- Produces: `spec()` (anchor Right+Top, `Layer::Top`, exclusive-zone 0, keyboard `None`, size ~(360, auto)), `view()` popup rows (icon, app name, summary, body, action buttons from `actions: Vec<NotificationAction>`, close ×), urgency styling (`.critical` accent border), per-urgency dismiss timers (low 5s, normal 8s, critical 20s, paused on hover — timers request `CloseNotification`, never local-expire), own rest gates.
+- Produces: `spec()` (anchor Right+Top, `Layer::Top`, exclusive-zone 0, keyboard `None`, size ~(360, auto)), `view()` popup rows (icon, app name, summary, body, action buttons from `actions: Vec<NotificationAction>`, close ×), urgency styling (`.critical` accent border), per-urgency popup timers (low 5s, normal 8s, critical none, paused on hover — a timeout retires the popup only; the daemon owns expiry), own rest gates. Daemon additions: `Dismiss(id)` (reason 2) and `GetNotification(id)` (one card on `NotificationAdded`, not the whole active set).
 
 - [x] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
 - [x] **Step 2: Run** — FAIL

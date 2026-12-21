@@ -49,6 +49,8 @@ const GET_HISTORY_MEMBER: &str = "GetHistory";
 const INVOKE_ACTION_MEMBER: &str = "InvokeAction";
 const CLOSE_NOTIFICATION_MEMBER: &str = "CloseNotification";
 const GET_DND_MEMBER: &str = "GetDoNotDisturb";
+const GET_NOTIFICATION_MEMBER: &str = "GetNotification";
+const DISMISS_MEMBER: &str = "Dismiss";
 const SET_DND_MEMBER: &str = "SetDoNotDisturb";
 
 /// Wire signal members, pinned for the same reason: the worker dispatches on
@@ -413,6 +415,10 @@ pub trait NotifierCommands {
     fn get_history(&self) -> Option<Vec<Notification>>;
     fn invoke_action(&self, id: u32, key: &str);
     fn close_notification(&self, id: u32);
+    /// Close `id` as the user's dismissal (reason 2), not a call's (3).
+    fn dismiss(&self, id: u32);
+    /// One active notification; `None` when it is gone or suppressed.
+    fn get_notification(&self, id: u32) -> Option<Notification>;
     fn get_dnd(&self) -> Option<bool>;
     fn set_dnd(&self, on: bool);
 }
@@ -444,9 +450,18 @@ impl NotifierProxy {
     where
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
+        self.call_with(iface, member, &())
+    }
+
+    /// [`NotifierProxy::call`] with arguments.
+    fn call_with<A, T>(&self, iface: &str, member: &str, args: &A) -> Option<T>
+    where
+        A: serde::Serialize + zbus::zvariant::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
         match self
             .conn
-            .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, &())
+            .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)
         {
             Ok(msg) => match msg.body().deserialize::<T>() {
                 Ok(v) => Some(v),
@@ -503,6 +518,23 @@ impl NotifierCommands for NotifierProxy {
             tracing::warn!(?err, id, "CloseNotification failed; card stays up");
         }
     }
+    fn dismiss(&self, id: u32) {
+        if let Err(err) = self.conn.call_method(
+            Some(NOTIF_BUS_NAME),
+            NOTIF_PATH,
+            Some(ICEDTEA_IFACE),
+            DISMISS_MEMBER,
+            &(id,),
+        ) {
+            tracing::warn!(?err, id, "Dismiss failed; the daemon still holds the card");
+        }
+    }
+    fn get_notification(&self, id: u32) -> Option<Notification> {
+        // Bounded like every other read: one card, never a list's worth.
+        self.call_with::<_, Vec<Notification>>(ICEDTEA_IFACE, GET_NOTIFICATION_MEMBER, &(id,))?
+            .into_iter()
+            .find(|n| n.id == id)
+    }
     fn get_dnd(&self) -> Option<bool> {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
     }
@@ -529,6 +561,7 @@ pub struct MockNotifier {
     dnd: Mutex<bool>,
     invoked: Mutex<Vec<(u32, String)>>,
     closed: Mutex<Vec<u32>>,
+    dismissed: Mutex<Vec<u32>>,
     dnd_sets: Mutex<Vec<bool>>,
 }
 
@@ -554,6 +587,10 @@ impl MockNotifier {
 
     pub fn closed(&self) -> Vec<u32> {
         snapshot(&self.closed)
+    }
+
+    pub fn dismissed(&self) -> Vec<u32> {
+        snapshot(&self.dismissed)
     }
 
     /// Every `set_dnd` argument in order (the last is the current intent).
@@ -593,6 +630,12 @@ impl NotifierCommands for MockNotifier {
     fn close_notification(&self, id: u32) {
         record(&self.closed, id);
     }
+    fn dismiss(&self, id: u32) {
+        record(&self.dismissed, id);
+    }
+    fn get_notification(&self, id: u32) -> Option<Notification> {
+        snapshot(&self.active).into_iter().find(|n| n.id == id)
+    }
     fn get_dnd(&self) -> Option<bool> {
         Some(self.dnd())
     }
@@ -612,8 +655,8 @@ impl NotifierCommands for MockNotifier {
 /// still pop while DND is on); `history` is bounded by [`HISTORY_MAX`].
 /// `history` mirrors the *live* set only (closed cards leave it; the
 /// daemon's bounded closed ring is re-read via `GetHistory` by the center
-/// itself). No expiry heap anywhere: the daemon owns expiry, shell timers
-/// only request `CloseNotification`.
+/// itself). No expiry heap anywhere: the daemon owns expiry; a popup's own
+/// timeout only retires the popup ([`NotifModel::retire_popup`]).
 #[derive(Debug, Default)]
 pub struct NotifModel {
     visible: Vec<Notification>,
@@ -661,6 +704,14 @@ impl NotifModel {
     /// center entry survives (unlike [`NotifModel::apply_closed`]). The card
     /// rejoins via `Added` when DND lifts.
     pub fn apply_suppressed(&mut self, id: u32) {
+        self.visible.retain(|n| n.id != id);
+    }
+
+    /// Take a card off the popup stack because its popup time is up, without
+    /// closing it: the notification stays live (and in the center) until the
+    /// daemon expires it or the user dismisses it. A replace (`Added` for the
+    /// same id) pops it again.
+    pub fn retire_popup(&mut self, id: u32) {
         self.visible.retain(|n| n.id != id);
     }
 

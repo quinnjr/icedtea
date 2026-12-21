@@ -38,10 +38,18 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
 ## Interaction, timeouts, theming
 
 - Popup: icon + app name + summary + body + action buttons + close ×.
-- Auto-dismiss per urgency (low ~5s, normal ~8s, critical ~20s with
-  accent border), paused on hover. Click body = dismiss via
-  `CloseNotification(id)`; action click = `InvokeAction(id, key)`,
-  then dismiss.
+- Popup timeout per urgency (low ~5s, normal ~8s), paused on hover; a
+  critical card (accent border) has none and stays until dismissed. A
+  timeout retires the *popup* only: the notification stays live in the
+  daemon and the center until the daemon expires it (its own deadline, from
+  `expire_timeout`) or the user dismisses it. (Amended in implementation:
+  closing it on popup timeout would delete persistent notifications, and
+  report reason 3 to the app.)
+- Click body = the `default` action when the card has one (the spec's
+  "notification clicked"), else dismiss; × = dismiss via the daemon's
+  `Dismiss(id)` (reason 2, user-dismissed — `CloseNotification` reports 3,
+  "closed by a call"); action click = `InvokeAction(id, key)`, after which
+  the daemon itself closes a non-resident card. `default` gets no button.
 - Styling reuses the GTK-CSS vocabulary (`notification`, `.critical`,
   buttons) — no new theme machinery.
 

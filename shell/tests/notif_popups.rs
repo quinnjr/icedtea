@@ -20,7 +20,7 @@ use icedtea_harness::{CapturedFrame, Compositor, LayerPanelClient, ScreencopyCli
 use icedtea_shell::notif_client::{
     MockNotifier, NotifUpdate, NotifierCommands, mk_test_notification,
 };
-use icedtea_shell::notif_view::{self, EDGE_MARGIN, NotifMsg, NotifView, SURFACE_SIZE};
+use icedtea_shell::notif_view::{self, EDGE_MARGIN, MAX_SHOWN, NotifMsg, NotifView, SURFACE_SIZE};
 use icedtea_shell::style;
 use icedtea_ui::gallery::Theme;
 use icedtea_ui::text::FontDatabase;
@@ -55,6 +55,12 @@ impl NotifierCommands for Shared {
     }
     fn close_notification(&self, id: u32) {
         self.0.close_notification(id);
+    }
+    fn dismiss(&self, id: u32) {
+        self.0.dismiss(id);
+    }
+    fn get_notification(&self, id: u32) -> Option<Notification> {
+        self.0.get_notification(id)
     }
     fn get_dnd(&self) -> Option<bool> {
         self.0.get_dnd()
@@ -347,6 +353,27 @@ fn every_card_paints_at_rest(theme: Theme) {
         theme.name()
     );
 
+    // The text reads against the card: the summary's box holds pixels far
+    // from the card's own colour (the light themes once painted dark text
+    // on the dark card, which "paints something" but cannot be read).
+    let card_bg = (28, 28, 34);
+    let (tx, ty, tw, th) = stack.alloc("notif_body_1").expect("the first card's text");
+    let contrast = (ty..ty + th)
+        .flat_map(|y| (tx..tx + tw).map(move |x| (x, y)))
+        .filter_map(|(x, y)| support::pixel(&frame, x as u32, y as u32))
+        .map(|(r, g, b)| {
+            let lum = |c: (u8, u8, u8)| {
+                0.2126 * f32::from(c.0) + 0.7152 * f32::from(c.1) + 0.0722 * f32::from(c.2)
+            };
+            lum((r, g, b)) - lum(card_bg)
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        contrast > 120.0,
+        "{}: the card's text barely stands out from the card (best {contrast:.0})",
+        theme.name()
+    );
+
     // The raw-pixel icon draws its own pixels, not just the card behind it.
     let (ix, iy, iw, ih) = stack.alloc("notif_icon_4").expect("the pixel icon");
     let centre = support::pixel(&frame, (ix + iw / 2) as u32, (iy + ih / 2) as u32)
@@ -422,14 +449,17 @@ fn clicks_pass_through_everywhere_but_the_cards() {
     let before = stack.backdrop_buttons();
     stack.click(bx + bw / 2, by + bh / 2);
     let deadline = Instant::now() + timeout();
-    while stack.mock.closed().is_empty() && Instant::now() < deadline {
+    while stack.mock.invoked().is_empty() && Instant::now() < deadline {
         std::thread::sleep(POLL);
     }
-    assert_eq!(stack.mock.closed(), vec![7], "the card's click closes it");
     assert_eq!(
         stack.mock.invoked(),
         vec![(7, "default".to_string())],
         "a click on the body is the notification's default action"
+    );
+    stack.wait(
+        |s| s.alloc("notif_7").is_none().then_some(()),
+        "the activated card leaving the stack",
     );
     assert_eq!(
         stack.backdrop_buttons(),
@@ -468,5 +498,103 @@ fn an_action_button_invokes_its_action() {
         std::thread::sleep(POLL);
     }
     assert_eq!(stack.mock.invoked(), vec![(9, "reply".to_string())]);
-    assert_eq!(stack.mock.closed(), vec![9]);
+    // The daemon closes a non-resident card after its action; the stack
+    // sends no close of its own.
+    assert!(stack.mock.closed().is_empty() && stack.mock.dismissed().is_empty());
+}
+
+/// The close button dismisses: the daemon hears a dismissal, not a close.
+#[test]
+fn the_close_button_dismisses() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    stack.show(vec![mk_test_notification("Mail", 5)]);
+    let (x, y, w, h) = stack.wait_for_alloc("notif_close_5");
+    stack.click(x + w / 2, y + h / 2);
+    stack.wait(
+        |s| (!s.mock.dismissed().is_empty()).then_some(()),
+        "a dismissal",
+    );
+    assert_eq!(stack.mock.dismissed(), vec![5]);
+    assert!(stack.mock.closed().is_empty());
+}
+
+/// A link in a body takes its own click; it must still activate the card.
+#[test]
+fn a_link_in_the_body_still_activates_the_card() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let mut card = mk_test_notification("Web", 6);
+    card.actions.clear();
+    card.body = "<a href=\"https://example.invalid\">open the page</a>".into();
+    stack.show(vec![card]);
+    let (x, y, _, h) = stack.wait_for_alloc("notif_text_6");
+    // Inside the link's own text, at its left end.
+    stack.click(x + 12, y + h / 2);
+    stack.wait(
+        |s| (!s.mock.dismissed().is_empty()).then_some(()),
+        "the link click activating the card",
+    );
+    assert_eq!(stack.mock.dismissed(), vec![6]);
+}
+
+/// The longest cards the stack can be handed still fit the surface,
+/// [`MAX_SHOWN`] of them: a card that ran past the surface's edge would be
+/// cut off, its buttons unreachable.
+#[test]
+fn the_tallest_cards_fit_the_surface() {
+    let stack = Stack::spawn(Theme::Dark);
+    let cards: Vec<Notification> = (1..=MAX_SHOWN as u32)
+        .map(|id| {
+            let mut n = with_reply(
+                &format!("App{id} {}", "with a very long name ".repeat(12)),
+                id,
+            );
+            n.actions[1].label = "A button label that goes on and on ".repeat(6);
+            n.summary = "A summary long enough to wrap onto more lines than it may take ".repeat(4);
+            n.body = "A body long enough to wrap many, many times over. ".repeat(40);
+            n
+        })
+        .collect();
+    stack.show(cards);
+    let last = format!("notif_{}", 1);
+    stack.wait_for_alloc(&last);
+    let (_, sy, _, sh) = stack.wait(
+        |s| {
+            s.alloc("notifications")
+                .filter(|&(_, _, _, h)| h > 0)
+                .filter(|_| (1..=MAX_SHOWN).all(|id| s.alloc(&format!("notif_{id}")).is_some()))
+        },
+        "every tall card laid out",
+    );
+    let (ox, oy) = stack.origin();
+    for id in 1..=MAX_SHOWN {
+        let (cx, _, cw, _) = stack.alloc(&format!("notif_{id}")).expect("laid out");
+        assert!(
+            cx >= ox && cx + cw <= ox + SURFACE_SIZE.0 as i32,
+            "card {id} spans {cx}..{} past the surface's {ox}..{}; too wide: {:?}",
+            cx + cw,
+            ox + SURFACE_SIZE.0 as i32,
+            stack
+                .allocations()
+                .into_iter()
+                .filter(|(_, r)| r.2 > SURFACE_SIZE.0 as i32)
+                .collect::<Vec<_>>()
+        );
+    }
+    // Each card holds its own text: a stack squeezed into the surface would
+    // shrink its cards and spill their text over the next one instead.
+    for id in 1..=MAX_SHOWN {
+        let (_, cy, _, ch) = stack.alloc(&format!("notif_{id}")).expect("card");
+        let (_, ty, _, th) = stack.alloc(&format!("notif_text_{id}")).expect("body text");
+        assert!(
+            ty >= cy && ty + th <= cy + ch,
+            "card {id}'s text ({ty}..{}) spills out of the card ({cy}..{})",
+            ty + th,
+            cy + ch
+        );
+    }
+    assert!(
+        sy + sh <= oy + SURFACE_SIZE.1 as i32,
+        "{MAX_SHOWN} of the tallest cards need {sh}px; the surface has {}",
+        SURFACE_SIZE.1
+    );
 }
