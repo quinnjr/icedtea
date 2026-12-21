@@ -2035,3 +2035,63 @@ fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
         }
     }
 }
+
+/// With nothing pinned the apps are the tiles: four to a row, in tile size, and
+/// not a list one app wide. Searching, or a pin, brings the list back.
+#[test]
+fn with_nothing_pinned_the_apps_are_a_tile_grid() {
+    let dir = app_dir();
+    for i in 0..3 {
+        std::fs::write(
+            dir.path().join(format!("extra{i}.desktop")),
+            format!("[Desktop Entry]\nName=Extra {i}\nExec=extra{i}\n"),
+        )
+        .expect("fixture app");
+    }
+    let unpinned = || {
+        let mut model = LauncherModel::new(Rc::new(MockWm {
+            spawns: RefCell::new(Vec::new()),
+            succeed: Cell::new(true),
+        }));
+        model.dirs = vec![dir.path().to_path_buf()];
+        // A pin whose app is gone leaves nothing to show either.
+        model.seed(&icedtea_registry_schema::LauncherConfig {
+            pinned: vec!["uninstalled".to_string()],
+            tile_groups: Vec::new(),
+            recency: std::collections::HashMap::new(),
+            taskbar_pinned: Vec::new(),
+        });
+        model.open();
+        model
+    };
+    let shown = probe(Theme::Dark, unpinned());
+    let tiles: Vec<_> = [
+        "extra0",
+        "extra1",
+        "extra2",
+        "firetools",
+        "firefox",
+        "music",
+    ]
+    .map(|id| border_box_of(&shown, &format!("app_{id}")))
+    .into();
+    let row = |i: usize| border_box_of(&shown, &format!("launcher_all_row_{i}"));
+    for tile in &tiles {
+        assert_eq!((tile.width, tile.height), (126.0, 96.0), "{tile:?}");
+    }
+    let in_row = |i: usize| {
+        let row = row(i);
+        let inside = |y: f32| y >= row.y && y < row.y + row.height;
+        tiles.iter().filter(|tile| inside(tile.y)).count()
+    };
+    assert_eq!((in_row(0), in_row(1)), (4, 2), "{tiles:?}");
+    assert_eq!(row(1).y - (row(0).y + row(0).height), 8.0);
+
+    let (pinned, _wm) = seeded_model(&dir);
+    assert!(!has_id(&probe(Theme::Dark, pinned), "launcher_all_row_0"));
+    let mut searching = unpinned();
+    let _ = launcher_view::update(&mut searching, LauncherMsg::SearchChanged("e".into()));
+    let searched = probe(Theme::Dark, searching);
+    assert!(has_id(&searched, "app_extra0"));
+    assert!(!has_id(&searched, "launcher_all_row_0"));
+}

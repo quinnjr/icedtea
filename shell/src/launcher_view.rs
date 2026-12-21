@@ -885,6 +885,14 @@ impl LauncherModel {
         rows
     }
 
+    /// Whether the Pinned view has a tile to show: a pinned app, or a member
+    /// of a tile group. A pin whose app is gone is not one.
+    fn has_tiles(&self, results: &[SearchResult]) -> bool {
+        self.visual_rows(results)
+            .iter()
+            .any(|(section, _)| *section != Section::All)
+    }
+
     /// Activate one result by kind: an app launches, a settings page asks the
     /// compositor for the settings app, a file opens through the injected
     /// opener (`xdg-open` in production).
@@ -1886,11 +1894,27 @@ fn pinned_content(
             );
         }
     }
-    let all_rows: Vec<View<LauncherMsg>> = results
-        .iter()
-        .map(|result| result_row(m, result, RowKind::All, results, top))
-        .collect();
-    rows.push(box_(Orientation::Vertical, all_rows).id("launcher_all"));
+    // With nothing pinned the apps themselves are what there is to pick from,
+    // and they take the tiles' place rather than leave a list on its own.
+    rows.push(if m.mode() == Mode::Pinned && !m.has_tiles(results) {
+        let tiles = results
+            .iter()
+            .filter_map(|result| m.index.find(&result.id))
+            .map(|entry| app_tile(m, "app", entry, results, top))
+            .collect();
+        pack_tiles(
+            "launcher_all".to_string(),
+            |i| format!("launcher_all_row_{i}"),
+            1,
+            tiles,
+        )
+    } else {
+        let all_rows: Vec<View<LauncherMsg>> = results
+            .iter()
+            .map(|result| result_row(m, result, RowKind::All, results, top))
+            .collect();
+        box_(Orientation::Vertical, all_rows).id("launcher_all")
+    });
     // Every app is listed here too (and every match, in `Results`), so this
     // scrolls for the same reason the A–Z list does.
     let list = box_(Orientation::Vertical, rows)
@@ -2074,6 +2098,35 @@ fn rail_action(id: &str, name: &str, icon: &str, msg: LauncherMsg) -> View<Launc
         .on_click(msg)
 }
 
+/// One app as a tile a column wide, in the pane `prefix` names.
+fn app_tile(
+    m: &LauncherModel,
+    prefix: &str,
+    entry: &DesktopEntry,
+    results: &[SearchResult],
+    top: Option<&str>,
+) -> View<LauncherMsg> {
+    let mut tile = entry_button(
+        prefix,
+        stable_key(&format!("{prefix}:{}", entry.id)),
+        entry,
+        tile_content(prefix, entry, 1),
+        MenuTarget::App {
+            id: entry.id.clone(),
+        },
+    )
+    .class("launcher-tile")
+    .width_request(TILE_PX - TILE_CHROME_PX)
+    .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX);
+    if top == Some(entry.id.as_str()) {
+        tile = tile.class("suggested-action");
+    }
+    if m.selected_for(ProviderKind::App, &entry.id, results) {
+        tile = tile.class("active");
+    }
+    tile
+}
+
 /// The pinned apps as a tile grid (spec §3), in result order.
 fn pinned_tiles(
     m: &LauncherModel,
@@ -2083,28 +2136,8 @@ fn pinned_tiles(
     let tiles: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
-        .filter_map(|result| {
-            let entry = m.index.find(&result.id)?;
-            let mut tile = entry_button(
-                "pinned",
-                stable_key(&format!("pinned:{}", entry.id)),
-                entry,
-                tile_content("pinned", entry, 1),
-                MenuTarget::App {
-                    id: entry.id.clone(),
-                },
-            )
-            .class("launcher-tile")
-            .width_request(TILE_PX - TILE_CHROME_PX)
-            .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX);
-            if top == Some(entry.id.as_str()) {
-                tile = tile.class("suggested-action");
-            }
-            if m.selected_for(ProviderKind::App, &entry.id, results) {
-                tile = tile.class("active");
-            }
-            Some(tile)
-        })
+        .filter_map(|result| m.index.find(&result.id))
+        .map(|entry| app_tile(m, "pinned", entry, results, top))
         .collect();
     pack_tiles(
         "launcher_pinned_rows".to_string(),
