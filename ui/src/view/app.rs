@@ -178,6 +178,8 @@ fn fire_pointer_handlers<Msg: Clone + 'static>(
 
 /// The focus half of [`fire_pointer_handlers`]: `on_focus_in`/`on_focus_out`,
 /// on the node the focus moved to or from and on every container around it.
+/// `on_hover` rides along for the same reason: the pointer entering or leaving
+/// a node reaches every container around it, whatever its controllers do.
 fn fire_focus_handlers<Msg: Clone + 'static>(
     event: &Event,
     handlers: &Handlers<Msg>,
@@ -185,6 +187,8 @@ fn fire_focus_handlers<Msg: Clone + 'static>(
     match event {
         Event::FocusIn { .. } => handlers.fire_unit(EventKind::FocusIn),
         Event::FocusOut => handlers.fire_unit(EventKind::FocusOut),
+        Event::PointerEnter { .. } => handlers.fire_bool(EventKind::Hover, true),
+        Event::PointerLeave => handlers.fire_bool(EventKind::Hover, false),
         _ => None,
     }
 }
@@ -4240,6 +4244,51 @@ mod tests {
             whole(1),
             "the click never incremented the counter"
         );
+    }
+
+    /// `on_hover` on a container reports the pointer entering it through a
+    /// child and leaving the surface: the notification stack pauses a card's
+    /// timer on exactly this.
+    ///
+    /// Mutation check: drop the two `Hover` arms from `fire_focus_handlers`;
+    /// nothing is recorded and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_pointer_enter_and_leave_through_its_child() {
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&seen),
+            |m: &mut Rc<std::cell::RefCell<Vec<bool>>>, hovered: bool| {
+                m.borrow_mut().push(hovered);
+                Cmd::None
+            },
+            |_m: &Rc<std::cell::RefCell<Vec<bool>>>| {
+                crate::view::builders::box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    [crate::view::builders::button("in")],
+                )
+                .hexpand(true)
+                .vexpand(true)
+                .on_hover(|hovered| hovered)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerLeave),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false]);
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,

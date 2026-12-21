@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
@@ -1751,6 +1751,41 @@ impl Window {
         self.surface.size()
     }
 
+    /// Limit where the main surface takes pointer and touch input to `rects`,
+    /// in surface-local pixels; `None` gives it back the whole surface.
+    ///
+    /// Input anywhere else passes to whatever is beneath, which is what lets a
+    /// mostly transparent overlay (the notification stack) stay mapped without
+    /// swallowing clicks meant for the windows under it. An empty slice takes
+    /// no input at all. Each rect is rounded outwards to whole pixels.
+    ///
+    /// The region is double-buffered state, so this commits it at once rather
+    /// than waiting for the next frame, which may never come on a settled
+    /// surface. Call it from an `on_frame` hook, after the frame's own commit,
+    /// and only when the region changed.
+    pub fn set_input_region(&self, rects: Option<&[crate::layout::Rect]>) {
+        let surface = self.surface.wl_surface();
+        match rects {
+            None => surface.set_input_region(None),
+            Some(rects) => {
+                let Some(compositor) = &self.state.compositor else {
+                    return;
+                };
+                let region = compositor.create_region(&self.qh, ());
+                for rect in rects {
+                    let (x, y, w, h) = region_rect(rect);
+                    region.add(x, y, w, h);
+                }
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+        }
+        surface.commit();
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "the input region could not be sent");
+        }
+    }
+
     /// Set the toplevel's title.
     ///
     /// A no-op for a layer surface or a popup -- neither has an
@@ -3029,7 +3064,24 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
     }
 }
 
+/// A layout rect as a `wl_region` rect: `(x, y, width, height)` in whole
+/// pixels, rounded outwards so the region never leaves a sliver of the rect
+/// without input.
+fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
+    let left = rect.x.floor();
+    let top = rect.y.floor();
+    let right = (rect.x + rect.width).ceil();
+    let bottom = (rect.y + rect.height).ceil();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "surface coordinates are far inside i32; `as` saturates anyway"
+    )]
+    let px = |v: f32| v as i32;
+    (px(left), px(top), px(right - left), px(bottom - top))
+}
+
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
@@ -3429,6 +3481,17 @@ impl Dispatch<wl_touch::WlTouch, ()> for WindowState {
 
 #[cfg(test)]
 mod tests {
+
+    /// A fractional layout rect becomes a region that covers all of it.
+    #[test]
+    fn an_input_region_rect_rounds_outwards() {
+        let rect = crate::layout::Rect::new(10.4, 5.6, 100.2, 20.1);
+        // 10.4..110.6 covers pixels 10..111; 5.6..25.7 covers 5..26.
+        assert_eq!(super::region_rect(&rect), (10, 5, 101, 21));
+        let whole = crate::layout::Rect::new(0.0, 0.0, 360.0, 80.0);
+        assert_eq!(super::region_rect(&whole), (0, 0, 360, 80));
+    }
+
     use super::{SurfaceError, SurfaceStates, node_addr};
     use crate::css::node::Node;
     use std::error::Error;

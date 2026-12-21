@@ -1227,6 +1227,10 @@ pub enum EventKind {
     Drop,
     /// A drag this node started has ended; the flag is whether it dropped.
     DragEnd,
+    /// The pointer entered (`true`) or left (`false`) this node or a node
+    /// inside it. Leaving one child for another inside the same node reports
+    /// `false` then `true` in one fold, so the last value is the state.
+    Hover,
 }
 
 impl EventKind {
@@ -1259,6 +1263,7 @@ impl EventKind {
         EventKind::DragLeave,
         EventKind::Drop,
         EventKind::DragEnd,
+        EventKind::Hover,
     ];
 }
 
@@ -1778,7 +1783,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 27);
+        assert_eq!(EventKind::ALL.len(), 28);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1786,10 +1791,12 @@ mod tests {
         // existing index moves.
         assert_eq!(EventKind::ALL[21], EventKind::DragStart);
         assert_eq!(EventKind::ALL[26], EventKind::DragEnd);
+        // The hover binding, appended after the drag kinds for the same reason.
+        assert_eq!(EventKind::ALL[27], EventKind::Hover);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 27);
+        assert_eq!(sorted.len(), 28);
     }
 
     #[test]
