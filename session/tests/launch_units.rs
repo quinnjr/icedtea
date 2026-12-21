@@ -66,8 +66,8 @@ fn the_target_pulls_in_every_component() {
     // The compositor is the one hard dependency: a desktop without a
     // compositor is no session, so its exit stops the target.
     assert!(
-        target.contains("Requires=icedtea-compositor.service"),
-        "the session target must hard-require the compositor"
+        target.contains("BindsTo=icedtea-compositor.service"),
+        "the session target must end with the compositor"
     );
     for unit in [
         "icedtea-registryd.service",
@@ -82,6 +82,28 @@ fn the_target_pulls_in_every_component() {
             "the session target must want {unit}"
         );
     }
+}
+
+/// Logging out is the compositor exiting: the target ends with it, and
+/// everything else with the target. A service left behind restarts, for want of
+/// a compositor, and its dependencies bring one up with nobody logged in.
+#[test]
+fn everything_ends_with_the_session() {
+    for file in unit_files() {
+        let unit = std::fs::read_to_string(&file).expect("unit file");
+        assert!(
+            file.extension().is_some_and(|ext| ext == "target")
+                || unit
+                    .lines()
+                    .any(|line| line == "PartOf=icedtea-session.target"),
+            "{} outlives the session",
+            file.display()
+        );
+    }
+    let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("compositor unit");
+    // Not in the pause before a restart, though.
+    assert!(compositor.lines().any(|line| line == "RestartMode=direct"));
 }
 
 #[test]

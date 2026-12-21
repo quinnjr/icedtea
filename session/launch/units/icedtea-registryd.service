@@ -5,6 +5,8 @@ Documentation=https://github.com/quinnjr/icedtea
 # from it opens the file itself when the daemon is not on the bus, and the
 # first to do so locks out the rest, so it has to be there before any of them.
 Before=icedtea-compositor.service icedtea-notifications.service icedtea-session.service icedtea-clipboard.service icedtea-shell.service
+# Ends with the session.
+PartOf=icedtea-session.target
 StartLimitBurst=5
 StartLimitIntervalSec=60
 
@@ -14,7 +16,7 @@ StartLimitIntervalSec=60
 Type=dbus
 BusName=org.icedtea.Registry
 # A session with default settings is better than none.
-TimeoutStartSec=10
+TimeoutStartSec=30
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-registryd
 Restart=on-failure

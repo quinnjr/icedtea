@@ -2,9 +2,11 @@
 Description=icedtea desktop session
 Documentation=https://github.com/quinnjr/icedtea
 # The compositor is the one hard dependency: a desktop without a compositor is
-# no session at all, so its exit stops the target. The other components are
-# only wanted, so a crashing shell cannot take the compositor down.
-Requires=icedtea-compositor.service
+# no session at all, so its exit stops the target. That takes BindsTo=: a
+# logout is the compositor exiting by itself, which Requires= does not follow,
+# and the login would sit on an empty console. The other components are only
+# wanted, so a crashing shell cannot take the compositor down.
+BindsTo=icedtea-compositor.service
 Wants=icedtea-registryd.service
 Wants=icedtea-wayland-env.service
 Wants=icedtea-notifications.service

@@ -4,7 +4,7 @@
 # The one command a login session runs: the session IS the systemd target.
 # `--wait` is load-bearing — whoever launched this command hands the display
 # over and only takes it back when the command exits, which is when the target
-# deactivates (its compositor `Requires` stops it on logout).
+# deactivates (it is bound to its compositor, which exits on logout).
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 

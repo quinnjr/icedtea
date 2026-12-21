@@ -5,7 +5,7 @@
 **Parent:** `2026-08-20-icedtea-de-roadmap.md`.
 **Decisions of record:** DE startup moves into the repo as systemd `--user`
 units (approach A); readiness by a repo-owned wait helper, not `Type=notify`;
-the session target `Requires` the compositor and the other five units are
+the session target `BindsTo` the compositor and the other five units are
 `Wants` (best-effort); the wallpaper falls back to an installed default asset
 rather than seeding the VM's redb config; the panel clock ticks from a
 shell-side timer thread, not a new toolkit wake API; one time crate is added
@@ -105,7 +105,7 @@ systemd user unit files, and a small wait helper.
 
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
-| `icedtea-compositor.service` | seat + DRM | `Requires=`d by the target; owns `wayland-0` and `org.icedtea.Compositor` |
+| `icedtea-compositor.service` | seat + DRM | `BindsTo=` by the target; owns `wayland-0` and `org.icedtea.Compositor` |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
@@ -115,7 +115,7 @@ systemd user unit files, and a small wait helper.
 
 Every unit is `Type=simple` (the oneshot publisher excepted), `Restart=on-failure`
 with a bounded `StartLimitBurst`, and logs to the journal. The target
-`Requires`ing the compositor is deliberate: a desktop without a compositor is not a
+`BindsTo=` the compositor is deliberate: a desktop without a compositor is not a
 degraded session, it is no session, so its exit stops the target and its own
 restart policy drives recovery. The other units are `Wants` so that a crashing
 shell cannot take the compositor (and with it the session) down.
@@ -160,7 +160,7 @@ import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
 greeter when it exits, so the command must block for the session's lifetime.
-The target already stops when the compositor stops (`Requires=`, D3), so the
+The target already stops when the compositor stops (`BindsTo=`, D3), so the
 command returns on logout or on the compositor's bounded restart giving up.
 This is the same command a display manager runs on bare metal: the VM's boot
 path and the DE's real boot path are one artifact.
@@ -272,7 +272,7 @@ generated, redistributable image kept in the repo.
 |---|---|---|
 | D1 | systemd `--user` units, not a shell script | Matches how real DEs start; gives ordering, bounded restart, and journal logs — the "trust" half — and is the same artifact on bare metal |
 | D2 | Readiness by `icedtea-wait` helper + an env-publisher unit, not `Type=notify` | No libsystemd dependency, no compositor change; the helper also covers bus-name waits the current script fakes with `sleep`, and publishing `WAYLAND_DISPLAY` is the only way separate client units can learn a runtime-chosen socket name |
-| D3 | target `Requires` the compositor; others `Wants` | No compositor means no session; a broken shell must not kill the compositor |
+| D3 | target `BindsTo` the compositor; others `Wants` | No compositor means no session; a broken shell must not kill the compositor |
 | D4 | Wallpaper: installed default + fallback, not redb seeding | Fixes every fresh install, keeps appearance out of VM-only setup |
 | D5 | Clock: shell timer thread, not toolkit `next_wake()` | Smallest change; reuses existing worker/wake patterns; no toolkit surface change |
 | D6 | Add one time crate for local-time formatting | The workspace has none; local time (not UTC) is required for a desktop clock |

@@ -8,6 +8,7 @@ Requires=icedtea-compositor.service
 # value first so a stale WAYLAND_DISPLAY cannot survive.
 PartOf=icedtea-compositor.service
 Before=icedtea-clipboard.service icedtea-session.service icedtea-shell.service
+PartOf=icedtea-session.target
 
 [Service]
 Type=oneshot
