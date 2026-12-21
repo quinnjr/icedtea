@@ -175,14 +175,19 @@ fn averaged(
         .collect();
     let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
     for near in weights(image.height(), height) {
-        for x in 0..columns.len() {
-            let part = |channel: usize| -> f32 {
-                near.iter()
-                    .map(|&(y, weight)| across[y as usize][x][channel] * weight)
-                    .sum()
-            };
-            pixels.extend([0, 1, 2, 3].map(|c| (part(c) * 255.0).round() as u8));
+        let mut row = vec![[0.0f32; 4]; columns.len()];
+        for (y, weight) in near {
+            for (sum, pixel) in row.iter_mut().zip(&across[y as usize]) {
+                for (sum, part) in sum.iter_mut().zip(pixel) {
+                    *sum += part * weight;
+                }
+            }
         }
+        pixels.extend(
+            row.iter()
+                .flatten()
+                .map(|part| (part * 255.0).round() as u8),
+        );
     }
     let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
     skia_rs_safe::codec::Image::from_raster_data_owned(info, pixels, width as usize * 4)
