@@ -4415,6 +4415,23 @@ impl TestClient {
     pub fn map_layer_panel(socket: &str, exclusive: i32) -> LayerPanelClient {
         LayerPanelClient::spawn(socket, exclusive)
     }
+
+    /// Map a layer surface that covers the whole output on the
+    /// `Background` layer, beneath every window and every other layer, and
+    /// reserves nothing: what a test needs to see where a click lands when no
+    /// surface above it takes the pointer.
+    pub fn map_layer_backdrop(socket: &str) -> LayerPanelClient {
+        LayerPanelClient::spawn_with(
+            socket,
+            zwlr_layer_shell_v1::Layer::Background,
+            zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+            -1,
+            (0, 0),
+        )
+    }
 }
 
 /// A real `zwlr_layer_shell_v1` client, mapped as a top-anchored panel.
@@ -4458,6 +4475,26 @@ impl LayerPanelClient {
     /// commit -- the same "commit, await configure, ack, attach, commit"
     /// shape `TestClient::map` follows for a toplevel.
     fn spawn(socket: &str, exclusive: i32) -> LayerPanelClient {
+        LayerPanelClient::spawn_with(
+            socket,
+            zwlr_layer_shell_v1::Layer::Top,
+            zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+            exclusive,
+            (0, exclusive as u32),
+        )
+    }
+
+    /// [`LayerPanelClient::spawn`] with the layer, anchor, exclusive zone and
+    /// requested size spelled out.
+    fn spawn_with(
+        socket: &str,
+        layer: zwlr_layer_shell_v1::Layer,
+        anchor: zwlr_layer_surface_v1::Anchor,
+        exclusive: i32,
+        size: (u32, u32),
+    ) -> LayerPanelClient {
         let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
 
         let compositor = state
@@ -4477,18 +4514,14 @@ impl LayerPanelClient {
         let layer_surface = layer_shell.get_layer_surface(
             &surface,
             None,
-            zwlr_layer_shell_v1::Layer::Top,
+            layer,
             "harness-panel".to_string(),
             &qh,
             (),
         );
-        layer_surface.set_anchor(
-            zwlr_layer_surface_v1::Anchor::Top
-                | zwlr_layer_surface_v1::Anchor::Left
-                | zwlr_layer_surface_v1::Anchor::Right,
-        );
+        layer_surface.set_anchor(anchor);
         layer_surface.set_exclusive_zone(exclusive);
-        layer_surface.set_size(0, exclusive as u32);
+        layer_surface.set_size(size.0, size.1);
         surface.commit();
         conn.flush().expect("flush");
 
