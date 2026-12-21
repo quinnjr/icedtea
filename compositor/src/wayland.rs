@@ -516,15 +516,9 @@ struct SsdVisual {
     /// reasons `title` can be `None`: the glyph rasterized to nothing, or
     /// wlroots refused the buffer node.
     button_glyphs: [Option<wlr::BufferId>; 3],
-    /// Which `(width, height, fg)` each `button_glyphs` slot currently holds
-    /// pixels for -- the glyph analogue of `title_generation`. A button
-    /// rect's size never changes without a full frame geometry change (it is
-    /// always `BUTTON_WIDTH x TITLE_BAR_HEIGHT`), and a glyph's `fg` only
-    /// changes with the palette, so this key changes far less often than
-    /// `sync_ssd` runs -- comparing it, like the title generation, turns a
-    /// drag's per-motion re-sync back into a cheap position-only update
-    /// instead of a re-upload of byte-identical pixels every frame.
-    button_glyph_keys: [Option<(i32, i32, [u8; 4])>; 3],
+    /// The generation of the pixels each `button_glyphs` slot holds: the
+    /// glyph analogue of `title_generation`.
+    button_glyph_generations: [Option<u64>; 3],
 }
 
 /// A rasterized title, borrowed from the caller's own memo.
@@ -540,16 +534,12 @@ pub struct TitleRaster<'a> {
     pub pixels: &'a [u8],
 }
 
-/// A rasterized button glyph, borrowed from the caller's own memo -- the
-/// glyph analogue of [`TitleRaster`]. `width`/`height`/`fg` double as the
-/// cache key `sync_ssd` compares against `SsdVisual::button_glyph_keys`;
-/// there is no separate generation counter because, unlike a title, a
-/// glyph's pixels are a pure function of that triple, so the triple itself
-/// is all the "has this changed" check needs.
+/// A rasterized button symbol, borrowed from the caller's own memo -- the
+/// glyph analogue of [`TitleRaster`], `generation` included.
 pub struct GlyphRaster<'a> {
     pub width: i32,
     pub height: i32,
-    pub fg: [u8; 4],
+    pub generation: u64,
     pub pixels: &'a [u8],
 }
 
@@ -1123,9 +1113,8 @@ impl Wayland {
     /// `button_glyph_px`, same order as `button_colors`: each slot's
     /// rasterized icon (or `None`, degrading that one button to a bare
     /// color chip -- the same per-node degrade rule `title_px` follows).
-    /// Uploaded only when the `(width, height, fg)` it carries differs from
-    /// what that button's node already holds
-    /// (`SsdVisual::button_glyph_keys`).
+    /// Uploaded only when its `generation` differs from what that button's
+    /// node already holds.
     ///
     /// `active_button` names the one button, if any, currently hovered or
     /// pressed (`decoration`'s own hit-test order: 0 minimize, 1 maximize, 2
@@ -1212,7 +1201,7 @@ impl Wayland {
                     title_generation: None,
                     buttons: [None; 3],
                     button_glyphs: [None; 3],
-                    button_glyph_keys: [None; 3],
+                    button_glyph_generations: [None; 3],
                 },
             );
         }
@@ -1246,9 +1235,8 @@ impl Wayland {
 
             match &button_glyph_px[i] {
                 Some(raster) => {
-                    let raster_key = (raster.width, raster.height, raster.fg);
                     if visual.button_glyphs[i].is_none()
-                        || visual.button_glyph_keys[i] != Some(raster_key)
+                        || visual.button_glyph_generations[i] != Some(raster.generation)
                     {
                         let updated = visual.button_glyphs[i].and_then(|buffer| {
                             runtime.update_buffer(
@@ -1265,11 +1253,8 @@ impl Wayland {
                             visual.button_glyphs[i] =
                                 make_ssd_buffer(raster.width, raster.height, raster.pixels);
                         }
-                        visual.button_glyph_keys[i] = if visual.button_glyphs[i].is_some() {
-                            Some(raster_key)
-                        } else {
-                            None
-                        };
+                        visual.button_glyph_generations[i] =
+                            visual.button_glyphs[i].map(|_| raster.generation);
                     }
                     if let Some(buffer) = visual.button_glyphs[i] {
                         runtime.set_buffer_position(buffer, r.x - ox, r.y - oy);
@@ -1279,7 +1264,7 @@ impl Wayland {
                     if let Some(buffer) = visual.button_glyphs[i].take() {
                         runtime.remove_buffer(buffer);
                     }
-                    visual.button_glyph_keys[i] = None;
+                    visual.button_glyph_generations[i] = None;
                 }
             }
         }

@@ -175,6 +175,19 @@ pub fn render(file: &IconFile, size: u32, scale: u32, palette: &Palette) -> Opti
     }
 }
 
+/// `image`'s pixels as tightly packed premultiplied RGBA bytes, for a caller
+/// that is not drawing with skia.
+#[must_use]
+pub fn premultiplied_rgba(image: &Image) -> Option<Vec<u8>> {
+    let mut surface = Surface::new_raster_n32_premul(image.width(), image.height())?;
+    {
+        let mut canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.draw_image(image, 0.0, 0.0, None);
+    }
+    Some(surface.pixels().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{pixel_size, render};

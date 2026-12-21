@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 icedtea-contract = { path = "../contract" }
+# Title-bar app icons and button symbols, looked up as the shell does.
+icedtea-icons = { path = "../icons" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 # NOTE (review finding M3): `serde`, `serde_json`, and `redb` used to be

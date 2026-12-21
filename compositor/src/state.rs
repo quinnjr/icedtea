@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
+use icedtea_icons::desktop::AppIcon;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
@@ -1110,15 +1111,15 @@ pub struct State {
     /// [`Self::sync_seat_focus`] could do nothing, for a grab. It is to be
     /// called again when that is over.
     seat_sync_owed: bool,
-    /// Rasterized button-glyph pixels, keyed by `(button index, width,
-    /// height, fg)`. Unlike `title_rasters` this needs no per-window entry
-    /// or generation counter: a glyph's pixels are a pure function of that
-    /// key (the text for each index is fixed, the cell size is always
-    /// `BUTTON_WIDTH x TITLE_BAR_HEIGHT`, and `fg` never varies with the
-    /// window), so in practice this map holds exactly three entries for the
-    /// whole process's life -- one rasterization per button, ever. `None` is
-    /// a cached negative, the same convention `title_rasters` uses.
-    button_glyph_cache: HashMap<ButtonGlyphKey, Option<Vec<u8>>>,
+    /// Rasterized button symbols. Unlike `title_rasters` this needs no
+    /// per-window entry: the pixels are a pure function of the key, so it
+    /// holds one entry per symbol and text color, shared by every window.
+    /// A palette change empties it.
+    button_glyph_cache: HashMap<ButtonGlyphKey, ButtonGlyphEntry>,
+    /// The icon theme behind the title bars' icons. A palette change makes it
+    /// read the theme again and advances `icon_generation`.
+    title_icons: crate::icons::TitleIcons,
+    icon_generation: u64,
     /// The title-bar button, if any, the pointer currently sits over --
     /// `(window, button index)`, `decoration::button_at`'s own index order.
     /// Recomputed on every pointer motion (`update_ssd_hover`); scene-only
@@ -1208,16 +1209,24 @@ pub struct State {
 /// exactly -- a reload that changed some unrelated part of the config
 /// re-uses the raster, while one that changed `palette.foreground`
 /// invalidates it even if the reload someday stops destroying every window.
-type TitleRasterKey = (String, i32, [u8; 4]);
+///
+/// The app icon is drawn into the same raster, so it is part of the key, with
+/// the generation of the theme it was drawn from.
+type TitleRasterKey = (String, Option<(AppIcon, u64)>, i32, [u8; 4]);
 
 /// A rasterized title's pixels: `(width, height, premultiplied RGBA)`.
 type TitlePixels = (i32, i32, Vec<u8>);
 
-/// What a cached button-glyph raster depends on: which button
-/// (`decoration::button_rects`' index), the cell it was shaped into, and the
-/// (constant) glyph color -- see `button_glyph_cache`'s own doc for why that
-/// is the whole key, with no per-window component.
-type ButtonGlyphKey = (usize, i32, i32, [u8; 4]);
+/// What a cached button raster depends on: the symbol's icon name, the cell
+/// it was drawn into, and the text color -- see `button_glyph_cache`'s own
+/// doc for why there is no per-window component.
+type ButtonGlyphKey = (&'static str, i32, i32, [u8; 4]);
+
+/// One button symbol's memoized raster; the fields are `TitleRasterEntry`'s.
+struct ButtonGlyphEntry {
+    generation: u64,
+    pixels: Option<Vec<u8>>,
+}
 
 /// One window's memoized title raster.
 struct TitleRasterEntry {
@@ -1234,21 +1243,22 @@ struct TitleRasterEntry {
 /// Left inset of the title text inside the band, in pixels.
 const TITLE_PAD_X: i32 = 8;
 
-/// The three button glyphs, `decoration::button_rects`' own order: an
-/// en-dash for minimize (the universal "make this go away downward" mark),
-/// a hollow square for maximize (an unfilled window outline), and a
-/// multiplication-x for close. Plain Unicode rather than an icon font or an
-/// embedded bitmap -- the same reasoning `rasterize_title` already commits
-/// to for text -- so `cosmic-text`'s ordinary font-fallback path draws them,
-/// with no new asset for this crate to ship or a machine to be missing.
-const BUTTON_GLYPHS: [&str; 3] = ["\u{2013}", "\u{25A1}", "\u{2715}"];
+/// The button symbols' icon names, `decoration::button_rects`' own order;
+/// for a maximized window the middle one restores.
+fn button_icons(maximized: bool) -> [&'static str; 3] {
+    let middle = if maximized {
+        "window-restore-symbolic"
+    } else {
+        "window-maximize-symbolic"
+    };
+    ["window-minimize-symbolic", middle, "window-close-symbolic"]
+}
 
-/// The glyph color painted into every button, regardless of which button or
-/// which window: white reads against both the semi-transparent foreground
-/// chip (minimize/maximize) and the opaque accent close button, for every
-/// palette this config format can express -- one fewer color the config
-/// would otherwise need a field for.
-const BUTTON_GLYPH_FG: [u8; 4] = [255, 255, 255, 255];
+/// What each button shows when the icon theme has no symbol for it: an
+/// en-dash for minimize, a hollow square for maximize and a
+/// multiplication-x for close. Plain Unicode, so `cosmic-text`'s ordinary
+/// font fallback draws them on a machine with no icon theme at all.
+const BUTTON_GLYPHS: [&str; 3] = ["\u{2013}", "\u{25A1}", "\u{2715}"];
 
 /// `color` at `alpha`, premultiplied -- every channel scaled, not just the
 /// alpha one, because the wlroots scene graph composites premultiplied
@@ -1587,6 +1597,8 @@ impl State {
             wallpaper_nodes: HashMap::new(),
             fonts: std::cell::OnceCell::new(),
             title_rasters: HashMap::new(),
+            title_icons: crate::icons::TitleIcons::from_env(),
+            icon_generation: 0,
             next_title_generation: 0,
             pending_decorations: HashMap::new(),
             layers: HashMap::new(),
@@ -3180,10 +3192,11 @@ impl State {
         // rasterized into.
         let button_cell = crate::decoration::button_rects(bar)[0];
         let (gw, gh) = (button_cell.width.max(1), button_cell.height.max(1));
+        let button_fg = self.title_fg(focused);
         if decorated {
             let title = w.title.clone();
             self.ensure_title_raster(id, title, bar, focused);
-            self.ensure_button_glyphs(gw, gh);
+            self.ensure_button_glyphs(gw, gh, button_fg, maximized);
         }
         // Whichever button this window currently shows pressed, or failing
         // that hovered -- a press implies the pointer is over that same
@@ -3228,16 +3241,14 @@ impl State {
                 if !decorated {
                     return None;
                 }
-                let key = (i, gw, gh, BUTTON_GLYPH_FG);
-                button_glyph_cache
-                    .get(&key)
-                    .and_then(|entry| entry.as_ref())
-                    .map(|pixels| crate::wayland::GlyphRaster {
-                        width: gw,
-                        height: gh,
-                        fg: BUTTON_GLYPH_FG,
-                        pixels,
-                    })
+                let key = (button_icons(maximized)[i], gw, gh, button_fg);
+                let entry = button_glyph_cache.get(&key)?;
+                Some(crate::wayland::GlyphRaster {
+                    width: gw,
+                    height: gh,
+                    generation: entry.generation,
+                    pixels: entry.pixels.as_ref()?,
+                })
             });
         wayland.sync_ssd(
             id,
@@ -3313,6 +3324,29 @@ impl State {
         [chip, chip, accent]
     }
 
+    /// The color of a title bar's text and button symbols.
+    fn title_fg(&self, focused: bool) -> [u8; 4] {
+        // Unfocused windows get the same text at 60% strength rather than a
+        // second palette color: the config has one foreground, and dimming
+        // it is the least surprising way to say "this window is not the
+        // active one" in a title bar that is otherwise identical.
+        //
+        // Dimmed via `fg`'s alpha byte, not its RGB channels: `text::
+        // rasterize_title` folds `fg[3]` back into the glyph coverage itself
+        // (M3), so a reduced alpha here really does draw a translucent
+        // glyph instead of the RGB-blend approximation M2 needed while that
+        // premultiply ignored `fg[3]`.
+        let palette = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let alpha = if focused { 255 } else { (255.0 * 0.6) as u8 };
+        [
+            to_u8(palette[0]),
+            to_u8(palette[1]),
+            to_u8(palette[2]),
+            alpha,
+        ]
+    }
+
     /// Make sure window `id`'s memoized title raster matches `title`, the
     /// band `bar` and the focus state -- shaping only when one of those
     /// actually changed.
@@ -3343,27 +3377,18 @@ impl State {
         let width = (bar.width - 3 * crate::decoration::BUTTON_WIDTH).max(1);
         let height = bar.height.max(1);
 
-        // Unfocused windows get the same text at 60% strength rather than a
-        // second palette color: the config has one foreground, and dimming
-        // it is the least surprising way to say "this window is not the
-        // active one" in a title bar that is otherwise identical.
-        //
-        // Dimmed via `fg`'s alpha byte, not its RGB channels: `text::
-        // rasterize_title` folds `fg[3]` back into the glyph coverage itself
-        // (M3), so a reduced alpha here really does draw a translucent
-        // glyph instead of the RGB-blend approximation M2 needed while that
-        // premultiply ignored `fg[3]`.
-        let palette = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
-        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let alpha = if focused { 255 } else { (255.0 * 0.6) as u8 };
-        let fg = [
-            to_u8(palette[0]),
-            to_u8(palette[1]),
-            to_u8(palette[2]),
-            alpha,
-        ];
+        let fg = self.title_fg(focused);
 
-        let key: TitleRasterKey = (title, width, fg);
+        let icon = self
+            .window_manager
+            .get(id)
+            .map(|w| self.title_icons.app_icon(&w.app_id));
+        let key: TitleRasterKey = (
+            title,
+            icon.map(|icon| (icon, self.icon_generation)),
+            width,
+            fg,
+        );
         if self
             .title_rasters
             .get(&id)
@@ -3384,9 +3409,29 @@ impl State {
         let Some((fonts, swash)) = self.fonts.get_mut() else {
             return;
         };
-        let pixels =
-            crate::text::rasterize_title(fonts, swash, &key.0, width, height, TITLE_PAD_X, fg)
-                .map(|pixels| (width, height, pixels));
+        let icon = key
+            .1
+            .as_ref()
+            .and_then(|(icon, _)| self.title_icons.pixels(icon, fg));
+        // The text follows the icon at the inset the icon has from the edge.
+        let pad_x = if icon.is_some() {
+            TITLE_PAD_X + crate::icons::ICON_PX + TITLE_PAD_X
+        } else {
+            TITLE_PAD_X
+        };
+        let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
+        let pixels = match icon {
+            Some(icon) => {
+                // An untitled window still has its icon.
+                let mut band =
+                    text.unwrap_or_else(|| vec![0; (width as usize) * (height as usize) * 4]);
+                let y = (height - crate::icons::ICON_PX) / 2;
+                crate::icons::blit(&mut band, (width, height), &icon, (TITLE_PAD_X, y));
+                Some(band)
+            }
+            None => text,
+        }
+        .map(|pixels| (width, height, pixels));
         // A fresh generation for fresh pixels: this is what tells the seam
         // its title node is out of date (M2). Bumped on a negative result
         // too -- "the title now shapes to nothing" is a change the seam has
@@ -3403,35 +3448,43 @@ impl State {
         );
     }
 
-    /// Make sure every `BUTTON_GLYPHS` entry has a rasterized `width x
-    /// height` @ `BUTTON_GLYPH_FG` entry in `button_glyph_cache`, shaping
-    /// only the ones that are missing.
-    ///
-    /// No per-window key, unlike `ensure_title_raster`: a button glyph's
-    /// pixels depend only on its index, the cell size, and the (constant)
-    /// glyph color, none of which vary per window -- so the cache this fills
-    /// is shared by every decorated window in the compositor, and steady
-    /// -state calls here are a `contains_key` check per index, not a shape.
-    fn ensure_button_glyphs(&mut self, width: i32, height: i32) {
-        for (i, glyph) in BUTTON_GLYPHS.iter().enumerate() {
-            let key = (i, width, height, BUTTON_GLYPH_FG);
+    /// Make sure every symbol of a title bar's buttons has a `width x height`
+    /// raster in `fg` in `button_glyph_cache`, drawing only the missing ones:
+    /// the theme's icon centered in the cell, or the font glyph where the
+    /// theme has none.
+    fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [u8; 4], maximized: bool) {
+        for (name, glyph) in button_icons(maximized).into_iter().zip(BUTTON_GLYPHS) {
+            let key = (name, width, height, fg);
             if self.button_glyph_cache.contains_key(&key) {
                 continue;
             }
-            self.fonts.get_or_init(|| {
-                (
-                    cosmic_text::FontSystem::new(),
-                    cosmic_text::SwashCache::new(),
-                )
-            });
-            // Same panic-free spelling as `ensure_title_raster`'s: `get_mut`
-            // cannot miss right after `get_or_init`.
-            let Some((fonts, swash)) = self.fonts.get_mut() else {
-                return;
+            let icon = self
+                .title_icons
+                .pixels(&AppIcon::Named(name.to_owned()), fg);
+            let pixels = if let Some(icon) = icon {
+                let mut cell = vec![0; (width as usize) * (height as usize) * 4];
+                let px = crate::icons::ICON_PX;
+                let corner = ((width - px) / 2, (height - px) / 2);
+                crate::icons::blit(&mut cell, (width, height), &icon, corner);
+                Some(cell)
+            } else {
+                self.fonts.get_or_init(|| {
+                    (
+                        cosmic_text::FontSystem::new(),
+                        cosmic_text::SwashCache::new(),
+                    )
+                });
+                // Same panic-free spelling as `ensure_title_raster`'s:
+                // `get_mut` cannot miss right after `get_or_init`.
+                let Some((fonts, swash)) = self.fonts.get_mut() else {
+                    return;
+                };
+                crate::text::rasterize_glyph(fonts, swash, glyph, width, height, fg)
             };
-            let pixels =
-                crate::text::rasterize_glyph(fonts, swash, glyph, width, height, BUTTON_GLYPH_FG);
-            self.button_glyph_cache.insert(key, pixels);
+            let generation = self.next_title_generation;
+            self.next_title_generation += 1;
+            self.button_glyph_cache
+                .insert(key, ButtonGlyphEntry { generation, pixels });
         }
     }
 
@@ -3719,6 +3772,9 @@ impl State {
     /// moves: an action right after a close must not no-op on a dangling
     /// focus pointer).
     fn forget_window(&mut self, id: WindowId) {
+        if let Some(w) = self.window_manager.get(id) {
+            self.title_icons.forget_app(&w.app_id);
+        }
         self.wayland.forget(id);
         self.window_manager.remove_window(id);
         self.fullscreen_saved_geometry.remove(&id);
@@ -5948,6 +6004,13 @@ impl State {
 
         events.push(Event::WorkspaceList(self.window_manager.workspace_info()));
         events.push(Event::ConfigReloaded(cfg.appearance.clone().into()));
+        // A new palette is a theme change, and the icon theme may have
+        // changed with it. Other reloads keep every raster.
+        if self.config.appearance.palette != cfg.appearance.palette {
+            self.title_icons.refresh();
+            self.icon_generation += 1;
+            self.button_glyph_cache.clear();
+        }
         self.config = cfg;
         events
     }
@@ -12580,6 +12643,222 @@ mod tests {
         assert_ne!(
             before, after,
             "a repainted palette must not serve stale-colored text"
+        );
+    }
+
+    const SQUARE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
+        <path fill='#222222' d='M0 0H16V16H0Z'/></svg>";
+
+    /// Title icons from a theme written into `dir`: the four window symbols,
+    /// each a full square, and `app-icon`, which `plain.app`'s entry names.
+    fn icons_in(dir: &std::path::Path) -> crate::icons::TitleIcons {
+        let apps = dir.join("T/scalable/apps");
+        std::fs::create_dir_all(&apps).expect("a theme dir");
+        std::fs::write(
+            dir.join("T/index.theme"),
+            "[Icon Theme]\nName=T\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=16\nMinSize=1\nMaxSize=512\nType=Scalable\n",
+        )
+        .expect("write the index");
+        for name in [
+            "window-minimize-symbolic",
+            "window-maximize-symbolic",
+            "window-restore-symbolic",
+            "window-close-symbolic",
+            "app-icon",
+        ] {
+            std::fs::write(apps.join(format!("{name}.svg")), SQUARE).expect("write an icon");
+        }
+        std::fs::write(
+            dir.join("plain.app.desktop"),
+            "[Desktop Entry]\nName=Plain\nIcon=app-icon\n",
+        )
+        .expect("write the entry");
+        let dir = dir.to_path_buf();
+        crate::icons::TitleIcons::new(Box::new(move || {
+            (
+                icedtea_icons::desktop::AppIcons::new(vec![dir.clone()]),
+                icedtea_icons::IconTheme::with_name_and_roots("T", vec![dir.clone()]),
+            )
+        }))
+    }
+
+    /// One pixel of a `width` px wide raster.
+    fn raster_px(pixels: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        pixels[at..at + 4].try_into().expect("four channels")
+    }
+
+    /// The app icon is 16px, 8px from the left, and the text starts after it.
+    // Mutation check: keep `pad_x` at `TITLE_PAD_X` and the gap column has
+    // text in it.
+    #[test]
+    fn the_title_follows_the_app_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let id = state
+            .window_manager
+            .add_window("plain.app", "MMMM", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        state.ensure_title_raster(id, "MMMM".into(), bar, true);
+        let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
+        let inked = |x: i32| (0..h).any(|y| raster_px(&px, w, x, y)[3] != 0);
+        assert!((0..8).all(|x| !inked(x)), "8px clear of the edge");
+        assert!((8..24).all(inked), "then the 16px icon");
+        assert!((24..32).all(|x| !inked(x)), "8px between icon and text");
+        assert!((32..50).any(inked), "then the text");
+        assert_eq!(raster_px(&px, w, 8, (h - 16) / 2 - 1)[3], 0, "centered");
+        assert_ne!(raster_px(&px, w, 8, (h - 16) / 2)[3], 0);
+
+        state.ensure_title_raster(id, String::new(), bar, true);
+        assert!(
+            state.title_rasters[&id].pixels.is_some(),
+            "an untitled window keeps its icon"
+        );
+    }
+
+    /// The buttons show the theme's symbols in the title's text color, once
+    /// each; a maximized window's middle button is restore.
+    // Mutation check: ignore `maximized` in `button_icons`, or drop the
+    // `contains_key` early-out, and an assertion fails.
+    #[test]
+    fn button_symbols_are_memoized_and_a_maximized_window_shows_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let fg = [0x20, 0x40, 0x60, 0xff];
+        let names = |state: &State| {
+            let mut names: Vec<_> = state.button_glyph_cache.keys().map(|k| k.0).collect();
+            names.sort_unstable();
+            names
+        };
+        state.ensure_button_glyphs(40, 28, fg, false);
+        assert_eq!(
+            names(&state),
+            [
+                "window-close-symbolic",
+                "window-maximize-symbolic",
+                "window-minimize-symbolic"
+            ]
+        );
+        let close = ("window-close-symbolic", 40, 28, fg);
+        let first = state.button_glyph_cache[&close].generation;
+        let px = state.button_glyph_cache[&close]
+            .pixels
+            .clone()
+            .expect("pixels");
+        assert_eq!(raster_px(&px, 40, 20, 14), fg, "recolored, centered");
+        assert_eq!(raster_px(&px, 40, 11, 14)[3], 0);
+        assert_eq!(raster_px(&px, 40, 12, 14), fg);
+
+        state.ensure_button_glyphs(40, 28, fg, true);
+        assert!(names(&state).contains(&"window-restore-symbolic"));
+        assert_eq!(
+            state.button_glyph_cache[&close].generation, first,
+            "an unchanged symbol is not drawn again"
+        );
+
+        let dim = [0x20, 0x40, 0x60, 0x80];
+        state.ensure_button_glyphs(40, 28, dim, false);
+        let px = state.button_glyph_cache[&("window-close-symbolic", 40, 28, dim)]
+            .pixels
+            .clone()
+            .expect("pixels");
+        assert_eq!(
+            raster_px(&px, 40, 20, 14),
+            [0x10, 0x20, 0x30, 0x80],
+            "an unfocused window's symbols are dimmed, premultiplied"
+        );
+    }
+
+    /// Without the theme's symbols the buttons fall back to font glyphs, and
+    /// the title has no icon and no gap for one.
+    #[test]
+    fn a_missing_icon_theme_falls_back_to_glyphs() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = crate::icons::TitleIcons::new(Box::new(|| {
+            (
+                icedtea_icons::desktop::AppIcons::new(vec![]),
+                icedtea_icons::IconTheme::with_name_and_roots("none", vec![]),
+            )
+        }));
+        state.ensure_button_glyphs(40, 28, [255; 4], false);
+        assert_eq!(state.button_glyph_cache.len(), 3);
+        assert!(
+            state
+                .button_glyph_cache
+                .values()
+                .all(|entry| entry.pixels.is_some())
+        );
+    }
+
+    /// A palette reload reads the icon theme again; any other reload keeps
+    /// what is drawn.
+    // Mutation check: drop the `refresh` or the `icon_generation` bump from
+    // `apply_config` and the title keeps the old icon.
+    #[test]
+    fn a_palette_reload_redraws_the_icons() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let id = state
+            .window_manager
+            .add_window("plain.app", "title", 1, geometry);
+        let bar = crate::decoration::title_bar_rect(geometry);
+        state.ensure_title_raster(id, "title".into(), bar, true);
+        state.ensure_button_glyphs(40, 28, [255; 4], false);
+        let before = state.title_rasters[&id].pixels.clone();
+        let generation = state.title_rasters[&id].generation;
+
+        // Same palette, new icon on disk: nothing is redrawn.
+        std::fs::write(
+            dir.path().join("T/scalable/apps/app-icon.svg"),
+            SQUARE.replace("#222222", "#ff0000"),
+        )
+        .expect("rewrite the icon");
+        let _ = state.apply_config(default_config());
+        state.ensure_title_raster(id, "title".into(), bar, true);
+        assert_eq!(state.title_rasters[&id].generation, generation);
+        assert_eq!(state.button_glyph_cache.len(), 3);
+
+        // Only the background changes, so the text color alone would not
+        // have invalidated anything.
+        let mut cfg = default_config();
+        cfg.appearance.palette.background = "#010203".into();
+        let _ = state.apply_config(cfg);
+        assert!(state.button_glyph_cache.is_empty());
+        state.ensure_title_raster(id, "title".into(), bar, true);
+        assert_ne!(state.title_rasters[&id].pixels, before, "the new icon");
+
+        // What the app calls its icon is read again too.
+        std::fs::write(
+            dir.path().join("plain.app.desktop"),
+            "[Desktop Entry]\nName=Plain\nIcon=window-close-symbolic\n",
+        )
+        .expect("rewrite the entry");
+        let mut cfg = default_config();
+        cfg.appearance.palette.background = "#040506".into();
+        let _ = state.apply_config(cfg);
+        assert_eq!(
+            state.title_icons.app_icon("plain.app"),
+            AppIcon::Named("window-close-symbolic".into())
         );
     }
 
