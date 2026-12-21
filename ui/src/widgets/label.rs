@@ -118,6 +118,15 @@ fn wrap_from_u16(raw: u16) -> WrapMode {
     }
 }
 
+/// `GtkLabel:lines` from its prop: a positive count, or `None` for no limit
+/// (GTK's -1, and anything else that is not a positive number).
+fn lines_from(value: Option<&Prop>) -> Option<usize> {
+    match value {
+        Some(Prop::Int(n)) if *n > 0 => usize::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
 fn ellipsize_to_u16(mode: Ellipsize) -> u16 {
     match mode {
         Ellipsize::None => 0,
@@ -156,6 +165,8 @@ pub struct LabelC {
     plain: String,
     wrap: WrapMode,
     ellipsize: Ellipsize,
+    /// `GtkLabel:lines`; `None` for no limit (GTK's -1).
+    lines: Option<usize>,
     xalign: f32,
     markup: bool,
     selectable: bool,
@@ -169,6 +180,15 @@ pub struct LabelC {
 }
 
 impl LabelC {
+    /// The line limit in force: GTK applies `lines` only to a label that
+    /// both wraps and ellipsizes.
+    fn line_limit(&self) -> Option<usize> {
+        if self.wrap == WrapMode::None || self.ellipsize == Ellipsize::None {
+            return None;
+        }
+        self.lines
+    }
+
     /// Re-read the text props and rebuild the paragraph and the subnodes.
     fn rebuild(&mut self, node: &Node, cx: &mut BuildCx<'_>, width: Option<f32>) {
         let (plain, spans, links) = if self.markup {
@@ -183,13 +203,14 @@ impl LabelC {
         self.links = links;
 
         let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-        self.layout = TextLayout::build(
+        self.layout = TextLayout::build_limited(
             &self.plain,
             &style,
             cx.fonts,
             width,
             self.wrap,
             self.ellipsize,
+            self.line_limit(),
         );
         self.built_width = width;
 
@@ -300,6 +321,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 Some(Prop::Enum(raw)) => ellipsize_from_u16(*raw),
                 _ => Ellipsize::None,
             },
+            lines: lines_from(props.get(PropName::Rows)),
             xalign: props.float(PropName::Xalign, 0.5) as f32,
             markup: props.bool(PropName::Markup, false),
             selectable: props.bool(PropName::Selectable, false),
@@ -339,6 +361,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                     _ => Ellipsize::None,
                 };
             }
+            PropName::Rows => self.lines = lines_from(Some(value)),
             PropName::Markup => self.markup = matches!(value, Prop::Bool(true)),
             PropName::Selectable => self.selectable = matches!(value, Prop::Bool(true)),
             PropName::Xalign => {
@@ -392,13 +415,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
         if width != self.built_width {
             let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-            self.layout = TextLayout::build(
+            self.layout = TextLayout::build_limited(
                 &self.plain,
                 &style,
                 cx.fonts,
                 width,
                 self.wrap,
                 self.ellipsize,
+                self.line_limit(),
             );
             self.built_width = width;
         }

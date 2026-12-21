@@ -1134,6 +1134,23 @@ impl TextLayout {
         wrap: WrapMode,
         ellipsize: Ellipsize,
     ) -> Self {
+        Self::build_limited(text, style, fonts, width, wrap, ellipsize, None)
+    }
+
+    /// [`TextLayout::build`] with at most `max_lines` lines
+    /// (`GtkLabel:lines`): when the text breaks into more, the last allowed
+    /// line takes the rest of its paragraph and is ellipsized (at the end,
+    /// unless `ellipsize` names another place). `None` or `Some(0)`: no
+    /// limit.
+    pub fn build_limited(
+        text: &str,
+        style: &TextStyle,
+        fonts: &mut FontDatabase,
+        width: Option<f32>,
+        wrap: WrapMode,
+        ellipsize: Ellipsize,
+        max_lines: Option<usize>,
+    ) -> Self {
         let limit = width.filter(|w| w.is_finite() && *w > 0.0);
         let face = fonts.match_face(&style.query());
         let mut layout = TextLayout {
@@ -1161,10 +1178,29 @@ impl TextLayout {
             layout.break_paragraph(para, style, fonts, limit, wrap, &mut ranges);
         }
 
+        let mut last_ellipsize = ellipsize;
+        if let Some(max) = max_lines.filter(|&m| m > 0)
+            && ranges.len() > max
+        {
+            let start = ranges[max - 1].start;
+            let para_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            ranges.truncate(max - 1);
+            ranges.push(start..para_end);
+            if last_ellipsize == Ellipsize::None {
+                last_ellipsize = Ellipsize::End;
+            }
+        }
+
+        let count = ranges.len();
         let mut top = 0.0f32;
-        for range in ranges {
+        for (index, range) in ranges.into_iter().enumerate() {
+            let mode = if index + 1 == count {
+                last_ellipsize
+            } else {
+                ellipsize
+            };
             let (display, line) =
-                layout.shape_line_with_display(range, style, fonts, limit, ellipsize, top);
+                layout.shape_line_with_display(range, style, fonts, limit, mode, top);
             top += line.height;
             layout.width = layout.width.max(line.width);
             layout.line_display.push(display);
@@ -3230,6 +3266,66 @@ mod tests {
             super::Ellipsize::None,
         );
         assert!(ch.line_count() > 1, "Char always breaks between clusters");
+    }
+
+    #[test]
+    fn a_line_limit_ends_the_last_allowed_line_in_an_ellipsis() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let source = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        let one = super::TextLayout::build(
+            "alpha bravo",
+            &style,
+            &mut db,
+            None,
+            super::WrapMode::None,
+            super::Ellipsize::None,
+        );
+        let limit = one.size().0 * 1.2;
+        let free = super::TextLayout::build(
+            source,
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::End,
+        );
+        assert!(free.line_count() > 2, "the fixture wraps past the limit");
+
+        let capped = super::TextLayout::build_limited(
+            source,
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::End,
+            Some(2),
+        );
+        assert_eq!(capped.line_count(), 2);
+        assert!(capped.size().0 <= limit + 0.01);
+        assert!(
+            capped.display_line(1).ends_with('\u{2026}'),
+            "the last line says the text goes on: {:?}",
+            capped.display_line(1)
+        );
+        assert!(capped.size().1 < free.size().1);
+
+        // A limit the text already fits within changes nothing.
+        let roomy = super::TextLayout::build_limited(
+            source,
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::End,
+            Some(free.line_count()),
+        );
+        assert_eq!(roomy.line_count(), free.line_count());
+        assert!(
+            !roomy
+                .display_line(roomy.line_count() - 1)
+                .ends_with('\u{2026}')
+        );
     }
 
     #[test]
