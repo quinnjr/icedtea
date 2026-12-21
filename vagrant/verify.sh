@@ -204,11 +204,15 @@ if ! session_active; then
   # first — verified against $OUT/greeter.png, not assumed.
   type_text "$GREETER_PASS"
   type_scancode 1c   # Enter
-  sleep 8
-  if ! session_active; then
-    screenshot "$OUT/greeter-after.png"
-    fail "login did not start the session — inspect $OUT/greeter.png and $OUT/greeter-after.png"
-  fi
+  # The registry's first sync to a busy disk alone can take several seconds,
+  # and the session starts after it.
+  i=0
+  until sleep 1; session_active; do
+    i=$((i + 1)); [ "$i" -lt 45 ] || {
+      screenshot "$OUT/greeter-after.png"
+      fail "login did not start the session — inspect $OUT/greeter.png and $OUT/greeter-after.png"
+    }
+  done
 fi
 
 # 3. The session is actually up. Poll, because systemd start is async.
