@@ -352,6 +352,44 @@ fn plus_margin(css: LengthPercentageAuto, extra: f32) -> LengthPercentageAuto {
     }
 }
 
+/// The least room an item styled `style` can be given: its minimum size with
+/// its padding, border and margins. An `auto` side counts for nothing, and so
+/// does a percentage, whose basis only taffy knows.
+fn least_size(style: &Style) -> Size<LengthPercentageAuto> {
+    let px = |v: LengthPercentageAuto| match v.expand() {
+        taffy::style::ExpandedLengthPercentageAuto::Length(px) => finite(px),
+        _ => 0.0,
+    };
+    let (m, p, b) = (style.margin, style.padding, style.border);
+    let sum = |min, sides: [LengthPercentageAuto; 6]| {
+        length((px(min) + sides.into_iter().map(px).sum::<f32>()).max(0.0))
+    };
+    Size {
+        width: sum(
+            style.min_size.width,
+            [
+                m.left,
+                m.right,
+                p.left.into(),
+                p.right.into(),
+                b.left.into(),
+                b.right.into(),
+            ],
+        ),
+        height: sum(
+            style.min_size.height,
+            [
+                m.top,
+                m.bottom,
+                p.top.into(),
+                p.bottom.into(),
+                b.top.into(),
+                b.bottom.into(),
+            ],
+        ),
+    }
+}
+
 /// `v` if it is finite, else `0.0`. Every geometry number that reaches taffy
 /// from a `Props` value passes through here.
 fn finite(v: f32) -> f32 {
@@ -1255,11 +1293,17 @@ impl LayoutTree {
                 },
                 justify_content: Some(justify),
                 align_items: Some(AlignItems::STRETCH),
-                align_self: Some(AlignSelf::STRETCH),
-                min_size: Size {
-                    width: length(0.0),
-                    height: length(0.0),
-                },
+                // A baseline is shared along the line, so the wrapper is what
+                // takes part in it, with its child's baseline as its own.
+                align_self: Some(if cross == Align::Baseline {
+                    AlignSelf::BASELINE
+                } else {
+                    AlignSelf::STRETCH
+                }),
+                // An overfull line shrinks the wrapper, not the child: it may
+                // go no lower than the child itself could, or the child
+                // sticks out of it, over its siblings.
+                min_size: least_size(out),
                 margin: taffy::geometry::Rect {
                     top: if parent_is_row { none } else { lead },
                     right: if parent_is_row { trail } else { none },
@@ -2376,6 +2420,81 @@ mod tests {
             tree.allocation(&a).expect("a").border_box,
             tree.allocation(&b).expect("b").border_box,
         )
+    }
+
+    #[test]
+    fn an_overfull_line_keeps_each_aligned_child_its_minimum() {
+        // Mutation check: give the wrapper a `min_size` of 0 again; it shrinks
+        // below its child, and the second child starts inside the first.
+        let least = "min-width: 180px; min-height: 60px; padding: 5px 10px; \
+                     border: 1px solid #000; margin: 2px 4px";
+        for (direction, extent, minimum) in [
+            (BoxDirection::Row, 212.0, 202.0),
+            (BoxDirection::Column, 76.0, 72.0),
+        ] {
+            let root = Node::new("box");
+            let children = [Node::new("label"), Node::new("label"), Node::new("label")];
+            let mut tree = LayoutTree::new();
+            for child in &children {
+                root.append_child(child);
+            }
+            tree.sync(&root).expect("sync");
+            let env = ResolveEnv::default();
+            let sheet = CompiledSheet::compile(&format!("label {{ {least} }}"));
+            tree.set_container(&root, Container::Box { direction });
+            tree.set_size_cap(&root, Some(300.0), Some(100.0));
+            for (child, align) in children
+                .iter()
+                .zip([Align::Center, Align::End, Align::Center])
+            {
+                let style = ComputedStyle::resolve_chain(&sheet, child, &env, &mut MatchCx::new());
+                tree.set_style(child, &style, Container::Leaf, &env);
+                tree.set_child_layout(
+                    child,
+                    ChildLayout {
+                        halign: align,
+                        valign: align,
+                        ..ChildLayout::default()
+                    },
+                );
+            }
+            lay_out(&mut tree, &root);
+            let boxes = children
+                .each_ref()
+                .map(|child| tree.allocation(child).expect("laid out").border_box);
+            let along = |r: &Rect| match direction {
+                BoxDirection::Row => (r.x, r.width),
+                BoxDirection::Column => (r.y, r.height),
+            };
+            for pair in boxes.windows(2) {
+                let ((x0, w0), (x1, _)) = (along(&pair[0]), along(&pair[1]));
+                assert!(w0 >= minimum, "{direction:?}: {boxes:?}");
+                assert!(
+                    x1 - x0 >= extent - 2.0,
+                    "{direction:?}: siblings overlap: {boxes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_child_shares_the_lines_baseline() {
+        // Mutation check: stretch the wrapper whatever its child asks for and
+        // b sits at the line's top, 30px above a's baseline.
+        let baseline = |halign| ChildLayout {
+            halign,
+            valign: Align::Baseline,
+            ..ChildLayout::default()
+        };
+        // b's text starts 30px lower than its box does.
+        let (a, b) = aligned_pair(
+            BoxDirection::Row,
+            baseline(Align::Center),
+            "padding-top: 30px",
+            baseline(Align::Start),
+        );
+        assert_eq!(b.y, 0.0);
+        assert_eq!(a.y, 30.0, "a's text is on b's baseline: {a:?} {b:?}");
     }
 
     #[test]
