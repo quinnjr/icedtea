@@ -79,7 +79,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   picture's edges, are redrawn as paths; dashes are drawn solid. What is left
   is added up at the size it will be drawn (`<use>`, transforms, strokes,
   gradients, clips and layers included), and refused past a fixed amount of
-  work. One without a `viewBox` is scaled from the size it says it is. A card whose image is refused shows its glyph.
+  work. One without a `viewBox` is scaled from the size it says it is. A card
+  whose image is refused shows its glyph. An image larger than its box is
+  averaged down to it, so thin strokes stay.
 - **Stuck reads:** a file read past its deadline is left behind on its
   thread. Four of those at once stop further file icons, but each counts for
   a minute only, so a few dead files never cost every app its icons until the

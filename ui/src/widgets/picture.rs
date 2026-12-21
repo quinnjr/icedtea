@@ -89,7 +89,104 @@ const MAX_PICTURE_FILE: u64 = 8 * 1024 * 1024;
 /// handle, and draws it into a fixed box. `Send + Sync`: decode on a worker
 /// thread and hand the result to the UI thread.
 #[derive(Clone)]
-pub struct DecodedPicture(std::sync::Arc<skia_rs_safe::codec::Image>);
+pub struct DecodedPicture(std::sync::Arc<Picture>);
+
+struct Picture {
+    image: skia_rs_safe::codec::Image,
+    /// [`Picture::image`] averaged down to the size it was last drawn at, so
+    /// that a settled surface does it once.
+    small: std::sync::Mutex<Option<skia_rs_safe::codec::Image>>,
+}
+
+impl Picture {
+    /// The image to draw into `width` x `height` pixels of the screen.
+    fn at(&self, width: i32, height: i32) -> skia_rs_safe::codec::Image {
+        let (width, height) = (width.max(1), height.max(1));
+        if width >= self.image.width() || height >= self.image.height() {
+            return self.image.clone();
+        }
+        let mut small = self.small.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(small) = small.as_ref()
+            && (small.width(), small.height()) == (width, height)
+        {
+            return small.clone();
+        }
+        *small = averaged(&self.image, width, height);
+        small.clone().unwrap_or_else(|| self.image.clone())
+    }
+}
+
+/// `image` made smaller, every pixel of it counting.
+///
+/// `Canvas::draw_image_rect` takes the nearest pixel, which leaves out more
+/// than half the rows and columns of a 48 px icon drawn at 20 px, and with
+/// them the thin strokes icons are made of. Here each pixel of the result is
+/// an average of the source around its place, weighted by how near it is.
+fn averaged(
+    image: &skia_rs_safe::codec::Image,
+    width: i32,
+    height: i32,
+) -> Option<skia_rs_safe::codec::Image> {
+    use skia_rs_safe::codec::ImageInfo;
+    use skia_rs_safe::core::{AlphaType, ColorType};
+    // For each of `to` pixels, those of `from` it is made of, weights adding
+    // up to one.
+    let weights = |from: i32, to: i32| -> Vec<Vec<(i32, f32)>> {
+        let reach = from as f32 / to as f32;
+        (0..to)
+            .map(|index| {
+                let centre = (index as f32 + 0.5) * reach;
+                let first = ((centre - reach).floor() as i32).max(0);
+                let end = ((centre + reach).ceil() as i32).min(from);
+                let mut near: Vec<(i32, f32)> = (first..end)
+                    .map(|at| (at, reach - (at as f32 + 0.5 - centre).abs()))
+                    .filter(|(_, weight)| *weight > 0.0)
+                    .collect();
+                let total: f32 = near.iter().map(|(_, weight)| weight).sum();
+                near.iter_mut().for_each(|(_, weight)| *weight /= total);
+                near
+            })
+            .collect()
+    };
+    let columns = weights(image.width(), width);
+    let premultiplied = image.alpha_type() == AlphaType::Premul;
+    // Across first and then down, on premultiplied colours: what cannot be
+    // seen lends no colour to what can.
+    let across: Vec<Vec<[f32; 4]>> = (0..image.height())
+        .map(|y| {
+            columns
+                .iter()
+                .map(|near| {
+                    let mut sum = [0.0; 4];
+                    for &(x, weight) in near {
+                        let Some(pixel) = image.read_pixel(x, y) else {
+                            continue;
+                        };
+                        let pixel = if premultiplied { pixel } else { pixel.premul() };
+                        for (sum, part) in sum.iter_mut().zip([pixel.r, pixel.g, pixel.b, pixel.a])
+                        {
+                            *sum += part * weight;
+                        }
+                    }
+                    sum
+                })
+                .collect()
+        })
+        .collect();
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for near in weights(image.height(), height) {
+        for x in 0..columns.len() {
+            let part = |channel: usize| -> f32 {
+                near.iter()
+                    .map(|&(y, weight)| across[y as usize][x][channel] * weight)
+                    .sum()
+            };
+            pixels.extend([0, 1, 2, 3].map(|c| (part(c) * 255.0).round() as u8));
+        }
+    }
+    let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+    skia_rs_safe::codec::Image::from_raster_data_owned(info, pixels, width as usize * 4)
+}
 
 const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
@@ -106,6 +203,13 @@ impl std::fmt::Debug for DecodedPicture {
 }
 
 impl DecodedPicture {
+    fn new(image: skia_rs_safe::codec::Image) -> Self {
+        DecodedPicture(std::sync::Arc::new(Picture {
+            image,
+            small: std::sync::Mutex::new(None),
+        }))
+    }
+
     /// Tightly packed 8-bit RGBA rows with straight (not premultiplied)
     /// alpha. `None` for an empty image, one past [`source_fits`], or too
     /// few bytes; one larger than [`MAX_DECODED_SIDE`] is scaled down.
@@ -126,7 +230,7 @@ impl DecodedPicture {
             AlphaType::Unpremul,
         );
         let image = skia_rs_safe::codec::Image::from_raster_data(&info, pixels, row)?;
-        Some(DecodedPicture(std::sync::Arc::new(bounded(image)?)))
+        Some(DecodedPicture::new(bounded(image)?))
     }
 
     /// An encoded image file (PNG, JPEG, GIF, WebP, BMP, ICO). `None` for a
@@ -145,7 +249,7 @@ impl DecodedPicture {
     pub fn from_file(path: &Path) -> Option<Self> {
         let bytes = read_bounded(path)?;
         let image = decode::decode(&bytes, Bounds::UNTRUSTED)?;
-        Some(DecodedPicture(std::sync::Arc::new(bounded(image)?)))
+        Some(DecodedPicture::new(bounded(image)?))
     }
 
     /// An SVG file, rendered into a `px` x `px` square (aspect kept, as the
@@ -168,17 +272,17 @@ impl DecodedPicture {
         // Not a symbolic icon: the palette is never consulted.
         let palette = crate::icons::Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
         let image = crate::icons::render::render_dom(&dom, px, false, &palette)?;
-        Some(DecodedPicture(std::sync::Arc::new(image)))
+        Some(DecodedPicture::new(image))
     }
 
     #[must_use]
     pub fn width(&self) -> i32 {
-        self.0.width()
+        self.0.image.width()
     }
 
     #[must_use]
     pub fn height(&self) -> i32 {
-        self.0.height()
+        self.0.image.height()
     }
 }
 
@@ -222,11 +326,16 @@ pub fn picture_sized<Msg: Clone + 'static>(
     height: i32,
 ) -> View<Msg> {
     use crate::widgets::drawing_area::{DrawingAreaExt as _, drawing_area};
-    let image = picture.0.clone();
+    let picture = picture.clone();
     drawing_area(
         move |canvas: &mut Canvas<'_>, rect: Rect, _cx: &mut PaintCx<'_>| {
-            let dest = contain(rect, image.width() as f32, image.height() as f32);
+            let dest = contain(rect, picture.width() as f32, picture.height() as f32);
             if !dest.is_empty() {
+                let on_screen = canvas.total_matrix().map_rect(&dest.to_skia());
+                let image = picture.0.at(
+                    on_screen.width().round() as i32,
+                    on_screen.height().round() as i32,
+                );
                 canvas.draw_image_rect(&image, None, &dest.to_skia(), Some(&Paint::new()));
             }
         },
@@ -488,6 +597,49 @@ mod tests {
         assert!(!Bounds::CHOSEN.fit(65_535, 65_535), "a hostile header");
     }
 
+    /// Mutation check: draw `self.image` itself, whatever the size, or keep
+    /// `small` when the size has changed.
+    #[test]
+    fn a_picture_drawn_small_is_made_of_all_its_pixels() {
+        // One white column in four, the rest black: at a quarter of the size
+        // the nearest pixel is always black, or always white.
+        let rgba: Vec<u8> = (0..64 * 64)
+            .flat_map(|at| {
+                if at % 4 == 0 {
+                    [255; 4]
+                } else {
+                    [0, 0, 0, 255]
+                }
+            })
+            .collect();
+        let picture = DecodedPicture::from_rgba(64, 64, &rgba).expect("decodes");
+        for side in [16, 8, 16] {
+            let small = picture.0.at(side, side);
+            assert_eq!((small.width(), small.height()), (side, side));
+            for at in 1..side - 1 {
+                let grey = small.read_pixel(at, at).expect("inside");
+                assert!((grey.r - 0.25).abs() < 0.08, "{} at {at}", grey.r);
+                assert!((grey.a - 1.0).abs() < 0.01);
+            }
+        }
+        assert_eq!(picture.0.at(64, 64).width(), 64, "its own size as it is");
+        assert_eq!(picture.0.at(100, 100).width(), 64);
+
+        // What is transparent has no colour to lend.
+        let edge: Vec<u8> = (0..4 * 4)
+            .flat_map(|at| {
+                if at % 4 < 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 0]
+                }
+            })
+            .collect();
+        let picture = DecodedPicture::from_rgba(4, 4, &edge).expect("decodes");
+        let small = picture.0.at(2, 2);
+        assert!((0..2).all(|x| small.read_pixel(x, 0).expect("inside").g == 0.0));
+    }
+
     #[test]
     fn a_large_image_is_scaled_to_a_bounded_thumbnail() {
         let picture = DecodedPicture::from_rgba(1500, 10, &vec![0x80u8; 1500 * 10 * 4])
@@ -570,8 +722,8 @@ mod tests {
             std::fs::write(&svg, body).expect("write");
             let picture = DecodedPicture::from_svg_file(&svg, 40).expect("an SVG renders");
             let pixel = |x: i32, y: i32| {
-                let pixels = picture.0.peek_pixels().expect("a raster image");
-                let at = y as usize * picture.0.row_bytes() + x as usize * 4;
+                let pixels = picture.0.image.peek_pixels().expect("a raster image");
+                let at = y as usize * picture.0.image.row_bytes() + x as usize * 4;
                 [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
             };
             for corner in [(4, 4), (35, 4), (4, 35), (35, 35)] {

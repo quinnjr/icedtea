@@ -70,7 +70,9 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    spec itself, not custom structs, so third-party clients need no icedtea
    type to talk to it.
 3. **No disk persistence.** Like clipboard history, the notification store is
-   pure in-memory (`Vec`/`VecDeque` behind an `Arc<Mutex<_>>>`), bounded, and
+   pure in-memory (`Vec`/`VecDeque` behind an `Arc<Mutex<_>>>`), bounded (raw
+   image data to 64 MiB in all, the oldest losing theirs first, so that every
+   list still fits a D-Bus message), and
    reset on daemon restart. "Persistence" in the freedesktop capability sense
    means *within-session* history survival past a notification's own
    auto-dismiss (so a user can review what they missed), not cross-reboot

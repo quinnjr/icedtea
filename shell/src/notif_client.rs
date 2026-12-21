@@ -747,10 +747,16 @@ impl Card {
 
 /// Whether two cards under one id show the same thing: everything but the
 /// daemon's own bookkeeping (when it was created or expires, whether DND
-/// hides it).
+/// hides it), and raw image data that is gone from one of them: the daemon
+/// drops it from old cards to make room for new ones.
 fn same_content(a: &Notification, b: &Notification) -> bool {
+    let same_icon = match (&a.icon, &b.icon) {
+        (IconSource::Pixels { .. }, IconSource::None)
+        | (IconSource::None, IconSource::Pixels { .. }) => true,
+        (a, b) => a == b,
+    };
     a.app_name == b.app_name
-        && a.icon == b.icon
+        && same_icon
         && a.summary == b.summary
         && a.body == b.body
         && a.actions == b.actions

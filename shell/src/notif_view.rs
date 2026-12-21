@@ -783,8 +783,10 @@ fn clamp_body(s: &str) -> String {
 /// tag. So a cut never lands inside either.
 ///
 /// What is not shown is bounded on its own: past [`MAX_TAGS`] tags the rest
-/// are dropped, as is one longer than [`MAX_TAG_LEN`], except that a link
-/// stays one, without its address (a click on it is the card's).
+/// are dropped, but for as many more closing ones, so that what is open does
+/// not run on to the end of the body. One longer than [`MAX_TAG_LEN`] loses
+/// its attributes: a link stays one, without its address (a click on it is
+/// the card's), and a closing tag still closes its own opening one.
 fn cut_body(body: &str, chars: usize) -> String {
     let mut out = String::new();
     let (mut shown, mut tags) = (0, 0);
@@ -796,10 +798,23 @@ fn cut_body(body: &str, chars: usize) -> String {
             let end = rest.find('>').map_or(rest.len(), |at| at + 1);
             let tag = &rest[..end];
             tags += 1;
-            if tags <= MAX_TAGS && tag.len() <= MAX_TAG_LEN {
+            let most = if tag.starts_with("</") {
+                2 * MAX_TAGS
+            } else {
+                MAX_TAGS
+            };
+            if tags > most {
+                // Dropped.
+            } else if tag.len() <= MAX_TAG_LEN {
                 out.push_str(tag);
-            } else if tags <= MAX_TAGS && tag.starts_with("<a ") {
+            } else if tag.starts_with("<a ") {
                 out.push_str("<a href=\"\">");
+            } else if let Some(name) = tag[1..]
+                .split_ascii_whitespace()
+                .next()
+                .filter(|name| name.len() <= MAX_TAG_LEN)
+            {
+                out.push_str(&format!("<{}>", name.trim_end_matches('>')));
             }
             rest = &rest[end..];
         }
@@ -1943,7 +1958,12 @@ mod tests {
             format!("{}text", "<b>".repeat(MAX_TAGS))
         );
         let long = format!("<b {}>text</b>", "x".repeat(100_000));
-        assert_eq!(cut_body(&long, 400), "text</b>");
+        assert_eq!(cut_body(&long, 400), "<b>text</b>");
+        assert_eq!(cut_body(&long.replace("<b ", "<b"), 400), "text</b>");
+        let words = format!("<br>{}", "<b>w</b> ".repeat(MAX_TAGS));
+        let (shown, spans) = icedtea_ui::text::parse_markup(&cut_body(&words, 400));
+        let last = spans.last().expect("some are bold");
+        assert!(last.range.end < shown.len() / 2, "bold runs on: {last:?}");
         let fake = "&bogus1;".repeat(1000);
         assert_eq!(cut_body(&fake, 400).len(), 400);
         assert_eq!(cut_body(&"<".repeat(100_000), 400).len(), 400);
@@ -2827,6 +2847,23 @@ mod tests {
         reseed(&mut m, &mock, vec![with(0x41)]);
         assert_eq!(shown_ids(&m), vec![7], "a new image is new content");
         assert!(kept(&m) <= 16);
+    }
+
+    /// The daemon drops the image data of old cards.
+    ///
+    /// Mutation check: compare the icons as they are in `same_content`.
+    #[test]
+    fn a_seen_card_whose_image_the_daemon_dropped_stays_away() {
+        let mut card = mk("chat", 7);
+        let bare = card.clone();
+        card.icon = pixels(2, 2, 8, true, vec![0x40; 16]);
+        let (mut m, mock) = view_with(vec![card]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        reseed(&mut m, &mock, vec![bare.clone()]);
+        assert!(image_of(&m, 7).is_some(), "one still up keeps its image");
+        expire(&mut m, &mock, 7);
+        reseed(&mut m, &mock, vec![bare]);
+        assert!(m.shown().is_empty());
     }
 
     #[test]

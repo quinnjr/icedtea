@@ -12,6 +12,13 @@ use icedtea_contract::{CloseReason, IconSource, Notification, NotificationAction
 /// Bound on the closed-history ring — oldest entries evicted first once full.
 pub const HISTORY_MAX: usize = 200;
 
+/// The most raw image data (`image-data`) kept, over all notifications. A
+/// client reads them many at a time (`GetState`, `GetActive`, `GetHistory`),
+/// and D-Bus ends at 128 MiB a message: four 4K screenshots would be past it,
+/// and no list could be read at all while they lived. Room for the largest
+/// image the shell shows, 16 megapixels.
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// `expire_timeout == -1` (the D-Bus spec's "use the server default") resolves
 /// to this many milliseconds: how long the shell keeps a normal popup up
 /// (`timeout_for` in `shell/src/notif_view.rs`), so that a card is not closed
@@ -196,6 +203,24 @@ impl Store {
         self.last_sent_ms
     }
 
+    /// Keep to [`MAX_IMAGE_BYTES`]: the oldest notifications, closed ones
+    /// first, lose their image data for the newest to have theirs. A client
+    /// that has shown one has its image already.
+    fn bound_images(&mut self) {
+        let mut live: Vec<&mut Notification> =
+            self.items.iter_mut().map(|live| &mut live.n).collect();
+        live.sort_by_key(|n| std::cmp::Reverse(n.created_at_ms));
+        let mut room = MAX_IMAGE_BYTES;
+        for n in live.into_iter().chain(self.closed_history.iter_mut().rev()) {
+            if let IconSource::Pixels { data, .. } = &n.icon {
+                match room.checked_sub(data.len()) {
+                    Some(left) => room = left,
+                    None => n.icon = IconSource::None,
+                }
+            }
+        }
+    }
+
     fn alloc_id(&mut self) -> u32 {
         loop {
             let id = self.next_id;
@@ -273,6 +298,7 @@ impl Store {
             existing.created_at_ms = created_at_ms;
             existing.suppressed = suppressed;
             let id = existing.id;
+            self.bound_images();
             return (id, suppressed, deadline_ms);
         }
 
@@ -301,6 +327,7 @@ impl Store {
         };
         let deadline_ms = live.arm(now);
         self.items.push(live);
+        self.bound_images();
         (id, suppressed, deadline_ms)
     }
 
@@ -411,10 +438,10 @@ impl Store {
 
     /// Expire a notification **only if** its *current* stored deadline is
     /// actually due at `mono_ms` ([`Now::mono_ms`], the clock the worker's own
-    /// timer runs on, so what it pops as due is due here) — the expiry worker calls this instead of
-    /// `close(id, Expired)` on a popped heap entry so a stale deadline can't
-    /// wrongly close a notification whose deadline changed after the entry
-    /// was scheduled. Skips closing when the notification: is no longer live
+    /// timer runs on, so what it pops as due is due here) — the expiry worker
+    /// calls this instead of `close(id, Expired)` on a popped heap entry so a
+    /// stale deadline can't wrongly close a notification whose deadline
+    /// changed after the entry was scheduled. Skips closing when the notification: is no longer live
     /// (already closed — the entry is simply gone, no wrong-reason close);
     /// was replaced to never-expire, or is held (no deadline); was extended
     /// (a later heap entry will handle it); or is
@@ -1221,5 +1248,60 @@ mod tests {
         s.set_dnd(false, 1000);
         assert_eq!(s.active_one(id).map(|n| n.created_at_ms), Some(5));
         assert!(s.suppressed().is_empty());
+    }
+
+    /// Mutation check: drop either call of `bound_images`, or the sort (the
+    /// first was updated last, and is the newest).
+    #[test]
+    fn the_images_of_the_oldest_make_room_for_the_newest() {
+        let mut s = Store::new(10);
+        let third = MAX_IMAGE_BYTES / 3;
+        let send = |s: &mut Store, replaces: u32, bytes: usize, at: u64| {
+            let icon = IconSource::Pixels {
+                width: 1,
+                height: 1,
+                rowstride: 4,
+                has_alpha: true,
+                bits_per_sample: 8,
+                channels: 4,
+                data: vec![0; bytes],
+            };
+            let (app, title) = ("app".to_string(), "title".to_string());
+            s.notify(
+                app,
+                replaces,
+                icon,
+                title,
+                String::new(),
+                vec![],
+                Urgency::Normal,
+                None,
+                false,
+                false,
+                0,
+                at,
+            )
+            .0
+        };
+        let with_image = |s: &Store| -> Vec<u32> {
+            s.history()
+                .iter()
+                .filter(|n| matches!(n.icon, IconSource::Pixels { .. }))
+                .map(|n| n.id)
+                .collect()
+        };
+        let a = send(&mut s, 0, third, 1);
+        let b = send(&mut s, 0, third, 2);
+        let c = send(&mut s, 0, third, 3);
+        assert_eq!(with_image(&s), [a, b, c], "they just fit");
+        send(&mut s, a, third, 4);
+        let d = send(&mut s, 0, third, 5);
+        assert_eq!(with_image(&s), [a, c, d], "b is the oldest now");
+        s.close(d, CloseReason::Dismissed);
+        send(&mut s, c, 2 * third, 6);
+        assert_eq!(with_image(&s), [a, c], "a closed one goes first");
+        let whole = send(&mut s, 0, MAX_IMAGE_BYTES, 7);
+        assert_eq!(with_image(&s), [whole], "one may take it all");
+        assert_eq!(s.active().len(), 4, "only images go");
     }
 }

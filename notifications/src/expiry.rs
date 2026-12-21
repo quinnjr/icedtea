@@ -53,9 +53,10 @@ pub fn run(store: Arc<Mutex<Store>>, ticks: Receiver<Tick>, changes: Sender<Chan
         // Collect every heap entry whose (monotonic) deadline has passed,
         // then drain the batch under a single store lock (not one lock per
         // id). Read after the pop, and on the same clock, the time below is
-        // never short of the deadline popped. Each id is closed only if the store's *current* deadline is
-        // genuinely due — `close_if_due` guards against a stale entry whose
-        // notification was replaced/extended/suppressed after scheduling.
+        // never short of the deadline popped. Each id is closed only if the
+        // store's *current* deadline is genuinely due — `close_if_due` guards
+        // against a stale entry whose notification was
+        // replaced/extended/suppressed after scheduling.
         let now = Instant::now();
         let mut due: Vec<u32> = Vec::new();
         while let Some(&Reverse((deadline, id))) = heap.peek() {
