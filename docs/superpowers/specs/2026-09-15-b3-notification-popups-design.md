@@ -79,7 +79,7 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   picture's edges, are redrawn as paths; dashes are drawn solid. What is left
   is added up at the size it will be drawn (`<use>`, transforms, strokes,
   gradients, clips and layers included), and refused past a fixed amount of
-  work. A card whose image is refused shows its glyph.
+  work. One without a `viewBox` is scaled from the size it says it is. A card whose image is refused shows its glyph.
 - **Stuck reads:** a file read past its deadline is left behind on its
   thread. Four of those at once stop further file icons, but each counts for
   a minute only, so a few dead files never cost every app its icons until the
@@ -117,6 +117,12 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   shortly after the pointer leaves.
 - A body is cut by the text it shows (400 characters), not by its markup, so
   a long link address never uses up the text behind it.
+- A body looks as its markup says: `<b>`, `<i>`, `<u>`, `<a>` (underlined) and
+  `<span foreground|weight|size>`, up to twice the size of the text around it.
+  Any other tag is dropped, its text kept. The layout
+  (`ui/src/text.rs`, `Styled`) measures, wraps and cuts text in the font it is
+  drawn in; where the font has no bold or italic of its own, the regular one is
+  drawn heavier or slanted.
 - Click body = the `default` action when the card has one (the spec's
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's

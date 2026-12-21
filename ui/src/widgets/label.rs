@@ -20,7 +20,9 @@ use skia_rs_safe::canvas::Canvas;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Allocation, Rect};
-use crate::text::{Ellipsize, MarkupSpan, TextLayout, TextStyle, WrapMode, parse_markup};
+use crate::text::{
+    Ellipsize, Fit, FontDatabase, MarkupSpan, TextLayout, TextStyle, WrapMode, parse_markup,
+};
 use crate::view::controller::{Controller, DndState, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{PointerState, Universal};
@@ -192,6 +194,17 @@ impl LabelC {
         self.lines
     }
 
+    /// The paragraph, laid out in at most `width`.
+    fn lay_out(&self, fonts: &mut FontDatabase, width: Option<f32>) -> TextLayout {
+        let fit = Fit {
+            width,
+            wrap: self.wrap,
+            ellipsize: self.ellipsize,
+            max_lines: self.line_limit(),
+        };
+        TextLayout::build_marked(&self.plain, &self.spans, &self.text_style, fonts, fit)
+    }
+
     /// Re-read the text props and rebuild the paragraph and the subnodes.
     fn rebuild(&mut self, node: &Node, cx: &mut BuildCx<'_>, width: Option<f32>) {
         let (plain, spans, links) = if self.markup {
@@ -205,15 +218,7 @@ impl LabelC {
         self.spans = spans;
         self.links = links;
 
-        self.layout = TextLayout::build_limited(
-            &self.plain,
-            &self.text_style,
-            cx.fonts,
-            width,
-            self.wrap,
-            self.ellipsize,
-            self.line_limit(),
-        );
+        self.layout = self.lay_out(cx.fonts, width);
         self.built_width = width;
 
         // Subnodes: one `selection` when selectable, one `link` per link, and
@@ -248,8 +253,8 @@ impl LabelC {
 
 /// `(range in the plain text, uri)` for every `<a href="…">` in `source`.
 ///
-/// `parse_markup` drops `<a>` with every other unknown tag; links are read
-/// here instead so the plain text the two produce stays identical.
+/// `parse_markup` only marks where an `<a>` is, not where it leads; that is
+/// read here, from the same plain text.
 fn extract_links(source: &str, plain: &str) -> Vec<(Range<usize>, Rc<str>)> {
     let mut out = Vec::new();
     let mut plain_cursor = 0usize;
@@ -418,15 +423,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     ) -> Option<(f32, f32)> {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
         if width != self.built_width {
-            self.layout = TextLayout::build_limited(
-                &self.plain,
-                &self.text_style,
-                cx.fonts,
-                width,
-                self.wrap,
-                self.ellipsize,
-                self.line_limit(),
-            );
+            self.layout = self.lay_out(cx.fonts, width);
             self.built_width = width;
         }
         Some(self.layout.size())
@@ -441,15 +438,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         let text_style = TextStyle::from_computed(style);
         if text_style != self.text_style {
             self.text_style = text_style;
-            self.layout = TextLayout::build_limited(
-                &self.plain,
-                &self.text_style,
-                cx.fonts,
-                self.built_width,
-                self.wrap,
-                self.ellipsize,
-                self.line_limit(),
-            );
+            self.layout = self.lay_out(cx.fonts, self.built_width);
         }
         Controller::<Msg>::measure(self, available, cx)
     }

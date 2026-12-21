@@ -485,4 +485,5 @@ object, so `main` just wires channels and parks.
   noted under Risks; not built here.
 - **Markup sanitization/rendering** of `body-markup`'s subset of Pango markup
   — the daemon passes `body` through verbatim; sanitizing/rendering it is a
-  popup-UI (Track B) concern, not a backend one.
+  popup-UI (Track B) concern, not a backend one. (B3 renders it: see the
+  popup spec.)

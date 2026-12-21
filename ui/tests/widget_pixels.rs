@@ -177,6 +177,46 @@ fn a_label_inks_its_glyphs_at_rest_in_adwaita_light() {
 }
 
 #[test]
+fn a_label_draws_its_markup_and_makes_room_for_it() {
+    // mutation: lay the label out without its spans, or keep the old spans
+    // when `markup` changes.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    let shown = |text: &'static str| {
+        run(
+            text,
+            |_m: &mut &'static str, _msg: ()| Cmd::None,
+            |text: &&'static str| label(text).markup(true).xalign(0.0),
+            (240, 40),
+            vec![ScriptStep::Capture],
+        )
+    };
+    let every = || (0..240).flat_map(|x| (0..40).map(move |y| (x, y)));
+    let plain = shown("minimum mumming");
+    let background = plain.pixel(0, 0, 0);
+    let columns = |frames: &icedtea_ui::view::Frames| {
+        (0..240)
+            .filter(|&x| (0..40).any(|y| frames.pixel(0, x, y) != background))
+            .count()
+    };
+    assert!(
+        columns(&shown("<b>minimum mumming</b>")) > columns(&plain),
+        "bold is wider"
+    );
+    let red = shown("minimum <span foreground='#ff0000'>mumming</span>");
+    let reds = |frames: &icedtea_ui::view::Frames| {
+        every()
+            .filter(|&(x, y)| {
+                let (r, g, ..) = frames.pixel(0, x, y).expect("inside");
+                r > 200 && g < 100
+            })
+            .count()
+    };
+    assert_eq!(reds(&plain), 0);
+    assert!(reds(&red) > 10, "the span's own colour");
+}
+
+#[test]
 fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
     // mutation: drop the hit-test against `links` in LabelC::on_event and no
     // message arrives, so `opened` stays empty and the URI assertion fails.
