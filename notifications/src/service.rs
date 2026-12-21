@@ -269,6 +269,28 @@ impl IcedteaInterface {
         self.0.store.lock().unwrap().history()
     }
 
+    /// One active notification, as a zero- or one-element list (D-Bus has no
+    /// optional type): what a popup fetches on `NotificationAdded` instead
+    /// of the whole active set.
+    fn get_notification(&self, id: u32) -> Vec<Notification> {
+        self.0
+            .store
+            .lock()
+            .unwrap()
+            .active_one(id)
+            .into_iter()
+            .collect()
+    }
+
+    /// Close `id` because the user dismissed it — `NotificationClosed`
+    /// reason 2, where the standard `CloseNotification` reports 3 ("closed
+    /// by a call"), which an app reads as its own doing.
+    fn dismiss(&self, id: u32) {
+        let mut store = self.0.store.lock().unwrap();
+        self.0
+            .cancel_and_close(&mut store, id, CloseReason::Dismissed);
+    }
+
     fn dismiss_all(&self) {
         let mut store = self.0.store.lock().unwrap();
         // Iterate *all* live notifications (`live_ids`), not just `active()`:

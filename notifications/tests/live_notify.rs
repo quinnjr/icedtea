@@ -532,6 +532,34 @@ fn full_notify_lifecycle_over_the_real_bus() {
         "DismissAll must dismiss (2) even a DND-suppressed notification"
     );
     set_dnd(&conn, false);
+
+    // --- GetNotification returns one active card; Dismiss closes it as the
+    // user's dismissal (2), not as a call's close (3). ---
+    let one = notify(&conn, "app-one", 0, vec![], 1, 0);
+    let got: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetNotification", &(one,));
+    assert_eq!(got.iter().map(|n| n.id).collect::<Vec<_>>(), vec![one]);
+    let none: Vec<icedtea_contract::Notification> =
+        call_icedtea(&conn, "GetNotification", &(u32::MAX,));
+    assert!(none.is_empty(), "an unknown id is an empty list");
+    let () = conn
+        .call_method(
+            Some(NOTIF_BUS_NAME),
+            NOTIF_PATH,
+            Some(ICEDTEA_IFACE),
+            "Dismiss",
+            &(one,),
+        )
+        .expect("Dismiss call failed")
+        .body()
+        .deserialize()
+        .unwrap_or(());
+    assert_eq!(
+        wait_for_closed(&closed_rx, one, SIGNAL_TIMEOUT),
+        Some(2),
+        "Dismiss closes with the user-dismissed reason"
+    );
+    let gone: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetNotification", &(one,));
+    assert!(gone.is_empty(), "a dismissed card is no longer active");
 }
 
 /// Call `SetDoNotDisturb(on)` and block until it returns.

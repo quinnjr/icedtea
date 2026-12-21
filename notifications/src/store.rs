@@ -311,6 +311,15 @@ impl Store {
             .collect()
     }
 
+    /// One live, not DND-suppressed notification: what [`Store::active`]
+    /// would list for `id`, without cloning the rest.
+    pub fn active_one(&self, id: u32) -> Option<Notification> {
+        self.items
+            .iter()
+            .find(|n| n.id == id && !n.suppressed)
+            .cloned()
+    }
+
     /// The full "what did I miss" timeline: the bounded closed-history ring
     /// (oldest first) followed by everything still live.
     pub fn history(&self) -> Vec<Notification> {
