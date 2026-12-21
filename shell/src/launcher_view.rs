@@ -1659,16 +1659,14 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
     let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     match &snapshot.target {
         MenuTarget::App { id } => {
+            rows.push(menu_item(None, "Open").id("menu_open").on_click(
+                LauncherMsg::ActivateResult {
+                    kind: ProviderKind::App,
+                    id: id.clone(),
+                },
+            ));
             rows.push(
-                button("Open")
-                    .id("menu_open")
-                    .on_click(LauncherMsg::ActivateResult {
-                        kind: ProviderKind::App,
-                        id: id.clone(),
-                    }),
-            );
-            rows.push(
-                button(snapshot.pin_label)
+                menu_item(None, snapshot.pin_label)
                     .id("menu_pin_start")
                     .on_click(LauncherMsg::TogglePin(id.clone())),
             );
@@ -1678,17 +1676,21 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
                 LauncherMsg::PinToTaskbar(id.clone())
             };
             if let Some(bar_label) = snapshot.bar_label {
-                rows.push(button(bar_label).id("menu_pin_taskbar").on_click(bar_msg));
+                rows.push(
+                    menu_item(None, bar_label)
+                        .id("menu_pin_taskbar")
+                        .on_click(bar_msg),
+                );
             }
             rows.push(
-                button("Open file location")
+                menu_item(None, "Open file location")
                     .id("menu_file_location")
                     .on_click(LauncherMsg::OpenFileLocation(id.clone())),
             );
         }
         MenuTarget::Tile { id } => {
             rows.push(
-                button("Unpin from Start")
+                menu_item(None, "Unpin from Start")
                     .id("menu_unpin")
                     .on_click(LauncherMsg::UnpinFromStart(id.clone())),
             );
@@ -1832,7 +1834,8 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
 /// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
 /// pinned apps and the tile groups as tile grids (`#launcher_content`), then
 /// the empty-query sections (only when the query is empty and recency
-/// exists), then the All list. In `Results` the same shape holds the
+/// exists), then the All list. With nothing pinned the apps are the tiles
+/// ([`all_tiles`]), and there is no list. In `Results` the same shape holds the
 /// matches.
 fn pinned_content(
     m: &LauncherModel,
@@ -1865,10 +1868,17 @@ fn pinned_content(
     let header = box_(Orientation::Horizontal, header)
         .id("launcher_pinned_header")
         .halign(Align::Fill);
+    // With nothing pinned the apps themselves are what there is to pick from,
+    // and they take the tiles' place rather than leave a list on its own.
+    let tiled = m.mode() == Mode::Pinned && !m.has_tiles(results);
     let mut rows: Vec<View<LauncherMsg>> = vec![
         box_(
             Orientation::Vertical,
-            [pinned_tiles(m, results, top), tiles_pane(m, results, &ids)],
+            if tiled {
+                vec![all_tiles(m, results, top)]
+            } else {
+                vec![pinned_tiles(m, results, top), tiles_pane(m, results, &ids)]
+            },
         )
         .id("launcher_content")
         .halign(Align::Fill)
@@ -1894,27 +1904,13 @@ fn pinned_content(
             );
         }
     }
-    // With nothing pinned the apps themselves are what there is to pick from,
-    // and they take the tiles' place rather than leave a list on its own.
-    rows.push(if m.mode() == Mode::Pinned && !m.has_tiles(results) {
-        let tiles = results
-            .iter()
-            .filter_map(|result| m.index.find(&result.id))
-            .map(|entry| app_tile(m, "app", entry, results, top))
-            .collect();
-        pack_tiles(
-            "launcher_all".to_string(),
-            |i| format!("launcher_all_row_{i}"),
-            1,
-            tiles,
-        )
-    } else {
+    if !tiled {
         let all_rows: Vec<View<LauncherMsg>> = results
             .iter()
             .map(|result| result_row(m, result, RowKind::All, results, top))
             .collect();
-        box_(Orientation::Vertical, all_rows).id("launcher_all")
-    });
+        rows.push(box_(Orientation::Vertical, all_rows).id("launcher_all"));
+    }
     // Every app is listed here too (and every match, in `Results`), so this
     // scrolls for the same reason the A–Z list does.
     let list = box_(Orientation::Vertical, rows)
@@ -2125,6 +2121,22 @@ fn app_tile(
         tile = tile.class("active");
     }
     tile
+}
+
+/// Every app as a tile grid, for want of a pinned one. The tiles are still the
+/// All pane's to the keyboard and to a menu.
+fn all_tiles(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+    let tiles = results
+        .iter()
+        .filter_map(|result| m.index.find(&result.id))
+        .map(|entry| app_tile(m, "app", entry, results, top))
+        .collect();
+    pack_tiles(
+        "launcher_all".to_string(),
+        |i| format!("launcher_all_row_{i}"),
+        1,
+        tiles,
+    )
 }
 
 /// The pinned apps as a tile grid (spec §3), in result order.
@@ -2590,6 +2602,17 @@ fn rail_power() -> View<LauncherMsg> {
         })
 }
 
+/// One item of a popup menu, across the menu's width: its icon, if it has one,
+/// then its name, from the left.
+fn menu_item(icon: Option<&str>, name: &str) -> View<LauncherMsg> {
+    let mut content: Vec<View<LauncherMsg>> = Vec::new();
+    if let Some(icon) = icon {
+        content.push(image_named(icon).pixel_size(16));
+    }
+    content.push(label(name).valign(Align::Center));
+    button_from(row_box(content)).halign(Align::Fill)
+}
+
 /// The power flyout's rows: lock / log out / suspend / restart / shut down,
 /// each an icon and a name. View-only: each folds `LauncherMsg::Power`,
 /// which [`update`] routes through [`power_argv`] (the `icedtea-session`
@@ -2630,21 +2653,9 @@ fn power_rows() -> Vec<View<LauncherMsg>> {
     ]
     .into_iter()
     .map(|(name, id, icon, action)| {
-        button_from(
-            box_(
-                Orientation::Horizontal,
-                [
-                    image_named(icon).pixel_size(16),
-                    label(name).valign(Align::Center),
-                    header_spacer(),
-                ],
-            )
-            .spacing(12)
-            .hexpand(true),
-        )
-        .id(id)
-        .halign(Align::Fill)
-        .on_click(LauncherMsg::Power(action))
+        menu_item(Some(icon), name)
+            .id(id)
+            .on_click(LauncherMsg::Power(action))
     })
     .collect()
 }
@@ -4684,9 +4695,15 @@ mod tests {
             anchor: (0.0, 0.0),
         });
         let label = |v: &View<LauncherMsg>, id: &str| {
-            by_id(v, id)
-                .and_then(|node| node.props.str(PropName::Label))
-                .map(str::to_string)
+            // The name leads and a filler takes the rest, as in the power menu.
+            let [content] = by_id(v, id)?.children.as_slice() else {
+                panic!("#{id} has one content row");
+            };
+            let [name, filler] = content.children.as_slice() else {
+                panic!("#{id} is a name from the left");
+            };
+            assert!(filler.props.bool(PropName::Hexpand, false), "#{id}");
+            name.props.str(PropName::Label).map(str::to_string)
         };
         // firefox is pinned to Start but not to the taskbar in `seeded`.
         let v = context_menu_view(&m);

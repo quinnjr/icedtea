@@ -348,6 +348,19 @@ fn with_nothing_pinned_the_apps_are_a_tile_grid() {
     };
     assert_eq!((in_row(0), in_row(1)), (4, 2), "{tiles:?}");
     assert_eq!(row(1).y - (row(0).y + row(0).height), 8.0);
+    // What was used lately comes after them.
+    let mut used = unpinned();
+    let _ = launcher_view::update(
+        &mut used,
+        LauncherMsg::ActivateResult {
+            kind: ProviderKind::App,
+            id: "music".into(),
+        },
+    );
+    used.open();
+    let used = probe(Theme::Dark, used);
+    let title = border_box_of(&used, "launcher_section_Most used");
+    assert!(border_box_of(&used, "launcher_all").bottom() < title.y);
 
     let (pinned, _wm) = seeded_model(&dir);
     assert!(!has_id(&probe(Theme::Dark, pinned), "launcher_all_row_0"));
@@ -356,6 +369,44 @@ fn with_nothing_pinned_the_apps_are_a_tile_grid() {
     let searched = probe(Theme::Dark, searching);
     assert!(has_id(&searched, "app_extra0"));
     assert!(!has_id(&searched, "launcher_all_row_0"));
+}
+
+/// Pinning the first app turns the tiles back into a list, in the open menu. It
+/// looks as it does when the menu opens with that app pinned.
+#[test]
+fn the_first_pin_leaves_the_menu_as_opening_it_pinned_does() {
+    let pinned = || {
+        let mut model = pinned_model();
+        let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
+        model
+    };
+    let run = |model, steps| {
+        App::new(model, launcher_view::update, launcher_view::view)
+            .with_sheet(style::sheet_for(Theme::Dark))
+            .with_fonts(FontDatabase::new())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(SURFACE_SIZE, Rc::new(ManualClock::new()), steps)
+            .expect("the menu renders offscreen")
+    };
+    let fresh = run(pinned(), vec![ScriptStep::Capture]);
+    let patched = run(
+        pinned_model(),
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(LauncherMsg::TogglePin("a0".to_string())),
+            ScriptStep::Capture,
+        ],
+    );
+    let differing = (0..SURFACE_SIZE.1)
+        .flat_map(|y| (0..SURFACE_SIZE.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| patched.pixel(1, x, y) != fresh.pixel(0, x, y))
+        .collect::<Vec<_>>();
+    assert!(
+        differing.is_empty(),
+        "{} pixels differ, first {:?}",
+        differing.len(),
+        differing.first()
+    );
 }
 
 /// Spec §3's flat palette, sampled from a rendered frame: the rail, the
