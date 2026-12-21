@@ -554,6 +554,36 @@ mod tests {
         .expect("write");
         let picture = DecodedPicture::from_svg_file(&svg, 40).expect("an SVG renders");
         assert_eq!((picture.width(), picture.height()), (40, 40));
+        // One without a `viewBox` is the size it says it is, larger or smaller
+        // than the box, and all of it shows.
+        // Mutation check: leave `view_box` unset in `svg_parse_logged`.
+        for side in [16.0, 40.0, 128.0] {
+            let at = |of: f32| side * of;
+            let body = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">
+                     <rect width="{side}" height="{side}" fill="#c0c0c0"/>
+                     <rect x="{0}" y="{0}" width="{1}" height="{1}" fill="#ff0000"/>
+                   </svg>"##,
+                at(0.25),
+                at(0.5),
+            );
+            std::fs::write(&svg, body).expect("write");
+            let picture = DecodedPicture::from_svg_file(&svg, 40).expect("an SVG renders");
+            let pixel = |x: i32, y: i32| {
+                let pixels = picture.0.peek_pixels().expect("a raster image");
+                let at = y as usize * picture.0.row_bytes() + x as usize * 4;
+                [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+            };
+            for corner in [(4, 4), (35, 4), (4, 35), (35, 35)] {
+                assert_eq!(
+                    pixel(corner.0, corner.1),
+                    [0xC0, 0xC0, 0xC0, 0xFF],
+                    "{side}"
+                );
+            }
+            let red = pixel(20, 20);
+            assert_eq!((red[1], red[3]), (0, 0xFF), "the middle of {side}");
+        }
         let png_named_svg = dir.join("junk.svg");
         std::fs::write(&png_named_svg, b"not an svg").expect("write");
         assert!(DecodedPicture::from_svg_file(&png_named_svg, 40).is_none());

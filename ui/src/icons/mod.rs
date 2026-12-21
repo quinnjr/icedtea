@@ -117,12 +117,19 @@ pub(crate) fn svg_parse_logged(
         return None;
     }
     match skia_rs_safe::svg::parse_svg(text) {
-        Ok(dom) => {
+        Ok(mut dom) => {
             // The text scan bounds what the parser recursed into; this bounds
             // what it actually produced, which is what the renderer walks.
             if symbolic::measure(&dom.root).is_none() {
                 render::log_once(path, "icon SVG exceeds the depth or node budget");
                 return None;
+            }
+            // An icon is scaled from its own size to the one asked for. The
+            // renderer only scales a `viewBox`, and draws a document without
+            // one at its own size, so all but the top left corner of a 128 px
+            // icon would miss a 16 px box.
+            if dom.view_box.is_none() && dom.width > 0.0 && dom.height > 0.0 {
+                dom.view_box = Some(dom.get_view_box());
             }
             Some(dom)
         }
@@ -235,6 +242,13 @@ mod mod_tests {
     // is 16 and `Large` is 32.
     // Mutation check: return `inherited` from the `Large` arm and the third
     // assertion fails.
+    #[test]
+    fn icon_sizes_are_gtk_fours_sixteen_and_thirty_two() {
+        assert_eq!(IconSize::Inherit.pixels(24), 24);
+        assert_eq!(IconSize::Normal.pixels(24), 16);
+        assert_eq!(IconSize::Large.pixels(24), 32);
+    }
+
     /// Mutation check: look for a tag's end past the next `<`. Each of these
     /// then ends in `/>` too, after a scan of all the rest.
     #[test]
@@ -245,13 +259,6 @@ mod mod_tests {
         assert!(within(&"<g a='1' />".repeat(depth * 2)));
         assert!(!within(&"<g>".repeat(depth + 1)));
         assert!(!within(&format!("{}/>", "<g ".repeat(depth * 2))));
-    }
-
-    #[test]
-    fn icon_sizes_are_gtk_fours_sixteen_and_thirty_two() {
-        assert_eq!(IconSize::Inherit.pixels(24), 24);
-        assert_eq!(IconSize::Normal.pixels(24), 16);
-        assert_eq!(IconSize::Large.pixels(24), 32);
     }
 
     // The spec searches `png`, `svg`, `xpm`, in that order and no other.
