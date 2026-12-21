@@ -243,6 +243,8 @@ fn deliver_reporting<Msg: Clone + 'static>(
     }
     let mut out = Vec::new();
     let mut handled = false;
+    // How many nodes, from the root, a taken release has yet to reach.
+    let mut unreleased = 0;
     let last = path.len() - 1;
     // P0-D8's bubble pass, and the capture pass before it, hand the *same*
     // `Event` to every node on the path — and `local` is relative to the node
@@ -329,9 +331,21 @@ fn deliver_reporting<Msg: Clone + 'static>(
             // the target and a handled target never lets it bubble.
             if ecx.handled && !matches!(event, Event::PointerCancel) {
                 handled = true;
+                let release = matches!(event, Event::PointerUp { button, .. }
+                    if *button == crate::window::layer::BTN_LEFT);
+                if release && phase != Phase::Capture {
+                    unreleased = index;
+                }
                 break 'phases;
             }
         }
+    }
+    // The nodes a taken release never bubbled to may have seen its press (a
+    // button holding a label whose link was clicked): the press is over for
+    // them too.
+    if unreleased > 0 {
+        let (msgs, _) = deliver_reporting(roots, &path[..unreleased], &Event::PointerCancel, cx);
+        out.extend(msgs);
     }
     (out, handled)
 }
@@ -4358,6 +4372,69 @@ mod tests {
         )
         .expect("runs");
         assert_eq!(*seen.borrow(), vec![true, false]);
+    }
+
+    /// A press on a link reaches the button around its label; the release is
+    /// the link's own.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `deliver_reporting` and the
+    /// button stays `:active`.
+    #[test]
+    fn a_button_is_not_left_pressed_when_a_link_in_it_takes_the_release() {
+        use crate::view::builders::{button_from, label};
+        use crate::widgets::label::LabelExt as _;
+        let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&clicks),
+            |m: &mut Rc<std::cell::RefCell<Vec<&'static str>>>, msg: &'static str| {
+                m.borrow_mut().push(msg);
+                Cmd::None
+            },
+            |_: &Rc<std::cell::RefCell<Vec<&'static str>>>| {
+                button_from(
+                    label("<a href=\"https://example.org\">WWWWWWWWWWWWWWWWWWWW</a>")
+                        .markup(true)
+                        .on_activate_link(|_| "link"),
+                )
+                .on_click("button")
+            },
+        )
+        .with_sheet(CompiledSheet::compile(
+            "button { background-color: #ffffff; min-width: 80px; min-height: 40px; }
+             button:active { background-color: #ff0000; }",
+        ));
+        let press = |pressed| {
+            ScriptStep::Event(crate::window::InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let frames = app
+            .run_offscreen(
+                (80, 40),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                        x: 40.0,
+                        y: 20.0,
+                        serial: 1,
+                        target: crate::window::SurfaceTarget::Window,
+                    }),
+                    ScriptStep::Capture,
+                    press(true),
+                    ScriptStep::Capture,
+                    press(false),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("runs");
+        assert_eq!(*clicks.borrow(), vec!["link"], "the link's click alone");
+        let corner = |frame: usize| frames.pixel(frame, 1, 1);
+        assert_ne!(corner(1), corner(2), "the button takes the press");
+        assert_eq!(corner(1), corner(3), "and lets it go");
     }
 
     /// The hovered node is replaced under a still pointer: the container that
