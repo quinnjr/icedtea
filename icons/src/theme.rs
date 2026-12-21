@@ -674,11 +674,11 @@ impl DirKind {
 
 /// The most subdirectories one theme may declare.
 ///
-/// Adwaita, the largest theme in common use, declares 33. The cap exists
-/// because `index.theme` is untrusted: a file that names a million
-/// directories must cost a bounded amount of work, not a bounded amount of
-/// patience.
-pub(crate) const MAX_SUBDIRS: usize = 512;
+/// The stock hicolor index declares 649, with `scalable/apps`, where most
+/// apps put their icon, near the end. The cap exists because `index.theme`
+/// is untrusted: a file that names a million directories must cost a bounded
+/// amount of work, not a bounded amount of patience.
+pub(crate) const MAX_SUBDIRS: usize = 2048;
 
 /// The most parent themes one `Inherits=` line may name.
 pub(crate) const MAX_INHERITS: usize = 32;
@@ -1362,6 +1362,19 @@ Size=16
         let inherits: Vec<&str> = index.inherits.iter().map(|s| &**s).collect();
         assert_eq!(inherits, vec!["a", "b", "c"]);
         assert_eq!(index.dirs.len(), 1);
+    }
+
+    // Mutation check: put the cap back to 512 and `scalable/apps` is gone.
+    #[test]
+    fn an_index_as_long_as_the_stock_hicolor_is_read_to_its_end() {
+        let dirs: String = (0..648).map(|i| format!("d{i},")).collect();
+        let groups: String = (0..648).map(|i| format!("[d{i}]\nSize=16\n")).collect();
+        let text = format!(
+            "[Icon Theme]\nName=Hicolor\nDirectories={dirs}scalable/apps\n\
+             {groups}[scalable/apps]\nSize=128\nType=Scalable\n"
+        );
+        let index = ThemeIndex::parse("hicolor", &text);
+        assert!(index.dirs.iter().any(|dir| &*dir.path == "scalable/apps"));
     }
 
     // Untrusted input: nothing below may panic, and every bound holds.
