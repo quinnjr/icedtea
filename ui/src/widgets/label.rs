@@ -175,6 +175,9 @@ pub struct LabelC {
     universal: Universal,
     /// The width the layout was last built at, so `measure` can reuse it.
     built_width: Option<f32>,
+    /// The font the layout is shaped with: the node's computed one, as of the
+    /// last measure (a node has no computed style until its first).
+    text_style: TextStyle,
     /// M6 drag-and-drop: a `Label` is a source/target when the view opts in.
     dnd: DndState,
 }
@@ -202,10 +205,9 @@ impl LabelC {
         self.spans = spans;
         self.links = links;
 
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         self.layout = TextLayout::build_limited(
             &self.plain,
-            &style,
+            &self.text_style,
             cx.fonts,
             width,
             self.wrap,
@@ -293,10 +295,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
+        let text_style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         let mut this = LabelC {
             layout: TextLayout::build(
                 "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
+                &text_style,
                 cx.fonts,
                 None,
                 WrapMode::None,
@@ -328,6 +331,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::Label),
             built_width: None,
+            text_style,
             dnd: DndState::default(),
         };
         this.rebuild(node, cx, None);
@@ -414,10 +418,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     ) -> Option<(f32, f32)> {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
         if width != self.built_width {
-            let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
             self.layout = TextLayout::build_limited(
                 &self.plain,
-                &style,
+                &self.text_style,
                 cx.fonts,
                 width,
                 self.wrap,
@@ -427,6 +430,28 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             self.built_width = width;
         }
         Some(self.layout.size())
+    }
+
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        let text_style = TextStyle::from_computed(style);
+        if text_style != self.text_style {
+            self.text_style = text_style;
+            self.layout = TextLayout::build_limited(
+                &self.plain,
+                &self.text_style,
+                cx.fonts,
+                self.built_width,
+                self.wrap,
+                self.ellipsize,
+                self.line_limit(),
+            );
+        }
+        Controller::<Msg>::measure(self, available, cx)
     }
 
     fn paint(

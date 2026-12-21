@@ -755,7 +755,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     fn measure(
         &mut self,
         node: &Node,
-        _style: &crate::css::computed::ComputedStyle,
+        style: &crate::css::computed::ComputedStyle,
         known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>,
     ) -> taffy::Size<f32> {
@@ -780,7 +780,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.measure(room, &mut cx),
+            Some(instance) => instance.controller.measure_styled(room, style, &mut cx),
             // No instance owns this node: a recycling view's pooled row, which
             // is a bare `Node` by design. Its text lives on the row-binding
             // side table instead (`widgets::measure_row`).
@@ -4436,6 +4436,62 @@ mod tests {
         )
         .expect("runs");
         assert_eq!(*seen.borrow(), vec![true, false, true, false]);
+    }
+
+    /// A label is shaped with its node's own font: size and weight from CSS,
+    /// its own or inherited, change its box.
+    ///
+    /// Mutation check: have `ControllerMeasure::measure` call `measure`
+    /// instead of `measure_styled`; every label is the same size. Restore.
+    #[test]
+    fn a_label_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, label};
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let row = |class: &str| {
+                    box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [label("the same words").id(class)],
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Vertical,
+                    ["plain", "small", "big", "bold"].map(row),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(
+            "label { font-size: 16px } #small { font-size: 0.5em } \
+             #big { font-size: 32px } #bold { font-weight: bold }",
+        );
+        let probe = app
+            .probe(
+                (600, 400),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let rows = &probe.instances()[0].children;
+        let size = |row: usize| {
+            let node = &rows[row].children[0].node;
+            let b = probe.allocation(node).expect("laid out").border_box;
+            (b.width, b.height)
+        };
+        let (plain, small, big, bold) = (size(0), size(1), size(2), size(3));
+        assert!(
+            small.0 < plain.0 * 0.7 && small.1 < plain.1,
+            "{small:?} {plain:?}"
+        );
+        assert!(
+            big.0 > plain.0 * 1.6 && big.1 > plain.1 * 1.6,
+            "{big:?} {plain:?}"
+        );
+        assert!(bold.0 > plain.0, "{bold:?} {plain:?}");
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,
