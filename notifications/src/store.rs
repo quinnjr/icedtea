@@ -129,6 +129,8 @@ pub struct Store {
     history_max: usize,
     next_id: u32,
     dnd: bool,
+    /// The last `created_at_ms` given out ([`Store::sent_at`]).
+    last_sent_ms: u64,
 }
 
 impl Store {
@@ -139,7 +141,18 @@ impl Store {
             history_max,
             next_id: 1,
             dnd: false,
+            last_sent_ms: 0,
         }
+    }
+
+    /// The `created_at_ms` of a notification sent now: the time, or just past
+    /// the last one given out if the clock has not moved since (or was set
+    /// back). Clients order cards by it and tell a notification sent again
+    /// from one they know by it, so no two may share it, nor a newer one have
+    /// an older time.
+    fn sent_at(&mut self, now_ms: u64) -> u64 {
+        self.last_sent_ms = now_ms.max(self.last_sent_ms.saturating_add(1));
+        self.last_sent_ms
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -195,6 +208,7 @@ impl Store {
         // Relative to an epoch of 0, a deadline is the timeout itself.
         let timeout_ms = compute_expire_at(urgency, expire_timeout, 0);
         let suppressed = self.dnd && urgency != Urgency::Critical;
+        let created_at_ms = self.sent_at(now_ms);
 
         if replaces_id != 0
             && let Some(live) = self.find_mut(replaces_id)
@@ -213,7 +227,7 @@ impl Store {
             existing.category = category;
             existing.resident = resident;
             existing.transient = transient;
-            existing.created_at_ms = now_ms;
+            existing.created_at_ms = created_at_ms;
             existing.suppressed = suppressed;
             let id = existing.id;
             return (id, suppressed, expire_at_ms);
@@ -231,7 +245,7 @@ impl Store {
             category,
             resident,
             transient,
-            created_at_ms: now_ms,
+            created_at_ms,
             expire_at_ms: None,
             suppressed,
         };
@@ -505,6 +519,43 @@ mod tests {
                 now_ms,
             )
             .0
+    }
+
+    /// Mutation check: have `sent_at` return `now_ms`.
+    #[test]
+    fn every_notify_is_newer_than_the_last_whatever_the_clock_does() {
+        let mut store = store();
+        let created = |store: &Store, id| store.find(id).expect("live").n.created_at_ms;
+        let first = push(&mut store, Urgency::Normal, 1_000);
+        let second = push(&mut store, Urgency::Normal, 1_000);
+        // The clock is set back.
+        let third = push(&mut store, Urgency::Normal, 10);
+        assert_eq!(created(&store, first), 1_000);
+        assert_eq!(created(&store, second), 1_001);
+        assert_eq!(created(&store, third), 1_002);
+        // The deadline is still the clock's.
+        assert_eq!(
+            store.find(third).expect("live").n.expire_at_ms,
+            Some(10 + SERVER_DEFAULT_EXPIRE_MS)
+        );
+        // An update in place is as new as any.
+        let id = store
+            .notify(
+                "app".into(),
+                first,
+                IconSource::None,
+                "summary".into(),
+                "body".into(),
+                Vec::new(),
+                Urgency::Normal,
+                None,
+                false,
+                false,
+                -1,
+                1_002,
+            )
+            .0;
+        assert_eq!((id, created(&store, first)), (first, 1_003));
     }
 
     // --- pure functions ---

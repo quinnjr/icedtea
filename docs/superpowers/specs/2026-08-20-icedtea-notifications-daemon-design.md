@@ -315,7 +315,11 @@ impl NotificationService {
 
 `created_at_ms` is when the app last sent the notification, and only a
 `Notify` moves it. DND lifting restarts the countdown but leaves it alone, so
-a client can tell a re-announced notification from one sent again.
+a client can tell a re-announced notification from one sent again. It rises
+with every `Notify`, by a millisecond when the clock has not moved or was set
+back, so it orders notifications and no two share it. `GetActive` keeps the
+order ids were first given out in: a client that wants the newest sorts by
+`created_at_ms`.
 
 `actions: Vec<String>` from the standard `Notify` call is the spec's flat
 `[key1, label1, key2, label2, ...]` encoding; `notify()` pairs it into
