@@ -1,0 +1,21 @@
+[package]
+name = "icedtea-icons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# The freedesktop icon-theme engine: lookup, SVG/PNG rasterisation and GTK's
+# symbolic recolouring. Its own crate so the compositor can draw themed
+# title-bar icons without depending on the whole `icedtea-ui` toolkit.
+
+[dependencies]
+skia-rs-safe = { version = "0.4.0", default-features = false, features = [
+    "std",
+    "codec",
+    "codec-png",
+    "svg",
+] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

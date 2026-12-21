@@ -178,9 +178,9 @@ pub fn render(file: &IconFile, size: u32, scale: u32, palette: &Palette) -> Opti
 #[cfg(test)]
 mod tests {
     use super::{pixel_size, render};
-    use crate::css::value::Rgba;
-    use crate::icons::test_support::roots;
-    use crate::icons::{DirKind, IconFile, IconFormat, MAX_ICON_PX, Palette};
+    use crate::Rgba;
+    use crate::test_support::roots;
+    use crate::{DirKind, IconFile, IconFormat, MAX_ICON_PX, Palette};
     use skia_rs_safe::canvas::Surface;
     use skia_rs_safe::codec::Image;
     use skia_rs_safe::core::Color;

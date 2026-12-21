@@ -196,8 +196,8 @@ pub(crate) fn lookup_uncached(
 #[cfg(test)]
 mod tests {
     use super::{MISSING_ICON, is_safe_icon_name, lookup_uncached};
-    use crate::icons::test_support::{pixmaps, roots};
-    use crate::icons::{DirKind, IconFormat, IconTheme};
+    use crate::test_support::{pixmaps, roots};
+    use crate::{DirKind, IconFormat, IconTheme};
 
     fn mini() -> IconTheme {
         IconTheme::with_name_and_roots("MiniTheme", roots())

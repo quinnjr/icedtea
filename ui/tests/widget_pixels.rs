@@ -1107,8 +1107,8 @@ fn an_image_paints_its_resolved_icon() {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::view::builders::image_named;
     use icedtea_ui::widgets::image::ImageExt;
-    let fixture =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-icon-theme");
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../icons/tests/fixtures/mini-icon-theme");
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(
         (),

@@ -22,7 +22,7 @@ use crate::css::value::{
     ColorCtx, ColorValue, FilterFn, IconRef, Image as CssImage, Keyword, Rgba, Shadow, TransformFn,
     Value,
 };
-use crate::icons::{Builtin, Handle, MAX_ICON_PX, Palette};
+use crate::icons::{Builtin, Handle, MAX_ICON_PX, Palette, PaletteFromStyle};
 use crate::layout::Rect;
 
 use super::PaintCx;

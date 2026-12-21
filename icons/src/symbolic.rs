@@ -25,7 +25,7 @@ use skia_rs_safe::svg::{
 };
 
 use super::theme::{IconFile, Palette};
-use crate::css::value::Rgba;
+use crate::Rgba;
 
 /// The deepest SVG tree this will recolour.
 ///
@@ -182,9 +182,9 @@ pub fn is_symbolic(file: &IconFile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{MAX_SVG_DEPTH, is_symbolic, recolour};
-    use crate::css::value::Rgba;
-    use crate::icons::test_support::roots;
-    use crate::icons::{DirKind, IconFile, IconFormat, Palette};
+    use crate::Rgba;
+    use crate::test_support::roots;
+    use crate::{DirKind, IconFile, IconFormat, Palette};
     use skia_rs_safe::svg::{SvgDom, SvgNode, SvgNodeKind, SvgPaint, parse_svg};
 
     fn rgba(r: u8, g: u8, b: u8) -> Rgba {

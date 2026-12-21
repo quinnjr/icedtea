@@ -433,7 +433,7 @@ impl IconTheme {
     /// `-gtk-recolor(url(...))` names a file, not an icon: there is no theme
     /// to search, but the same caches, the same recolouring and the same
     /// bounds apply.
-    pub(crate) fn render_path(
+    pub fn render_path(
         &mut self,
         path: PathBuf,
         size: u32,
@@ -899,7 +899,7 @@ impl ThemeIndex {
 /// A struct rather than direct `std::env::var` calls so the resolution rules
 /// are testable without mutating process-global state — `std::env::set_var`
 /// is `unsafe` in edition 2024 and racy across the test harness's threads.
-/// Same shape [`crate::app::ThemeEnv`] uses for the same reason.
+/// Same shape the toolkit's `ThemeEnv` uses for the same reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconEnv {
     /// `$XDG_DATA_HOME`.
@@ -1046,9 +1046,7 @@ pub struct IconFile {
     pub kind: DirKind,
 }
 
-use crate::css::computed::ComputedStyle;
-use crate::css::registry::Prop;
-use crate::css::value::{ColorCtx, ColorTable, ColorValue, Rgba, Value};
+use crate::Rgba;
 
 /// The vendored Adwaita `@success_color` (`themes/adwaita-light.css:1920`).
 const DEFAULT_SUCCESS: Rgba = Rgba {
@@ -1102,54 +1100,13 @@ impl Palette {
         }
     }
 
-    /// `foreground` = the painting node's computed `color`; the other three
-    /// come from `-gtk-icon-palette` on that node, falling back to the
-    /// theme's `@success_color`/`@warning_color`/`@error_color`.
-    ///
-    /// `-gtk-icon-palette`'s entries may still carry `@name`s and
-    /// `currentColor` here: `computed`'s resolution of the whole value fails
-    /// as a unit if *any* entry's `@name` is unknown (`computed.rs:901-907`),
-    /// so a sheet with two of the three colours defined leaves the property
-    /// unresolved. Resolving per entry here is what makes the two that *are*
-    /// defined still count.
-    ///
-    /// A slot name GTK does not know (anything but `success`, `warning`,
-    /// `error`) is ignored: the property is a list of overrides, not a
-    /// replacement.
-    #[must_use]
-    pub fn from_style(style: &ComputedStyle, colors: &ColorTable) -> Palette {
-        let foreground = style.color();
-        let mut palette = Palette::for_color(foreground);
-        let Value::IconPalette(entries) = style.raw(Prop::GtkIconPalette) else {
-            return palette;
-        };
-        let ctx = ColorCtx {
-            table: colors,
-            current: foreground,
-            depth: 0,
-        };
-        for (name, value) in entries.iter() {
-            let Some(resolved) = ColorValue::resolve(value, &ctx) else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("success") {
-                palette.success = resolved;
-            } else if name.eq_ignore_ascii_case("warning") {
-                palette.warning = resolved;
-            } else if name.eq_ignore_ascii_case("error") {
-                palette.error = resolved;
-            }
-        }
-        palette
-    }
-
     /// The four slots packed as `0xAARRGGBB`, for use as a cache key.
     ///
     /// `Palette` holds `f32`s and so is neither `Eq` nor `Hash`; the packed
     /// form is exactly what a rasterisation depends on, since that is what
     /// reaches the SVG's `fill`.
     #[must_use]
-    pub(crate) fn key(self) -> [u32; 4] {
+    pub fn key(self) -> [u32; 4] {
         [
             self.foreground.to_color32().0,
             self.success.to_color32().0,
@@ -1469,7 +1426,7 @@ Size=16
     }
 
     use super::{HICOLOR, IconTheme};
-    use crate::icons::test_support::{pixmaps, roots};
+    use crate::test_support::{pixmaps, roots};
 
     // The spec's chain: the base theme, then everything it Inherits
     // transitively, then hicolor -- which is appended implicitly because a
@@ -1817,93 +1774,6 @@ Size=16
         assert_eq!(theme.lookup_cache_len(), 0);
     }
 
-    use super::Palette;
-    use crate::css::cascade::CompiledSheet;
-    use crate::css::computed::{ComputedStyle, ResolveEnv};
-    use crate::css::node::Node;
-    use crate::css::select::MatchCx;
-    use crate::css::value::Rgba;
-
-    fn palette_for(css: &str) -> Palette {
-        let sheet = CompiledSheet::compile(css);
-        let node = Node::new("image");
-        let env = ResolveEnv::default();
-        let mut cx = MatchCx::new();
-        let style = ComputedStyle::resolve_chain(&sheet, &node, &env, &mut cx);
-        Palette::from_style(&style, &sheet.colors)
-    }
-
-    fn hex(color: Rgba) -> u32 {
-        color.to_color32().0
-    }
-
-    // The foreground slot is the node's own `color`, which is what GTK
-    // passes as `colors[0]` to `snapshot_symbolic`.
-    // Mutation check: read `Prop::BackgroundColor` instead of `color()` and
-    // the first assertion fails.
-    #[test]
-    fn the_foreground_slot_is_the_nodes_color() {
-        let palette = palette_for("image { color: #3584e4 }");
-        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
-    }
-
-    // With no `@define-color`s in the sheet, the registry's initial
-    // `-gtk-icon-palette` (`success @success_color, ...`) cannot resolve, so
-    // the slots take the vendored Adwaita values.
-    // Mutation check: return `Rgba::TRANSPARENT` for an unresolvable slot and
-    // every symbolic status icon paints as nothing.
-    #[test]
-    fn unresolvable_slots_take_the_vendored_adwaita_defaults() {
-        let palette = palette_for("image { color: #000000 }");
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.warning), 0xFFF5_7900);
-        assert_eq!(hex(palette.error), 0xFFCC_0000);
-    }
-
-    // With them, the sheet's own colours win -- which is how a theme
-    // restyles every status icon at once.
-    // Mutation check: ignore the ColorTable and the assertions see the
-    // defaults instead.
-    #[test]
-    fn defined_colors_feed_the_three_status_slots() {
-        let palette = palette_for(
-            "@define-color success_color #26a269; \
-             @define-color warning_color #cd9309; \
-             @define-color error_color #e01b24; \
-             image { color: #000000 }",
-        );
-        assert_eq!(hex(palette.success), 0xFF26_A269);
-        assert_eq!(hex(palette.warning), 0xFFCD_9309);
-        assert_eq!(hex(palette.error), 0xFFE0_1B24);
-    }
-
-    // An explicit `-gtk-icon-palette` overrides slot by slot and leaves the
-    // rest alone; `currentColor` in it means the node's own colour.
-    // Mutation check: replace the whole palette from the declaration instead
-    // of overriding named slots and `success` comes back transparent.
-    #[test]
-    fn gtk_icon_palette_overrides_named_slots_only() {
-        let palette = palette_for(
-            "image { color: #3584e4; -gtk-icon-palette: warning #ff0000, error currentColor }",
-        );
-        assert_eq!(hex(palette.warning), 0xFFFF_0000);
-        assert_eq!(hex(palette.error), 0xFF35_84E4);
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
-    }
-
-    // A slot name GTK does not know is ignored, not fatal.
-    // Mutation check: panic or clear the palette on an unknown name and this
-    // fails.
-    #[test]
-    fn an_unknown_palette_slot_is_ignored() {
-        let palette = palette_for("image { color: #000000; -gtk-icon-palette: bogus #ff0000 }");
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.foreground), 0xFF00_0000);
-    }
-
-    // The cache key is the four slots, packed -- `Palette` holds `f32`s and
-    // so is not `Hash`/`Eq`.
     // Mutation check: key on the foreground alone and the last assertion
     // fails, so a palette change would serve a stale rasterisation.
     #[test]

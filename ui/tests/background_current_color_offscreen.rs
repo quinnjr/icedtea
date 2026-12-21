@@ -26,7 +26,8 @@ use skia_rs_safe::core::Color;
 use std::path::PathBuf;
 
 fn fixture_roots() -> Vec<PathBuf> {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-icon-theme");
+    let base =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../icons/tests/fixtures/mini-icon-theme");
     vec![base.join("root-a"), base.join("root-b")]
 }
 

@@ -1446,6 +1446,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "icedtea-icons"
+version = "0.1.0"
+dependencies = [
+ "skia-rs-safe",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "icedtea-notifications"
 version = "0.1.0"
 dependencies = [
@@ -1586,6 +1595,7 @@ dependencies = [
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "precomputed-hash",
  "rustix 1.1.6",
  "selectors",

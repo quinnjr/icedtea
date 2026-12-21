@@ -1,353 +1,172 @@
-//! Icon theming: freedesktop icon-theme lookup, SVG/PNG rasterisation,
-//! GTK's symbolic recolouring, and the `gtkcssimagebuiltin` shapes.
+//! Icon theming for the toolkit.
 //!
-//! Three layers, bottom up:
-//!
-//! 1. [`theme::IconTheme`] resolves `(name, size, scale, symbolic)` to a file
-//!    on disk, following the freedesktop Icon Theme Specification's
-//!    `FindIcon` exactly — including its "closest size *within this theme*
-//!    before the next theme in the chain" rule, which is the part
-//!    implementations usually get wrong.
-//! 2. [`render::render`] rasterises one such file at a requested pixel size,
-//!    recolouring it first when it is symbolic.
-//! 3. `crate::paint::icon::paint_icon` reads the `-gtk-icon-*` properties off
-//!    a computed style and draws the result into an allocation.
-//!
-//! Cursor themes are deliberately absent: icedtea supports
-//! `wp_cursor_shape_v1`, so the `cursor` property maps to a protocol shape
-//! name and no client-side cursor theme is ever loaded.
-//!
-//! [`builtin::Builtin`] predates the rest of this module (P5 needed its
-//! shapes for `CheckButton`/`SpinButton` before P7 landed); P7 has since
-//! filled in its real geometry.
+//! The engine (freedesktop lookup, SVG/PNG rasterisation, symbolic
+//! recolouring) is the `icedtea-icons` crate, re-exported here whole so
+//! `icedtea_ui::icons::*` paths keep working. Two pieces are the toolkit's
+//! own: [`builtin`], GTK's code-drawn check/radio/expander shapes, and
+//! [`PaletteFromStyle`], which reads an icon's palette off a computed CSS
+//! style.
 
 pub mod builtin;
-pub mod lookup;
-pub mod render;
-pub mod symbolic;
-pub mod theme;
 
-use std::rc::Rc;
-
-// This line grows as items land; see the re-export table in Task 1's
-// idempotence note. `Builtin` was already re-exported here by P5.
 pub use builtin::Builtin;
-pub use theme::{
-    DirKind, IconEnv, IconFile, IconTheme, Palette, SubDir, ThemeIndex,
-    theme_name_from_settings_ini,
-};
+pub use icedtea_icons::*;
 
-/// A rasterised icon, shared by every node that asked for it.
-///
-/// This is exactly what [`theme::IconTheme::render`] returns and what a
-/// widget controller holds on to between frames.
-pub type Handle = Rc<skia_rs_safe::codec::Image>;
+use crate::css::computed::ComputedStyle;
+use crate::css::registry::Prop;
+use crate::css::value::{ColorCtx, ColorTable, ColorValue, Value};
 
-/// The largest icon this crate will ever rasterise, in device pixels.
-///
-/// A CSS `-gtk-icon-size: 100000px` is a legal declaration and an
-/// `index.theme` may claim `MaxSize=4294967295`; neither may turn into a
-/// multi-gigabyte allocation.
-pub const MAX_ICON_PX: u32 = 4096;
-
-/// A conservative bound on an SVG *text*'s element nesting and count,
-/// computed without parsing it.
-///
-/// `parse_svg` recurses over the document, so a deeply nested file overflows
-/// the stack *inside the parser* — a tree-walking budget applied to the
-/// result never gets to run. This scan is therefore the guard that matters,
-/// and it is deliberately crude: `<` may not appear unescaped in element
-/// content or in an attribute value, so counting angle brackets is a sound
-/// over-approximation of the nesting the parser is about to recurse into.
-/// Over-approximating costs at worst an `image-missing`, which is what an
-/// unrenderable icon draws anyway.
-fn text_within_budget(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut elements = 0usize;
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'<' {
-            continue;
-        }
-        match bytes.get(index + 1) {
-            Some(b'/') => depth = depth.saturating_sub(1),
-            // Comments, CDATA sections, doctypes and processing instructions
-            // open no element and nest nothing.
-            Some(b'!' | b'?') | None => {}
-            Some(_) => {
-                elements += 1;
-                if elements > symbolic::MAX_SVG_NODES {
-                    return false;
-                }
-                // `<g/>` opens and closes in one go; `<g>` does not.
-                let end = bytes[index..].iter().position(|b| *b == b'>');
-                let self_closing = end.is_some_and(|offset| bytes[index + offset - 1] == b'/');
-                if !self_closing {
-                    depth += 1;
-                    if depth > symbolic::MAX_SVG_DEPTH {
-                        return false;
-                    }
-                }
+/// [`Palette`] from a computed style: the toolkit's half of the palette,
+/// kept here because it reads CSS, which the icon engine knows nothing of.
+pub trait PaletteFromStyle {
+    /// `foreground` = the painting node's computed `color`; the other three
+    /// come from `-gtk-icon-palette` on that node, falling back to the
+    /// theme's `@success_color`/`@warning_color`/`@error_color`.
+    ///
+    /// `-gtk-icon-palette`'s entries may still carry `@name`s and
+    /// `currentColor` here: `computed`'s resolution of the whole value fails
+    /// as a unit if *any* entry's `@name` is unknown (`computed.rs:901-907`),
+    /// so a sheet with two of the three colours defined leaves the property
+    /// unresolved. Resolving per entry here is what makes the two that *are*
+    /// defined still count.
+    ///
+    /// A slot name GTK does not know (anything but `success`, `warning`,
+    /// `error`) is ignored: the property is a list of overrides, not a
+    /// replacement.
+    fn from_style(style: &ComputedStyle, colors: &ColorTable) -> Palette {
+        let foreground = style.color();
+        let mut palette = Palette::for_color(foreground);
+        let Value::IconPalette(entries) = style.raw(Prop::GtkIconPalette) else {
+            return palette;
+        };
+        let ctx = ColorCtx {
+            table: colors,
+            current: foreground,
+            depth: 0,
+        };
+        for (name, value) in entries.iter() {
+            let Some(resolved) = ColorValue::resolve(value, &ctx) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("success") {
+                palette.success = resolved;
+            } else if name.eq_ignore_ascii_case("warning") {
+                palette.warning = resolved;
+            } else if name.eq_ignore_ascii_case("error") {
+                palette.error = resolved;
             }
         }
-    }
-    true
-}
-
-/// `parse_svg`, with the failure logged once per path.
-///
-/// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
-/// is refused here rather than downstream, because both the *parser* and the
-/// *renderer* recurse over the tree — recoloured or not, symbolic or not.
-/// Refusing at the parse makes it a miss, so the caller falls through to
-/// `image-missing` exactly as it does for a corrupt PNG.
-pub(crate) fn svg_parse_logged(
-    path: &std::path::Path,
-    text: &str,
-) -> Option<skia_rs_safe::svg::SvgDom> {
-    if !text_within_budget(text) {
-        render::log_once(path, "icon SVG exceeds the depth or node budget");
-        return None;
-    }
-    match skia_rs_safe::svg::parse_svg(text) {
-        Ok(dom) => {
-            // The text scan bounds what the parser recursed into; this bounds
-            // what it actually produced, which is what the renderer walks.
-            if symbolic::measure(&dom.root).is_none() {
-                render::log_once(path, "icon SVG exceeds the depth or node budget");
-                return None;
-            }
-            Some(dom)
-        }
-        Err(_) => {
-            render::log_once(path, "icon SVG could not be parsed");
-            None
-        }
+        palette
     }
 }
 
-/// GTK 4's `GtkIconSize`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IconSize {
-    /// Whatever size the context asks for.
-    Inherit,
-    /// 16 px, GTK's default menu/button icon size.
-    Normal,
-    /// 32 px.
-    Large,
-}
-
-impl IconSize {
-    /// The pixel size this asks for, given the size inherited from context.
-    #[must_use]
-    pub const fn pixels(self, inherited: u32) -> u32 {
-        match self {
-            IconSize::Inherit => inherited,
-            IconSize::Normal => 16,
-            IconSize::Large => 32,
-        }
-    }
-}
-
-/// The three file formats the icon-theme spec's search knows about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IconFormat {
-    /// Scalable vector, the only format symbolic icons come in.
-    Svg,
-    /// Raster.
-    Png,
-    /// Looked up for spec fidelity, never decoded: `skia-rs-codec` has no
-    /// XPM decoder, so [`render::render`] returns `None` for it and the
-    /// caller falls through to `image-missing`.
-    Xpm,
-}
-
-impl IconFormat {
-    /// The format an extension names, ASCII-case-insensitively.
-    #[must_use]
-    pub fn from_extension(ext: &str) -> Option<IconFormat> {
-        if ext.eq_ignore_ascii_case("png") {
-            Some(IconFormat::Png)
-        } else if ext.eq_ignore_ascii_case("svg") {
-            Some(IconFormat::Svg)
-        } else if ext.eq_ignore_ascii_case("xpm") {
-            Some(IconFormat::Xpm)
-        } else {
-            None
-        }
-    }
-
-    /// The lower-case extension for this format.
-    #[must_use]
-    pub const fn extension(self) -> &'static str {
-        match self {
-            IconFormat::Svg => "svg",
-            IconFormat::Png => "png",
-            IconFormat::Xpm => "xpm",
-        }
-    }
-}
-
-/// The extensions the spec searches, in its own order.
-pub(crate) const SEARCH_EXTENSIONS: [IconFormat; 3] =
-    [IconFormat::Png, IconFormat::Svg, IconFormat::Xpm];
+impl PaletteFromStyle for Palette {}
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! Paths into `ui/tests/fixtures/mini-icon-theme/`.
-    //!
-    //! Every icon test in this crate is hermetic: it reads this fixture and
-    //! never `$XDG_DATA_DIRS`, `/usr/share/icons` or the user's home. The one
-    //! exception is the Adwaita probe in `ui/tests/icon_theme.rs`, which is
-    //! skipped when the theme is not installed.
+    //! Paths into the icon engine's `icons/tests/fixtures/mini-icon-theme/`,
+    //! shared with this crate's icon tests so both read one hermetic theme.
 
     use std::path::PathBuf;
 
-    /// The fixture root, resolved from the crate manifest rather than the
-    /// process's working directory (which `cargo test` does not pin).
+    /// The fixture root, resolved from this crate's manifest.
     pub(crate) fn fixture_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-icon-theme")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../icons/tests/fixtures/mini-icon-theme")
     }
 
     /// The two themed roots, in search order.
     pub(crate) fn roots() -> Vec<PathBuf> {
         vec![fixture_dir().join("root-a"), fixture_dir().join("root-b")]
     }
-
-    /// The flat, non-themed last resort.
-    pub(crate) fn pixmaps() -> Vec<PathBuf> {
-        vec![fixture_dir().join("pixmaps")]
-    }
 }
 
 #[cfg(test)]
-mod mod_tests {
-    use super::{IconFormat, IconSize};
+mod palette_tests {
+    use super::{Palette, PaletteFromStyle};
+    use crate::css::cascade::CompiledSheet;
+    use crate::css::computed::{ComputedStyle, ResolveEnv};
+    use crate::css::node::Node;
+    use crate::css::select::MatchCx;
+    use crate::css::value::Rgba;
 
-    // GTK4's `GtkIconSize`: `Inherit` defers to the caller's size, `Normal`
-    // is 16 and `Large` is 32.
-    // Mutation check: return `inherited` from the `Large` arm and the third
-    // assertion fails.
-    #[test]
-    fn icon_sizes_are_gtk_fours_sixteen_and_thirty_two() {
-        assert_eq!(IconSize::Inherit.pixels(24), 24);
-        assert_eq!(IconSize::Normal.pixels(24), 16);
-        assert_eq!(IconSize::Large.pixels(24), 32);
+    fn palette_for(css: &str) -> Palette {
+        let sheet = CompiledSheet::compile(css);
+        let node = Node::new("image");
+        let env = ResolveEnv::default();
+        let mut cx = MatchCx::new();
+        let style = ComputedStyle::resolve_chain(&sheet, &node, &env, &mut cx);
+        Palette::from_style(&style, &sheet.colors)
     }
 
-    // The spec searches `png`, `svg`, `xpm`, in that order and no other.
-    // Mutation check: make `from_extension` case-sensitive and the
-    // `"SVG"` assertion fails.
-    #[test]
-    fn only_the_three_spec_extensions_are_icon_formats() {
-        assert_eq!(IconFormat::from_extension("png"), Some(IconFormat::Png));
-        assert_eq!(IconFormat::from_extension("svg"), Some(IconFormat::Svg));
-        assert_eq!(IconFormat::from_extension("SVG"), Some(IconFormat::Svg));
-        assert_eq!(IconFormat::from_extension("xpm"), Some(IconFormat::Xpm));
-        assert_eq!(IconFormat::from_extension("jpeg"), None);
-        assert_eq!(IconFormat::from_extension(""), None);
-        assert_eq!(IconFormat::Png.extension(), "png");
+    fn hex(color: Rgba) -> u32 {
+        color.to_color32().0
     }
 
-    // The fixture is checked in, not generated at test time: a test that
-    // builds its own PNGs proves the builder, not the lookup. This asserts
-    // the shape every later task's tests assume.
-    // Mutation check: delete `root-b/MiniTheme/16x16/actions/only-in-root-b.png`
-    // and this fails -- which is exactly the file that proves an icon is
-    // searched across every root, not only the one holding index.theme.
+    // The foreground slot is the node's own `color`, which is what GTK
+    // passes as `colors[0]` to `snapshot_symbolic`.
+    // Mutation check: read `Prop::BackgroundColor` instead of `color()` and
+    // the first assertion fails.
     #[test]
-    fn the_mini_icon_theme_fixture_is_complete() {
-        use super::test_support::{fixture_dir, pixmaps, roots};
+    fn the_foreground_slot_is_the_nodes_color() {
+        let palette = palette_for("image { color: #3584e4 }");
+        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
+    }
 
-        let root_a = &roots()[0];
-        for relative in [
-            "MiniTheme/index.theme",
-            "MiniTheme/16x16/actions/document-open.png",
-            "MiniTheme/16x16/actions/dual.png",
-            "MiniTheme/16x16/actions/broken.png",
-            "MiniTheme/scalable/actions/document-open.svg",
-            "MiniTheme/symbolic/actions/document-open-symbolic.svg",
-            "MiniParent/index.theme",
-            "MiniParent/24x24/actions/parent-only.png",
-            "MiniParent/24x24/actions/dual.png",
-            "MiniLoopA/index.theme",
-            "MiniLoopB/index.theme",
-            "hicolor/index.theme",
-            "hicolor/48x48/actions/image-missing.png",
-        ] {
-            let path = root_a.join(relative);
-            assert!(path.is_file(), "missing fixture file {}", path.display());
-        }
-        assert!(
-            roots()[1]
-                .join("MiniTheme/16x16/actions/only-in-root-b.png")
-                .is_file()
+    // With no `@define-color`s in the sheet, the registry's initial
+    // `-gtk-icon-palette` (`success @success_color, ...`) cannot resolve, so
+    // the slots take the vendored Adwaita values.
+    // Mutation check: return `Rgba::TRANSPARENT` for an unresolvable slot and
+    // every symbolic status icon paints as nothing.
+    #[test]
+    fn unresolvable_slots_take_the_vendored_adwaita_defaults() {
+        let palette = palette_for("image { color: #000000 }");
+        assert_eq!(hex(palette.success), 0xFF33_D17A);
+        assert_eq!(hex(palette.warning), 0xFFF5_7900);
+        assert_eq!(hex(palette.error), 0xFFCC_0000);
+    }
+
+    // With them, the sheet's own colours win -- which is how a theme
+    // restyles every status icon at once.
+    // Mutation check: ignore the ColorTable and the assertions see the
+    // defaults instead.
+    #[test]
+    fn defined_colors_feed_the_three_status_slots() {
+        let palette = palette_for(
+            "@define-color success_color #26a269; \
+             @define-color warning_color #cd9309; \
+             @define-color error_color #e01b24; \
+             image { color: #000000 }",
         );
-        assert!(pixmaps()[0].join("flat-only.png").is_file());
-        assert!(!fixture_dir().join("root-a/MiniTheme/cursors").exists());
+        assert_eq!(hex(palette.success), 0xFF26_A269);
+        assert_eq!(hex(palette.warning), 0xFFCD_9309);
+        assert_eq!(hex(palette.error), 0xFFE0_1B24);
     }
 
-    // Every parsed document is measured, not only the symbolic ones: the
-    // renderer recurses over the tree whichever kind it is, so an
-    // over-budget document must never leave the parse at all.
-    // Mutation check: drop the `measure` call from `svg_parse_logged` and the
-    // deep document parses -- and is then handed to a recursive renderer.
+    // An explicit `-gtk-icon-palette` overrides slot by slot and leaves the
+    // rest alone; `currentColor` in it means the node's own colour.
+    // Mutation check: replace the whole palette from the declaration instead
+    // of overriding named slots and `success` comes back transparent.
     #[test]
-    fn an_over_budget_svg_is_refused_at_the_parse() {
-        use super::symbolic::MAX_SVG_DEPTH;
-
-        let depth = MAX_SVG_DEPTH * 4;
-        let mut text = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
-        for _ in 0..depth {
-            text.push_str("<g>");
-        }
-        text.push_str("<rect width=\"1\" height=\"1\"/>");
-        for _ in 0..depth {
-            text.push_str("</g>");
-        }
-        text.push_str("</svg>");
-
-        let path = std::path::Path::new("/t/deep.svg");
-        assert!(
-            super::svg_parse_logged(path, &text).is_none(),
-            "a {depth}-deep document survived the budget"
+    fn gtk_icon_palette_overrides_named_slots_only() {
+        let palette = palette_for(
+            "image { color: #3584e4; -gtk-icon-palette: warning #ff0000, error currentColor }",
         );
-        // A shallow one still parses, so the budget is not simply refusing
-        // everything.
-        assert!(
-            super::svg_parse_logged(
-                path,
-                "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"
-            )
-            .is_some()
-        );
+        assert_eq!(hex(palette.warning), 0xFFFF_0000);
+        assert_eq!(hex(palette.error), 0xFF35_84E4);
+        assert_eq!(hex(palette.success), 0xFF33_D17A);
+        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
     }
 
-    // The PNGs must really decode, and `broken.png` must really not: two
-    // later tasks hang their fallback behaviour off that file.
-    // Mutation check: replace `broken.png` with a valid PNG and the last
-    // assertion fails.
+    // A slot name GTK does not know is ignored, not fatal.
+    // Mutation check: panic or clear the palette on an unknown name and this
+    // fails.
     #[test]
-    fn the_fixture_pngs_decode_and_the_broken_one_does_not() {
-        use super::test_support::roots;
-
-        let root_a = &roots()[0];
-        let good = std::fs::read(root_a.join("MiniTheme/16x16/actions/document-open.png"))
-            .expect("fixture readable");
-        let image = skia_rs_safe::codec::decode_image(&good).expect("fixture PNG decodes");
-        assert_eq!(image.width(), 16);
-        assert_eq!(image.height(), 16);
-
-        let missing = std::fs::read(root_a.join("hicolor/48x48/actions/image-missing.png"))
-            .expect("fixture readable");
-        let image = skia_rs_safe::codec::decode_image(&missing).expect("fixture PNG decodes");
-        assert_eq!(image.width(), 48);
-
-        let broken =
-            std::fs::read(root_a.join("MiniTheme/16x16/actions/broken.png")).expect("readable");
-        assert!(
-            skia_rs_safe::codec::decode_image(&broken).is_err(),
-            "broken.png decoded, so the decode-failure fallback has nothing to prove"
-        );
+    fn an_unknown_palette_slot_is_ignored() {
+        let palette = palette_for("image { color: #000000; -gtk-icon-palette: bogus #ff0000 }");
+        assert_eq!(hex(palette.success), 0xFF33_D17A);
+        assert_eq!(hex(palette.foreground), 0xFF00_0000);
     }
+
+    // The cache key is the four slots, packed -- `Palette` holds `f32`s and
+    // so is not `Hash`/`Eq`.
 }
