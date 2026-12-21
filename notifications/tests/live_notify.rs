@@ -595,6 +595,51 @@ fn full_notify_lifecycle_over_the_real_bus() {
     );
     let gone: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetNotification", &(one,));
     assert!(gone.is_empty(), "a dismissed card is no longer active");
+
+    // --- HoldExpiry: a client's hold stops the clock, releasing it starts
+    // it afresh, and leaving the bus releases it. The app that sent the
+    // notification may not hold it. ---
+    let hold = |by: &zbus::blocking::Connection, id: u32, on: bool| {
+        by.call_method(
+            Some(NOTIF_BUS_NAME),
+            NOTIF_PATH,
+            Some(ICEDTEA_IFACE),
+            "HoldExpiry",
+            &(id, on),
+        )
+    };
+    let shell = zbus::blocking::Connection::session().expect("session bus");
+    let released = notify(&conn, "app-held", 0, vec![], 1, 600);
+    let orphaned = notify(&conn, "app-held", 0, vec![], 1, 600);
+    hold(&shell, released, true).expect("held");
+    hold(&shell, orphaned, true).expect("held");
+    assert_eq!(
+        wait_for_closed(&closed_rx, released, Duration::from_millis(1200)),
+        None,
+        "held past its deadline"
+    );
+    hold(&shell, released, false).expect("released");
+    assert_eq!(
+        wait_for_closed(&closed_rx, released, SIGNAL_TIMEOUT),
+        Some(1),
+        "released, it expires"
+    );
+    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
+    assert!(active.iter().any(|n| n.id == orphaned), "still held");
+    // Mutation check: drop `watch_holders` and it is kept for good.
+    shell.close().expect("leaves the bus");
+    assert_eq!(
+        wait_for_closed(&closed_rx, orphaned, SIGNAL_TIMEOUT),
+        Some(1),
+        "a holder that left the bus holds nothing"
+    );
+    let own = notify(&conn, "app-held", 0, vec![], 1, 300);
+    assert!(hold(&conn, own, true).is_err(), "not its own");
+    assert_eq!(
+        wait_for_closed(&closed_rx, own, SIGNAL_TIMEOUT),
+        Some(1),
+        "and it expires"
+    );
 }
 
 /// Call `SetDoNotDisturb(on)` and block until it returns.

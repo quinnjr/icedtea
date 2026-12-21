@@ -100,6 +100,18 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    cards from under their own popups), `0` = never expire, `>0` = that many ms. **Critical urgency
    notifications ignore all three and never auto-expire** (the universal
    convention — they wait for the user or an explicit `CloseNotification`).
+
+   A popup UI can **hold** a notification's expiry (`HoldExpiry(id, true)`)
+   while its card has not been on screen yet or has the pointer on it, and
+   let it go again (`HoldExpiry(id, false)`). A held notification has no
+   deadline; when its last hold goes, its timeout starts afresh. A hold only
+   stops the clock: every way of closing a notification still works, and a
+   replace-in-place keeps the holds. Holds belong to the caller's unique bus
+   name and end when that name leaves the bus, so a crashed shell keeps
+   nothing alive. The connection that sent a notification may not hold it
+   (`AccessDenied`): how long it lives is `expire_timeout`'s to say. (An app
+   that opens a second connection to get around this gains only what
+   `expire_timeout = 0` already gives it.)
 6. **Bus-name conflict is fatal, loud, and unreplaced** — same posture as
    `icedtea-clipboard` (`service::spawn`'s doc: "another daemon running" is
    fatal). `request_name` is called with default (non-replacing) zbus
@@ -289,13 +301,21 @@ impl NotificationService {
 #[interface(name = "org.icedtea.Notifications")]
 impl NotificationService {
     fn get_active(&self) -> Vec<Notification> { .. }
+    fn get_notification(&self, id: u32) -> Vec<Notification> { .. } // zero or one
+    fn get_suppressed(&self) -> Vec<(u32, u64)> { .. } // hidden by DND: (id, created_at_ms)
     fn get_history(&self) -> Vec<Notification> { .. }
+    fn dismiss(&self, id: u32) { .. } // Dismissed, where CloseNotification says ClosedByRequest
+    async fn hold_expiry(&self, id: u32, hold: bool, ..) -> fdo::Result<()> { .. }
     fn dismiss_all(&self) { .. } // closes every active entry, Dismissed
     fn invoke_action(&self, id: u32, key: String) { .. } // emits ActionInvoked
     fn set_do_not_disturb(&self, on: bool) { .. }
     fn get_do_not_disturb(&self) -> bool { .. }
 }
 ```
+
+`created_at_ms` is when the app last sent the notification, and only a
+`Notify` moves it. DND lifting restarts the countdown but leaves it alone, so
+a client can tell a re-announced notification from one sent again.
 
 `actions: Vec<String>` from the standard `Notify` call is the spec's flat
 `[key1, label1, key2, label2, ...]` encoding; `notify()` pairs it into

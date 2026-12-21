@@ -3,6 +3,8 @@
 //! expiry-deadline rules the D-Bus layer (`service.rs`, `expiry.rs`) drives.
 //! No I/O — mirrors `clipboard/src/history.rs`'s split.
 
+use std::collections::BTreeSet;
+
 use icedtea_contract::{CloseReason, IconSource, Notification, NotificationAction, Urgency};
 
 /// Bound on the closed-history ring — oldest entries evicted first once full.
@@ -80,10 +82,49 @@ pub fn parse_urgency(byte: Option<u8>) -> Urgency {
     }
 }
 
+/// A live notification and what the store needs to expire it.
+struct Live {
+    n: Notification,
+    /// How long it lives once shown: `expire_timeout`, resolved. `None`
+    /// never expires.
+    timeout_ms: Option<u64>,
+    /// The bus name of whoever last notified it, which may not hold it.
+    sender: Option<String>,
+    /// The bus names holding its expiry ([`Store::hold`]).
+    holders: BTreeSet<String>,
+}
+
+impl Live {
+    /// Start its countdown afresh from `now_ms`, unless it is held, and then
+    /// it has no deadline until the last hold goes.
+    fn arm(&mut self, now_ms: u64) -> Option<u64> {
+        self.n.expire_at_ms = self
+            .timeout_ms
+            .filter(|_| self.holders.is_empty())
+            .map(|timeout| now_ms.saturating_add(timeout));
+        self.n.expire_at_ms
+    }
+}
+
+/// What a hold or a release changed, for the service to pass on to the
+/// expiry worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldChange {
+    /// The notification is now held: cancel its expiry tick.
+    Held,
+    /// Its last hold went: arm this deadline (`None` when it never expires,
+    /// or is hidden by DND and starts counting when that lifts).
+    Released(Option<u64>),
+    /// Nothing to do: not live, or held (or not) already.
+    Unchanged,
+    /// The notification's own sender may not hold it.
+    Refused,
+}
+
 /// Live notifications (insertion order) plus a bounded closed-history ring,
 /// and the session's do-not-disturb toggle.
 pub struct Store {
-    items: Vec<Notification>,
+    items: Vec<Live>,
     closed_history: std::collections::VecDeque<Notification>,
     history_max: usize,
     next_id: u32,
@@ -114,7 +155,7 @@ impl Store {
             // that collided with a closed-history entry would let two
             // distinct notifications share an id in the same session.
             if id != 0
-                && !self.items.iter().any(|n| n.id == id)
+                && !self.items.iter().any(|live| live.n.id == id)
                 && !self.closed_history.iter().any(|n| n.id == id)
             {
                 return id;
@@ -151,12 +192,18 @@ impl Store {
         expire_timeout: i32,
         now_ms: u64,
     ) -> (u32, bool, Option<u64>) {
-        let expire_at_ms = compute_expire_at(urgency, expire_timeout, now_ms);
+        // Relative to an epoch of 0, a deadline is the timeout itself.
+        let timeout_ms = compute_expire_at(urgency, expire_timeout, 0);
         let suppressed = self.dnd && urgency != Urgency::Critical;
 
         if replaces_id != 0
-            && let Some(existing) = self.items.iter_mut().find(|n| n.id == replaces_id)
+            && let Some(live) = self.find_mut(replaces_id)
         {
+            // Holds stay: they are about the card under this id (the pointer
+            // is still on it), whatever it now says.
+            live.timeout_ms = timeout_ms;
+            let expire_at_ms = live.arm(now_ms);
+            let existing = &mut live.n;
             existing.app_name = app_name;
             existing.icon = icon;
             existing.summary = summary;
@@ -167,7 +214,6 @@ impl Store {
             existing.resident = resident;
             existing.transient = transient;
             existing.created_at_ms = now_ms;
-            existing.expire_at_ms = expire_at_ms;
             existing.suppressed = suppressed;
             let id = existing.id;
             return (id, suppressed, expire_at_ms);
@@ -186,26 +232,106 @@ impl Store {
             resident,
             transient,
             created_at_ms: now_ms,
-            expire_at_ms,
+            expire_at_ms: None,
             suppressed,
         };
-        self.items.push(notification);
+        let mut live = Live {
+            n: notification,
+            timeout_ms,
+            sender: None,
+            holders: BTreeSet::new(),
+        };
+        let expire_at_ms = live.arm(now_ms);
+        self.items.push(live);
         (id, suppressed, expire_at_ms)
+    }
+
+    fn find(&self, id: u32) -> Option<&Live> {
+        self.items.iter().find(|live| live.n.id == id)
+    }
+
+    fn find_mut(&mut self, id: u32) -> Option<&mut Live> {
+        self.items.iter_mut().find(|live| live.n.id == id)
+    }
+
+    /// Record who sent (or last replaced) `id`: the one bus name that may
+    /// not hold it, so a hold it had from before ends. Returns the deadline
+    /// to arm.
+    pub fn sent_by(&mut self, id: u32, sender: Option<String>, now_ms: u64) -> Option<u64> {
+        let live = self.find_mut(id)?;
+        live.sender = sender;
+        let held = live
+            .sender
+            .as_ref()
+            .is_some_and(|sender| live.holders.remove(sender));
+        if held {
+            live.arm(now_ms);
+        }
+        live.n.expire_at_ms
+    }
+
+    /// `holder` stops `id` from expiring until it [`Store::release`]s it (or
+    /// leaves the bus, see [`Store::release_all`]). Holds only stop the
+    /// clock: anything may still close the notification.
+    pub fn hold(&mut self, id: u32, holder: &str) -> HoldChange {
+        let Some(live) = self.find_mut(id) else {
+            return HoldChange::Unchanged;
+        };
+        if live.sender.as_deref() == Some(holder) {
+            return HoldChange::Refused;
+        }
+        let first = live.holders.is_empty();
+        live.holders.insert(holder.to_owned());
+        if !first {
+            return HoldChange::Unchanged;
+        }
+        live.n.expire_at_ms = None;
+        HoldChange::Held
+    }
+
+    /// Drop `holder`'s hold on `id`. With the last one the countdown starts
+    /// afresh: what was held had not been seen, or was being read.
+    pub fn release(&mut self, id: u32, holder: &str, now_ms: u64) -> HoldChange {
+        let Some(live) = self.find_mut(id) else {
+            return HoldChange::Unchanged;
+        };
+        if !live.holders.remove(holder) || !live.holders.is_empty() {
+            return HoldChange::Unchanged;
+        }
+        let expire_at_ms = live.arm(now_ms);
+        HoldChange::Released(expire_at_ms.filter(|_| !live.n.suppressed))
+    }
+
+    /// `holder` left the bus: drop every hold it had. Each id that is no
+    /// longer held, with the deadline to arm.
+    pub fn release_all(&mut self, holder: &str, now_ms: u64) -> Vec<(u32, Option<u64>)> {
+        let held: Vec<u32> = self
+            .items
+            .iter()
+            .filter(|live| live.holders.contains(holder))
+            .map(|live| live.n.id)
+            .collect();
+        held.into_iter()
+            .filter_map(|id| match self.release(id, holder, now_ms) {
+                HoldChange::Released(deadline) => Some((id, deadline)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether `id` is live and shown (not DND-suppressed): what a client
     /// tracking `GetActive` currently has on screen.
     #[must_use]
     pub fn is_visible(&self, id: u32) -> bool {
-        self.items.iter().any(|n| n.id == id && !n.suppressed)
+        self.find(id).is_some_and(|live| !live.n.suppressed)
     }
 
     /// Close a live notification. A no-op (`None`) if `id` isn't live —
     /// already closed, or never existed — so a stale expiry-worker pop or a
     /// double `CloseNotification` call is harmless.
     pub fn close(&mut self, id: u32, reason: CloseReason) -> Option<Change> {
-        let pos = self.items.iter().position(|n| n.id == id)?;
-        let mut notification = self.items.remove(pos);
+        let pos = self.items.iter().position(|live| live.n.id == id)?;
+        let mut notification = self.items.remove(pos).n;
         // `transient` hints "skip history, popup-only" — it never enters the
         // closed-history ring.
         if !notification.transient {
@@ -229,7 +355,7 @@ impl Store {
     /// currently DND-suppressed (a hidden notification must not expire —
     /// its countdown is re-armed fresh when DND lifts).
     pub fn close_if_due(&mut self, id: u32, now_ms: u64) -> Option<Change> {
-        let n = self.items.iter().find(|n| n.id == id)?;
+        let n = &self.find(id)?.n;
         match n.expire_at_ms {
             Some(deadline) if !n.suppressed && deadline <= now_ms => {
                 self.close(id, CloseReason::Expired)
@@ -241,7 +367,7 @@ impl Store {
     /// Record that an action was invoked on a still-live notification.
     /// `None` if `id` isn't live.
     pub fn invoke_action(&mut self, id: u32, key: &str) -> Option<Change> {
-        self.items.iter().find(|n| n.id == id)?;
+        self.find(id)?;
         Some(Change::ActionInvoked(id, key.to_string()))
     }
 
@@ -249,7 +375,7 @@ impl Store {
     /// live. `resident == false` means the notification is removed once one
     /// of its actions is invoked; `true` keeps it up.
     pub fn is_resident(&self, id: u32) -> Option<bool> {
-        self.items.iter().find(|n| n.id == id).map(|n| n.resident)
+        self.find(id).map(|live| live.n.resident)
     }
 
     /// Every live notification's id, **including DND-suppressed ones** —
@@ -257,7 +383,7 @@ impl Store {
     /// by `DismissAll` so a "clear everything" also clears notifications
     /// hidden behind do-not-disturb.
     pub fn live_ids(&self) -> Vec<u32> {
-        self.items.iter().map(|n| n.id).collect()
+        self.items.iter().map(|live| live.n.id).collect()
     }
 
     /// Toggle do-not-disturb and recompute every live notification's
@@ -267,11 +393,11 @@ impl Store {
     /// real change, so the service layer shouldn't emit anything).
     ///
     /// A notification that *becomes visible* (DND turned off) gets a **fresh
-    /// countdown**: its `expire_at_ms` is recomputed as `now_ms + original
-    /// timeout` (and `created_at_ms` reset to `now_ms`, keeping the timeout
-    /// stable across repeated toggles), so a Normal notification posted under
-    /// DND with a short timeout isn't instantly expired the moment it
-    /// surfaces — it counts down from when the user could first see it.
+    /// countdown**, so one posted under DND with a short timeout isn't
+    /// instantly expired the moment it surfaces: it counts down from when the
+    /// user could first see it. Its `created_at_ms` stays what it was: that
+    /// moves only when its app notifies again, which is how a client tells a
+    /// re-sent notification from one it has already shown.
     pub fn set_dnd(&mut self, on: bool, now_ms: u64) -> Option<DndChange> {
         if self.dnd == on {
             return None;
@@ -280,7 +406,8 @@ impl Store {
         let dnd = self.dnd;
         let mut newly_suppressed = Vec::new();
         let mut newly_visible = Vec::new();
-        for n in &mut self.items {
+        for live in &mut self.items {
+            let n = &mut live.n;
             let want_suppressed = dnd && n.urgency != Urgency::Critical;
             if want_suppressed == n.suppressed {
                 continue;
@@ -290,14 +417,10 @@ impl Store {
                 newly_suppressed.push(n.id);
             } else {
                 n.suppressed = false;
-                // Fresh countdown from now for a timed notification that sat
-                // out DND; a never-expire one (`None`) stays never-expire.
-                if let Some(deadline) = n.expire_at_ms {
-                    let timeout = deadline.saturating_sub(n.created_at_ms);
-                    n.created_at_ms = now_ms;
-                    n.expire_at_ms = Some(now_ms.saturating_add(timeout));
-                }
-                newly_visible.push((n.id, n.expire_at_ms));
+                // A fresh countdown for what sat out DND (none for what
+                // never expires, or is held).
+                let expire_at_ms = live.arm(now_ms);
+                newly_visible.push((live.n.id, expire_at_ms));
             }
         }
         Some(DndChange {
@@ -315,18 +438,28 @@ impl Store {
     pub fn active(&self) -> Vec<Notification> {
         self.items
             .iter()
-            .filter(|n| !n.suppressed)
-            .cloned()
+            .filter(|live| !live.n.suppressed)
+            .map(|live| live.n.clone())
             .collect()
     }
 
     /// One live, not DND-suppressed notification: what [`Store::active`]
     /// would list for `id`, without cloning the rest.
     pub fn active_one(&self, id: u32) -> Option<Notification> {
+        self.find(id)
+            .filter(|live| !live.n.suppressed)
+            .map(|live| live.n.clone())
+    }
+
+    /// The live notifications DND hides, as `(id, created_at_ms)`: what
+    /// [`Store::active`] leaves out, for a client to tell a hidden card from
+    /// a closed one.
+    pub fn suppressed(&self) -> Vec<(u32, u64)> {
         self.items
             .iter()
-            .find(|n| n.id == id && !n.suppressed)
-            .cloned()
+            .filter(|live| live.n.suppressed)
+            .map(|live| (live.n.id, live.n.created_at_ms))
+            .collect()
     }
 
     /// The full "what did I miss" timeline: the bounded closed-history ring
@@ -335,7 +468,7 @@ impl Store {
         self.closed_history
             .iter()
             .cloned()
-            .chain(self.items.iter().cloned())
+            .chain(self.items.iter().map(|live| live.n.clone()))
             .collect()
     }
 }
@@ -847,5 +980,114 @@ mod tests {
         assert_eq!(s.is_resident(resident_id), Some(true));
         assert_eq!(s.is_resident(non_resident), Some(false));
         assert_eq!(s.is_resident(999), None, "unknown id");
+    }
+
+    fn timed(s: &mut Store, timeout: i32, now_ms: u64) -> u32 {
+        let (id, _, _) = s.notify(
+            "app".into(),
+            0,
+            IconSource::None,
+            "summary".into(),
+            "body".into(),
+            vec![],
+            Urgency::Normal,
+            None,
+            false,
+            false,
+            timeout,
+            now_ms,
+        );
+        s.sent_by(id, Some(":1.app".into()), now_ms);
+        id
+    }
+
+    /// Mutation check: leave the deadline alone in `hold` and it closes at
+    /// 150.
+    #[test]
+    fn a_held_notification_outlives_its_deadline_and_then_counts_afresh() {
+        let mut s = store();
+        let id = timed(&mut s, 100, 0);
+        assert_eq!(s.hold(id, ":1.shell"), HoldChange::Held);
+        assert_eq!(s.hold(id, ":1.shell"), HoldChange::Unchanged);
+        assert_eq!(s.close_if_due(id, 150), None);
+        assert_eq!(s.release(id, ":1.other", 200), HoldChange::Unchanged);
+        assert_eq!(
+            s.release(id, ":1.shell", 200),
+            HoldChange::Released(Some(300))
+        );
+        // A second release does not push the deadline out again.
+        assert_eq!(s.release(id, ":1.shell", 250), HoldChange::Unchanged);
+        assert_eq!(s.close_if_due(id, 299), None);
+        assert_eq!(
+            s.close_if_due(id, 300),
+            Some(Change::Closed(id, CloseReason::Expired))
+        );
+        assert_eq!(s.hold(id, ":1.shell"), HoldChange::Unchanged, "gone");
+    }
+
+    /// Mutation check: drop the sender test in `hold`.
+    #[test]
+    fn the_sender_cannot_hold_its_own_notification() {
+        let mut s = store();
+        let id = timed(&mut s, 100, 0);
+        assert_eq!(s.hold(id, ":1.app"), HoldChange::Refused);
+        assert!(s.close_if_due(id, 100).is_some());
+        // Nor by taking over one it already holds.
+        let id = timed(&mut s, 100, 0);
+        assert_eq!(s.hold(id, ":1.other"), HoldChange::Held);
+        assert_eq!(s.sent_by(id, Some(":1.other".into()), 50), Some(150));
+        assert_eq!(s.hold(id, ":1.other"), HoldChange::Refused);
+    }
+
+    #[test]
+    fn a_holder_leaving_the_bus_releases_only_its_own_holds() {
+        let mut s = store();
+        let (a, b) = (timed(&mut s, 100, 0), timed(&mut s, 100, 0));
+        s.hold(a, ":1.shell");
+        s.hold(b, ":1.shell");
+        s.hold(b, ":1.other");
+        assert_eq!(s.release_all(":1.shell", 500), vec![(a, Some(600))]);
+        assert_eq!(s.close_if_due(b, 10_000), None, "another still holds it");
+        assert_eq!(s.release_all(":1.other", 700), vec![(b, Some(800))]);
+    }
+
+    #[test]
+    fn a_hold_survives_a_replace_and_dnd() {
+        let mut s = store();
+        let id = timed(&mut s, 100, 0);
+        s.hold(id, ":1.shell");
+        let (same, _, deadline) = s.notify(
+            "app".into(),
+            id,
+            IconSource::None,
+            "new".into(),
+            "body".into(),
+            vec![],
+            Urgency::Normal,
+            None,
+            false,
+            false,
+            50,
+            10,
+        );
+        assert_eq!((same, deadline), (id, None), "still held");
+        s.set_dnd(true, 20);
+        // Released while hidden: nothing to arm until DND lifts.
+        assert_eq!(s.release(id, ":1.shell", 30), HoldChange::Released(None));
+        let change = s.set_dnd(false, 1000).expect("toggled");
+        assert_eq!(change.newly_visible, vec![(id, Some(1050))]);
+    }
+
+    /// Mutation check: reset `created_at_ms` in `set_dnd` and a client can no
+    /// longer tell this from the app notifying again.
+    #[test]
+    fn dnd_leaves_the_creation_time_alone() {
+        let mut s = store();
+        let id = timed(&mut s, 100, 5);
+        s.set_dnd(true, 10);
+        assert_eq!(s.suppressed(), vec![(id, 5)]);
+        s.set_dnd(false, 1000);
+        assert_eq!(s.active_one(id).map(|n| n.created_at_ms), Some(5));
+        assert!(s.suppressed().is_empty());
     }
 }

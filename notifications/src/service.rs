@@ -25,10 +25,11 @@ use icedtea_contract::{
 };
 use zbus::blocking::Connection;
 use zbus::interface;
+use zbus::message::Header;
 use zbus::zvariant::{OwnedValue, Structure, Value};
 
 use crate::expiry::Tick;
-use crate::store::{Change, Store, parse_urgency};
+use crate::store::{Change, HoldChange, Store, parse_urgency};
 
 /// Well-known bus name for the icedtea extension interface. The standard
 /// interface is served at the same object path under [`NOTIF_BUS_NAME`]
@@ -147,6 +148,16 @@ impl Shared {
         }
     }
 
+    /// `holder` left the bus: end its holds, so a client that crashed keeps
+    /// nothing alive.
+    fn release_all(&self, holder: &str) {
+        let now = now_ms();
+        let mut store = self.store.lock().unwrap();
+        for (id, expire_at_ms) in store.release_all(holder, now) {
+            self.reschedule(id, expire_at_ms, now);
+        }
+    }
+
     /// Cancel `id`'s pending expiry tick and close it with `reason`, emitting
     /// the resulting `Change` if it was live. Shared by `CloseNotification`,
     /// `DismissAll`, and the non-resident-action removal path so all three
@@ -176,7 +187,9 @@ impl StdInterface {
         actions: Vec<String>,
         mut hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
+        #[zbus(header)] header: Header<'_>,
     ) -> u32 {
+        let sender = header.sender().map(ToString::to_string);
         // Icon precedence per the freedesktop spec: raw pixels
         // (`image-data`/`icon_data`) win, then the `image-path` hint (a themed
         // name or filesystem path), then the `app_icon` argument, then
@@ -199,27 +212,26 @@ impl StdInterface {
         let transient = hint::<bool>(&mut hints, "transient").unwrap_or(false);
         let now = now_ms();
 
-        let (id, suppressed, expire_at_ms, was_visible) = {
-            let mut store = self.0.store.lock().unwrap();
-            // Read under the same lock as the replace: whether the card a
-            // replace-in-place overwrites is on screen right now.
-            let was_visible = replaces_id != 0 && store.is_visible(replaces_id);
-            let (id, suppressed, expire_at_ms) = store.notify(
-                app_name,
-                replaces_id,
-                icon,
-                summary,
-                body,
-                actions,
-                urgency,
-                category,
-                resident,
-                transient,
-                expire_timeout,
-                now,
-            );
-            (id, suppressed, expire_at_ms, was_visible)
-        };
+        // Held until the tick below is sent: a deadline another call sets in
+        // between must not be the one this cancels.
+        let mut store = self.0.store.lock().unwrap();
+        // Whether the card a replace-in-place overwrites is on screen.
+        let was_visible = replaces_id != 0 && store.is_visible(replaces_id);
+        let (id, suppressed, _) = store.notify(
+            app_name,
+            replaces_id,
+            icon,
+            summary,
+            body,
+            actions,
+            urgency,
+            category,
+            resident,
+            transient,
+            expire_timeout,
+            now,
+        );
+        let expire_at_ms = store.sent_by(id, sender, now);
 
         if suppressed {
             // A replace that hides a card a client is showing (DND on, and a
@@ -294,6 +306,72 @@ impl IcedteaInterface {
             .collect()
     }
 
+    /// The live notifications DND hides, as `(id, created_at_ms)`: what
+    /// `GetActive` leaves out. A client that was away while DND was on tells
+    /// a card still hidden from one closed in the meantime by it.
+    fn get_suppressed(&self) -> Vec<(u32, u64)> {
+        self.0.store.lock().unwrap().suppressed()
+    }
+
+    /// Hold `id`'s expiry (`hold`), or let it go again: what a popup calls
+    /// while the user cannot see the card yet, or has the pointer on it. A
+    /// held notification does not expire; with its last hold gone, its
+    /// timeout starts afresh. Closing it is unaffected.
+    ///
+    /// A hold belongs to the caller's connection and ends with it, so a
+    /// client that crashed keeps nothing alive. A notification's own sender
+    /// is refused: how long it lives is `expire_timeout`'s to say.
+    ///
+    /// Async, because it asks the bus a question: a blocking call would stall
+    /// the thread that reads the answer.
+    async fn hold_expiry(
+        &self,
+        id: u32,
+        hold: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        let Some(holder) = header.sender().map(ToOwned::to_owned) else {
+            return Err(zbus::fdo::Error::AccessDenied("no sender".into()));
+        };
+        let changed = {
+            let now = now_ms();
+            let mut store = self.0.store.lock().unwrap();
+            let change = if hold {
+                store.hold(id, &holder)
+            } else {
+                store.release(id, &holder, now)
+            };
+            match change {
+                HoldChange::Held => self.0.reschedule(id, None, now),
+                HoldChange::Released(expire_at_ms) => self.0.reschedule(id, expire_at_ms, now),
+                HoldChange::Unchanged | HoldChange::Refused => {}
+            }
+            change
+        };
+        if changed == HoldChange::Refused {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "a notification's sender cannot hold it".into(),
+            ));
+        }
+        // The caller may have left the bus before its hold was recorded, and
+        // the watch for that (`watch_holders`) found nothing to end. Asked
+        // after recording it, one of the two always sees it.
+        if hold {
+            let gone = match zbus::fdo::DBusProxy::new(conn).await {
+                Ok(bus) => !bus
+                    .name_has_owner(holder.clone().into())
+                    .await
+                    .unwrap_or(false),
+                Err(_) => true,
+            };
+            if gone {
+                self.0.release_all(&holder);
+            }
+        }
+        Ok(())
+    }
+
     /// Close `id` because the user dismissed it — `NotificationClosed`
     /// reason 2, where the standard `CloseNotification` reports 3 ("closed
     /// by a call"), which an app reads as its own doing.
@@ -330,8 +408,8 @@ impl IcedteaInterface {
 
     fn set_do_not_disturb(&self, on: bool) {
         let now = now_ms();
-        let dnd_change = { self.0.store.lock().unwrap().set_dnd(on, now) };
-        let Some(dc) = dnd_change else {
+        let mut store = self.0.store.lock().unwrap();
+        let Some(dc) = store.set_dnd(on, now) else {
             return;
         };
         let _ = self.0.changes.send(Change::DndChanged(dc.on));
@@ -415,7 +493,8 @@ pub fn spawn(
     conn.object_server()
         .at(NOTIF_PATH, StdInterface(shared.clone()))?;
     conn.object_server()
-        .at(NOTIF_PATH, IcedteaInterface(shared))?;
+        .at(NOTIF_PATH, IcedteaInterface(shared.clone()))?;
+    watch_holders(&conn, shared)?;
     // `request_name`'s default flags are `AllowReplacement | ReplaceExisting
     // | DoNotQueue` (see zbus's own fdo/dbus.rs test), which would let us
     // steal the name from a replacement-allowing owner and would mark
@@ -459,6 +538,30 @@ pub fn spawn(
     });
 
     Ok(conn)
+}
+
+/// End a client's holds when it leaves the bus, on a thread of its own for
+/// the life of the connection. Subscribed before the name is claimed, so no
+/// hold can be recorded unwatched.
+fn watch_holders(conn: &Connection, shared: Arc<Shared>) -> zbus::Result<()> {
+    // An empty new owner: a name that went, not one that came.
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .path("/org/freedesktop/DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(2, "")?
+        .build();
+    let gone = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None)?;
+    std::thread::spawn(move || {
+        for msg in gone.flatten() {
+            if let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() {
+                shared.release_all(&name);
+            }
+        }
+    });
+    Ok(())
 }
 
 fn emit(conn: &Connection, dest: Option<&str>, change: Change) {
