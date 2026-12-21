@@ -80,7 +80,7 @@ fn closed_removes_and_dnd_suppresses_popups_but_not_center() {
 
 - [x] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
 - [x] **Step 2: Run** — FAIL
-- [x] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` then dismiss; body click / × → `close_notification(id)`; timeout → same.
+- [x] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` (the daemon closes a non-resident card itself); body click → the `default` action when the card has one, else `dismiss(id)`; × → `dismiss(id)` (reason 2); popup timeout → retire the popup only (the notification stays live; critical cards have none); a reseed never re-pops a retired popup. Bus reads and image decoding run on the forward thread (`notif_view::Bridge`), never the stack's; its commands are sent without waiting for a reply.
 - [x] **Step 4: Run** — PASS
 - [x] **Step 5: Commit** `feat(shell): notification popup surface + view`
 

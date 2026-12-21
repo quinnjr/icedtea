@@ -173,25 +173,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // B3: the notification stack is a third surface on its own thread under
-    // `notif_view::supervise`, fed by the notification worker through the
-    // slot that holds the live surface's inbox. Like the clients above, no
+    // `notif_view::supervise`, fed by the notification worker through a
+    // bridge that resolves each update (fetching cards, decoding images) on
+    // the forward thread, never the stack's. Like the clients above, no
     // session bus means no worker and no surface; notifications are
-    // non-critical, so the bar runs on either way.
+    // non-critical, so the bar runs on either way, even when a thread for
+    // them cannot be started.
     match NotifierProxy::new() {
-        Ok(_) => {
-            let slot = notif_view::InboxSlot::default();
+        Ok(proxy) => {
+            let bridge = notif_view::Bridge::new(Box::new(proxy));
             let (notif_tx, notif_rx) = async_channel::unbounded::<NotifUpdate>();
-            let forward_slot = slot.clone();
-            std::thread::spawn(move || {
-                while let Ok(update) = notif_rx.recv_blocking() {
-                    notif_view::deliver(&forward_slot, update);
-                }
-                tracing::warn!("the notification worker's channel closed; popups have stopped");
-            });
-            notif_client::spawn(notif_tx);
-            std::thread::Builder::new()
+            let forward = bridge.clone();
+            let forwarding = std::thread::Builder::new()
+                .name("notif-forward".into())
+                .spawn(move || {
+                    while let Ok(update) = notif_rx.recv_blocking() {
+                        forward.deliver(update);
+                    }
+                    tracing::warn!("the notification worker's channel closed; popups have stopped");
+                });
+            let surface = std::thread::Builder::new()
                 .name("notifications".into())
-                .spawn(move || notif_view::supervise(&slot))?;
+                .spawn(move || notif_view::supervise(&bridge));
+            match forwarding.and(surface) {
+                Ok(_) => notif_client::spawn(notif_tx),
+                Err(err) => {
+                    tracing::error!(%err, "the notification threads could not start; popups disabled");
+                }
+            }
         }
         Err(err) => {
             tracing::error!(%err, "no session bus; notification popups disabled");

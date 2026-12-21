@@ -28,7 +28,10 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   the daemon's `Added`/`Closed`/`ActionInvoked`/`DndChanged` signals.
   The daemon stays the single source of truth (expiry/min-heap
   server-side); the shell caches nothing beyond the current frame's
-  model.
+  model, except which popups already timed out (so a re-read of
+  `GetActive` never pops them up again). Each `Added` fetches its one
+  card (`GetNotification`) and decodes its image off the stack's thread;
+  the stack itself never waits on the bus or a file.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound

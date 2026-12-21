@@ -20,7 +20,7 @@
 //! via argv (B1 hardening rationale applies: no id/key ever touches a
 //! command line).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_channel::Sender;
 use futures_util::StreamExt as _;
@@ -73,16 +73,17 @@ pub const MAX_VISIBLE_PER_APP: usize = 3;
 /// or hostile app balloon the shell process via `Snapshot` clones.
 pub const HISTORY_MAX: usize = 200;
 
-/// Deltas the signal worker forwards to the shell's loop thread. Payloads
-/// are ids/keys only: the loop thread reconciles card contents through
-/// [`NotifierCommands::get_active`] (the daemon stays the source of truth;
-/// the shell keeps no expiry heap — timers in Task 2 only *request*
-/// `CloseNotification`, they never locally expire cards).
+/// Deltas the signal worker forwards. Payloads are ids/keys only: a card's
+/// contents are fetched from the daemon (`GetNotification`, off the UI
+/// thread — see `notif_view::Resolver`), so the daemon stays the source of
+/// truth. The shell keeps no expiry heap: the daemon expires and closes
+/// notifications; a popup's own timeout only retires the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifUpdate {
     /// Full seed from `GetActive` (cold start; also re-read on reconnect).
     Snapshot(Vec<Notification>),
-    /// `NotificationAdded(id)`: fetch the card via `get_active`, then
+    /// `NotificationAdded(id)`: fetch the card via
+    /// [`NotifierCommands::get_notification`], then
     /// [`NotifModel::apply_added`].
     Added(u32),
     /// `NotificationClosed(id, _)` or `NotificationRemoved(id, reason)` with
@@ -114,7 +115,7 @@ pub enum NotifUpdate {
 /// shell exited (inbox closed) and the thread ends; `Err` means the bus is
 /// down and the loop retries.
 pub fn spawn(tx: Sender<NotifUpdate>) {
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().name("notif-worker".into()).spawn(move || {
         let mut backoff = std::time::Duration::from_secs(1);
         loop {
             let started = std::time::Instant::now();
@@ -137,6 +138,9 @@ pub fn spawn(tx: Sender<NotifUpdate>) {
             }
         }
     });
+    if let Err(err) = spawned {
+        tracing::error!(%err, "the notification worker could not start; popups disabled");
+    }
 }
 
 /// Pure backoff policy, extracted so tests can pin it: a run that lived a
@@ -423,6 +427,36 @@ pub trait NotifierCommands {
     fn set_dnd(&self, on: bool);
 }
 
+/// A shared handle commands through to what it shares: lets one recorder
+/// (a test's [`MockNotifier`]) serve the stack and the thread that resolves
+/// its cards at once.
+impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
+    fn get_active(&self) -> Option<Vec<Notification>> {
+        (**self).get_active()
+    }
+    fn get_history(&self) -> Option<Vec<Notification>> {
+        (**self).get_history()
+    }
+    fn invoke_action(&self, id: u32, key: &str) {
+        (**self).invoke_action(id, key);
+    }
+    fn close_notification(&self, id: u32) {
+        (**self).close_notification(id);
+    }
+    fn dismiss(&self, id: u32) {
+        (**self).dismiss(id);
+    }
+    fn get_notification(&self, id: u32) -> Option<Notification> {
+        (**self).get_notification(id)
+    }
+    fn get_dnd(&self) -> Option<bool> {
+        (**self).get_dnd()
+    }
+    fn set_dnd(&self, on: bool) {
+        (**self).set_dnd(on);
+    }
+}
+
 /// Issues `org.icedtea.Notifications` commands from the shell's loop thread.
 /// Method calls are no-reply and sub-millisecond, so a blocking connection
 /// here is fine. Every failure collapses to a default (logged), never a
@@ -477,6 +511,22 @@ impl NotifierProxy {
         }
     }
 
+    /// Send a method call that expects no reply, and do not wait for one.
+    fn fire<B>(&self, iface: &str, member: &str, body: &B, what: &str)
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let sent = zbus::Message::method_call(NOTIF_PATH, member)
+            .and_then(|m| m.destination(NOTIF_BUS_NAME))
+            .and_then(|m| m.interface(iface))
+            .and_then(|m| m.with_flags(zbus::message::Flags::NoReplyExpected))
+            .and_then(|m| m.build(body))
+            .and_then(|msg| self.conn.send(&msg));
+        if let Err(err) = sent {
+            tracing::warn!(?err, what, "a notification command could not be sent");
+        }
+    }
+
     fn get_vec(&self, iface: &str, member: &str) -> Option<Vec<Notification>> {
         self.call(iface, member)
     }
@@ -491,43 +541,31 @@ impl NotifierCommands for NotifierProxy {
     fn get_history(&self) -> Option<Vec<Notification>> {
         self.get_vec(ICEDTEA_IFACE, GET_HISTORY_MEMBER)
     }
+    // The four commands below are sent, not called: no-reply-expected
+    // messages the daemon runs without answering, so the UI thread that
+    // issues them never waits on the bus (a stalled daemon, or a name owner
+    // that never replies, must not freeze a click). A send failure is still
+    // logged: a dead bus at click time is a lie the UI would otherwise tell.
     fn invoke_action(&self, id: u32, key: &str) {
-        // Fire-and-forget by design (the loop thread must not block on a
-        // click), but a failure is a lie the UI would otherwise tell — log
-        // it so a dead daemon at click time is diagnosable.
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
+        self.fire(
+            ICEDTEA_IFACE,
             INVOKE_ACTION_MEMBER,
             &(id, key),
-        ) {
-            tracing::warn!(?err, id, "InvokeAction failed; action did not run");
-        }
+            "InvokeAction",
+        );
     }
     // `CloseNotification` lives on the *standard* interface, not the icedtea
     // extension one — same bus name and object path, different interface.
     fn close_notification(&self, id: u32) {
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(STANDARD_IFACE),
+        self.fire(
+            STANDARD_IFACE,
             CLOSE_NOTIFICATION_MEMBER,
             &(id,),
-        ) {
-            tracing::warn!(?err, id, "CloseNotification failed; card stays up");
-        }
+            "CloseNotification",
+        );
     }
     fn dismiss(&self, id: u32) {
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            DISMISS_MEMBER,
-            &(id,),
-        ) {
-            tracing::warn!(?err, id, "Dismiss failed; the daemon still holds the card");
-        }
+        self.fire(ICEDTEA_IFACE, DISMISS_MEMBER, &(id,), "Dismiss");
     }
     fn get_notification(&self, id: u32) -> Option<Notification> {
         // Bounded like every other read: one card, never a list's worth.
@@ -539,15 +577,7 @@ impl NotifierCommands for NotifierProxy {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
     }
     fn set_dnd(&self, on: bool) {
-        if let Err(err) = self.conn.call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            SET_DND_MEMBER,
-            &(on,),
-        ) {
-            tracing::warn!(?err, on, "SetDoNotDisturb failed; daemon flag unchanged");
-        }
+        self.fire(ICEDTEA_IFACE, SET_DND_MEMBER, &(on,), "SetDoNotDisturb");
     }
 }
 

@@ -64,9 +64,15 @@ const MAX_PICTURE_FILE: u64 = 8 * 1024 * 1024;
 /// [`picture`] decodes its file every time its node is built and lays out at
 /// the image's own size; a caller showing one small image per row of
 /// untrusted content (a notification's icon) decodes once, keeps this
-/// handle, and draws it into a fixed box.
+/// handle, and draws it into a fixed box. `Send + Sync`: decode on a worker
+/// thread and hand the result to the UI thread.
 #[derive(Clone)]
-pub struct DecodedPicture(Rc<skia_rs_safe::codec::Image>);
+pub struct DecodedPicture(std::sync::Arc<skia_rs_safe::codec::Image>);
+
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DecodedPicture>();
+};
 
 impl std::fmt::Debug for DecodedPicture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,18 +103,20 @@ impl DecodedPicture {
             AlphaType::Unpremul,
         );
         skia_rs_safe::codec::Image::from_raster_data(&info, pixels, row)
-            .map(|image| DecodedPicture(Rc::new(image)))
+            .map(|image| DecodedPicture(std::sync::Arc::new(image)))
     }
 
     /// An encoded image file. `None` for a file that is missing, not a
     /// regular file, larger than a few MiB, undecodable, or that declares an
     /// oversized image.
     ///
-    /// The path often comes from another process, so nothing here may block
-    /// or balloon: the open is non-blocking (a FIFO with no writer, or a
-    /// device, would otherwise stall the caller's event loop forever), only a
-    /// regular file is read, and the header's declared size is checked before
-    /// a single pixel is decoded (a small file can declare a huge canvas).
+    /// The path often comes from another process, so the read is bounded:
+    /// the open is non-blocking (a FIFO with no writer, or a device, would
+    /// otherwise never return), only a regular file is read, and the
+    /// header's declared size is checked before a single pixel is decoded (a
+    /// small file can declare a huge canvas). A regular file on a stalled
+    /// filesystem (a hung network or FUSE mount) can still block the read:
+    /// call this off the UI thread, with a deadline the caller enforces.
     #[must_use]
     pub fn from_file(path: &Path) -> Option<Self> {
         use std::io::Read as _;
@@ -139,7 +147,7 @@ impl DecodedPicture {
         if !side_ok(image.width()) || !side_ok(image.height()) {
             return None;
         }
-        Some(DecodedPicture(Rc::new(image)))
+        Some(DecodedPicture(std::sync::Arc::new(image)))
     }
 
     #[must_use]
@@ -392,7 +400,14 @@ mod tests {
     #[test]
     fn a_missing_or_undecodable_file_is_none() {
         assert!(DecodedPicture::from_file(Path::new("/nonexistent/icon.png")).is_none());
-        let dir = std::env::temp_dir().join(format!("icedtea-picture-{}", std::process::id()));
+        // Unique per run: a PID repeats across container runs, and a FIFO
+        // left by an earlier failed run would make `mkfifoat` fail.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("icedtea-picture-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let junk = dir.join("junk.png");
         std::fs::write(&junk, b"not an image").expect("write");

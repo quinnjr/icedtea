@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{IconSource, Notification, NotificationAction, Urgency};
 use icedtea_harness::VirtualPointerClient;
 use icedtea_harness::{CapturedFrame, Compositor, LayerPanelClient, ScreencopyClient, TestClient};
-use icedtea_shell::notif_client::{
-    MockNotifier, NotifUpdate, NotifierCommands, mk_test_notification,
-};
+use icedtea_shell::notif_client::{MockNotifier, NotifUpdate, mk_test_notification};
 use icedtea_shell::notif_view::{self, EDGE_MARGIN, MAX_SHOWN, NotifMsg, NotifView, SURFACE_SIZE};
 use icedtea_shell::style;
 use icedtea_ui::gallery::Theme;
@@ -40,40 +38,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// The backdrop's colour: the harness fills every shm buffer with `0x80`.
 const BACKDROP: (u8, u8, u8) = (0x80, 0x80, 0x80);
 
-/// The recording mock, shared between the stack's thread and the test's.
-struct Shared(Arc<MockNotifier>);
-
-impl NotifierCommands for Shared {
-    fn get_active(&self) -> Option<Vec<Notification>> {
-        self.0.get_active()
-    }
-    fn get_history(&self) -> Option<Vec<Notification>> {
-        self.0.get_history()
-    }
-    fn invoke_action(&self, id: u32, key: &str) {
-        self.0.invoke_action(id, key);
-    }
-    fn close_notification(&self, id: u32) {
-        self.0.close_notification(id);
-    }
-    fn dismiss(&self, id: u32) {
-        self.0.dismiss(id);
-    }
-    fn get_notification(&self, id: u32) -> Option<Notification> {
-        self.0.get_notification(id)
-    }
-    fn get_dnd(&self) -> Option<bool> {
-        self.0.get_dnd()
-    }
-    fn set_dnd(&self, on: bool) {
-        self.0.set_dnd(on);
-    }
-}
-
 /// One compositor, a backdrop beneath, and the stack on its own thread.
 struct Stack {
     mock: Arc<MockNotifier>,
-    tx: InboxSender<NotifMsg>,
+    /// The real bridge, as `main` wires it: cards reach the stack resolved
+    /// (fetched and decoded) on the test's thread, as on the forward one.
+    bridge: notif_view::Bridge,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     backdrop: LayerPanelClient,
@@ -112,7 +82,10 @@ impl Stack {
             if handshake_tx.send(tx).is_err() {
                 return;
             }
-            let model = NotifView::new(Rc::new(Shared(thread_mock)));
+            // No popup timeouts: a loaded run must not lose a card to its
+            // clock between showing it and clicking it (the unit tests
+            // cover the timers).
+            let model = NotifView::new(Rc::new(thread_mock)).with_timeouts(|_| None);
             let _ = notif_view::build_app(model, inbox)
                 .with_probe_report(thread_report)
                 .run(window);
@@ -120,9 +93,13 @@ impl Stack {
         let tx = handshake_rx
             .recv_timeout(timeout())
             .expect("the stack never opened its window");
+        let bridge = notif_view::Bridge::new(Box::new(mock.clone()));
+        bridge
+            .attach(tx)
+            .expect("the bridge takes the stack's inbox");
         let stack = Stack {
             mock,
-            tx,
+            bridge,
             pointer: VirtualPointerClient::spawn(&socket),
             screencopy: ScreencopyClient::spawn(&socket),
             backdrop,
@@ -148,9 +125,7 @@ impl Stack {
     /// Show `cards` as the daemon's live set.
     fn show(&self, cards: Vec<Notification>) {
         self.mock.set_active(cards.clone());
-        self.tx
-            .send(NotifMsg::Update(NotifUpdate::Snapshot(cards)))
-            .expect("the stack is still running");
+        self.bridge.deliver(NotifUpdate::Snapshot(cards));
     }
 
     fn report(&self) -> Vec<String> {

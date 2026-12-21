@@ -1119,6 +1119,15 @@ pub struct TextLayout {
     line_display: Vec<String>,
 }
 
+/// How one line of a [`TextLayout`] ends: its ellipsize mode, and whether
+/// the ellipsis shows even though the line fits (a line limit dropped the
+/// text after it).
+#[derive(Clone, Copy)]
+struct LineEnd {
+    ellipsize: Ellipsize,
+    force: bool,
+}
+
 impl TextLayout {
     /// Lay `text` out.
     ///
@@ -1179,9 +1188,14 @@ impl TextLayout {
         }
 
         let mut last_ellipsize = ellipsize;
+        // Whether a line limit dropped text: the last line then ends in an
+        // ellipsis even when it fits (the dropped text may be whole later
+        // paragraphs, which no amount of width would have shown).
+        let mut truncated = false;
         if let Some(max) = max_lines.filter(|&m| m > 0)
             && ranges.len() > max
         {
+            truncated = true;
             let start = ranges[max - 1].start;
             let para_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
             ranges.truncate(max - 1);
@@ -1194,13 +1208,13 @@ impl TextLayout {
         let count = ranges.len();
         let mut top = 0.0f32;
         for (index, range) in ranges.into_iter().enumerate() {
-            let mode = if index + 1 == count {
-                last_ellipsize
-            } else {
-                ellipsize
+            let last = index + 1 == count;
+            let end = LineEnd {
+                ellipsize: if last { last_ellipsize } else { ellipsize },
+                force: last && truncated,
             };
             let (display, line) =
-                layout.shape_line_with_display(range, style, fonts, limit, mode, top);
+                layout.shape_line_with_display(range, style, fonts, limit, end, top);
             top += line.height;
             layout.width = layout.width.max(line.width);
             layout.line_display.push(display);
@@ -1218,12 +1232,19 @@ impl TextLayout {
         style: &TextStyle,
         fonts: &mut FontDatabase,
         limit: Option<f32>,
-        ellipsize: Ellipsize,
+        end: LineEnd,
         top: f32,
     ) -> (String, ShapedLine) {
         let source = &self.text[range.clone()];
-        let (display, carets) =
-            Self::ellipsize_line(source, range.start, style, fonts, limit, ellipsize);
+        let (display, carets) = Self::ellipsize_line(
+            source,
+            range.start,
+            style,
+            fonts,
+            limit,
+            end.ellipsize,
+            end.force,
+        );
         let shaped = self.shape_str(&display, style, fonts);
         let line_height = style.line_height_px(&shaped.metrics);
         let leading =
@@ -1568,6 +1589,7 @@ impl TextLayout {
         fonts: &mut FontDatabase,
         limit: Option<f32>,
         ellipsize: Ellipsize,
+        force: bool,
     ) -> (String, Vec<(usize, f32)>) {
         let plain = |fonts: &mut FontDatabase| {
             (
@@ -1575,6 +1597,10 @@ impl TextLayout {
                 Self::caret_table(source, base, source, style, fonts),
             )
         };
+        // `force`: the text goes on past this line (a line limit dropped
+        // some), so the ellipsis shows even when the line fits, and even
+        // with no width limit at all.
+        let limit = limit.or(force.then_some(f32::INFINITY));
         let Some(limit) = limit.filter(|_| ellipsize != Ellipsize::None) else {
             return plain(fonts);
         };
@@ -1589,7 +1615,7 @@ impl TextLayout {
                 .width
                 .max(0.0)
         };
-        if measure(fonts, source) <= limit {
+        if !force && measure(fonts, source) <= limit {
             return plain(fonts);
         }
 
@@ -3326,6 +3352,21 @@ mod tests {
                 .display_line(roomy.line_count() - 1)
                 .ends_with('\u{2026}')
         );
+
+        // Short paragraphs: the limit drops whole later ones, and the last
+        // line shown still says the text goes on, though it fits.
+        let paragraphs = super::TextLayout::build_limited(
+            "one\ntwo\nthree\nfour\nfive",
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::End,
+            Some(4),
+        );
+        assert_eq!(paragraphs.line_count(), 4);
+        assert_eq!(paragraphs.display_line(3), "four\u{2026}");
+        assert_eq!(paragraphs.display_line(2), "three");
     }
 
     #[test]
