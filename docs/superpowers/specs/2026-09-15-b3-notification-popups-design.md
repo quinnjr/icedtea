@@ -44,6 +44,17 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   overtakes a dismiss; every call on it gives up after 10 s. A read that
   fails is not taken for a card that is gone: the whole set is read again,
   at once or at the next update.
+- **Which popup was seen:** a card in `GetActive` is one already seen only
+  with the same id, content *and* `created_at_ms`; a restarted daemon hands
+  out its ids again from 1. `GetActive` leaves out what DND hides, so a seed
+  under DND also reads `GetSuppressed`, and drops the hidden cards closed in
+  the meantime.
+- **Images are untrusted input.** Every file goes through one entry point
+  (`ui/src/decode.rs`): an allowlist of formats, and every size a decoder
+  allocates from (nested images included) checked before it runs, at most
+  8192 px a side and 16 megapixels. An SVG with an embedded image, a
+  reference outside itself, or `<use>` that multiplies is refused; its
+  dashes are drawn solid. A card whose image is refused shows its glyph.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound
@@ -60,10 +71,20 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   `expire_timeout`) or the user dismisses it. (Amended in implementation:
   closing it on popup timeout would delete persistent notifications, and
   report reason 3 to the app.) The daemon's default expiry is the normal
-  popup time, 8 s, and hovering pauses only the shell's own clock: a card the
-  daemon expires under the pointer therefore stays on screen until the
-  pointer leaves it. Its notification is closed by then, so its actions no
-  longer reach the app.
+  popup time, 8 s. Whenever a popup's own clock is stopped, the shell has the
+  daemon hold its own too (`HoldExpiry`): while the pointer is on the card,
+  and while it waits off screen behind the four shown. Both clocks start
+  afresh together, so no card is closed before it was seen or while it is
+  being read. Holds carry over from one surface to the next, and are asked
+  for again after a reconnect, as the daemon may be a new one.
+- A daemon too old for `HoldExpiry` expires cards by its own clock. A card it
+  expires under the pointer stays on screen until the pointer leaves, with
+  its action buttons insensitive, and a click only puts it away: the
+  notification is closed, and an action would reach no one.
+- The per-app cap passes over a card under the pointer, and puts it away
+  shortly after the pointer leaves.
+- A body is cut by the text it shows (400 characters), not by its markup, so
+  a long link address never uses up the text behind it.
 - Click body = the `default` action when the card has one (the spec's
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's

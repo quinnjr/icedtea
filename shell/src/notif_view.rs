@@ -31,7 +31,9 @@ use icedtea_ui::widgets::picture::{DecodedPicture, picture_sized, source_fits};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::notif_client::{HISTORY_MAX, NotifModel, NotifUpdate, NotifierCommands, Unreachable};
+use crate::notif_client::{
+    Card, HISTORY_MAX, NotifModel, NotifUpdate, NotifierCommands, Unreachable,
+};
 
 /// The surface's committed size. The width is the stack's; the height fits
 /// three full cards (the per-app cap) with room to spare, and costs nothing
@@ -92,8 +94,8 @@ const MAX_KEPT_BODY: usize = 4096;
 const MAX_KEPT_ACTIONS: usize = 16;
 const MAX_ACTION_KEY: usize = 1024;
 
-/// How long a card the daemon expired under the pointer stays once the
-/// pointer has left it. Moving from one part of a card to another is a leave
+/// How long a card that only the pointer keeps up (the daemon expired it, or
+/// newer ones pushed it past its app's cap) stays once the pointer has left it. Moving from one part of a card to another is a leave
 /// and an enter, so it must not go at the leave itself.
 const LINGER: Duration = Duration::from_millis(150);
 
@@ -155,6 +157,9 @@ pub enum NotifMsg {
     DaemonExpired(u32),
     /// DND hid a card without closing it.
     Suppressed(u32),
+    /// After a seed under DND: the cards it still hides, as `(id,
+    /// created_at_ms)`. Any other hidden card was closed in the meantime.
+    StillHidden(Arc<Vec<(u32, u64)>>),
     /// The daemon's do-not-disturb flag.
     Dnd(bool),
     /// A card's popup timer ran out. `generation` tells a stale timer (one
@@ -237,10 +242,11 @@ impl NotifView {
 
     /// Arm a fresh timer for `id`, superseding any earlier one.
     fn arm(&mut self, id: u32) -> Cmd<NotifMsg> {
+        let past_cap = self.stack.past_cap(id);
         let Some(card) = self.stack.card_mut(id) else {
             return Cmd::None;
         };
-        let after = if card.is_closed() {
+        let after = if card.is_closed() || past_cap {
             Some(LINGER)
         } else {
             (self.timeout)(card.n.urgency)
@@ -255,9 +261,19 @@ impl NotifView {
     }
 
     /// After a change to the stack: arm every card on screen that is neither
-    /// timed nor hovered, and stop the clocks of those off it.
+    /// timed nor hovered, stop the clocks of those off it, and have the
+    /// daemon stop and start its own along with them.
     fn sync(&mut self) -> Cmd<NotifMsg> {
+        self.sync_holds(false)
+    }
+
+    /// [`NotifView::sync`]; `afresh` asks for every hold again (see
+    /// [`NotifModel::holds`]).
+    fn sync_holds(&mut self, afresh: bool) -> Cmd<NotifMsg> {
         self.stack.settle(MAX_SHOWN);
+        for (id, hold) in self.stack.holds(MAX_SHOWN, afresh) {
+            self.cmds.hold_expiry(id, hold);
+        }
         let due: Vec<u32> = self
             .stack
             .up()
@@ -272,6 +288,12 @@ impl NotifView {
     /// the stack must not drop it either.
     fn resident(&self, id: u32) -> bool {
         self.stack.card(id).is_some_and(|card| card.n.resident)
+    }
+
+    /// Whether `id` is on screen but no longer live: no command about it
+    /// means anything to the daemon, and a click only puts it away.
+    fn closed(&self, id: u32) -> bool {
+        self.stack.card(id).is_some_and(Card::is_closed)
     }
 }
 
@@ -294,6 +316,10 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                     .map(|r| (r.card.clone(), r.image.clone()))
                     .collect(),
             );
+            m.sync_holds(true)
+        }
+        NotifMsg::StillHidden(hidden) => {
+            m.stack.still_hidden(&hidden);
             m.sync()
         }
         NotifMsg::Arrived(ready) => {
@@ -336,6 +362,12 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                     card.timer = None;
                 }
             }
+            m.sync()
+        }
+        NotifMsg::Dismiss(id) | NotifMsg::Activate(id) | NotifMsg::Action { id, .. }
+            if m.closed(id) =>
+        {
+            m.stack.apply_closed(id);
             m.sync()
         }
         NotifMsg::Dismiss(id) => {
@@ -384,11 +416,7 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
 pub fn view(m: &NotifView) -> View<NotifMsg> {
     let stack = box_(
         Orientation::Vertical,
-        m.stack
-            .up()
-            .take(MAX_SHOWN)
-            .map(|up| card(&up.n, up.image.as_ref()))
-            .collect::<Vec<_>>(),
+        m.stack.up().take(MAX_SHOWN).map(card).collect::<Vec<_>>(),
     )
     .id("notifications")
     .class("notifications")
@@ -410,8 +438,10 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
 }
 
 /// One card: the icon and app name with a close button, the summary and body
-/// (a click activates the card), and a row of its non-default actions.
-fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
+/// (a click activates the card), and a row of its non-default actions
+/// (insensitive once the notification is closed: they reach no one).
+fn card(up: &Card) -> View<NotifMsg> {
+    let (n, image) = (&up.n, up.image.as_ref());
     let id = n.id;
     let header = box_(
         Orientation::Horizontal,
@@ -498,6 +528,7 @@ fn card(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg> {
                     .collect::<Vec<_>>(),
             )
             .class("actions")
+            .sensitive(!up.is_closed())
             .halign(Align::Fill),
         );
     }
@@ -660,108 +691,84 @@ fn clamp_line(s: &str) -> String {
         .collect()
 }
 
-/// A body from another process, bounded, keeping its line breaks. The body
-/// is markup, so a cut never lands inside a tag or an entity: a `<` or `&`
-/// left unclosed by the cut is dropped with everything after it.
+/// A body from another process, bounded, keeping its line breaks.
 fn clamp_body(s: &str) -> String {
     // Line breaks stay (a CRLF one too); any other control character, a tab
     // say, is a space.
-    let unix = s.replace("\r\n", "\n");
-    let filtered = unix
+    let filtered: String = s
+        .replace("\r\n", "\n")
         .chars()
-        .map(|c| if c != '\n' && c.is_control() { ' ' } else { c });
-    let mut out: String = filtered.clone().take(MAX_BODY_CHARS).collect();
-    if filtered.count() > MAX_BODY_CHARS
-        && let Some(cut) = cut_markup(&out)
-    {
-        out.truncate(cut);
-    }
-    out.trim().to_string()
+        .map(|c| if c != '\n' && c.is_control() { ' ' } else { c })
+        .collect();
+    cut_body(&filtered, MAX_BODY_CHARS).trim().to_string()
 }
 
-/// Where a cut through `body` left markup half-written: a markup tag opened
-/// in its tail and never closed (`<sp`, `</b`, `<span foreground="re`), or
-/// an entity cut mid-name (`&am`, `&#12`). Only those are dropped; a `<` or
-/// `&` that only looks like one in plain text (`a < b`, `if a <b then`,
-/// `Q&A`) is text, and the cut never reaches back past it.
-fn cut_markup(body: &str) -> Option<usize> {
-    let tag = body
-        .rfind('<')
-        .filter(|&i| !body[i..].contains('>') && tag_in_progress(&body[i + 1..]));
-    let entity = body
-        .rfind('&')
-        .filter(|&i| entity_in_progress(&body[i + 1..]));
-    tag.into_iter().chain(entity).min()
+/// The start of a markup `body`, up to `chars` characters of the text it
+/// shows. Tags count for nothing (a long link address must not use up the
+/// text behind it) and an entity counts as the one character it is, both told
+/// apart as the toolkit's parser does: any `<` with a `>` after it opens a
+/// tag. So a cut never lands inside either.
+///
+/// What is not shown is bounded on its own: past [`MAX_TAGS`] tags the rest
+/// are dropped, as is one longer than [`MAX_TAG_LEN`], except that a link
+/// stays one, without its address (a click on it is the card's).
+fn cut_body(body: &str, chars: usize) -> String {
+    let mut out = String::new();
+    let (mut shown, mut tags) = (0, 0);
+    let mut rest = body;
+    let last_close = body.rfind('>').unwrap_or(0);
+    loop {
+        // Every tag up to the next character shown.
+        while rest.starts_with('<') && body.len() - rest.len() < last_close {
+            let end = rest.find('>').map_or(rest.len(), |at| at + 1);
+            let tag = &rest[..end];
+            tags += 1;
+            if tags <= MAX_TAGS && tag.len() <= MAX_TAG_LEN {
+                out.push_str(tag);
+            } else if tags <= MAX_TAGS && tag.starts_with("<a ") {
+                out.push_str("<a href=\"\">");
+            }
+            rest = &rest[end..];
+        }
+        let Some(c) = rest.chars().next().filter(|_| shown < chars) else {
+            return out;
+        };
+        let end = entity_len(rest).unwrap_or(c.len_utf8());
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        shown += 1;
+    }
 }
 
-/// The tags Pango markup takes.
-const MARKUP_TAGS: [&str; 11] = [
-    "b", "i", "s", "u", "big", "small", "sub", "sup", "tt", "span", "a",
-];
-
-/// The entities Pango markup names.
-const MARKUP_ENTITIES: [&str; 5] = ["amp", "lt", "gt", "quot", "apos"];
-
-/// Whether `tail` (what follows a `<` up to the cut) is a markup tag cut
-/// short: its name, or part of it, alone; or a whole name, a space, and
-/// attributes under way (an `=` among them).
-fn tag_in_progress(tail: &str) -> bool {
-    // A tag with an attribute under way is markup however long it runs: a
-    // link's address can be longer than the whole clamped body.
-    if tail
-        .split_once(' ')
-        .is_some_and(|(name, attrs)| MARKUP_TAGS.contains(&name) && attribute_begins(attrs))
-    {
-        return true;
-    }
-    if tail.len() > MAX_TAG_LEN {
-        return false;
-    }
-    let tail = tail.strip_prefix('/').unwrap_or(tail);
-    if tail.is_empty() || MARKUP_TAGS.iter().any(|tag| tag.starts_with(tail)) {
-        return true;
-    }
-    tail.split_once(' ')
-        .is_some_and(|(name, attrs)| MARKUP_TAGS.contains(&name) && attrs.contains('='))
+/// The length of the markup entity `s` starts with, if it does: one the
+/// parser shows as a single character.
+fn entity_len(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('&')?;
+    let end = body.bytes().take(MAX_ENTITY_LEN).position(|b| b == b';')?;
+    let name = &body[..end];
+    let known = match name.strip_prefix('#') {
+        Some(number) => {
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
+            };
+            u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+                .is_some()
+        }
+        None => ["amp", "lt", "gt", "quot", "apos"].contains(&name),
+    };
+    known.then_some(end + 2)
 }
 
-/// Whether `attrs` opens with an attribute and its quoted value
-/// (`href="…`), which plain text after a `<` does not.
-fn attribute_begins(attrs: &str) -> bool {
-    attrs.split_once('=').is_some_and(|(name, value)| {
-        let name = name.trim();
-        !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-            && value.trim_start().starts_with(['"', '\''])
-    })
-}
-
-/// Whether `tail` (what follows a `&` up to the cut) is an entity cut short:
-/// part of a named one, or a numeric one (`#`, `#x`, digits).
-fn entity_in_progress(tail: &str) -> bool {
-    if tail.len() > MAX_ENTITY_LEN {
-        return false;
-    }
-    if let Some(number) = tail.strip_prefix('#') {
-        let digits = number
-            .strip_prefix('x')
-            .or_else(|| number.strip_prefix('X'))
-            .map_or_else(
-                || number.chars().all(|c| c.is_ascii_digit()),
-                |hex| hex.chars().all(|c| c.is_ascii_hexdigit()),
-            );
-        return digits;
-    }
-    MARKUP_ENTITIES.iter().any(|name| name.starts_with(tail))
-}
-
-/// The longest tag [`cut_markup`] treats as cut through when no quoted
-/// attribute gives it away as one ([`attribute_begins`]).
+/// The most tags kept in a body, and the longest.
+const MAX_TAGS: usize = 64;
 const MAX_TAG_LEN: usize = 256;
 
-/// The longest entity name [`cut_markup`] treats as cut through (`&#x10FFFF`
-/// is the longest the parser takes).
-const MAX_ENTITY_LEN: usize = 9;
+/// The longest entity the markup parser takes, without its `&`
+/// (`#x10FFFF;`, and one to spare).
+const MAX_ENTITY_LEN: usize = 10;
 
 /// The surface's input region for a laid-out stack: each card's own border
 /// box, so the gaps between cards (the stack's spacing, and any CSS margin
@@ -1084,7 +1091,7 @@ fn slim(mut card: Notification) -> Notification {
     }
     cut(&mut card.app_name, MAX_KEPT_LINE);
     cut(&mut card.summary, MAX_KEPT_LINE);
-    cut(&mut card.body, MAX_KEPT_BODY);
+    card.body = cut_body(&card.body, MAX_KEPT_BODY);
     if let Some(category) = &mut card.category {
         cut(category, MAX_KEPT_LINE);
     }
@@ -1171,7 +1178,8 @@ impl Resolver {
     /// that restarted starts with DND off, and the seed is filtered by it),
     /// then the cards.
     fn seed(&mut self, active: Vec<Notification>) -> Vec<NotifMsg> {
-        let mut msgs: Vec<NotifMsg> = self.cmds.get_dnd().map(NotifMsg::Dnd).into_iter().collect();
+        let dnd = self.cmds.get_dnd();
+        let mut msgs: Vec<NotifMsg> = dnd.map(NotifMsg::Dnd).into_iter().collect();
         // Bound before decoding: the stack never shows more than the
         // model's history holds.
         let skip = active.len().saturating_sub(HISTORY_MAX);
@@ -1196,6 +1204,13 @@ impl Resolver {
             })
             .collect();
         msgs.push(NotifMsg::Seed(Arc::new(ready)));
+        // The active set leaves out what DND hides, so the stack keeps its
+        // hidden cards through a seed; this says which of them still live.
+        if dnd == Some(true)
+            && let Some(hidden) = self.cmds.get_suppressed()
+        {
+            msgs.push(NotifMsg::StillHidden(Arc::new(hidden)));
+        }
         msgs
     }
 }
@@ -1835,14 +1850,34 @@ mod tests {
 
     #[test]
     fn a_clamped_body_never_ends_inside_markup() {
-        // Cut inside a tag: `…<i` is dropped.
+        // A tag shows nothing, so it is never what the cut falls in.
         let pad = "x".repeat(MAX_BODY_CHARS - 2);
-        assert_eq!(clamp_body(&format!("{pad}<i>long</i>")), pad);
-        // Cut inside an entity: `…&am` is dropped.
-        let pad = "x".repeat(MAX_BODY_CHARS - 4);
-        assert_eq!(clamp_body(&format!("{pad}a&amp;b")), format!("{pad}a"));
+        assert_eq!(
+            clamp_body(&format!("{pad}<i>long</i>")),
+            format!("{pad}<i>lo")
+        );
+        // An entity is one character: whole, or not there.
+        let pad = "x".repeat(MAX_BODY_CHARS - 2);
+        assert_eq!(clamp_body(&format!("{pad}a&amp;b")), format!("{pad}a&amp;"));
+        assert_eq!(clamp_body(&format!("{pad}ab&amp;c")), format!("{pad}ab"));
         let short = "<b>kept</b> &amp; whole";
         assert_eq!(clamp_body(short), short);
+    }
+
+    /// What does not show is bounded too: tags without end, tags of any
+    /// length, and what only looks like an entity.
+    #[test]
+    fn hidden_markup_cannot_grow_a_body() {
+        let tags = format!("{}text", "<b>".repeat(100_000));
+        assert_eq!(
+            cut_body(&tags, 400),
+            format!("{}text", "<b>".repeat(MAX_TAGS))
+        );
+        let long = format!("<b {}>text</b>", "x".repeat(100_000));
+        assert_eq!(cut_body(&long, 400), "text</b>");
+        let fake = "&bogus1;".repeat(1000);
+        assert_eq!(cut_body(&fake, 400).len(), 400);
+        assert_eq!(cut_body(&"<".repeat(100_000), 400).len(), 400);
     }
 
     #[test]
@@ -2376,6 +2411,12 @@ mod tests {
         fn dismiss(&self, id: u32) {
             self.inner.dismiss(id);
         }
+        fn hold_expiry(&self, id: u32, hold: bool) {
+            self.inner.hold_expiry(id, hold);
+        }
+        fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
+            self.inner.get_suppressed()
+        }
         fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
             use std::sync::atomic::Ordering::SeqCst;
             if self
@@ -2564,66 +2605,22 @@ mod tests {
     }
 
     #[test]
-    fn only_markup_in_progress_is_cut() {
-        // Text that only looks like markup, ending the clamped body.
-        for tail in ["if a <b then", "x <y", "Q&A", "&nbsp", "a & b", "<z"] {
+    fn text_that_only_looks_like_markup_is_kept() {
+        for tail in [
+            "if a <b then",
+            "x <y",
+            "Q&A",
+            "&nbsp",
+            "a & b",
+            "<z",
+            "&#12",
+        ] {
             let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
             let body = format!("{pad}{tail} and more text past the cut");
             assert_eq!(clamp_body(&body), format!("{pad}{tail}").trim(), "{tail:?}");
         }
-        // Markup cut short.
-        for tail in [
-            "<sp",
-            "</b",
-            "<",
-            "<span foreground=\"re",
-            "&am",
-            "&#12",
-            "&#x1F",
-        ] {
-            let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
-            let body = format!("{pad}{tail}>more</span>; and past the cut");
-            assert_eq!(clamp_body(&body), pad, "{tail:?}");
-        }
     }
 
-    #[test]
-    fn a_failed_surface_spawn_leaves_no_forwarder_running() {
-        let bridge = Bridge::new(Arc::new(MockNotifier::default()));
-        let (tx, rx) = async_channel::unbounded::<NotifUpdate>();
-        let refuse_the_surface = |name: &'static str, body: Box<dyn FnOnce() + Send>| {
-            if name == "notifications" {
-                return Err(std::io::Error::other("EAGAIN"));
-            }
-            spawn_named(name, body)
-        };
-        assert!(!start(bridge, rx, &refuse_the_surface));
-        // The forwarder was told to stop: it dropped the receiver.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !tx.is_closed() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            tx.is_closed(),
-            "the forwarder must not outlive a failed start"
-        );
-    }
-
-    #[test]
-    fn a_failed_forwarder_spawn_starts_nothing_else() {
-        let bridge = Bridge::new(Arc::new(MockNotifier::default()));
-        let (_tx, rx) = async_channel::unbounded::<NotifUpdate>();
-        let started = std::cell::RefCell::new(Vec::new());
-        let refuse_all = |name: &'static str, _: Box<dyn FnOnce() + Send>| {
-            started.borrow_mut().push(name);
-            Err(std::io::Error::other("EAGAIN"))
-        };
-        assert!(!start(bridge, rx, &refuse_all));
-        assert_eq!(*started.borrow(), vec!["notif-forward"]);
-    }
-
-    /// Mutation check: have `NotifModel::arrive` treat any card that was put
-    /// away as a re-announce, and nothing pops up.
     #[test]
     fn the_same_notification_sent_again_pops_up_again() {
         let (mut m, mock) = view_with(vec![mk("timer", 7)]);
@@ -2811,15 +2808,170 @@ mod tests {
         assert_eq!(seeds(&inbox), 1);
     }
 
+    /// Mutation check: count every character of `body` in `cut_body` and the
+    /// text behind the address is lost.
     #[test]
-    fn a_link_cut_inside_a_long_address_leaves_no_markup() {
-        let address = format!("https://example.com/{}", "a".repeat(600));
-        for quote in ['"', '\''] {
-            let body = format!("See <a href={quote}{address}{quote}>the build</a> now");
-            assert_eq!(clamp_body(&body), "See");
+    fn a_long_link_address_does_not_use_up_the_text() {
+        // Past what a body shows, and past what the shell keeps of one.
+        for len in [100, 600, 10_000] {
+            let address = format!("https://example.com/{}", "a".repeat(len));
+            for quote in ['"', '\''] {
+                let mut card = mk("ci", 7);
+                card.body = format!("<a href={quote}{address}{quote}>The build</a> failed");
+                let body = clamp_body(&slim(card).body);
+                let (shown, _) = icedtea_ui::text::parse_markup(&body);
+                assert_eq!(shown, "The build failed", "{len}");
+                assert!(body.starts_with("<a "), "still a link: {body}");
+            }
         }
-        // As much plain text after a `<` is still text.
+        // Plain text after a `<` is still text.
         let text = format!("x <b and {}", "y = z ".repeat(100));
         assert!(clamp_body(&text).starts_with("x <b and y = z"));
+    }
+
+    /// Mutation check: have `holds` want only hovered cards and 1 is never
+    /// held.
+    #[test]
+    fn a_card_waiting_off_screen_is_held_until_it_shows() {
+        let apps = ["a", "b", "c", "d", "e"];
+        let cards: Vec<Notification> = (1u32..=5).map(|id| mk(apps[id as usize - 1], id)).collect();
+        let (mut m, mock) = view_with(cards.clone());
+        for id in 1..=4 {
+            feed(&mut m, &mock, NotifUpdate::Added(id));
+        }
+        assert!(mock.holds().is_empty(), "all on screen, all timed");
+        feed(&mut m, &mock, NotifUpdate::Added(5));
+        assert_eq!(mock.holds(), vec![(1, true)]);
+        // A reconnect: the daemon may be a new one that knows of no hold.
+        feed(&mut m, &mock, NotifUpdate::Snapshot(cards));
+        assert_eq!(mock.holds(), vec![(1, true), (1, true)]);
+        update(&mut m, NotifMsg::Dismiss(5));
+        assert_eq!(shown_ids(&m), vec![4, 3, 2, 1]);
+        assert_eq!(mock.holds().last(), Some(&(1, false)), "its turn now");
+    }
+
+    #[test]
+    fn a_hovered_card_is_held_until_the_pointer_leaves_or_it_goes() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        update(&mut m, hover(7, true));
+        update(&mut m, hover(7, true));
+        update(&mut m, hover(7, false));
+        assert_eq!(mock.holds(), vec![(7, true), (7, false)]);
+        update(&mut m, hover(7, true));
+        feed(&mut m, &mock, NotifUpdate::Suppressed(7));
+        assert_eq!(mock.holds()[2..], [(7, true), (7, false)], "DND hid it");
+    }
+
+    /// A surface that ends leaves its waiting cards held for the next one,
+    /// which lets go of what it no longer wants.
+    #[test]
+    fn holds_pass_from_one_surface_to_the_next() {
+        let kept = Kept::default();
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept.clone());
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        update(&mut m, hover(7, true));
+        drop(m);
+        assert_eq!(mock.holds(), vec![(7, true)]);
+        let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
+        assert_eq!(mock.holds(), vec![(7, true), (7, false)]);
+        assert_eq!(shown_ids(&m), vec![7]);
+    }
+
+    /// Mutation check: drop the closed arm of `update` and the daemon is
+    /// asked about an id it no longer has (or gave to another card).
+    #[test]
+    fn a_click_on_a_closed_card_only_puts_it_away() {
+        for msg in [
+            NotifMsg::Activate(7),
+            NotifMsg::Dismiss(7),
+            NotifMsg::Action {
+                id: 7,
+                key: "default".into(),
+            },
+        ] {
+            let mut card = mk("mail", 7);
+            card.resident = true;
+            let (mut m, mock) = view_with(vec![card]);
+            feed(&mut m, &mock, NotifUpdate::Added(7));
+            update(&mut m, hover(7, true));
+            feed(&mut m, &mock, NotifUpdate::Expired(7));
+            assert!(m.stack.card(7).expect("lingers").is_closed());
+            update(&mut m, msg);
+            assert!(m.stack.card(7).is_none());
+            assert!(mock.invoked().is_empty() && mock.dismissed().is_empty());
+        }
+    }
+
+    /// Mutation check: drop the `created_at_ms` test from `reseed`.
+    #[test]
+    fn a_restarted_daemons_reused_id_pops_up() {
+        let (mut m, mock) = view_with(vec![mk("mail", 1)]);
+        expire(&mut m, &mock, 1);
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 1)]));
+        assert!(m.shown().is_empty(), "the same one: seen");
+        let mut other = mk("mail", 1);
+        other.created_at_ms += 60_000;
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![other]));
+        assert_eq!(shown_ids(&m), vec![1], "same text, another notification");
+    }
+
+    /// Mutation check: have `bound` push hovered cards off, or `arm` ignore
+    /// `past_cap`.
+    #[test]
+    fn a_hovered_card_goes_past_the_cap_only_after_the_pointer() {
+        let cards: Vec<Notification> = (1..=4).map(|id| mk("chat", id)).collect();
+        let (mut m, mock) = view_with(cards);
+        feed(&mut m, &mock, NotifUpdate::Added(1));
+        update(&mut m, hover(1, true));
+        for id in 2..=4 {
+            feed(&mut m, &mock, NotifUpdate::Added(id));
+        }
+        assert_eq!(shown_ids(&m), vec![4, 3, 2, 1], "being read");
+        // From one part of the card to another, and then off it.
+        update(&mut m, hover(1, false));
+        assert_eq!(shown_ids(&m), vec![4, 3, 2, 1]);
+        update(&mut m, hover(1, true));
+        let (id, generation, after) = armed(&update(&mut m, hover(1, false)))[0];
+        assert_eq!((id, after), (1, LINGER));
+        update(&mut m, NotifMsg::Expired { id, generation });
+        assert_eq!(shown_ids(&m), vec![4, 3, 2]);
+        assert!(m.stack.history().iter().any(|n| n.id == 1), "still live");
+    }
+
+    #[test]
+    fn an_off_screen_card_past_the_cap_goes_at_once() {
+        let mut cards: Vec<Notification> = (1..=4).map(|id| mk("chat", id)).collect();
+        cards.push(mk("mail", 5));
+        let (mut m, mock) = view_with(cards);
+        feed(&mut m, &mock, NotifUpdate::Added(1));
+        update(&mut m, hover(1, true));
+        for id in 2..=5 {
+            feed(&mut m, &mock, NotifUpdate::Added(id));
+        }
+        assert_eq!(shown_ids(&m), vec![5, 4, 3, 2]);
+        assert!(!m.stack.card(1).expect("live").is_up());
+    }
+
+    /// Mutation check: drop `StillHidden` from `seed` and 8 stays listed.
+    #[test]
+    fn a_seed_under_dnd_drops_the_hidden_cards_closed_meanwhile() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7), mk("mail", 8)]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        feed(&mut m, &mock, NotifUpdate::Added(8));
+        mock.set_dnd(true);
+        feed(&mut m, &mock, NotifUpdate::DndChanged(true));
+        for id in [7, 8] {
+            feed(&mut m, &mock, NotifUpdate::Suppressed(id));
+        }
+        let listed = |m: &NotifView| m.stack.history().iter().map(|n| n.id).collect::<Vec<_>>();
+        // An older daemon cannot say: both stay.
+        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        assert_eq!(listed(&m), vec![7, 8]);
+        mock.set_suppressed(Some(vec![(7, mk("mail", 7).created_at_ms)]));
+        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        assert_eq!(listed(&m), vec![7]);
     }
 }

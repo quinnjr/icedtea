@@ -1,13 +1,14 @@
 //! The `org.icedtea.Notifications` client. A worker thread seeds from
 //! `GetActive` and forwards the daemon's signals as [`NotifUpdate`]s onto the
 //! shell's loop thread through its inbox; [`NotifierProxy`] issues commands
-//! (`InvokeAction`/`CloseNotification`/DND) with a separate blocking
-//! connection. [`NotifModel`] is the pure popup-stack both sides feed.
+//! (`InvokeAction`/`Dismiss`/`HoldExpiry`/DND) and reads single cards over a
+//! blocking connection of its own. [`NotifModel`] is the pure popup-stack both sides feed.
 //!
 //! Wire-member source of truth: `notifications/src/service.rs`. The icedtea
 //! extension interface (`org.icedtea.Notifications`) serves `GetActive`,
-//! `GetHistory`, `DismissAll`, `InvokeAction`, `SetDoNotDisturb`,
-//! `GetDoNotDisturb`; `CloseNotification` lives on the standard
+//! `GetNotification`, `GetSuppressed`, `GetHistory`, `Dismiss`, `DismissAll`,
+//! `HoldExpiry`, `InvokeAction`, `SetDoNotDisturb`, `GetDoNotDisturb`;
+//! `CloseNotification` lives on the standard
 //! `org.freedesktop.Notifications` interface at the same object path.
 //! Signals are `NotificationAdded` / `NotificationClosed` (standard) /
 //! `NotificationRemoved` / `ActionInvoked` (standard) /
@@ -51,7 +52,9 @@ const INVOKE_ACTION_MEMBER: &str = "InvokeAction";
 const CLOSE_NOTIFICATION_MEMBER: &str = "CloseNotification";
 const GET_DND_MEMBER: &str = "GetDoNotDisturb";
 const GET_NOTIFICATION_MEMBER: &str = "GetNotification";
+const GET_SUPPRESSED_MEMBER: &str = "GetSuppressed";
 const DISMISS_MEMBER: &str = "Dismiss";
+const HOLD_EXPIRY_MEMBER: &str = "HoldExpiry";
 const SET_DND_MEMBER: &str = "SetDoNotDisturb";
 
 /// Wire signal members, pinned for the same reason: the worker dispatches on
@@ -431,6 +434,13 @@ pub trait NotifierCommands {
     fn close_notification(&self, id: u32);
     /// Close `id` as the user's dismissal (reason 2), not a call's (3).
     fn dismiss(&self, id: u32);
+    /// Ask the daemon not to expire `id` (`hold`), or to start its timeout
+    /// afresh. A daemon without the method goes on expiring cards by its own
+    /// clock.
+    fn hold_expiry(&self, id: u32, hold: bool);
+    /// The live cards DND hides, as `(id, created_at_ms)`; `None` when the
+    /// daemon could not be read, or cannot say (an older one).
+    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>>;
     /// One active notification; `Ok(None)` when it is gone or suppressed.
     ///
     /// # Errors
@@ -460,6 +470,12 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     fn dismiss(&self, id: u32) {
         (**self).dismiss(id);
     }
+    fn hold_expiry(&self, id: u32, hold: bool) {
+        (**self).hold_expiry(id, hold);
+    }
+    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
+        (**self).get_suppressed()
+    }
     fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         (**self).get_notification(id)
     }
@@ -471,10 +487,19 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     }
 }
 
-/// Issues `org.icedtea.Notifications` commands from the shell's loop thread.
-/// Method calls are no-reply and sub-millisecond, so a blocking connection
-/// here is fine. Every failure collapses to a default (logged), never a
-/// panic on this foreign (loop) thread.
+/// Talks to the daemon over one blocking connection.
+///
+/// Commands (`invoke_action`, `dismiss`, `hold_expiry`, …) never block their
+/// caller, the shell's loop thread: they are queued, and a thread of the
+/// proxy's own sends each and waits for its reply, in order.
+///
+/// Reads (`get_active`, `get_notification`, …) do block: first for the
+/// commands queued before them (at most [`COMMAND_DRAIN_TIMEOUT`]), then for
+/// the reply (at most [`CALL_TIMEOUT`]), so up to 40 s against a daemon that
+/// answers nothing. They belong on a worker thread, never the loop thread.
+///
+/// Every failure collapses to a default (logged), never a panic on a foreign
+/// thread.
 pub struct NotifierProxy {
     conn: zbus::blocking::Connection,
     /// The command queue (see [`NotifierProxy::fire`]); `None` when its
@@ -702,7 +727,7 @@ impl NotifierCommands for NotifierProxy {
     fn get_history(&self) -> Option<Vec<Notification>> {
         self.get_vec(ICEDTEA_IFACE, GET_HISTORY_MEMBER)
     }
-    // The four commands below run on the proxy's command thread, in order,
+    // The commands below run on the proxy's command thread, in order,
     // so the UI thread that issues them never waits on the bus (a stalled
     // daemon, or a name owner that never replies, must not freeze a click),
     // while the daemon's answer is still read: a failure (no such method on
@@ -726,10 +751,12 @@ impl NotifierCommands for NotifierProxy {
             "CloseNotification",
         );
     }
-    // `Dismiss` and `GetNotification` are newer than the daemon may be:
-    // it is bus-activated and long-lived, so after an upgrade the old
-    // binary can still own the name. Each falls back to what such a daemon
-    // has: a call's close, and the active set filtered by id.
+    // `Dismiss`, `GetNotification`, `HoldExpiry` and `GetSuppressed` are
+    // newer than the daemon may be: it is bus-activated and long-lived, so
+    // after an upgrade the old binary can still own the name. The first two
+    // fall back to what such a daemon has: a call's close, and the active
+    // set filtered by id. The other two have no equivalent there: cards
+    // expire by the daemon's clock alone, and the hidden ones are not known.
     fn dismiss(&self, id: u32) {
         let command: Command = Box::new(move |conn: &zbus::blocking::Connection| {
             let call = |iface: &str, member: &str| {
@@ -769,6 +796,36 @@ impl NotifierCommands for NotifierProxy {
         };
         Ok(cards.into_iter().find(|n| n.id == id))
     }
+    fn hold_expiry(&self, id: u32, hold: bool) {
+        self.queue(Box::new(move |conn: &zbus::blocking::Connection| {
+            let result = conn.call_method(
+                Some(NOTIF_BUS_NAME),
+                NOTIF_PATH,
+                Some(ICEDTEA_IFACE),
+                HOLD_EXPIRY_MEMBER,
+                &(id, hold),
+            );
+            match result {
+                Ok(_) => {}
+                Err(err) if is_unknown_method(&err) => {
+                    tracing::debug!("the notification daemon has no HoldExpiry");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, what = "HoldExpiry", "a notification command failed");
+                }
+            }
+        }));
+    }
+    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
+        match self.try_call_with(ICEDTEA_IFACE, GET_SUPPRESSED_MEMBER, &()) {
+            Ok(hidden) => hidden,
+            Err(err) if is_unknown_method(&err) => None,
+            Err(err) => {
+                tracing::warn!(?err, "GetSuppressed failed; treating as unreachable");
+                None
+            }
+        }
+    }
     fn get_dnd(&self) -> Option<bool> {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
     }
@@ -788,6 +845,8 @@ pub struct MockNotifier {
     invoked: Mutex<Vec<(u32, String)>>,
     closed: Mutex<Vec<u32>>,
     dismissed: Mutex<Vec<u32>>,
+    holds: Mutex<Vec<(u32, bool)>>,
+    suppressed: Mutex<Option<Vec<(u32, u64)>>>,
     dnd_sets: Mutex<Vec<bool>>,
 }
 
@@ -817,6 +876,18 @@ impl MockNotifier {
 
     pub fn dismissed(&self) -> Vec<u32> {
         snapshot(&self.dismissed)
+    }
+
+    /// Every `hold_expiry` call, in order.
+    pub fn holds(&self) -> Vec<(u32, bool)> {
+        snapshot(&self.holds)
+    }
+
+    /// What `get_suppressed` answers (`None`, an older daemon, by default).
+    pub fn set_suppressed(&self, hidden: Option<Vec<(u32, u64)>>) {
+        if let Ok(mut guard) = self.suppressed.lock() {
+            *guard = hidden;
+        }
     }
 
     /// Every `set_dnd` argument in order (the last is the current intent).
@@ -859,6 +930,12 @@ impl NotifierCommands for MockNotifier {
     fn dismiss(&self, id: u32) {
         record(&self.dismissed, id);
     }
+    fn hold_expiry(&self, id: u32, hold: bool) {
+        record(&self.holds, (id, hold));
+    }
+    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
+        snapshot(&self.suppressed)
+    }
     fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         Ok(snapshot(&self.active).into_iter().find(|n| n.id == id))
     }
@@ -898,7 +975,9 @@ pub(crate) struct Card {
     popup: Popup,
     /// The daemon expired it while the pointer was on it: no longer live (nor
     /// in [`NotifModel::history`]), only kept on screen until the pointer
-    /// leaves.
+    /// leaves. A hold ([`NotifModel::holds`]) normally prevents that; it is
+    /// left for a daemon without holds, and for an expiry already on its way
+    /// when the pointer arrived.
     closed: bool,
     pub(crate) hovered: bool,
     /// The running popup timer's generation; `None` when none runs (hovered,
@@ -972,11 +1051,16 @@ fn same_content(a: &Notification, b: &Notification) -> bool {
 ///
 /// Closed cards leave the model; the daemon's bounded closed ring is re-read
 /// via `GetHistory` by the center itself. No expiry heap anywhere: the daemon
-/// owns expiry; a popup's own timeout only puts the popup away.
+/// owns expiry; a popup's own timeout only puts the popup away. While that
+/// timeout is not running, because the card waits off screen or the pointer
+/// is on it, the daemon is asked to hold its own ([`NotifModel::holds`]).
 #[derive(Debug, Default)]
 pub struct NotifModel {
     cards: Vec<Card>,
     dnd: bool,
+    /// The ids the daemon was asked to hold. Outlives a surface, as the
+    /// cards waiting for the next one stay held.
+    held: std::collections::BTreeSet<u32>,
 }
 
 impl NotifModel {
@@ -1061,8 +1145,10 @@ impl NotifModel {
 
     /// [`NotifModel::apply_snapshot`], with each card's decoded image.
     ///
-    /// A card already here with the same content keeps its popup's state: one
-    /// put away stays away. A card the set lacks is gone, with two
+    /// A card already here keeps its popup's state, one put away staying
+    /// away, if it is still the same notification: same content, sent at the
+    /// same time. An app that notified again in the meantime (or a restarted
+    /// daemon giving the id to another) moves that time, and it pops up. A card the set lacks is gone, with two
     /// exceptions: while DND is on the set leaves out the cards it hides, so
     /// those are kept, hidden; and one lingering under the pointer stays.
     pub(crate) fn reseed(&mut self, active: Vec<(Notification, Option<DecodedPicture>)>) {
@@ -1079,7 +1165,9 @@ impl NotifModel {
             let mut card = Card::new(n, image);
             let mut seen = false;
             if let Some(was) = was {
-                seen = was.seen() && same_content(&was.n, &card.n);
+                seen = was.seen()
+                    && was.n.created_at_ms == card.n.created_at_ms
+                    && same_content(&was.n, &card.n);
                 // Hover is about the node under the pointer, whatever it now
                 // says: no fresh pointer-enter comes while the pointer rests.
                 card.hovered = was.hovered;
@@ -1107,6 +1195,63 @@ impl NotifModel {
             self.cards.insert(at, card);
         }
         self.bound();
+    }
+
+    /// The daemon's own list of the cards DND hides, as `(id,
+    /// created_at_ms)`: a hidden card it lacks was closed (or replaced) while
+    /// no one was listening, and goes.
+    pub(crate) fn still_hidden(&mut self, hidden: &[(u32, u64)]) {
+        self.cards.retain(|card| {
+            !matches!(card.popup, Popup::Hidden { .. })
+                || hidden.contains(&(card.n.id, card.n.created_at_ms))
+        });
+    }
+
+    /// What to tell the daemon so that it holds the expiry of exactly the
+    /// cards whose popup is up but whose own clock is stopped: those past
+    /// the `shown` on screen, not seen yet, and the one under the pointer.
+    /// As `(id, hold)`, releases first.
+    ///
+    /// `afresh` repeats the holds already asked for: the daemon may be
+    /// another one by now, which knows of none.
+    pub(crate) fn holds(&mut self, shown: usize, afresh: bool) -> Vec<(u32, bool)> {
+        let wanted: std::collections::BTreeSet<u32> = self
+            .up()
+            .enumerate()
+            .filter(|(at, card)| !card.closed && (card.hovered || *at >= shown))
+            .map(|(_, card)| card.n.id)
+            .collect();
+        let calls = self
+            .held
+            .difference(&wanted)
+            .map(|id| (*id, false))
+            .chain(
+                wanted
+                    .iter()
+                    .filter(|id| afresh || !self.held.contains(id))
+                    .map(|id| (*id, true)),
+            )
+            .collect();
+        self.held = wanted;
+        calls
+    }
+
+    /// Whether `id` is up only because the pointer kept [`NotifModel::bound`]
+    /// from putting it away: its app has [`MAX_VISIBLE_PER_APP`] newer popups
+    /// up.
+    pub(crate) fn past_cap(&self, id: u32) -> bool {
+        let Some(card) = self.card(id).filter(|card| card.is_up()) else {
+            return false;
+        };
+        card.n.urgency != Urgency::Critical
+            && self
+                .up()
+                .take_while(|newer| newer.n.id != id)
+                .filter(|newer| {
+                    newer.n.urgency != Urgency::Critical && newer.n.app_name == card.n.app_name
+                })
+                .count()
+                >= MAX_VISIBLE_PER_APP
     }
 
     /// Mirror the daemon's DND flag (driven by `get_dnd` / `DndChanged`).
@@ -1166,11 +1311,21 @@ impl NotifModel {
             .rev()
             .filter(|card| card.is_up())
             .skip(shown);
+        let mut unhovered = Vec::new();
         for card in off_screen {
+            if card.hovered {
+                unhovered.push(card.n.id);
+            }
             card.hovered = false;
             card.timer = None;
             if card.closed {
                 card.go(Popup::Away);
+            }
+        }
+        // The pointer no longer keeps a card past its app's cap.
+        for id in unhovered {
+            if self.past_cap(id) {
+                self.put_away(id);
             }
         }
         self.drop_closed();
@@ -1184,7 +1339,9 @@ impl NotifModel {
     }
 
     /// Enforce both bounds: [`HISTORY_MAX`] cards (oldest dropped first,
-    /// popup and all) and [`MAX_VISIBLE_PER_APP`] popups per app.
+    /// popup and all) and [`MAX_VISIBLE_PER_APP`] popups per app. A card
+    /// under the pointer is being read and stays past its cap; it goes soon
+    /// after the pointer does ([`NotifModel::past_cap`]).
     fn bound(&mut self) {
         let over = self.cards.len().saturating_sub(HISTORY_MAX);
         self.cards.drain(..over);
@@ -1196,7 +1353,7 @@ impl NotifModel {
             }
             let count = counts.entry(&card.n.app_name).or_default();
             *count += 1;
-            if *count > MAX_VISIBLE_PER_APP {
+            if *count > MAX_VISIBLE_PER_APP && !card.hovered {
                 pushed_off.push(at);
             }
         }
@@ -1401,6 +1558,10 @@ mod tests {
             (GET_HISTORY_MEMBER, "fn get_history"),
             (INVOKE_ACTION_MEMBER, "fn invoke_action"),
             (GET_DND_MEMBER, "fn get_do_not_disturb"),
+            (GET_NOTIFICATION_MEMBER, "fn get_notification"),
+            (GET_SUPPRESSED_MEMBER, "fn get_suppressed"),
+            (DISMISS_MEMBER, "fn dismiss"),
+            (HOLD_EXPIRY_MEMBER, "fn hold_expiry"),
             (SET_DND_MEMBER, "fn set_do_not_disturb"),
         ] {
             assert!(

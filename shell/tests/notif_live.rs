@@ -106,6 +106,27 @@ fn notifier_proxy_commands_reach_the_real_service() {
     let active = proxy.get_active().expect("GetActive must succeed");
     assert!(active.iter().any(|n| n.id == id));
 
+    // A hold stops the daemon's clock for the card, and releasing it starts
+    // it again: with neither, the deadline would stay as it was.
+    let deadline = || {
+        proxy
+            .get_notification(id)
+            .expect("reachable")
+            .expect("live")
+            .expire_at_ms
+    };
+    assert!(deadline().is_some());
+    proxy.hold_expiry(id, true);
+    assert_eq!(deadline(), None, "held");
+    proxy.hold_expiry(id, false);
+    assert!(deadline().is_some(), "counting again");
+    // What DND hides, by id and creation time.
+    assert_eq!(proxy.get_suppressed(), Some(Vec::new()));
+    proxy.set_dnd(true);
+    let hidden = proxy.get_suppressed().expect("GetSuppressed must succeed");
+    assert_eq!(hidden.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
+    proxy.set_dnd(false);
+
     // Actions and dismissal reach the service: invoking the default action
     // on a non-resident card removes it (daemon `invoke_action` semantics).
     proxy.invoke_action(id, "default");
@@ -277,6 +298,9 @@ fn the_proxy_falls_back_on_an_older_daemon() {
 
     let card = proxy.get_notification(9);
     let unknown = proxy.get_notification(8);
+    // Nothing to fall back to: the calls just do nothing.
+    proxy.hold_expiry(9, true);
+    let hidden = proxy.get_suppressed();
     proxy.dismiss(7);
     // A read drains the command queue, so the dismissal has been answered.
     let _ = proxy.get_active();
@@ -288,6 +312,7 @@ fn the_proxy_falls_back_on_an_older_daemon() {
         "fetched from the active set"
     );
     assert_eq!(unknown, Ok(None), "an id the active set lacks is gone");
+    assert_eq!(hidden, None, "it cannot say, which is not an empty list");
     assert_eq!(got, vec![7], "the dismissal reaches the daemon as a close");
 }
 
