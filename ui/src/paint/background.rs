@@ -12,6 +12,7 @@ use crate::css::computed::BackgroundLayer;
 use crate::css::value::image::{GradientKind, radial_radii};
 use crate::css::value::{BgSize, Gradient, Image, Keyword, LengthCtx, Position, RepeatStyle, Rgba};
 use crate::layout::{Allocation, Rect};
+use crate::paint::geometry::clip_rounded;
 use crate::paint::{PaintCx, fill_paint, radii_for_box, rounded_rect_path};
 
 /// Paint the background colour and every layer of `layers`.
@@ -61,8 +62,12 @@ fn paint_layer(
     }
 
     let save = canvas.save();
-    let clip_path = rounded_rect_path(clip_rect, &radii_for_box(radii, alloc, layer.clip));
-    canvas.clip_path(&clip_path, ClipOp::Intersect, true);
+    clip_rounded(
+        canvas,
+        clip_rect,
+        &radii_for_box(radii, alloc, layer.clip),
+        ClipOp::Intersect,
+    );
 
     // `background-size`, `-position` and `-repeat` apply to *every* layer
     // image, not just `url()`: a gradient or an `image(<color>)` is sized and

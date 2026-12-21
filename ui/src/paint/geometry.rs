@@ -7,6 +7,7 @@
 //! rounded shape in this crate is built here, out of straight segments and
 //! SVG-form elliptical arcs.
 
+use skia_rs_safe::canvas::{Canvas, ClipOp};
 use skia_rs_safe::path::{FillType, Path, PathBuilder};
 
 use crate::layout::Rect;
@@ -86,6 +87,31 @@ pub fn inner_radii(radii: &[[f32; 2]; 4], sides: [f32; 4]) -> [[f32; 2]; 4] {
         shrink(radii[2], right, bottom),
         shrink(radii[3], left, bottom),
     ]
+}
+
+/// Clip `canvas` to `rect` with rounded corners, or to all but that.
+///
+/// The rasterizer finds a path's coverage by testing sixteen points in every
+/// pixel of the surface against it, which for a window-sized box takes longer
+/// than all of the rest of its painting. Most boxes that size are square, and
+/// a rectangle's coverage is simple arithmetic.
+pub fn clip_rounded(canvas: &mut Canvas<'_>, rect: Rect, radii: &[[f32; 2]; 4], op: ClipOp) {
+    let square = radii
+        .iter()
+        .all(|[x, y]| sane(*x) == 0.0 || sane(*y) == 0.0);
+    let finite = [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|v| v.is_finite());
+    if square && finite {
+        let (right, bottom) = (rect.x + sane(rect.width), rect.y + sane(rect.height));
+        canvas.clip_rect(
+            &skia_rs_safe::core::Rect::new(rect.x, rect.y, right, bottom),
+            op,
+            true,
+        );
+    } else {
+        canvas.clip_path(&rounded_rect_path(rect, radii), op, true);
+    }
 }
 
 /// A closed path around `rect` with per-corner elliptical radii.
@@ -186,13 +212,60 @@ pub fn side_wedge_path(outer: Rect, inner: Rect, side: Side) -> Path {
 #[cfg(test)]
 mod tests {
     use super::{
-        Side, clamp_radii, inner_radii, rounded_rect_path, rounded_ring_path, side_wedge_path,
+        Side, clamp_radii, clip_rounded, inner_radii, rounded_rect_path, rounded_ring_path,
+        side_wedge_path,
     };
     use crate::layout::Rect;
     use skia_rs_safe::core::Point;
     use skia_rs_safe::path::FillType;
 
     const SQUARE: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
+
+    /// Clipping to a square box as a rectangle covers what its path does.
+    // Mutation check: always clip to the path, and the first half fails; clip
+    // a rounded box to its rectangle, and the second does.
+    #[test]
+    fn a_square_box_is_clipped_as_the_rectangle_it_is() {
+        use skia_rs_safe::canvas::{Canvas, ClipOp, DrawCommand, Surface};
+        let rect = Rect::new(3.0, 4.0, 10.0, 8.0);
+        let round = [[0.0, 0.0], [3.0, 3.0], [0.0, 0.0], [0.0, 0.0]];
+        let paint = crate::paint::fill_paint(crate::css::value::Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        let everything = rounded_rect_path(Rect::new(0.0, 0.0, 20.0, 20.0), &SQUARE);
+        for op in [ClipOp::Intersect, ClipOp::Difference] {
+            for (radii, as_rect) in [(SQUARE, true), (round, false)] {
+                let mut commands = Vec::new();
+                clip_rounded(
+                    &mut Canvas::new_recording(&mut commands, 20, 20),
+                    rect,
+                    &radii,
+                    op,
+                );
+                assert_eq!(
+                    matches!(commands.as_slice(), [DrawCommand::ClipRect { .. }]),
+                    as_rect,
+                    "{op:?} {radii:?}: {commands:?}"
+                );
+
+                let painted = |clip: &dyn Fn(&mut Canvas<'_>)| {
+                    let mut surface = Surface::new_raster_n32_premul(20, 20).expect("surface");
+                    let mut canvas = surface.canvas();
+                    clip(&mut canvas);
+                    canvas.draw_path(&everything, &paint);
+                    drop(canvas);
+                    surface.pixels().to_vec()
+                };
+                let ours = painted(&|canvas| clip_rounded(canvas, rect, &radii, op));
+                let path =
+                    painted(&|canvas| canvas.clip_path(&rounded_rect_path(rect, &radii), op, true));
+                assert!(ours == path, "{op:?} {radii:?} covers something else");
+            }
+        }
+    }
 
     #[test]
     fn a_square_rect_is_four_lines_and_its_bounds_are_the_rect() {

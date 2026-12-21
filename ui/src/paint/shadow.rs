@@ -11,7 +11,7 @@ use crate::css::value::{ColorValue, LengthCtx, Rgba, Shadow};
 use crate::layout::{Allocation, Rect};
 use crate::paint::blur::{blur_reach, blurred_image, sigma_for_blur_radius, sigma_within_pad};
 use crate::paint::fill_paint;
-use crate::paint::geometry::{inner_radii, rounded_rect_path, rounded_ring_path};
+use crate::paint::geometry::{clip_rounded, inner_radii, rounded_rect_path, rounded_ring_path};
 
 /// A fill paint for a shape that is about to be box-blurred, with
 /// anti-aliasing off.
@@ -143,7 +143,7 @@ fn paint_outset(
     // Filling the whole shape instead put an opaque core under the element,
     // which shows through any translucent background.
     let save = canvas.save();
-    canvas.clip_path(&rounded_rect_path(base, radii), ClipOp::Difference, true);
+    clip_rounded(canvas, base, radii, ClipOp::Difference);
     if blur <= 0.0 || blur_reach(sigma_for_blur_radius(blur)) <= 0.0 {
         // A blur too small for the box approximation to resolve (under
         // ~1.2px) used to take the offscreen path, where the pre-blur shape
@@ -245,11 +245,7 @@ fn paint_inset(
     let hole_radii = spread_radii(&outer_radii, -spread);
 
     let save = canvas.save();
-    canvas.clip_path(
-        &rounded_rect_path(outer, &outer_radii),
-        ClipOp::Intersect,
-        true,
-    );
+    clip_rounded(canvas, outer, &outer_radii, ClipOp::Intersect);
     // CSS Backgrounds L3 §7.1.1: an inner shadow fills *everything outside*
     // the offset, spread inner rectangle, clipped to the padding box -- it
     // is not a ring bounded at the padding box. Bounding it there made
