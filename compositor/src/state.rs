@@ -6201,6 +6201,50 @@ impl State {
     /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
     /// exactly the part of this method that stays testable without a live
     /// pointer.
+    /// Reframe `window_id` around `drawn`, the window geometry its client
+    /// committed, when that differs from the frame's content size -- see
+    /// `ToplevelHandler::surface_committed` for why and when. The frame
+    /// keeps its top-left corner. A no-op mid-resize (the pointer drives
+    /// the size), maximized (xdg-shell obliges the client to fill the
+    /// size it is given, and a window a rule maximizes at map must not be
+    /// shrunk to the placeholder it first drew), fullscreen (the client is
+    /// centred and letterboxed rather than reframed), or for an empty
+    /// geometry (nothing drawn yet).
+    fn adopt_drawn_size(&mut self, window_id: WindowId, drawn: wlr::Box2D) {
+        if self.resize.window_id() == Some(window_id) {
+            return;
+        }
+        let Some(w) = self.window_manager.get(window_id) else {
+            return;
+        };
+        if w.fullscreen || w.maximized || drawn.width <= 0 || drawn.height <= 0 {
+            return;
+        }
+
+        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, false);
+        let content = crate::decoration::content_rect(w.geometry, ssd);
+        if (drawn.width, drawn.height) == (content.width, content.height) {
+            return;
+        }
+        let frame = crate::decoration::frame_rect(
+            icedtea_contract::Rectangle {
+                width: drawn.width,
+                height: drawn.height,
+                ..content
+            },
+            ssd,
+        );
+        tracing::debug!(
+            ?window_id,
+            configured = ?(content.width, content.height),
+            drawn = ?(drawn.width, drawn.height),
+            "the client drew a different size than configured; reframing"
+        );
+        self.window_manager.set_geometry(window_id, frame);
+        self.sync_window_to_scene(window_id);
+        self.emit_pending();
+    }
+
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
         if !self.pointer_pressed {
             return;
@@ -7715,6 +7759,7 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.window_manager.set_mapped(window_id, true);
             self.sync_window_to_scene(window_id);
+            self.adopt_drawn_size(window_id, toplevel.window_geometry());
             self.emit_pending();
             return;
         }
@@ -7723,6 +7768,14 @@ impl wlr::ToplevelHandler for State {
         let pid = toplevel.pid().unwrap_or(0);
         tracing::info!(?id, %app_id, %title, pid, "toplevel mapped");
         self.new_toplevel(key, &app_id, &title, pid);
+        // The map commit is the client's answer to the initial configure,
+        // already acked, and an idle client may not commit again: frame
+        // what it mapped with now. The configure `new_toplevel` just
+        // scheduled has not gone out yet, so the reframe's size replaces
+        // it rather than following it.
+        if let Some(window_id) = self.wayland.window_for(key) {
+            self.adopt_drawn_size(window_id, toplevel.window_geometry());
+        }
     }
 
     fn unmapped(&mut self, id: wlr::ToplevelId) {
@@ -7860,9 +7913,9 @@ impl wlr::ToplevelHandler for State {
     ///
     /// Not while a configure is pending: a commit then still answers an
     /// earlier one, and adopting it would undo the resize or maximize just
-    /// asked for. Not mid-resize, where the pointer drives the size, nor
-    /// fullscreen, where the client is told the output's size and anything
-    /// it commits is centred and letterboxed rather than reframed.
+    /// asked for. The map commit, which comes before the window is
+    /// modelled, is adopted from `mapped`; [`State::adopt_drawn_size`] has
+    /// the remaining exceptions.
     fn surface_committed(&mut self, surface: &wlr::Surface<'_>) {
         let Some(toplevel) = wlr::Toplevel::from_surface(surface) else {
             return;
@@ -7872,43 +7925,11 @@ impl wlr::ToplevelHandler for State {
         }
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
         let Some(window_id) = self.wayland.window_for(key) else {
+            // Not modelled yet: this is the commit that maps the window,
+            // which `mapped` adopts itself once the row exists.
             return;
         };
-        if self.resize.window_id() == Some(window_id) {
-            return;
-        }
-        let Some(w) = self.window_manager.get(window_id) else {
-            return;
-        };
-        if w.fullscreen {
-            return;
-        }
-        let drawn = toplevel.window_geometry();
-        if drawn.width <= 0 || drawn.height <= 0 {
-            return;
-        }
-        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, false);
-        let content = crate::decoration::content_rect(w.geometry, ssd);
-        if (drawn.width, drawn.height) == (content.width, content.height) {
-            return;
-        }
-        let frame = crate::decoration::frame_rect(
-            icedtea_contract::Rectangle {
-                width: drawn.width,
-                height: drawn.height,
-                ..content
-            },
-            ssd,
-        );
-        tracing::debug!(
-            ?window_id,
-            configured = ?(content.width, content.height),
-            drawn = ?(drawn.width, drawn.height),
-            "the client drew a different size than configured; reframing"
-        );
-        self.window_manager.set_geometry(window_id, frame);
-        self.sync_window_to_scene(window_id);
-        self.emit_pending();
+        self.adopt_drawn_size(window_id, toplevel.window_geometry());
     }
 
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {

@@ -4515,3 +4515,65 @@ fn a_commit_before_the_client_acks_a_maximize_does_not_undo_it() {
     );
     client.detach();
 }
+
+/// The same, for the size a client *maps* with: foot's first frame is
+/// already snapped to its cell grid, and an idle terminal may never commit
+/// again, so the frame must follow the map commit itself -- the commit that
+/// arrives before the compositor has a model window for it.
+#[test]
+fn the_window_frame_follows_the_size_the_client_maps_with() {
+    let comp = Compositor::spawn();
+    let reference = TestClient::map_toplevel(&comp.socket, "ref.app", "ref");
+    let configured = comp.snapshot().windows[0].geometry;
+    reference.detach();
+    comp.wait_event(|e| matches!(e, Event::WindowClosed(_)));
+
+    let client = TestClient::map_toplevel_drawn(&comp.socket, "grid.app", "grid", (-4, -6));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let drawn = || {
+        comp.snapshot()
+            .windows
+            .iter()
+            .find(|w| w.app_id == "grid.app")
+            .map(|w| w.geometry)
+    };
+    while drawn().map(|g| (g.width, g.height))
+        != Some((configured.width - 4, configured.height - 6))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let geometry = drawn().expect("the window is in the model");
+    assert_eq!(
+        (geometry.width, geometry.height),
+        (configured.width - 4, configured.height - 6),
+        "the frame is sized to what the client mapped with, not what it was told"
+    );
+    client.detach();
+}
+
+/// A maximized window keeps the size it was maximized to even when the
+/// client draws a little less (xdg-shell obliges it to fill): the frame is
+/// the compositor's to choose there, not the client's.
+#[test]
+fn a_maximized_window_is_not_reframed_to_what_the_client_draws() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_toplevel(&comp.socket, "max.app", "max");
+    let opened = comp.wait_event(|e| matches!(e, Event::WindowOpened(w) if w.app_id == "max.app"));
+    let Event::WindowOpened(info) = opened else {
+        unreachable!()
+    };
+    let seen = client.configure_count();
+    comp.send(icedtea_compositor::dbus::DbCommand::Maximize(info.id, true));
+    assert!(client.wait_until(|c| c.configure_count() > seen));
+    let maximized = comp.snapshot().windows[0].geometry;
+    let (w, h) = client.last_configure().expect("maximize configure");
+
+    // Acked (the wait above dispatched it), then a commit a cell short.
+    client.attach_pattern_buffer(w - 4, h - 6, |_, _| 0x0030_3030);
+    client.commit();
+    let _ = client.wait_until_timeout(std::time::Duration::from_millis(100), |_| false);
+    comp.settle();
+    assert_eq!(comp.snapshot().windows[0].geometry, maximized);
+    client.detach();
+}
