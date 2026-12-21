@@ -162,7 +162,7 @@ fn resample(image: &Image, px: i32) -> Option<Image> {
     for (y, line) in source.chunks_exact(width * 4).enumerate() {
         for (x, (first, weights)) in columns.iter().enumerate() {
             let out = &mut across[y * size + x];
-            for (pixel, weight) in line.chunks_exact(4).skip(*first).zip(weights) {
+            for (pixel, weight) in line.as_chunks::<4>().0.iter().skip(*first).zip(weights) {
                 for (sum, channel) in out.iter_mut().zip(pixel) {
                     *sum += f32::from(*channel) * weight;
                 }
