@@ -980,6 +980,9 @@ pub(crate) struct Card {
     /// when the pointer arrived.
     closed: bool,
     pub(crate) hovered: bool,
+    /// The leave that is settling, by its generation: `hovered` still holds
+    /// until it has (see `LINGER` in `notif_view.rs`).
+    pub(crate) leaving: Option<u64>,
     /// The running popup timer's generation; `None` when none runs (hovered,
     /// critical, off screen, or not armed yet).
     pub(crate) timer: Option<u64>,
@@ -994,9 +997,48 @@ impl Card {
             popup: Popup::Up,
             closed: false,
             hovered: false,
+            leaving: None,
             timer: None,
             image,
         }
+    }
+
+    /// The card `n` makes, given the one its id had before, if any: the one
+    /// place that decides what carries over, for a card announced on its own
+    /// ([`NotifModel::arrive`]) as for one in a whole set
+    /// ([`NotifModel::reseed`]).
+    ///
+    /// It is the same notification if it was sent at the same time (the
+    /// daemon moves `created_at_ms` whenever the app notifies, and only
+    /// then) and shows the same: DND lifting announces it again, and an
+    /// update can cross the seed that holds it. A popup the user is done with
+    /// then stays away, and one still up keeps its clock. Otherwise the app
+    /// notified again, or a restarted daemon gave the id to another: it pops
+    /// up afresh.
+    ///
+    /// Daemons before `GetSuppressed` moved the time as DND lifted too. With
+    /// one of those, a popup seen before DND pops up once more after it: that
+    /// cannot be told from its app sending it again, which must not be
+    /// missed.
+    fn succeed(was: Option<Card>, n: Notification, image: Option<DecodedPicture>) -> (Card, bool) {
+        let mut card = Card::new(n, image);
+        let Some(was) = was else {
+            return (card, false);
+        };
+        let same = was.n.created_at_ms == card.n.created_at_ms && same_content(&was.n, &card.n);
+        // Hover is about the node under the pointer, whatever it now says: no
+        // fresh pointer-enter comes while the pointer rests on it, nor a
+        // second leave after the one still settling.
+        card.hovered = was.hovered;
+        card.leaving = was.leaving;
+        card.timer = was.timer.filter(|_| same);
+        (card, same && was.seen())
+    }
+
+    /// The pointer is not on this card, or can no longer be told to be.
+    fn unhover(&mut self) {
+        self.hovered = false;
+        self.leaving = None;
     }
 
     pub(crate) fn is_up(&self) -> bool {
@@ -1016,7 +1058,7 @@ impl Card {
     fn go(&mut self, popup: Popup) {
         self.popup = popup;
         if popup != Popup::Up {
-            self.hovered = false;
+            self.unhover();
             self.timer = None;
             self.image = None;
         }
@@ -1066,26 +1108,32 @@ pub struct NotifModel {
 impl NotifModel {
     /// Record an added notification, in place of any card with its id (the
     /// daemon updates in place on `replaces_id` and re-emits `Added` for the
-    /// existing id). Its popup goes up, on top, unless DND holds it back.
+    /// existing id). Its popup goes up, unless DND holds it back, in its
+    /// place by the time it was sent: on top, as nothing is newer.
     pub fn apply_added(&mut self, n: Notification) {
         self.arrive(n, None);
     }
 
     /// [`NotifModel::apply_added`], with the card's decoded image.
     ///
-    /// Every arrival is the app notifying (again), so it pops up, unchanged
-    /// content included. The one exception is the daemon re-announcing what
-    /// DND hid: a popup the user was done with before DND stays away.
+    /// The daemon announces a card as its app sends it, and once more when DND
+    /// that hid it lifts; [`Card::succeed`] tells the two apart.
     pub(crate) fn arrive(&mut self, n: Notification, image: Option<DecodedPicture>) {
         let was = self.take(n.id);
-        let reannounced = was.as_ref().is_some_and(|was| {
-            was.popup == Popup::Hidden { seen: true } && same_content(&was.n, &n)
-        });
-        let mut card = Card::new(n, image);
-        card.hovered = was.is_some_and(|was| was.hovered);
-        card.go(self.place(card.n.urgency, reannounced));
-        self.cards.push(card);
+        let (mut card, seen) = Card::succeed(was, n, image);
+        card.go(self.place(card.n.urgency, seen));
+        self.insert(card);
         self.bound();
+    }
+
+    /// List `card` in its place: by the time it was sent, whichever way and
+    /// in whatever order cards get here. Equal times (only an old daemon has
+    /// them) go in order of arrival.
+    fn insert(&mut self, card: Card) {
+        let at = self
+            .cards
+            .partition_point(|other| other.n.created_at_ms <= card.n.created_at_ms);
+        self.cards.insert(at, card);
     }
 
     /// Where a listed card's popup belongs, given whether the user is done
@@ -1137,6 +1185,20 @@ impl NotifModel {
         self.drop_closed();
     }
 
+    /// The pointer has left a card and not come back. One that only the
+    /// pointer kept on screen goes: the daemon closed it, or its app has
+    /// newer popups enough.
+    pub(crate) fn pointer_left(&mut self, id: u32) {
+        let past_cap = self.past_cap(id);
+        let Some(card) = self.card_mut(id) else {
+            return;
+        };
+        card.unhover();
+        if card.closed || past_cap {
+            self.put_away(id);
+        }
+    }
+
     /// Seed (or re-seed after a reconnect) from `GetActive`: the cards become
     /// what it lists, oldest first.
     pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
@@ -1145,13 +1207,15 @@ impl NotifModel {
 
     /// [`NotifModel::apply_snapshot`], with each card's decoded image.
     ///
-    /// A card already here keeps its popup's state, one put away staying
-    /// away, if it is still the same notification: same content, sent at the
-    /// same time. An app that notified again in the meantime (or a restarted
-    /// daemon giving the id to another) moves that time, and it pops up. A card the set lacks is gone, with two
-    /// exceptions: while DND is on the set leaves out the cards it hides, so
-    /// those are kept, hidden; and one lingering under the pointer stays.
-    pub(crate) fn reseed(&mut self, active: Vec<(Notification, Option<DecodedPicture>)>) {
+    /// What a card already here carries over is [`Card::succeed`]'s to say. A
+    /// card the set lacks is gone, with two exceptions: while DND is on the
+    /// set leaves out the cards it hides, so those are kept, hidden; and one
+    /// lingering under the pointer stays.
+    ///
+    /// The set comes in the order its ids were first given out; a card its
+    /// app has updated since is as new as the update.
+    pub(crate) fn reseed(&mut self, mut active: Vec<(Notification, Option<DecodedPicture>)>) {
+        active.sort_by_key(|(n, _)| n.created_at_ms);
         // Bound the daemon-supplied set before anything is built from it.
         let skip = active.len().saturating_sub(HISTORY_MAX);
         let mut before = std::mem::take(&mut self.cards);
@@ -1162,22 +1226,9 @@ impl NotifModel {
                 .map(|at| before.remove(at));
             // A duplicate id in the set: the later one stands.
             self.take(n.id);
-            let mut card = Card::new(n, image);
-            let mut seen = false;
-            if let Some(was) = was {
-                seen = was.seen()
-                    && was.n.created_at_ms == card.n.created_at_ms
-                    && same_content(&was.n, &card.n);
-                // Hover is about the node under the pointer, whatever it now
-                // says: no fresh pointer-enter comes while the pointer rests.
-                card.hovered = was.hovered;
-                // The clock is the notification's own.
-                card.timer = was
-                    .timer
-                    .filter(|_| was.n.created_at_ms == card.n.created_at_ms);
-            }
+            let (mut card, seen) = Card::succeed(was, n, image);
             card.go(self.place(card.n.urgency, seen));
-            self.cards.push(card);
+            self.insert(card);
         }
         for mut card in before {
             if !card.closed {
@@ -1187,12 +1238,7 @@ impl NotifModel {
                 let seen = card.seen();
                 card.go(Popup::Hidden { seen });
             }
-            let at = self
-                .cards
-                .iter()
-                .position(|other| other.n.created_at_ms > card.n.created_at_ms)
-                .unwrap_or(self.cards.len());
-            self.cards.insert(at, card);
+            self.insert(card);
         }
         self.bound();
     }
@@ -1316,7 +1362,7 @@ impl NotifModel {
             if card.hovered {
                 unhovered.push(card.n.id);
             }
-            card.hovered = false;
+            card.unhover();
             card.timer = None;
             if card.closed {
                 card.go(Popup::Away);
@@ -1329,6 +1375,15 @@ impl NotifModel {
             }
         }
         self.drop_closed();
+    }
+
+    /// The surface showing this stack ends: no card is under the pointer any
+    /// more, so [`NotifModel::holds`] lets go of the ones it held for that.
+    /// Those still waiting to show stay held, for the next surface.
+    pub(crate) fn pointer_gone(&mut self) {
+        for card in &mut self.cards {
+            card.unhover();
+        }
     }
 
     /// The surface showing this stack ended; its successor seeds afresh. What
@@ -1402,6 +1457,111 @@ mod tests {
 
     fn mk(app: &str, id: u32) -> Notification {
         mk_test_notification(app, id)
+    }
+
+    /// The daemon's own store, and a stack fed each change as the daemon
+    /// signals it, next to one that is given the whole set after each (as a
+    /// reconnect would): whatever happens, both show the same cards.
+    ///
+    /// Mutation check: have `arrive` push its card on top, or not go through
+    /// `Card::succeed`.
+    #[test]
+    fn a_stack_told_of_each_change_shows_what_a_reseeded_one_does() {
+        use icedtea_notifications::store::Store;
+        for seed in 1..=300u64 {
+            let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pick = |below: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % below
+            };
+            let mut store = Store::new(HISTORY_MAX);
+            let (mut told, mut reseeded) = (NotifModel::default(), NotifModel::default());
+            let mut now = 1_000;
+            let mut log = Vec::new();
+            for _ in 0..60 {
+                // Often no time at all passes, and now and then the clock is
+                // set back.
+                now = match pick(10) {
+                    0..4 => now,
+                    9 => now - 5,
+                    _ => now + pick(50),
+                };
+                let live = store.live_ids();
+                let one = (!live.is_empty()).then(|| live[pick(live.len() as u64) as usize]);
+                match (pick(10), one) {
+                    (0..5, _) => {
+                        let replaces = one.filter(|_| pick(2) == 0).unwrap_or(0);
+                        let was_visible = store.is_visible(replaces);
+                        let urgency = match pick(5) {
+                            0 => Urgency::Critical,
+                            _ => Urgency::Normal,
+                        };
+                        let (id, suppressed, _) = store.notify(
+                            ["chat", "mail"][pick(2) as usize].into(),
+                            replaces,
+                            IconSource::None,
+                            // Mostly the same words again.
+                            ["same", "same", "other"][pick(3) as usize].into(),
+                            String::new(),
+                            Vec::new(),
+                            urgency,
+                            None,
+                            false,
+                            false,
+                            0,
+                            now,
+                        );
+                        log.push(format!("notify {id} (for {replaces}) {urgency:?}"));
+                        if !suppressed {
+                            told.apply_added(store.active_one(id).expect("live"));
+                        } else if was_visible {
+                            told.apply_suppressed(id);
+                        }
+                    }
+                    (5, Some(id)) => {
+                        log.push(format!("close {id}"));
+                        store.close(id, CloseReason::Dismissed);
+                        told.apply_closed(id);
+                    }
+                    (6 | 7, _) => {
+                        // A popup's own time runs out, on both.
+                        let up: Vec<u32> = told.visible().iter().map(|n| n.id).collect();
+                        if !up.is_empty() {
+                            let id = up[pick(up.len() as u64) as usize];
+                            log.push(format!("time out {id}"));
+                            told.put_away(id);
+                            reseeded.put_away(id);
+                        }
+                    }
+                    _ => {
+                        let change = store.set_dnd(!store.dnd(), now).expect("a change");
+                        log.push(format!("dnd {}", change.on));
+                        told.set_dnd(change.on);
+                        for id in change.newly_suppressed {
+                            told.apply_suppressed(id);
+                        }
+                        for (id, _) in change.newly_visible {
+                            told.apply_added(store.active_one(id).expect("live"));
+                        }
+                    }
+                }
+                reseeded.set_dnd(store.dnd());
+                reseeded.apply_snapshot(store.active());
+                reseeded.still_hidden(&store.suppressed());
+                assert_eq!(
+                    ids(&told.visible()),
+                    ids(&reseeded.visible()),
+                    "seed {seed}: {log:#?}"
+                );
+                // One that reconnects now and then is no different.
+                if pick(8) == 0 {
+                    told.apply_snapshot(store.active());
+                    told.still_hidden(&store.suppressed());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1692,6 +1852,13 @@ mod tests {
         // must break this test: a reconnect re-seed is the balloon path.
         assert_eq!(m.history().len(), HISTORY_MAX);
         assert_eq!(m.history()[0].id, 50);
+
+        // The oldest are those sent longest ago, wherever the set has them.
+        let mut seed: Vec<Notification> = (0..=HISTORY_MAX as u32).map(|i| mk("chat", i)).collect();
+        seed[0].created_at_ms = 1;
+        m.apply_snapshot(seed);
+        assert_eq!(m.visible()[0].id, 0);
+        assert_eq!(m.history()[0].id, 2);
     }
 
     /// `HISTORY_MAX` mirrors the daemon's closed-ring bound by value — the

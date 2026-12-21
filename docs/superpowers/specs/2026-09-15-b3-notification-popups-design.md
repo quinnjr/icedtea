@@ -46,15 +46,31 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   at once or at the next update.
 - **Which popup was seen:** a card in `GetActive` is one already seen only
   with the same id, content *and* `created_at_ms`; a restarted daemon hands
-  out its ids again from 1. `GetActive` leaves out what DND hides, so a seed
+  out its ids again from 1. The same rule holds for a card announced on its
+  own, so what an app sends again while DND is on pops up when it lifts.
+  `created_at_ms` is also the stack's order, however a card got there:
+  `GetActive` lists a card updated in place where it first stood, but it is as
+  new as its update. A daemon from before `GetSuppressed` moved that time as
+  DND lifted, too; with one of those, a popup seen before DND shows once more
+  after it, rather than one sent again being missed. `GetActive` leaves out what DND hides, so a seed
   under DND also reads `GetSuppressed`, and drops the hidden cards closed in
   the meantime.
 - **Images are untrusted input.** Every file goes through one entry point
   (`ui/src/decode.rs`): an allowlist of formats, and every size a decoder
   allocates from (nested images included) checked before it runs, at most
-  8192 px a side and 16 megapixels. An SVG with an embedded image, a
-  reference outside itself, or `<use>` that multiplies is refused; its
-  dashes are drawn solid. A card whose image is refused shows its glyph.
+  8192 px a side and 16 megapixels. An SVG goes through
+  `ui/src/untrusted_svg.rs`, which lists what each kind of drawing costs in
+  the renderer. One with an embedded image or a reference outside itself is
+  refused. Circles and lines, which the renderer draws without regard for the
+  picture's edges, are redrawn as paths; dashes are drawn solid. What is left
+  is added up at the size it will be drawn (`<use>`, transforms, strokes,
+  gradients, clips and layers included), and refused past a fixed amount of
+  work. A card whose image is refused shows its glyph.
+- **Stuck reads:** a file read past its deadline is left behind on its
+  thread. Four of those at once stop further file icons, but each counts for
+  a minute only, so a few dead files never cost every app its icons until the
+  shell restarts. The same file is not read twice at once, and 64 threads is
+  the most that are ever left behind.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound
@@ -75,8 +91,11 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   daemon hold its own too (`HoldExpiry`): while the pointer is on the card,
   and while it waits off screen behind the four shown. Both clocks start
   afresh together, so no card is closed before it was seen or while it is
-  being read. Holds carry over from one surface to the next, and are asked
-  for again after a reconnect, as the daemon may be a new one.
+  being read. The pointer counts as gone once it has been off the card for
+  150 ms: crossing from one part of a card to another is a leave and an enter.
+  The holds of waiting cards carry over from one surface to the next (one held
+  for the pointer is let go as its surface ends), and are asked for again
+  after a reconnect, as the daemon may be a new one.
 - A daemon too old for `HoldExpiry` expires cards by its own clock. A card it
   expires under the pointer stays on screen until the pointer leaves, with
   its action buttons insensitive, and a click only puts it away: the

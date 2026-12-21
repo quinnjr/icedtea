@@ -23,7 +23,7 @@ use icedtea_contract::{IconSource, Notification, Urgency};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
-    BoxExt as _, LabelExt as _, box_, button, button_from, image_named, label,
+    BoxExt as _, ImageExt as _, LabelExt as _, box_, button, button_from, image_named, label,
 };
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
 use icedtea_ui::widgets::Orientation;
@@ -36,8 +36,9 @@ use crate::notif_client::{
 };
 
 /// The surface's committed size. The width is the stack's; the height fits
-/// three full cards (the per-app cap) with room to spare, and costs nothing
-/// where it is empty: that part is transparent and takes no input.
+/// [`MAX_SHOWN`] cards as tall as a card gets (`the_tallest_cards_fit_the_surface`
+/// in `notif_popups.rs` measures them), and costs nothing where it is empty:
+/// that part is transparent and takes no input.
 pub const SURFACE_SIZE: (u32, u32) = (380, 640);
 
 /// The most cards on screen at once, newest first. Four full cards fit the
@@ -94,9 +95,11 @@ const MAX_KEPT_BODY: usize = 4096;
 const MAX_KEPT_ACTIONS: usize = 16;
 const MAX_ACTION_KEY: usize = 1024;
 
-/// How long a card that only the pointer keeps up (the daemon expired it, or
-/// newer ones pushed it past its app's cap) stays once the pointer has left it. Moving from one part of a card to another is a leave
-/// and an enter, so it must not go at the leave itself.
+/// How long the pointer must be off a card before it counts as gone. Moving
+/// from one part of a card to another is a leave and an enter, and must
+/// neither let go of the card's hold for a moment, nor take away one that
+/// only the pointer keeps up (the daemon expired it, or newer ones pushed it
+/// past its app's cap).
 const LINGER: Duration = Duration::from_millis(150);
 
 /// The surface: top-right, above windows, no exclusive zone (an overlay never
@@ -168,6 +171,9 @@ pub enum NotifMsg {
     Expired { id: u32, generation: u64 },
     /// The pointer entered or left a card.
     Hover { id: u32, hovered: bool },
+    /// The pointer left a card [`LINGER`] ago. `generation` tells whether it
+    /// has been back since, as in `Expired`.
+    Left { id: u32, generation: u64 },
     /// The card's close button was clicked: the user dismissed it.
     Dismiss(u32),
     /// The card's body (or a link in it) was clicked: its `default` action
@@ -242,16 +248,10 @@ impl NotifView {
 
     /// Arm a fresh timer for `id`, superseding any earlier one.
     fn arm(&mut self, id: u32) -> Cmd<NotifMsg> {
-        let past_cap = self.stack.past_cap(id);
         let Some(card) = self.stack.card_mut(id) else {
             return Cmd::None;
         };
-        let after = if card.is_closed() || past_cap {
-            Some(LINGER)
-        } else {
-            (self.timeout)(card.n.urgency)
-        };
-        let Some(after) = after else {
+        let Some(after) = (self.timeout)(card.n.urgency) else {
             return Cmd::None;
         };
         self.next_generation += 1;
@@ -302,6 +302,12 @@ impl Drop for NotifView {
         let Some(mut kept) = self.kept.as_ref().and_then(|kept| kept.lock().ok()) else {
             return;
         };
+        // No leave will come for a card under the pointer: let go of it now,
+        // as there may be no next surface to do it.
+        self.stack.pointer_gone();
+        for (id, hold) in self.stack.holds(MAX_SHOWN, false) {
+            self.cmds.hold_expiry(id, hold);
+        }
         self.stack.surface_ended();
         *kept = std::mem::take(&mut self.stack);
     }
@@ -354,14 +360,32 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.sync()
         }
         NotifMsg::Hover { id, hovered } => {
-            if let Some(card) = m.stack.card_mut(id).filter(|card| card.is_up()) {
-                card.hovered = hovered;
-                if hovered {
-                    // Pausing is forgetting the timer: when it fires, its
-                    // generation no longer matches.
-                    card.timer = None;
-                }
+            let Some(card) = m.stack.card_mut(id).filter(|card| card.is_up()) else {
+                return Cmd::None;
+            };
+            if hovered {
+                card.hovered = true;
+                card.leaving = None;
+                // Pausing is forgetting the timer: when it fires, its
+                // generation no longer matches.
+                card.timer = None;
+                return m.sync();
             }
+            if !card.hovered || card.leaving.is_some() {
+                return Cmd::None;
+            }
+            // Still hovered, hold and all, until the leave has settled.
+            m.next_generation += 1;
+            let generation = m.next_generation;
+            card.leaving = Some(generation);
+            Cmd::After(LINGER, Rc::new(move || NotifMsg::Left { id, generation }))
+        }
+        NotifMsg::Left { id, generation } => {
+            // The pointer came back, or the card went, in the meantime.
+            if m.stack.card(id).and_then(|card| card.leaving) != Some(generation) {
+                return Cmd::None;
+            }
+            m.stack.pointer_left(id);
             m.sync()
         }
         NotifMsg::Dismiss(id) | NotifMsg::Activate(id) | NotifMsg::Action { id, .. }
@@ -559,6 +583,7 @@ fn card_icon(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg>
         && !name.contains('/')
     {
         return image_named(name)
+            .pixel_size(ICON_SIZE)
             .id(&format!("notif_icon_{id}"))
             .class("icon");
     }
@@ -1177,21 +1202,21 @@ impl Resolver {
     /// A seed from the daemon's active set: its DND flag first (a daemon
     /// that restarted starts with DND off, and the seed is filtered by it),
     /// then the cards.
-    fn seed(&mut self, active: Vec<Notification>) -> Vec<NotifMsg> {
+    fn seed(&mut self, mut active: Vec<Notification>) -> Vec<NotifMsg> {
         let dnd = self.cmds.get_dnd();
         let mut msgs: Vec<NotifMsg> = dnd.map(NotifMsg::Dnd).into_iter().collect();
         // Bound before decoding: the stack never shows more than the
-        // model's history holds.
+        // model's history holds, and that is the newest. (The set itself
+        // comes in the order its ids were first given out.)
+        active.sort_by_key(|card| card.created_at_ms);
         let skip = active.len().saturating_sub(HISTORY_MAX);
         let cards: Vec<Notification> = active.into_iter().skip(skip).collect();
         // Images newest first, under one budget for the whole seed: the
         // newest cards are the ones on screen, and a set of slow files must
         // not hold every update behind this seed for long.
-        let mut order: Vec<usize> = (0..cards.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(cards[i].created_at_ms));
         let budget = Instant::now() + SEED_ICON_BUDGET;
         let mut images: Vec<Option<DecodedPicture>> = vec![None; cards.len()];
-        for i in order {
+        for i in (0..cards.len()).rev() {
             let deadline = budget.min(Instant::now() + ICON_DEADLINE);
             images[i] = self.icons.decode(&cards[i].icon, deadline);
         }
@@ -1224,23 +1249,41 @@ const ICON_DEADLINE: Duration = Duration::from_millis(500);
 /// rest of its cards show their glyphs (raw `image-data` still decodes).
 const SEED_ICON_BUDGET: Duration = Duration::from_secs(1);
 
-/// How many icon reads may be stuck past their deadline at once. Each is a
-/// thread blocked in the kernel that nothing can cancel; past this many, file
-/// icons are not read at all (raw `image-data` still is) until one returns.
+/// How many icon reads may be past their deadline at once. Each is a thread
+/// blocked in the kernel that nothing can cancel (what the decoders
+/// themselves may cost is bounded, see `icedtea_ui`); past this many, file
+/// icons are not read (raw `image-data` still is) until one returns, or
+/// [`STUCK_FOR`] has passed.
 const MAX_STUCK_DECODES: usize = 4;
+
+/// When a read is taken for one that never returns, and no longer counted: a
+/// few dead files must not cost every app its icons until the shell restarts.
+const STUCK_FOR: Duration = Duration::from_secs(60);
+
+/// The most icon reads there may ever be, those that never return included:
+/// what bounds the threads they leave behind.
+const MAX_READS: usize = 64;
 
 /// Decodes card images, files under a deadline.
 struct IconDecoder {
-    /// File reads still running (past their deadline, or not yet there).
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// The file reads still running. One read at a time is waited for, so all
+    /// but that one are past their deadline.
+    reads: Arc<Mutex<Vec<Read>>>,
     /// How a file is read and decoded; a test swaps in a stalled one.
     read: fn(&std::path::Path) -> Option<DecodedPicture>,
+}
+
+/// One running read of an icon file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Read {
+    path: PathBuf,
+    since: Instant,
 }
 
 impl Default for IconDecoder {
     fn default() -> Self {
         Self {
-            in_flight: Arc::default(),
+            reads: Arc::default(),
             read: read_icon_file,
         }
     }
@@ -1260,34 +1303,52 @@ fn read_icon_file(path: &std::path::Path) -> Option<DecodedPicture> {
 }
 
 impl IconDecoder {
+    /// List a read of `path`, unless too many are stuck, or one of the same
+    /// file is.
+    fn admit(&self, path: PathBuf) -> Option<Running> {
+        let mut reads = self.reads.lock().unwrap_or_else(|err| err.into_inner());
+        let stuck = reads
+            .iter()
+            .filter(|read| read.since.elapsed() < STUCK_FOR)
+            .count();
+        if stuck >= MAX_STUCK_DECODES
+            || reads.len() >= MAX_READS
+            || reads.iter().any(|read| read.path == path)
+        {
+            tracing::debug!(?path, "icon reads are stuck; showing the glyph");
+            return None;
+        }
+        let read = Read {
+            path,
+            since: Instant::now(),
+        };
+        reads.push(read.clone());
+        Some(Running {
+            read,
+            reads: Arc::clone(&self.reads),
+        })
+    }
+
     /// Decode `icon`; a file read gives up at `deadline`.
     fn decode(&self, icon: &IconSource, deadline: Instant) -> Option<DecodedPicture> {
-        use std::sync::atomic::Ordering;
         match icon {
             IconSource::Named(name) => {
                 let path = icon_path(name)?;
                 let wait = deadline.checked_duration_since(Instant::now())?;
-                if self.in_flight.load(Ordering::SeqCst) >= MAX_STUCK_DECODES {
-                    tracing::debug!(?path, "too many icon reads stuck; showing the glyph");
-                    return None;
-                }
+                let running = self.admit(path)?;
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let in_flight = Arc::clone(&self.in_flight);
                 let read = self.read;
-                in_flight.fetch_add(1, Ordering::SeqCst);
-                let spawned =
-                    std::thread::Builder::new()
-                        .name("notif-icon".into())
-                        .spawn(move || {
-                            // Counted down however the read ends, a panic
-                            // in a decoder included.
-                            let _done = InFlight(in_flight);
-                            let _ = tx.send(read(&path));
-                        });
-                if spawned.is_err() {
-                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                    return None;
-                }
+                // Should the thread not start, `running` is dropped with the
+                // closure, and the read is off the list again.
+                std::thread::Builder::new()
+                    .name("notif-icon".into())
+                    .spawn(move || {
+                        let icon = read(&running.read.path);
+                        // Off the list before anyone hears of it.
+                        drop(running);
+                        let _ = tx.send(icon);
+                    })
+                    .ok()?;
                 rx.recv_timeout(wait).ok().flatten()
             }
             IconSource::Pixels { .. } => decode_pixels(icon),
@@ -1296,12 +1357,20 @@ impl IconDecoder {
     }
 }
 
-/// One running icon read, counted down when dropped.
-struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+/// Keeps a [`Read`] on the list until dropped: however the read ends, a panic
+/// in a decoder included.
+struct Running {
+    read: Read,
+    reads: Arc<Mutex<Vec<Read>>>,
+}
 
-impl Drop for InFlight {
+impl Drop for Running {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        // Nothing panics with the list locked, so it is as good poisoned.
+        let mut reads = self.reads.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(at) = reads.iter().position(|read| *read == self.read) {
+            reads.swap_remove(at);
+        }
     }
 }
 
@@ -1482,6 +1551,15 @@ mod tests {
         }
     }
 
+    /// The pointer leaves `id` for good: what follows once that has settled.
+    fn leave(m: &mut NotifView, id: u32) -> Cmd<NotifMsg> {
+        let Cmd::After(after, left) = update(m, hover(id, false)) else {
+            panic!("a leave settles before it counts");
+        };
+        assert_eq!(after, LINGER);
+        update(m, left())
+    }
+
     #[test]
     fn timeouts_scale_with_urgency() {
         assert_eq!(timeout_for(Urgency::Low), Some(Duration::from_secs(5)));
@@ -1566,7 +1644,7 @@ mod tests {
             },
         );
         assert_eq!(m.stack.visible().len(), 1, "a stale timer retires nothing");
-        let rearmed = armed(&update(&mut m, NotifMsg::Hover { id, hovered: false }));
+        let rearmed = armed(&leave(&mut m, id));
         assert_eq!(rearmed.len(), 1);
         let (_, second, after) = rearmed[0];
         assert_ne!(second, first);
@@ -1667,6 +1745,9 @@ mod tests {
     fn a_replaced_card_restarts_its_clock() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         let (_, first, _) = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)))[0];
+        let mut sent_again = mk("mail", 7);
+        sent_again.created_at_ms += 1;
+        mock.set_active(vec![sent_again]);
         let again = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)));
         assert_eq!(again.len(), 1);
         update(
@@ -1950,6 +2031,21 @@ mod tests {
         v.children.iter().find_map(|c| by_id(c, id))
     }
 
+    /// Mutation check: drop the `pixel_size`, and it draws at the theme's 16.
+    #[test]
+    fn a_themed_icon_is_drawn_at_the_cards_icon_size() {
+        let mut themed = mk("mail", 8);
+        themed.icon = IconSource::Named("mail-unread".into());
+        let (mut m, mock) = view_with(vec![themed]);
+        feed(&mut m, &mock, NotifUpdate::Added(8));
+        let view = view(&m);
+        let icon = by_id(&view, "notif_icon_8").expect("the icon");
+        assert_eq!(
+            icon.props.int(icedtea_ui::view::PropName::IconSize, 0),
+            i64::from(ICON_SIZE)
+        );
+    }
+
     #[test]
     fn a_retired_popup_stays_retired_through_a_reseed() {
         let (mut m, mock) = view_with(vec![mk("mail", 7), mk("chat", 8)]);
@@ -2045,7 +2141,7 @@ mod tests {
             DecodedPicture::from_rgba(1, 1, &[0, 0, 0, 255])
         }
         let decoder = IconDecoder {
-            in_flight: Arc::default(),
+            reads: Arc::default(),
             read: stall,
         };
         let started = Instant::now();
@@ -2063,9 +2159,15 @@ mod tests {
         );
         // Too many reads stuck: the next file is not read at all; raw
         // pixels still decode.
-        decoder
-            .in_flight
-            .store(MAX_STUCK_DECODES, std::sync::atomic::Ordering::SeqCst);
+        let stuck_since = |since: Instant, count: usize| {
+            *decoder.reads.lock().expect("reads") = (0..count)
+                .map(|i| Read {
+                    path: format!("/stuck/{i}").into(),
+                    since,
+                })
+                .collect();
+        };
+        stuck_since(Instant::now(), MAX_STUCK_DECODES);
         let started = Instant::now();
         assert!(
             decoder
@@ -2081,6 +2183,19 @@ mod tests {
                 .decode(&pixels(1, 1, 4, true, vec![0; 4]), Instant::now())
                 .is_some()
         );
+        // Reads that never return do not cost every app its icons for good:
+        // after a while they no longer count, but the same file is not tried
+        // again, and there is an end to how many are left behind.
+        let long_ago = Instant::now()
+            .checked_sub(STUCK_FOR)
+            .expect("up for a minute");
+        let admitted = |path: &str| decoder.admit(path.into()).is_some();
+        stuck_since(long_ago, MAX_STUCK_DECODES);
+        assert!(admitted("/y.png"));
+        assert!(!admitted("/stuck/0"));
+        assert!(admitted("/y.png"), "a read that ended is off the list");
+        stuck_since(long_ago, MAX_READS);
+        assert!(!admitted("/y.png"));
     }
 
     #[test]
@@ -2153,7 +2268,7 @@ mod tests {
             panic!("a decoder bug");
         }
         let decoder = IconDecoder {
-            in_flight: Arc::default(),
+            reads: Arc::default(),
             read: boom,
         };
         for _ in 0..MAX_STUCK_DECODES * 2 {
@@ -2163,15 +2278,10 @@ mod tests {
             );
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while decoder.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
-            && Instant::now() < deadline
-        {
+        while !decoder.reads.lock().expect("reads").is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            decoder.in_flight.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(decoder.reads.lock().expect("reads").len(), 0);
     }
 
     #[test]
@@ -2190,7 +2300,7 @@ mod tests {
         let mut resolver = Resolver {
             cmds: Arc::new(MockNotifier::default()),
             icons: IconDecoder {
-                in_flight: Arc::default(),
+                reads: Arc::default(),
                 read: slow,
             },
         };
@@ -2204,20 +2314,18 @@ mod tests {
         assert!(matches!(msgs.last(), Some(NotifMsg::Seed(r)) if r.len() == 20));
     }
     #[test]
-    fn an_unchanged_resend_after_dnd_stays_retired() {
+    fn a_seen_card_announced_again_after_dnd_stays_retired() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         let (_, generation, _) = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)))[0];
         update(&mut m, NotifMsg::Expired { id: 7, generation });
         feed(&mut m, &mock, NotifUpdate::DndChanged(true));
         feed(&mut m, &mock, NotifUpdate::Suppressed(7));
         feed(&mut m, &mock, NotifUpdate::DndChanged(false));
-        // DND lifts: the daemon re-announces the card, timestamp refreshed.
-        let mut again = mk("mail", 7);
-        again.created_at_ms += 5_000;
-        mock.set_active(vec![again.clone()]);
+        // DND lifts: the daemon re-announces the card as it was.
+        let again = mk("mail", 7);
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert!(m.shown().is_empty(), "its popup was already seen");
-        // And a later reseed keeps it retired under the new timestamp.
+        // And a later reseed keeps it retired.
         feed(&mut m, &mock, NotifUpdate::Snapshot(vec![again.clone()]));
         assert!(m.shown().is_empty());
         // A real replacement (new content) does pop up.
@@ -2235,10 +2343,9 @@ mod tests {
 
     /// Show `id` from `mock`'s active set and let its popup time out.
     fn expire(m: &mut NotifView, mock: &Arc<MockNotifier>, id: u32) {
-        let (_, generation, _) = armed(&feed(m, mock, NotifUpdate::Added(id)))
-            .into_iter()
-            .find(|(armed_id, _, _)| *armed_id == id)
-            .expect("armed");
+        feed(m, mock, NotifUpdate::Added(id));
+        let generation = m.stack.card(id).and_then(|card| card.timer);
+        let generation = generation.expect("armed");
         update(m, NotifMsg::Expired { id, generation });
     }
 
@@ -2255,14 +2362,6 @@ mod tests {
         // put away, and the per-app cap must not take 4's popup on its way
         // through.
         feed(&mut m, &mock, NotifUpdate::Suppressed(3));
-        let mut again = mk("mail", 3);
-        again.created_at_ms += 1_000;
-        mock.set_active(vec![
-            again.clone(),
-            cards[1].clone(),
-            cards[2].clone(),
-            cards[3].clone(),
-        ]);
         feed(&mut m, &mock, NotifUpdate::Added(3));
         assert_eq!(shown_ids(&m), vec![6, 5, 4]);
         assert!(
@@ -2324,11 +2423,71 @@ mod tests {
         feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
         mock.set_dnd(false);
         feed(&mut m, &mock, NotifUpdate::DndChanged(false));
-        let mut again = mk("mail", 9);
-        again.created_at_ms += 5_000;
-        mock.set_active(vec![again]);
         feed(&mut m, &mock, NotifUpdate::Added(9));
         assert!(m.shown().is_empty(), "already seen before DND");
+    }
+
+    /// Mutation check: drop the `created_at_ms` test from `Card::succeed`.
+    #[test]
+    fn a_card_sent_again_during_dnd_pops_up_when_it_lifts() {
+        let (mut m, mock) = view_with(vec![mk("timer", 9)]);
+        expire(&mut m, &mock, 9);
+        feed(&mut m, &mock, NotifUpdate::DndChanged(true));
+        feed(&mut m, &mock, NotifUpdate::Suppressed(9));
+        // The app sends the very same again; the daemon says nothing of it
+        // until DND lifts, and then announces it, sent at a later time.
+        let mut again = mk("timer", 9);
+        again.created_at_ms += 5_000;
+        mock.set_active(vec![again]);
+        feed(&mut m, &mock, NotifUpdate::DndChanged(false));
+        feed(&mut m, &mock, NotifUpdate::Added(9));
+        assert_eq!(shown_ids(&m), vec![9]);
+    }
+
+    /// An update can reach the stack after a seed that holds it already.
+    #[test]
+    fn a_card_announced_after_the_seed_that_holds_it_is_not_news() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        let seeded = feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
+        assert_eq!(armed(&seeded).len(), 1);
+        let cmd = feed(&mut m, &mock, NotifUpdate::Added(7));
+        assert!(armed(&cmd).is_empty(), "its clock is running");
+        let (id, generation, _) = armed(&seeded)[0];
+        update(&mut m, NotifMsg::Expired { id, generation });
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        assert!(m.shown().is_empty(), "seen, and nothing new since");
+    }
+
+    /// Mutation check: drop either sort, in `reseed` or in `Resolver::seed`.
+    #[test]
+    fn a_card_updated_in_place_is_as_new_as_its_update() {
+        let at = |id: u32, ms: u64| {
+            let mut card = mk("chat", id);
+            card.created_at_ms = ms;
+            card
+        };
+        // 1 was updated last, at its old place in the daemon's list.
+        let active = vec![at(1, 50), at(2, 20), at(3, 30), at(4, 40)];
+        let (mut m, mock) = view_with(Vec::new());
+        feed(&mut m, &mock, NotifUpdate::Snapshot(active.clone()));
+        assert_eq!(shown_ids(&m), vec![1, 4, 3]);
+        // One announced on its own takes its place by time as well.
+        let mut late = at(5, 45);
+        late.app_name = "mail".into();
+        mock.set_active(vec![late]);
+        feed(&mut m, &mock, NotifUpdate::Added(5));
+        assert_eq!(shown_ids(&m), vec![1, 5, 4, 3]);
+
+        // Nor is it dropped with the oldest of a set too long to keep.
+        let mut many: Vec<Notification> = (1..=HISTORY_MAX as u32 + 1)
+            .map(|id| at(id, u64::from(id)))
+            .collect();
+        many[0].created_at_ms = 1_000_000;
+        let (mut m, mock) = view_with(Vec::new());
+        feed(&mut m, &mock, NotifUpdate::Snapshot(many));
+        assert_eq!(shown_ids(&m)[0], 1);
+        assert_eq!(m.stack.history().len(), HISTORY_MAX);
+        assert!(m.stack.card(2).is_none(), "the oldest went instead");
     }
 
     #[test]
@@ -2633,15 +2792,11 @@ mod tests {
         let cmd = feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(shown_ids(&m), vec![7]);
         assert_eq!(armed(&cmd).len(), 1);
-        // Nor does an earlier DND count against a card seen after it.
         feed(&mut m, &mock, NotifUpdate::DndChanged(true));
         feed(&mut m, &mock, NotifUpdate::Suppressed(7));
         feed(&mut m, &mock, NotifUpdate::DndChanged(false));
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(shown_ids(&m), vec![7], "it was still up when DND hid it");
-        expire(&mut m, &mock, 7);
-        feed(&mut m, &mock, NotifUpdate::Added(7));
-        assert_eq!(shown_ids(&m), vec![7]);
     }
 
     /// Mutation check: drop the digest from `slim` (or the call to it) and
@@ -2733,14 +2888,14 @@ mod tests {
         assert_eq!(shown_ids(&m), vec![7]);
 
         // From the body to the close button: a leave and an enter.
-        let (id, generation, after) = armed(&update(&mut m, hover(7, false)))[0];
-        assert_eq!((id, after), (7, LINGER));
+        let Cmd::After(_, left) = update(&mut m, hover(7, false)) else {
+            panic!("a leave settles before it counts");
+        };
         update(&mut m, hover(7, true));
-        update(&mut m, NotifMsg::Expired { id, generation });
+        update(&mut m, left());
         assert_eq!(shown_ids(&m), vec![7], "still under the pointer");
 
-        let (id, generation, _) = armed(&update(&mut m, hover(7, false)))[0];
-        update(&mut m, NotifMsg::Expired { id, generation });
+        leave(&mut m, 7);
         assert!(m.shown().is_empty(), "the pointer left: it goes");
         assert!(m.stack.card(7).is_none());
     }
@@ -2856,28 +3011,115 @@ mod tests {
         feed(&mut m, &mock, NotifUpdate::Added(7));
         update(&mut m, hover(7, true));
         update(&mut m, hover(7, true));
-        update(&mut m, hover(7, false));
+        leave(&mut m, 7);
         assert_eq!(mock.holds(), vec![(7, true), (7, false)]);
         update(&mut m, hover(7, true));
         feed(&mut m, &mock, NotifUpdate::Suppressed(7));
         assert_eq!(mock.holds()[2..], [(7, true), (7, false)], "DND hid it");
     }
 
+    /// Mutation check: have a leave clear `hovered` at once, or an enter
+    /// leave `leaving` as it is.
+    #[test]
+    fn crossing_a_card_neither_releases_it_nor_starts_its_clock() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        update(&mut m, hover(7, true));
+        let mut settling = Vec::new();
+        for _ in 0..5 {
+            let cmd = update(&mut m, hover(7, false));
+            assert!(armed(&cmd).is_empty());
+            let Cmd::After(_, left) = cmd else {
+                panic!("a leave settles before it counts");
+            };
+            settling.push(left);
+            // Whatever else happens in between, the card is still held.
+            assert!(armed(&update(&mut m, NotifMsg::Dnd(false))).is_empty());
+            assert!(matches!(update(&mut m, hover(7, false)), Cmd::None));
+            assert!(armed(&update(&mut m, hover(7, true))).is_empty());
+        }
+        // Earlier leaves come to nothing, a later one settling or not.
+        let Cmd::After(_, last) = update(&mut m, hover(7, false)) else {
+            panic!("a leave settles before it counts");
+        };
+        for left in settling {
+            assert!(armed(&update(&mut m, left())).is_empty());
+        }
+        assert_eq!(mock.holds(), vec![(7, true)], "one hold, still standing");
+        assert_eq!(armed(&update(&mut m, last())).len(), 1);
+        assert_eq!(mock.holds(), vec![(7, true), (7, false)]);
+    }
+
+    /// Whatever happens to a card while a leave settles, its hold ends.
+    ///
+    /// Mutation check: have `Card::succeed` forget `leaving`, or `Drop` leave
+    /// the holds alone.
+    #[test]
+    fn a_settling_leave_never_leaves_a_hold_behind() {
+        type Then = fn(NotifView, &Arc<MockNotifier>);
+        let cases: [(&str, Then); 7] = [
+            ("closed", |mut m, mock| {
+                feed(&mut m, mock, NotifUpdate::Removed(7));
+            }),
+            ("dismissed", |mut m, _| {
+                update(&mut m, NotifMsg::Dismiss(7));
+            }),
+            ("expired", |mut m, mock| {
+                feed(&mut m, mock, NotifUpdate::Expired(7));
+            }),
+            ("hidden", |mut m, mock| {
+                feed(&mut m, mock, NotifUpdate::Suppressed(7));
+            }),
+            ("the surface ended", |m, _| drop(m)),
+            ("seeded anew", |mut m, mock| {
+                feed(&mut m, mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
+                settle_then_forget(m);
+            }),
+            ("sent again", |mut m, mock| {
+                let mut again = mk("mail", 7);
+                again.created_at_ms += 1;
+                mock.set_active(vec![again]);
+                feed(&mut m, mock, NotifUpdate::Added(7));
+                settle_then_forget(m);
+            }),
+        ];
+        /// The leave settles, and the view goes without its `Drop` running.
+        fn settle_then_forget(mut m: NotifView) {
+            let generation = m.stack.card(7).and_then(|card| card.leaving);
+            let generation = generation.expect("the leave is still settling");
+            update(&mut m, NotifMsg::Left { id: 7, generation });
+            std::mem::forget(m);
+        }
+        for (what, then) in cases {
+            let kept = Kept::default();
+            let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+            let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+            feed(&mut m, &mock, NotifUpdate::Added(7));
+            update(&mut m, hover(7, true));
+            update(&mut m, hover(7, false));
+            then(m, &mock);
+            assert_eq!(mock.holds().last(), Some(&(7, false)), "{what}");
+        }
+    }
+
     /// A surface that ends leaves its waiting cards held for the next one,
-    /// which lets go of what it no longer wants.
+    /// which lets go of what it no longer wants. One held for the pointer is
+    /// let go at once: no surface may follow.
     #[test]
     fn holds_pass_from_one_surface_to_the_next() {
         let kept = Kept::default();
-        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let cards: Vec<Notification> = (1..=5).map(|id| mk(&format!("app{id}"), id)).collect();
+        let mock = Arc::new(MockNotifier::with_active(cards.clone()));
         let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept.clone());
-        feed(&mut m, &mock, NotifUpdate::Added(7));
-        update(&mut m, hover(7, true));
+        feed(&mut m, &mock, NotifUpdate::Snapshot(cards));
+        update(&mut m, hover(5, true));
+        assert_eq!(mock.holds(), vec![(1, true), (5, true)]);
         drop(m);
-        assert_eq!(mock.holds(), vec![(7, true)]);
+        assert_eq!(mock.holds()[2..], [(5, false)]);
         let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
-        assert_eq!(mock.holds(), vec![(7, true), (7, false)]);
-        assert_eq!(shown_ids(&m), vec![7]);
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("app1", 1)]));
+        assert_eq!(mock.holds()[3..], [(1, false)]);
+        assert_eq!(shown_ids(&m), vec![1]);
     }
 
     /// Mutation check: drop the closed arm of `update` and the daemon is
@@ -2934,9 +3176,7 @@ mod tests {
         update(&mut m, hover(1, false));
         assert_eq!(shown_ids(&m), vec![4, 3, 2, 1]);
         update(&mut m, hover(1, true));
-        let (id, generation, after) = armed(&update(&mut m, hover(1, false)))[0];
-        assert_eq!((id, after), (1, LINGER));
-        update(&mut m, NotifMsg::Expired { id, generation });
+        leave(&mut m, 1);
         assert_eq!(shown_ids(&m), vec![4, 3, 2]);
         assert!(m.stack.history().iter().any(|n| n.id == 1), "still live");
     }
