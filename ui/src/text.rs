@@ -1190,14 +1190,16 @@ impl TextLayout {
         let mut last_ellipsize = ellipsize;
         // Whether a line limit dropped text: the last line then ends in an
         // ellipsis even when it fits (the dropped text may be whole later
-        // paragraphs, which no amount of width would have shown).
+        // paragraphs, which no amount of width would have shown). Dropped
+        // blank lines (a trailing newline, empty paragraphs) are no text: a
+        // line that shows everything there is to read is not marked.
         let mut truncated = false;
         if let Some(max) = max_lines.filter(|&m| m > 0)
             && ranges.len() > max
         {
-            truncated = true;
             let start = ranges[max - 1].start;
             let para_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            truncated = !text[para_end..].trim().is_empty();
             ranges.truncate(max - 1);
             ranges.push(start..para_end);
             // The dropped text comes after this line, so its ellipsis goes
@@ -3381,6 +3383,22 @@ mod tests {
             Some(2),
         );
         assert_eq!(start_mode.display_line(1), "two\u{2026}");
+
+        // Only blank lines dropped (a trailing newline, an empty last
+        // paragraph): nothing to read was cut, so nothing is marked.
+        for source in ["one\ntwo\n", "one\ntwo\n\n \n"] {
+            let blank_tail = super::TextLayout::build_limited(
+                source,
+                &style,
+                &mut db,
+                Some(limit),
+                super::WrapMode::Word,
+                super::Ellipsize::End,
+                Some(2),
+            );
+            assert_eq!(blank_tail.line_count(), 2, "{source:?}");
+            assert_eq!(blank_tail.display_line(1), "two", "{source:?}");
+        }
     }
 
     #[test]

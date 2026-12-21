@@ -3096,7 +3096,8 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
 /// A layout rect as a `wl_region` rect: `(x, y, width, height)` in whole
 /// pixels, rounded outwards so the region never leaves a sliver of the rect
 /// without input.
-fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
+#[must_use]
+pub fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
     let left = rect.x.floor();
     let top = rect.y.floor();
     let right = (rect.x + rect.width).ceil();

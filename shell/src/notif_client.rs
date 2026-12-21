@@ -807,8 +807,28 @@ impl NotifModel {
     /// the card); visible newest-first with the per-app cap enforced, unless
     /// DND is on and the card is not critical.
     pub fn apply_added(&mut self, n: Notification) {
+        self.record(n.clone());
+        if self.dnd && n.urgency != Urgency::Critical {
+            return;
+        }
+        self.visible.retain(|m| m.id != n.id);
+        self.visible.insert(0, n);
+        self.enforce_cap();
+    }
+
+    /// Record an added notification whose popup was already seen and put
+    /// away: history only (replacing any card with the same id). The
+    /// popup stack is left exactly as it was, so no other card's popup is
+    /// pushed off by a card that is not going to show.
+    pub fn apply_added_retired(&mut self, n: Notification) {
+        self.visible.retain(|m| m.id != n.id);
+        self.record(n);
+    }
+
+    /// Put `n` in history in place of any card with its id, bounded.
+    fn record(&mut self, n: Notification) {
         self.history.retain(|m| m.id != n.id);
-        self.history.push(n.clone());
+        self.history.push(n);
         // Eviction must also retire popups: without this, a cross-app flood
         // (200 `mail` cards after 3 visible `chat` cards) ages the `chat`
         // cards out of `history` while their popups stay up — visible would
@@ -818,12 +838,6 @@ impl NotifModel {
             let live: std::collections::HashSet<u32> = self.history.iter().map(|n| n.id).collect();
             self.visible.retain(|n| live.contains(&n.id));
         }
-        if self.dnd && n.urgency != Urgency::Critical {
-            return;
-        }
-        self.visible.retain(|m| m.id != n.id);
-        self.visible.insert(0, n);
-        self.enforce_cap();
     }
 
     /// Drop a card from the popup stack and the center list. (The daemon's
@@ -858,6 +872,18 @@ impl NotifModel {
     /// via `Added` when DND lifts (the daemon guarantees the re-announce),
     /// and the center's own `GetHistory` read is unaffected.
     pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
+        self.apply_snapshot_except(active, &std::collections::HashSet::new());
+    }
+
+    /// [`NotifModel::apply_snapshot`], with the popups in `retired` (already
+    /// seen and put away) kept in history but off the stack. They are left
+    /// out before the per-app cap is applied, so they cannot push off a card
+    /// that should still show.
+    pub fn apply_snapshot_except(
+        &mut self,
+        active: Vec<Notification>,
+        retired: &std::collections::HashSet<u32>,
+    ) {
         // Bound the daemon-supplied vector BEFORE cloning it into the views:
         // a hostile or compromised name-owner's oversized `GetActive` reply
         // must never be fully allocated into the shell.
@@ -866,7 +892,13 @@ impl NotifModel {
         self.visible.clear();
         // `GetActive` arrives oldest-first; the stack is newest-first. The
         // visible stack is a subset of the (bounded) history.
-        let mut visible: Vec<Notification> = self.history.clone().into_iter().rev().collect();
+        let mut visible: Vec<Notification> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|n| !retired.contains(&n.id))
+            .cloned()
+            .collect();
         if self.dnd {
             visible.retain(|n| n.urgency == Urgency::Critical);
         }

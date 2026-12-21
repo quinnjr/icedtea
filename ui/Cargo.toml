@@ -13,9 +13,16 @@ skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "text",
     "codec",
     "codec-png",
+    # Notification icons name files of any common format: GIF decodes as
+    # well as PNG (JPEG comes with the codec's defaults). WebP goes through
+    # `image-webp` below rather than the codec's libwebp binding.
+    "codec-gif",
     "svg",
 ] }
 bitflags = "2"
+# WebP pictures (`widgets/picture.rs`): pure Rust, for files from other
+# processes, where the codec's alternative is a bundled C libwebp.
+image-webp = "0.2.5"
 # M6 accesskit slice: the in-process a11y tree (`ui/src/a11y.rs`) builds
 # `accesskit::TreeUpdate`s. Optional so `--no-default-features` keeps the
 # old tree; the AT-SPI bus adapter over it lives in `ui/src/a11y_bus.rs`

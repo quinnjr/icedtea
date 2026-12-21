@@ -28,11 +28,11 @@ use icedtea_ui::view::builders::{
 };
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
 use icedtea_ui::widgets::Orientation;
-use icedtea_ui::widgets::picture::{DecodedPicture, MAX_DECODED_SIDE, picture_sized};
+use icedtea_ui::widgets::picture::{DecodedPicture, picture_sized, source_fits};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::notif_client::{NotifModel, NotifUpdate, NotifierCommands, NotifierProxy};
+use crate::notif_client::{NotifModel, NotifUpdate, NotifierCommands};
 
 /// The surface's committed size. The width is the stack's; the height fits
 /// three full cards (the per-app cap) with room to spare, and costs nothing
@@ -170,9 +170,9 @@ pub struct NotifView {
     hovered: HashSet<u32>,
     /// Each visible card's decoded image, when it has one.
     icons: HashMap<u32, DecodedPicture>,
-    /// Cards whose popup timed out ([`Retired`]). A seed must not pop them
-    /// up again: their popup was already seen. Shared with the bridge, so it
-    /// outlives this surface.
+    /// Cards whose popup was seen and put away ([`Retired`]). A seed must
+    /// not pop them up again. Shared with the bridge, so it outlives this
+    /// surface.
     retired: Retired,
     /// How long a card's popup stays up, by urgency ([`timeout_for`]).
     timeout: fn(Urgency) -> Option<Duration>,
@@ -202,7 +202,7 @@ impl NotifView {
 
     /// Change the record of timed-out popups (a poisoned lock is a record
     /// lost, not a crash: at worst a popup shows again).
-    fn retired_mut(&self, f: impl FnOnce(&mut HashMap<u32, u64>)) {
+    fn retired_mut(&self, f: impl FnOnce(&mut HashMap<u32, Notification>)) {
         if let Ok(mut retired) = self.retired.lock() {
             f(&mut retired);
         }
@@ -278,21 +278,42 @@ impl NotifView {
         let same = |id: &u32| before.get(id).is_some_and(|c| created.get(id) == Some(c));
         self.timers.retain(|id, _| same(id));
         self.hovered.retain(|id| created.contains_key(id));
-        self.retired_mut(|retired| retired.retain(|id, at| created.get(id) == Some(at)));
-        self.stack
-            .apply_snapshot(ready.iter().map(|r| r.card.clone()).collect());
-        let retired: Vec<u32> = self
+        // A retired card stays retired while the seed still has it with the
+        // same content, and, while DND is on, while the seed lacks it: the
+        // daemon's active set leaves out the cards DND hides, and those
+        // come back (re-announced, unchanged) when it lifts.
+        let dnd = self.stack.dnd();
+        let cards: HashMap<u32, &Notification> =
+            ready.iter().map(|r| (r.card.id, &r.card)).collect();
+        self.retired_mut(|retired| {
+            retired.retain(|id, seen| match cards.get(id) {
+                Some(card) => same_content(card, seen),
+                None => dnd,
+            });
+        });
+        let retired: HashSet<u32> = self
             .retired
             .lock()
             .map(|retired| retired.keys().copied().collect())
             .unwrap_or_default();
-        for id in retired {
-            self.stack.retire_popup(id);
-        }
+        self.stack
+            .apply_snapshot_except(ready.iter().map(|r| r.card.clone()).collect(), &retired);
         self.icons = ready
             .iter()
             .filter_map(|r| Some((r.card.id, r.image.clone()?)))
             .collect();
+    }
+
+    /// Take `id`'s popup off the stack and remember it as seen, so neither
+    /// a reseed nor an unchanged re-announce pops it up again.
+    fn retire(&mut self, id: u32) {
+        if let Some(card) = self.stack.visible().iter().find(|n| n.id == id) {
+            let card = card.clone();
+            self.retired_mut(|retired| {
+                retired.insert(id, card);
+            });
+        }
+        self.stack.retire_popup(id);
     }
 
     /// Whether a card is resident: the daemon keeps it after an action, so
@@ -332,16 +353,13 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             // hid, with a fresh `created_at_ms`, when DND lifts) was already
             // seen: it stays retired, under its new timestamp.
             m.timers.remove(&id);
-            let unchanged = m
-                .stack
-                .history()
-                .iter()
-                .find(|n| n.id == id)
-                .is_some_and(|old| same_content(old, &ready.card));
             let mut still_retired = false;
             m.retired_mut(|retired| {
-                if unchanged && retired.contains_key(&id) {
-                    retired.insert(id, ready.card.created_at_ms);
+                if retired
+                    .get(&id)
+                    .is_some_and(|seen| same_content(seen, &ready.card))
+                {
+                    retired.insert(id, ready.card.clone());
                     still_retired = true;
                 } else {
                     retired.remove(&id);
@@ -355,9 +373,14 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                     m.icons.remove(&id);
                 }
             }
-            m.stack.apply_added(ready.card.clone());
             if still_retired {
-                m.stack.retire_popup(id);
+                // Seen already: the center's list takes the new copy, the
+                // popups are left as they are (an `apply_added` would push
+                // it to the front of the stack and its per-app cap would
+                // drop another card's popup before this one retired again).
+                m.stack.apply_added_retired(ready.card.clone());
+            } else {
+                m.stack.apply_added(ready.card.clone());
             }
             m.sync()
         }
@@ -383,13 +406,7 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.timers.remove(&id);
             // The popup's time is up, not the notification's: it leaves the
             // stack and stays live in the daemon (and the center).
-            if let Some(card) = m.stack.visible().iter().find(|n| n.id == id) {
-                let created = card.created_at_ms;
-                m.retired_mut(|retired| {
-                    retired.insert(id, created);
-                });
-            }
-            m.stack.retire_popup(id);
+            m.retire(id);
             m.sync()
         }
         NotifMsg::Hover { id, hovered } => {
@@ -425,6 +442,12 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                         key: DEFAULT_ACTION.to_string(),
                     },
                 )
+            } else if m.resident(id) {
+                // A resident card stays until its app removes it: a click
+                // with nothing to invoke only puts its popup away.
+                m.timers.remove(&id);
+                m.retire(id);
+                m.sync()
             } else {
                 update(m, NotifMsg::Dismiss(id))
             }
@@ -453,9 +476,10 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
     )
     .id("notifications")
     .class("notifications")
-    // The gap between cards is the box's spacing (the toolkit does not take
-    // a box child's CSS margin); the input region leaves it out, so a click
-    // there reaches whatever is beneath.
+    // The gap between cards is the box's spacing, one value in code (a CSS
+    // margin on `.notification` would add to it, and to the stack's edges);
+    // the input region leaves it out, so a click there reaches whatever is
+    // beneath.
     .spacing(i64::from(CARD_GAP))
     .halign(Align::Fill);
     // A box centres its children on its main axis (GTK's rule), so the stack
@@ -663,7 +687,9 @@ fn decode_pixels(icon: &IconSource) -> Option<DecodedPicture> {
 /// The notification spec's `image-data` (`(iiibiiay)`) as tightly packed
 /// RGBA: 8 bits per sample, 3 channels (RGB) or 4 (RGBA, when `has_alpha`),
 /// rows `rowstride` bytes apart. Every field comes from another process, so
-/// anything inconsistent, or larger than the toolkit will draw, is `None`.
+/// anything inconsistent, or larger than the toolkit decodes
+/// ([`source_fits`]; a larger image than it keeps is scaled down after), is
+/// `None`.
 fn image_data_to_rgba(
     width: u32,
     height: u32,
@@ -677,7 +703,7 @@ fn image_data_to_rgba(
     if bits_per_sample != 8 || channels != expected_channels {
         return None;
     }
-    if width == 0 || height == 0 || width > MAX_DECODED_SIDE || height > MAX_DECODED_SIDE {
+    if !source_fits(width, height) {
         return None;
     }
     let (w, h, c) = (width as usize, height as usize, expected_channels as usize);
@@ -802,9 +828,10 @@ const MAX_TAG_LEN: usize = 256;
 /// is the longest the parser takes).
 const MAX_ENTITY_LEN: usize = 9;
 
-/// The surface's input region for a laid-out stack: each card's own box,
-/// so the gaps between cards (their margins) pass clicks through as the
-/// rest of the surface does; nothing when there are no cards. `None` while
+/// The surface's input region for a laid-out stack: each card's own border
+/// box, so the gaps between cards (the stack's spacing, and any CSS margin
+/// a card has) pass clicks through as the rest of the surface does; nothing
+/// when there are no cards. `None` while
 /// the stack has not been laid out, which leaves the region as it was.
 #[must_use]
 pub fn input_region(stack: Option<Rect>, cards: &[Rect]) -> Option<Vec<Rect>> {
@@ -840,27 +867,27 @@ pub fn card_boxes(w: &Window) -> Vec<Rect> {
 /// transparent rest of the surface passes clicks through. It only sends a
 /// region when a card's box changed.
 pub fn frame_hook() -> impl FnMut(&Window) + 'static {
-    // The whole pixels of the last region sent, so a settled stack sends none.
-    let mut last: Option<Vec<[i64; 4]>> = None;
+    // The pixels of the last region sent, so a settled stack sends none.
+    let mut last: Option<Vec<(i32, i32, i32, i32)>> = None;
     move |w: &Window| {
         let stack = w.allocation("notifications").map(|a| a.border_box);
         let Some(region) = input_region(stack, &card_boxes(w)) else {
             return;
         };
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "surface coordinates are far inside i64"
-        )]
-        let pixels: Vec<[i64; 4]> = region
-            .iter()
-            .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64))
-            .collect();
+        let pixels = region_pixels(&region);
         if last.as_ref() == Some(&pixels) {
             return;
         }
         w.set_input_region(Some(&region));
         last = Some(pixels);
     }
+}
+
+/// `region` in the whole pixels the compositor is sent (each rect rounded
+/// outwards, as [`Window::set_input_region`] rounds it): the key that
+/// decides whether a changed layout needs a new region.
+fn region_pixels(region: &[Rect]) -> Vec<(i32, i32, i32, i32)> {
+    region.iter().map(icedtea_ui::window::region_rect).collect()
 }
 
 /// The stack's `App`, as both the shell and the integration harness run it:
@@ -882,7 +909,14 @@ pub fn build_app(model: NotifView, inbox: Inbox<NotifMsg>) -> App<NotifView, Not
 /// processed before the seed's read is reflected in it, one after it is
 /// queued behind it.
 #[derive(Clone)]
-pub struct Bridge(Arc<Mutex<Link>>);
+pub struct Bridge {
+    link: Arc<Mutex<Link>>,
+    /// The one notifier connection, the stack surfaces' commands (dismiss,
+    /// invoke) and the bridge's reads (`GetActive`, `GetNotification`)
+    /// alike: its reads wait for the commands sent before them, so a seed
+    /// never shows a card the user has just dismissed.
+    cmds: Arc<dyn NotifierCommands + Send + Sync>,
+}
 
 struct Link {
     /// The live surface's inbox and its generation; `None` while no surface
@@ -895,28 +929,41 @@ struct Link {
     retired: Retired,
 }
 
-/// Timed-out popups, by id, with the `created_at_ms` that tells the same
-/// notification from a later one reusing its id (a restarted daemon counts
-/// from 1 again). Shared by every surface the [`Bridge`] feeds.
-pub type Retired = Arc<Mutex<HashMap<u32, u64>>>;
+/// Popups already seen and gone (timed out, or clicked away while their
+/// notification stays resident), by id, each with its card as it was then:
+/// the same content arriving again (the daemon re-announces every card DND
+/// hid when DND lifts, and a restarted daemon may reuse ids) is told from
+/// a changed one by it, even when the card left the model in between.
+/// Shared by every surface the [`Bridge`] feeds.
+pub type Retired = Arc<Mutex<HashMap<u32, Notification>>>;
 
 impl Bridge {
     #[must_use]
-    pub fn new(cmds: Box<dyn NotifierCommands + Send>) -> Self {
-        Bridge(Arc::new(Mutex::new(Link {
-            sender: None,
-            generation: 0,
-            retired: Retired::default(),
-            resolver: Resolver {
-                cmds,
-                icons: IconDecoder::default(),
-            },
-        })))
+    pub fn new(cmds: Arc<dyn NotifierCommands + Send + Sync>) -> Self {
+        Bridge {
+            link: Arc::new(Mutex::new(Link {
+                sender: None,
+                generation: 0,
+                retired: Retired::default(),
+                resolver: Resolver {
+                    cmds: Arc::clone(&cmds),
+                    icons: IconDecoder::default(),
+                },
+            })),
+            cmds,
+        }
+    }
+
+    /// The notifier connection the bridge reads through, for a surface's own
+    /// commands (see the field's doc).
+    #[must_use]
+    pub fn commands(&self) -> Arc<dyn NotifierCommands + Send + Sync> {
+        Arc::clone(&self.cmds)
     }
 
     /// Hand a worker update to the live surface, resolved.
     pub fn deliver(&self, update: NotifUpdate) {
-        let Ok(mut link) = self.0.lock() else {
+        let Ok(mut link) = self.link.lock() else {
             return;
         };
         let Some((_, sender)) = link.sender.clone() else {
@@ -933,7 +980,7 @@ impl Bridge {
     /// seeding it and for detaching it when it ends; `None` when the lock is
     /// poisoned.
     pub fn attach(&self, sender: InboxSender<NotifMsg>) -> Option<u64> {
-        let mut link = self.0.lock().ok()?;
+        let mut link = self.link.lock().ok()?;
         link.generation += 1;
         let generation = link.generation;
         link.sender = Some((generation, sender));
@@ -944,7 +991,7 @@ impl Bridge {
     /// flag first (so the seed is filtered by it), then its active set. A
     /// surface replaced in the meantime is not seeded.
     fn seed(&self, generation: u64) {
-        let Ok(mut link) = self.0.lock() else {
+        let Ok(mut link) = self.link.lock() else {
             return;
         };
         let Some((current, sender)) = link.sender.clone() else {
@@ -964,14 +1011,14 @@ impl Bridge {
     /// The record of timed-out popups every surface shares.
     #[must_use]
     pub fn retired(&self) -> Retired {
-        self.0
+        self.link
             .lock()
             .map_or_else(|_| Retired::default(), |link| link.retired.clone())
     }
 
     /// The surface attached as `generation` has ended.
     fn detach(&self, generation: u64) {
-        if let Ok(mut link) = self.0.lock()
+        if let Ok(mut link) = self.link.lock()
             && link.sender.as_ref().is_some_and(|(g, _)| *g == generation)
         {
             link.sender = None;
@@ -982,7 +1029,7 @@ impl Bridge {
 /// Turns worker updates into stack messages: fetches the card a
 /// `NotificationAdded` names, and decodes every card's image.
 struct Resolver {
-    cmds: Box<dyn NotifierCommands + Send>,
+    cmds: Arc<dyn NotifierCommands + Send + Sync>,
     icons: IconDecoder,
 }
 
@@ -1070,8 +1117,21 @@ impl Default for IconDecoder {
     fn default() -> Self {
         Self {
             in_flight: Arc::default(),
-            read: DecodedPicture::from_file,
+            read: read_icon_file,
         }
+    }
+}
+
+/// An icon file: an SVG document rendered (at twice the card's icon size,
+/// so it stays sharp on a 2x output), anything else decoded.
+fn read_icon_file(path: &std::path::Path) -> Option<DecodedPicture> {
+    let svg = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+    if svg {
+        DecodedPicture::from_svg_file(path, ICON_SIZE * 2)
+    } else {
+        DecodedPicture::from_file(path)
     }
 }
 
@@ -1203,14 +1263,8 @@ pub fn supervise(bridge: &Bridge) {
 /// One stack surface, from opening to its end.
 fn run_surface(bridge: &Bridge) {
     // The stack's own commands (dismiss, invoke) are sent without waiting,
-    // on a connection of its own.
-    let cmds: Rc<dyn NotifierCommands> = match NotifierProxy::new() {
-        Ok(proxy) => Rc::new(proxy),
-        Err(err) => {
-            tracing::warn!(%err, "no session bus; the notification stack stays closed");
-            return;
-        }
-    };
+    // on the bridge's connection, so its reads are ordered after them.
+    let cmds: Rc<dyn NotifierCommands> = Rc::new(bridge.commands());
     let (inbox, sender) = match Inbox::<NotifMsg>::new() {
         Ok(pair) => pair,
         Err(err) => {
@@ -1276,7 +1330,7 @@ mod tests {
     /// stack: what the forward thread does, inline.
     fn feed(m: &mut NotifView, mock: &Arc<MockNotifier>, update: NotifUpdate) -> Cmd<NotifMsg> {
         let mut resolver = Resolver {
-            cmds: Box::new(mock.clone()),
+            cmds: mock.clone(),
             icons: IconDecoder::default(),
         };
         Cmd::Batch(
@@ -1538,7 +1592,7 @@ mod tests {
         assert!(image_data_to_rgba(1, 1, 3, false, 16, 3, &[0; 6]).is_none());
         assert!(image_data_to_rgba(1, 1, 4, false, 8, 4, &[0; 4]).is_none());
         assert!(image_data_to_rgba(2, 1, 5, false, 8, 3, &[0; 6]).is_none());
-        let side = MAX_DECODED_SIDE + 1;
+        let side = icedtea_ui::widgets::picture::MAX_SOURCE_SIDE + 1;
         assert!(
             image_data_to_rgba(
                 side,
@@ -1875,7 +1929,7 @@ mod tests {
     #[test]
     fn the_bridge_resolves_into_the_live_surface_only() {
         let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-        let bridge = Bridge::new(Box::new(mock.clone()));
+        let bridge = Bridge::new(Arc::new(mock.clone()));
         // No surface: dropped, never queued.
         bridge.deliver(NotifUpdate::Added(7));
         let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
@@ -1977,7 +2031,7 @@ mod tests {
             })
             .collect();
         let mut resolver = Resolver {
-            cmds: Box::new(Arc::new(MockNotifier::default())),
+            cmds: Arc::new(MockNotifier::default()),
             icons: IconDecoder {
                 in_flight: Arc::default(),
                 read: slow,
@@ -2015,6 +2069,156 @@ mod tests {
         mock.set_active(vec![replaced]);
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(m.shown().len(), 1);
+    }
+
+    /// The ids on screen, newest first.
+    fn shown_ids(m: &NotifView) -> Vec<u32> {
+        m.shown().iter().map(|n| n.id).collect()
+    }
+
+    /// Show `id` from `mock`'s active set and let its popup time out.
+    fn expire(m: &mut NotifView, mock: &Arc<MockNotifier>, id: u32) {
+        let (_, generation, _) = armed(&feed(m, mock, NotifUpdate::Added(id)))
+            .into_iter()
+            .find(|(armed_id, _, _)| *armed_id == id)
+            .expect("armed");
+        update(m, NotifMsg::Expired { id, generation });
+    }
+
+    #[test]
+    fn an_unchanged_retired_card_leaves_the_other_popups_alone() {
+        let cards: Vec<Notification> = (3..=6).map(|id| mk("mail", id)).collect();
+        let (mut m, mock) = view_with(cards.clone());
+        expire(&mut m, &mock, 3);
+        for id in 4..=6 {
+            feed(&mut m, &mock, NotifUpdate::Added(id));
+        }
+        assert_eq!(shown_ids(&m), vec![6, 5, 4]);
+        // The app re-sends 3 unchanged: it stays retired, and the per-app
+        // cap must not take 4's popup on its way through.
+        let mut again = mk("mail", 3);
+        again.created_at_ms += 1_000;
+        mock.set_active(vec![
+            again.clone(),
+            cards[1].clone(),
+            cards[2].clone(),
+            cards[3].clone(),
+        ]);
+        feed(&mut m, &mock, NotifUpdate::Added(3));
+        assert_eq!(shown_ids(&m), vec![6, 5, 4]);
+        assert!(
+            m.stack.history().iter().any(|n| n.id == 3),
+            "still in the center"
+        );
+
+        // A reseed the same: the retired card is left out before the cap.
+        let mut newest = mk("mail", 7);
+        newest.created_at_ms = 10;
+        expire(&mut m, &mock_with(&mock, newest.clone()), 7);
+        let mut seed = cards[1..].to_vec();
+        seed.push(newest);
+        feed(&mut m, &mock, NotifUpdate::Snapshot(seed));
+        assert_eq!(shown_ids(&m), vec![6, 5, 4]);
+    }
+
+    /// `mock` with `card` added to its active set.
+    fn mock_with(mock: &Arc<MockNotifier>, card: Notification) -> Arc<MockNotifier> {
+        let mut active = mock.get_active().unwrap_or_default();
+        active.push(card);
+        mock.set_active(active);
+        Arc::clone(mock)
+    }
+
+    #[test]
+    fn clicking_a_resident_card_without_a_default_action_keeps_it() {
+        let mut card = mk("player", 8);
+        card.resident = true;
+        card.actions = vec![icedtea_contract::NotificationAction {
+            key: "next".into(),
+            label: "Next".into(),
+        }];
+        let (mut m, mock) = view_with(vec![card.clone()]);
+        feed(&mut m, &mock, NotifUpdate::Added(8));
+        update(&mut m, NotifMsg::Activate(8));
+        assert!(
+            mock.dismissed().is_empty(),
+            "a resident card is not dismissed"
+        );
+        assert!(mock.invoked().is_empty());
+        assert!(m.shown().is_empty(), "its popup is put away");
+        assert!(m.stack.history().iter().any(|n| n.id == 8));
+        // And it stays put away through a reseed.
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![card]));
+        assert!(m.shown().is_empty());
+    }
+
+    #[test]
+    fn a_reseed_during_dnd_keeps_a_seen_popup_retired() {
+        let (mut m, mock) = view_with(vec![mk("mail", 9)]);
+        expire(&mut m, &mock, 9);
+        mock.set_dnd(true);
+        feed(&mut m, &mock, NotifUpdate::DndChanged(true));
+        feed(&mut m, &mock, NotifUpdate::Suppressed(9));
+        // A reconnect while DND is on: the active set leaves 9 out.
+        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        mock.set_dnd(false);
+        feed(&mut m, &mock, NotifUpdate::DndChanged(false));
+        let mut again = mk("mail", 9);
+        again.created_at_ms += 5_000;
+        mock.set_active(vec![again]);
+        feed(&mut m, &mock, NotifUpdate::Added(9));
+        assert!(m.shown().is_empty(), "already seen before DND");
+    }
+
+    #[test]
+    fn a_sub_pixel_move_that_changes_the_sent_region_is_resent() {
+        let at = |x: f32| region_pixels(&[Rect::new(x, 0.0, 100.0, 10.0)]);
+        assert_ne!(at(9.6), at(10.4), "9..110 then 10..111");
+        assert_eq!(at(10.2), at(10.4), "the same whole pixels");
+    }
+
+    #[test]
+    fn an_svg_icon_file_is_rendered() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("icedtea-notif-svg-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let svg = dir.join("app.SVG");
+        std::fs::write(
+            &svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="4" fill="#c03030"/></svg>"##,
+        )
+        .expect("write");
+        let icon = IconSource::Named(svg.to_string_lossy().into_owned());
+        let image = IconDecoder::default().decode(&icon, Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            image.map(|p| (p.width(), p.height())),
+            Some((ICON_SIZE * 2, ICON_SIZE * 2))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_image_data_becomes_a_thumbnail() {
+        let image = decode_pixels(&pixels(
+            1500,
+            10,
+            1500 * 3,
+            false,
+            vec![0x50; 1500 * 3 * 10],
+        ))
+        .expect("kept, scaled down");
+        assert_eq!((image.width(), image.height()), (1024, 7));
+    }
+
+    #[test]
+    fn the_bridge_reads_through_the_connection_surfaces_command_on() {
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let bridge = Bridge::new(mock.clone());
+        bridge.commands().dismiss(7);
+        assert_eq!(mock.dismissed(), vec![7], "one connection for both");
     }
 
     #[test]
@@ -2076,7 +2280,7 @@ mod tests {
 
     #[test]
     fn a_failed_surface_spawn_leaves_no_forwarder_running() {
-        let bridge = Bridge::new(Box::new(Arc::new(MockNotifier::default())));
+        let bridge = Bridge::new(Arc::new(MockNotifier::default()));
         let (tx, rx) = async_channel::unbounded::<NotifUpdate>();
         let refuse_the_surface = |name: &'static str, body: Box<dyn FnOnce() + Send>| {
             if name == "notifications" {
@@ -2098,7 +2302,7 @@ mod tests {
 
     #[test]
     fn a_failed_forwarder_spawn_starts_nothing_else() {
-        let bridge = Bridge::new(Box::new(Arc::new(MockNotifier::default())));
+        let bridge = Bridge::new(Arc::new(MockNotifier::default()));
         let (_tx, rx) = async_channel::unbounded::<NotifUpdate>();
         let started = std::cell::RefCell::new(Vec::new());
         let refuse_all = |name: &'static str, _: Box<dyn FnOnce() + Send>| {

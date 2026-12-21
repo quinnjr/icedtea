@@ -181,7 +181,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // them cannot be started.
     match NotifierProxy::new() {
         Ok(proxy) => {
-            let bridge = notif_view::Bridge::new(Box::new(proxy));
+            let bridge = notif_view::Bridge::new(Arc::new(proxy));
             let (notif_tx, notif_rx) = async_channel::unbounded::<NotifUpdate>();
             if notif_view::start(bridge, notif_rx, &notif_view::spawn_named) {
                 notif_client::spawn(notif_tx);

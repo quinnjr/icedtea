@@ -28,10 +28,14 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   the daemon's `Added`/`Closed`/`ActionInvoked`/`DndChanged` signals.
   The daemon stays the single source of truth (expiry/min-heap
   server-side); the shell caches nothing beyond the current frame's
-  model, except which popups already timed out (so a re-read of
-  `GetActive` never pops them up again). Each `Added` fetches its one
-  card (`GetNotification`) and decodes its image off the stack's thread;
-  the stack itself never waits on the bus or a file.
+  model, except which popups were already seen and put away, with their
+  content (so neither a re-read of `GetActive` nor an unchanged
+  re-announce after DND pops them up again). Each `Added` fetches its one
+  card (`GetNotification`) and decodes its image (PNG, JPEG, GIF, WebP,
+  SVG, or raw `image-data`; a large one scaled to a thumbnail) off the
+  stack's thread; the stack itself never waits on the bus or a file. The
+  stack's commands and those reads share one connection, so a read never
+  overtakes a dismiss.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound
@@ -49,7 +53,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   closing it on popup timeout would delete persistent notifications, and
   report reason 3 to the app.)
 - Click body = the `default` action when the card has one (the spec's
-  "notification clicked"), else dismiss; × = dismiss via the daemon's
+  "notification clicked"), else dismiss (a resident card is not
+  dismissed: its popup is only put away); × = dismiss via the daemon's
   `Dismiss(id)` (reason 2, user-dismissed — `CloseNotification` reports 3,
   "closed by a call"); action click = `InvokeAction(id, key)`, after which
   the daemon itself closes a non-resident card. `default` gets no button.

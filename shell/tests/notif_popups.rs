@@ -127,7 +127,7 @@ impl Stack {
         let tx = handshake_rx
             .recv_timeout(timeout())
             .expect("the stack never opened its window");
-        let bridge = notif_view::Bridge::new(Box::new(mock.clone()));
+        let bridge = notif_view::Bridge::new(std::sync::Arc::new(mock.clone()));
         bridge
             .attach(tx)
             .expect("the bridge takes the stack's inbox");
