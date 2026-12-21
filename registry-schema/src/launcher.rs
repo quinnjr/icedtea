@@ -183,8 +183,7 @@ impl LauncherConfig {
     /// the recency subtree is rewritten, so a removed app does not leave a
     /// dangling recency row.
     pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        reg.reset(RECENCY_ROOT)?;
-        reg.set_many(&self.entries())
+        crate::replace(reg, &[RECENCY_ROOT], &self.entries())
     }
 }
 
@@ -201,6 +200,39 @@ mod tests {
         };
         let back = record_to_tile_group(tile_group_to_record(&group)).unwrap();
         assert_eq!(back, group);
+    }
+
+    /// Nobody reading along sees a save take away what it is about to write, so
+    /// neither does the next session when the save is cut short. What has gone
+    /// from the config does go.
+    #[test]
+    fn a_save_never_takes_away_what_it_keeps() {
+        let schema = icedtea_registry::Schema::new(crate::first_party_schema()).unwrap();
+        let store = icedtea_registry::Store::in_memory(schema).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let config = |apps: &[&str]| LauncherConfig {
+            recency: apps.iter().map(|app| (app.to_string(), (1, 1))).collect(),
+            ..LauncherConfig::default()
+        };
+        config(&["foot", "vim"]).save(&reg).unwrap();
+
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut missing = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let stored = reg.get_stored(&recency_path("foot")).unwrap();
+                    missing += usize::from(stored.is_none());
+                }
+                missing
+            });
+            for _ in 0..500 {
+                config(&["foot"]).save(&reg).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(reader.join().unwrap(), 0, "times it was not there");
+        });
+        assert!(reg.get_stored(&recency_path("vim")).unwrap().is_none());
     }
 
     /// A daemon from before the key existed has no default for it.

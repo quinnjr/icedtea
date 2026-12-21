@@ -166,32 +166,30 @@ impl Config {
     }
 
     /// Persist every section. The dynamic subtrees (keybindings, displays, and
-    /// launcher recency) are reset first, so a removed action/display/app
+    /// launcher recency) are replaced, so a removed action/display/app
     /// leaves no stale row — the registry equivalent of the old `save` wiping
     /// its keybindings table.
     pub fn save(&self, reg: &Registry) -> Result<(), String> {
-        reg.reset(displays::ROOT).map_err(|e| e.to_string())?;
-        reg.reset(launcher::RECENCY_ROOT)
-            .map_err(|e| e.to_string())?;
         let mut entries = self.launcher.entries();
         entries.extend(self.displays.iter().flat_map(|d| d.entries()));
-        self.write_user_settings(reg, entries)
+        self.write_user_settings(reg, &[displays::ROOT, launcher::RECENCY_ROOT], entries)
     }
 
     /// Persist the sections a user edits as settings, and neither read nor
     /// touch the two other processes own: the compositor's displays and the
     /// shell's launcher (the settings app's scoped write).
     pub fn save_user_settings(&self, reg: &Registry) -> Result<(), String> {
-        self.write_user_settings(reg, Vec::new())
+        self.write_user_settings(reg, &[], Vec::new())
     }
 
-    /// Write the settings sections, and `entries` in the same batch.
+    /// Write the settings sections, and `entries` in the same batch, which are
+    /// all there is to be under `roots`.
     fn write_user_settings(
         &self,
         reg: &Registry,
+        roots: &[&str],
         mut entries: Vec<(String, Value)>,
     ) -> Result<(), String> {
-        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
         entries.extend(self.appearance.entries());
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
@@ -202,7 +200,8 @@ impl Config {
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        reg.set_many(&entries)
+        let roots = [&[keybindings::ROOT], roots].concat();
+        replace(reg, &roots, &entries)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -361,6 +360,31 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
         Value::Uint(n) => Ok(Some(n)),
         other => Err(wrong(path, "uint or null", other)),
     }
+}
+
+/// Write `entries`, and leave nothing else under the dynamic `roots`.
+///
+/// In this order, as they are two commits: whoever is saving may be killed in
+/// between, at a logout for one, and a row too many is better than none left.
+pub(crate) fn replace(
+    reg: &Registry,
+    roots: &[&str],
+    entries: &[(String, Value)],
+) -> Result<u64, RegistryError> {
+    let mut seq = if entries.is_empty() {
+        reg.seq()?
+    } else {
+        reg.set_many(entries)?
+    };
+    let mut stale = Vec::new();
+    for root in roots {
+        stale.extend(reg.list(root, true)?.into_iter().map(|(path, _)| path));
+    }
+    stale.retain(|path| !entries.iter().any(|(kept, _)| kept == path));
+    if !stale.is_empty() {
+        seq = reg.unset_many(&stale)?;
+    }
+    Ok(seq)
 }
 
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.

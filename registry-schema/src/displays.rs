@@ -151,12 +151,8 @@ impl DisplayConfig {
     /// Persist the whole display set, replacing the subtree so a removed output
     /// leaves nothing behind.
     pub fn save_all(reg: &Registry, displays: &[DisplayConfig]) -> Result<u64, RegistryError> {
-        reg.reset(ROOT)?;
         let entries: Vec<(String, Value)> = displays.iter().flat_map(|d| d.entries()).collect();
-        if entries.is_empty() {
-            return reg.seq();
-        }
-        reg.set_many(&entries)
+        crate::replace(reg, &[ROOT], &entries)
     }
 }
 
