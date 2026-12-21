@@ -20,6 +20,7 @@ use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::decode::{self, Bounds};
 use crate::layout::{Allocation, Rect};
+use crate::untrusted_svg;
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::{ContentFit, PictureSource, WidgetEnum};
@@ -152,15 +153,18 @@ impl DecodedPicture {
     /// file is read as [`DecodedPicture::from_file`] reads, and parsed under
     /// the icon renderer's depth and node budget. `None` for a file that is
     /// unreadable or not an SVG document, or for a document that is not
-    /// plain vector work of a bounded size (an embedded image, a reference
-    /// outside itself, `<use>` nested into a render that never ends). Call it
-    /// off the UI thread, as [`DecodedPicture::from_file`].
+    /// plain vector work (an embedded image, a reference outside itself), or
+    /// whose drawing at `px` would cost more than a bounded amount of work.
+    /// Call it off the UI thread, as [`DecodedPicture::from_file`].
     #[must_use]
     pub fn from_svg_file(path: &Path, px: i32) -> Option<Self> {
         let bytes = read_bounded(path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let dom = decode::tame_svg(crate::icons::svg_parse_logged(path, &text)?)?;
         let px = px.clamp(1, MAX_DECODED_SIDE as i32);
+        let text = String::from_utf8_lossy(&bytes);
+        if !untrusted_svg::text_fits(&text) {
+            return None;
+        }
+        let dom = untrusted_svg::tame(crate::icons::svg_parse_logged(path, &text)?, px)?;
         // Not a symbolic icon: the palette is never consulted.
         let palette = crate::icons::Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
         let image = crate::icons::render::render_dom(&dom, px, false, &palette)?;

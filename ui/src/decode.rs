@@ -1,5 +1,5 @@
-//! Every image file this crate decodes goes through [`decode`], and every SVG
-//! document another process names through [`tame_svg`].
+//! Every image file this crate decodes goes through [`decode`]; an SVG document
+//! another process names goes through [`crate::untrusted_svg`].
 //!
 //! A few bytes can declare an enormous image, and a decoder that believes
 //! them allocates for it before it reads a pixel: past what the machine has,
@@ -18,10 +18,8 @@
 
 use skia_rs_safe::codec::{Image, ImageInfo};
 use skia_rs_safe::core::{AlphaType, ColorType};
-use skia_rs_safe::svg::{SvgDom, SvgNode, SvgNodeKind, apply_stylesheet};
 
 use crate::icons::MAX_ICON_PX;
-use crate::icons::symbolic::MAX_SVG_DEPTH;
 
 /// The largest side a source image from another process may have before it is
 /// scaled down. Its pixels often come from outside (a notification's
@@ -346,100 +344,6 @@ fn decode_webp(bytes: &[u8], bounds: Bounds) -> Option<Image> {
     Image::from_raster_data_owned(info, rgba, width as usize * 4)
 }
 
-/// The most drawing one SVG document from another process may ask for: its
-/// elements, path segments and characters, each counted as often as `<use>`
-/// and `clip-path` repeat it. Thousands of times a detailed icon.
-const MAX_SVG_WORK: usize = 1_000_000;
-
-/// Make an SVG document from another process safe to render, or refuse it.
-///
-/// The renderer trusts a document in ways a file of a hundred bytes can
-/// exploit, so this refuses:
-/// - an `<image>`: an embedded one is decoded with no check of what it
-///   declares (see [`decode`]), an external one is never drawn;
-/// - a `<use>` of anything but an element of the document;
-/// - `<use>` elements that multiply (ten of a group of ten of a group...) or
-///   nest past what the renderer's stack holds, and a stylesheet too long to
-///   match against every element.
-///
-/// Dashes are dropped, and the stroke drawn solid: the dasher splits a line
-/// into as many pieces as its length holds dashes, without end when a dash is
-/// too short to advance along it.
-pub(crate) fn tame_svg(mut dom: SvgDom) -> Option<SvgDom> {
-    if dom.stylesheet.rules.len() > MAX_SVG_WORK / count(&dom.root) {
-        return None;
-    }
-    // Resolve the styles now, as the renderer would: they can set a dash too.
-    let sheet = std::mem::take(&mut dom.stylesheet);
-    apply_stylesheet(&mut dom, &sheet);
-    let mut stack = vec![&mut dom.root];
-    while let Some(node) = stack.pop() {
-        match &node.kind {
-            SvgNodeKind::Image(_) => return None,
-            SvgNodeKind::Use(href) if !href.starts_with('#') => return None,
-            _ => {}
-        }
-        node.attributes.remove("style");
-        node.attributes.remove("stroke-dasharray");
-        stack.extend(&mut node.children);
-    }
-    work_fits(&dom.root).then_some(dom)
-}
-
-fn count(root: &SvgNode) -> usize {
-    let mut nodes = 0;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        nodes += 1;
-        stack.extend(&node.children);
-    }
-    nodes
-}
-
-/// Whether rendering `root` stays within [`MAX_SVG_WORK`] and
-/// [`MAX_SVG_DEPTH`], walking it as the renderer does.
-fn work_fits(root: &SvgNode) -> bool {
-    // The last element with an id is the one a reference finds.
-    let mut ids = std::collections::HashMap::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if let Some(id) = &node.id {
-            ids.insert(id.as_str(), node);
-        }
-        // Reversed, so nodes are visited in document order.
-        stack.extend(node.children.iter().rev());
-    }
-    let mut work = 0usize;
-    let mut stack = vec![(root, 1usize)];
-    while let Some((node, depth)) = stack.pop() {
-        let own = match &node.kind {
-            SvgNodeKind::Path(path) => path.verb_count(),
-            SvgNodeKind::Polyline(points) | SvgNodeKind::Polygon(points) => points.len(),
-            SvgNodeKind::Text(text) => text.content.len(),
-            _ => 0,
-        };
-        work = work.saturating_add(own + 1);
-        if work > MAX_SVG_WORK || depth > MAX_SVG_DEPTH {
-            return false;
-        }
-        if let SvgNodeKind::Use(href) = &node.kind
-            && let Some(used) = ids.get(href.trim_start_matches('#'))
-        {
-            stack.push((used, depth + 1));
-        }
-        if let Some(clip) = node.attributes.get("clip-path").and_then(|clip| {
-            let id = clip.trim().trim_start_matches("url(").trim_end_matches(')');
-            ids.get(id.trim_matches(['"', '\'']).trim_start_matches('#'))
-        }) {
-            stack.extend(clip.children.iter().map(|child| (child, depth + 1)));
-        }
-        if !matches!(node.kind, SvgNodeKind::Defs | SvgNodeKind::ClipPath(_)) {
-            stack.extend(node.children.iter().map(|child| (child, depth + 1)));
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,67 +563,5 @@ mod tests {
         let wbmp = [0, 0, 1, 1, 0x80, 0, 0, 0];
         assert!(skia_rs_safe::codec::decode_image(&wbmp).is_ok());
         assert!(decode(&wbmp, Bounds::CHOSEN).is_none());
-    }
-
-    fn tamed(body: &str) -> Option<SvgDom> {
-        let text = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 16 16">{body}</svg>"#
-        );
-        tame_svg(skia_rs_safe::svg::parse_svg(&text).expect("parses"))
-    }
-
-    /// Mutation check: let `Image` through, and the document with the
-    /// embedded 8 PB PNG aborts whoever renders it.
-    #[test]
-    fn an_svg_with_an_image_or_an_outside_reference_is_refused() {
-        assert!(tamed(r#"<rect width="16" height="16"/>"#).is_some());
-        for body in [
-            r#"<image href="data:image/png;base64,iVBORw0KGgo="/>"#,
-            r##"<defs><g id="a"><image xlink:href="data:image/png;base64,AAAA"/></g></defs><use href="#a"/>"##,
-            r#"<image href="file:///etc/passwd"/>"#,
-            r#"<use href="other.svg#a"/>"#,
-        ] {
-            assert!(tamed(body).is_none(), "{body}");
-        }
-    }
-
-    #[test]
-    fn an_svg_whose_uses_multiply_or_never_end_is_refused() {
-        let shape = r#"<g id="a0"><rect width="1" height="1"/></g>"#;
-        let level = |n: usize| {
-            let uses = format!("<use href=\"#a{}\"/>", n - 1).repeat(10);
-            format!("<g id=\"a{n}\">{uses}</g>")
-        };
-        let nested = |levels: usize| {
-            let groups: String = (1..=levels).map(level).collect();
-            format!("<defs>{shape}{groups}</defs><use href=\"#a{levels}\"/>")
-        };
-        assert!(tamed(&nested(2)).is_some(), "a hundred shapes");
-        assert!(tamed(&nested(9)).is_none(), "a thousand million");
-        assert!(tamed(r##"<g id="a"><use href="#a"/></g>"##).is_none());
-        // A clip path is walked again for every element it clips.
-        let clip = format!(
-            r#"<clipPath id="c">{}</clipPath>"#,
-            r#"<rect width="1" height="1"/>"#.repeat(2000)
-        );
-        let clipped = r#"<rect clip-path="url(#c)" width="1" height="1"/>"#;
-        assert!(tamed(&format!("{clip}{}", clipped.repeat(10))).is_some());
-        assert!(tamed(&format!("{clip}{}", clipped.repeat(1000))).is_none());
-    }
-
-    /// Mutation check: keep `stroke-dasharray` and the render never ends.
-    #[test]
-    fn dashes_too_short_to_advance_are_drawn_solid() {
-        let line = "x2=\"1000000\" stroke=\"#000\"";
-        for body in [
-            format!(r#"<line {line} stroke-dasharray="0.0001"/>"#),
-            format!(r#"<line {line} style="stroke-dasharray:0.0001"/>"#),
-            format!(r#"<style>line {{ stroke-dasharray: 0.0001 }}</style><line {line}/>"#),
-        ] {
-            let dom = tamed(&body).expect("kept");
-            let palette = crate::icons::Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
-            let image = crate::icons::render::render_dom(&dom, 16, false, &palette);
-            assert!(image.is_some(), "{body}");
-        }
     }
 }

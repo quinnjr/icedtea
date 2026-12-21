@@ -79,9 +79,16 @@ fn text_within_budget(text: &str) -> bool {
                 if elements > symbolic::MAX_SVG_NODES {
                     return false;
                 }
-                // `<g/>` opens and closes in one go; `<g>` does not.
-                let end = bytes[index..].iter().position(|b| *b == b'>');
-                let self_closing = end.is_some_and(|offset| bytes[index + offset - 1] == b'/');
+                // `<g/>` opens and closes in one go; `<g>` does not. Looked
+                // for up to the next `<` only, which no tag may hold: were it
+                // looked for to the end, a file of `<g<g<g...` would be read
+                // through once for every one of them.
+                let end = bytes[index + 1..]
+                    .iter()
+                    .position(|b| matches!(b, b'>' | b'<'))
+                    .map(|offset| index + 1 + offset);
+                let self_closing =
+                    end.is_some_and(|end| bytes[end] == b'>' && bytes[end - 1] == b'/');
                 if !self_closing {
                     depth += 1;
                     if depth > symbolic::MAX_SVG_DEPTH {
@@ -228,6 +235,18 @@ mod mod_tests {
     // is 16 and `Large` is 32.
     // Mutation check: return `inherited` from the `Large` arm and the third
     // assertion fails.
+    /// Mutation check: look for a tag's end past the next `<`. Each of these
+    /// then ends in `/>` too, after a scan of all the rest.
+    #[test]
+    fn a_tag_ends_before_the_next_one_begins() {
+        let within = super::text_within_budget;
+        let depth = super::symbolic::MAX_SVG_DEPTH;
+        assert!(within(&"<g/>".repeat(depth * 2)));
+        assert!(within(&"<g a='1' />".repeat(depth * 2)));
+        assert!(!within(&"<g>".repeat(depth + 1)));
+        assert!(!within(&format!("{}/>", "<g ".repeat(depth * 2))));
+    }
+
     #[test]
     fn icon_sizes_are_gtk_fours_sixteen_and_thirty_two() {
         assert_eq!(IconSize::Inherit.pixels(24), 24);
