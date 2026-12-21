@@ -2266,6 +2266,15 @@ impl X11SelectionOwner {
     /// Take ownership of `selection` on `display` and serve `payload` until
     /// dropped. Blocks (briefly) until ownership is confirmed, so a caller can
     /// immediately expect the bridge to observe it.
+    ///
+    /// Ownership is taken exactly once, after the owner's window holds X input
+    /// focus. wlroots bridges an X11 selection only while an Xwayland surface
+    /// is focused, and its xwm records that surface in the same dispatch that
+    /// sends the `SetInputFocus` this waits to observe. Every fresh
+    /// `SetSelectionOwner` makes the xwm build a new Wayland source and replace
+    /// the old one, which cancels a read in flight on the old offer: a reader
+    /// then sees EOF and an empty payload. Re-asserting on a timer, as this
+    /// once did, raced the reader under load.
     fn spawn(display: String, selection: &'static str, payload: Vec<u8>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
@@ -2277,6 +2286,7 @@ impl X11SelectionOwner {
             // focused Xwayland surface wlroots requires before it will bridge
             // this client's selection.
             let win = map_managed_x11(&conn, &screen, 200, 150);
+            wait_for_x11_input_focus(&conn, win);
 
             let sel = intern(&conn, selection.as_bytes());
             let targets = intern(&conn, b"TARGETS");
@@ -2297,21 +2307,7 @@ impl X11SelectionOwner {
             assert_eq!(owner, win, "failed to take ownership of {selection}");
             let _ = ready_tx.send(());
 
-            // Re-assert ownership a handful of times over the first few seconds:
-            // the initial grab can land before the just-mapped window has gained
-            // focus (wlroots then denies the bridge "no xwayland surface
-            // focused"), and each fresh SetSelectionOwner re-fires XFIXES so the
-            // xwm re-evaluates once focus is established.
-            let mut reasserts_left = 12u32;
-            let mut next_reassert = Instant::now() + Duration::from_millis(250);
             while !stop_thread.load(Ordering::Relaxed) {
-                if reasserts_left > 0 && Instant::now() >= next_reassert {
-                    conn.set_selection_owner(win, sel, CURRENT_TIME)
-                        .expect("re-set_selection_owner");
-                    conn.flush().expect("flush re-set_selection_owner");
-                    reasserts_left -= 1;
-                    next_reassert = Instant::now() + Duration::from_millis(250);
-                }
                 while let Ok(Some(event)) = conn.poll_for_event() {
                     if let Event::SelectionRequest(req) = event {
                         let mut property = req.property;
@@ -2367,6 +2363,28 @@ impl X11SelectionOwner {
             stop,
             handle: Some(handle),
         }
+    }
+}
+
+/// Block until `win` holds X input focus. See [`X11SelectionOwner::spawn`]
+/// for why the selection bridge needs it first.
+fn wait_for_x11_input_focus(conn: &impl Connection, win: u32) {
+    let deadline = Instant::now() + map_timeout();
+    loop {
+        let focus = conn
+            .get_input_focus()
+            .expect("get_input_focus request")
+            .reply()
+            .expect("get_input_focus reply")
+            .focus;
+        if focus == win {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the X11 selection owner's window never got input focus (focus is {focus:#x})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
