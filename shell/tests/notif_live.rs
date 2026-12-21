@@ -19,7 +19,7 @@ use icedtea_contract::NOTIF_BUS_NAME;
 use icedtea_notifications::service;
 use icedtea_notifications::store::Store;
 use icedtea_notifications::{expiry, store::HISTORY_MAX};
-use icedtea_shell::notif_client::{NotifierCommands, NotifierProxy};
+use icedtea_shell::notif_client::{CALL_TIMEOUT, NotifierCommands, NotifierProxy, Unreachable};
 
 fn notify(conn: &zbus::blocking::Connection, summary: &str) -> u32 {
     let reply = conn
@@ -166,10 +166,16 @@ fn proxy_reads_return_none_when_the_name_is_unowned() {
         .expect("private bus connects");
     let proxy = NotifierProxy::from_connection(conn);
     let (active, history, dnd) = (proxy.get_active(), proxy.get_history(), proxy.get_dnd());
+    let card = proxy.get_notification(7);
     let _ = bus.kill();
     assert_eq!(active, None);
     assert_eq!(history, None);
     assert_eq!(dnd, None);
+    assert_eq!(
+        card,
+        Err(Unreachable),
+        "not the same as a card that is gone"
+    );
 }
 
 /// An older daemon, still running after an upgrade restarted the shell: it
@@ -276,7 +282,79 @@ fn the_proxy_falls_back_on_an_older_daemon() {
     let _ = proxy.get_active();
     let got = closed.lock().map(|c| c.clone()).unwrap_or_default();
     let _ = bus.kill();
-    assert_eq!(card.map(|c| c.id), Some(9), "fetched from the active set");
-    assert_eq!(unknown, None, "an id the active set lacks is gone");
+    assert_eq!(
+        card.map(|c| c.map(|c| c.id)),
+        Ok(Some(9)),
+        "fetched from the active set"
+    );
+    assert_eq!(unknown, Ok(None), "an id the active set lacks is gone");
     assert_eq!(got, vec![7], "the dismissal reaches the daemon as a close");
+}
+
+/// A daemon that owns the name and never answers.
+struct StuckDaemon;
+
+#[zbus::interface(name = "org.icedtea.Notifications")]
+impl StuckDaemon {
+    async fn get_active(&self) -> Vec<icedtea_contract::Notification> {
+        std::future::pending().await
+    }
+}
+
+/// A read of a daemon that never answers gives up after `CALL_TIMEOUT`;
+/// without one it would hold the forward thread for the rest of the session.
+/// Mutation check: drop `method_timeout` from `from_builder`; the read never
+/// returns and this fails.
+#[test]
+fn a_read_of_a_stuck_daemon_gives_up() {
+    use std::io::BufRead as _;
+
+    let mut bus = match std::process::Command::new("dbus-daemon")
+        .args(["--session", "--print-address=1", "--nofork"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(bus) => bus,
+        Err(err) => {
+            if std::env::var("NOTIF_LIVE_MUST_RUN").is_ok() {
+                panic!("NOTIF_LIVE_MUST_RUN=1 but dbus-daemon is unavailable: {err:?}");
+            }
+            eprintln!("SKIP: dbus-daemon unavailable ({err:?})");
+            return;
+        }
+    };
+    let address = {
+        let stdout = bus.stdout.take().expect("piped stdout");
+        std::io::BufReader::new(stdout)
+            .lines()
+            .next()
+            .expect("bus prints an address")
+            .expect("address line reads")
+    };
+    let builder = || {
+        zbus::blocking::connection::Builder::address(address.as_str())
+            .expect("private bus address parses")
+    };
+    let _daemon = builder()
+        .name(NOTIF_BUS_NAME)
+        .expect("name")
+        .serve_at(icedtea_contract::NOTIF_PATH, StuckDaemon)
+        .expect("serve")
+        .build()
+        .expect("stuck daemon connects");
+    let proxy = NotifierProxy::from_builder(builder()).expect("private bus connects");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(proxy.get_active());
+    });
+    let read = rx.recv_timeout(CALL_TIMEOUT + std::time::Duration::from_secs(10));
+    let took = started.elapsed();
+    let _ = bus.kill();
+    assert_eq!(read, Ok(None), "the read must give up, not hang");
+    assert!(
+        took >= CALL_TIMEOUT,
+        "it was the timeout, not an error: {took:?}"
+    );
 }

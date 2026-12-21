@@ -29,13 +29,21 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   The daemon stays the single source of truth (expiry/min-heap
   server-side); the shell caches nothing beyond the current frame's
   model, except which popups were already seen and put away, with their
-  content (so neither a re-read of `GetActive` nor an unchanged
-  re-announce after DND pops them up again). Each `Added` fetches its one
+  content (so neither a re-read of `GetActive` nor the daemon's
+  re-announcing what DND hid pops them up again; the app notifying again
+  does, unchanged content included). Each live card has one record holding
+  its content and its popup's state: *up*, *away* (timed out, clicked away,
+  or pushed off by the per-app cap) or *hidden* by DND, which remembers
+  whether it was away before. The stack and the center are both read off
+  those records. The shell keeps no raw image pixels (a digest stands in for
+  them when contents are compared) and bounds every string it keeps. Each `Added` fetches its one
   card (`GetNotification`) and decodes its image (PNG, JPEG, GIF, WebP,
   SVG, or raw `image-data`; a large one scaled to a thumbnail) off the
   stack's thread; the stack itself never waits on the bus or a file. The
   stack's commands and those reads share one connection, so a read never
-  overtakes a dismiss.
+  overtakes a dismiss; every call on it gives up after 10 s. A read that
+  fails is not taken for a card that is gone: the whole set is read again,
+  at once or at the next update.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound
@@ -51,7 +59,11 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   daemon and the center until the daemon expires it (its own deadline, from
   `expire_timeout`) or the user dismisses it. (Amended in implementation:
   closing it on popup timeout would delete persistent notifications, and
-  report reason 3 to the app.)
+  report reason 3 to the app.) The daemon's default expiry is the normal
+  popup time, 8 s, and hovering pauses only the shell's own clock: a card the
+  daemon expires under the pointer therefore stays on screen until the
+  pointer leaves it. Its notification is closed by then, so its actions no
+  longer reach the app.
 - Click body = the `default` action when the card has one (the spec's
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's
@@ -85,6 +97,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   reconnect and on every center open.
 - **Popup storms** — a chatty app flooding the stack; mitigated by
   per-app rate limiting (cap visible popups, overflow goes to center
-  only) — simple count cap in v1.
+  only, and does not come back when a slot frees) — simple count cap in
+  v1. Critical cards are outside the cap: an app's chatter must not take
+  its alert down.
 - **Focus theft** — popups take no keyboard and never raise; pointer
   only, by construction.

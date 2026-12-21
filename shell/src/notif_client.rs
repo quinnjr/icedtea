@@ -27,6 +27,7 @@ use futures_util::StreamExt as _;
 use icedtea_contract::{
     CloseReason, IconSource, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction, Urgency,
 };
+use icedtea_ui::widgets::picture::DecodedPicture;
 
 /// The standard notifications interface `CloseNotification` and the
 /// `NotificationClosed`/`ActionInvoked` signals live on (same bus name and
@@ -92,6 +93,11 @@ pub enum NotifUpdate {
     /// DND suppression (see `service.rs`'s `Change::Suppressed`), decoded as
     /// [`NotifUpdate::Suppressed`] below, never as this.
     Removed(u32),
+    /// The same two signals, closing the card because its deadline passed
+    /// (reason 1 / [`CloseReason::Expired`]): it goes as with
+    /// [`NotifUpdate::Removed`], except that a card under the pointer stays
+    /// on screen until the pointer leaves it.
+    Expired(u32),
     /// `NotificationRemoved(id, Undefined)`: DND hid the card without
     /// closing it — drop it from the stack but keep it in the center list.
     /// The card rejoins via `Added` when DND lifts (the daemon re-announces
@@ -317,19 +323,13 @@ fn classify(msg: &zbus::message::Message, owner: &zbus::names::OwnedUniqueName) 
     let body = msg.body();
     let update = match member.as_deref() {
         Some(NOTIFICATION_ADDED_MEMBER) => decode_id(&body).map(NotifUpdate::Added),
-        Some(NOTIFICATION_CLOSED_MEMBER) => decode_closed(&body).map(NotifUpdate::Removed),
+        Some(NOTIFICATION_CLOSED_MEMBER) => decode_closed(&body),
         // `NotificationRemoved` is ambiguous on the wire: a real close
         // carries its reason, while DND suppression always carries
         // `Undefined` (see `service.rs`'s `Change::Suppressed` comment).
         // Decode accordingly so a suppression hides the popup but keeps the
         // center entry.
-        Some(NOTIFICATION_REMOVED_MEMBER) => decode_removed(&body).map(|(id, suppressed)| {
-            if suppressed {
-                NotifUpdate::Suppressed(id)
-            } else {
-                NotifUpdate::Removed(id)
-            }
-        }),
+        Some(NOTIFICATION_REMOVED_MEMBER) => decode_removed(&body),
         Some(ACTION_INVOKED_MEMBER) => {
             decode_action(&body).map(|(id, key)| NotifUpdate::ActionInvoked { id, key })
         }
@@ -357,20 +357,26 @@ fn decode_failed<T>(member: &str, err: impl std::fmt::Debug) -> Option<T> {
     None
 }
 
-/// Standard `NotificationClosed(id, reason_code)`: the code is informational
-/// only (any close drops the card), so keep just the id.
-fn decode_closed(body: &zbus::message::Body) -> Option<u32> {
+/// The notification spec's reason code for a card whose deadline passed.
+const REASON_EXPIRED: u32 = 1;
+
+/// Standard `NotificationClosed(id, reason_code)`: any close drops the card;
+/// only an expiry is told apart (see [`NotifUpdate::Expired`]).
+fn decode_closed(body: &zbus::message::Body) -> Option<NotifUpdate> {
     match body.deserialize::<(u32, u32)>() {
-        Ok((id, _)) => Some(id),
+        Ok((id, REASON_EXPIRED)) => Some(NotifUpdate::Expired(id)),
+        Ok((id, _)) => Some(NotifUpdate::Removed(id)),
         Err(err) => decode_failed(NOTIFICATION_CLOSED_MEMBER, err),
     }
 }
 
 /// Icedtea `NotificationRemoved(id, reason)`: `Undefined` means DND
 /// suppression (hidden, not closed), anything else a real close.
-fn decode_removed(body: &zbus::message::Body) -> Option<(u32, bool)> {
+fn decode_removed(body: &zbus::message::Body) -> Option<NotifUpdate> {
     match body.deserialize::<(u32, CloseReason)>() {
-        Ok((id, reason)) => Some((id, reason == CloseReason::Undefined)),
+        Ok((id, CloseReason::Undefined)) => Some(NotifUpdate::Suppressed(id)),
+        Ok((id, CloseReason::Expired)) => Some(NotifUpdate::Expired(id)),
+        Ok((id, _)) => Some(NotifUpdate::Removed(id)),
         Err(err) => decode_failed(NOTIFICATION_REMOVED_MEMBER, err),
     }
 }
@@ -404,6 +410,10 @@ macro_rules! decode_single {
 decode_single!(decode_id, u32, NOTIFICATION_ADDED_MEMBER);
 decode_single!(decode_bool, bool, DND_CHANGED_MEMBER);
 
+/// The notification daemon could not be read (already logged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreachable;
+
 /// The notification command surface — abstracted so a test can inject a
 /// recording mock in place of the real D-Bus proxy.
 ///
@@ -421,8 +431,12 @@ pub trait NotifierCommands {
     fn close_notification(&self, id: u32);
     /// Close `id` as the user's dismissal (reason 2), not a call's (3).
     fn dismiss(&self, id: u32);
-    /// One active notification; `None` when it is gone or suppressed.
-    fn get_notification(&self, id: u32) -> Option<Notification>;
+    /// One active notification; `Ok(None)` when it is gone or suppressed.
+    ///
+    /// # Errors
+    /// [`Unreachable`] when the daemon could not be read, which says nothing
+    /// about the card.
+    fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable>;
     fn get_dnd(&self) -> Option<bool>;
     fn set_dnd(&self, on: bool);
 }
@@ -446,7 +460,7 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     fn dismiss(&self, id: u32) {
         (**self).dismiss(id);
     }
-    fn get_notification(&self, id: u32) -> Option<Notification> {
+    fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         (**self).get_notification(id)
     }
     fn get_dnd(&self) -> Option<bool> {
@@ -504,9 +518,14 @@ fn run_command<C: ?Sized>(pending: &Pending, command: impl FnOnce(&C), conn: &C)
     }
 }
 
+/// How long one call waits for the daemon's reply. zbus waits forever unless
+/// told otherwise, and a name owner that never replies would then hold the
+/// forward thread, or the command queue, for the rest of the session.
+pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long a read waits for the commands queued before it. A daemon that
-/// never answers holds the queue at most a D-Bus call timeout per command;
-/// past this the read goes ahead, unordered, rather than hang.
+/// never answers holds the queue at most [`CALL_TIMEOUT`] per command; past
+/// this the read goes ahead, unordered, rather than hang.
 const COMMAND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl CommandQueue {
@@ -561,7 +580,17 @@ fn drain(pending: &Pending, limit: std::time::Duration) {
 
 impl NotifierProxy {
     pub fn new() -> zbus::Result<Self> {
-        Ok(Self::from_connection(zbus::blocking::Connection::session()?))
+        Self::from_builder(zbus::blocking::connection::Builder::session()?)
+    }
+
+    /// Connect with `builder`, every call bounded by [`CALL_TIMEOUT`].
+    ///
+    /// # Errors
+    /// When the connection cannot be made.
+    pub fn from_builder(builder: zbus::blocking::connection::Builder<'_>) -> zbus::Result<Self> {
+        Ok(Self::from_connection(
+            builder.method_timeout(CALL_TIMEOUT).build()?,
+        ))
     }
 
     /// Inject a connection (tests, or a Task 4 harness stub bus) instead of
@@ -724,21 +753,21 @@ impl NotifierCommands for NotifierProxy {
         });
         self.queue(command);
     }
-    fn get_notification(&self, id: u32) -> Option<Notification> {
+    fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         // Bounded like every other read: one card, never a list's worth.
         let cards = match self.try_call_with::<_, Vec<Notification>>(
             ICEDTEA_IFACE,
             GET_NOTIFICATION_MEMBER,
             &(id,),
         ) {
-            Ok(cards) => cards?,
-            Err(err) if is_unknown_method(&err) => self.get_active()?,
+            Ok(cards) => cards.ok_or(Unreachable)?,
+            Err(err) if is_unknown_method(&err) => self.get_active().ok_or(Unreachable)?,
             Err(err) => {
                 tracing::warn!(?err, "GetNotification failed; treating as unreachable");
-                return None;
+                return Err(Unreachable);
             }
         };
-        cards.into_iter().find(|n| n.id == id)
+        Ok(cards.into_iter().find(|n| n.id == id))
     }
     fn get_dnd(&self) -> Option<bool> {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
@@ -830,8 +859,8 @@ impl NotifierCommands for MockNotifier {
     fn dismiss(&self, id: u32) {
         record(&self.dismissed, id);
     }
-    fn get_notification(&self, id: u32) -> Option<Notification> {
-        snapshot(&self.active).into_iter().find(|n| n.id == id)
+    fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
+        Ok(snapshot(&self.active).into_iter().find(|n| n.id == id))
     }
     fn get_dnd(&self) -> Option<bool> {
         Some(self.dnd())
@@ -844,127 +873,240 @@ impl NotifierCommands for MockNotifier {
     }
 }
 
-/// The pure popup stack. Newest-first; at most [`MAX_VISIBLE_PER_APP`]
-/// visible cards per app (overflow stays in [`NotifModel::history`] — the
-/// center's list — and never reaches the stack); DND suppresses popups
-/// *except* [`Urgency::Critical`] ones (mirroring the daemon's
-/// `dnd && urgency != Critical` rule in `store.rs` — a critical alert must
-/// still pop while DND is on); `history` is bounded by [`HISTORY_MAX`].
-/// `history` mirrors the *live* set only (closed cards leave it; the
-/// daemon's bounded closed ring is re-read via `GetHistory` by the center
-/// itself). No expiry heap anywhere: the daemon owns expiry; a popup's own
-/// timeout only retires the popup ([`NotifModel::retire_popup`]).
+/// What a card's popup is doing. A card starts [`Popup::Up`] (or
+/// [`Popup::Hidden`], while DND holds it back); the methods of
+/// [`NotifModel`] are the only transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    /// On the stack. The view shows the newest few; the rest wait their turn
+    /// there, unseen and untimed.
+    Up,
+    /// Off the stack for good: it timed out, was clicked away, or was pushed
+    /// off by the per-app cap. Only the app notifying again (or other
+    /// content under the same id) brings it back; a reseed does not.
+    Away,
+    /// DND hides it. `seen` is whether it was [`Popup::Away`] before, which
+    /// is where it returns to when DND lifts and the daemon re-announces it.
+    Hidden { seen: bool },
+}
+
+/// One live card: what it says, and everything the stack knows about its
+/// popup.
+#[derive(Debug)]
+pub(crate) struct Card {
+    pub(crate) n: Notification,
+    popup: Popup,
+    /// The daemon expired it while the pointer was on it: no longer live (nor
+    /// in [`NotifModel::history`]), only kept on screen until the pointer
+    /// leaves.
+    closed: bool,
+    pub(crate) hovered: bool,
+    /// The running popup timer's generation; `None` when none runs (hovered,
+    /// critical, off screen, or not armed yet).
+    pub(crate) timer: Option<u64>,
+    /// Its decoded image, kept only while the popup is up.
+    pub(crate) image: Option<DecodedPicture>,
+}
+
+impl Card {
+    fn new(n: Notification, image: Option<DecodedPicture>) -> Self {
+        Card {
+            n,
+            popup: Popup::Up,
+            closed: false,
+            hovered: false,
+            timer: None,
+            image,
+        }
+    }
+
+    pub(crate) fn is_up(&self) -> bool {
+        self.popup == Popup::Up
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Whether the user is done with this card's popup.
+    fn seen(&self) -> bool {
+        matches!(self.popup, Popup::Away | Popup::Hidden { seen: true })
+    }
+
+    /// Move to `popup`. Hover, timer and image belong to a popup that is up.
+    fn go(&mut self, popup: Popup) {
+        self.popup = popup;
+        if popup != Popup::Up {
+            self.hovered = false;
+            self.timer = None;
+            self.image = None;
+        }
+    }
+}
+
+/// Whether two cards under one id show the same thing: everything but the
+/// daemon's own bookkeeping (when it was created or expires, whether DND
+/// hides it).
+fn same_content(a: &Notification, b: &Notification) -> bool {
+    a.app_name == b.app_name
+        && a.icon == b.icon
+        && a.summary == b.summary
+        && a.body == b.body
+        && a.actions == b.actions
+        && a.urgency == b.urgency
+        && a.category == b.category
+        && a.resident == b.resident
+        && a.transient == b.transient
+}
+
+/// The popup stack: one [`Card`] per live notification, oldest first,
+/// bounded by [`HISTORY_MAX`]. What is on the stack ([`NotifModel::visible`])
+/// and what the center lists ([`NotifModel::history`]) are both read off
+/// those records, so they cannot disagree.
+///
+/// At most [`MAX_VISIBLE_PER_APP`] popups per app are up; one pushed off by
+/// newer ones stays in the center only. [`Urgency::Critical`] cards are
+/// outside the cap (three chatty cards must not take an alert down) and pop
+/// up even while DND is on, as in the daemon (`dnd && urgency != Critical` in
+/// `store.rs`).
+///
+/// Closed cards leave the model; the daemon's bounded closed ring is re-read
+/// via `GetHistory` by the center itself. No expiry heap anywhere: the daemon
+/// owns expiry; a popup's own timeout only puts the popup away.
 #[derive(Debug, Default)]
 pub struct NotifModel {
-    visible: Vec<Notification>,
-    history: Vec<Notification>,
+    cards: Vec<Card>,
     dnd: bool,
 }
 
 impl NotifModel {
-    /// Record an added notification: always history (replacing any card with
-    /// the same id — the daemon updates in place on `replaces_id` and
-    /// re-emits `Added` for the existing id, so a blind push would duplicate
-    /// the card); visible newest-first with the per-app cap enforced, unless
-    /// DND is on and the card is not critical.
+    /// Record an added notification, in place of any card with its id (the
+    /// daemon updates in place on `replaces_id` and re-emits `Added` for the
+    /// existing id). Its popup goes up, on top, unless DND holds it back.
     pub fn apply_added(&mut self, n: Notification) {
-        self.record(n.clone());
-        if self.dnd && n.urgency != Urgency::Critical {
-            return;
+        self.arrive(n, None);
+    }
+
+    /// [`NotifModel::apply_added`], with the card's decoded image.
+    ///
+    /// Every arrival is the app notifying (again), so it pops up, unchanged
+    /// content included. The one exception is the daemon re-announcing what
+    /// DND hid: a popup the user was done with before DND stays away.
+    pub(crate) fn arrive(&mut self, n: Notification, image: Option<DecodedPicture>) {
+        let was = self.take(n.id);
+        let reannounced = was.as_ref().is_some_and(|was| {
+            was.popup == Popup::Hidden { seen: true } && same_content(&was.n, &n)
+        });
+        let mut card = Card::new(n, image);
+        card.hovered = was.is_some_and(|was| was.hovered);
+        card.go(self.place(card.n.urgency, reannounced));
+        self.cards.push(card);
+        self.bound();
+    }
+
+    /// Where a listed card's popup belongs, given whether the user is done
+    /// with it.
+    fn place(&self, urgency: Urgency, seen: bool) -> Popup {
+        if self.dnd && urgency != Urgency::Critical {
+            Popup::Hidden { seen }
+        } else if seen {
+            Popup::Away
+        } else {
+            Popup::Up
         }
-        self.visible.retain(|m| m.id != n.id);
-        self.visible.insert(0, n);
-        self.enforce_cap();
     }
 
-    /// Record an added notification whose popup was already seen and put
-    /// away: history only (replacing any card with the same id). The
-    /// popup stack is left exactly as it was, so no other card's popup is
-    /// pushed off by a card that is not going to show.
-    pub fn apply_added_retired(&mut self, n: Notification) {
-        self.visible.retain(|m| m.id != n.id);
-        self.record(n);
-    }
-
-    /// Put `n` in history in place of any card with its id, bounded.
-    fn record(&mut self, n: Notification) {
-        self.history.retain(|m| m.id != n.id);
-        self.history.push(n);
-        // Eviction must also retire popups: without this, a cross-app flood
-        // (200 `mail` cards after 3 visible `chat` cards) ages the `chat`
-        // cards out of `history` while their popups stay up — visible would
-        // stop being a subset of history and the center would miss live
-        // popups.
-        if self.truncate_history() {
-            let live: std::collections::HashSet<u32> = self.history.iter().map(|n| n.id).collect();
-            self.visible.retain(|n| live.contains(&n.id));
-        }
-    }
-
-    /// Drop a card from the popup stack and the center list. (The daemon's
-    /// own `GetHistory` additionally keeps a bounded closed ring — the
-    /// center re-reads that directly in Task 3; this model's `history` is
-    /// the *live* set: suppressed and overflow cards the center must still
-    /// list, minus anything closed.)
+    /// The daemon closed a card: it is gone from the stack and the center.
     pub fn apply_closed(&mut self, id: u32) {
-        self.visible.retain(|n| n.id != id);
-        self.history.retain(|n| n.id != id);
+        self.take(id);
     }
 
-    /// Hide a DND-suppressed card from the stack without closing it: the
-    /// center entry survives (unlike [`NotifModel::apply_closed`]). The card
-    /// rejoins via `Added` when DND lifts.
-    pub fn apply_suppressed(&mut self, id: u32) {
-        self.visible.retain(|n| n.id != id);
-    }
-
-    /// Take a card off the popup stack because its popup time is up, without
-    /// closing it: the notification stays live (and in the center) until the
-    /// daemon expires it or the user dismisses it. A replace (`Added` for the
-    /// same id) pops it again.
-    pub fn retire_popup(&mut self, id: u32) {
-        self.visible.retain(|n| n.id != id);
-    }
-
-    /// Seed (or re-seed after reconnect/center-open) from `GetActive`:
-    /// replaces both views, visible capped, DND still suppressing popups
-    /// except critical ones. Note `GetActive` hides suppressed cards, so a
-    /// re-seed while DND is on drops them from `history` too — they rejoin
-    /// via `Added` when DND lifts (the daemon guarantees the re-announce),
-    /// and the center's own `GetHistory` read is unaffected.
-    pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
-        self.apply_snapshot_except(active, &std::collections::HashSet::new());
-    }
-
-    /// [`NotifModel::apply_snapshot`], with the popups in `retired` (already
-    /// seen and put away) kept in history but off the stack. They are left
-    /// out before the per-app cap is applied, so they cannot push off a card
-    /// that should still show.
-    pub fn apply_snapshot_except(
-        &mut self,
-        active: Vec<Notification>,
-        retired: &std::collections::HashSet<u32>,
-    ) {
-        // Bound the daemon-supplied vector BEFORE cloning it into the views:
-        // a hostile or compromised name-owner's oversized `GetActive` reply
-        // must never be fully allocated into the shell.
-        self.history = active;
-        self.truncate_history();
-        self.visible.clear();
-        // `GetActive` arrives oldest-first; the stack is newest-first. The
-        // visible stack is a subset of the (bounded) history.
-        let mut visible: Vec<Notification> = self
-            .history
-            .iter()
-            .rev()
-            .filter(|n| !retired.contains(&n.id))
-            .cloned()
-            .collect();
-        if self.dnd {
-            visible.retain(|n| n.urgency == Urgency::Critical);
+    /// The daemon closed a card because its deadline passed: gone, as with
+    /// [`NotifModel::apply_closed`], but one under the pointer is being read,
+    /// and stays on screen until the pointer leaves it.
+    pub(crate) fn apply_expired(&mut self, id: u32) {
+        // A second announcement of the same close (the daemon sends one per
+        // interface) finds the card lingering already, and changes nothing.
+        match self.card_mut(id).filter(|card| card.is_up()) {
+            Some(card) if card.hovered || card.closed => card.closed = true,
+            _ => self.apply_closed(id),
         }
-        self.visible = visible;
-        self.enforce_cap();
+    }
+
+    /// Hide a DND-suppressed card's popup without closing it: the center
+    /// entry survives. It rejoins via `Added` when DND lifts.
+    pub fn apply_suppressed(&mut self, id: u32) {
+        if let Some(card) = self.card_mut(id) {
+            let seen = card.seen();
+            card.go(Popup::Hidden { seen });
+        }
+        self.drop_closed();
+    }
+
+    /// Take a card's popup off the stack because its time is up (or it was
+    /// clicked away), without closing it: the notification stays live, and in
+    /// the center.
+    pub(crate) fn put_away(&mut self, id: u32) {
+        if let Some(card) = self.card_mut(id).filter(|card| card.is_up()) {
+            card.go(Popup::Away);
+        }
+        self.drop_closed();
+    }
+
+    /// Seed (or re-seed after a reconnect) from `GetActive`: the cards become
+    /// what it lists, oldest first.
+    pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
+        self.reseed(active.into_iter().map(|n| (n, None)).collect());
+    }
+
+    /// [`NotifModel::apply_snapshot`], with each card's decoded image.
+    ///
+    /// A card already here with the same content keeps its popup's state: one
+    /// put away stays away. A card the set lacks is gone, with two
+    /// exceptions: while DND is on the set leaves out the cards it hides, so
+    /// those are kept, hidden; and one lingering under the pointer stays.
+    pub(crate) fn reseed(&mut self, active: Vec<(Notification, Option<DecodedPicture>)>) {
+        // Bound the daemon-supplied set before anything is built from it.
+        let skip = active.len().saturating_sub(HISTORY_MAX);
+        let mut before = std::mem::take(&mut self.cards);
+        for (n, image) in active.into_iter().skip(skip) {
+            let was = before
+                .iter()
+                .position(|card| card.n.id == n.id)
+                .map(|at| before.remove(at));
+            // A duplicate id in the set: the later one stands.
+            self.take(n.id);
+            let mut card = Card::new(n, image);
+            let mut seen = false;
+            if let Some(was) = was {
+                seen = was.seen() && same_content(&was.n, &card.n);
+                // Hover is about the node under the pointer, whatever it now
+                // says: no fresh pointer-enter comes while the pointer rests.
+                card.hovered = was.hovered;
+                // The clock is the notification's own.
+                card.timer = was
+                    .timer
+                    .filter(|_| was.n.created_at_ms == card.n.created_at_ms);
+            }
+            card.go(self.place(card.n.urgency, seen));
+            self.cards.push(card);
+        }
+        for mut card in before {
+            if !card.closed {
+                if !self.dnd || card.n.urgency == Urgency::Critical {
+                    continue;
+                }
+                let seen = card.seen();
+                card.go(Popup::Hidden { seen });
+            }
+            let at = self
+                .cards
+                .iter()
+                .position(|other| other.n.created_at_ms > card.n.created_at_ms)
+                .unwrap_or(self.cards.len());
+            self.cards.insert(at, card);
+        }
+        self.bound();
     }
 
     /// Mirror the daemon's DND flag (driven by `get_dnd` / `DndChanged`).
@@ -975,42 +1117,98 @@ impl NotifModel {
         self.dnd = on;
     }
 
-    pub fn visible(&self) -> &[Notification] {
-        &self.visible
+    /// The popups that are up, newest first.
+    #[must_use]
+    pub fn visible(&self) -> Vec<&Notification> {
+        self.up().map(|card| &card.n).collect()
     }
 
-    pub fn history(&self) -> &[Notification] {
-        &self.history
+    /// Every live card, oldest first: what the center lists.
+    #[must_use]
+    pub fn history(&self) -> Vec<&Notification> {
+        self.cards
+            .iter()
+            .filter(|card| !card.closed)
+            .map(|card| &card.n)
+            .collect()
     }
 
+    #[must_use]
     pub fn dnd(&self) -> bool {
         self.dnd
     }
 
-    /// The one history-bound enforcer (oldest evicted first): every path
-    /// that grows `history` funnels through here so the bound can neither
-    /// drift between call sites nor degrade to O(n²) `remove(0)` loops.
-    /// Returns whether anything was evicted (the caller retires orphaned
-    /// popups in that case).
-    fn truncate_history(&mut self) -> bool {
-        let len = self.history.len();
-        if len > HISTORY_MAX {
-            self.history.drain(..len - HISTORY_MAX);
-            true
-        } else {
-            false
-        }
+    /// The cards whose popups are up, newest first.
+    pub(crate) fn up(&self) -> impl Iterator<Item = &Card> {
+        self.cards.iter().rev().filter(|card| card.is_up())
     }
 
-    /// Keep the first [`MAX_VISIBLE_PER_APP`] cards per app in the
-    /// newest-first order; overflow cards stay in history only.
-    fn enforce_cap(&mut self) {
-        let mut counts = std::collections::HashMap::new();
-        self.visible.retain(|n| {
-            let c = counts.entry(n.app_name.clone()).or_insert(0usize);
-            *c += 1;
-            *c <= MAX_VISIBLE_PER_APP
-        });
+    pub(crate) fn card(&self, id: u32) -> Option<&Card> {
+        self.cards.iter().find(|card| card.n.id == id)
+    }
+
+    pub(crate) fn card_mut(&mut self, id: u32) -> Option<&mut Card> {
+        self.cards.iter_mut().find(|card| card.n.id == id)
+    }
+
+    fn take(&mut self, id: u32) -> Option<Card> {
+        let at = self.cards.iter().position(|card| card.n.id == id)?;
+        Some(self.cards.remove(at))
+    }
+
+    /// Only the newest `shown` popups are on screen. One past them has no
+    /// node, so no pointer-leave will ever arrive for it and its clock must
+    /// not run unseen: it loses both, and starts afresh when it comes back.
+    pub(crate) fn settle(&mut self, shown: usize) {
+        let off_screen = self
+            .cards
+            .iter_mut()
+            .rev()
+            .filter(|card| card.is_up())
+            .skip(shown);
+        for card in off_screen {
+            card.hovered = false;
+            card.timer = None;
+            if card.closed {
+                card.go(Popup::Away);
+            }
+        }
+        self.drop_closed();
+    }
+
+    /// The surface showing this stack ended; its successor seeds afresh. What
+    /// was up pops up again with that seed, and what was put away or hidden
+    /// must be remembered, or it would too.
+    pub(crate) fn surface_ended(&mut self) {
+        self.cards.retain(|card| !card.is_up());
+    }
+
+    /// Enforce both bounds: [`HISTORY_MAX`] cards (oldest dropped first,
+    /// popup and all) and [`MAX_VISIBLE_PER_APP`] popups per app.
+    fn bound(&mut self) {
+        let over = self.cards.len().saturating_sub(HISTORY_MAX);
+        self.cards.drain(..over);
+        let mut counts = std::collections::HashMap::<&str, usize>::new();
+        let mut pushed_off = Vec::new();
+        for (at, card) in self.cards.iter().enumerate().rev() {
+            if !card.is_up() || card.n.urgency == Urgency::Critical {
+                continue;
+            }
+            let count = counts.entry(&card.n.app_name).or_default();
+            *count += 1;
+            if *count > MAX_VISIBLE_PER_APP {
+                pushed_off.push(at);
+            }
+        }
+        for at in pushed_off {
+            self.cards[at].go(Popup::Away);
+        }
+        self.drop_closed();
+    }
+
+    /// A closed card exists only as a popup still up.
+    fn drop_closed(&mut self) {
+        self.cards.retain(|card| !card.closed || card.is_up());
     }
 }
 
@@ -1057,6 +1255,62 @@ mod tests {
         }
         assert_eq!(m.visible().len(), 3);
         assert_eq!(m.visible()[0].id, 4);
+    }
+
+    fn critical(app: &str, id: u32) -> Notification {
+        Notification {
+            urgency: Urgency::Critical,
+            ..mk(app, id)
+        }
+    }
+
+    fn ids(cards: &[&Notification]) -> Vec<u32> {
+        cards.iter().map(|n| n.id).collect()
+    }
+
+    /// Mutation check: drop the `Critical` arm of `bound` and the alert goes.
+    #[test]
+    fn a_critical_card_is_outside_the_per_app_cap() {
+        let mut m = NotifModel::default();
+        m.apply_added(critical("power", 1));
+        for id in 2..=5 {
+            m.apply_added(mk("power", id));
+        }
+        assert_eq!(ids(&m.visible()), vec![5, 4, 3, 1]);
+        // Nor does it take a slot from the app's other cards.
+        m.apply_snapshot(vec![
+            mk("chat", 1),
+            mk("chat", 2),
+            mk("chat", 3),
+            critical("chat", 4),
+        ]);
+        assert_eq!(ids(&m.visible()), vec![4, 3, 2, 1]);
+    }
+
+    /// Mutation check: have `bound` leave a pushed-off card up but unlisted
+    /// (or `reseed` ignore `seen`) and 1 and 2 pop up.
+    #[test]
+    fn a_popup_pushed_off_by_the_cap_does_not_resurface() {
+        let mut m = NotifModel::default();
+        for id in 1..=5 {
+            m.apply_added(mk("chat", id));
+        }
+        for id in 3..=5 {
+            m.put_away(id);
+        }
+        assert!(m.visible().is_empty(), "a freed slot brings nothing back");
+        m.apply_snapshot((1..=5).map(|id| mk("chat", id)).collect());
+        assert!(m.visible().is_empty(), "nor does a reseed");
+        assert_eq!(m.history().len(), 5, "all five stay in the center");
+    }
+
+    #[test]
+    fn a_duplicate_id_in_a_snapshot_is_one_card() {
+        let mut m = NotifModel::default();
+        m.apply_snapshot(vec![mk("chat", 1), mk("chat", 1)]);
+        assert_eq!(m.visible().len(), 1);
+        m.apply_closed(1);
+        assert!(m.history().is_empty());
     }
 
     #[test]
@@ -1362,19 +1616,39 @@ mod tests {
         assert_eq!(decode_action(&wrong_shape), None);
         // A reasoned close still decodes; an Undefined reason is suppression.
         let closed = signal_body(STANDARD_IFACE, NOTIFICATION_CLOSED_MEMBER, &(4u32, 1u32));
-        assert_eq!(decode_closed(&closed), Some(4));
+        assert_eq!(decode_closed(&closed), Some(NotifUpdate::Expired(4)));
+        for reason in [2u32, 3, 4, 99] {
+            let closed = signal_body(STANDARD_IFACE, NOTIFICATION_CLOSED_MEMBER, &(4u32, reason));
+            assert_eq!(
+                decode_closed(&closed),
+                Some(NotifUpdate::Removed(4)),
+                "reason {reason}"
+            );
+        }
         let suppressed = signal_body(
             ICEDTEA_IFACE,
             NOTIFICATION_REMOVED_MEMBER,
             &(5u32, CloseReason::Undefined),
         );
-        assert_eq!(decode_removed(&suppressed), Some((5, true)));
+        assert_eq!(
+            decode_removed(&suppressed),
+            Some(NotifUpdate::Suppressed(5))
+        );
         let really_closed = signal_body(
             ICEDTEA_IFACE,
             NOTIFICATION_REMOVED_MEMBER,
             &(6u32, CloseReason::Expired),
         );
-        assert_eq!(decode_removed(&really_closed), Some((6, false)));
+        assert_eq!(
+            decode_removed(&really_closed),
+            Some(NotifUpdate::Expired(6))
+        );
+        let dismissed = signal_body(
+            ICEDTEA_IFACE,
+            NOTIFICATION_REMOVED_MEMBER,
+            &(6u32, CloseReason::Dismissed),
+        );
+        assert_eq!(decode_removed(&dismissed), Some(NotifUpdate::Removed(6)));
         // Actions decode id+key together; a dropped key kills the click.
         let action = signal_body(
             STANDARD_IFACE,
@@ -1411,7 +1685,7 @@ mod tests {
             ":1.42",
             STANDARD_IFACE,
             NOTIFICATION_CLOSED_MEMBER,
-            &(4u32, 1u32),
+            &(4u32, 2u32),
         );
         assert_eq!(
             classify(&closed, &o),
@@ -1424,7 +1698,7 @@ mod tests {
             ":1.42",
             ICEDTEA_IFACE,
             NOTIFICATION_REMOVED_MEMBER,
-            &(6u32, CloseReason::Expired),
+            &(6u32, CloseReason::Dismissed),
         );
         assert_eq!(
             classify(&reasoned, &o),
