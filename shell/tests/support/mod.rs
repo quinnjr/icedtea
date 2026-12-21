@@ -337,7 +337,17 @@ impl Panel {
             _panel: panel_thread,
             compositor,
         };
-        let _ = panel.wait_for("alloc bar ");
+        // Settled, not merely shown: the first frame lays the bar out before
+        // it knows how wide the output is, and a gate that reads a button's
+        // place from that one clicks where the button no longer is.
+        panel.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|line| line.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|width| (width - output.0 as f32).abs() <= 2.0)
+            },
+            "the bar spanned the output",
+        );
 
         // The panel's own chrome colour, sampled *inside* the layer surface —
         // never a point outside it. `output.0 - 3, output.1 - 3` (the bottom
