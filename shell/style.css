@@ -112,8 +112,7 @@
 
 /* One 8px gap between the rail and the content: the rail paints nothing of
    its own, so its padding is already that gap. No margin: on top it would
-   double the gap (and on this main-axis-centred box child the toolkit
-   resolves main-axis margins to `auto` anyway, so one never applied). */
+   double the gap. */
 #launcher_rail {
     padding-right: 8px;
 }

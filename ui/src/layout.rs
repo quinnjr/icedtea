@@ -439,6 +439,11 @@ pub struct LayoutTree {
     viewports: HashMap<taffy::NodeId, ViewportState>,
     /// The reverse of [`ViewportState::frame`].
     frames: HashMap<taffy::NodeId, taffy::NodeId>,
+    /// Anonymous alignment wrappers, by the taffy id of the box child they
+    /// hold. A flex child aligned `End`/`Center` on its parent's main axis
+    /// is placed through one (see [`LayoutTree::child_style`]): the wrapper
+    /// takes the free space, the child keeps its own margins inside it.
+    aligners: HashMap<taffy::NodeId, taffy::NodeId>,
     /// `(root.tree_id(), root.generation())` as of the last successful
     /// [`sync`](Self::sync). Keyed on both, the same ABA fix as
     /// `css::select::MatchCx`: a generation counter alone can collide across
@@ -469,6 +474,7 @@ impl LayoutTree {
             root: None,
             viewports: HashMap::new(),
             frames: HashMap::new(),
+            aligners: HashMap::new(),
             synced_generation: None,
             env: ResolveEnv::default(),
             root_width_capped: false,
@@ -515,6 +521,9 @@ impl LayoutTree {
             .collect();
         for (key, id) in stale {
             self.ids.remove(&key);
+            if let Some(wrapper) = self.aligners.remove(&id) {
+                self.tree.remove(wrapper)?;
+            }
             self.tree.remove(id)?;
             if let Some(viewport) = self.viewports.remove(&id) {
                 self.frames.remove(&viewport.frame);
@@ -574,6 +583,12 @@ impl LayoutTree {
         children: &[(taffy::NodeId, bool)],
     ) -> Result<(), LayoutError> {
         let frame = self.viewports.get(&id).map(|viewport| viewport.frame);
+        // An aligned child sits in its parent through its wrapper.
+        let placed: Vec<(taffy::NodeId, bool)> = children
+            .iter()
+            .map(|&(child, chrome)| (self.aligners.get(&child).copied().unwrap_or(child), chrome))
+            .collect();
+        let children = placed.as_slice();
         let direct: Vec<taffy::NodeId> = match frame {
             Some(frame) => std::iter::once(frame)
                 .chain(children.iter().filter(|(_, chrome)| *chrome).map(|c| c.0))
@@ -1123,16 +1138,27 @@ impl LayoutTree {
     }
 
     /// The per-child half: alignment, expansion, margin and grid cell.
+    /// Returns the style of the alignment wrapper the child needs, if any.
     ///
-    /// The parent's main axis has no per-child alignment in flexbox, so a
-    /// main-axis [`Align`] becomes an auto margin on the free side -- the
-    /// standard idiom, and exactly what GTK's own allocation does when a
-    /// child is smaller than its cell. A grid parent has no "main axis" at
+    /// The parent's main axis has no per-child alignment in flexbox. An
+    /// auto margin on the free side is the usual idiom, but an auto margin
+    /// *replaces* the child's own margin on that side, and comes out as 0
+    /// next to a sibling that grows -- where GTK keeps both the margin and
+    /// the alignment. So a main-axis `End`/`Center` child is placed through
+    /// an anonymous wrapper: the wrapper carries the auto margins (or the
+    /// growth, for an expanding child) and aligns the child's *margin box*
+    /// inside itself with `justify-content`, while the child keeps every
+    /// margin as a plain length. A grid parent has no "main axis" at
     /// all -- CSS Grid's `align-self`/`justify-self` are the block/inline
     /// axes directly, independent of any row/column concept -- so a grid
     /// child (Task 14's `Overlay`, stacking every child in one cell) skips
     /// the flex cross/main split and auto-margin idiom entirely.
-    fn child_style(child: ChildLayout, parent_is_row: bool, parent_is_grid: bool, out: &mut Style) {
+    fn child_style(
+        child: ChildLayout,
+        parent_is_row: bool,
+        parent_is_grid: bool,
+        out: &mut Style,
+    ) -> Option<Style> {
         fn to_self(a: Align) -> Option<AlignSelf> {
             Some(match a {
                 Align::Fill => AlignSelf::STRETCH,
@@ -1181,34 +1207,77 @@ impl LayoutTree {
                 (child.halign, child.valign)
             };
             out.align_self = to_self(cross);
-            let (mut lead, mut trail) = (
-                if parent_is_row { ml } else { mt },
-                if parent_is_row { mr } else { mb },
-            );
-            match main {
-                Align::Fill | Align::Baseline | Align::Start => {}
-                Align::End => lead = auto(),
-                Align::Center => {
-                    lead = auto();
-                    trail = auto();
-                }
-            }
             out.margin = taffy::geometry::Rect {
-                top: if parent_is_row { mt } else { lead },
-                right: if parent_is_row { trail } else { mr },
-                bottom: if parent_is_row { mb } else { trail },
-                left: if parent_is_row { lead } else { ml },
+                top: mt,
+                right: mr,
+                bottom: mb,
+                left: ml,
             };
             let expand = if parent_is_row {
                 child.hexpand
             } else {
                 child.vexpand
             };
-            if expand {
-                out.flex_grow = 1.0;
-                out.flex_basis = Dimension::length(0.0);
-            }
+            let justify = match main {
+                Align::Fill | Align::Baseline | Align::Start => None,
+                Align::End => Some(JustifyContent::END),
+                Align::Center => Some(JustifyContent::CENTER),
+            };
+            // An expanding child fills what it grows into, aligned or not
+            // (this toolkit's unaligned child is `Center`, and `hexpand`
+            // alone must still stretch it), so only a child that does not
+            // expand has free space to be aligned in.
+            let Some(justify) = justify.filter(|_| !expand) else {
+                if expand {
+                    out.flex_grow = 1.0;
+                    out.flex_basis = Dimension::length(0.0);
+                }
+                return wrapper_grid(child, out);
+            };
+            // The wrapper is the flex item: it takes the free space through
+            // its auto margins and stretches on
+            // the cross axis, where the child aligns itself inside it. Its
+            // axis is the physical one, never reversed, so `End` is the
+            // same side the auto-margin idiom pushed to.
+            let free: LengthPercentageAuto = auto();
+            let none: LengthPercentageAuto = length(0.0);
+            let (lead, trail) = if main == Align::End {
+                (free, none)
+            } else {
+                (free, free)
+            };
+            let wrapper = Style {
+                display: Display::Flex,
+                flex_direction: if parent_is_row {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                justify_content: Some(justify),
+                align_items: Some(AlignItems::STRETCH),
+                align_self: Some(AlignSelf::STRETCH),
+                min_size: Size {
+                    width: length(0.0),
+                    height: length(0.0),
+                },
+                margin: taffy::geometry::Rect {
+                    top: if parent_is_row { none } else { lead },
+                    right: if parent_is_row { trail } else { none },
+                    bottom: if parent_is_row { none } else { trail },
+                    left: if parent_is_row { lead } else { none },
+                },
+                ..Style::default()
+            };
+            return Some(wrapper);
         }
+        wrapper_grid(child, out)
+    }
+}
+
+/// The grid-cell half of [`LayoutTree::child_style`], shared by every path
+/// that places the child itself (no alignment wrapper).
+fn wrapper_grid(child: ChildLayout, out: &mut Style) -> Option<Style> {
+    {
         if let Some(g) = child.grid {
             let col = i16::try_from(g.column.min(1023)).unwrap_or(0) + 1;
             let row = i16::try_from(g.row.min(1023)).unwrap_or(0) + 1;
@@ -1222,7 +1291,10 @@ impl LayoutTree {
             };
         }
     }
+    None
+}
 
+impl LayoutTree {
     /// Rebuild one node's taffy style from its stored style, container and
     /// child layout. The single writer; `set_style`, `set_container` and
     /// `set_child_layout` all funnel through it.
@@ -1242,6 +1314,7 @@ impl LayoutTree {
             ctx.displayed,
         );
         let mut taffy_style = Self::box_model_style(&style, &env, gap_floor, size_floor);
+        let mut wrapper: Option<Style> = None;
         if let Some(w) = size_cap.0 {
             taffy_style.max_size.width = length(w);
         }
@@ -1279,16 +1352,69 @@ impl LayoutTree {
             // A viewport's frame is a one-cell grid (`frame_style`).
             let parent_is_grid =
                 in_viewport || matches!(parent_container, Some(Container::Grid { .. }));
-            Self::child_style(child, parent_is_row, parent_is_grid, &mut taffy_style);
+            wrapper = Self::child_style(child, parent_is_row, parent_is_grid, &mut taffy_style);
         }
         // Last, so it survives `container_style`'s own `display` write: a
         // hidden node is `display: none` whatever kind of container it is.
         if !displayed {
             taffy_style.display = taffy::style::Display::None;
+            // A hidden child's wrapper must not hold a flex slot (and a gap)
+            // of its own either.
+            if let Some(wrapper) = wrapper.as_mut() {
+                wrapper.display = taffy::style::Display::None;
+            }
         }
         if let Err(err) = self.tree.set_style(id, taffy_style) {
             tracing::debug!(node = %node.name(), %err, "taffy rejected a style");
         }
+        if let Err(err) = self.set_aligner(id, wrapper) {
+            tracing::debug!(node = %node.name(), %err, "taffy rejected an alignment wrapper");
+        }
+    }
+
+    /// Give `id` the alignment wrapper `style` describes, or take its
+    /// wrapper away (`None`), keeping its place among its siblings either
+    /// way.
+    fn set_aligner(&mut self, id: taffy::NodeId, style: Option<Style>) -> Result<(), LayoutError> {
+        match (self.aligners.get(&id).copied(), style) {
+            (Some(wrapper), Some(style)) => {
+                self.tree.set_style(wrapper, style)?;
+            }
+            (None, Some(style)) => {
+                let parent = self.tree.parent(id);
+                let wrapper = self.tree.new_with_children(style, &[])?;
+                if let Some(parent) = parent {
+                    self.swap_child(parent, id, wrapper)?;
+                }
+                self.tree.set_children(wrapper, &[id])?;
+                self.aligners.insert(id, wrapper);
+            }
+            (Some(wrapper), None) => {
+                self.aligners.remove(&id);
+                self.tree.set_children(wrapper, &[])?;
+                if let Some(parent) = self.tree.parent(wrapper) {
+                    self.swap_child(parent, wrapper, id)?;
+                }
+                self.tree.remove(wrapper)?;
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    /// Put `new` where `old` is among `parent`'s children.
+    fn swap_child(
+        &mut self,
+        parent: taffy::NodeId,
+        old: taffy::NodeId,
+        new: taffy::NodeId,
+    ) -> Result<(), LayoutError> {
+        let mut children = self.tree.children(parent)?;
+        if let Some(slot) = children.iter_mut().find(|c| **c == old) {
+            *slot = new;
+            self.tree.set_children(parent, &children)?;
+        }
+        Ok(())
     }
 
     /// The CSS box model half of one node's taffy style: sizes, margins,
@@ -2220,6 +2346,174 @@ mod tests {
             }),
         )
         .expect("compute");
+    }
+
+    /// A 300x100 box on `direction` holding `a` (laid out by `a_layout`) and
+    /// `b` (styled `b_css`, laid out by `b_layout`), every leaf 20x10.
+    /// Returns `(a, b)`'s border boxes.
+    fn aligned_pair(
+        direction: BoxDirection,
+        a_layout: ChildLayout,
+        b_css: &str,
+        b_layout: ChildLayout,
+    ) -> (Rect, Rect) {
+        let (root, a, b) = (Node::new("box"), Node::new("widget"), Node::new("label"));
+        root.append_child(&a);
+        root.append_child(&b);
+        let mut tree = LayoutTree::new();
+        tree.sync(&root).expect("sync");
+        let env = ResolveEnv::default();
+        let sheet = CompiledSheet::compile(&format!("label {{ {b_css} }}"));
+        for n in [&a, &b] {
+            let style = ComputedStyle::resolve_chain(&sheet, n, &env, &mut MatchCx::new());
+            tree.set_style(n, &style, Container::Leaf, &env);
+        }
+        tree.set_container(&root, Container::Box { direction });
+        tree.set_child_layout(&a, a_layout);
+        tree.set_child_layout(&b, b_layout);
+        lay_out(&mut tree, &root);
+        (
+            tree.allocation(&a).expect("a").border_box,
+            tree.allocation(&b).expect("b").border_box,
+        )
+    }
+
+    #[test]
+    fn an_end_aligned_child_keeps_its_margins_next_to_a_growing_sibling() {
+        // Mutation check: placing `End` through an auto lead margin on the
+        // child itself (the old idiom) lets the growing sibling run up to
+        // x = 272, swallowing b's 8px margin-left.
+        let (a, b) = aligned_pair(
+            BoxDirection::Row,
+            ChildLayout {
+                hexpand: true,
+                ..ChildLayout::default()
+            },
+            "margin-left: 8px; margin-right: 8px",
+            ChildLayout {
+                halign: Align::End,
+                ..ChildLayout::default()
+            },
+        );
+        assert_eq!(b.x, 272.0, "8px from the end");
+        assert_eq!(a.x + a.width, 264.0, "8px of b's margin-left before it");
+    }
+
+    #[test]
+    fn an_end_aligned_child_sits_its_margin_from_the_end() {
+        let (_, b) = aligned_pair(
+            BoxDirection::Row,
+            ChildLayout::default(),
+            "margin-right: 8px",
+            ChildLayout {
+                halign: Align::End,
+                ..ChildLayout::default()
+            },
+        );
+        assert_eq!(b.x + b.width, 292.0, "margin-right 8px from the end");
+    }
+
+    #[test]
+    fn a_centred_child_is_centred_as_its_margin_box() {
+        // Mutation check: centring through auto margins on the child drops
+        // its own margins and centres the border box, at x = 150 instead.
+        let a_hidden = ChildLayout {
+            halign: Align::Start,
+            ..ChildLayout::default()
+        };
+        let (a, b) = aligned_pair(
+            BoxDirection::Row,
+            a_hidden,
+            "margin-left: 40px",
+            ChildLayout {
+                halign: Align::Center,
+                ..ChildLayout::default()
+            },
+        );
+        // a (20) at the start; 280 left over for b's 60px margin box,
+        // centred: it starts at 20 + 110 = 130, its border box 40 later.
+        assert_eq!(a.x, 0.0);
+        assert_eq!(b.x, 170.0);
+    }
+
+    #[test]
+    fn a_column_keeps_aligned_margins_too() {
+        let (a, b) = aligned_pair(
+            BoxDirection::Column,
+            ChildLayout {
+                vexpand: true,
+                ..ChildLayout::default()
+            },
+            "margin-top: 8px; margin-bottom: 8px",
+            ChildLayout {
+                valign: Align::End,
+                ..ChildLayout::default()
+            },
+        );
+        assert_eq!(b.y, 82.0, "8px from the bottom");
+        assert_eq!(a.y + a.height, 74.0, "8px of b's margin-top above it");
+        let (_, c) = aligned_pair(
+            BoxDirection::Column,
+            ChildLayout {
+                valign: Align::Start,
+                ..ChildLayout::default()
+            },
+            "margin-top: 20px",
+            ChildLayout {
+                valign: Align::Center,
+                ..ChildLayout::default()
+            },
+        );
+        // 90 left below a; b's 30px margin box centred in it starts at
+        // 10 + 30 = 40, its border box 20 lower.
+        assert_eq!(c.y, 60.0);
+    }
+
+    #[test]
+    fn an_alignment_change_adds_and_removes_the_wrapper() {
+        let (root, a) = (Node::new("box"), Node::new("widget"));
+        root.append_child(&a);
+        let mut tree = LayoutTree::new();
+        tree.sync(&root).expect("sync");
+        let env = ResolveEnv::default();
+        let style = ComputedStyle::initial(&env);
+        tree.set_style(&a, &style, Container::Leaf, &env);
+        tree.set_container(
+            &root,
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
+        let start = ChildLayout {
+            halign: Align::Start,
+            ..ChildLayout::default()
+        };
+        tree.set_child_layout(&a, start);
+        let bare = tree.node_count();
+        lay_out(&mut tree, &root);
+        let unwrapped = tree.allocation(&a).expect("a").border_box;
+        let end = ChildLayout {
+            halign: Align::End,
+            ..ChildLayout::default()
+        };
+        tree.set_child_layout(&a, end);
+        assert_eq!(tree.node_count(), bare + 1, "End adds one wrapper");
+        tree.set_child_layout(&a, end);
+        assert_eq!(tree.node_count(), bare + 1, "and only one");
+        lay_out(&mut tree, &root);
+        assert_eq!(tree.allocation(&a).expect("a").border_box.x, 280.0);
+        tree.set_child_layout(&a, start);
+        assert_eq!(tree.node_count(), bare, "Start takes it away");
+        lay_out(&mut tree, &root);
+        assert_eq!(
+            tree.allocation(&a).expect("a").border_box,
+            unwrapped,
+            "back where it was before the wrapper"
+        );
+        tree.set_child_layout(&a, end);
+        root.remove_child(&a);
+        tree.sync(&root).expect("sync");
+        assert_eq!(tree.node_count(), bare - 1, "a and its wrapper both go");
     }
 
     #[test]
