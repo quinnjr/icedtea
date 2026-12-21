@@ -243,8 +243,13 @@ pub trait Controller<Msg>: std::any::Any {
         Vec::new()
     }
 
-    /// Lower bound on the next [`Controller::tick`] that would do something.
-    /// `Duration::ZERO` is a legitimate "now", never "spin".
+    /// Lower bound on how long until the next [`Controller::tick`] that would
+    /// do something: a wait from `now`, not a reading of the clock.
+    ///
+    /// `Duration::ZERO` is "on the next frame", which is what a controller
+    /// that is animating answers. The loop sleeps for whatever the soonest
+    /// answer is and paints nothing in between, so a change no deadline
+    /// announced is not seen until something else wakes it.
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         let _ = now;
         None

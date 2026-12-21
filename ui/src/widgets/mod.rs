@@ -627,15 +627,8 @@ impl Revealer {
     /// The next frame this wants, or `None` at rest. `Duration::ZERO` means
     /// "now", never "spin": `tick` clears `started` at the end.
     #[must_use]
-    pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.started.map(|started| {
-            let end = started + self.duration;
-            if now >= end {
-                Duration::ZERO
-            } else {
-                end - now
-            }
-        })
+    pub fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        self.started.map(|_| Duration::ZERO)
     }
 }
 

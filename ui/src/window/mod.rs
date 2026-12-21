@@ -19,6 +19,7 @@ pub use pointer::{BTN_MIDDLE, BTN_RIGHT};
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
@@ -533,14 +534,15 @@ impl Surface {
         buffers: &mut BufferPool,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WindowState>,
-    ) -> Result<(), SurfaceError> {
+    ) -> Result<bool, SurfaceError> {
         let target = self.target();
         commit_buffer_to(self.wl_surface(), target, skia, buffers, shm, qh)
     }
 }
 
 /// Upload, attach, damage and commit onto `wl_surface`, requesting a frame
-/// callback.
+/// callback. `Ok(false)` when every buffer is still held and nothing was
+/// committed: the caller stays dirty and paints again on the next release.
 ///
 /// The [`Surface`]-shaped half of a commit, factored out so a popup's own
 /// `wl_surface` (which is not a [`Surface`] -- a window can have several
@@ -558,13 +560,13 @@ pub(crate) fn commit_buffer_to(
     buffers: &mut BufferPool,
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<WindowState>,
-) -> Result<(), SurfaceError> {
+) -> Result<bool, SurfaceError> {
     let Some(index) = buffers.acquire(shm, qh).map_err(SurfaceError::Shm)? else {
         // Every buffer is still held: the frame is deferred, exactly as
         // M1's `LayerWindow::repaint` defers it, and the next release
         // repaints.
         tracing::debug!("every shm buffer is still held; deferring this frame");
-        return Ok(());
+        return Ok(false);
     };
     let (width, height) = buffers.size();
     buffers.upload(index, skia).map_err(SurfaceError::Shm)?;
@@ -577,7 +579,7 @@ pub(crate) fn commit_buffer_to(
     // asked for it -- `InputEvent::Frame`'s only producer.
     wl_surface.frame(qh, target);
     wl_surface.commit();
-    Ok(())
+    Ok(true)
 }
 
 /// Everything the window layer hands upward. One flat enum; the reactive layer
@@ -794,6 +796,14 @@ pub(crate) struct WindowState {
     /// [`InputEvent::ScaleChanged`] and go through [`Window::pump`].
     scale: i32,
     closed: bool,
+    /// Something the caller must repaint for happened that is no
+    /// [`InputEvent`]: a popup was configured, or the buffer a deferred paint
+    /// was waiting for came back. Ends a [`Window::pump`], which takes it: left
+    /// set, it would end every later one before it read the socket.
+    repaint_due: bool,
+    /// A paint found every buffer still held, so the next `wl_buffer.release`
+    /// makes a repaint due.
+    starved: bool,
     /// A pending scroll frame, accumulated until `wl_pointer.frame`.
     axis: Option<Scroll>,
     /// Set by Task 14's popup dispatch.
@@ -842,6 +852,8 @@ impl WindowState {
             states: SurfaceStates::empty(),
             scale: 1,
             closed: false,
+            repaint_due: false,
+            starved: false,
             axis: None,
             popup_events: Vec::new(),
             popup_configures: Vec::new(),
@@ -1245,6 +1257,10 @@ pub struct Window {
     /// `Window::render` gates its first attach on this.
     phase: MapPhase,
     dirty: bool,
+    /// See [`Window::repaint_due`].
+    repaint_due: bool,
+    /// See [`Window::commits`].
+    commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Open popups, innermost (most recently opened) last -- the order
     /// `close_popup` must tear down in, and the order a nested `get_popup`
     /// picks its parent from.
@@ -1452,6 +1468,8 @@ impl Window {
             clock: Rc::new(MonotonicClock::new()),
             phase: MapPhase::Configured,
             dirty: true,
+            repaint_due: false,
+            commits: std::sync::Arc::default(),
             popups: Vec::new(),
             next_popup_key: 1,
             clipboard: None,
@@ -1478,11 +1496,12 @@ impl Window {
             &mut self.state,
             wait,
             &self.watches,
-            |state| !state.events.is_empty(),
+            |state| !state.events.is_empty() || state.repaint_due,
         ) {
             Ok(()) | Err(SurfaceError::Timeout(_)) | Err(SurfaceError::Closed) => {}
             Err(err) => return Err(err),
         }
+        self.repaint_due = std::mem::take(&mut self.state.repaint_due);
         // The repeat timer is ours, not the compositor's: it has to be sampled
         // wherever the pump wakes up, including on a timeout.
         let now = self.clock.now();
@@ -1931,8 +1950,14 @@ impl Window {
             &mut self.icons,
             &self.texts,
         );
-        self.surface
-            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?;
+        if !self
+            .surface
+            .commit_buffer(&mut self.skia, &mut self.buffers, &self.shm, &self.qh)?
+        {
+            self.state.starved = true;
+            return Ok(false);
+        }
+        self.commits.fetch_add(1, Ordering::Relaxed);
         self.dirty = false;
         Ok(true)
     }
@@ -1983,6 +2008,7 @@ impl Window {
             .map_err(SurfaceError::Shm)?
         else {
             tracing::debug!("every shm buffer is still held; deferring this frame");
+            self.state.starved = true;
             return Ok(false);
         };
         self.skia
@@ -1999,6 +2025,7 @@ impl Window {
         wl_surface.damage_buffer(0, 0, width, height);
         wl_surface.frame(&self.qh, target);
         wl_surface.commit();
+        self.commits.fetch_add(1, Ordering::Relaxed);
         self.conn.flush().map_err(socket_error)?;
         self.dirty = false;
         Ok(true)
@@ -2042,13 +2069,16 @@ impl Window {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
         let now = self.clock.now();
+        // An animation's deadline is a reading of the clock; what the caller
+        // sleeps for is how long that still is.
+        let until = |anim: &AnimationState| Some(anim.next_deadline(now)?.saturating_sub(now));
         next_deadline_of(
-            self.anim.next_deadline(now),
+            until(&self.anim),
             self.state
                 .keymap
                 .as_ref()
                 .and_then(|keymap| keymap.repeat_deadline(now)),
-            self.popups.iter().map(|p| p.anim.next_deadline(now)),
+            self.popups.iter().map(|p| until(&p.anim)),
         )
     }
 
@@ -2313,6 +2343,7 @@ impl Window {
         key: PopupKey,
         f: impl FnOnce(&mut skia_rs_safe::canvas::Surface),
     ) -> Result<bool, SurfaceError> {
+        self.drain_releases();
         // Fold any `xdg_popup.configure` that arrived since the last call, so
         // the size painted into is the size the compositor last granted.
         for (configured_key, position, size) in std::mem::take(&mut self.state.popup_configures) {
@@ -2351,12 +2382,33 @@ impl Window {
             .canvas()
             .clear(skia_rs_safe::core::Color::TRANSPARENT);
         f(&mut popup.skia);
-        popup
+        if !popup
             .surface
-            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?;
+            .commit_buffer(&mut popup.skia, &mut popup.buffers, &self.shm, &self.qh)?
+        {
+            self.state.starved = true;
+            return Ok(false);
+        }
+        self.commits.fetch_add(1, Ordering::Relaxed);
         popup.dirty = false;
         self.conn.flush().map_err(socket_error)?;
         Ok(true)
+    }
+
+    /// How many buffers this window and its popups have committed so far.
+    ///
+    /// Shared, so it can be read while [`crate::view::App::run`] has the
+    /// window: one that shows nothing new commits nothing.
+    #[must_use]
+    pub fn commits(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.commits)
+    }
+
+    /// Whether the last [`Window::pump`] ended for something that needs a
+    /// repaint and that no event in its batch says: a popup's configure, or a
+    /// buffer released to a paint that had been deferred for want of one.
+    pub(crate) fn repaint_due(&self) -> bool {
+        self.repaint_due
     }
 
     /// The size the compositor last granted popup `key`, if it has one.
@@ -2467,12 +2519,16 @@ impl Window {
                 &mut self.icons,
                 &self.texts,
             );
-            popup.surface.commit_buffer(
+            if !popup.surface.commit_buffer(
                 &mut popup.skia,
                 &mut popup.buffers,
                 &self.shm,
                 &self.qh,
-            )?;
+            )? {
+                self.state.starved = true;
+                continue;
+            }
+            self.commits.fetch_add(1, Ordering::Relaxed);
             popup.dirty = false;
             painted_any = true;
         }
@@ -2829,6 +2885,10 @@ impl Dispatch<xdg_surface::XdgSurface, SurfaceTarget> for WindowState {
                     size,
                     states: state.states,
                 });
+            } else {
+                // No event names a popup's configure, but its first one is
+                // what allows the popup to be painted at all.
+                state.repaint_due = true;
             }
         }
     }
@@ -3025,6 +3085,9 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
     ) {
         if matches!(event, wl_buffer::Event::Release) {
             state.released.push((buffer.id(), *slot));
+            if std::mem::take(&mut state.starved) {
+                state.repaint_due = true;
+            }
         }
     }
 }

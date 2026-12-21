@@ -983,14 +983,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         let kinetic = (self.kinetic_active || self.dirty).then_some(Duration::ZERO);
-        let spring = self.spring_started.map(|s| {
-            let end = s + SPRING;
-            if now >= end {
-                Duration::ZERO
-            } else {
-                end - now
-            }
-        });
+        let spring = self.spring_started.map(|_| Duration::ZERO);
         let hover = self.hovering_until.map(|until| {
             if now >= until {
                 Duration::ZERO

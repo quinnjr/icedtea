@@ -9,6 +9,8 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use icedtea_contract::WorkspaceInfo;
 use icedtea_harness::{TestClient, VirtualKeyboardClient};
@@ -16,7 +18,7 @@ use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::gallery::Theme;
-use support::{Panel, clip_entry, snapshot, win};
+use support::{Panel, clip_entry, settled, snapshot, win};
 
 /// The scaffolding's own smoke test: booting `Panel` runs the real
 /// `panel::view`/`update` on a layer surface under the harness compositor and
@@ -792,4 +794,24 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
         panel::BAR_HEIGHT,
         "the exclusive zone is the identical BAR_HEIGHT on a top bar"
     );
+}
+
+/// Nothing happening, the panel shows the same thing and commits nothing: a
+/// repaint per frame callback is a core kept busy for as long as the session.
+#[test]
+fn an_idle_panel_stops_committing() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let panel = Panel::spawn(theme);
+        let _ = settled(panel.commits());
+        panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
+            snapshot(vec![win(1, "Terminal"), win(2, "Editor")], Vec::new()),
+        ))));
+        let commits = settled(panel.commits());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            panel.commits().load(Ordering::Relaxed),
+            commits,
+            "an idle {theme:?} panel committed again"
+        );
+    }
 }

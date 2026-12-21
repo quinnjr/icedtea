@@ -2761,14 +2761,99 @@ fn frame_deadline<T>(
     window: Option<Duration>,
     animation: Option<Duration>,
     timers: &[(Duration, T)],
-    controllers: Option<Duration>,
     now: Duration,
 ) -> Option<Duration> {
     let soonest_timer = timers.iter().map(|(at, _)| at.saturating_sub(now)).min();
-    [window, animation, soonest_timer, controllers]
+    [window, animation, soonest_timer]
         .into_iter()
         .flatten()
         .min()
+}
+
+/// What decides when the loop paints, and how long it may sleep.
+///
+/// A paint asks for a `wl_surface.frame` callback, and the callback wakes the
+/// loop: painting on every wakeup is therefore a loop that never sleeps. So a
+/// wakeup has to give a reason. There are three: something happened
+/// ([`FramePump::changed`]), something is animating, or the last frame moved
+/// the layout, which controllers only get to see on their next tick.
+#[derive(Debug, Default)]
+struct FramePump {
+    /// There is something on screen that is out of date. Outlives a paint that
+    /// was deferred for want of a buffer.
+    dirty: bool,
+    /// The last frame was painted for a reason, so one more is owed: its
+    /// layout is what the controllers' next tick reads (a scrollbar's slider,
+    /// a list's row height), and an animation that ended with it still has its
+    /// end to show. Repeats for as long as the layout keeps moving.
+    settle: bool,
+    /// A `wl_surface.frame` callback is outstanding.
+    awaiting_frame: bool,
+    /// When a controller asked to be ticked.
+    tick_at: Option<Duration>,
+}
+
+/// How long an animation waits for a frame callback that does not come, as it
+/// does not for a surface nobody can see, before it moves on without.
+const FRAME_LOST: Duration = Duration::from_millis(100);
+
+impl FramePump {
+    /// How long the loop may sleep for what is animating: `soonest` is how long
+    /// until the first of it changes, `Duration::ZERO` being "on the next
+    /// frame".
+    fn wait(&self, soonest: Option<Duration>) -> Option<Duration> {
+        let soonest = if self.settle {
+            Some(Duration::ZERO)
+        } else {
+            soonest
+        };
+        match soonest {
+            // The callback is the wakeup. Nor would a paint that found no
+            // buffer find one by being repeated: its release wakes the loop.
+            Some(Duration::ZERO) if self.awaiting_frame || self.dirty => Some(FRAME_LOST),
+            other => other,
+        }
+    }
+
+    /// Something happened that the screen may not show yet.
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether this wakeup, at `now`, is one to update and paint for.
+    fn begin(&mut self, now: Duration, animating: bool) -> bool {
+        let due = self.tick_at.is_some_and(|at| now >= at);
+        // Nothing is owed for a frame that was itself only owed.
+        let owed = std::mem::take(&mut self.settle);
+        let reason = self.dirty || due || animating;
+        self.settle = reason;
+        self.dirty = reason || owed;
+        self.dirty
+    }
+
+    /// The frame was drawn; `committed` says whether it got a buffer.
+    fn painted(&mut self, committed: bool) {
+        self.awaiting_frame |= committed;
+        self.dirty = !committed;
+    }
+}
+
+/// Whether anything on any of the app's surfaces is animating at `now`.
+///
+/// Not `Animations::is_active`: that counts one that is still in its delay,
+/// which has nothing to show until its deadline.
+fn animating<Msg>(rt: &Runtime<Msg>, now: Duration) -> bool {
+    std::iter::once(&rt.anims)
+        .chain(rt.popups.iter().map(|popup| &popup.anims))
+        .any(|anims| anims.next_deadline(now) == Some(Duration::ZERO))
+}
+
+/// Where every node of every surface is, to tell whether a frame moved any.
+fn geometry<Msg>(rt: &Runtime<Msg>) -> Vec<Option<crate::layout::Allocation>> {
+    std::iter::once((&rt.root, &rt.layout))
+        .chain(rt.popups.iter().map(|popup| (&popup.root, &popup.layout)))
+        .flat_map(|(root, layout)| root.descendants().map(|node| layout.allocation(&node)))
+        .collect()
 }
 
 /// Append `lines` to `path`, under a `frame <n>` marker, when they differ
@@ -2946,33 +3031,51 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // `Window::open`, so the window never paints its first frame. A
         // zero-duration wait on the first iteration only turns that block
         // into an immediate, empty poll -- the rest of the iteration runs
-        // exactly as it would after any other real wakeup, restyles and
-        // paints once, and `paint_with`'s own `wl_surface.frame` request
-        // arms every iteration after this one.
+        // exactly as it would after any other real wakeup, and paints: the
+        // window has shown nothing yet, which is reason enough.
         let mut first_iteration = true;
+        let mut pump = FramePump::default();
+        pump.changed();
+        let mut shown_geometry = Vec::new();
         // Input that waits for what came before it: see below.
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
+            let controllers = std::iter::once(&rt.instances)
+                .chain(rt.popups.iter().map(|popup| &popup.instances))
+                .filter_map(|instances| next_controller_deadline(instances, now))
+                .min();
+            pump.tick_at = controllers.map(|wait| now + wait);
+            let animations = std::iter::once(&rt.anims)
+                .chain(rt.popups.iter().map(|popup| &popup.anims))
+                .filter_map(|anims| anims.next_deadline(now))
+                .min();
             let mut wait = frame_deadline(
                 window.next_deadline(),
-                rt.anims.next_deadline(now),
+                pump.wait([animations, controllers].into_iter().flatten().min()),
                 &rt.timers,
-                std::iter::once(&rt.instances)
-                    .chain(rt.popups.iter().map(|popup| &popup.instances))
-                    .filter_map(|instances| next_controller_deadline(instances, now))
-                    .min(),
                 now,
             );
-            if std::mem::take(&mut first_iteration) {
-                wait = Some(wait.unwrap_or(Duration::ZERO));
-            }
-            if !backlog.is_empty() {
+            // What the last pass left for this one is not to be slept on.
+            if std::mem::take(&mut first_iteration)
+                || !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty())
+            {
                 wait = Some(Duration::ZERO);
             }
             let events = window.pump(wait)?;
+            if window.repaint_due() {
+                pump.changed();
+            }
+            for event in &events {
+                match event {
+                    InputEvent::Frame { .. } => pump.awaiting_frame = false,
+                    // Its messages, if any, are the news.
+                    InputEvent::FdReady(_) => {}
+                    _ => pump.changed(),
+                }
+            }
 
             // M5-D2 §3: inbox first, then `on_fd`, then the input batch.
             drain_inbox(&self, &mut rt);
@@ -3045,6 +3148,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fired.into_iter().map(|(_, f)| f()).collect()
             };
             rt.queue.extend(due);
+
+            if !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty()) {
+                pump.changed();
+            }
+            // Woken for nothing, as by the callback of the last frame there
+            // was a reason for: go back to sleep, and leave what is on screen.
+            let animating = animating(&rt, now);
+            if !pump.begin(now, animating) {
+                continue;
+            }
 
             let ticked = tick_surfaces(
                 &mut rt,
@@ -3207,6 +3320,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
+            let now_geometry = geometry(&rt);
+            if now_geometry != shown_geometry {
+                shown_geometry = now_geometry;
+                pump.settle = true;
+            }
+
             let styles = &rt.styles;
             let layout = &rt.layout;
             let anims = &mut rt.anims;
@@ -3216,7 +3335,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let env = &rt.env;
             let fonts_ref = &mut fonts;
             let icons_ref = &mut icons;
-            window.paint_with(|surface| {
+            let mut committed = window.paint_with(|surface| {
                 let mut cx = PaintCx {
                     env,
                     colors: &sheet.colors,
@@ -3253,7 +3372,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 let popup = &mut rt.popups[index];
                 let fonts_ref = &mut fonts;
                 let icons_ref = &mut icons;
-                window.paint_popup_with(key, |surface| {
+                committed &= window.paint_popup_with(key, |surface| {
                     let mut cx = PaintCx {
                         env,
                         colors: &sheet.colors,
@@ -3283,6 +3402,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             last_paint = clock.now();
+            pump.painted(committed);
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -4165,9 +4285,9 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_deadline_folds_animations_timers_and_controllers() {
+    fn the_frame_deadline_folds_the_window_animations_and_timers() {
         // `App::run`'s wait is `min(window deadline, animation deadline,
-        // timer deadline, controller deadline)`. The pure computation is
+        // timer deadline)`, controllers being animations here. The pure computation is
         // exercised here; the socket half is Task 18's e2e.
         let now = Duration::from_millis(100);
         assert_eq!(
@@ -4175,7 +4295,6 @@ mod tests {
                 Some(Duration::from_millis(16)),
                 Some(Duration::from_millis(8)),
                 &[(Duration::from_millis(150), ())],
-                Some(Duration::from_millis(30)),
                 now,
             ),
             Some(Duration::from_millis(8))
@@ -4183,11 +4302,53 @@ mod tests {
         // A timer already due is "now", not "spin": ZERO is a legitimate
         // answer and the loop must not treat it as an error.
         assert_eq!(
-            frame_deadline(None, None, &[(Duration::from_millis(50), ())], None, now),
+            frame_deadline(None, None, &[(Duration::from_millis(50), ())], now),
             Some(Duration::ZERO)
         );
         // Nothing pending: block until an event arrives.
-        assert_eq!(frame_deadline::<()>(None, None, &[], None, now), None);
+        assert_eq!(frame_deadline::<()>(None, None, &[], now), None);
+    }
+
+    #[test]
+    fn a_frame_nobody_has_a_reason_for_is_not_painted() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now, false), "the change is painted");
+        pump.painted(true);
+        assert!(pump.begin(now, false), "and the layout it left is settled");
+        pump.painted(true);
+        assert!(!pump.begin(now, false), "and that is all");
+        assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
+    }
+
+    #[test]
+    fn an_animation_is_paced_by_the_frame_callback_and_painted_to_its_end() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        assert!(pump.begin(now, true));
+        pump.painted(true);
+        assert_eq!(
+            pump.wait(Some(Duration::ZERO)),
+            Some(FRAME_LOST),
+            "the callback wakes the loop, not a zero wait"
+        );
+        // It ends between two frames: the end is still to be shown.
+        assert!(pump.begin(now, false));
+        pump.painted(true);
+        assert!(!pump.begin(now, false));
+    }
+
+    #[test]
+    fn a_paint_that_found_no_buffer_is_owed_until_one_is_free() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now, false));
+        pump.painted(false);
+        assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
+        assert!(pump.begin(now, false), "still owed");
     }
 
     #[test]

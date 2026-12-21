@@ -212,8 +212,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         Vec::new()
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.pending_since
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        self.pending_since.map(|due| due.saturating_sub(now))
     }
 
     // Plan reconciliation: the plan's `SearchEntryC` left `measure`/`paint`

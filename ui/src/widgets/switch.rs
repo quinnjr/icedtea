@@ -195,6 +195,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        // At rest there is no slide to time: ticks only come while something
+        // happens, and the pause before a toggle is not part of its slide.
+        if (self.target - self.slide).abs() <= f32::EPSILON {
+            self.last_tick = None;
+            return Vec::new();
+        }
         let elapsed = self
             .last_tick
             .map_or(Duration::ZERO, |last| now.saturating_sub(last));
@@ -210,8 +216,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         Vec::new()
     }
 
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        ((self.target - self.slide).abs() > f32::EPSILON).then(|| now + Duration::from_millis(16))
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        ((self.target - self.slide).abs() > f32::EPSILON).then_some(Duration::ZERO)
     }
 
     fn measure(
@@ -244,5 +250,40 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         let rect = Rect::new(x, content.y, knob, content.height);
         canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(style.color()));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::view::{Kind, Prop, PropName, Props};
+    use crate::widgets::{Headless, build_widget};
+
+    /// The loop sleeps while nothing happens, so the tick before a toggle can
+    /// be long ago. The slide is still timed from the toggle.
+    #[test]
+    fn a_switch_slides_after_a_long_rest_too() {
+        let built = build_widget::<()>(Kind::Switch, &Props::default());
+        let mut c = built.controller;
+        let mut hx = Headless::new();
+        c.tick(Duration::ZERO, &mut hx.event_cx(&built.node));
+        assert_eq!(c.next_deadline(Duration::ZERO), None, "at rest");
+        c.set_prop(
+            &built.node,
+            PropName::Active,
+            &Prop::Bool(true),
+            &mut hx.cx(),
+        );
+        let toggled = Duration::from_secs(60);
+        c.tick(toggled, &mut hx.event_cx(&built.node));
+        assert_eq!(
+            c.next_deadline(toggled),
+            Some(Duration::ZERO),
+            "it jumped to its other end"
+        );
+        let done = toggled + Duration::from_secs(1);
+        c.tick(done, &mut hx.event_cx(&built.node));
+        assert_eq!(c.next_deadline(done), None);
     }
 }

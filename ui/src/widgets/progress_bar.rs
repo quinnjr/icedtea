@@ -192,8 +192,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         Vec::new()
     }
 
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.pulsing.then(|| now + Duration::from_millis(50))
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        self.pulsing.then_some(Duration::from_millis(50))
     }
 
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

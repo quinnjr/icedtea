@@ -404,8 +404,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             .map_or_else(Vec::new, |m| vec![m])
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.repeat.as_ref().map(RepeatTimer::deadline)
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        let repeat = self.repeat.as_ref()?;
+        Some(repeat.deadline().saturating_sub(now))
     }
 
     fn measure(

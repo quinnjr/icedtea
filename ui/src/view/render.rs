@@ -66,16 +66,17 @@ impl Animations {
         self.0.values().any(|state| state.is_active(now))
     }
 
-    /// The earliest deadline across every node; `None` when nothing runs.
+    /// How long until any node's next change; `None` when nothing runs.
     ///
-    /// `Duration::ZERO` here means "now", never "spin" — M2's
-    /// `AnimationState::next_deadline` documents the same.
+    /// `Duration::ZERO` here means "now", never "spin". This is a wait, where
+    /// `AnimationState::next_deadline` is a reading of the clock.
     #[must_use]
     pub fn next_deadline(&self, now: Duration) -> Option<Duration> {
         self.0
             .values()
             .filter_map(|state| state.next_deadline(now))
             .min()
+            .map(|at| at.saturating_sub(now))
     }
 
     /// Drop the state of every node that is no longer styled — i.e. no
