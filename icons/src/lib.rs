@@ -94,6 +94,38 @@ fn text_within_budget(text: &str) -> bool {
     true
 }
 
+/// `text` with every `rgb(…)` whose channels are percentages in hex.
+///
+/// It is how cairo writes a colour, and so every icon that was exported
+/// through it, and the parser reads such a colour as black.
+fn hex_percent_colours(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (start, open) in text.match_indices("rgb(") {
+        let args = &text[start + open.len()..];
+        let Some(end) = args.find(')') else {
+            break;
+        };
+        let channels: Option<Vec<u8>> = args[..end]
+            .split(',')
+            .map(|channel| {
+                let percent: f32 = channel.trim().strip_suffix('%')?.trim().parse().ok()?;
+                Some((percent.clamp(0.0, 100.0) * 2.55).round() as u8)
+            })
+            .collect();
+        if let Some([r, g, b]) = channels.as_deref() {
+            out.push_str(&text[copied..start]);
+            out.push_str(&format!("#{r:02x}{g:02x}{b:02x}"));
+            copied = start + open.len() + end + 1;
+        }
+    }
+    if copied == 0 {
+        return text.into();
+    }
+    out.push_str(&text[copied..]);
+    out.into()
+}
+
 /// `parse_svg`, with the failure logged once per path.
 ///
 /// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
@@ -106,7 +138,7 @@ pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_sa
         render::log_once(path, "icon SVG exceeds the depth or node budget");
         return None;
     }
-    match skia_rs_safe::svg::parse_svg(text) {
+    match skia_rs_safe::svg::parse_svg(&hex_percent_colours(text)) {
         Ok(mut dom) => {
             // The text scan bounds what the parser recursed into; this bounds
             // what it actually produced, which is what the renderer walks.
@@ -289,6 +321,25 @@ mod mod_tests {
         );
         assert!(pixmaps()[0].join("flat-only.png").is_file());
         assert!(!fixture_dir().join("root-a/MiniTheme/cursors").exists());
+    }
+
+    // Mutation check: hand the parser the text as it is and both are black.
+    #[test]
+    fn a_colour_in_percentages_is_that_colour() {
+        let text = r#"<path fill="rgb(100%, 50%,0%)" style="stroke:rgb( 0% , 0%, 100% )"/>"#;
+        assert_eq!(
+            super::hex_percent_colours(text),
+            r##"<path fill="#ff8000" style="stroke:#0000ff"/>"##
+        );
+        for as_it_is in [
+            "rgb(1, 2, 3)",
+            "rgb(1%, 2%)",
+            "rgb(nan%x)",
+            "rgb(1%, 2%, 3%",
+            "",
+        ] {
+            assert_eq!(super::hex_percent_colours(as_it_is), as_it_is);
+        }
     }
 
     // Every parsed document is measured, not only the symbolic ones: the
