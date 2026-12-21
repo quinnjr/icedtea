@@ -758,14 +758,14 @@ impl Universal {
                 } else {
                     cl.vexpand = on;
                 }
-                set_child_layout(node, cl);
+                set_aligned(node, name, matches!(value, Prop::Bool(_)), cl);
                 true
             }
             PropName::Halign | PropName::Valign => {
                 // Absent or wrongly typed restores the *unaligned* centring,
-                // not `Align::Fill`: a node that never had the prop is
-                // centred, so setting then clearing it returns to that same
-                // state.
+                // not `Align::Fill`, beside whichever of the four props is
+                // left. With none left `set_aligned` drops the layout, and the
+                // container places the node as one that never had any.
                 let align = match value {
                     Prop::Align(a) => *a,
                     _ => Align::Center,
@@ -776,7 +776,7 @@ impl Universal {
                 } else {
                     cl.valign = align;
                 }
-                set_child_layout(node, cl);
+                set_aligned(node, name, matches!(value, Prop::Align(_)), cl);
                 true
             }
             PropName::WidthRequest | PropName::HeightRequest => {
@@ -879,8 +879,8 @@ pub use state::flush_layout;
 pub(crate) use state::{
     apply_universal, child_layout_of, child_layout_or_centred, container_of, forget_subtree,
     mark_grid_children, mark_overlay_children, measure_row, paint_row, props_of, record_props,
-    row_index_of, row_text_height, set_child_layout, set_container, set_displayed, set_gap,
-    set_homogeneous, set_icon, set_row_classes, set_row_index, set_size_request, set_text,
+    row_index_of, row_text_height, set_aligned, set_child_layout, set_container, set_displayed,
+    set_gap, set_homogeneous, set_icon, set_row_classes, set_row_index, set_size_request, set_text,
     set_transition_progress, set_viewport, size_request_of, text_of,
 };
 

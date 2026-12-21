@@ -43,6 +43,12 @@ struct Pending {
     gap: Option<(f32, Orientation)>,
     homogeneous: Option<(bool, Orientation)>,
     child_layout: Option<ChildLayout>,
+    /// Which of the four alignment and expansion props the node has, a bit
+    /// each ([`set_aligned`]).
+    aligned: u8,
+    /// The node had some of them and has none now: whatever the tree still
+    /// holds from then is to go.
+    unaligned: bool,
     /// This node is a [`Container::Grid`]; re-derive every child's cell from
     /// its own recorded props on every flush, the same way `homogeneous`
     /// re-applies to whatever children the node currently has. A `Grid`
@@ -693,6 +699,43 @@ pub(crate) fn set_child_layout(node: &Node, layout: ChildLayout) {
     NODE_CHILD.with(|m| m.borrow_mut().insert(node, layout));
 }
 
+/// Record `layout` as `node`'s, for the alignment or expansion prop `name`
+/// that has just been set (`asked`) or taken away.
+///
+/// A node with none of the four is placed by its container, and not every
+/// container centres it: a `GtkBox` fills it. So the last one to go takes the
+/// record with it rather than leave a centring nobody asked for -- unless
+/// a controller put something else in there.
+pub(crate) fn set_aligned(node: &Node, name: PropName, asked: bool, layout: ChildLayout) {
+    let bit = match name {
+        PropName::Halign => 1,
+        PropName::Valign => 2,
+        PropName::Hexpand => 4,
+        _ => 8,
+    };
+    let dropped = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let entry = p.entry_mut(node);
+        if asked {
+            entry.aligned |= bit;
+        } else {
+            entry.aligned &= !bit;
+        }
+        let dropped = entry.aligned == 0 && layout == centred_child_layout();
+        if dropped {
+            entry.child_layout = None;
+            entry.unaligned = true;
+            entry.node = Some(node.clone());
+        }
+        dropped
+    });
+    if dropped {
+        NODE_CHILD.with(|m| m.borrow_mut().remove(node));
+    } else {
+        set_child_layout(node, layout);
+    }
+}
+
 /// Record a gap floor for `node`'s main axis, keyed by `orientation`.
 pub(crate) fn set_gap(node: &Node, spacing: f32, orientation: Orientation) {
     PENDING.with(|p| {
@@ -807,6 +850,8 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
             }
             if let Some(child_layout) = entry.child_layout {
                 tree.set_child_layout(node, child_layout);
+            } else if entry.unaligned {
+                tree.clear_child_layout(node);
             }
             if let Some(on) = entry.displayed {
                 tree.set_displayed(node, on);
