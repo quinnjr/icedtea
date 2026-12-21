@@ -107,12 +107,19 @@ pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_sa
         return None;
     }
     match skia_rs_safe::svg::parse_svg(text) {
-        Ok(dom) => {
+        Ok(mut dom) => {
             // The text scan bounds what the parser recursed into; this bounds
             // what it actually produced, which is what the renderer walks.
             if symbolic::measure(&dom.root).is_none() {
                 render::log_once(path, "icon SVG exceeds the depth or node budget");
                 return None;
+            }
+            // An icon is scaled from its own size to the one asked for. The
+            // renderer only scales a `viewBox`, and draws a document without
+            // one at its own size, so all but the top left corner of a 128 px
+            // icon would miss a 16 px box.
+            if dom.view_box.is_none() && dom.width > 0.0 && dom.height > 0.0 {
+                dom.view_box = Some(dom.get_view_box());
             }
             Some(dom)
         }

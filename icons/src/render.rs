@@ -3,7 +3,7 @@
 //! SVG goes through `render_svg_in_container`, which maps the document's
 //! `viewBox` into the target box via `preserveAspectRatio` without
 //! distorting it — GTK's icon-scaling contract exactly. PNG goes through
-//! `decode_image` and `draw_image_rect`.
+//! `decode_image` and `resample`.
 //!
 //! Every failure is `None`, logged once per path: an icon file is untrusted
 //! input, and a theme with one corrupt PNG in it must draw `image-missing`
@@ -14,9 +14,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use skia_rs_safe::canvas::Surface;
-use skia_rs_safe::codec::{Image, decode_image};
-use skia_rs_safe::core::{Color, Rect};
-use skia_rs_safe::paint::Paint;
+use skia_rs_safe::codec::{Image, ImageInfo, decode_image};
+use skia_rs_safe::core::{AlphaType, Color, ColorType};
 use skia_rs_safe::svg::{SvgDom, render_svg_in_container};
 
 use super::theme::{IconFile, Palette};
@@ -138,24 +137,81 @@ fn render_raster_file(path: &Path, px: i32) -> Option<Image> {
     if image.width() == px && image.height() == px {
         return Some(image);
     }
-    let mut surface = Surface::new_raster_n32_premul(px, px)?;
-    {
-        let mut canvas = surface.canvas();
-        canvas.clear(Color::TRANSPARENT);
-        let paint = Paint::new();
-        canvas.draw_image_rect(
-            &image,
-            None,
-            &Rect::from_xywh(0.0, 0.0, px as f32, px as f32),
-            Some(&paint),
-        );
+    resample(&image, px)
+}
+
+/// Scale `image` to `px × px`.
+///
+/// `Canvas::draw_image_rect` takes the nearest pixel, which leaves out every
+/// third row and column of a 48 px icon drawn at 32 px and with them the thin
+/// strokes icons are made of. Here every pixel of the source counts: each one
+/// of the result is an average around its place in the source, weighted by a
+/// tent as wide as two pixels of whichever of the two is coarser.
+fn resample(image: &Image, px: i32) -> Option<Image> {
+    let source = premultiplied_rgba(image)?;
+    let (width, height) = (
+        usize::try_from(image.width()).ok()?,
+        usize::try_from(image.height()).ok()?,
+    );
+    let size = usize::try_from(px).ok()?;
+    let columns = tents(width, size);
+    let rows = tents(height, size);
+
+    // Across first, and then down: each pass only looks along one axis.
+    let mut across = vec![[0.0_f32; 4]; size * height];
+    for (y, line) in source.chunks_exact(width * 4).enumerate() {
+        for (x, (first, weights)) in columns.iter().enumerate() {
+            let out = &mut across[y * size + x];
+            for (pixel, weight) in line.chunks_exact(4).skip(*first).zip(weights) {
+                for (sum, channel) in out.iter_mut().zip(pixel) {
+                    *sum += f32::from(*channel) * weight;
+                }
+            }
+        }
     }
-    surface.make_image_snapshot()
+    let mut pixels = Vec::with_capacity(size * size * 4);
+    for (first, weights) in &rows {
+        for x in 0..size {
+            let mut out = [0.0_f32; 4];
+            for (y, weight) in (*first..).zip(weights) {
+                for (sum, channel) in out.iter_mut().zip(across[y * size + x]) {
+                    *sum += channel * weight;
+                }
+            }
+            // The weights add up to one, so no channel passes the alpha it is
+            // premultiplied with.
+            pixels.extend(out.map(|channel| channel.round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    let info = ImageInfo::new(px, px, ColorType::Rgba8888, AlphaType::Premul);
+    Image::from_raster_data_owned(info, pixels, size * 4)
+}
+
+/// For each of `to` pixels, the first of the `from` pixels it is made of and
+/// the weight of that one and the ones after it, which add up to one.
+fn tents(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let ratio = from as f32 / to as f32;
+    let reach = ratio.max(1.0);
+    (0..to)
+        .map(|index| {
+            let centre = (index as f32 + 0.5) * ratio;
+            let first = (centre - reach).floor().max(0.0) as usize;
+            let end = ((centre + reach).ceil() as usize).min(from);
+            let mut weights: Vec<f32> = (first..end)
+                .map(|at| (1.0 - (at as f32 + 0.5 - centre).abs() / reach).max(0.0))
+                .collect();
+            let total: f32 = weights.iter().sum();
+            for weight in &mut weights {
+                *weight /= total;
+            }
+            (first, weights)
+        })
+        .collect()
 }
 
 /// SVG via `skia_rs_safe::svg::{parse_svg, render_svg_in_container}` (which
 /// honours `preserveAspectRatio`, i.e. GTK's icon-scaling contract); PNG via
-/// `skia_rs_safe::codec::decode_image` + `Canvas::draw_image_rect`.
+/// `skia_rs_safe::codec::decode_image` and [`resample`].
 /// A decode failure resolves to `image-missing` and is **logged once per
 /// path**.
 ///
@@ -190,13 +246,13 @@ pub fn premultiplied_rgba(image: &Image) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pixel_size, render};
+    use super::{pixel_size, render, resample};
     use crate::Rgba;
     use crate::test_support::roots;
     use crate::{DirKind, IconFile, IconFormat, MAX_ICON_PX, Palette};
     use skia_rs_safe::canvas::Surface;
-    use skia_rs_safe::codec::Image;
-    use skia_rs_safe::core::Color;
+    use skia_rs_safe::codec::{Image, ImageInfo};
+    use skia_rs_safe::core::{AlphaType, Color, ColorType};
     use std::path::PathBuf;
 
     fn rgba(r: u8, g: u8, b: u8) -> Rgba {
@@ -494,5 +550,98 @@ mod tests {
         assert_eq!(pixel_size(0, 0), 1);
         assert_eq!(pixel_size(u32::MAX, u32::MAX), MAX_ICON_PX as i32);
         let _: PathBuf = roots()[0].clone();
+    }
+
+    /// Written here rather than kept as a fixture: what matters about it is
+    /// what it leaves out.
+    fn svg_file(body: &str) -> (tempfile::TempDir, IconFile) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("icon.svg");
+        std::fs::write(&path, body).expect("write the icon");
+        let icon = IconFile {
+            path,
+            format: IconFormat::Svg,
+            nominal_size: 128,
+            scale: 1,
+            symbolic: false,
+            kind: DirKind::Fixed { size: 128 },
+        };
+        (dir, icon)
+    }
+
+    // An icon with a size but no `viewBox`, as foot's is, is that size: a
+    // border twelve units in is one pixel in at a tenth of it.
+    // Mutation check: leave `view_box` unset and only the border's corner is
+    // in the box, at its bottom right.
+    #[test]
+    fn an_svg_without_a_view_box_is_scaled_from_its_own_size() {
+        let (_dir, icon) = svg_file(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128">
+                 <rect x="12" y="12" width="104" height="104" style="fill:#c0c0c0"/>
+                 <g transform="matrix(0.5,0,0,0.5,32,32)">
+                   <rect x="32" y="32" width="64" height="64" style="fill:#ff0000"/>
+                 </g>
+               </svg>"##,
+        );
+        for px in [16, 32, 128] {
+            let image = render(&icon, px, 1, &test_palette()).expect("rendered");
+            let at = |x: u32, y: u32| pixel(&image, (x * px / 128) as i32, (y * px / 128) as i32);
+            assert_eq!(at(64, 64), Color(0xFFFF_0000), "the middle at {px}");
+            for (x, y) in [(24, 24), (104, 24), (24, 104), (104, 104)] {
+                assert_eq!(at(x, y), Color(0xFFC0_C0C0), "({x}, {y}) at {px}");
+            }
+            assert_eq!(at(0, 0), Color::TRANSPARENT, "the margin at {px}");
+        }
+    }
+
+    /// A `size` px square, opaque white where `inked` says so.
+    fn drawing(size: i32, inked: impl Fn(i32, i32) -> bool) -> Image {
+        let mut pixels = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                pixels.extend(if inked(x, y) { [255; 4] } else { [0; 4] });
+            }
+        }
+        let info = ImageInfo::new(size, size, ColorType::Rgba8888, AlphaType::Premul);
+        Image::from_raster_data_owned(info, pixels, size as usize * 4).expect("image")
+    }
+
+    // Two pixels of three survive a nearest-pixel scale from 48 to 32, and
+    // which ones is a matter of where a line happens to be.
+    // Mutation check: go back to `draw_image_rect` and one line in three is
+    // gone, and the others are as strong as before.
+    #[test]
+    fn a_thin_line_survives_being_scaled_down_wherever_it_is() {
+        for line in 12..36 {
+            for upright in [false, true] {
+                let icon = drawing(48, |x, y| line == if upright { x } else { y });
+                let small = resample(&icon, 32).expect("resampled");
+                let ink: u32 = (0..32)
+                    .map(|at| {
+                        let (x, y) = if upright { (at, 16) } else { (16, at) };
+                        u32::from(pixel(&small, x, y).alpha())
+                    })
+                    .sum();
+                // Two thirds of a pixel wide is what it is now.
+                assert!((165..=175).contains(&ink), "line {line} left {ink}");
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_neither_moves_nor_fades_what_is_solid() {
+        for px in [1, 7, 16, 48, 100] {
+            let solid = resample(&drawing(48, |_, _| true), px).expect("resampled");
+            assert_eq!((solid.width(), solid.height()), (px, px));
+            for at in [0, px / 2, px - 1] {
+                assert_eq!(pixel(&solid, at, at), Color(0xFFFF_FFFF), "{at} of {px}");
+            }
+        }
+        // Symmetric in, symmetric out.
+        let half = resample(&drawing(48, |x, _| x < 24), 32).expect("resampled");
+        for x in 0..16 {
+            let (left, right) = (pixel(&half, x, 16), pixel(&half, 31 - x, 16));
+            assert_eq!(u32::from(left.alpha()) + u32::from(right.alpha()), 255);
+        }
     }
 }
