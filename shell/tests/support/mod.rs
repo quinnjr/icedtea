@@ -203,6 +203,23 @@ pub fn settled(commits: &AtomicU64) -> u64 {
     }
 }
 
+/// Wait for a commit past the `before` there were, then until it is settled:
+/// for something that changes what is shown, which a busy host may take longer
+/// to get to than [`settled`] waits for another frame.
+///
+/// # Panics
+///
+/// If nothing is committed, or it never settles.
+#[must_use]
+pub fn settled_past(commits: &AtomicU64, before: u64) -> u64 {
+    let start = Instant::now();
+    while commits.load(Ordering::Relaxed) == before {
+        assert!(start.elapsed() < timeout(), "nothing was committed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settled(commits)
+}
+
 /// One compositor, one running panel, one pointer and one screencopy client.
 pub struct Panel {
     pub wm: MockWm,

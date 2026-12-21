@@ -18,7 +18,7 @@ use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::gallery::Theme;
-use support::{Panel, clip_entry, settled, snapshot, win};
+use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 
 /// The scaffolding's own smoke test: booting `Panel` runs the real
 /// `panel::view`/`update` on a layer surface under the harness compositor and
@@ -802,11 +802,11 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
 fn an_idle_panel_stops_committing() {
     for theme in [Theme::Light, Theme::Dark] {
         let panel = Panel::spawn(theme);
-        let _ = settled(panel.commits());
+        let before = settled(panel.commits());
         panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
             snapshot(vec![win(1, "Terminal"), win(2, "Editor")], Vec::new()),
         ))));
-        let commits = settled(panel.commits());
+        let commits = settled_past(panel.commits(), before);
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(
             panel.commits().load(Ordering::Relaxed),
