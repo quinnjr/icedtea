@@ -121,6 +121,12 @@ impl DecodedPicture {
     pub fn from_file(path: &Path) -> Option<Self> {
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+        // Not even opened unless it is a regular file: opening a device node
+        // can act (power a camera, toggle a serial line). The check after
+        // the open covers a swap in between.
+        if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return None;
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)

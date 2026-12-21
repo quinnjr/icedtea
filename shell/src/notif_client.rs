@@ -463,19 +463,86 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
 /// panic on this foreign (loop) thread.
 pub struct NotifierProxy {
     conn: zbus::blocking::Connection,
+    /// The command queue (see [`NotifierProxy::fire`]); `None` when its
+    /// thread could not start, and commands then run on the caller.
+    commands: Option<CommandQueue>,
+}
+
+/// One command for the queue's thread.
+type Command = Box<dyn FnOnce(&zbus::blocking::Connection) + Send>;
+
+/// Commands run one at a time, in order, on a thread of their own, with a
+/// count of those not yet done (so a read can wait for them first).
+struct CommandQueue {
+    tx: std::sync::mpsc::Sender<Command>,
+    pending: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+/// How long a read waits for the commands queued before it. A daemon that
+/// never answers holds the queue at most a D-Bus call timeout per command;
+/// past this the read goes ahead, unordered, rather than hang.
+const COMMAND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl CommandQueue {
+    fn spawn(conn: zbus::blocking::Connection) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Command>();
+        let pending: Arc<(Mutex<usize>, std::sync::Condvar)> = Arc::default();
+        let done = Arc::clone(&pending);
+        let spawned = std::thread::Builder::new()
+            .name("notif-commands".into())
+            .spawn(move || {
+                // Ends when the proxy (the only sender) is dropped.
+                while let Ok(command) = rx.recv() {
+                    command(&conn);
+                    let (count, changed) = &*done;
+                    if let Ok(mut count) = count.lock() {
+                        *count = count.saturating_sub(1);
+                    }
+                    changed.notify_all();
+                }
+            });
+        match spawned {
+            Ok(_) => Some(CommandQueue { tx, pending }),
+            Err(err) => {
+                tracing::warn!(%err, "no notification command thread; commands will block");
+                None
+            }
+        }
+    }
+
+    /// Queue `command`; `Err` gives it back when the thread has gone.
+    fn push(&self, command: Command) -> Result<(), Command> {
+        let (count, _) = &*self.pending;
+        if let Ok(mut count) = count.lock() {
+            *count += 1;
+        }
+        self.tx.send(command).map_err(|err| {
+            if let Ok(mut count) = count.lock() {
+                *count = count.saturating_sub(1);
+            }
+            err.0
+        })
+    }
+
+    /// Wait until every command queued so far has run.
+    fn drain(&self) {
+        let (count, changed) = &*self.pending;
+        if let Ok(count) = count.lock() {
+            let _ = changed.wait_timeout_while(count, COMMAND_DRAIN_TIMEOUT, |n| *n > 0);
+        }
+    }
 }
 
 impl NotifierProxy {
     pub fn new() -> zbus::Result<Self> {
-        Ok(NotifierProxy {
-            conn: zbus::blocking::Connection::session()?,
-        })
+        Ok(Self::from_connection(zbus::blocking::Connection::session()?))
     }
 
     /// Inject a connection (tests, or a Task 4 harness stub bus) instead of
     /// grabbing the session bus — the seam that keeps this proxy testable.
     pub fn from_connection(conn: zbus::blocking::Connection) -> Self {
-        NotifierProxy { conn }
+        let commands = CommandQueue::spawn(conn.clone());
+        NotifierProxy { conn, commands }
     }
 
     /// One call-warn-`None` helper behind every read, so the
@@ -493,6 +560,10 @@ impl NotifierProxy {
         A: serde::Serialize + zbus::zvariant::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
+        // A read sees every command issued before it.
+        if let Some(commands) = &self.commands {
+            commands.drain();
+        }
         match self
             .conn
             .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)
@@ -511,19 +582,27 @@ impl NotifierProxy {
         }
     }
 
-    /// Send a method call that expects no reply, and do not wait for one.
-    fn fire<B>(&self, iface: &str, member: &str, body: &B, what: &str)
+    /// Call a command without waiting for it: the call, and the wait for
+    /// its reply, run on the command thread, in the order issued, and a
+    /// failure is logged there.
+    fn fire<B>(&self, iface: &'static str, member: &'static str, body: B, what: &'static str)
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
     {
-        let sent = zbus::Message::method_call(NOTIF_PATH, member)
-            .and_then(|m| m.destination(NOTIF_BUS_NAME))
-            .and_then(|m| m.interface(iface))
-            .and_then(|m| m.with_flags(zbus::message::Flags::NoReplyExpected))
-            .and_then(|m| m.build(body))
-            .and_then(|msg| self.conn.send(&msg));
-        if let Err(err) = sent {
-            tracing::warn!(?err, what, "a notification command could not be sent");
+        let command: Command = Box::new(move |conn: &zbus::blocking::Connection| {
+            if let Err(err) =
+                conn.call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, &body)
+            {
+                tracing::warn!(?err, what, "a notification command failed");
+            }
+        });
+        let unqueued = match &self.commands {
+            Some(commands) => commands.push(command).err(),
+            None => Some(command),
+        };
+        // No command thread: run it here, blocking, rather than drop it.
+        if let Some(command) = unqueued {
+            command(&self.conn);
         }
     }
 
@@ -541,16 +620,17 @@ impl NotifierCommands for NotifierProxy {
     fn get_history(&self) -> Option<Vec<Notification>> {
         self.get_vec(ICEDTEA_IFACE, GET_HISTORY_MEMBER)
     }
-    // The four commands below are sent, not called: no-reply-expected
-    // messages the daemon runs without answering, so the UI thread that
-    // issues them never waits on the bus (a stalled daemon, or a name owner
-    // that never replies, must not freeze a click). A send failure is still
-    // logged: a dead bus at click time is a lie the UI would otherwise tell.
+    // The four commands below run on the proxy's command thread, in order,
+    // so the UI thread that issues them never waits on the bus (a stalled
+    // daemon, or a name owner that never replies, must not freeze a click),
+    // while the daemon's answer is still read: a failure (no such method on
+    // an older daemon, an unknown id, a dead bus) is logged, a lie the UI
+    // would otherwise tell silently.
     fn invoke_action(&self, id: u32, key: &str) {
         self.fire(
             ICEDTEA_IFACE,
             INVOKE_ACTION_MEMBER,
-            &(id, key),
+            (id, key.to_owned()),
             "InvokeAction",
         );
     }
@@ -560,12 +640,12 @@ impl NotifierCommands for NotifierProxy {
         self.fire(
             STANDARD_IFACE,
             CLOSE_NOTIFICATION_MEMBER,
-            &(id,),
+            (id,),
             "CloseNotification",
         );
     }
     fn dismiss(&self, id: u32) {
-        self.fire(ICEDTEA_IFACE, DISMISS_MEMBER, &(id,), "Dismiss");
+        self.fire(ICEDTEA_IFACE, DISMISS_MEMBER, (id,), "Dismiss");
     }
     fn get_notification(&self, id: u32) -> Option<Notification> {
         // Bounded like every other read: one card, never a list's worth.
@@ -577,7 +657,7 @@ impl NotifierCommands for NotifierProxy {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
     }
     fn set_dnd(&self, on: bool) {
-        self.fire(ICEDTEA_IFACE, SET_DND_MEMBER, &(on,), "SetDoNotDisturb");
+        self.fire(ICEDTEA_IFACE, SET_DND_MEMBER, (on,), "SetDoNotDisturb");
     }
 }
 

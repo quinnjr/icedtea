@@ -165,11 +165,10 @@ pub struct NotifView {
     hovered: HashSet<u32>,
     /// Each visible card's decoded image, when it has one.
     icons: HashMap<u32, DecodedPicture>,
-    /// Cards whose popup timed out, by id, with the `created_at_ms` that
-    /// tells the same notification from a later one reusing its id (a
-    /// restarted daemon counts from 1 again). A seed must not pop them up
-    /// again: their popup was already seen.
-    retired: HashMap<u32, u64>,
+    /// Cards whose popup timed out ([`Retired`]). A seed must not pop them
+    /// up again: their popup was already seen. Shared with the bridge, so it
+    /// outlives this surface.
+    retired: Retired,
     /// How long a card's popup stays up, by urgency ([`timeout_for`]).
     timeout: fn(Urgency) -> Option<Duration>,
 }
@@ -184,8 +183,23 @@ impl NotifView {
             next_generation: 0,
             hovered: HashSet::new(),
             icons: HashMap::new(),
-            retired: HashMap::new(),
+            retired: Retired::default(),
             timeout: timeout_for,
+        }
+    }
+
+    /// Share `retired` with the surfaces before and after this one.
+    #[must_use]
+    pub fn with_retired(mut self, retired: Retired) -> Self {
+        self.retired = retired;
+        self
+    }
+
+    /// Change the record of timed-out popups (a poisoned lock is a record
+    /// lost, not a crash: at worst a popup shows again).
+    fn retired_mut(&self, f: impl FnOnce(&mut HashMap<u32, u64>)) {
+        if let Ok(mut retired) = self.retired.lock() {
+            f(&mut retired);
         }
     }
 
@@ -257,11 +271,16 @@ impl NotifView {
         let same = |id: &u32| before.get(id).is_some_and(|c| created.get(id) == Some(c));
         self.timers.retain(|id, _| same(id));
         self.hovered.retain(|id| same(id));
-        self.retired.retain(|id, at| created.get(id) == Some(at));
+        self.retired_mut(|retired| retired.retain(|id, at| created.get(id) == Some(at)));
         self.stack
             .apply_snapshot(ready.iter().map(|r| r.card.clone()).collect());
-        for id in self.retired.keys() {
-            self.stack.retire_popup(*id);
+        let retired: Vec<u32> = self
+            .retired
+            .lock()
+            .map(|retired| retired.keys().copied().collect())
+            .unwrap_or_default();
+        for id in retired {
+            self.stack.retire_popup(id);
         }
         self.icons = ready
             .iter()
@@ -290,7 +309,9 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             // New, or replaced in place: a fresh clock, its new image, and
             // it pops up again even if its earlier popup had timed out.
             m.timers.remove(&id);
-            m.retired.remove(&id);
+            m.retired_mut(|retired| {
+                retired.remove(&id);
+            });
             match &ready.image {
                 Some(image) => {
                     m.icons.insert(id, image.clone());
@@ -303,7 +324,9 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.sync()
         }
         NotifMsg::Closed(id) => {
-            m.retired.remove(&id);
+            m.retired_mut(|retired| {
+                retired.remove(&id);
+            });
             m.stack.apply_closed(id);
             m.sync()
         }
@@ -323,7 +346,10 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             // The popup's time is up, not the notification's: it leaves the
             // stack and stays live in the daemon (and the center).
             if let Some(card) = m.stack.visible().iter().find(|n| n.id == id) {
-                m.retired.insert(id, card.created_at_ms);
+                let created = card.created_at_ms;
+                m.retired_mut(|retired| {
+                    retired.insert(id, created);
+                });
             }
             m.stack.retire_popup(id);
             m.sync()
@@ -757,7 +783,15 @@ struct Link {
     sender: Option<(u64, InboxSender<NotifMsg>)>,
     generation: u64,
     resolver: Resolver,
+    /// Which popups already timed out, kept across surfaces: a reopened
+    /// surface must not pop them up again either.
+    retired: Retired,
 }
+
+/// Timed-out popups, by id, with the `created_at_ms` that tells the same
+/// notification from a later one reusing its id (a restarted daemon counts
+/// from 1 again). Shared by every surface the [`Bridge`] feeds.
+pub type Retired = Arc<Mutex<HashMap<u32, u64>>>;
 
 impl Bridge {
     #[must_use]
@@ -765,6 +799,7 @@ impl Bridge {
         Bridge(Arc::new(Mutex::new(Link {
             sender: None,
             generation: 0,
+            retired: Retired::default(),
             resolver: Resolver {
                 cmds,
                 icons: IconDecoder::default(),
@@ -780,7 +815,7 @@ impl Bridge {
         let Some((_, sender)) = link.sender.clone() else {
             return;
         };
-        if let Some(msg) = link.resolver.resolve(update) {
+        for msg in link.resolver.resolve(update) {
             // A failed send means the surface is closing; its successor
             // seeds afresh.
             let _ = sender.send(msg);
@@ -811,17 +846,20 @@ impl Bridge {
         if current != generation {
             return;
         }
-        if let Some(on) = link.resolver.cmds.get_dnd() {
-            let _ = sender.send(NotifMsg::Dnd(on));
-        }
-        if let Some(msg) = link
-            .resolver
-            .cmds
-            .get_active()
-            .map(|active| link.resolver.seed(active))
-        {
+        let Some(active) = link.resolver.cmds.get_active() else {
+            return;
+        };
+        for msg in link.resolver.seed(active) {
             let _ = sender.send(msg);
         }
+    }
+
+    /// The record of timed-out popups every surface shares.
+    #[must_use]
+    pub fn retired(&self) -> Retired {
+        self.0
+            .lock()
+            .map_or_else(|_| Retired::default(), |link| link.retired.clone())
     }
 
     /// The surface attached as `generation` has ended.
@@ -842,41 +880,60 @@ struct Resolver {
 }
 
 impl Resolver {
-    fn resolve(&mut self, update: NotifUpdate) -> Option<NotifMsg> {
+    fn resolve(&mut self, update: NotifUpdate) -> Vec<NotifMsg> {
         match update {
-            NotifUpdate::Snapshot(active) => Some(self.seed(active)),
+            NotifUpdate::Snapshot(active) => self.seed(active),
             // The signal carries the id only. A card that is already gone
             // again (closed between the signal and this read) is not shown.
-            NotifUpdate::Added(id) => {
-                let card = self.cmds.get_notification(id)?;
-                Some(NotifMsg::Arrived(Arc::new(self.ready(card))))
-            }
-            NotifUpdate::Removed(id) => Some(NotifMsg::Closed(id)),
-            NotifUpdate::Suppressed(id) => Some(NotifMsg::Suppressed(id)),
-            NotifUpdate::DndChanged(on) => Some(NotifMsg::Dnd(on)),
+            NotifUpdate::Added(id) => self
+                .cmds
+                .get_notification(id)
+                .map(|card| {
+                    let image = self
+                        .icons
+                        .decode(&card.icon, Instant::now() + ICON_DEADLINE);
+                    NotifMsg::Arrived(Arc::new(Ready { card, image }))
+                })
+                .into_iter()
+                .collect(),
+            NotifUpdate::Removed(id) => vec![NotifMsg::Closed(id)],
+            NotifUpdate::Suppressed(id) => vec![NotifMsg::Suppressed(id)],
+            NotifUpdate::DndChanged(on) => vec![NotifMsg::Dnd(on)],
             // The daemon closes a non-resident card after its action and
             // says so with a close; nothing to show for the invocation.
-            NotifUpdate::ActionInvoked { .. } => None,
+            NotifUpdate::ActionInvoked { .. } => Vec::new(),
         }
     }
 
-    fn seed(&mut self, active: Vec<Notification>) -> NotifMsg {
+    /// A seed from the daemon's active set: its DND flag first (a daemon
+    /// that restarted starts with DND off, and the seed is filtered by it),
+    /// then the cards.
+    fn seed(&mut self, active: Vec<Notification>) -> Vec<NotifMsg> {
+        let mut msgs: Vec<NotifMsg> = self.cmds.get_dnd().map(NotifMsg::Dnd).into_iter().collect();
         // Bound before decoding: the stack never shows more than the
         // model's history holds.
         let skip = active
             .len()
             .saturating_sub(crate::notif_client::HISTORY_MAX);
-        let ready = active
+        let cards: Vec<Notification> = active.into_iter().skip(skip).collect();
+        // Images newest first, under one budget for the whole seed: the
+        // newest cards are the ones on screen, and a set of slow files must
+        // not hold every update behind this seed for long.
+        let mut order: Vec<usize> = (0..cards.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(cards[i].created_at_ms));
+        let budget = Instant::now() + SEED_ICON_BUDGET;
+        let mut images: Vec<Option<DecodedPicture>> = vec![None; cards.len()];
+        for i in order {
+            let deadline = budget.min(Instant::now() + ICON_DEADLINE);
+            images[i] = self.icons.decode(&cards[i].icon, deadline);
+        }
+        let ready = cards
             .into_iter()
-            .skip(skip)
-            .map(|card| self.ready(card))
+            .zip(images)
+            .map(|(card, image)| Ready { card, image })
             .collect();
-        NotifMsg::Seed(Arc::new(ready))
-    }
-
-    fn ready(&mut self, card: Notification) -> Ready {
-        let image = self.icons.decode(&card.icon);
-        Ready { card, image }
+        msgs.push(NotifMsg::Seed(Arc::new(ready)));
+        msgs
     }
 }
 
@@ -884,6 +941,10 @@ impl Resolver {
 /// shows its glyph: a file on a stalled mount must not hold up every
 /// notification behind it.
 const ICON_DEADLINE: Duration = Duration::from_millis(500);
+
+/// How long one seed may spend reading icon files, all told. Past it, the
+/// rest of its cards show their glyphs (raw `image-data` still decodes).
+const SEED_ICON_BUDGET: Duration = Duration::from_secs(1);
 
 /// How many icon reads may be stuck past their deadline at once. Each is a
 /// thread blocked in the kernel that nothing can cancel; past this many, file
@@ -908,11 +969,13 @@ impl Default for IconDecoder {
 }
 
 impl IconDecoder {
-    fn decode(&self, icon: &IconSource) -> Option<DecodedPicture> {
+    /// Decode `icon`; a file read gives up at `deadline`.
+    fn decode(&self, icon: &IconSource, deadline: Instant) -> Option<DecodedPicture> {
         use std::sync::atomic::Ordering;
         match icon {
             IconSource::Named(name) => {
                 let path = icon_path(name)?;
+                let wait = deadline.checked_duration_since(Instant::now())?;
                 if self.in_flight.load(Ordering::SeqCst) >= MAX_STUCK_DECODES {
                     tracing::debug!(?path, "too many icon reads stuck; showing the glyph");
                     return None;
@@ -925,18 +988,29 @@ impl IconDecoder {
                     std::thread::Builder::new()
                         .name("notif-icon".into())
                         .spawn(move || {
+                            // Counted down however the read ends, a panic
+                            // in a decoder included.
+                            let _done = InFlight(in_flight);
                             let _ = tx.send(read(&path));
-                            in_flight.fetch_sub(1, Ordering::SeqCst);
                         });
                 if spawned.is_err() {
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     return None;
                 }
-                rx.recv_timeout(ICON_DEADLINE).ok().flatten()
+                rx.recv_timeout(wait).ok().flatten()
             }
             IconSource::Pixels { .. } => decode_pixels(icon),
             _ => None,
         }
+    }
+}
+
+/// One running icon read, counted down when dropped.
+struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1006,7 +1080,7 @@ fn run_surface(bridge: &Bridge) {
             return;
         }
     };
-    let mut app = build_app(NotifView::new(cmds), inbox);
+    let mut app = build_app(NotifView::new(cmds).with_retired(bridge.retired()), inbox);
     // The stack's probe lines, beside `$ICEDTEA_PROBE_REPORT` (the panel's
     // own pattern in `main.rs`). Only a harness sets the env var.
     if let Some(value) = std::env::var_os("ICEDTEA_PROBE_REPORT") {
@@ -1041,10 +1115,13 @@ mod tests {
             cmds: Box::new(mock.clone()),
             icons: IconDecoder::default(),
         };
-        match resolver.resolve(update) {
-            Some(msg) => super::update(m, msg),
-            None => Cmd::None,
-        }
+        Cmd::Batch(
+            resolver
+                .resolve(update)
+                .into_iter()
+                .map(|msg| super::update(m, msg))
+                .collect(),
+        )
     }
 
     /// The timers `cmd` arms, as `(id, generation, after)`.
@@ -1580,7 +1657,10 @@ mod tests {
         let started = Instant::now();
         assert!(
             decoder
-                .decode(&IconSource::Named("/x.png".into()))
+                .decode(
+                    &IconSource::Named("/x.png".into()),
+                    Instant::now() + ICON_DEADLINE
+                )
                 .is_none()
         );
         assert!(
@@ -1595,11 +1675,18 @@ mod tests {
         let started = Instant::now();
         assert!(
             decoder
-                .decode(&IconSource::Named("/y.png".into()))
+                .decode(
+                    &IconSource::Named("/y.png".into()),
+                    Instant::now() + ICON_DEADLINE
+                )
                 .is_none()
         );
         assert!(started.elapsed() < ICON_DEADLINE);
-        assert!(decoder.decode(&pixels(1, 1, 4, true, vec![0; 4])).is_some());
+        assert!(
+            decoder
+                .decode(&pixels(1, 1, 4, true, vec![0; 4]), Instant::now())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1636,5 +1723,90 @@ mod tests {
         bridge.detach(second);
         bridge.deliver(NotifUpdate::Removed(7));
         assert!(newer.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_reseed_rereads_do_not_disturb() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        update(&mut m, NotifMsg::Dnd(true));
+        // The daemon restarted with DND off; the worker reconnects.
+        let active = mock.get_active().expect("active");
+        feed(&mut m, &mock, NotifUpdate::Snapshot(active));
+        assert_eq!(m.shown().len(), 1, "a stale DND flag must not hide it");
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        assert_eq!(m.shown().len(), 1);
+    }
+
+    #[test]
+    fn a_reopened_surface_remembers_retired_popups() {
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let retired = Retired::default();
+        let mut first = NotifView::new(Rc::new(mock.clone())).with_retired(retired.clone());
+        let (_, generation, _) = armed(&feed(&mut first, &mock, NotifUpdate::Added(7)))[0];
+        update(&mut first, NotifMsg::Expired { id: 7, generation });
+        drop(first);
+        // The compositor closed the surface; its successor seeds afresh.
+        let mut second = NotifView::new(Rc::new(mock.clone())).with_retired(retired);
+        let active = mock.get_active().expect("active");
+        feed(&mut second, &mock, NotifUpdate::Snapshot(active));
+        assert!(second.shown().is_empty(), "its popup was already seen");
+        assert_eq!(second.stack.history().len(), 1);
+    }
+
+    #[test]
+    fn a_panicking_icon_read_is_not_counted_as_stuck() {
+        fn boom(_: &std::path::Path) -> Option<DecodedPicture> {
+            panic!("a decoder bug");
+        }
+        let decoder = IconDecoder {
+            in_flight: Arc::default(),
+            read: boom,
+        };
+        for _ in 0..MAX_STUCK_DECODES * 2 {
+            let _ = decoder.decode(
+                &IconSource::Named("/bad.png".into()),
+                Instant::now() + ICON_DEADLINE,
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while decoder.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            decoder.in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn a_seed_of_slow_icons_is_bounded_by_its_budget() {
+        fn slow(_: &std::path::Path) -> Option<DecodedPicture> {
+            std::thread::sleep(ICON_DEADLINE + Duration::from_millis(100));
+            None
+        }
+        let cards: Vec<Notification> = (1u32..=20)
+            .map(|id| {
+                let mut card = mk(&format!("app{id}"), id);
+                card.icon = IconSource::Named(format!("/slow/{id}.png"));
+                card
+            })
+            .collect();
+        let mut resolver = Resolver {
+            cmds: Box::new(Arc::new(MockNotifier::default())),
+            icons: IconDecoder {
+                in_flight: Arc::default(),
+                read: slow,
+            },
+        };
+        let started = Instant::now();
+        let msgs = resolver.seed(cards);
+        assert!(
+            started.elapsed() < SEED_ICON_BUDGET + ICON_DEADLINE,
+            "20 slow icons took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(msgs.last(), Some(NotifMsg::Seed(r)) if r.len() == 20));
     }
 }

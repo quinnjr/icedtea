@@ -10,7 +10,7 @@
 mod support;
 
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// The backdrop's colour: the harness fills every shm buffer with `0x80`.
 const BACKDROP: (u8, u8, u8) = (0x80, 0x80, 0x80);
 
+/// The stack box a frame hook run covered, as `(x, y, w, h)`.
+type Covered = Arc<Mutex<Option<(i32, i32, i32, i32)>>>;
+
 /// One compositor, a backdrop beneath, and the stack on its own thread.
 struct Stack {
     mock: Arc<MockNotifier>,
@@ -48,6 +51,11 @@ struct Stack {
     screencopy: ScreencopyClient,
     backdrop: LayerPanelClient,
     report: std::path::PathBuf,
+    /// The stack box the frame hook last ran on (surface coordinates,
+    /// rounded as the report's are): the input region covers that box. The
+    /// report is written before the hook in a frame, so a layout can be in
+    /// the report before its region is sent.
+    region_for: Covered,
     output: (u32, u32),
     _dir: TempDir,
     _thread: JoinHandle<()>,
@@ -68,6 +76,8 @@ impl Stack {
         let (handshake_tx, handshake_rx) = mpsc::channel::<InboxSender<NotifMsg>>();
         let thread_mock = mock.clone();
         let thread_report = report.clone();
+        let region_for = Covered::default();
+        let thread_region_for = region_for.clone();
         let thread = std::thread::spawn(move || {
             let window = match icedtea_ui::window::Window::open_at_path(
                 &socket_path,
@@ -86,7 +96,21 @@ impl Stack {
             // clock between showing it and clicking it (the unit tests
             // cover the timers).
             let model = NotifView::new(Rc::new(thread_mock)).with_timeouts(|_| None);
+            // The stack's own frame hook, recording which layout each run
+            // covered.
+            let mut hook = notif_view::frame_hook();
             let _ = notif_view::build_app(model, inbox)
+                .on_frame(move |w| {
+                    hook(w);
+                    let covered = w.allocation("notifications").map(|a| {
+                        let b = a.border_box;
+                        let n = |v: f32| v.round() as i32;
+                        (n(b.x), n(b.y), n(b.width), n(b.height))
+                    });
+                    if let Ok(mut slot) = thread_region_for.lock() {
+                        *slot = covered;
+                    }
+                })
                 .with_probe_report(thread_report)
                 .run(window);
         });
@@ -104,6 +128,7 @@ impl Stack {
             screencopy: ScreencopyClient::spawn(&socket),
             backdrop,
             report,
+            region_for,
             output: (ow as u32, oh as u32),
             _dir: dir,
             _thread: thread,
@@ -171,6 +196,20 @@ impl Stack {
         self.wait(|s| s.alloc(id), &format!("an allocation for {id}"))
     }
 
+    /// Wait until the input region covers the stack as last reported.
+    fn wait_for_region(&self) {
+        let (ox, oy) = self.origin();
+        self.wait(
+            |s| {
+                let (x, y, w, h) = s.alloc("notifications")?;
+                let reported = Some((x - ox, y - oy, w, h));
+                let covered = *s.region_for.lock().ok()?;
+                (covered == reported).then_some(())
+            },
+            "the input region following the reported stack",
+        );
+    }
+
     fn wait<T>(&self, probe: impl Fn(&Stack) -> Option<T>, what: &str) -> T {
         let deadline = Instant::now() + timeout();
         while Instant::now() < deadline {
@@ -189,6 +228,7 @@ impl Stack {
     /// Left-click at `(x, y)`, with the settle `support::Panel::click_button`
     /// documents (pointer focus follows motion asynchronously).
     fn click(&mut self, x: i32, y: i32) {
+        self.wait_for_region();
         self.pointer
             .motion_absolute(f64::from(x), f64::from(y), self.output.0, self.output.1);
         self.pointer.frame();
@@ -197,6 +237,15 @@ impl Stack {
             std::thread::sleep(Duration::from_millis(25));
             self.pointer.pump();
         }
+        // Again, in place: the compositor picks the surface under the
+        // pointer on motion, and it may have read the first motion before
+        // the stack's latest input region (they come over different
+        // connections). This one lands after it.
+        self.pointer
+            .motion_absolute(f64::from(x), f64::from(y), self.output.0, self.output.1);
+        self.pointer.frame();
+        self.pointer.pump();
+        std::thread::sleep(Duration::from_millis(50));
         for pressed in [true, false] {
             self.pointer
                 .button(icedtea_ui::window::pointer::BTN_LEFT, pressed);
