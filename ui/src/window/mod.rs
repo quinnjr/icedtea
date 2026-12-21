@@ -3898,6 +3898,87 @@ mod tests {
         );
     }
 
+    /// A window on a compositor of its own, configured, with nothing painted.
+    fn live_window() -> (icedtea_harness::Compositor, super::Window) {
+        let compositor = icedtea_harness::Compositor::spawn();
+        let spec = super::SurfaceSpec {
+            role: super::Role::Toplevel,
+            size: (64, 48),
+            title: "wakeups".to_owned(),
+            app_id: "org.icedtea.Wakeups".to_owned(),
+        };
+        let window = super::Window::open_at_path(
+            compositor.socket_path(),
+            spec,
+            crate::css::cascade::CompiledSheet::compile(""),
+            crate::text::FontDatabase::probe_only(),
+        )
+        .expect("the window opens");
+        (compositor, window)
+    }
+
+    /// Pump until the window says a repaint is due, which it has to within a
+    /// wait that nothing else would end.
+    fn wait_for_repaint_due(window: &mut super::Window, why: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !window.repaint_due() {
+            assert!(std::time::Instant::now() < deadline, "no wakeup for {why}");
+            window
+                .pump(Some(Duration::from_millis(500)))
+                .expect("the compositor is there");
+        }
+        window.pump(Some(Duration::ZERO)).expect("pump");
+        assert!(!window.repaint_due(), "it is said once, not for good");
+    }
+
+    // Nobody repaints for the frame callback alone, so a paint that found
+    // every buffer held is only made up for if the release says so.
+    // Mutation check: drop either half -- `starved` set by the paint, or read
+    // by the release -- and this times out.
+    #[test]
+    fn a_buffer_coming_back_wakes_the_window_that_had_none_to_paint_into() {
+        let (_compositor, mut window) = live_window();
+        // Without a pump in between no release is heard of.
+        let mut painted = 0;
+        while window.paint_with(|_| {}).expect("paint") {
+            painted += 1;
+            assert!(painted <= crate::shm::POOL_MAX_BUFFERS, "never held");
+        }
+        wait_for_repaint_due(&mut window, "a released buffer");
+        assert!(
+            window.paint_with(|_| {}).expect("paint"),
+            "and there is one"
+        );
+    }
+
+    // A popup cannot be painted before its first configure, and no event says
+    // that it has come.
+    // Mutation check: leave `repaint_due` alone in the `xdg_surface` dispatch.
+    #[test]
+    fn a_popup_being_configured_wakes_its_window() {
+        let (_compositor, mut window) = live_window();
+        assert!(window.paint_with(|_| {}).expect("paint"), "it is mapped");
+        // Its own callback and releases are out of the way.
+        while !window
+            .pump(Some(Duration::from_millis(500)))
+            .expect("pump")
+            .is_empty()
+        {}
+        let anchor = crate::layout::Rect::new(0.0, 0.0, 10.0, 10.0);
+        let key = window
+            .open_popup(
+                super::popup::PopupAnchorPoint::Rect(anchor),
+                super::popup::Positioner::menu(anchor, (20, 20)),
+            )
+            .expect("the popup opens");
+        assert!(
+            !window.paint_popup_with(key, |_| {}).expect("paint"),
+            "nothing to paint into yet"
+        );
+        wait_for_repaint_due(&mut window, "a popup's configure");
+        assert!(window.paint_popup_with(key, |_| {}).expect("paint"));
+    }
+
     /// A connection to a socket nobody ever writes to.
     fn silent_connection() -> (
         wayland_client::Connection,
