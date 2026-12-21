@@ -1217,6 +1217,20 @@ pub fn allocation_of(
         .and_then(|node| layout.allocation(&node))
 }
 
+/// Every node in `root` that has an id and an allocation, in tree order.
+#[must_use]
+pub fn allocations_of(
+    root: &Node,
+    layout: &crate::layout::LayoutTree,
+) -> Vec<(String, crate::layout::Allocation)> {
+    root.descendants()
+        .filter_map(|node| {
+            let id = node.id()?.as_str().to_owned();
+            Some((id, layout.allocation(&node)?))
+        })
+        .collect()
+}
+
 /// One window: a surface, its retained tree, and the pump that drives them.
 pub struct Window {
     conn: Connection,
@@ -1569,6 +1583,14 @@ impl Window {
     #[must_use]
     pub fn allocation(&self, id: &str) -> Option<crate::layout::Allocation> {
         allocation_of(&self.root, &self.layout, id)
+    }
+
+    /// Every node with an id and its allocation, in tree order: for a caller
+    /// that finds its nodes by an id pattern rather than one id (each card
+    /// of a list, say).
+    #[must_use]
+    pub fn allocations(&self) -> Vec<(String, crate::layout::Allocation)> {
+        allocations_of(&self.root, &self.layout)
     }
 
     /// Hand this window's layout tree to its caller, leaving an empty one

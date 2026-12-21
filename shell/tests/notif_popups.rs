@@ -25,6 +25,11 @@ use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{Inbox, InboxSender};
 use support::TempDir;
 
+/// Whether the compositor insets a layer surface by its requested margin
+/// (see [`Stack::origin`]). When it starts to, flip this: the gap and
+/// pass-through clicks aim by it.
+const COMPOSITOR_APPLIES_LAYER_MARGINS: bool = false;
+
 fn timeout() -> Duration {
     let secs = std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
         .ok()
@@ -38,8 +43,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// The backdrop's colour: the harness fills every shm buffer with `0x80`.
 const BACKDROP: (u8, u8, u8) = (0x80, 0x80, 0x80);
 
-/// The stack box a frame hook run covered, as `(x, y, w, h)`.
-type Covered = Arc<Mutex<Option<(i32, i32, i32, i32)>>>;
+/// A box as the report gives it: `(x, y, w, h)`, rounded.
+type Px = (i32, i32, i32, i32);
+
+/// The card boxes a frame hook run covered (`None`: no stack laid out).
+type Covered = Arc<Mutex<Option<Vec<Px>>>>;
 
 /// One compositor, a backdrop beneath, and the stack on its own thread.
 struct Stack {
@@ -51,8 +59,8 @@ struct Stack {
     screencopy: ScreencopyClient,
     backdrop: LayerPanelClient,
     report: std::path::PathBuf,
-    /// The stack box the frame hook last ran on (surface coordinates,
-    /// rounded as the report's are): the input region covers that box. The
+    /// The card boxes the frame hook last ran on (surface coordinates,
+    /// rounded as the report's are): the input region covers those. The
     /// report is written before the hook in a frame, so a layout can be in
     /// the report before its region is sent.
     region_for: Covered,
@@ -102,10 +110,12 @@ impl Stack {
             let _ = notif_view::build_app(model, inbox)
                 .on_frame(move |w| {
                     hook(w);
-                    let covered = w.allocation("notifications").map(|a| {
-                        let b = a.border_box;
-                        let n = |v: f32| v.round() as i32;
-                        (n(b.x), n(b.y), n(b.width), n(b.height))
+                    let n = |v: f32| v.round() as i32;
+                    let covered = w.allocation("notifications").map(|_| {
+                        notif_view::card_boxes(w)
+                            .iter()
+                            .map(|b| (n(b.x), n(b.y), n(b.width), n(b.height)))
+                            .collect::<Vec<Px>>()
                     });
                     if let Ok(mut slot) = thread_region_for.lock() {
                         *slot = covered;
@@ -121,7 +131,7 @@ impl Stack {
         bridge
             .attach(tx)
             .expect("the bridge takes the stack's inbox");
-        let stack = Stack {
+        let mut stack = Stack {
             mock,
             bridge,
             pointer: VirtualPointerClient::spawn(&socket),
@@ -135,15 +145,45 @@ impl Stack {
             _compositor: compositor,
         };
         stack.wait_for_alloc("notifications");
+        stack.warm_pointer();
         stack
     }
 
-    /// The surface's top-left corner in output coordinates: top-right
-    /// anchored, inset by the margin on both edges.
+    /// Move the pointer over the backdrop, far from the stack, until the
+    /// backdrop sees it: a virtual pointer's first motions can reach the
+    /// compositor before its device joins the seat, and are then dropped,
+    /// which would cost a test its first click.
+    fn warm_pointer(&mut self) {
+        let corner = (20.0, f64::from(self.output.1) - 20.0);
+        let deadline = Instant::now() + timeout();
+        while Instant::now() < deadline {
+            self.pointer
+                .motion_absolute(corner.0, corner.1, self.output.0, self.output.1);
+            self.pointer.frame();
+            self.pointer.pump();
+            std::thread::sleep(POLL);
+            self.backdrop.pump();
+            if self.backdrop.pointer_enters() > 0 || !self.backdrop.pointer_motions().is_empty() {
+                return;
+            }
+        }
+        panic!("the backdrop never saw the virtual pointer");
+    }
+
+    /// The surface's top-left corner in output coordinates, where the
+    /// compositor puts it: flush top-right. The stack asks for an
+    /// `EDGE_MARGIN` inset, but the compositor applies no layer-shell margin
+    /// yet (`LayerEntry::margin` in `compositor/src/state.rs`: the `wlr`
+    /// crate has no accessor to read one), so the inset is not on screen.
     fn origin(&self) -> (i32, i32) {
+        let margin = if COMPOSITOR_APPLIES_LAYER_MARGINS {
+            EDGE_MARGIN
+        } else {
+            0
+        };
         (
-            self.output.0 as i32 - EDGE_MARGIN - SURFACE_SIZE.0 as i32,
-            EDGE_MARGIN,
+            self.output.0 as i32 - margin - SURFACE_SIZE.0 as i32,
+            margin,
         )
     }
 
@@ -196,17 +236,22 @@ impl Stack {
         self.wait(|s| s.alloc(id), &format!("an allocation for {id}"))
     }
 
-    /// Wait until the input region covers the stack as last reported.
+    /// Wait until the input region covers the cards as last reported.
     fn wait_for_region(&self) {
         let (ox, oy) = self.origin();
         self.wait(
             |s| {
-                let (x, y, w, h) = s.alloc("notifications")?;
-                let reported = Some((x - ox, y - oy, w, h));
-                let covered = *s.region_for.lock().ok()?;
+                s.alloc("notifications")?;
+                let reported: Vec<Px> = s
+                    .allocations()
+                    .into_iter()
+                    .filter(|(id, _)| notif_view::is_card_id(id))
+                    .map(|(_, (x, y, w, h))| (x - ox, y - oy, w, h))
+                    .collect();
+                let covered = s.region_for.lock().ok()?.clone()?;
                 (covered == reported).then_some(())
             },
-            "the input region following the reported stack",
+            "the input region following the reported cards",
         );
     }
 
@@ -502,6 +547,31 @@ fn clicks_pass_through_everywhere_but_the_cards() {
             .backdrop
             .wait_until(|b| b.pointer_buttons().len() >= before + 2),
         "a click below the card never reached the surface beneath"
+    );
+
+    // Two cards: the gap between them (the upper one's margin) is a hole too.
+    stack.show(vec![
+        mk_test_notification("Mail", 8),
+        mk_test_notification("Chat", 9),
+    ]);
+    let upper = stack.wait_for_alloc("notif_9");
+    let lower = stack.wait_for_alloc("notif_8");
+    let (top, bottom) = if upper.1 < lower.1 {
+        (upper, lower)
+    } else {
+        (lower, upper)
+    };
+    let gap = (top.1 + top.3, bottom.1);
+    assert!(gap.1 - gap.0 >= 4, "the cards must have a gap, got {gap:?}");
+    let before = stack.backdrop_buttons();
+    stack.click(top.0 + top.2 / 2, (gap.0 + gap.1) / 2);
+    assert!(
+        stack
+            .backdrop
+            .wait_until(|b| b.pointer_buttons().len() >= before + 2),
+        "a click between two cards never reached the surface beneath: cards {top:?} {bottom:?}, covered {:?}, origin {:?}",
+        stack.region_for.lock().unwrap(),
+        stack.origin()
     );
 }
 

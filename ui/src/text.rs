@@ -1200,9 +1200,10 @@ impl TextLayout {
             let para_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
             ranges.truncate(max - 1);
             ranges.push(start..para_end);
-            if last_ellipsize == Ellipsize::None {
-                last_ellipsize = Ellipsize::End;
-            }
+            // The dropped text comes after this line, so its ellipsis goes
+            // at its end whatever the label's own mode: eliding its start or
+            // middle would hide shown text and mark nothing that was cut.
+            last_ellipsize = Ellipsize::End;
         }
 
         let count = ranges.len();
@@ -3367,6 +3368,19 @@ mod tests {
         assert_eq!(paragraphs.line_count(), 4);
         assert_eq!(paragraphs.display_line(3), "four\u{2026}");
         assert_eq!(paragraphs.display_line(2), "three");
+
+        // A start-ellipsizing label still marks the cut at the end of its
+        // last line, and keeps that line's start.
+        let start_mode = super::TextLayout::build_limited(
+            "one\ntwo\nthree",
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::Start,
+            Some(2),
+        );
+        assert_eq!(start_mode.display_line(1), "two\u{2026}");
     }
 
     #[test]

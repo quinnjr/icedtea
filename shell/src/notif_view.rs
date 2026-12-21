@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{IconSource, Notification, Urgency};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::Ellipsize;
-use icedtea_ui::view::builders::{LabelExt as _, box_, button, button_from, image_named, label};
+use icedtea_ui::view::builders::{
+    BoxExt as _, LabelExt as _, box_, button, button_from, image_named, label,
+};
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::widgets::picture::{DecodedPicture, MAX_DECODED_SIDE, picture_sized};
@@ -45,6 +47,9 @@ pub const MAX_SHOWN: usize = 4;
 /// Most action buttons a card shows (GNOME shows three): the app picks how
 /// many it sends, and the row has one card's width for all of them.
 pub const MAX_ACTIONS: usize = 3;
+
+/// The gap between two cards, in px.
+pub const CARD_GAP: i32 = 8;
 
 /// The action key the notification spec reserves for "the notification
 /// itself was clicked": invoked by a click on the card's body, never shown as
@@ -266,11 +271,13 @@ impl NotifView {
             .iter()
             .map(|n| (n.id, n.created_at_ms))
             .collect();
-        // A card that is still the same notification keeps its clock and
-        // hover; one that changed (or a reused id) starts afresh.
+        // A card that is still the same notification keeps its clock; one
+        // that changed (or a reused id) starts afresh. Hover stays with any
+        // id still shown: it is about the node under the pointer, and no
+        // fresh pointer-enter arrives while the pointer rests where it is.
         let same = |id: &u32| before.get(id).is_some_and(|c| created.get(id) == Some(c));
         self.timers.retain(|id, _| same(id));
-        self.hovered.retain(|id| same(id));
+        self.hovered.retain(|id| created.contains_key(id));
         self.retired_mut(|retired| retired.retain(|id, at| created.get(id) == Some(at)));
         self.stack
             .apply_snapshot(ready.iter().map(|r| r.card.clone()).collect());
@@ -298,6 +305,19 @@ impl NotifView {
     }
 }
 
+/// Whether two cards under one id show the same thing: everything but the
+/// daemon's own bookkeeping (when it was created or expires, whether DND
+/// hides it).
+fn same_content(a: &Notification, b: &Notification) -> bool {
+    let shown = |n: &Notification| Notification {
+        created_at_ms: 0,
+        expire_at_ms: None,
+        suppressed: false,
+        ..n.clone()
+    };
+    shown(a) == shown(b)
+}
+
 pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
     match msg {
         NotifMsg::Seed(ready) => {
@@ -306,11 +326,26 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
         }
         NotifMsg::Arrived(ready) => {
             let id = ready.card.id;
-            // New, or replaced in place: a fresh clock, its new image, and
-            // it pops up again even if its earlier popup had timed out.
+            // New, or replaced in place: a fresh clock, its new image, and a
+            // changed card pops up again even if its earlier popup had timed
+            // out. An unchanged one (the daemon re-announces every card DND
+            // hid, with a fresh `created_at_ms`, when DND lifts) was already
+            // seen: it stays retired, under its new timestamp.
             m.timers.remove(&id);
+            let unchanged = m
+                .stack
+                .history()
+                .iter()
+                .find(|n| n.id == id)
+                .is_some_and(|old| same_content(old, &ready.card));
+            let mut still_retired = false;
             m.retired_mut(|retired| {
-                retired.remove(&id);
+                if unchanged && retired.contains_key(&id) {
+                    retired.insert(id, ready.card.created_at_ms);
+                    still_retired = true;
+                } else {
+                    retired.remove(&id);
+                }
             });
             match &ready.image {
                 Some(image) => {
@@ -321,6 +356,9 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                 }
             }
             m.stack.apply_added(ready.card.clone());
+            if still_retired {
+                m.stack.retire_popup(id);
+            }
             m.sync()
         }
         NotifMsg::Closed(id) => {
@@ -415,6 +453,10 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
     )
     .id("notifications")
     .class("notifications")
+    // The gap between cards is the box's spacing (the toolkit does not take
+    // a box child's CSS margin); the input region leaves it out, so a click
+    // there reaches whatever is beneath.
+    .spacing(i64::from(CARD_GAP))
     .halign(Align::Fill);
     // A box centres its children on its main axis (GTK's rule), so the stack
     // alone would float mid-surface. The filler below takes the rest of the
@@ -666,11 +708,12 @@ fn glyph(n: &Notification) -> View<NotifMsg> {
         .class("icon")
 }
 
-/// A one-line string from another process, bounded and without control
-/// characters (newlines included: a summary is one line).
+/// A one-line string from another process, bounded, each control character
+/// (newlines included: a summary is one line) a space, so the words either
+/// side of it stay apart.
 fn clamp_line(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .map(|c| if c.is_control() { ' ' } else { c })
         .take(MAX_LINE_CHARS)
         .collect()
 }
@@ -679,7 +722,12 @@ fn clamp_line(s: &str) -> String {
 /// is markup, so a cut never lands inside a tag or an entity: a `<` or `&`
 /// left unclosed by the cut is dropped with everything after it.
 fn clamp_body(s: &str) -> String {
-    let filtered = s.chars().filter(|c| *c == '\n' || !c.is_control());
+    // Line breaks stay (a CRLF one too); any other control character, a tab
+    // say, is a space.
+    let unix = s.replace("\r\n", "\n");
+    let filtered = unix
+        .chars()
+        .map(|c| if c != '\n' && c.is_control() { ' ' } else { c });
     let mut out: String = filtered.clone().take(MAX_BODY_CHARS).collect();
     if filtered.count() > MAX_BODY_CHARS
         && let Some(cut) = cut_markup(&out)
@@ -689,25 +737,61 @@ fn clamp_body(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Where a cut through `body` left markup half-written: a tag opened in its
-/// tail and never closed (`<a href="x`), or an entity cut mid-name (`&am`).
-/// Only those are dropped; a bare `<` or `&` in plain text (`a < b`, `Q&A`)
-/// is text, and the cut never reaches back past it.
+/// Where a cut through `body` left markup half-written: a markup tag opened
+/// in its tail and never closed (`<sp`, `</b`, `<span foreground="re`), or
+/// an entity cut mid-name (`&am`, `&#12`). Only those are dropped; a `<` or
+/// `&` that only looks like one in plain text (`a < b`, `if a <b then`,
+/// `Q&A`) is text, and the cut never reaches back past it.
 fn cut_markup(body: &str) -> Option<usize> {
-    let tag = body.rfind('<').filter(|&i| {
-        let tail = &body[i + 1..];
-        !tail.contains('>')
-            && tail.len() <= MAX_TAG_LEN
-            && tail
-                .chars()
-                .next()
-                .is_none_or(|c| c == '/' || c.is_ascii_alphabetic())
-    });
-    let entity = body.rfind('&').filter(|&i| {
-        let tail = &body[i + 1..];
-        tail.len() <= MAX_ENTITY_LEN && tail.chars().all(|c| c == '#' || c.is_ascii_alphanumeric())
-    });
+    let tag = body
+        .rfind('<')
+        .filter(|&i| !body[i..].contains('>') && tag_in_progress(&body[i + 1..]));
+    let entity = body
+        .rfind('&')
+        .filter(|&i| entity_in_progress(&body[i + 1..]));
     tag.into_iter().chain(entity).min()
+}
+
+/// The tags Pango markup takes.
+const MARKUP_TAGS: [&str; 11] = [
+    "b", "i", "s", "u", "big", "small", "sub", "sup", "tt", "span", "a",
+];
+
+/// The entities Pango markup names.
+const MARKUP_ENTITIES: [&str; 5] = ["amp", "lt", "gt", "quot", "apos"];
+
+/// Whether `tail` (what follows a `<` up to the cut) is a markup tag cut
+/// short: its name, or part of it, alone; or a whole name, a space, and
+/// attributes under way (an `=` among them).
+fn tag_in_progress(tail: &str) -> bool {
+    if tail.len() > MAX_TAG_LEN {
+        return false;
+    }
+    let tail = tail.strip_prefix('/').unwrap_or(tail);
+    if tail.is_empty() || MARKUP_TAGS.iter().any(|tag| tag.starts_with(tail)) {
+        return true;
+    }
+    tail.split_once(' ')
+        .is_some_and(|(name, attrs)| MARKUP_TAGS.contains(&name) && attrs.contains('='))
+}
+
+/// Whether `tail` (what follows a `&` up to the cut) is an entity cut short:
+/// part of a named one, or a numeric one (`#`, `#x`, digits).
+fn entity_in_progress(tail: &str) -> bool {
+    if tail.len() > MAX_ENTITY_LEN {
+        return false;
+    }
+    if let Some(number) = tail.strip_prefix('#') {
+        let digits = number
+            .strip_prefix('x')
+            .or_else(|| number.strip_prefix('X'))
+            .map_or_else(
+                || number.chars().all(|c| c.is_ascii_digit()),
+                |hex| hex.chars().all(|c| c.is_ascii_hexdigit()),
+            );
+        return digits;
+    }
+    MARKUP_ENTITIES.iter().any(|name| name.starts_with(tail))
 }
 
 /// The longest tag [`cut_markup`] treats as cut through (Pango markup's
@@ -718,26 +802,49 @@ const MAX_TAG_LEN: usize = 256;
 /// is the longest the parser takes).
 const MAX_ENTITY_LEN: usize = 9;
 
-/// The surface's input region for a laid-out stack: the stack's own box, or
-/// nothing when it has no cards. `None` while the stack has not been laid
-/// out, which leaves the region as it was.
+/// The surface's input region for a laid-out stack: each card's own box,
+/// so the gaps between cards (their margins) pass clicks through as the
+/// rest of the surface does; nothing when there are no cards. `None` while
+/// the stack has not been laid out, which leaves the region as it was.
 #[must_use]
-pub fn input_region(stack: Option<Rect>) -> Option<Vec<Rect>> {
-    let stack = stack?;
-    if stack.width <= 0.0 || stack.height <= 0.0 {
-        return Some(Vec::new());
-    }
-    Some(vec![stack])
+pub fn input_region(stack: Option<Rect>, cards: &[Rect]) -> Option<Vec<Rect>> {
+    stack?;
+    Some(
+        cards
+            .iter()
+            .copied()
+            .filter(|card| card.width > 0.0 && card.height > 0.0)
+            .collect(),
+    )
 }
 
-/// The once-a-frame hook: keep the input region on the stack, so the
+/// Whether `id` names a card (`notif_7`), not one of its parts
+/// (`notif_body_7`, `notif_close_7`, …).
+#[must_use]
+pub fn is_card_id(id: &str) -> bool {
+    id.strip_prefix("notif_")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The border box of every card the window has laid out, in stack order.
+#[must_use]
+pub fn card_boxes(w: &Window) -> Vec<Rect> {
+    w.allocations()
+        .into_iter()
+        .filter(|(id, _)| is_card_id(id))
+        .map(|(_, alloc)| alloc.border_box)
+        .collect()
+}
+
+/// The once-a-frame hook: keep the input region on the cards, so the
 /// transparent rest of the surface passes clicks through. It only sends a
-/// region when the stack's box changed.
+/// region when a card's box changed.
 pub fn frame_hook() -> impl FnMut(&Window) + 'static {
     // The whole pixels of the last region sent, so a settled stack sends none.
     let mut last: Option<Vec<[i64; 4]>> = None;
     move |w: &Window| {
-        let Some(region) = input_region(w.allocation("notifications").map(|a| a.border_box)) else {
+        let stack = w.allocation("notifications").map(|a| a.border_box);
+        let Some(region) = input_region(stack, &card_boxes(w)) else {
             return;
         };
         #[allow(
@@ -1014,6 +1121,63 @@ impl Drop for InFlight {
     }
 }
 
+/// Start a named thread (the production spawner for [`start`]).
+///
+/// # Errors
+/// When the thread cannot be created (a thread or memory limit).
+pub fn spawn_named(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(body)
+        .map(drop)
+}
+
+/// Start the stack's two threads, the forwarder (worker updates into the
+/// bridge) and the surface (`supervise`), all or nothing: `true` when both
+/// run, and then the caller starts the worker that feeds `updates`.
+///
+/// The forwarder starts first but waits for word that the surface started
+/// too. If that spawn fails it is told to stop, so no thread is left running
+/// half a pipeline: a surface fed by no one would keep a critical card up
+/// forever, a forwarder with no surface would only log a misleading
+/// "channel closed".
+pub fn start(
+    bridge: Bridge,
+    updates: async_channel::Receiver<NotifUpdate>,
+    spawn: &dyn Fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> bool {
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let forward = bridge.clone();
+    let forwarding = spawn(
+        "notif-forward",
+        Box::new(move || {
+            if go_rx.recv() != Ok(true) {
+                return;
+            }
+            while let Ok(update) = updates.recv_blocking() {
+                forward.deliver(update);
+            }
+            tracing::warn!("the notification worker's channel closed; popups have stopped");
+        }),
+    );
+    if let Err(err) = forwarding {
+        tracing::error!(%err, "the notification forwarder could not start; popups disabled");
+        return false;
+    }
+    let surface = spawn("notifications", Box::new(move || supervise(&bridge)));
+    match surface {
+        Ok(()) => {
+            let _ = go_tx.send(true);
+            true
+        }
+        Err(err) => {
+            let _ = go_tx.send(false);
+            tracing::error!(%err, "the notification surface could not start; popups disabled");
+            false
+        }
+    }
+}
+
 /// Keep a stack surface open for the life of the shell (blocking; run it on
 /// its own thread).
 ///
@@ -1190,7 +1354,10 @@ mod tests {
         assert!(mock.closed().is_empty() && mock.dismissed().is_empty());
         assert!(m.stack.visible().is_empty());
         assert_eq!(m.stack.history().len(), 1);
-        // A replace pops it again.
+        // A replace (new content) pops it again.
+        let mut replaced = mk("mail", 7);
+        replaced.body = "an update".into();
+        mock.set_active(vec![replaced]);
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(m.stack.visible().len(), 1);
     }
@@ -1518,20 +1685,33 @@ mod tests {
     fn untrusted_text_is_bounded_and_stripped() {
         let long = "x".repeat(10_000);
         assert_eq!(clamp_line(&long).chars().count(), MAX_LINE_CHARS);
-        assert_eq!(clamp_line("a\nb\u{7}c"), "abc");
+        assert_eq!(clamp_line("a\nb\u{7}c"), "a b c");
         assert_eq!(clamp_body(&long).chars().count(), MAX_BODY_CHARS);
         assert_eq!(clamp_body("  one\ntwo\u{7}  "), "one\ntwo");
     }
 
     #[test]
-    fn the_input_region_covers_the_stack_or_nothing() {
-        assert_eq!(input_region(None), None);
-        assert_eq!(
-            input_region(Some(Rect::new(0.0, 0.0, 380.0, 0.0))),
-            Some(Vec::new())
-        );
-        let stack = Rect::new(0.0, 0.0, 380.0, 120.0);
-        assert_eq!(input_region(Some(stack)), Some(vec![stack]));
+    fn the_input_region_is_the_cards_and_never_their_gaps() {
+        assert_eq!(input_region(None, &[]), None);
+        let stack = Rect::new(0.0, 0.0, 380.0, 216.0);
+        assert_eq!(input_region(Some(stack), &[]), Some(Vec::new()));
+        let cards = [
+            Rect::new(0.0, 0.0, 380.0, 100.0),
+            Rect::new(0.0, 108.0, 380.0, 100.0),
+        ];
+        assert_eq!(input_region(Some(stack), &cards), Some(cards.to_vec()));
+        let empty = [Rect::new(0.0, 0.0, 380.0, 0.0)];
+        assert_eq!(input_region(Some(stack), &empty), Some(Vec::new()));
+        assert!(is_card_id("notif_7") && is_card_id("notif_4294967295"));
+        for part in [
+            "notif_body_7",
+            "notif_close_7",
+            "notif_",
+            "notifications",
+            "notif_7x",
+        ] {
+            assert!(!is_card_id(part), "{part}");
+        }
     }
 
     #[test]
@@ -1596,12 +1776,15 @@ mod tests {
         let (_, generation, _) = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)))[0];
         update(&mut m, NotifMsg::Expired { id: 7, generation });
         assert!(m.shown().is_empty());
+        let mut replaced = mk("mail", 7);
+        replaced.summary = "3 new messages".into();
+        mock.set_active(vec![replaced.clone()]);
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(m.shown().len(), 1);
         update(
             &mut m,
             NotifMsg::Seed(Arc::new(vec![Ready {
-                card: mk("mail", 7),
+                card: replaced,
                 image: None,
             }])),
         );
@@ -1808,5 +1991,121 @@ mod tests {
             started.elapsed()
         );
         assert!(matches!(msgs.last(), Some(NotifMsg::Seed(r)) if r.len() == 20));
+    }
+    #[test]
+    fn an_unchanged_resend_after_dnd_stays_retired() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        let (_, generation, _) = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)))[0];
+        update(&mut m, NotifMsg::Expired { id: 7, generation });
+        feed(&mut m, &mock, NotifUpdate::DndChanged(true));
+        feed(&mut m, &mock, NotifUpdate::Suppressed(7));
+        feed(&mut m, &mock, NotifUpdate::DndChanged(false));
+        // DND lifts: the daemon re-announces the card, timestamp refreshed.
+        let mut again = mk("mail", 7);
+        again.created_at_ms += 5_000;
+        mock.set_active(vec![again.clone()]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        assert!(m.shown().is_empty(), "its popup was already seen");
+        // And a later reseed keeps it retired under the new timestamp.
+        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![again.clone()]));
+        assert!(m.shown().is_empty());
+        // A real replacement (new content) does pop up.
+        let mut replaced = again;
+        replaced.body = "new text".into();
+        mock.set_active(vec![replaced]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        assert_eq!(m.shown().len(), 1);
+    }
+
+    #[test]
+    fn control_characters_keep_words_apart() {
+        assert_eq!(
+            clamp_line("Build failed\nproject-x"),
+            "Build failed project-x"
+        );
+        assert_eq!(clamp_line("a\tb"), "a b");
+        assert_eq!(clamp_body("Name:\tValue"), "Name: Value");
+        assert_eq!(clamp_body("one\r\ntwo\rthree"), "one\ntwo three");
+    }
+
+    #[test]
+    fn a_reseed_keeps_the_hover_of_a_replaced_card() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7)]);
+        feed(&mut m, &mock, NotifUpdate::Added(7));
+        update(
+            &mut m,
+            NotifMsg::Hover {
+                id: 7,
+                hovered: true,
+            },
+        );
+        // Replaced in the meantime: a new timestamp, the pointer still on it.
+        let mut replaced = mk("mail", 7);
+        replaced.created_at_ms += 1;
+        let cmd = feed(&mut m, &mock, NotifUpdate::Snapshot(vec![replaced]));
+        assert!(
+            armed(&cmd).is_empty(),
+            "a card under the pointer is never timed"
+        );
+        assert!(m.hovered.contains(&7));
+    }
+
+    #[test]
+    fn only_markup_in_progress_is_cut() {
+        // Text that only looks like markup, ending the clamped body.
+        for tail in ["if a <b then", "x <y", "Q&A", "&nbsp", "a & b", "<z"] {
+            let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
+            let body = format!("{pad}{tail} and more text past the cut");
+            assert_eq!(clamp_body(&body), format!("{pad}{tail}").trim(), "{tail:?}");
+        }
+        // Markup cut short.
+        for tail in [
+            "<sp",
+            "</b",
+            "<",
+            "<span foreground=\"re",
+            "&am",
+            "&#12",
+            "&#x1F",
+        ] {
+            let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
+            let body = format!("{pad}{tail}>more</span>; and past the cut");
+            assert_eq!(clamp_body(&body), pad, "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_surface_spawn_leaves_no_forwarder_running() {
+        let bridge = Bridge::new(Box::new(Arc::new(MockNotifier::default())));
+        let (tx, rx) = async_channel::unbounded::<NotifUpdate>();
+        let refuse_the_surface = |name: &'static str, body: Box<dyn FnOnce() + Send>| {
+            if name == "notifications" {
+                return Err(std::io::Error::other("EAGAIN"));
+            }
+            spawn_named(name, body)
+        };
+        assert!(!start(bridge, rx, &refuse_the_surface));
+        // The forwarder was told to stop: it dropped the receiver.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tx.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tx.is_closed(),
+            "the forwarder must not outlive a failed start"
+        );
+    }
+
+    #[test]
+    fn a_failed_forwarder_spawn_starts_nothing_else() {
+        let bridge = Bridge::new(Box::new(Arc::new(MockNotifier::default())));
+        let (_tx, rx) = async_channel::unbounded::<NotifUpdate>();
+        let started = std::cell::RefCell::new(Vec::new());
+        let refuse_all = |name: &'static str, _: Box<dyn FnOnce() + Send>| {
+            started.borrow_mut().push(name);
+            Err(std::io::Error::other("EAGAIN"))
+        };
+        assert!(!start(bridge, rx, &refuse_all));
+        assert_eq!(*started.borrow(), vec!["notif-forward"]);
     }
 }

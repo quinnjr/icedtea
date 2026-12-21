@@ -475,7 +475,33 @@ type Command = Box<dyn FnOnce(&zbus::blocking::Connection) + Send>;
 /// count of those not yet done (so a read can wait for them first).
 struct CommandQueue {
     tx: std::sync::mpsc::Sender<Command>,
-    pending: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    pending: Pending,
+}
+
+/// How many queued commands have not finished, and a signal when one does.
+type Pending = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+/// Run one queued command: whatever happens in it, a panic included, it is
+/// counted done and the thread lives on to run the next one (a panicking
+/// command must not leave every later read waiting out its timeout, nor end
+/// every later command).
+fn run_command<C: ?Sized>(pending: &Pending, command: impl FnOnce(&C), conn: &C) {
+    /// Counts the command done when dropped, unwinding or not.
+    struct Done<'a>(&'a Pending);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            let (count, changed) = &**self.0;
+            if let Ok(mut count) = count.lock() {
+                *count = count.saturating_sub(1);
+            }
+            changed.notify_all();
+        }
+    }
+    let _done = Done(pending);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(conn)));
+    if ran.is_err() {
+        tracing::error!("a notification command panicked; the queue carries on");
+    }
 }
 
 /// How long a read waits for the commands queued before it. A daemon that
@@ -486,19 +512,14 @@ const COMMAND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 impl CommandQueue {
     fn spawn(conn: zbus::blocking::Connection) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
-        let pending: Arc<(Mutex<usize>, std::sync::Condvar)> = Arc::default();
+        let pending: Pending = Arc::default();
         let done = Arc::clone(&pending);
         let spawned = std::thread::Builder::new()
             .name("notif-commands".into())
             .spawn(move || {
                 // Ends when the proxy (the only sender) is dropped.
                 while let Ok(command) = rx.recv() {
-                    command(&conn);
-                    let (count, changed) = &*done;
-                    if let Ok(mut count) = count.lock() {
-                        *count = count.saturating_sub(1);
-                    }
-                    changed.notify_all();
+                    run_command(&done, command, &conn);
                 }
             });
         match spawned {
@@ -526,10 +547,15 @@ impl CommandQueue {
 
     /// Wait until every command queued so far has run.
     fn drain(&self) {
-        let (count, changed) = &*self.pending;
-        if let Ok(count) = count.lock() {
-            let _ = changed.wait_timeout_while(count, COMMAND_DRAIN_TIMEOUT, |n| *n > 0);
-        }
+        drain(&self.pending, COMMAND_DRAIN_TIMEOUT);
+    }
+}
+
+/// Wait, at most `limit`, until no command is pending.
+fn drain(pending: &Pending, limit: std::time::Duration) {
+    let (count, changed) = &**pending;
+    if let Ok(count) = count.lock() {
+        let _ = changed.wait_timeout_while(count, limit, |n| *n > 0);
     }
 }
 
@@ -1441,5 +1467,34 @@ mod tests {
         assert_eq!(mock.closed(), vec![7]);
         assert_eq!(mock.get_dnd(), Some(true));
         assert_eq!(mock.dnd_sets(), vec![true]);
+    }
+
+    #[test]
+    fn a_panicking_command_is_counted_done_and_the_queue_lives_on() {
+        let pending: Pending = Arc::default();
+        *pending.0.lock().expect("count") = 2;
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce(&()) + Send>>();
+        let worker = Arc::clone(&pending);
+        let thread = std::thread::spawn(move || {
+            while let Ok(command) = rx.recv() {
+                run_command(&worker, command, &());
+            }
+        });
+        let ran = Arc::new(Mutex::new(false));
+        let later = Arc::clone(&ran);
+        tx.send(Box::new(|_: &()| panic!("a zbus bug")))
+            .expect("queued");
+        tx.send(Box::new(move |_: &()| *later.lock().expect("flag") = true))
+            .expect("queued");
+        let started = std::time::Instant::now();
+        drain(&pending, std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(*pending.0.lock().expect("count"), 0);
+        assert!(
+            *ran.lock().expect("flag"),
+            "the command after the panic ran"
+        );
+        drop(tx);
+        thread.join().expect("the queue thread survived the panic");
     }
 }

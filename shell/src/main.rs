@@ -183,23 +183,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(proxy) => {
             let bridge = notif_view::Bridge::new(Box::new(proxy));
             let (notif_tx, notif_rx) = async_channel::unbounded::<NotifUpdate>();
-            let forward = bridge.clone();
-            let forwarding = std::thread::Builder::new()
-                .name("notif-forward".into())
-                .spawn(move || {
-                    while let Ok(update) = notif_rx.recv_blocking() {
-                        forward.deliver(update);
-                    }
-                    tracing::warn!("the notification worker's channel closed; popups have stopped");
-                });
-            let surface = std::thread::Builder::new()
-                .name("notifications".into())
-                .spawn(move || notif_view::supervise(&bridge));
-            match forwarding.and(surface) {
-                Ok(_) => notif_client::spawn(notif_tx),
-                Err(err) => {
-                    tracing::error!(%err, "the notification threads could not start; popups disabled");
-                }
+            if notif_view::start(bridge, notif_rx, &notif_view::spawn_named) {
+                notif_client::spawn(notif_tx);
             }
         }
         Err(err) => {
