@@ -70,6 +70,7 @@ fn the_target_pulls_in_every_component() {
         "the session target must hard-require the compositor"
     );
     for unit in [
+        "icedtea-registryd.service",
         "icedtea-wayland-env.service",
         "icedtea-notifications.service",
         "icedtea-clipboard.service",
@@ -79,6 +80,36 @@ fn the_target_pulls_in_every_component() {
         assert!(
             target.contains(&format!("Wants={unit}")),
             "the session target must want {unit}"
+        );
+    }
+}
+
+#[test]
+fn the_registry_is_served_before_anything_opens_it() {
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-registryd.service"))
+        .expect("registryd unit");
+    // Whoever finds no daemon opens the store itself and locks out the rest:
+    // the compositor did, and the shell lost every pin. `Before=` alone only
+    // orders the forks; the bus name is what a client looks for.
+    assert!(unit.contains("Type=dbus"), "readiness must be the bus name");
+    assert!(
+        unit.contains(&format!("BusName={}", icedtea_registry::REGISTRY_BUS_NAME)),
+        "the unit must wait for the registry's real bus name"
+    );
+    let before = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Before="))
+        .expect("an ordering");
+    for file in unit_files() {
+        let name = file.file_name().expect("a name").to_string_lossy();
+        let is_client = name.ends_with(".service")
+            && !matches!(
+                &*name,
+                "icedtea-registryd.service" | "icedtea-wayland-env.service"
+            );
+        assert!(
+            !is_client || before.split_whitespace().any(|unit| unit == name),
+            "{name} may start before the registry daemon"
         );
     }
 }

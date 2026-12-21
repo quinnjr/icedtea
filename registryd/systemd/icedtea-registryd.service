@@ -11,7 +11,9 @@ After=graphical-session.target
 Before=icedtea-shell.service icedtea-session.service icedtea-notifications.service icedtea-clipboard.service
 
 [Service]
-Type=simple
+# Started means that the name is owned: what `Before=` holds back must find it.
+Type=dbus
+BusName=org.icedtea.Registry
 ExecStart=%h/.cargo/bin/icedtea-registryd
 # on-failure (not always): a bus-name conflict with an already-running broker
 # makes the daemon exit *cleanly* (code 0) rather than crash, so on-failure
@@ -20,8 +22,8 @@ ExecStart=%h/.cargo/bin/icedtea-registryd
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=read-only
+# Not `strict`, nor `ProtectHome=`: the store is in the user's ~/.config.
+ProtectSystem=full
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX
 

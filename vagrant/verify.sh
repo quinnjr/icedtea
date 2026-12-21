@@ -198,6 +198,12 @@ until [ "$(active icedtea-session.target)" = "active" ] \
   }
   sleep 1
 done
+# The desktop comes up without the registry too, on default settings and
+# forgetting every change, so nothing below would notice.
+[ "$(active icedtea-registryd.service)" = "active" ] || {
+  ssh_user 'journalctl --user -u icedtea-registryd -n 20 --no-pager' || true
+  fail "the registry daemon is not running: settings and pins are not kept"
+}
 
 # 4. Capture and assert the desktop is there.
 screenshot "$OUT/desktop.png"
