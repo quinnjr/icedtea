@@ -12,6 +12,8 @@
 //! 3. `app_id` itself, when the theme has an icon by that name (`foot`);
 //! 4. [`GENERIC_APP_ICON`].
 //!
+//! An `Icon=` the theme lacks (or a file that is gone) counts as no match.
+//!
 //! Only the keys this needs are read (`Icon`, `StartupWMClass`, `Hidden`),
 //! and every read is bounded: a hostile or huge file in a data dir costs a
 //! skipped entry, never memory.
@@ -239,17 +241,13 @@ impl AppIcons {
             .to_ascii_lowercase();
         if !key.is_empty() {
             let named = self.by_id.get(&key).or_else(|| self.by_wm_class.get(&key));
-            if let Some(icon) = named {
-                return to_icon(icon);
+            // An `Icon=` nothing can draw is no better than none: go on, or
+            // the window shows the theme's "missing image".
+            if let Some(icon) = named.and_then(|icon| to_icon(icon, theme)) {
+                return icon;
             }
             let bare = app_id.strip_suffix(".desktop").unwrap_or(app_id);
-            // `lookup` falls back to `image-missing`, so a hit is only a
-            // hit when the file found is the name asked for.
-            let found = theme.lookup(bare, PROBE_SIZE, 1, false);
-            let has_it = found.is_some_and(|file| {
-                file.path.file_stem().and_then(|stem| stem.to_str()) == Some(bare)
-            });
-            if has_it {
+            if has_icon(theme, bare) {
                 return AppIcon::Named(bare.to_owned());
             }
         }
@@ -258,13 +256,22 @@ impl AppIcons {
 }
 
 /// An `Icon=` value: an absolute path is a file, anything else a theme name.
-fn to_icon(value: &str) -> AppIcon {
+/// `None` when the file or the name is not there.
+fn to_icon(value: &str, theme: &mut IconTheme) -> Option<AppIcon> {
     let path = Path::new(value);
     if path.is_absolute() {
-        AppIcon::Path(path.to_path_buf())
-    } else {
-        AppIcon::Named(value.to_owned())
+        return path.is_file().then(|| AppIcon::Path(path.to_path_buf()));
     }
+    has_icon(theme, value).then(|| AppIcon::Named(value.to_owned()))
+}
+
+/// Whether `theme` has an icon called `name`. `lookup` falls back to
+/// `image-missing`, so a hit is only a hit when the file found is the name
+/// asked for.
+pub fn has_icon(theme: &mut IconTheme, name: &str) -> bool {
+    theme
+        .lookup(name, PROBE_SIZE, 1, false)
+        .is_some_and(|file| file.path.file_stem().and_then(|stem| stem.to_str()) == Some(name))
 }
 
 #[cfg(test)]
@@ -288,16 +295,16 @@ mod tests {
         write(
             dir.path(),
             "org.Example.Viewer.desktop",
-            "[Desktop Entry]\nName=Viewer\nExec=viewer\nIcon=viewer-icon\n",
+            "[Desktop Entry]\nName=Viewer\nExec=viewer\nIcon=document-open\n",
         );
         let mut icons = AppIcons::new(vec![dir.path().to_path_buf()]);
         assert_eq!(
             icons.icon_for("org.example.viewer", &mut theme()),
-            AppIcon::Named("viewer-icon".into())
+            AppIcon::Named("document-open".into())
         );
         assert_eq!(
             icons.icon_for("org.Example.Viewer.desktop", &mut theme()),
-            AppIcon::Named("viewer-icon".into())
+            AppIcon::Named("document-open".into())
         );
     }
 
@@ -309,12 +316,12 @@ mod tests {
         write(
             dir.path(),
             "code.desktop",
-            "[Desktop Entry]\nName=Code\nExec=code\nIcon=vscode\nStartupWMClass=Code-OSS\n",
+            "[Desktop Entry]\nName=Code\nExec=code\nIcon=dual\nStartupWMClass=Code-OSS\n",
         );
         let mut icons = AppIcons::new(vec![dir.path().to_path_buf()]);
         assert_eq!(
             icons.icon_for("code-oss", &mut theme()),
-            AppIcon::Named("vscode".into())
+            AppIcon::Named("dual".into())
         );
     }
 
@@ -344,18 +351,39 @@ mod tests {
         );
     }
 
+    // Mutation check: drop the `is_file` test and the second assertion sees
+    // the missing file.
     #[test]
-    fn an_absolute_icon_value_is_a_path() {
+    fn an_absolute_icon_value_is_a_path_while_the_file_is_there() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("tool.png");
+        std::fs::write(&file, b"png").expect("write the icon");
         write(
             dir.path(),
             "tool.desktop",
-            "[Desktop Entry]\nName=Tool\nExec=tool\nIcon=/opt/tool/tool.png\n",
+            &format!("[Desktop Entry]\nName=Tool\nIcon={}\n", file.display()),
         );
         let mut icons = AppIcons::new(vec![dir.path().to_path_buf()]);
         assert_eq!(
             icons.icon_for("tool", &mut theme()),
-            AppIcon::Path(PathBuf::from("/opt/tool/tool.png"))
+            AppIcon::Path(file.clone())
+        );
+        std::fs::remove_file(&file).expect("remove the icon");
+        assert_eq!(
+            icons.icon_for("tool", &mut theme()),
+            AppIcon::Named(GENERIC_APP_ICON.into())
+        );
+    }
+
+    // Mutation check: return the named icon unprobed and this is `absent`.
+    #[test]
+    fn an_icon_the_theme_lacks_falls_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "app.desktop", "[Desktop Entry]\nIcon=absent\n");
+        let mut icons = AppIcons::new(vec![dir.path().to_path_buf()]);
+        assert_eq!(
+            icons.icon_for("app", &mut theme()),
+            AppIcon::Named(GENERIC_APP_ICON.into())
         );
     }
 
@@ -370,22 +398,18 @@ mod tests {
         write(
             user.path(),
             "app.desktop",
-            "[Desktop Entry]\nIcon=user-icon\n",
+            "[Desktop Entry]\nIcon=document-open\n",
         );
-        write(
-            system.path(),
-            "app.desktop",
-            "[Desktop Entry]\nIcon=system-icon\n",
-        );
+        write(system.path(), "app.desktop", "[Desktop Entry]\nIcon=dual\n");
         write(
             system.path(),
             "gone.desktop",
-            "[Desktop Entry]\nIcon=gone\nHidden=true\n",
+            "[Desktop Entry]\nIcon=parent-only\nHidden=true\n",
         );
         let mut icons = AppIcons::new(vec![user.path().to_path_buf(), system.path().to_path_buf()]);
         assert_eq!(
             icons.icon_for("app", &mut theme()),
-            AppIcon::Named("user-icon".into())
+            AppIcon::Named("document-open".into())
         );
         assert_eq!(
             icons.icon_for("gone", &mut theme()),
@@ -412,14 +436,10 @@ mod tests {
             icons.icon_for("late", &mut theme()),
             AppIcon::Named(GENERIC_APP_ICON.into())
         );
-        write(
-            dir.path(),
-            "late.desktop",
-            "[Desktop Entry]\nIcon=late-icon\n",
-        );
+        write(dir.path(), "late.desktop", "[Desktop Entry]\nIcon=dual\n");
         assert_eq!(
             icons.icon_for("late", &mut theme()),
-            AppIcon::Named("late-icon".into())
+            AppIcon::Named("dual".into())
         );
     }
 }

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use icedtea_contract::ClipEntry;
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, SearchEntryExt, box_, button, center_box, scrolled_window, search_entry,
+    BoxExt, ImageExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, center_box,
+    image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -23,10 +24,12 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+use crate::app_icon::{BarIcons, START_ICON};
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
+use crate::launcher_view::row_text;
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -217,6 +220,10 @@ pub struct PanelModel {
     /// a display name. Seeded from config where the panel model is built, then
     /// updated live by `Msg::TaskbarPinsChanged`.
     pub taskbar_pinned: Vec<TaskbarPin>,
+    /// The icons of the apps above and of the live windows' apps, kept by
+    /// [`sync_icons`]. The default resolves nothing: generic icons, and the
+    /// word "Start".
+    pub icons: BarIcons,
 }
 
 impl PanelModel {
@@ -249,8 +256,17 @@ impl PanelModel {
             launcher_open: false,
             launcher_ctl: None,
             taskbar_pinned: Vec::new(),
+            icons: BarIcons::default(),
         }
     }
+}
+
+/// Resolve the icons of every app the bar shows; call when the windows or
+/// the pins change.
+pub fn sync_icons(m: &mut PanelModel) {
+    let windows = m.taskbar.windows.iter().map(|w| w.app_id.as_str());
+    let pins = m.taskbar_pinned.iter().map(|pin| pin.id.as_str());
+    m.icons.sync(windows.chain(pins));
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +389,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.keyboard_layout = s.keyboard_layout.clone();
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
+            sync_icons(m);
             Cmd::None
         }
         Msg::SurfaceWidth(w) => {
@@ -425,6 +442,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::TaskbarPinsChanged(pins) => {
             m.taskbar_pinned = pins;
+            sync_icons(m);
             Cmd::None
         }
         // A pinned app with no live window launches through the same
@@ -592,8 +610,17 @@ fn end_spacer() -> View<Msg> {
 /// the launcher is open, the same class `#workspaces button.active` uses
 /// for the same "this is the one" meaning. Task 5 opens the launcher
 /// surface itself off `launcher_open`; this button only folds the bit.
+///
+/// It shows the icedtea logo, named "Start" by its tooltip, or the word
+/// where the logo is not installed.
 fn start_button(m: &PanelModel) -> View<Msg> {
-    let view = button("start")
+    let view = if m.icons.has_logo() {
+        icon_button(START_ICON)
+    } else {
+        button("Start")
+    };
+    let view = view
+        .tooltip("Start")
         .id("start")
         .class("start")
         .on_click(Msg::StartClicked);
@@ -692,6 +719,102 @@ pub fn next_minute_wait(second: u8) -> u64 {
     }
 }
 
+/// The size of every icon on the bar, in px.
+const BAR_ICON_PX: i32 = 16;
+
+/// An app button's width beyond its title: the icon, the gap, and the
+/// button's padding, border and margin (`#bar button` in `style.css`).
+const APP_BUTTON_CHROME_PX: i32 = BAR_ICON_PX + 6 + 16 + 2 + 4;
+
+/// Px per title character, on the wide side of the theme's 11pt font.
+const TITLE_CHAR_PX: i32 = 8;
+
+/// The fewest title characters worth showing; with room for less, the icon
+/// alone says more.
+const MIN_TITLE_CHARS: i32 = 6;
+
+/// What the bar keeps for everything but the app buttons: the Start button
+/// and the end group with every indicator showing.
+const BAR_RESERVED_PX: i32 = 420;
+
+/// What each workspace button keeps besides.
+const WORKSPACE_PX: i32 = 40;
+
+/// How much of each app button's title there is room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelFit {
+    /// Every title, whole.
+    Whole,
+    /// Titles cut to this many characters.
+    Cut(usize),
+    /// None: the icons alone.
+    IconOnly,
+}
+
+/// Share the row out: whole titles while they all fit, then an equal cut,
+/// then icons alone. An estimate from character counts, since `view` cannot
+/// measure text; [`TITLE_CHAR_PX`] errs towards cutting.
+fn label_fit(m: &PanelModel) -> LabelFit {
+    let chars = |s: &str| i32::try_from(s.chars().count().min(256)).unwrap_or(256);
+    let widths: Vec<i32> = m
+        .taskbar_pinned
+        .iter()
+        .filter(|pin| !m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id)))
+        .map(|pin| chars(&pin.id))
+        .chain(m.taskbar.windows.iter().map(|w| {
+            chars(if w.title.is_empty() {
+                &w.app_id
+            } else {
+                &w.title
+            })
+        }))
+        .map(|chars| APP_BUTTON_CHROME_PX + chars * TITLE_CHAR_PX)
+        .collect();
+    let workspaces = i32::try_from(m.taskbar.workspaces.len()).unwrap_or(i32::MAX);
+    let room = m
+        .bar_width
+        .saturating_sub(BAR_RESERVED_PX)
+        .saturating_sub(workspaces.saturating_mul(WORKSPACE_PX));
+    if widths.iter().fold(0i32, |sum, w| sum.saturating_add(*w)) <= room {
+        return LabelFit::Whole;
+    }
+    let each = room / i32::try_from(widths.len().max(1)).unwrap_or(i32::MAX);
+    let fits = (each - APP_BUTTON_CHROME_PX) / TITLE_CHAR_PX;
+    if fits < MIN_TITLE_CHARS {
+        return LabelFit::IconOnly;
+    }
+    LabelFit::Cut(usize::try_from(fits).unwrap_or(0))
+}
+
+/// A button showing the themed icon `name` alone; give it a tooltip, which
+/// is its accessible name too.
+fn icon_button(name: &str) -> View<Msg> {
+    button_from(image_named(name).pixel_size(BAR_ICON_PX))
+}
+
+/// A window's or pin's button: its app's icon, then as much of `title` as
+/// `fit` allows. A title not shown whole is the button's tooltip.
+fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg> {
+    let icon = m.icons.image(app, BAR_ICON_PX);
+    let shown = match fit {
+        LabelFit::Whole => title.to_owned(),
+        LabelFit::Cut(chars) => row_text(title, chars),
+        LabelFit::IconOnly => return button_from(icon).tooltip(title),
+    };
+    let view = button_from(
+        box_(
+            Orientation::Horizontal,
+            [icon, label(&shown).valign(Align::Center)],
+        )
+        .spacing(6),
+    );
+    if shown == title {
+        view
+    } else {
+        view.tooltip(title)
+    }
+}
+
 /// One button per window, keyed by window id.
 ///
 /// Pinned-but-not-running apps come first, one button each, so a pinned app
@@ -709,6 +832,7 @@ fn windows(m: &PanelModel) -> View<Msg> {
     // hand-editable config (or a stale pin list) renders one button, not two.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut buttons: Vec<View<Msg>> = Vec::new();
+    let fit = label_fit(m);
     for pin in &m.taskbar_pinned {
         let id = &pin.id;
         let running = m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id));
@@ -719,7 +843,7 @@ fn windows(m: &PanelModel) -> View<Msg> {
         // desktop index to resolve one. It is clamped like every other
         // config/client string before text-shaping (see `clamp_label`).
         buttons.push(
-            button(&clamp_label(id))
+            app_button(m, id, &clamp_label(id), fit)
                 // Its own node, or a pin leaving the row mid-click hands its
                 // press to the next one.
                 .key(id.as_str())
@@ -738,7 +862,7 @@ fn windows(m: &PanelModel) -> View<Msg> {
         } else {
             clamp_label(&w.title)
         };
-        let mut view = button(&label)
+        let mut view = app_button(m, &w.app_id, &label, fit)
             .key(u64::from(id))
             .id(&format!("window_{id}"))
             .on_click(Msg::WindowClicked(id))
@@ -796,7 +920,10 @@ fn layout_indicator(m: &PanelModel) -> Option<View<Msg>> {
 /// same class `#workspaces button.active` uses for the same "this is the one"
 /// meaning.
 fn clip_button(m: &PanelModel) -> View<Msg> {
-    let view = button("clip").id("clip").on_click(Msg::ClipButtonClicked);
+    let view = icon_button("edit-paste-symbolic")
+        .tooltip("Clipboard")
+        .id("clip")
+        .on_click(Msg::ClipButtonClicked);
     if m.open_popover.is_some() {
         view.class("active")
     } else {
@@ -1254,12 +1381,9 @@ mod tests {
         let long = "x".repeat(300);
         m.taskbar_pinned = vec![long.as_str().into()];
         let view = windows(&m);
-        let label = by_id(&view, &format!("pinned_{long}"))
-            .expect("the pinned button")
-            .props
-            .str(PropName::Label);
+        let name = button_name(by_id(&view, &format!("pinned_{long}")).expect("the pinned button"));
         assert_eq!(
-            label.map(str::len),
+            name.map(str::len),
             Some(256),
             "a hand-editable config id is clamped before text-shaping"
         );
@@ -1384,8 +1508,148 @@ mod tests {
             .expect("container")
             .children
             .iter()
-            .map(|c| c.props.str(PropName::Label).unwrap_or_default().to_string())
+            .map(|c| button_name(c).unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// A button's accessible name for these tests: the tooltip when its
+    /// title is cut or hidden, else its text.
+    fn button_name(v: &View<Msg>) -> Option<&str> {
+        v.props.str(PropName::Tooltip).or_else(|| text(v))
+    }
+
+    /// The first text a view shows.
+    fn text(v: &View<Msg>) -> Option<&str> {
+        v.props
+            .str(PropName::Label)
+            .or_else(|| v.children.iter().find_map(text))
+    }
+
+    /// The theme icon the first image in a view shows.
+    fn icon(v: &View<Msg>) -> Option<&str> {
+        use icedtea_ui::css::value::image::IconRef;
+        match v.props.get(PropName::Icon) {
+            Some(icedtea_ui::view::Prop::Icon(IconRef::Theme { name })) => Some(name),
+            _ => v.children.iter().find_map(icon),
+        }
+    }
+
+    /// The mini theme and an app dir where `firefox` has `document-open`.
+    fn icon_source(dir: &std::path::Path) -> crate::app_icon::IconSource {
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nName=Firefox\nIcon=document-open\n",
+        )
+        .expect("write a desktop entry");
+        // The installed hicolor index, cut to the directory the logo is in.
+        std::fs::create_dir_all(dir.join("hicolor")).expect("a theme dir");
+        std::fs::write(
+            dir.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=128\nMinSize=8\nMaxSize=512\nType=Scalable\n",
+        )
+        .expect("write the theme index");
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::app_icon::IconSource::new(
+            icedtea_ui::icons::desktop::AppIcons::new(vec![dir.to_path_buf()]),
+            icedtea_ui::icons::IconTheme::with_name_and_roots(
+                "MiniTheme",
+                vec![
+                    dir.to_path_buf(),
+                    crate_dir.join("../icons/tests/fixtures/mini-icon-theme/root-a"),
+                    crate_dir.join("data/icons"),
+                ],
+            ),
+        )
+    }
+
+    /// Spec §4: the logo and the clipboard icon, each still named.
+    // Mutation check: show the word whatever the theme has, or drop a
+    // tooltip, and an assertion fails.
+    #[test]
+    fn start_shows_the_logo_and_clip_its_icon_under_their_names() {
+        let (mut m, _, _) = seeded();
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(text(start), Some("Start"), "no logo installed: the word");
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!(icon(clip), Some("edit-paste-symbolic"));
+        assert_eq!(clip.props.str(PropName::Tooltip), Some("Clipboard"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        m.icons = BarIcons::new(icon_source(dir.path()));
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(icon(start), Some("icedtea-start-symbolic"));
+        assert_eq!(text(start), None);
+        assert_eq!(start.props.str(PropName::Tooltip), Some("Start"));
+    }
+
+    /// Spec §4: a window button carries its app's icon, from the desktop
+    /// entry; an app nothing knows gets the generic one.
+    // Mutation check: drop `sync_icons` from the snapshot fold and firefox
+    // is generic as well.
+    #[test]
+    fn a_window_button_carries_its_apps_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut m, _, _) = panel();
+        m.icons = BarIcons::new(icon_source(dir.path()));
+        let mut firefox = win(1, "Page");
+        firefox.app_id = "firefox".into();
+        let mut other = win(2, "Other");
+        other.app_id = "no.such.app".into();
+        let _ = update(
+            &mut m,
+            Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(snapshot(
+                vec![firefox, other],
+                vec![],
+            )))),
+        );
+        let v = view(&m);
+        let button = by_id(&v, "window_1").expect("window_1");
+        assert_eq!(icon(button), Some("document-open"));
+        assert_eq!(text(button), Some("Page"), "the title follows the icon");
+        assert_eq!(
+            icon(by_id(&v, "window_2").expect("window_2")),
+            Some("application-x-executable")
+        );
+        let _ = update(&mut m, Msg::TaskbarPinsChanged(vec!["firefox".into()]));
+        m.taskbar.windows.clear();
+        assert_eq!(
+            icon(by_id(&view(&m), "pinned_firefox").expect("the pin")),
+            Some("document-open"),
+            "a pin has its icon too"
+        );
+    }
+
+    /// Spec §4: as the bar fills up titles are cut, then go, leaving the
+    /// icons; what is not shown whole is the tooltip.
+    // Mutation check: return `Whole` from `label_fit` and both crowded
+    // steps fail; drop the tooltip from `IconOnly` and the last one does.
+    #[test]
+    fn a_crowded_taskbar_cuts_titles_then_collapses_to_icons() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let title = "A fairly long window title";
+        let mut shown = |n: u32| {
+            m.taskbar.windows = (1..=n).map(|id| win(id, title)).collect();
+            let v = view(&m);
+            let button = by_id(&v, "window_1").expect("window_1");
+            assert!(icon(button).is_some(), "the icon always shows");
+            (
+                text(button).map(str::to_owned),
+                button.props.str(PropName::Tooltip).map(str::to_owned),
+            )
+        };
+        assert_eq!(shown(2), (Some(title.to_owned()), None), "room for two");
+        let (cut, tooltip) = shown(6);
+        let cut = cut.expect("a cut title");
+        assert!(
+            cut.ends_with('\u{2026}') && cut.len() < title.len(),
+            "{cut}"
+        );
+        assert_eq!(tooltip.as_deref(), Some(title));
+        assert_eq!(shown(20), (None, Some(title.to_owned())), "icons alone");
     }
 
     fn seeded() -> (PanelModel, Rc<MockWm>, Rc<MockClip>) {
@@ -2200,7 +2464,7 @@ mod tests {
             "clip closes the end group at the bar's right edge"
         );
         let start = by_id(&v, "start").expect("the Start button");
-        assert_eq!(start.props.str(PropName::Label), Some("start"));
+        assert_eq!(start.props.str(PropName::Tooltip), Some("Start"));
         let classes = match start.props.get(PropName::Classes) {
             Some(icedtea_ui::view::Prop::Classes(list)) => {
                 list.iter().map(|c| c.to_string()).collect::<Vec<_>>()

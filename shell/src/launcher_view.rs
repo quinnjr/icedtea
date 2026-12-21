@@ -2261,7 +2261,7 @@ const TILE_UNIT_CHARS: usize = 12;
 ///
 /// A list is as wide as its widest row, so one unbounded name (a file's, say)
 /// would push the tiles, and every other row's centred text, off the panel.
-fn row_text(text: &str, max: usize) -> String {
+pub(crate) fn row_text(text: &str, max: usize) -> String {
     let cells = |c: char| c.width().unwrap_or(0);
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if text.chars().map(cells).sum::<usize>() <= max {

@@ -1,6 +1,7 @@
 //! `icedtea-shell` internals as a library, so integration tests can build the
 //! panel, drive the pure models and swap the command surface for a mock.
 
+pub mod app_icon;
 pub mod clip_client;
 pub mod clipboard;
 pub mod compositor_client;

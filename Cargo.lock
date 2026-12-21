@@ -1574,6 +1574,7 @@ dependencies = [
  "icedtea-ui",
  "jiff",
  "serde",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "unicode-width 0.2.3",
