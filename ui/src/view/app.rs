@@ -743,7 +743,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     fn measure(
         &mut self,
         node: &Node,
-        _style: &crate::css::computed::ComputedStyle,
+        style: &crate::css::computed::ComputedStyle,
         known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>,
     ) -> taffy::Size<f32> {
@@ -772,7 +772,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
             // No instance owns this node: a recycling view's pooled row, which
             // is a bare `Node` by design. Its text lives on the row-binding
             // side table instead (`widgets::measure_row`).
-            None => crate::widgets::measure_row(node, room, &mut cx),
+            None => crate::widgets::measure_row(node, style, room, &mut cx),
         };
         match measured {
             Some((w, h)) => taffy::Size {
@@ -4089,6 +4089,73 @@ mod tests {
                 "hicolor",
                 vec![],
             ))
+    }
+
+    /// A repaint costs one style for each node, however often the layout has a
+    /// node measured, and never a pass over the whole surface for a box on it.
+    ///
+    /// A popover of thirty such rows once took four seconds to repaint.
+    // Mutation check: resolve the style in `measure_row`, build every layout in
+    // `LabelC::fit`, or clip in `paint_layer`, `paint_outset`, `paint_inset` or
+    // `paint_borders`.
+    #[test]
+    fn repainting_a_list_of_rows_repeats_no_work() {
+        const ROWS: usize = 10;
+        let sheet = "window { background-color: #ffffff; }
+            button {
+                border: 1px solid #000000; border-bottom: 2px solid #ff0000;
+                border-radius: 5px; padding: 3px;
+                background-image: linear-gradient(#ffffff, #aaaaaa), image(#dddddd);
+                box-shadow: 0 1px 4px #000000, 0 1px #888888, inset 0 1px 3px #ffffff,
+                            inset 0 1px #eeeeee;
+            }";
+        let counts = || {
+            (
+                crate::css::computed::RESOLVES.get(),
+                crate::text::LAYOUTS_BUILT.get(),
+                crate::paint::geometry::SURFACE_CLIPS.get(),
+            )
+        };
+        let view = |_: &Model| {
+            (0..ROWS).fold(
+                crate::view::builders::box_::<Count>(
+                    crate::widgets::Orientation::Vertical,
+                    Vec::new(),
+                ),
+                |list, row| {
+                    list.child(crate::view::builders::box_(
+                        crate::widgets::Orientation::Horizontal,
+                        vec![
+                            crate::view::builders::button(&format!("button {row}")),
+                            crate::view::builders::label(&format!("a label for row {row}")),
+                        ],
+                    ))
+                },
+            )
+        };
+        let run = |frames: usize| {
+            let before = counts();
+            App::new(Model { n: 0 }, update, view)
+                .with_sheet(CompiledSheet::compile(sheet))
+                .with_fonts(crate::text::FontDatabase::probe_only())
+                .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                    "hicolor",
+                    vec![],
+                ))
+                .run_offscreen(
+                    (200, 400),
+                    Rc::new(crate::anim::ManualClock::new()),
+                    (0..frames).map(|_| ScriptStep::Capture).collect(),
+                )
+                .expect("the offscreen loop runs");
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        };
+        let (one, two) = (run(1), run(2));
+        // The window, the list, and a row, a button, its label and a label.
+        assert_eq!(two.0 - one.0, 2 + ROWS * 4, "styles resolved");
+        assert_eq!(two.1 - one.1, 0, "paragraphs laid out");
+        assert_eq!(two.2, 0, "clips over the whole surface");
     }
 
     #[test]

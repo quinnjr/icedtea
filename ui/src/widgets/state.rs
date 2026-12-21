@@ -569,23 +569,17 @@ pub(crate) fn row_text_height(
 /// This is the second source those two consult when the instance lookup
 /// misses: the row's own [`RowBinding`], measured and painted exactly the way
 /// [`crate::view::controller::GenericC`] does its label.
+///
+/// `computed` is the row's own style, from the restyle this layout follows.
+/// Taffy measures a leaf a dozen times or more in one pass, so resolving it
+/// here instead took most of a frame of a popover of thirty rows.
 pub(crate) fn measure_row(
     node: &Node,
+    computed: &crate::css::computed::ComputedStyle,
     available: (Option<f32>, Option<f32>),
     cx: &mut BuildCx<'_>,
 ) -> Option<(f32, f32)> {
-    // The emptiness check comes before the cascade, not inside `shaped_row`'s
-    // own: this runs for *every* leaf taffy measures that no instance owns —
-    // a scrollbar's trough, a switch's slider, every controller-built subnode
-    // in the tree — and a full `resolve_chain` per leaf per layout pass is
-    // not a price a row-binding lookup should make them pay.
-    if text_of(node).is_empty() {
-        return None;
-    }
-    let mut match_cx = crate::css::select::MatchCx::new();
-    let computed =
-        crate::css::computed::ComputedStyle::resolve_chain(cx.sheet, node, cx.env, &mut match_cx);
-    let (style, shaped) = shaped_row(node, &computed, cx.fonts)?;
+    let (style, shaped) = shaped_row(node, computed, cx.fonts)?;
     let width = shaped.metrics.width;
     let height = style.line_height_px(&shaped.metrics);
     Some((

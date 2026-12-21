@@ -164,11 +164,45 @@ pub struct LabelC {
     universal: Universal,
     /// The width the layout was last built at, so `measure` can reuse it.
     built_width: Option<f32>,
+    /// The layouts for other widths this text was last measured at, the most
+    /// recent last. One layout pass asks for several in turn, and the next
+    /// pass for the same ones again.
+    others: Vec<(Option<f32>, TextLayout)>,
     /// M6 drag-and-drop: a `Label` is a source/target when the view opts in.
     dnd: DndState,
 }
 
+/// How many of a label's layouts are kept besides the current one.
+const OTHER_WIDTHS: usize = 7;
+
 impl LabelC {
+    /// Make `layout` the one for `width`.
+    fn fit(&mut self, width: Option<f32>, cx: &mut BuildCx<'_>) {
+        if width == self.built_width {
+            return;
+        }
+        let known = self.others.iter().position(|(at, _)| *at == width);
+        let layout = if let Some(index) = known {
+            self.others.remove(index).1
+        } else {
+            let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
+            TextLayout::build(
+                &self.plain,
+                &style,
+                cx.fonts,
+                width,
+                self.wrap,
+                self.ellipsize,
+            )
+        };
+        if self.others.len() >= OTHER_WIDTHS {
+            self.others.remove(0);
+        }
+        let last = std::mem::replace(&mut self.layout, layout);
+        self.others.push((self.built_width, last));
+        self.built_width = width;
+    }
+
     /// Re-read the text props and rebuild the paragraph and the subnodes.
     fn rebuild(&mut self, node: &Node, cx: &mut BuildCx<'_>, width: Option<f32>) {
         let (plain, spans, links) = if self.markup {
@@ -192,6 +226,7 @@ impl LabelC {
             self.ellipsize,
         );
         self.built_width = width;
+        self.others.clear();
 
         // Subnodes: one `selection` when selectable, one `link` per link, and
         // the `.link` class on the label itself when any link exists.
@@ -306,6 +341,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::Label),
             built_width: None,
+            others: Vec::new(),
             dnd: DndState::default(),
         };
         this.rebuild(node, cx, None);
@@ -390,18 +426,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
-        if width != self.built_width {
-            let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-            self.layout = TextLayout::build(
-                &self.plain,
-                &style,
-                cx.fonts,
-                width,
-                self.wrap,
-                self.ellipsize,
-            );
-            self.built_width = width;
-        }
+        self.fit(width, cx);
         Some(self.layout.size())
     }
 
