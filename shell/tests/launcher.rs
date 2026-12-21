@@ -1005,16 +1005,6 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
     );
 }
 
-/// Acceptance (spec §1–§2): the Win10 shape end to end. Pinned rests as a left
-/// rail beside the pinned body with the `All apps ›` toggle on the header; the
-/// rendered toggle's own click folds through the real `update` into `AllApps`;
-/// the All-apps view then lays the A–Z list out as the content column beside
-/// the same rail, one letter header per alphabet bucket, with the toggle gone.
-///
-/// The unit suite pins each piece separately; what this adds is the real
-/// offscreen allocation at both ends and the shape surviving a mode switch
-/// driven by the rendered control, so a dispatch that renders the right ids in
-/// the wrong place (or a rail that stops being a left column) fails here.
 /// The rail's entries fill its column, and the content starts one 8px gap
 /// (`#launcher_rail`'s padding) past them, the rail's own box ending where
 /// the content begins. Mutation check: drop the padding and the gap reads 0.
@@ -1037,6 +1027,16 @@ fn the_rail_is_one_gap_from_the_content() {
     );
 }
 
+/// Acceptance (spec §1–§2): the Win10 shape end to end. Pinned rests as a left
+/// rail beside the pinned body with the `All apps ›` toggle on the header; the
+/// rendered toggle's own click folds through the real `update` into `AllApps`;
+/// the All-apps view then lays the A–Z list out as the content column beside
+/// the same rail, one letter header per alphabet bucket, with the toggle gone.
+///
+/// The unit suite pins each piece separately; what this adds is the real
+/// offscreen allocation at both ends and the shape surviving a mode switch
+/// driven by the rendered control, so a dispatch that renders the right ids in
+/// the wrong place (or a rail that stops being a left column) fails here.
 #[test]
 fn win10_panel_shape_carries_the_rail_the_toggle_and_the_az_list_across_the_switch() {
     use icedtea_ui::view::EventKind;

@@ -1938,12 +1938,6 @@ mod tests {
         }
     }
 
-    /// The Adwaita rules with negative margins (`scrollbar … slider`,
-    /// `notebook > header > tabs`, `stackswitcher > button > label`), now
-    /// that box children take their CSS margins: each node still lies
-    /// inside its parent, give or take the theme's own 1px overhang, in
-    /// every theme. Mutation check: have `plus_margin` return a CSS px margin
-    /// twentyfold (`length(px * 20.0)`) and the containment fails.
     /// A stack switcher's page buttons show their titles: each `label`
     /// lays out as tall as one line of text and as wide as its title plus
     /// Adwaita's 6px side padding, in every theme. Mutation check: drop
@@ -1979,6 +1973,12 @@ mod tests {
         }
     }
 
+    /// The Adwaita rules with negative margins (`scrollbar … slider`,
+    /// `notebook > header > tabs`, `stackswitcher > button > label`), now
+    /// that box children take their CSS margins: each node still lies
+    /// inside its parent, give or take the theme's own 1px overhang, in
+    /// every theme. Mutation check: have `plus_margin` return a CSS px margin
+    /// twentyfold (`length(px * 20.0)`) and the containment fails.
     #[test]
     fn adwaitas_negative_margins_keep_each_node_inside_its_parent() {
         for theme in ["light", "dark", "hc"] {
