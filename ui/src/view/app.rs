@@ -637,6 +637,12 @@ struct Runtime<Msg> {
     focus: FocusRing,
     grab: ImplicitGrab,
     hovered: Option<Node>,
+    /// `hovered` and its ancestors as they were when the pointer entered it,
+    /// outermost first: when it leaves the tree, the ones still in it are
+    /// owed the leave ([`leaving`]).
+    hovered_path: Vec<Node>,
+    /// Whether the pointer is on the surface, over a node or not.
+    pointer_inside: bool,
     /// The node the last `Event::FocusIn` was delivered to.
     ///
     /// `FocusRing` records who holds the focus but not that the change has
@@ -1206,6 +1212,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -1685,6 +1693,7 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
         };
         if rt.hovered.as_ref().is_some_and(closing) {
             rt.hovered = None;
+            rt.pointer_inside = false;
         }
         // So does a button held on it, whose release will never arrive: the
         // grab would send everything after it to the dead node.
@@ -2204,6 +2213,25 @@ fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node,
         .map(|hit| (hit.node.clone(), hit.local))
 }
 
+/// The pointer is now over `node`.
+fn enter<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, node: Node) {
+    rt.hovered_path = path_to(&rt.instances, &node);
+    rt.hovered = Some(node);
+}
+
+/// The pointer has left the hovered node: the node to tell. A node that is no
+/// longer in the tree cannot hear of it, but the ancestors that outlived it
+/// (the card whose text was replaced under the pointer) heard the enter
+/// through it, and would wait for the leave for ever: it goes to the innermost
+/// of those, and on up from there. `None` when there is nothing to tell.
+fn leaving<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) -> Option<Node> {
+    rt.hovered.take()?;
+    let path = std::mem::take(&mut rt.hovered_path);
+    path.into_iter()
+        .rev()
+        .find(|node| !path_to(&rt.instances, node).is_empty())
+}
+
 /// Bring the hover up to date with a new layout under a pointer that did not
 /// move: content scrolled, or a row was added or removed. Returns whether the
 /// hovered node changed, in which case the styles need another pass.
@@ -2214,23 +2242,32 @@ fn rehover<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> bool {
-    let Some(old) = rt.hovered.clone() else {
-        return false;
-    };
     // A popup's nodes live in its own tree, and a press keeps its target.
-    if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
+    if !rt.pointer_inside
+        || rt.pointer_target != SurfaceTarget::Window
+        || rt.grab.target().is_some()
+    {
         return false;
     }
     let (x, y) = rt.last_pointer;
     let target = aim(rt, x, y);
-    let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
-        return false;
+    let same = match (rt.hovered.as_ref(), target.as_ref()) {
+        (Some(old), Some((new, _))) => old.ptr_eq(new),
+        (None, None) => true,
+        _ => false,
     };
-    rt.hovered = Some(new.clone());
-    for (node, ev) in [
-        (old, Event::PointerLeave),
-        (new, Event::PointerEnter { local }),
-    ] {
+    if same {
+        return false;
+    }
+    let mut pending = Vec::new();
+    if let Some(old) = leaving(rt) {
+        pending.push((old, Event::PointerLeave));
+    }
+    if let Some((new, local)) = target {
+        pending.push((new.clone(), Event::PointerEnter { local }));
+        enter(rt, new);
+    }
+    for (node, ev) in pending {
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2298,13 +2335,14 @@ fn route_surface<Msg: Clone + 'static>(
                 (None, None) => true,
                 _ => false,
             };
+            rt.pointer_inside = true;
             if !same {
-                if let Some(old) = rt.hovered.take() {
+                if let Some(old) = leaving(rt) {
                     pending.push((old, Event::PointerLeave));
                 }
                 if let Some((node, local)) = target.clone() {
                     pending.push((node.clone(), Event::PointerEnter { local }));
-                    rt.hovered = Some(node);
+                    enter(rt, node);
                 }
             }
             if let Some((node, local)) = target {
@@ -2380,7 +2418,8 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::PointerLeave => {
-            if let Some(old) = rt.hovered.take() {
+            rt.pointer_inside = false;
+            if let Some(old) = leaving(rt) {
                 pending.push((old, Event::PointerLeave));
             }
         }
@@ -2478,10 +2517,9 @@ fn route_surface<Msg: Clone + 'static>(
         }
         InputEvent::Scroll(scroll) => {
             // Aimed afresh: the list may have changed under a still pointer,
-            // and the node last hovered may be gone. `hovered` still says
-            // whether the pointer is on the surface at all.
+            // and the node last hovered may be gone.
             let (x, y) = rt.last_pointer;
-            if rt.hovered.is_some()
+            if rt.pointer_inside
                 && let Some((node, _)) = aim(rt, x, y)
             {
                 pending.push((node, Event::Scroll(*scroll)));
@@ -2923,6 +2961,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -3671,6 +3711,8 @@ mod tests {
             dnd: None,
             seat: None,
             hovered: None,
+            hovered_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -4316,6 +4358,84 @@ mod tests {
         )
         .expect("runs");
         assert_eq!(*seen.borrow(), vec![true, false]);
+    }
+
+    /// The hovered node is replaced under a still pointer: the container that
+    /// outlives it hears the leave, whether the pointer is then over another
+    /// node or over nothing, and hears the next enter.
+    ///
+    /// Mutation check: have `leaving` return the old node itself; the `false`
+    /// of each step is missing and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_leave_when_its_hovered_child_is_replaced() {
+        #[derive(Clone)]
+        enum Msg {
+            Hover(bool),
+            Show(u8),
+        }
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            (0u8, Rc::clone(&seen)),
+            |m: &mut (u8, Rc<std::cell::RefCell<Vec<bool>>>), msg: Msg| {
+                match msg {
+                    Msg::Hover(on) => m.1.borrow_mut().push(on),
+                    Msg::Show(step) => m.0 = step,
+                }
+                Cmd::None
+            },
+            |m: &(u8, Rc<std::cell::RefCell<Vec<bool>>>)| {
+                use crate::view::builders::{box_, button};
+                use crate::widgets::types::Orientation::Horizontal;
+                // Step 0 and 1 fill the card with two different nodes; step 2
+                // empties the card, and moves another node under the pointer.
+                let filled = |key: u64| {
+                    button("in")
+                        .key(key)
+                        .hexpand(true)
+                        .halign(crate::layout::Align::Fill)
+                };
+                let card = box_(
+                    Horizontal,
+                    match m.0 {
+                        0 => vec![filled(1)],
+                        1 => vec![filled(2)],
+                        _ => Vec::new(),
+                    },
+                )
+                .key("card")
+                .hexpand(m.0 < 2)
+                .on_hover(Msg::Hover);
+                let mut row = vec![card];
+                if m.0 == 2 {
+                    row.push(filled(3));
+                }
+                box_(Horizontal, row)
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(1)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(2)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false, true, false]);
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,
