@@ -111,13 +111,15 @@ impl StackSwitcherC {
             // exactly this widget, and the `label` child is the node that
             // rule (and `stackswitcher > button > label`'s padding) is
             // written against — every other button-shaped node in this crate
-            // carries one. Like `MenuButton`'s and `Frame`'s, it is chrome:
-            // the title text itself is not painted, because a subnode with no
-            // controller has no `Measure` and no `paint` (contract §11's
-            // standing note, and `ExpanderC`'s own `label`).
+            // carries one. The title is bound to it the way `ButtonC` binds
+            // its own label (`widgets::set_text`): a subnode no controller
+            // owns is measured and painted from that binding, and without it
+            // the label laid out 0px tall and the title was never drawn.
             button.add_class("text-button");
             button.set_state(PseudoStates::CHECKED, i == self.selected);
-            button.append_child(&Node::new("label"));
+            let label = Node::new("label");
+            crate::widgets::set_text(&label, &self.titles[i]);
+            button.append_child(&label);
             self.node.append_child(&button);
             self.buttons.push(button);
         }

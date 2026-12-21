@@ -1944,6 +1944,41 @@ mod tests {
     /// inside its parent, give or take the theme's own 1px overhang, in
     /// every theme. Mutation check: have `plus_margin` return a CSS px margin
     /// twentyfold (`length(px * 20.0)`) and the containment fails.
+    /// A stack switcher's page buttons show their titles: each `label`
+    /// lays out as tall as one line of text and as wide as its title plus
+    /// Adwaita's 6px side padding, in every theme. Mutation check: drop
+    /// `set_text` from `StackSwitcherC::rebuild` and every label is 0px tall
+    /// and 12px wide.
+    #[test]
+    fn stack_switcher_labels_are_as_big_as_their_titles() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            let mut labels = 0;
+            for (widget, instance) in entry_instances(&opts, &probe) {
+                if widget != "stack_switcher" {
+                    continue;
+                }
+                for node in instance.node.descendants() {
+                    if &*node.name() != "label" {
+                        continue;
+                    }
+                    let b = probe.allocation(&node).expect("laid out").border_box;
+                    labels += 1;
+                    assert!(
+                        (12.0..=40.0).contains(&b.height),
+                        "{theme}: a title is one line of text tall, got {b:?}"
+                    );
+                    assert!(
+                        b.width > 12.0 + 10.0,
+                        "{theme}: a title is wider than its padding alone, got {b:?}"
+                    );
+                }
+            }
+            assert_eq!(labels, 2, "{theme}: one label per page");
+        }
+    }
+
     #[test]
     fn adwaitas_negative_margins_keep_each_node_inside_its_parent() {
         for theme in ["light", "dark", "hc"] {
