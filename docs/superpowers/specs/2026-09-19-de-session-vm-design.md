@@ -147,8 +147,9 @@ compositor won `wayland-0`.
 manager can offer it and the file contents are identical whichever way a
 particular DM would launch it (a display manager pointing `Exec` at the
 systemd-target launcher is the same command on every DM). The VM's DM is
-`wdm` (a Wayland DM; the box already has `wdm-wayland`, `wdm-greeter`,
-`wdm-webkit-greeter` installed on VT 7); provisioning enables `wdm.service`
+`wdm` (a Wayland DM on VT 7; `wdm-wayland`, `wdm-greeter` and
+`wdm-webkit-greeter`, which provisioning builds from AUR when the box lacks
+them — the public generic/arch box does); provisioning enables `wdm.service`
 and provides wdm's own config (`session/launch/wdm.toml`,
 `default_session = "icedtea.desktop"`) — the DM choice and its config are
 **container harness**, not DE architecture, and live under `session/launch/`

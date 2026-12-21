@@ -7,11 +7,14 @@
 # missing wallpaper fails here instead of looking "fine" from a shell — the
 # failure mode the design exists to remove.
 #
-# Hosts need: vagrant, VBoxManage, ImageMagick (`magick`). Usage:
+# Hosts need: vagrant, ImageMagick (`magick`), and the provider's own tool:
+# VBoxManage (VirtualBox) or virsh (libvirt). Usage:
 #   vagrant/verify.sh            # resume/boot, log in, wait, assert
+# The provider is the one the machine was brought up with (Vagrant's own
+# record under .vagrant/); VAGRANT_DEFAULT_PROVIDER overrides it.
 set -euo pipefail
 
-VM="icedtea-wm"
+cd "$(dirname "$0")/.."
 OUT="${VERIFY_OUT:-/tmp/icedtea-verify}"
 mkdir -p "$OUT"
 
@@ -21,8 +24,82 @@ GREETER_PASS="${GREETER_PASS:-vagrant}"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-command -v VBoxManage >/dev/null || fail "VBoxManage not found"
 command -v magick >/dev/null || fail "ImageMagick (magick) not found"
+
+# --- the provider: the VM's state, its console screenshot, its keyboard ---
+provider="${VAGRANT_DEFAULT_PROVIDER:-}"
+if [ -z "$provider" ]; then
+  for candidate in virtualbox libvirt; do
+    if [ -s ".vagrant/machines/default/$candidate/id" ]; then
+      provider="$candidate"
+      break
+    fi
+  done
+fi
+case "$provider" in
+  virtualbox)
+    command -v VBoxManage >/dev/null || fail "VBoxManage not found"
+    VM="icedtea-wm"
+    # running | saved | anything else (not up)
+    vm_state() {
+      VBoxManage showvminfo "$VM" --machinereadable | sed -n 's/^VMState="\(.*\)"$/\1/p'
+    }
+    vm_resume() { VBoxManage startvm "$VM" --type headless >/dev/null; }
+    screenshot() { VBoxManage controlvm "$VM" screenshotpng "$1" >/dev/null; }
+    # Raw PS/2 set 1 codes, makes and breaks, in order.
+    send_codes() { VBoxManage controlvm "$VM" keyboardputscancode "$@" >/dev/null; }
+    ;;
+  libvirt)
+    command -v virsh >/dev/null || fail "virsh not found"
+    VM="icedtea-wm-default"
+    LIBVIRT_URI="${LIBVIRT_DEFAULT_URI:-qemu:///system}"
+    vm() { virsh --connect "$LIBVIRT_URI" "$@"; }
+    vm_state() {
+      case "$(vm domstate "$VM" 2>/dev/null | head -1)" in
+        running) echo running ;;
+        paused|"shut off") echo saved ;;
+        *) echo "not created" ;;
+      esac
+    }
+    vm_resume() {
+      if [ "$(vm domstate "$VM" | head -1)" = paused ]; then
+        vm resume "$VM" >/dev/null
+      else
+        vm start "$VM" >/dev/null
+        sleep 30 # boot to the greeter
+      fi
+    }
+    # QEMU writes PNG or PPM, by version; a name with no extension lets
+    # ImageMagick read whichever it is from the bytes.
+    screenshot() {
+      local raw
+      raw=$(mktemp)
+      vm screenshot "$VM" "$raw" >/dev/null
+      magick "$raw" "$1"
+      rm -f "$raw"
+    }
+    # The same PS/2 set 1 stream as VirtualBox's: libvirt's `xt` codeset is
+    # set 1, but send-key presses its keys together and releases them, so a
+    # make code opens a chord that its break code (or the end) closes.
+    send_codes() {
+      local chord=() c
+      for c in "$@"; do
+        if (( 0x$c & 0x80 )); then
+          if [ "${#chord[@]}" -gt 0 ]; then
+            vm send-key "$VM" --codeset xt "${chord[@]}" >/dev/null
+            chord=()
+          fi
+        else
+          chord+=("0x$c")
+        fi
+      done
+      if [ "${#chord[@]}" -gt 0 ]; then
+        vm send-key "$VM" --codeset xt "${chord[@]}" >/dev/null
+      fi
+    }
+    ;;
+  *) fail "no provisioned machine found (vagrant up first), or set VAGRANT_DEFAULT_PROVIDER" ;;
+esac
 
 # `systemctl --user` over ssh needs the user manager's runtime dir and bus;
 # a bare `vagrant ssh -c` has neither, so route every user-manager call here.
@@ -53,7 +130,7 @@ SHIFT_BREAK=aa
 type_scancode() {  # each arg: a hex make code
   local codes=() c
   for c in "$@"; do codes+=("$c" "$(printf '%02x' $(( 0x$c | 0x80 )))"); done
-  VBoxManage controlvm "$VM" keyboardputscancode "${codes[@]}" >/dev/null
+  send_codes "${codes[@]}"
 }
 type_text() {  # $1 = printable ASCII
   local s="$1" i ch
@@ -63,9 +140,8 @@ type_text() {  # $1 = printable ASCII
       type_scancode "${SC[$ch]}"
     elif [ -n "${SC_SHIFT[$ch]:-}" ]; then
       # Hold Shift across the key: make shift, make+break key, break shift.
-      VBoxManage controlvm "$VM" keyboardputscancode \
-        "$SHIFT_MAKE" "${SC_SHIFT[$ch]}" \
-        "$(printf '%02x' $(( 0x${SC_SHIFT[$ch]} | 0x80 )))" "$SHIFT_BREAK" >/dev/null
+      send_codes "$SHIFT_MAKE" "${SC_SHIFT[$ch]}" \
+        "$(printf '%02x' $(( 0x${SC_SHIFT[$ch]} | 0x80 )))" "$SHIFT_BREAK"
     else
       fail "no scancode for '$ch'"
     fi
@@ -74,10 +150,10 @@ type_text() {  # $1 = printable ASCII
 }
 
 # 1. Boot if needed.
-state=$(VBoxManage showvminfo "$VM" --machinereadable | sed -n 's/^VMState="\(.*\)"$/\1/p')
+state=$(vm_state)
 case "$state" in
   running) ;;
-  saved) VBoxManage startvm "$VM" --type headless >/dev/null ;;
+  saved) vm_resume ;;
   *) fail "VM '$VM' is $state; provision it first (vagrant up)" ;;
 esac
 
@@ -95,7 +171,7 @@ session_active() {
 }
 if ! session_active; then
   echo "== logging in at the wdm greeter as $GREETER_USER =="
-  VBoxManage controlvm "$VM" screenshotpng "$OUT/greeter.png" >/dev/null
+  screenshot "$OUT/greeter.png"
   # The webkit greeter preselects the last user (its User dropdown already
   # reads `vagrant`) and focuses the password field, so there is no username
   # to type: type the password and submit. A greeter that focused the user
@@ -105,7 +181,7 @@ if ! session_active; then
   type_scancode 1c   # Enter
   sleep 8
   if ! session_active; then
-    VBoxManage controlvm "$VM" screenshotpng "$OUT/greeter-after.png" >/dev/null
+    screenshot "$OUT/greeter-after.png"
     fail "login did not start the session — inspect $OUT/greeter.png and $OUT/greeter-after.png"
   fi
 fi
@@ -124,7 +200,7 @@ until [ "$(active icedtea-session.target)" = "active" ] \
 done
 
 # 4. Capture and assert the desktop is there.
-VBoxManage controlvm "$VM" screenshotpng "$OUT/desktop.png" >/dev/null
+screenshot "$OUT/desktop.png"
 mean() { magick "$1" -colorspace Gray -format '%[fx:mean]' info:; }
 
 desktop_mean=$(mean "$OUT/desktop.png")
@@ -176,7 +252,7 @@ wl=$(ssh_user '/usr/local/bin/icedtea-wait wayland' 2>/dev/null | tr -d '\r')
 [ -n "$wl" ] || fail "no Wayland socket to launch a client against"
 timeout 30 vagrant ssh -c "export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY='$wl'; setsid foot </dev/null >/tmp/foot.log 2>&1 & sleep 3; pgrep -x foot >/dev/null" \
   || { vagrant ssh -c 'cat /tmp/foot.log' 2>/dev/null || true; fail "foot did not start"; }
-VBoxManage controlvm "$VM" screenshotpng "$OUT/desktop-foot.png" >/dev/null
+screenshot "$OUT/desktop-foot.png"
 delta=$(magick compare -metric AE "$OUT/desktop.png" "$OUT/desktop-foot.png" null: 2>&1 || true)
 awk "BEGIN { exit !($delta > 10000) }" || fail "no window appeared after launching foot (delta $delta px)"
 
