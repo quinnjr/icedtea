@@ -10,6 +10,8 @@ use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
 use icedtea_shell::launcher_view;
+use icedtea_shell::notif_client::{self, NotifUpdate, NotifierProxy};
+use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::taskbar::CompositorUpdate;
@@ -169,6 +171,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Rc::new(Offline)
         }
     };
+
+    // B3: the notification stack is a third surface on its own thread under
+    // `notif_view::supervise`, fed by the notification worker through the
+    // slot that holds the live surface's inbox. Like the clients above, no
+    // session bus means no worker and no surface; notifications are
+    // non-critical, so the bar runs on either way.
+    match NotifierProxy::new() {
+        Ok(_) => {
+            let slot = notif_view::InboxSlot::default();
+            let (notif_tx, notif_rx) = async_channel::unbounded::<NotifUpdate>();
+            let forward_slot = slot.clone();
+            std::thread::spawn(move || {
+                while let Ok(update) = notif_rx.recv_blocking() {
+                    notif_view::deliver(&forward_slot, update);
+                }
+                tracing::warn!("the notification worker's channel closed; popups have stopped");
+            });
+            notif_client::spawn(notif_tx);
+            std::thread::Builder::new()
+                .name("notifications".into())
+                .spawn(move || notif_view::supervise(&slot))?;
+        }
+        Err(err) => {
+            tracing::error!(%err, "no session bus; notification popups disabled");
+        }
+    }
 
     // The clock thread wakes the panel on every minute boundary; the
     // immediate tick seeds `PanelModel.clock` so the clock appears before

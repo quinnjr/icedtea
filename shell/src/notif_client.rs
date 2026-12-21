@@ -540,6 +540,14 @@ impl MockNotifier {
         }
     }
 
+    /// Replace what `get_active` answers: the daemon's live set changing
+    /// under a running stack.
+    pub fn set_active(&self, active: Vec<Notification>) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = active;
+        }
+    }
+
     pub fn invoked(&self) -> Vec<(u32, String)> {
         snapshot(&self.invoked)
     }

@@ -34,6 +34,26 @@ pub fn sheet_for(theme: Theme) -> CompiledSheet {
     CompiledSheet::compile_with_env(&parse_stylesheet_with_base(&css, None), &theme.media_env())
 }
 
+/// The notification stack's sheet: [`sheet_for`] plus a transparent window,
+/// so only the cards paint and the rest of the surface shows what is beneath.
+/// Its own sheet because a sheet belongs to one `Window`: the bar and the
+/// launcher keep their opaque backgrounds.
+#[must_use]
+pub fn notif_sheet_for(theme: Theme) -> CompiledSheet {
+    let css = format!("{}\n{PANEL_CSS}\n{NOTIF_WINDOW_CSS}", theme.sheet());
+    CompiledSheet::compile_with_env(&parse_stylesheet_with_base(&css, None), &theme.media_env())
+}
+
+/// [`notif_sheet_for`] the theme [`theme_from_env`] resolves.
+#[must_use]
+pub fn notif_sheet() -> CompiledSheet {
+    notif_sheet_for(theme_from_env())
+}
+
+/// Clears the window background the theme gives every surface.
+const NOTIF_WINDOW_CSS: &str =
+    "window, window.background { background-color: transparent; background-image: none; }";
+
 /// [`sheet_for`] the theme [`theme_from_env`] resolves.
 #[must_use]
 pub fn sheet() -> CompiledSheet {

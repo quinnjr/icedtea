@@ -170,3 +170,46 @@
     padding: 4px 12px;
     margin: 1px 0;
 }
+
+/* contrast: unverified — rest gates assert paint, not contrast */
+/* B3: the notification stack (`notif_view`). Its surface stays mapped and
+   transparent wherever there is no card (`style::notif_sheet_for` clears the
+   window background for that surface alone); its input region follows the
+   stack, so the empty part passes clicks through. Colours follow the bar's
+   dark chrome. */
+.notification {
+    background-color: rgba(28, 28, 34, 0.96);
+    color: #e6e6e6;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    padding: 6px 8px;
+    margin-bottom: 8px;
+}
+
+/* A critical card keeps the same metrics and carries the accent the bar uses
+   for attention. */
+.notification.critical {
+    border-color: #f38ba8;
+}
+
+.notification .app-name {
+    font-size: 0.85em;
+    margin-left: 6px;
+}
+
+.notification .summary {
+    font-weight: bold;
+}
+
+.notification .icon {
+    min-width: 20px;
+    min-height: 20px;
+}
+
+.notification button.notification-content {
+    padding: 4px 2px;
+}
+
+.notification .actions button {
+    margin: 2px;
+}

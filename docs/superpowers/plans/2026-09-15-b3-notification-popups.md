@@ -40,7 +40,7 @@
 - Consumes: `contract::Notification { id: u32, app_name: String, icon: IconSource, summary: String, body: String, actions: Vec<NotificationAction { key: String, label: String }>, urgency: Urgency, .. }`; daemon methods `get_active() -> Vec<Notification>`, `get_history()`, `invoke_action(id: u32, key: String)`, `close_notification(id: u32)`, `get_do_not_disturb() -> bool`, DND setter; signals `Added`/`Closed`/`ActionInvoked`/`DndChanged`.
 - Produces: `NotifierCommands` trait + `NotifierProxy` + `MockNotifier` (recording); `NotifModel::apply_added/applied_closed` pure stack ops (newest-first, per-app rate cap: max 3 visible per app, overflow to center only).
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 ```rust
 #[test]
 fn added_stacks_newest_first_and_caps_per_app() {
@@ -60,27 +60,29 @@ fn closed_removes_and_dnd_suppresses_popups_but_not_center() {
     assert!(m.visible().is_empty() && m.history().len() == 1);
 }
 ```
-- [ ] **Step 2: Run** `cargo test -p icedtea-shell notif` — FAIL (no such module)
-- [ ] **Step 3: Implement** the trait + proxy (blocking zbus, calls mirror `CompositorProxy::call_method` shape with members `GetActive`/`GetHistory`/`InvokeAction`/`CloseNotification`/`GetDoNotDisturb`/DND setter — verify exact member names against `notifications/src/service.rs` first, do not guess) + mock + pure model (stack, cap, DND gate).
-- [ ] **Step 4: Run** — PASS, `cargo test -p icedtea-shell` green
-- [ ] **Step 5: Commit** `feat(shell): notifier client + pure popup stack model`
+- [x] **Step 2: Run** `cargo test -p icedtea-shell notif` — FAIL (no such module)
+- [x] **Step 3: Implement** the trait + proxy (blocking zbus, calls mirror `CompositorProxy::call_method` shape with members `GetActive`/`GetHistory`/`InvokeAction`/`CloseNotification`/`GetDoNotDisturb`/DND setter — verify exact member names against `notifications/src/service.rs` first, do not guess) + mock + pure model (stack, cap, DND gate).
+- [x] **Step 4: Run** — PASS, `cargo test -p icedtea-shell` green
+- [x] **Step 5: Commit** `feat(shell): notifier client + pure popup stack model`
 
 ### Task 2: Notification surface + popup view
 
 **Files:**
 - Create: `shell/src/notif_view.rs`
 - Modify: `shell/src/main.rs` or `lib.rs` (surface boot — follow panel/launcher boot)
-- Test: `shell/tests/notif.rs` (extend)
+- Test: `shell/tests/notif_popups.rs` (new: the surface against a compositor; `notif.rs` keeps Task 1's contract tests)
 
 **Interfaces:**
 - Consumes: Task 1 model + client.
+- Surface decision (made in implementation): one persistent `Layer::Top` surface of fixed size (380×640), transparent outside the cards, whose **input region** follows the stack (set from the frame hook only when the stack's box changes; empty when there are no cards) so the empty part passes clicks through. Chosen over resizing the surface per card count: a resize is a configure round trip per change and a visible jump; the region is one request. Needs toolkit `Window::set_input_region` and `on_hover` (hover pause) — both added for this task.
+- Icons: themed names via `image_named`; file paths/`file://` URIs and raw `image-data` (`IconSource::Pixels`) decoded once per card into a toolkit `DecodedPicture` and drawn at icon size by `picture_sized`; anything that does not decode falls back to the app's initial.
 - Produces: `spec()` (anchor Right+Top, `Layer::Top`, exclusive-zone 0, keyboard `None`, size ~(360, auto)), `view()` popup rows (icon, app name, summary, body, action buttons from `actions: Vec<NotificationAction>`, close ×), urgency styling (`.critical` accent border), per-urgency dismiss timers (low 5s, normal 8s, critical 20s, paused on hover — timers request `CloseNotification`, never local-expire), own rest gates.
 
-- [ ] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
-- [ ] **Step 2: Run** — FAIL
-- [ ] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` then dismiss; body click / × → `close_notification(id)`; timeout → same.
-- [ ] **Step 4: Run** — PASS
-- [ ] **Step 5: Commit** `feat(shell): notification popup surface + view`
+- [x] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
+- [x] **Step 2: Run** — FAIL
+- [x] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` then dismiss; body click / × → `close_notification(id)`; timeout → same.
+- [x] **Step 4: Run** — PASS
+- [x] **Step 5: Commit** `feat(shell): notification popup surface + view`
 
 ### Task 3: Bell + center mode + DND toggle
 

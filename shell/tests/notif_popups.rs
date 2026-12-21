@@ -1,67 +1,472 @@
-//! Task 1: the notifier client contract — a recording mock behind
-//! `NotifierCommands` drives the pure `NotifModel` stack without a bus.
+//! The notification stack against a real compositor (B3 Task 2): what it
+//! paints, where it takes the pointer, and what a click on a card asks the
+//! daemon to do.
+//!
+//! The stack runs exactly as the shell runs it (`notif_view::build_app`, the
+//! production `spec()` and sheet), over a recording `MockNotifier` in place
+//! of the session bus. Beneath it sits a full-output `Background` layer
+//! surface, so a click the stack lets through has somewhere visible to land.
 
-use icedtea_contract::Notification;
+mod support;
+
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use icedtea_contract::{IconSource, Notification, NotificationAction, Urgency};
+use icedtea_harness::VirtualPointerClient;
+use icedtea_harness::{CapturedFrame, Compositor, LayerPanelClient, ScreencopyClient, TestClient};
 use icedtea_shell::notif_client::{
-    MockNotifier, NotifModel, NotifierCommands, mk_test_notification,
+    MockNotifier, NotifUpdate, NotifierCommands, mk_test_notification,
 };
+use icedtea_shell::notif_view::{self, EDGE_MARGIN, NotifMsg, NotifView, SURFACE_SIZE};
+use icedtea_shell::style;
+use icedtea_ui::gallery::Theme;
+use icedtea_ui::text::FontDatabase;
+use icedtea_ui::view::{Inbox, InboxSender};
+use support::TempDir;
 
-fn mk(app: &str, id: u32) -> Notification {
-    mk_test_notification(app, id)
+fn timeout() -> Duration {
+    let secs = std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    Duration::from_secs(secs)
 }
 
-#[test]
-fn mock_records_commands_and_feeds_the_model() {
-    let mock = MockNotifier::with_active(vec![mk("mail", 7)]);
-    let mut model = NotifModel::default();
+const POLL: Duration = Duration::from_millis(50);
 
-    for n in mock.get_active().expect("mock stubs reads") {
-        model.apply_added(n);
+/// The backdrop's colour: the harness fills every shm buffer with `0x80`.
+const BACKDROP: (u8, u8, u8) = (0x80, 0x80, 0x80);
+
+/// The recording mock, shared between the stack's thread and the test's.
+struct Shared(Arc<MockNotifier>);
+
+impl NotifierCommands for Shared {
+    fn get_active(&self) -> Option<Vec<Notification>> {
+        self.0.get_active()
     }
-    assert_eq!(model.visible().len(), 1);
-    assert_eq!(model.visible()[0].id, 7);
-
-    mock.invoke_action(7, "default");
-    mock.close_notification(7);
-    model.apply_closed(7);
-    assert!(model.visible().is_empty());
-    // A close drops the center entry too — not just the popup.
-    assert!(model.history().is_empty());
-
-    assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
-    assert_eq!(mock.closed(), vec![7]);
+    fn get_history(&self) -> Option<Vec<Notification>> {
+        self.0.get_history()
+    }
+    fn invoke_action(&self, id: u32, key: &str) {
+        self.0.invoke_action(id, key);
+    }
+    fn close_notification(&self, id: u32) {
+        self.0.close_notification(id);
+    }
+    fn get_dnd(&self) -> Option<bool> {
+        self.0.get_dnd()
+    }
+    fn set_dnd(&self, on: bool) {
+        self.0.set_dnd(on);
+    }
 }
 
-#[test]
-fn mock_dnd_round_trip_suppresses_popups_but_keeps_history() {
-    let mock = MockNotifier::default();
-    let mut model = NotifModel::default();
+/// One compositor, a backdrop beneath, and the stack on its own thread.
+struct Stack {
+    mock: Arc<MockNotifier>,
+    tx: InboxSender<NotifMsg>,
+    pointer: VirtualPointerClient,
+    screencopy: ScreencopyClient,
+    backdrop: LayerPanelClient,
+    report: std::path::PathBuf,
+    output: (u32, u32),
+    _dir: TempDir,
+    _thread: JoinHandle<()>,
+    // Dropped last: the clients above hold connections to it.
+    _compositor: Compositor,
+}
 
-    mock.set_dnd(true);
-    if let Some(dnd) = mock.get_dnd() {
-        model.set_dnd(dnd);
+impl Stack {
+    fn spawn(theme: Theme) -> Stack {
+        let compositor = Compositor::spawn();
+        let socket = compositor.socket.clone();
+        let socket_path = compositor.socket_path();
+        let (ow, oh) = compositor.output_size();
+        let backdrop = TestClient::map_layer_backdrop(&socket);
+        let dir = TempDir::new(&format!("notif-{}", theme.name()));
+        let report = dir.path().join("report");
+        let mock = Arc::new(MockNotifier::default());
+        let (handshake_tx, handshake_rx) = mpsc::channel::<InboxSender<NotifMsg>>();
+        let thread_mock = mock.clone();
+        let thread_report = report.clone();
+        let thread = std::thread::spawn(move || {
+            let window = match icedtea_ui::window::Window::open_at_path(
+                &socket_path,
+                notif_view::spec(),
+                style::notif_sheet_for(theme),
+                FontDatabase::new(),
+            ) {
+                Ok(window) => window,
+                Err(err) => panic!("the stack could not open its layer surface: {err}"),
+            };
+            let (inbox, tx) = Inbox::<NotifMsg>::new().expect("inbox");
+            if handshake_tx.send(tx).is_err() {
+                return;
+            }
+            let model = NotifView::new(Rc::new(Shared(thread_mock)));
+            let _ = notif_view::build_app(model, inbox)
+                .with_probe_report(thread_report)
+                .run(window);
+        });
+        let tx = handshake_rx
+            .recv_timeout(timeout())
+            .expect("the stack never opened its window");
+        let stack = Stack {
+            mock,
+            tx,
+            pointer: VirtualPointerClient::spawn(&socket),
+            screencopy: ScreencopyClient::spawn(&socket),
+            backdrop,
+            report,
+            output: (ow as u32, oh as u32),
+            _dir: dir,
+            _thread: thread,
+            _compositor: compositor,
+        };
+        stack.wait_for_alloc("notifications");
+        stack
     }
 
-    model.apply_added(mk("chat", 1));
-    assert!(model.visible().is_empty());
-    assert_eq!(model.history().len(), 1);
-    assert!(mock.dnd());
+    /// The surface's top-left corner in output coordinates: top-right
+    /// anchored, inset by the margin on both edges.
+    fn origin(&self) -> (i32, i32) {
+        (
+            self.output.0 as i32 - EDGE_MARGIN - SURFACE_SIZE.0 as i32,
+            EDGE_MARGIN,
+        )
+    }
+
+    /// Show `cards` as the daemon's live set.
+    fn show(&self, cards: Vec<Notification>) {
+        self.mock.set_active(cards.clone());
+        self.tx
+            .send(NotifMsg::Update(NotifUpdate::Snapshot(cards)))
+            .expect("the stack is still running");
+    }
+
+    fn report(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.report)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The last frame block's `alloc` boxes, in output coordinates.
+    fn allocations(&self) -> Vec<(String, (i32, i32, i32, i32))> {
+        let lines = self.report();
+        let start = lines
+            .iter()
+            .rposition(|l| l.starts_with("frame "))
+            .map_or(0, |i| i + 1);
+        let (ox, oy) = self.origin();
+        lines[start..]
+            .iter()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() != 6 || f[0] != "alloc" {
+                    return None;
+                }
+                let n = |s: &str| s.parse::<f32>().map_or(0, |v| v.round() as i32);
+                Some((
+                    f[1].to_string(),
+                    (ox + n(f[2]), oy + n(f[3]), n(f[4]), n(f[5])),
+                ))
+            })
+            .collect()
+    }
+
+    fn alloc(&self, id: &str) -> Option<(i32, i32, i32, i32)> {
+        self.allocations()
+            .into_iter()
+            .find(|(found, _)| found == id)
+            .map(|(_, rect)| rect)
+    }
+
+    fn wait_for_alloc(&self, id: &str) -> (i32, i32, i32, i32) {
+        self.wait(|s| s.alloc(id), &format!("an allocation for {id}"))
+    }
+
+    fn wait<T>(&self, probe: impl Fn(&Stack) -> Option<T>, what: &str) -> T {
+        let deadline = Instant::now() + timeout();
+        while Instant::now() < deadline {
+            if let Some(found) = probe(self) {
+                return found;
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!(
+            "{what} did not appear within {:?}; the report holds {:?}",
+            timeout(),
+            self.report()
+        );
+    }
+
+    /// Left-click at `(x, y)`, with the settle `support::Panel::click_button`
+    /// documents (pointer focus follows motion asynchronously).
+    fn click(&mut self, x: i32, y: i32) {
+        self.pointer
+            .motion_absolute(f64::from(x), f64::from(y), self.output.0, self.output.1);
+        self.pointer.frame();
+        self.pointer.pump();
+        for _ in 0..24 {
+            std::thread::sleep(Duration::from_millis(25));
+            self.pointer.pump();
+        }
+        for pressed in [true, false] {
+            self.pointer
+                .button(icedtea_ui::window::pointer::BTN_LEFT, pressed);
+            self.pointer.frame();
+            self.pointer.pump();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.pointer.pump();
+    }
+
+    /// How many button events the backdrop has seen.
+    fn backdrop_buttons(&mut self) -> usize {
+        self.backdrop.pump();
+        self.backdrop.pointer_buttons().len()
+    }
+
+    /// Wait until `id`'s box shows something other than the backdrop.
+    fn wait_for_paint(&mut self, id: &str) {
+        let rect = self.wait_for_alloc(id);
+        let deadline = Instant::now() + timeout();
+        while Instant::now() < deadline {
+            let frame = self.screencopy.capture();
+            if support::paints_something(&frame, rect, BACKDROP) {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!("{id} at {rect:?} never painted within {:?}", timeout());
+    }
+
+    fn capture_settled(&mut self) -> CapturedFrame {
+        let deadline = Instant::now() + timeout();
+        let mut previous = self.screencopy.capture();
+        let mut streak = 1u32;
+        while Instant::now() < deadline {
+            std::thread::sleep(POLL);
+            let next = self.screencopy.capture();
+            if next.bytes == previous.bytes {
+                streak += 1;
+                if streak >= 10 {
+                    return next;
+                }
+            } else {
+                streak = 1;
+            }
+            previous = next;
+        }
+        panic!("the output never settled within {:?}", timeout());
+    }
+}
+
+/// The fixture card plus a "Reply" button: `default` is the body's click,
+/// never a button of its own.
+fn with_reply(app: &str, id: u32) -> Notification {
+    let mut n = mk_test_notification(app, id);
+    n.actions.push(NotificationAction {
+        key: "reply".into(),
+        label: "Reply".into(),
+    });
+    n
+}
+
+fn critical(app: &str, id: u32) -> Notification {
+    let mut n = mk_test_notification(app, id);
+    n.urgency = Urgency::Critical;
+    n.summary = "Battery critically low".into();
+    n.body = "Plug in now, or the session <b>suspends</b> in 2 minutes.".into();
+    n
+}
+
+fn plain(app: &str, id: u32) -> Notification {
+    let mut n = mk_test_notification(app, id);
+    n.actions.clear();
+    n.icon = IconSource::Named("dialog-information".into());
+    n.body.clear();
+    n
+}
+
+/// A card whose icon is raw `image-data`: a solid red square.
+fn with_pixels(app: &str, id: u32) -> Notification {
+    let mut n = mk_test_notification(app, id);
+    n.icon = IconSource::Pixels {
+        width: 8,
+        height: 8,
+        rowstride: 8 * 4,
+        has_alpha: true,
+        bits_per_sample: 8,
+        channels: 4,
+        data: [0xe0, 0x20, 0x20, 0xff].repeat(64),
+    };
+    n
+}
+
+/// Every card, and every part of every card, paints over the backdrop: the
+/// gallery gate's rule (spec §7), applied to the stack.
+fn every_card_paints_at_rest(theme: Theme) {
+    let mut stack = Stack::spawn(theme);
+    stack.show(vec![
+        with_reply("Mail", 1),
+        critical("Power", 2),
+        plain("Updates", 3),
+        with_pixels("Chat", 4),
+    ]);
+    for id in [
+        "notif_1",
+        "notif_2",
+        "notif_3",
+        "notif_close_1",
+        "notif_action_1_0",
+        "notif_icon_4",
+    ] {
+        stack.wait_for_alloc(id);
+    }
+    // The report is written at layout, before the frame reaches the output:
+    // wait for the cards themselves to show, then for the output to settle.
+    stack.wait_for_paint("notif_1");
+    let frame = stack.capture_settled();
+    let background =
+        support::pixel(&frame, 4, stack.output.1 - 4).expect("a backdrop pixel inside the frame");
+    let mut blank = Vec::new();
+    for (id, rect) in stack.allocations() {
+        if !support::paints_something(&frame, rect, background) {
+            blank.push(format!("{id} at {rect:?}"));
+        }
+    }
+    assert!(
+        blank.is_empty(),
+        "{}: these painted nothing at rest: {blank:?}",
+        theme.name()
+    );
+
+    // The raw-pixel icon draws its own pixels, not just the card behind it.
+    let (ix, iy, iw, ih) = stack.alloc("notif_icon_4").expect("the pixel icon");
+    let centre = support::pixel(&frame, (ix + iw / 2) as u32, (iy + ih / 2) as u32)
+        .expect("inside the frame");
+    assert!(
+        support::same(centre, (0xe0, 0x20, 0x20)),
+        "{}: the image-data icon painted {centre:?}, not its red",
+        theme.name()
+    );
+
+    // The surface is transparent beyond the stack: a point inside the
+    // surface but below the last card shows the backdrop.
+    let (sx, sy, sw, sh) = stack.wait_for_alloc("notifications");
+    let (ox, oy) = stack.origin();
+    assert_eq!(
+        (sx, sy),
+        (ox, oy),
+        "the stack hangs from the surface's top edge"
+    );
+    let below = (sx + sw / 2, sy + sh + 20);
+    assert!(
+        below.1 < oy + SURFACE_SIZE.1 as i32,
+        "the probe stays inside the surface"
+    );
+    assert!(below.0 > ox);
+    let got = support::pixel(&frame, below.0 as u32, below.1 as u32).expect("inside the frame");
+    assert!(
+        support::same(got, background),
+        "{}: the empty part of the surface painted {got:?} over the backdrop {background:?}",
+        theme.name()
+    );
 }
 
 #[test]
-fn suppression_hides_only_the_suppressed_card() {
-    let mut model = NotifModel::default();
-    model.apply_added(mk("chat", 1));
-    model.apply_added(mk("chat", 2));
-    model.set_dnd(true);
+fn every_card_paints_at_rest_in_the_light_theme() {
+    every_card_paints_at_rest(Theme::Light);
+}
 
-    // Unknown ids are a no-op: a suppression must never wipe the stack.
-    model.apply_suppressed(999);
-    assert_eq!(model.visible().len(), 2);
+#[test]
+fn every_card_paints_at_rest_in_the_dark_theme() {
+    every_card_paints_at_rest(Theme::Dark);
+}
 
-    model.apply_suppressed(1);
-    assert_eq!(model.visible().len(), 1);
-    assert_eq!(model.visible()[0].id, 2);
-    // ...and both center entries survive the suppression.
-    assert_eq!(model.history().len(), 2);
+#[test]
+fn every_card_paints_at_rest_in_the_high_contrast_theme() {
+    every_card_paints_at_rest(Theme::HighContrast);
+}
+
+/// The surface takes the pointer only where a card is: a click on its empty
+/// part reaches the surface beneath, and a click on a card activates it.
+#[test]
+fn clicks_pass_through_everywhere_but_the_cards() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let (ox, oy) = stack.origin();
+    let middle = (
+        ox + SURFACE_SIZE.0 as i32 / 2,
+        oy + SURFACE_SIZE.1 as i32 / 2,
+    );
+
+    // No cards: the whole surface is a hole.
+    let before = stack.backdrop_buttons();
+    stack.click(middle.0, middle.1);
+    assert!(
+        stack
+            .backdrop
+            .wait_until(|b| b.pointer_buttons().len() >= before + 2),
+        "a click on the empty stack never reached the surface beneath"
+    );
+
+    // One card: a click on it is the stack's, and asks the daemon to close it.
+    stack.show(vec![mk_test_notification("Mail", 7)]);
+    let (bx, by, bw, bh) = stack.wait_for_alloc("notif_body_7");
+    let before = stack.backdrop_buttons();
+    stack.click(bx + bw / 2, by + bh / 2);
+    let deadline = Instant::now() + timeout();
+    while stack.mock.closed().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(stack.mock.closed(), vec![7], "the card's click closes it");
+    assert_eq!(
+        stack.mock.invoked(),
+        vec![(7, "default".to_string())],
+        "a click on the body is the notification's default action"
+    );
+    assert_eq!(
+        stack.backdrop_buttons(),
+        before,
+        "a click on a card must not also reach the surface beneath"
+    );
+
+    // And below the card, the surface is still a hole.
+    stack.show(vec![mk_test_notification("Mail", 8)]);
+    let (cx, cy, cw, ch) = stack.wait_for_alloc("notif_8");
+    let below = (cx + cw / 2, cy + ch + 40);
+    let before = stack.backdrop_buttons();
+    stack.click(below.0, below.1);
+    assert!(
+        stack
+            .backdrop
+            .wait_until(|b| b.pointer_buttons().len() >= before + 2),
+        "a click below the card never reached the surface beneath"
+    );
+}
+
+/// An action button invokes its own action through the daemon and closes
+/// the card; the `default` action has no button.
+#[test]
+fn an_action_button_invokes_its_action() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    stack.show(vec![with_reply("Mail", 9)]);
+    let (x, y, w, h) = stack.wait_for_alloc("notif_action_9_0");
+    assert!(
+        stack.alloc("notif_action_9_1").is_none(),
+        "one button only: `default` is the body's click"
+    );
+    stack.click(x + w / 2, y + h / 2);
+    let deadline = Instant::now() + timeout();
+    while stack.mock.invoked().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(stack.mock.invoked(), vec![(9, "reply".to_string())]);
+    assert_eq!(stack.mock.closed(), vec![9]);
 }
