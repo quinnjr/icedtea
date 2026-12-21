@@ -100,12 +100,28 @@ impl DecodedPicture {
             .map(|image| DecodedPicture(Rc::new(image)))
     }
 
-    /// An encoded image file. `None` for a file that is missing, larger than
-    /// a few MiB, undecodable, or decodes to an oversized image.
+    /// An encoded image file. `None` for a file that is missing, not a
+    /// regular file, larger than a few MiB, undecodable, or that declares an
+    /// oversized image.
+    ///
+    /// The path often comes from another process, so nothing here may block
+    /// or balloon: the open is non-blocking (a FIFO with no writer, or a
+    /// device, would otherwise stall the caller's event loop forever), only a
+    /// regular file is read, and the header's declared size is checked before
+    /// a single pixel is decoded (a small file can declare a huge canvas).
     #[must_use]
     pub fn from_file(path: &Path) -> Option<Self> {
         use std::io::Read as _;
-        let file = std::fs::File::open(path).ok()?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_PICTURE_FILE {
+            return None;
+        }
         let mut bytes = Vec::new();
         file.take(MAX_PICTURE_FILE + 1)
             .read_to_end(&mut bytes)
@@ -113,9 +129,13 @@ impl DecodedPicture {
         if bytes.len() as u64 > MAX_PICTURE_FILE {
             return None;
         }
-        let image = skia_rs_safe::codec::decode_image(&bytes).ok()?;
         let side_ok =
             |side: i32| u32::try_from(side).is_ok_and(|side| side > 0 && side <= MAX_DECODED_SIDE);
+        let (width, height) = skia_rs_safe::codec::get_image_dimensions(&bytes).ok()?;
+        if !side_ok(width) || !side_ok(height) {
+            return None;
+        }
+        let image = skia_rs_safe::codec::decode_image(&bytes).ok()?;
         if !side_ok(image.width()) || !side_ok(image.height()) {
             return None;
         }
@@ -377,6 +397,30 @@ mod tests {
         let junk = dir.join("junk.png");
         std::fs::write(&junk, b"not an image").expect("write");
         assert!(DecodedPicture::from_file(&junk).is_none());
+
+        // A FIFO with no writer must not block the caller.
+        let fifo = dir.join("fifo.png");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("mkfifo");
+        assert!(DecodedPicture::from_file(&fifo).is_none());
+
+        // A small file declaring an oversized canvas is refused from its
+        // header alone.
+        let big = MAX_DECODED_SIDE + 1;
+        let image = skia_rs_safe::codec::Image::from_color(big as i32, 1, 0xff00_00ff)
+            .expect("an oversized image");
+        let png = {
+            use skia_rs_safe::codec::{ImageEncoder as _, PngEncoder};
+            PngEncoder::new().encode_bytes(&image).expect("encode")
+        };
+        let bomb = dir.join("wide.png");
+        std::fs::write(&bomb, png).expect("write");
+        assert!(DecodedPicture::from_file(&bomb).is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
