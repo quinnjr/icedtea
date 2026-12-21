@@ -397,6 +397,12 @@ struct NodeCtx {
     /// minimums this floors the *content* box (see this module's own header),
     /// so a widget with padding ends up at least this big inside its chrome.
     size_floor: (f32, f32),
+    /// A ceiling on the node's own `(width, height)` in px (the content box,
+    /// like [`NodeCtx::size_floor`] and the root's CSS floor), or
+    /// `None` on an axis with none. Only the window root carries one: a
+    /// surface is exactly its configured size, never wider for its content
+    /// (see [`LayoutTree::set_size_cap`]).
+    size_cap: (Option<f32>, Option<f32>),
     /// `GtkWidget:visible`. A hidden node keeps its place in the CSS tree —
     /// GTK's own node trees list hidden nodes, and this crate's vendored
     /// §5.2 fixtures with them — but takes no space, receives no events and
@@ -524,6 +530,7 @@ impl LayoutTree {
                     env: ResolveEnv::default(),
                     gap_floor: (0.0, 0.0),
                     size_floor: (0.0, 0.0),
+                    size_cap: (None, None),
                     displayed: true,
                 };
                 let id = self.tree.new_leaf_with_context(Style::default(), ctx)?;
@@ -923,6 +930,28 @@ impl LayoutTree {
         self.write_taffy_style(id);
     }
 
+    /// Cap `node`'s size at `(w, h)` px, `None` meaning no cap on that axis.
+    /// Like the floors, the cap is on the content box (`box_sizing:
+    /// content-box`).
+    ///
+    /// The window root's other half of "exactly the configured size": its
+    /// CSS floor (`min-width`/`min-height`) keeps it from being smaller, and
+    /// this keeps it from being larger. Without it a flex root whose width is
+    /// auto takes its content's max-content width, so one long unwrapped
+    /// label widens the whole surface's layout past what the compositor
+    /// shows, and every wrapping text inside lays out on one line.
+    pub fn set_size_cap(&mut self, node: &Node, w: Option<f32>, h: Option<f32>) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            tracing::debug!(node = %node.name(), "set_size_cap on an unsynced node");
+            return;
+        };
+        let clamp = |px: Option<f32>| px.filter(|v| v.is_finite()).map(|v| v.max(0.0));
+        if let Some(ctx) = self.tree.get_node_context_mut(id) {
+            ctx.size_cap = (clamp(w), clamp(h));
+        }
+        self.write_taffy_style(id);
+    }
+
     /// Show or hide `node` and its subtree — `GtkWidget:visible`.
     ///
     /// A hidden node stays in the CSS tree (so a fixture that names it still
@@ -1153,7 +1182,7 @@ impl LayoutTree {
         let Some(ctx) = self.tree.get_node_context(id) else {
             return;
         };
-        let (node, style, container, child, env, gap_floor, size_floor, displayed) = (
+        let (node, style, container, child, env, gap_floor, size_floor, size_cap, displayed) = (
             ctx.node.clone(),
             Rc::clone(&ctx.style),
             ctx.container,
@@ -1161,9 +1190,16 @@ impl LayoutTree {
             ctx.env,
             ctx.gap_floor,
             ctx.size_floor,
+            ctx.size_cap,
             ctx.displayed,
         );
         let mut taffy_style = Self::box_model_style(&style, &env, gap_floor, size_floor);
+        if let Some(w) = size_cap.0 {
+            taffy_style.max_size.width = length(w);
+        }
+        if let Some(h) = size_cap.1 {
+            taffy_style.max_size.height = length(h);
+        }
         Self::container_style(container, node.direction(), &mut taffy_style);
         if let Some(viewport) = self.viewports.get(&id) {
             Self::viewport_style(&viewport.spec, size_floor, &mut taffy_style);

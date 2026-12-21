@@ -303,6 +303,13 @@ pub fn layout_tree(
     // where they are folded into the styles `write_styles` just wrote,
     // immediately before the axes they affect are computed.
     crate::widgets::flush_layout(tree);
+    // The root is the surface: floored at the available size by
+    // `write_styles`, and its width capped at it here, so content wider than
+    // the surface wraps or ellipsizes inside it instead of widening the whole
+    // layout (`LayoutTree::set_size_cap`). Width only: every minimum here is
+    // an explicit 0, so a height cap would squeeze a too-tall column's
+    // children to nothing instead of letting it overflow and clip.
+    tree.set_size_cap(root, available.0, None);
     let space = taffy::Size {
         width: available.0.map_or(
             taffy::AvailableSpace::MaxContent,
@@ -702,6 +709,63 @@ mod tests {
         );
         // Allocations are absolute, so a nested node is offset by its parent.
         assert!(label_alloc.border_box.y >= button_alloc.border_box.y);
+    }
+
+    #[test]
+    fn content_wider_than_the_surface_does_not_widen_the_root() {
+        // A leaf far wider than the surface (a long unwrapped text): the root
+        // is the surface, so it stays the available width, not the content's.
+        let (sheet, env, window, button, label) = fixture();
+        let mut styles = StyleMap::new();
+        let mut anims = Animations::new();
+        restyle_tree(
+            &window,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut anims,
+            Duration::ZERO,
+        );
+        let mut containers: HashMap<NodeAddr, Container> = HashMap::new();
+        containers.insert(
+            node_addr(&window),
+            Container::Box {
+                direction: BoxDirection::Column,
+            },
+        );
+        containers.insert(
+            node_addr(&button),
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
+        containers.insert(node_addr(&label), Container::Leaf);
+        let mut tree = LayoutTree::new();
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 3000.0,
+            height: 16.0,
+        });
+        layout_tree(
+            &window,
+            &styles,
+            &containers,
+            &mut tree,
+            &env,
+            (Some(200.0), Some(10.0)),
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        let root = tree.allocation(&window).expect("window allocation");
+        assert!(
+            root.content_box.height >= 16.0,
+            "a too-tall root overflows rather than squeezing its content: {}",
+            root.content_box.height
+        );
+        assert!(
+            (root.content_box.width - 200.0).abs() < 0.5,
+            "the root took its content's width: {}",
+            root.content_box.width
+        );
     }
 
     #[test]

@@ -156,6 +156,13 @@ pub fn restyle(
             stack.push((child, Some(std::rc::Rc::clone(&computed))));
         }
     }
+    // The ceiling half of "the root is the surface" (the floor is above), on
+    // the width only: see `view::render::layout_tree`.
+    let width = match available.width {
+        taffy::AvailableSpace::Definite(v) => Some(v),
+        _ => None,
+    };
+    tree.set_size_cap(root, width, None);
     tree.compute(root, available, measure)
 }
 
@@ -4144,5 +4151,47 @@ mod tests {
             !release_matches(None, 7),
             "a slot the pool never had is not ours"
         );
+    }
+}
+
+#[cfg(test)]
+mod root_size_tests {
+    use super::{StyleMap, restyle};
+    use crate::css::cascade::CompiledSheet;
+    use crate::css::computed::ResolveEnv;
+    use crate::css::node::Node;
+    use crate::layout::{FixedMeasure, LayoutTree};
+
+    #[test]
+    fn the_root_is_exactly_the_available_width_whatever_its_content() {
+        // A leaf far wider than the surface must not widen the root: the
+        // floor keeps it from being narrower, the cap from wider.
+        let root = Node::new("window");
+        let wide = Node::new("label");
+        root.append_child(&wide);
+        let sheet = CompiledSheet::compile("");
+        let env = ResolveEnv::default();
+        let mut tree = LayoutTree::new();
+        let mut styles = StyleMap::new();
+        let mut measure = FixedMeasure(taffy::Size {
+            width: 3000.0,
+            height: 20.0,
+        });
+        restyle(
+            &root,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(160.0),
+            },
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        let alloc = tree.allocation(&root).expect("root allocation");
+        assert!((alloc.content_box.width - 300.0).abs() < 0.5, "{alloc:?}");
+        assert!((alloc.content_box.height - 160.0).abs() < 0.5, "{alloc:?}");
     }
 }
