@@ -270,9 +270,10 @@ impl Stack {
         );
     }
 
-    /// Left-click at `(x, y)`, with the settle `support::Panel::click_button`
-    /// documents (pointer focus follows motion asynchronously).
-    fn click(&mut self, x: i32, y: i32) {
+    /// Rest the pointer at `(x, y)`, with the settle
+    /// `support::Panel::click_button` documents (pointer focus follows motion
+    /// asynchronously).
+    fn point_at(&mut self, x: i32, y: i32) {
         self.wait_for_region();
         self.pointer
             .motion_absolute(f64::from(x), f64::from(y), self.output.0, self.output.1);
@@ -291,12 +292,21 @@ impl Stack {
         self.pointer.frame();
         self.pointer.pump();
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    fn button(&mut self, pressed: bool) {
+        self.pointer
+            .button(icedtea_ui::window::pointer::BTN_LEFT, pressed);
+        self.pointer.frame();
+        self.pointer.pump();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    /// Left-click at `(x, y)`.
+    fn click(&mut self, x: i32, y: i32) {
+        self.point_at(x, y);
         for pressed in [true, false] {
-            self.pointer
-                .button(icedtea_ui::window::pointer::BTN_LEFT, pressed);
-            self.pointer.frame();
-            self.pointer.pump();
-            std::thread::sleep(Duration::from_millis(25));
+            self.button(pressed);
         }
         self.pointer.pump();
     }
@@ -489,6 +499,97 @@ fn every_card_paints_at_rest_in_the_dark_theme() {
 #[test]
 fn every_card_paints_at_rest_in_the_high_contrast_theme() {
     every_card_paints_at_rest(Theme::HighContrast);
+}
+
+/// The background of `rect` (its commonest colour) and the best contrast
+/// ratio any of its pixels has against it (WCAG 2's formula: 21 is black on
+/// white, 4.5 what body text needs).
+fn background_and_contrast(frame: &CapturedFrame, rect: Px) -> ((u8, u8, u8), f32) {
+    let (x0, y0, w, h) = rect;
+    let mut counts = std::collections::HashMap::<(u8, u8, u8), usize>::new();
+    for (x, y) in (y0..y0 + h).flat_map(|y| (x0..x0 + w).map(move |x| (x, y))) {
+        if let Some(pixel) = support::pixel(frame, x as u32, y as u32) {
+            *counts.entry(pixel).or_default() += 1;
+        }
+    }
+    let luminance = |(r, g, b): (u8, u8, u8)| {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let background = *counts
+        .iter()
+        .max_by_key(|(pixel, n)| (**n, **pixel))
+        .expect("the box is on the output")
+        .0;
+    let under = luminance(background);
+    let best = counts
+        .keys()
+        .map(|&pixel| {
+            let over = luminance(pixel);
+            (over.max(under) + 0.05) / (over.min(under) + 0.05)
+        })
+        .fold(1.0, f32::max);
+    (background, best)
+}
+
+/// A card's text can be read under the pointer, and while pressed, as well as
+/// at rest. Mutation check: drop the `button.flat:hover` rule from
+/// `style.css`; the light themes put light text on their own light hover
+/// background and this fails.
+fn a_hovered_card_can_be_read(theme: Theme) {
+    let mut stack = Stack::spawn(theme);
+    stack.show(vec![mk_test_notification("Mail", 1)]);
+    let (x, y, w, h) = stack.wait_for_alloc("notif_body_1");
+    stack.wait_for_paint("notif_1");
+    // Inside the button, clear of its rounded corners.
+    let inner = (x + 6, y + 3, w - 12, h - 6);
+    let frame = stack.capture_settled();
+    let (rest, contrast) = background_and_contrast(&frame, inner);
+    assert!(contrast >= 7.0, "{}: {contrast:.1} at rest", theme.name());
+    stack.point_at(x + w / 2, y + h / 2);
+    let mut last = rest;
+    for state in ["hovered", "pressed"] {
+        if state == "pressed" {
+            stack.button(true);
+        }
+        let frame = stack.capture_settled();
+        let (background, contrast) = background_and_contrast(&frame, inner);
+        assert_ne!(
+            background,
+            last,
+            "{}: nothing shows it {state}",
+            theme.name()
+        );
+        assert!(
+            contrast >= 7.0,
+            "{}: text on {background:?} has a contrast of only {contrast:.1} while {state}",
+            theme.name()
+        );
+        last = background;
+    }
+    stack.button(false);
+}
+
+#[test]
+fn a_hovered_card_can_be_read_in_the_light_theme() {
+    a_hovered_card_can_be_read(Theme::Light);
+}
+
+#[test]
+fn a_hovered_card_can_be_read_in_the_dark_theme() {
+    a_hovered_card_can_be_read(Theme::Dark);
+}
+
+#[test]
+fn a_hovered_card_can_be_read_in_the_high_contrast_theme() {
+    a_hovered_card_can_be_read(Theme::HighContrast);
 }
 
 /// The surface takes the pointer only where a card is: a click on its empty

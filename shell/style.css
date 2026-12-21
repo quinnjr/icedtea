@@ -219,6 +219,21 @@
     color: #e6e6e6;
 }
 
+/* Hover and press likewise: the light themes give `button.flat` a light
+   background for both, and the card's light text would vanish into it. Lift
+   the dark card instead, by the same amounts in every theme. */
+.notification button.flat:hover {
+    color: #e6e6e6;
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: none;
+}
+
+.notification button.flat:active {
+    color: #e6e6e6;
+    background-color: rgba(255, 255, 255, 0.18);
+    background-image: none;
+}
+
 .notification .actions button {
     margin: 2px;
 }
