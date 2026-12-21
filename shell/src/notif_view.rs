@@ -8,14 +8,47 @@
 //! empty part passes clicks through to whatever is beneath.
 //!
 //! The daemon is the source of truth: cards arrive from the
-//! [`notif_client`](crate::notif_client) worker as [`NotifUpdate`]s, and the
+//! [`notif_client`](crate::notif_client) as [`NotifUpdate`]s, and the
 //! daemon alone expires and closes notifications. The only thing the stack
 //! decides for itself is when a *popup* has been up long enough: its timer
 //! retires the popup, and the notification stays live (and in the center)
 //! until the daemon expires it or the user dismisses it.
+//!
+//! # Staying true to the daemon
+//!
+//! A surface shows the daemon's cards, or knows that it may not. One thread,
+//! the [`Forwarder`], keeps account of which, and does all the reading:
+//!
+//! ```text
+//!   DOWN ──Up──▶ UNSEEDED ──a snapshot read──▶ SEEDED ──a signal──▶ (applied)
+//!    ▲            │  ▲  ▲                        │
+//!    │            └──┘  └────────────────────────┤ Up, Stale, a card that
+//!    │   the read failed: again, after           │ could not be read, or
+//!    │   a growing pause                         │ another surface
+//!    └──────────────────── Down ─────────────────┘
+//! ```
+//!
+//! - **Down:** no daemon can be reached. Nothing is read; the link
+//!   ([`BusLink`](crate::bus_link::BusLink)) says `Up` as soon as one can.
+//! - **Unseeded:** the surface may be missing something. Whatever happens
+//!   next, a signal or the pause running out, a [`Snapshot`] is read. Signals
+//!   themselves are not passed on: the snapshot is read after them and has
+//!   what they say in it.
+//! - **Seeded:** each signal is passed on as it comes. One about a change
+//!   the snapshot already had changes nothing ([`Card::succeed`]).
+//!
+//! A snapshot is the daemon's state as of one moment and reaches the surface
+//! as one message ([`NotifMsg::Seed`]). A surface that has had none yet
+//! ([`NotifView::seeded`]) decides nothing: it lets go of no hold that its
+//! predecessor left, and forgets no card. With the first, and each one after,
+//! the holds it wants are compared with those the daemon says it has.
+//!
+//! So whatever is lost on the way, a signal, a reply or a command, one
+//! snapshot puts right; and one is read again and again until it arrives.
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,8 +64,9 @@ use icedtea_ui::widgets::picture::{DecodedPicture, picture_sized, source_fits};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+use crate::bus_link::next_pause;
 use crate::notif_client::{
-    Card, HISTORY_MAX, NotifModel, NotifUpdate, NotifierCommands, Unreachable,
+    Card, HISTORY_MAX, NotifModel, NotifUpdate, NotifierCommands, Snapshot, Unreachable,
 };
 
 /// The surface's committed size. The width is the stack's; the height fits
@@ -145,12 +179,21 @@ pub struct Ready {
     pub image: Option<DecodedPicture>,
 }
 
+/// A [`Snapshot`] ready for the stack, as [`Ready`] is for one card.
+#[derive(Clone, Debug)]
+pub struct Seed {
+    pub dnd: bool,
+    pub cards: Vec<Ready>,
+    pub hidden: Option<Vec<(u32, u64)>>,
+    pub held: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum NotifMsg {
-    /// The daemon's whole active set: a cold start, a worker reconnect, or a
-    /// surface reopening.
-    Seed(Arc<Vec<Ready>>),
+    /// The daemon's whole state: a cold start, a reconnect, a surface
+    /// reopening, or anything else that may have left the stack behind.
+    Seed(Arc<Seed>),
     /// One card, new or replaced in place.
     Arrived(Arc<Ready>),
     /// The daemon closed a card.
@@ -160,9 +203,6 @@ pub enum NotifMsg {
     DaemonExpired(u32),
     /// DND hid a card without closing it.
     Suppressed(u32),
-    /// After a seed under DND: the cards it still hides, as `(id,
-    /// created_at_ms)`. Any other hidden card was closed in the meantime.
-    StillHidden(Arc<Vec<(u32, u64)>>),
     /// The daemon's do-not-disturb flag.
     Dnd(bool),
     /// A card's popup timer ran out. `generation` tells a stale timer (one
@@ -195,6 +235,10 @@ pub struct NotifView {
     pub stack: NotifModel,
     cmds: Rc<dyn NotifierCommands>,
     next_generation: u64,
+    /// Whether the daemon's state has reached this surface. Until then the
+    /// model is what the last surface left: it says which popups were seen
+    /// and which cards are held, and nothing of what is live now.
+    seeded: bool,
     /// Where the model goes when this surface ends ([`Kept`]).
     kept: Option<Kept>,
     /// How long a card's popup stays up, by urgency ([`timeout_for`]).
@@ -208,6 +252,7 @@ impl NotifView {
             stack: NotifModel::default(),
             cmds,
             next_generation: 0,
+            seeded: false,
             kept: None,
             timeout: timeout_for,
         }
@@ -264,14 +309,17 @@ impl NotifView {
     /// timed nor hovered, stop the clocks of those off it, and have the
     /// daemon stop and start its own along with them.
     fn sync(&mut self) -> Cmd<NotifMsg> {
-        self.sync_holds(false)
+        self.sync_holds(None)
     }
 
-    /// [`NotifView::sync`]; `afresh` asks for every hold again (see
+    /// [`NotifView::sync`], with the holds the daemon says it has (see
     /// [`NotifModel::holds`]).
-    fn sync_holds(&mut self, afresh: bool) -> Cmd<NotifMsg> {
+    fn sync_holds(&mut self, confirmed: Option<&[u32]>) -> Cmd<NotifMsg> {
+        if !self.seeded {
+            return Cmd::None;
+        }
         self.stack.settle(MAX_SHOWN);
-        for (id, hold) in self.stack.holds(MAX_SHOWN, afresh) {
+        for (id, hold) in self.stack.holds(MAX_SHOWN, confirmed) {
             self.cmds.hold_expiry(id, hold);
         }
         let due: Vec<u32> = self
@@ -304,29 +352,29 @@ impl Drop for NotifView {
         };
         // No leave will come for a card under the pointer: let go of it now,
         // as there may be no next surface to do it.
-        self.stack.pointer_gone();
-        for (id, hold) in self.stack.holds(MAX_SHOWN, false) {
-            self.cmds.hold_expiry(id, hold);
+        // (A surface never seeded has nothing of its own to let go of.)
+        if self.seeded {
+            self.stack.pointer_gone();
+            for (id, hold) in self.stack.holds(MAX_SHOWN, None) {
+                self.cmds.hold_expiry(id, hold);
+            }
+            self.stack.surface_ended();
         }
-        self.stack.surface_ended();
         *kept = std::mem::take(&mut self.stack);
     }
 }
 
 pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
     match msg {
-        NotifMsg::Seed(ready) => {
-            m.stack.reseed(
-                ready
-                    .iter()
-                    .map(|r| (r.card.clone(), r.image.clone()))
-                    .collect(),
-            );
-            m.sync_holds(true)
-        }
-        NotifMsg::StillHidden(hidden) => {
-            m.stack.still_hidden(&hidden);
-            m.sync()
+        NotifMsg::Seed(seed) => {
+            let cards = seed
+                .cards
+                .iter()
+                .map(|r| (r.card.clone(), r.image.clone()))
+                .collect();
+            m.stack.seed(seed.dnd, cards, seed.hidden.as_deref());
+            m.seeded = true;
+            m.sync_holds(Some(&seed.held))
         }
         NotifMsg::Arrived(ready) => {
             m.stack.arrive(ready.card.clone(), ready.image.clone());
@@ -618,8 +666,8 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let digit = |at: usize| char::from(*bytes.get(at)?).to_digit(16);
+            out.push(u8::try_from(digit(i + 1)? * 16 + digit(i + 2)?).ok()?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -869,41 +917,25 @@ pub fn build_app(model: NotifView, inbox: Inbox<NotifMsg>) -> App<NotifView, Not
         .on_frame(frame_hook())
 }
 
-/// The path from the notification worker to the live stack surface.
+/// What the stack's surfaces and the [`Forwarder`] that feeds them share:
+/// which surface is live, the model between surfaces, and the daemon.
 ///
-/// Everything that touches the bus or a file on the stack's behalf happens
-/// here, on the caller's thread (the worker's forward thread, or a surface's
-/// seeding thread), never on the stack's own: fetching a card, reading the
-/// active set, decoding an image. That work is serialized by its own lock,
-/// so a seed and the deltas around it reach the inbox in the order they
-/// were read: a delta processed before the seed's read is reflected in it,
-/// one after it is queued behind it. Attaching, detaching and the kept model
-/// never take that lock: a stalled daemon or file must not hold up a
-/// surface opening.
+/// Nothing here is ever held for longer than it takes to read or swap it: a
+/// stalled daemon or file holds up the forwarder, never a surface opening.
 #[derive(Clone)]
 pub struct Bridge {
-    /// Which surface is live; held only to read or swap it.
-    link: Arc<Mutex<Link>>,
-    /// The bus and file work, one at a time, in order.
-    resolver: Arc<Mutex<Resolver>>,
+    /// The live surface's inbox, by the surface's number; `None` while no
+    /// surface is open.
+    live: Arc<Mutex<(u64, Option<InboxSender<NotifMsg>>)>>,
     /// The model between surfaces.
     kept: Kept,
-    /// The one notifier connection, the stack surfaces' commands (dismiss,
-    /// invoke) and the bridge's reads (`GetActive`, `GetNotification`)
-    /// alike: its reads wait for the commands sent before them, so a seed
-    /// never shows a card the user has just dismissed.
+    /// The daemon: the forwarder's reads and the surfaces' commands
+    /// (dismiss, invoke) go one way, and its reads wait for the commands
+    /// issued before them, so a seed never shows a card the user has just
+    /// dismissed.
     cmds: Arc<dyn NotifierCommands + Send + Sync>,
-}
-
-struct Link {
-    /// The live surface's inbox and its generation; `None` while no surface
-    /// is open (updates are dropped; the next surface seeds afresh).
-    sender: Option<(u64, InboxSender<NotifMsg>)>,
-    generation: u64,
-    /// The live surface is missing cards, because its seed or the read of a
-    /// new card failed (the daemon was busy or gone): the next update seeds
-    /// it first.
-    seed_failed: bool,
+    /// To the forwarder's own queue.
+    updates: Sender<NotifUpdate>,
 }
 
 /// The stack's model between two surfaces the [`Bridge`] feeds: a surface
@@ -912,178 +944,45 @@ struct Link {
 /// and this is empty.
 pub type Kept = Arc<Mutex<NotifModel>>;
 
-/// How often, and how far apart, a surface's seed is tried before it is
-/// left to the next update (see [`Link::seed_failed`]).
-const SEED_ATTEMPTS: u32 = 5;
-#[cfg(not(test))]
-const SEED_FIRST_RETRY: Duration = Duration::from_millis(250);
-#[cfg(test)]
-const SEED_FIRST_RETRY: Duration = Duration::from_millis(5);
-
 impl Bridge {
+    /// `updates` leads to the queue that [`Forwarder::run`] works off.
     #[must_use]
-    pub fn new(cmds: Arc<dyn NotifierCommands + Send + Sync>) -> Self {
+    pub fn new(
+        cmds: Arc<dyn NotifierCommands + Send + Sync>,
+        updates: Sender<NotifUpdate>,
+    ) -> Self {
         Bridge {
-            link: Arc::new(Mutex::new(Link {
-                sender: None,
-                generation: 0,
-                seed_failed: false,
-            })),
-            resolver: Arc::new(Mutex::new(Resolver {
-                cmds: Arc::clone(&cmds),
-                icons: IconDecoder::default(),
-            })),
+            live: Arc::default(),
             kept: Kept::default(),
             cmds,
+            updates,
         }
     }
 
-    /// The notifier connection the bridge reads through, for a surface's own
-    /// commands (see the field's doc).
+    /// The daemon, for a surface's own commands (see the field's doc).
     #[must_use]
     pub fn commands(&self) -> Arc<dyn NotifierCommands + Send + Sync> {
         Arc::clone(&self.cmds)
     }
 
-    /// The live surface, as `(generation, inbox, seed_failed)`.
-    fn live(&self) -> Option<(u64, InboxSender<NotifMsg>, bool)> {
-        let link = self.link.lock().ok()?;
-        let (generation, sender) = link.sender.clone()?;
-        Some((generation, sender, link.seed_failed))
+    /// The live surface's number and inbox.
+    fn live(&self) -> Option<(u64, InboxSender<NotifMsg>)> {
+        let live = self.live.lock().ok()?;
+        Some((live.0, live.1.clone()?))
     }
 
-    /// Send `msgs` to the surface attached as `generation`, if it is still
-    /// the live one. A failed send means the surface is closing; its
-    /// successor seeds afresh.
-    fn send_to(&self, generation: u64, msgs: Vec<NotifMsg>) {
-        let Some((current, sender, _)) = self.live() else {
-            return;
-        };
-        if current != generation {
-            return;
-        }
-        for msg in msgs {
-            let _ = sender.send(msg);
-        }
-    }
-
-    /// Hand a worker update to the live surface, resolved. A surface whose
-    /// seed never landed is seeded instead, from a fresh read.
-    pub fn deliver(&self, update: NotifUpdate) {
-        if self.live().is_none() {
-            return;
-        }
-        let Ok(mut resolver) = self.resolver.lock() else {
-            return;
-        };
-        // Read under the resolver lock: the surface may have changed, or
-        // been seeded, while this waited for it.
-        let Some((generation, _, seed_failed)) = self.live() else {
-            return;
-        };
-        if seed_failed && self.seed_once(&mut resolver, generation) {
-            // The fresh seed already reflects this update.
-            return;
-        }
-        let Ok(msgs) = resolver.resolve(update) else {
-            // The card could not be read, which does not mean it is gone:
-            // dropping it here would lose its popup. Read the whole set
-            // instead, now or, failing that too, at the next update.
-            if !self.seed_once(&mut resolver, generation) {
-                self.mark_unseeded(generation);
-            }
-            return;
-        };
-        self.send_to(generation, msgs);
-    }
-
-    /// The surface attached as `generation` lacks a seed: the next update
-    /// seeds it (see [`Link::seed_failed`]).
-    fn mark_unseeded(&self, generation: u64) {
-        if let Ok(mut link) = self.link.lock()
-            && link.generation == generation
-        {
-            link.seed_failed = true;
-        }
-    }
-
-    /// Seed the surface attached as `generation` on a thread of its own,
-    /// started by `spawn`. When none can be started, the next update seeds
-    /// it, on the thread that delivers it.
-    fn seed_aside(
-        &self,
-        generation: u64,
-        spawn: &dyn Fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
-    ) {
-        let seeding = self.clone();
-        if let Err(err) = spawn("notif-seed", Box::new(move || seeding.seed(generation))) {
-            tracing::warn!(%err, "no thread to seed the notification stack; left to the next update");
-            self.mark_unseeded(generation);
-        }
-    }
-
-    /// Make `sender` the live surface's inbox. Returns its generation, for
-    /// seeding it and for detaching it when it ends; `None` when the lock is
-    /// poisoned.
+    /// Make `sender` the live surface's inbox, and have the forwarder seed
+    /// it. Returns the surface's number, for detaching it when it ends;
+    /// `None` when the lock is poisoned.
     pub fn attach(&self, sender: InboxSender<NotifMsg>) -> Option<u64> {
-        let mut link = self.link.lock().ok()?;
-        link.generation += 1;
-        let generation = link.generation;
-        link.sender = Some((generation, sender));
-        link.seed_failed = false;
-        Some(generation)
-    }
-
-    /// Seed the surface attached as `generation` from the daemon, retrying
-    /// a failed read with a growing pause (the lock is free between tries,
-    /// so updates keep flowing). Past the last try the surface is marked
-    /// [`Link::seed_failed`], and the next update seeds it.
-    fn seed(&self, generation: u64) {
-        let mut pause = SEED_FIRST_RETRY;
-        for attempt in 1..=SEED_ATTEMPTS {
-            {
-                let Ok(mut resolver) = self.resolver.lock() else {
-                    return;
-                };
-                if self
-                    .live()
-                    .is_none_or(|(current, _, _)| current != generation)
-                {
-                    return;
-                }
-                if self.seed_once(&mut resolver, generation) {
-                    return;
-                }
-            }
-            tracing::warn!(
-                attempt,
-                "reading the active notifications failed; the stack is unseeded"
-            );
-            if attempt < SEED_ATTEMPTS {
-                std::thread::sleep(pause);
-                pause *= 2;
-            }
-        }
-        self.mark_unseeded(generation);
-        tracing::error!("the notification stack stays unseeded until the next notification update");
-    }
-
-    /// One seed of the surface attached as `generation`, under the resolver
-    /// lock the caller holds: its DND flag first (so the seed is filtered by
-    /// it), then its active set. `false` when the active set could not be
-    /// read.
-    fn seed_once(&self, resolver: &mut Resolver, generation: u64) -> bool {
-        let Some(active) = resolver.cmds.get_active() else {
-            return false;
+        let surface = {
+            let mut live = self.live.lock().ok()?;
+            live.0 += 1;
+            live.1 = Some(sender);
+            live.0
         };
-        let msgs = resolver.seed(active);
-        if let Ok(mut link) = self.link.lock()
-            && link.generation == generation
-        {
-            link.seed_failed = false;
-        }
-        self.send_to(generation, msgs);
-        true
+        let _ = self.updates.send(NotifUpdate::Stale);
+        Some(surface)
     }
 
     /// Where the model waits between surfaces.
@@ -1092,12 +991,112 @@ impl Bridge {
         Arc::clone(&self.kept)
     }
 
-    /// The surface attached as `generation` has ended.
-    fn detach(&self, generation: u64) {
-        if let Ok(mut link) = self.link.lock()
-            && link.sender.as_ref().is_some_and(|(g, _)| *g == generation)
+    /// The surface numbered `surface` has ended.
+    fn detach(&self, surface: u64) {
+        if let Ok(mut live) = self.live.lock()
+            && live.0 == surface
         {
-            link.sender = None;
+            live.1 = None;
+        }
+    }
+}
+
+/// Keeps the live surface true to the daemon; the module's own doc has its
+/// states.
+///
+/// Everything that touches the bus or a file on the stack's behalf happens
+/// here, on one thread, never on the stack's own: fetching a card, reading a
+/// snapshot, decoding an image. One thing at a time, in the order the updates
+/// came, so what reaches the surface is in the order it was read.
+pub struct Forwarder {
+    bridge: Bridge,
+    resolver: Resolver,
+    /// Whether the daemon can be reached.
+    up: bool,
+    /// The surface that is up to date, if one is; any other has yet to be
+    /// seeded.
+    seeded: Option<u64>,
+    /// The pause before the next try at a seed; zero when none has failed.
+    pause: Duration,
+}
+
+impl Forwarder {
+    #[must_use]
+    pub fn new(bridge: Bridge) -> Self {
+        let resolver = Resolver {
+            cmds: bridge.commands(),
+            icons: IconDecoder::default(),
+        };
+        Forwarder {
+            bridge,
+            resolver,
+            up: false,
+            seeded: None,
+            pause: Duration::ZERO,
+        }
+    }
+
+    /// Work off `updates` until nothing can send any more.
+    fn run(mut self, updates: &Receiver<NotifUpdate>) {
+        loop {
+            let next = match self.retry_after() {
+                Some(pause) => updates.recv_timeout(pause),
+                None => updates.recv().map_err(RecvTimeoutError::from),
+            };
+            match next {
+                Ok(update) => self.deliver(update),
+                Err(RecvTimeoutError::Timeout) => self.deliver(NotifUpdate::Stale),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// How long to wait for an update before trying again to seed the live
+    /// surface; `None` when it needs no seed, or can get none until something
+    /// changes.
+    fn retry_after(&self) -> Option<Duration> {
+        let (surface, _) = self.bridge.live()?;
+        (self.up && self.seeded != Some(surface)).then_some(self.pause)
+    }
+
+    /// Take in one update.
+    pub fn deliver(&mut self, update: NotifUpdate) {
+        match update {
+            NotifUpdate::Up => {
+                self.up = true;
+                self.seeded = None;
+            }
+            NotifUpdate::Down => self.up = false,
+            NotifUpdate::Stale => self.seeded = None,
+            _ => {}
+        }
+        // Without a surface there is no one to tell; the next one is seeded.
+        let Some((surface, inbox)) = self.bridge.live().filter(|_| self.up) else {
+            return;
+        };
+        if self.seeded == Some(surface) {
+            match self.resolver.resolve(update) {
+                Ok(Some(msg)) => {
+                    // A failed send: the surface is closing.
+                    let _ = inbox.send(msg);
+                    return;
+                }
+                Ok(None) => return,
+                // The card could not be read, which does not mean it is gone:
+                // passing over it would lose its popup.
+                Err(Unreachable) => self.seeded = None,
+            }
+        }
+        match self.resolver.seed() {
+            Ok(seed) => {
+                self.pause = Duration::ZERO;
+                self.seeded = Some(surface);
+                let _ = inbox.send(NotifMsg::Seed(Arc::new(seed)));
+            }
+            Err(Unreachable) => {
+                self.pause = next_pause(self.pause);
+                tracing::warn!(pause = ?self.pause, "the notification stack is not seeded; retrying");
+            }
         }
     }
 }
@@ -1149,94 +1148,76 @@ fn slim(mut card: Notification) -> Notification {
     card
 }
 
-/// Turns worker updates into stack messages: fetches the card a
-/// `NotificationAdded` names, and decodes every card's image.
+/// Turns updates into stack messages: reads what they only name, and decodes
+/// every card's image.
 struct Resolver {
     cmds: Arc<dyn NotifierCommands + Send + Sync>,
     icons: IconDecoder,
 }
 
 impl Resolver {
-    /// `Err` when a card the update names could not be read.
-    fn resolve(&mut self, update: NotifUpdate) -> Result<Vec<NotifMsg>, Unreachable> {
+    /// The message for one signal; `Err` when the card it names could not be
+    /// read.
+    fn resolve(&self, update: NotifUpdate) -> Result<Option<NotifMsg>, Unreachable> {
         Ok(match update {
-            // The worker read this set on its own connection, which never
-            // waits for the commands queued on this one: re-read it here, so
-            // a card dismissed a moment ago is not shown again. The worker's
-            // copy is the fallback when the read fails.
-            NotifUpdate::Snapshot(active) => {
-                let fresh = self.cmds.get_active();
-                if fresh.is_none() {
-                    tracing::warn!(
-                        "re-reading the active notifications failed; using the worker's"
-                    );
-                }
-                self.seed(fresh.unwrap_or(active))
-            }
             // The signal carries the id only. A card that is already gone
             // again (closed between the signal and this read) is not shown.
-            NotifUpdate::Added(id) => self
-                .cmds
-                .get_notification(id)?
-                .map(|card| {
-                    let image = self
-                        .icons
-                        .decode(&card.icon, Instant::now() + ICON_DEADLINE);
-                    NotifMsg::Arrived(Arc::new(Ready {
-                        card: slim(card),
-                        image,
-                    }))
-                })
-                .into_iter()
-                .collect(),
-            NotifUpdate::Removed(id) => vec![NotifMsg::Closed(id)],
-            NotifUpdate::Expired(id) => vec![NotifMsg::DaemonExpired(id)],
-            NotifUpdate::Suppressed(id) => vec![NotifMsg::Suppressed(id)],
-            NotifUpdate::DndChanged(on) => vec![NotifMsg::Dnd(on)],
+            NotifUpdate::Added(id) => self.cmds.get_notification(id)?.map(|card| {
+                let deadline = Instant::now() + ICON_DEADLINE;
+                NotifMsg::Arrived(Arc::new(self.ready(card, deadline)))
+            }),
+            NotifUpdate::Removed(id) => Some(NotifMsg::Closed(id)),
+            NotifUpdate::Expired(id) => Some(NotifMsg::DaemonExpired(id)),
+            NotifUpdate::Suppressed(id) => Some(NotifMsg::Suppressed(id)),
+            NotifUpdate::DndChanged(on) => Some(NotifMsg::Dnd(on)),
             // The daemon closes a non-resident card after its action and
             // says so with a close; nothing to show for the invocation.
-            NotifUpdate::ActionInvoked { .. } => Vec::new(),
+            NotifUpdate::ActionInvoked { .. } => None,
+            // Not about a card; the forwarder's own.
+            NotifUpdate::Up | NotifUpdate::Down | NotifUpdate::Stale => None,
         })
     }
 
-    /// A seed from the daemon's active set: its DND flag first (a daemon
-    /// that restarted starts with DND off, and the seed is filtered by it),
-    /// then the cards.
-    fn seed(&mut self, mut active: Vec<Notification>) -> Vec<NotifMsg> {
-        let dnd = self.cmds.get_dnd();
-        let mut msgs: Vec<NotifMsg> = dnd.map(NotifMsg::Dnd).into_iter().collect();
+    /// `card` as the stack takes it, its image decoded by `deadline` or not
+    /// at all.
+    fn ready(&self, card: Notification, deadline: Instant) -> Ready {
+        let image = self.icons.decode(&card.icon, deadline);
+        Ready {
+            card: slim(card),
+            image,
+        }
+    }
+
+    /// The daemon's state, read and made ready.
+    fn seed(&self) -> Result<Seed, Unreachable> {
+        let Snapshot {
+            dnd,
+            mut active,
+            hidden,
+            held,
+        } = self.cmds.get_state()?;
         // Bound before decoding: the stack never shows more than the
         // model's history holds, and that is the newest. (The set itself
         // comes in the order its ids were first given out.)
         active.sort_by_key(|card| card.created_at_ms);
         let skip = active.len().saturating_sub(HISTORY_MAX);
-        let cards: Vec<Notification> = active.into_iter().skip(skip).collect();
         // Images newest first, under one budget for the whole seed: the
         // newest cards are the ones on screen, and a set of slow files must
         // not hold every update behind this seed for long.
         let budget = Instant::now() + SEED_ICON_BUDGET;
-        let mut images: Vec<Option<DecodedPicture>> = vec![None; cards.len()];
-        for i in (0..cards.len()).rev() {
-            let deadline = budget.min(Instant::now() + ICON_DEADLINE);
-            images[i] = self.icons.decode(&cards[i].icon, deadline);
-        }
-        let ready = cards
+        let mut cards: Vec<Ready> = active
             .into_iter()
-            .zip(images)
-            .map(|(card, image)| Ready {
-                card: slim(card),
-                image,
-            })
+            .skip(skip)
+            .rev()
+            .map(|card| self.ready(card, budget.min(Instant::now() + ICON_DEADLINE)))
             .collect();
-        msgs.push(NotifMsg::Seed(Arc::new(ready)));
-        // The active set leaves out what DND hides, so the stack keeps its
-        // hidden cards through a seed; this says which of them still live.
-        if dnd == Some(true)
-            && let Some(hidden) = self.cmds.get_suppressed()
-        {
-            msgs.push(NotifMsg::StillHidden(Arc::new(hidden)));
-        }
-        msgs
+        cards.reverse();
+        Ok(Seed {
+            dnd,
+            cards,
+            hidden,
+            held,
+        })
     }
 }
 
@@ -1385,32 +1366,27 @@ pub fn spawn_named(name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::i
         .map(drop)
 }
 
-/// Start the stack's two threads, the forwarder (worker updates into the
-/// bridge) and the surface (`supervise`), all or nothing: `true` when both
-/// run, and then the caller starts the worker that feeds `updates`.
+/// Start the stack's two threads, the [`Forwarder`] and the surface
+/// (`supervise`), all or nothing: `true` when both run, and then the caller
+/// starts the link that feeds `updates`.
 ///
 /// The forwarder starts first but waits for word that the surface started
 /// too. If that spawn fails it is told to stop, so no thread is left running
 /// half a pipeline: a surface fed by no one would keep a critical card up
-/// forever, a forwarder with no surface would only log a misleading
-/// "channel closed".
+/// forever, and a forwarder with no surface has nothing to do.
 pub fn start(
     bridge: Bridge,
-    updates: async_channel::Receiver<NotifUpdate>,
+    updates: Receiver<NotifUpdate>,
     spawn: &dyn Fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) -> bool {
     let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-    let forward = bridge.clone();
+    let forwarder = Forwarder::new(bridge.clone());
     let forwarding = spawn(
         "notif-forward",
         Box::new(move || {
-            if go_rx.recv() != Ok(true) {
-                return;
+            if go_rx.recv() == Ok(true) {
+                forwarder.run(&updates);
             }
-            while let Ok(update) = updates.recv_blocking() {
-                forward.deliver(update);
-            }
-            tracing::warn!("the notification worker's channel closed; popups have stopped");
         }),
     );
     if let Err(err) = forwarding {
@@ -1465,14 +1441,10 @@ fn run_surface(bridge: &Bridge) {
             return;
         }
     };
-    // Subscribe before the seed (the worker's own rule): deltas reach this
-    // inbox from here on, and the bridge's lock orders them around the
-    // seed. The seed itself reads the bus and decodes images, so it runs on
-    // a thread of its own while this one opens the window.
-    let Some(generation) = bridge.attach(sender) else {
+    // The forwarder reads the seed while this thread opens the window.
+    let Some(surface) = bridge.attach(sender) else {
         return;
     };
-    bridge.seed_aside(generation, &spawn_named);
     let window = match icedtea_ui::window::Window::open(
         spec(),
         crate::style::notif_sheet(),
@@ -1481,7 +1453,7 @@ fn run_surface(bridge: &Bridge) {
         Ok(window) => window,
         Err(err) => {
             tracing::error!(%err, "the notification stack could not open its layer surface");
-            bridge.detach(generation);
+            bridge.detach(surface);
             return;
         }
     };
@@ -1496,13 +1468,14 @@ fn run_surface(bridge: &Bridge) {
     if let Err(err) = app.run(window) {
         tracing::error!(%err, "the notification stack's event loop failed");
     }
-    bridge.detach(generation);
+    bridge.detach(surface);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notif_client::{MockNotifier, mk_test_notification};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     fn mk(app: &str, id: u32) -> Notification {
         mk_test_notification(app, id)
@@ -1510,29 +1483,44 @@ mod tests {
 
     fn view_with(active: Vec<Notification>) -> (NotifView, Arc<MockNotifier>) {
         let mock = Arc::new(MockNotifier::with_active(active));
-        (NotifView::new(Rc::new(mock.clone())), mock)
+        (seeded_view(&mock, Kept::default()), mock)
     }
 
-    /// A worker update, through the resolver the bridge runs, into the
-    /// stack: what the forward thread does, inline.
-    fn feed(m: &mut NotifView, mock: &Arc<MockNotifier>, update: NotifUpdate) -> Cmd<NotifMsg> {
-        // A worker snapshot is the daemon's set as read: the daemon agrees
-        // with it, as the resolver re-reads it.
-        if let NotifUpdate::Snapshot(active) = &update {
-            mock.set_active(active.clone());
-        }
-        let mut resolver = Resolver {
-            cmds: mock.clone(),
+    /// A surface over `kept` that has had its first seed, as if that held no
+    /// card.
+    fn seeded_view(mock: &Arc<MockNotifier>, kept: Kept) -> NotifView {
+        let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+        m.seeded = true;
+        m
+    }
+
+    fn resolver(cmds: Arc<dyn NotifierCommands + Send + Sync>) -> Resolver {
+        Resolver {
+            cmds,
             icons: IconDecoder::default(),
-        };
-        Cmd::Batch(
-            resolver
-                .resolve(update)
-                .expect("the mock answers every read")
-                .into_iter()
-                .map(|msg| super::update(m, msg))
-                .collect(),
-        )
+        }
+    }
+
+    /// One signal, through the resolver the forwarder runs, into the stack:
+    /// what the two threads do, inline.
+    fn feed(m: &mut NotifView, mock: &Arc<MockNotifier>, signal: NotifUpdate) -> Cmd<NotifMsg> {
+        let msg = resolver(mock.clone()).resolve(signal);
+        match msg.expect("the mock answers every read") {
+            Some(msg) => update(m, msg),
+            None => Cmd::None,
+        }
+    }
+
+    /// The daemon lists `active` now, and the stack is seeded from it.
+    fn reseed(
+        m: &mut NotifView,
+        mock: &Arc<MockNotifier>,
+        active: Vec<Notification>,
+    ) -> Cmd<NotifMsg> {
+        mock.set_active(active);
+        let seed = resolver(mock.clone()).seed();
+        let seed = seed.expect("the mock answers every read");
+        update(m, NotifMsg::Seed(Arc::new(seed)))
     }
 
     fn image_of(m: &NotifView, id: u32) -> Option<&DecodedPicture> {
@@ -1763,11 +1751,7 @@ mod tests {
     #[test]
     fn a_snapshot_times_every_card_it_shows() {
         let (mut m, mock) = view_with(Vec::new());
-        let cmd = feed(
-            &mut m,
-            &mock,
-            NotifUpdate::Snapshot(vec![mk("a", 1), mk("b", 2)]),
-        );
+        let cmd = reseed(&mut m, &mock, vec![mk("a", 1), mk("b", 2)]);
         let mut ids: Vec<u32> = armed(&cmd).iter().map(|t| t.0).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2]);
@@ -1858,6 +1842,10 @@ mod tests {
         assert_eq!(icon_path("mail-unread"), None);
         assert_eq!(icon_path("file://relative"), None);
         assert_eq!(icon_path("file:///bad%zz"), None);
+        // Hex digits only, though the number parser takes a sign.
+        for bad in ["%+5", "%-5", "% 5", "%5", "%é"] {
+            assert_eq!(icon_path(&format!("file:///bad{bad}")), None, "{bad}");
+        }
     }
 
     #[test]
@@ -1865,7 +1853,7 @@ mod tests {
         let apps = ["a", "b", "c", "d", "e", "f"];
         let cards: Vec<Notification> = (1u32..=6).map(|id| mk(apps[id as usize - 1], id)).collect();
         let (mut m, mock) = view_with(Vec::new());
-        let cmd = feed(&mut m, &mock, NotifUpdate::Snapshot(cards));
+        let cmd = reseed(&mut m, &mock, cards);
         assert_eq!(m.stack.visible().len(), 6);
         assert_eq!(m.shown().len(), MAX_SHOWN);
         let mut timed: Vec<u32> = armed(&cmd).iter().map(|t| t.0).collect();
@@ -1966,9 +1954,9 @@ mod tests {
         let mut card = mk("chat", 7);
         card.icon = pixels(2, 2, 8, true, vec![0x40; 16]);
         let (mut m, mock) = view_with(Vec::new());
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![card.clone()]));
+        reseed(&mut m, &mock, vec![card.clone()]);
         card.icon = pixels(4, 4, 16, true, vec![0x40; 64]);
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![card]));
+        reseed(&mut m, &mock, vec![card]);
         let icon = image_of(&m, 7).expect("decoded");
         assert_eq!(icon.width(), 4);
     }
@@ -2052,9 +2040,9 @@ mod tests {
         let (_, generation, _) = armed(&feed(&mut m, &mock, NotifUpdate::Added(7)))[0];
         feed(&mut m, &mock, NotifUpdate::Added(8));
         update(&mut m, NotifMsg::Expired { id: 7, generation });
-        // A worker reconnect or a reopened surface seeds the same set again.
+        // A reconnect or a reopened surface seeds the same set again.
         let active = mock.get_active().expect("active");
-        let cmd = feed(&mut m, &mock, NotifUpdate::Snapshot(active));
+        let cmd = reseed(&mut m, &mock, active);
         let shown: Vec<u32> = m.shown().iter().map(|n| n.id).collect();
         assert_eq!(shown, vec![8], "a timed-out popup must not pop up again");
         assert!(
@@ -2072,7 +2060,7 @@ mod tests {
         // The daemon restarted and counts from 1 again: id 7 is someone else.
         let mut other = mk("chat", 7);
         other.created_at_ms += 1;
-        let cmd = feed(&mut m, &mock, NotifUpdate::Snapshot(vec![other]));
+        let cmd = reseed(&mut m, &mock, vec![other]);
         assert_eq!(m.shown().len(), 1);
         assert_eq!(armed(&cmd).len(), 1, "it starts its own clock");
     }
@@ -2088,13 +2076,7 @@ mod tests {
         mock.set_active(vec![replaced.clone()]);
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(m.shown().len(), 1);
-        update(
-            &mut m,
-            NotifMsg::Seed(Arc::new(vec![Ready {
-                card: replaced,
-                image: None,
-            }])),
-        );
+        reseed(&mut m, &mock, vec![replaced]);
         assert_eq!(m.shown().len(), 1, "the replacement was never retired");
     }
 
@@ -2198,49 +2180,76 @@ mod tests {
         assert!(!admitted("/y.png"));
     }
 
-    #[test]
-    fn the_bridge_resolves_into_the_live_surface_only() {
-        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-        let bridge = Bridge::new(Arc::new(mock.clone()));
-        // No surface: dropped, never queued.
-        bridge.deliver(NotifUpdate::Added(7));
+    /// A forwarder over `cmds` with the daemon up, and the queue it would work
+    /// off.
+    fn forwarder(
+        cmds: Arc<dyn NotifierCommands + Send + Sync>,
+    ) -> (Forwarder, Receiver<NotifUpdate>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut forwarder = Forwarder::new(Bridge::new(cmds, tx));
+        forwarder.deliver(NotifUpdate::Up);
+        (forwarder, rx)
+    }
+
+    /// Open a surface: its number and inbox.
+    fn open(forwarder: &Forwarder) -> (u64, Inbox<NotifMsg>) {
         let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        let first = bridge.attach(sender).expect("attached");
-        bridge.deliver(NotifUpdate::Added(7));
-        assert!(matches!(inbox.try_recv(), Some(NotifMsg::Arrived(r)) if r.card.id == 7));
-        bridge.deliver(NotifUpdate::ActionInvoked {
+        let surface = forwarder.bridge.attach(sender).expect("attached");
+        (surface, inbox)
+    }
+
+    /// What has reached a surface: `seed` with its cards, or the message.
+    fn received(inbox: &Inbox<NotifMsg>) -> Vec<String> {
+        std::iter::from_fn(|| inbox.try_recv())
+            .map(|msg| match msg {
+                NotifMsg::Seed(seed) => {
+                    let ids: Vec<u32> = seed.cards.iter().map(|r| r.card.id).collect();
+                    format!("seed {ids:?}")
+                }
+                NotifMsg::Arrived(ready) => format!("arrived {}", ready.card.id),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn updates_reach_the_live_surface_only_and_after_its_seed() {
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let (mut f, queue) = forwarder(mock);
+        // No surface: dropped, never queued.
+        f.deliver(NotifUpdate::Added(7));
+        let (first, inbox) = open(&f);
+        assert_eq!(
+            queue.try_recv(),
+            Ok(NotifUpdate::Stale),
+            "asks for its seed"
+        );
+        f.deliver(NotifUpdate::Added(7));
+        assert_eq!(received(&inbox), ["seed [7]"], "which has 7 in it already");
+        f.deliver(NotifUpdate::Added(7));
+        f.deliver(NotifUpdate::ActionInvoked {
             id: 7,
             key: "x".into(),
         });
-        bridge.deliver(NotifUpdate::Removed(7));
-        assert!(matches!(inbox.try_recv(), Some(NotifMsg::Closed(7))));
-        bridge.seed(first);
-        let seeded: Vec<NotifMsg> = std::iter::from_fn(|| inbox.try_recv()).collect();
-        assert!(
-            seeded
-                .iter()
-                .any(|msg| matches!(msg, NotifMsg::Seed(s) if s.len() == 1))
-        );
-        // A newer surface: the old one's seed and detach no longer reach it.
-        let (newer, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        let second = bridge.attach(sender).expect("attached");
-        bridge.seed(first);
-        bridge.detach(first);
-        assert!(newer.try_recv().is_none());
-        bridge.deliver(NotifUpdate::Removed(7));
-        assert!(matches!(newer.try_recv(), Some(NotifMsg::Closed(7))));
-        bridge.detach(second);
-        bridge.deliver(NotifUpdate::Removed(7));
-        assert!(newer.try_recv().is_none());
+        f.deliver(NotifUpdate::Removed(7));
+        assert_eq!(received(&inbox), ["arrived 7", "Closed(7)"]);
+        // A newer surface: the old one ending does not take it down.
+        let (second, newer) = open(&f);
+        f.bridge.detach(first);
+        f.deliver(NotifUpdate::Removed(7));
+        assert_eq!(received(&newer), ["seed [7]"]);
+        f.bridge.detach(second);
+        f.deliver(NotifUpdate::Removed(7));
+        assert!(received(&newer).is_empty() && received(&inbox).is_empty());
     }
 
     #[test]
     fn a_reseed_rereads_do_not_disturb() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         update(&mut m, NotifMsg::Dnd(true));
-        // The daemon restarted with DND off; the worker reconnects.
+        // The daemon restarted with DND off.
         let active = mock.get_active().expect("active");
-        feed(&mut m, &mock, NotifUpdate::Snapshot(active));
+        reseed(&mut m, &mock, active);
         assert_eq!(m.shown().len(), 1, "a stale DND flag must not hide it");
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert_eq!(m.shown().len(), 1);
@@ -2250,14 +2259,14 @@ mod tests {
     fn a_reopened_surface_remembers_retired_popups() {
         let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
         let kept = Kept::default();
-        let mut first = NotifView::new(Rc::new(mock.clone())).with_kept(kept.clone());
+        let mut first = seeded_view(&mock, kept.clone());
         let (_, generation, _) = armed(&feed(&mut first, &mock, NotifUpdate::Added(7)))[0];
         update(&mut first, NotifMsg::Expired { id: 7, generation });
         drop(first);
         // The compositor closed the surface; its successor seeds afresh.
-        let mut second = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+        let mut second = seeded_view(&mock, kept);
         let active = mock.get_active().expect("active");
-        feed(&mut second, &mock, NotifUpdate::Snapshot(active));
+        reseed(&mut second, &mock, active);
         assert!(second.shown().is_empty(), "its popup was already seen");
         assert_eq!(second.stack.history().len(), 1);
     }
@@ -2297,22 +2306,23 @@ mod tests {
                 card
             })
             .collect();
-        let mut resolver = Resolver {
-            cmds: Arc::new(MockNotifier::default()),
+        let resolver = Resolver {
+            cmds: Arc::new(MockNotifier::with_active(cards)),
             icons: IconDecoder {
                 reads: Arc::default(),
                 read: slow,
             },
         };
         let started = Instant::now();
-        let msgs = resolver.seed(cards);
+        let seed = resolver.seed().expect("read");
         assert!(
             started.elapsed() < SEED_ICON_BUDGET + ICON_DEADLINE,
             "20 slow icons took {:?}",
             started.elapsed()
         );
-        assert!(matches!(msgs.last(), Some(NotifMsg::Seed(r)) if r.len() == 20));
+        assert_eq!(seed.cards.len(), 20);
     }
+
     #[test]
     fn a_seen_card_announced_again_after_dnd_stays_retired() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
@@ -2326,7 +2336,7 @@ mod tests {
         feed(&mut m, &mock, NotifUpdate::Added(7));
         assert!(m.shown().is_empty(), "its popup was already seen");
         // And a later reseed keeps it retired.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![again.clone()]));
+        reseed(&mut m, &mock, vec![again.clone()]);
         assert!(m.shown().is_empty());
         // A real replacement (new content) does pop up.
         let mut replaced = again;
@@ -2377,7 +2387,7 @@ mod tests {
         assert_eq!(shown_ids(&m), vec![6, 5]);
         let mut seed = cards[1..].to_vec();
         seed.push(newest);
-        feed(&mut m, &mock, NotifUpdate::Snapshot(seed));
+        reseed(&mut m, &mock, seed);
         assert_eq!(shown_ids(&m), vec![6, 5]);
     }
 
@@ -2408,7 +2418,7 @@ mod tests {
         assert!(m.shown().is_empty(), "its popup is put away");
         assert!(m.stack.history().iter().any(|n| n.id == 8));
         // And it stays put away through a reseed.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![card]));
+        reseed(&mut m, &mock, vec![card]);
         assert!(m.shown().is_empty());
     }
 
@@ -2420,7 +2430,7 @@ mod tests {
         feed(&mut m, &mock, NotifUpdate::DndChanged(true));
         feed(&mut m, &mock, NotifUpdate::Suppressed(9));
         // A reconnect while DND is on: the active set leaves 9 out.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        reseed(&mut m, &mock, Vec::new());
         mock.set_dnd(false);
         feed(&mut m, &mock, NotifUpdate::DndChanged(false));
         feed(&mut m, &mock, NotifUpdate::Added(9));
@@ -2448,7 +2458,7 @@ mod tests {
     #[test]
     fn a_card_announced_after_the_seed_that_holds_it_is_not_news() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
-        let seeded = feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
+        let seeded = reseed(&mut m, &mock, vec![mk("mail", 7)]);
         assert_eq!(armed(&seeded).len(), 1);
         let cmd = feed(&mut m, &mock, NotifUpdate::Added(7));
         assert!(armed(&cmd).is_empty(), "its clock is running");
@@ -2469,7 +2479,7 @@ mod tests {
         // 1 was updated last, at its old place in the daemon's list.
         let active = vec![at(1, 50), at(2, 20), at(3, 30), at(4, 40)];
         let (mut m, mock) = view_with(Vec::new());
-        feed(&mut m, &mock, NotifUpdate::Snapshot(active.clone()));
+        reseed(&mut m, &mock, active.clone());
         assert_eq!(shown_ids(&m), vec![1, 4, 3]);
         // One announced on its own takes its place by time as well.
         let mut late = at(5, 45);
@@ -2484,7 +2494,7 @@ mod tests {
             .collect();
         many[0].created_at_ms = 1_000_000;
         let (mut m, mock) = view_with(Vec::new());
-        feed(&mut m, &mock, NotifUpdate::Snapshot(many));
+        reseed(&mut m, &mock, many);
         assert_eq!(shown_ids(&m)[0], 1);
         assert_eq!(m.stack.history().len(), HISTORY_MAX);
         assert!(m.stack.card(2).is_none(), "the oldest went instead");
@@ -2533,29 +2543,32 @@ mod tests {
         assert_eq!((image.width(), image.height()), (1024, 7));
     }
 
-    /// A notifier whose `GetActive` fails a set number of times and whose
+    /// A daemon whose reads fail a set number of times and whose
     /// `GetNotification` can be held until a test lets it go, around a
     /// [`MockNotifier`] for everything else.
     #[derive(Default)]
     struct Scripted {
         inner: MockNotifier,
-        failing_reads: std::sync::atomic::AtomicUsize,
-        /// As `failing_reads`, for `GetNotification`.
-        failing_cards: std::sync::atomic::AtomicUsize,
-        hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        holding: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        failing_seeds: AtomicUsize,
+        failing_cards: AtomicUsize,
+        hold: Mutex<Option<Receiver<()>>>,
+        holding: Mutex<Option<Sender<()>>>,
+    }
+
+    /// Whether one of the `left` failures is due.
+    fn fails(left: &AtomicUsize) -> bool {
+        left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     impl NotifierCommands for Scripted {
-        fn get_active(&self) -> Option<Vec<Notification>> {
-            use std::sync::atomic::Ordering::SeqCst;
-            let failed = self
-                .failing_reads
-                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-            if failed {
-                return None;
+        fn get_state(&self) -> Result<Snapshot, Unreachable> {
+            if fails(&self.failing_seeds) {
+                return Err(Unreachable);
             }
+            self.inner.get_state()
+        }
+        fn get_active(&self) -> Option<Vec<Notification>> {
             self.inner.get_active()
         }
         fn get_history(&self) -> Option<Vec<Notification>> {
@@ -2573,16 +2586,8 @@ mod tests {
         fn hold_expiry(&self, id: u32, hold: bool) {
             self.inner.hold_expiry(id, hold);
         }
-        fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
-            self.inner.get_suppressed()
-        }
         fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
-            use std::sync::atomic::Ordering::SeqCst;
-            if self
-                .failing_cards
-                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            if fails(&self.failing_cards) {
                 return Err(Unreachable);
             }
             if let Some(holding) = self.holding.lock().ok().and_then(|mut h| h.take()) {
@@ -2601,85 +2606,90 @@ mod tests {
         }
     }
 
+    /// Mutation check: have `retry_after` give `None` after a failure, or
+    /// `deliver` leave `seeded` alone when a card could not be read, and the
+    /// last card never shows.
     #[test]
-    fn a_snapshot_is_reread_through_the_command_connection() {
-        // The worker's snapshot, read on its own connection, still lists 8,
-        // which the user dismissed a moment ago; the re-read does not.
-        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-        let mut resolver = Resolver {
-            cmds: mock.clone(),
-            icons: IconDecoder::default(),
-        };
-        let msgs = resolver
-            .resolve(NotifUpdate::Snapshot(vec![mk("mail", 7), mk("mail", 8)]))
-            .expect("read");
-        let seeded: Vec<u32> = msgs
-            .iter()
-            .find_map(|msg| match msg {
-                NotifMsg::Seed(ready) => Some(ready.iter().map(|r| r.card.id).collect()),
-                _ => None,
-            })
-            .expect("a seed");
-        assert_eq!(seeded, vec![7]);
-        // A failed re-read falls back to the worker's copy.
-        let failing = Arc::new(Scripted::default());
-        failing
-            .failing_reads
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        let mut resolver = Resolver {
-            cmds: failing,
-            icons: IconDecoder::default(),
-        };
-        let msgs = resolver
-            .resolve(NotifUpdate::Snapshot(vec![mk("mail", 8)]))
-            .expect("the worker's copy");
-        assert!(
-            msgs.iter()
-                .any(|msg| matches!(msg, NotifMsg::Seed(r) if r.len() == 1 && r[0].card.id == 8))
-        );
-    }
-
-    fn seeds(inbox: &Inbox<NotifMsg>) -> usize {
-        std::iter::from_fn(|| inbox.try_recv())
-            .filter(|msg| matches!(msg, NotifMsg::Seed(_)))
-            .count()
-    }
-
-    #[test]
-    fn a_failed_seed_is_retried_and_then_left_to_the_next_update() {
+    fn a_failed_read_is_made_up_for_without_another_signal() {
         let scripted = Arc::new(Scripted {
             inner: MockNotifier::with_active(vec![mk("mail", 7)]),
             ..Scripted::default()
         });
-        let bridge = Bridge::new(scripted.clone());
-        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        let generation = bridge.attach(sender).expect("attached");
-        // Two failed reads, then one that works: the retries land it.
-        scripted
-            .failing_reads
-            .store(2, std::sync::atomic::Ordering::SeqCst);
-        bridge.seed(generation);
-        assert_eq!(seeds(&inbox), 1, "a retry seeds the surface");
+        let (mut f, _queue) = forwarder(scripted.clone());
+        let (_, inbox) = open(&f);
+        assert_eq!(f.retry_after(), Some(Duration::ZERO), "unseeded");
+        scripted.failing_seeds.store(2, SeqCst);
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(f.retry_after(), Some(Duration::from_millis(250)));
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(f.retry_after(), Some(Duration::from_millis(500)));
+        assert!(received(&inbox).is_empty());
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(received(&inbox), ["seed [7]"]);
+        assert_eq!(f.retry_after(), None, "nothing left to do");
 
-        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        let generation = bridge.attach(sender).expect("attached");
+        // A card, announced once, that cannot be read, nor the whole set.
         scripted
-            .failing_reads
-            .store(SEED_ATTEMPTS as usize, std::sync::atomic::Ordering::SeqCst);
-        bridge.seed(generation);
-        assert_eq!(seeds(&inbox), 0, "every attempt failed");
-        // The daemon answers again; the next update seeds the surface.
-        bridge.deliver(NotifUpdate::Removed(3));
-        assert_eq!(
-            seeds(&inbox),
-            1,
-            "the next update seeds a surface left unseeded"
-        );
-        bridge.deliver(NotifUpdate::Removed(3));
-        assert!(
-            matches!(inbox.try_recv(), Some(NotifMsg::Closed(3))),
-            "once seeded, updates are delivered as usual"
-        );
+            .inner
+            .set_active(vec![mk("mail", 7), mk("power", 8)]);
+        scripted.failing_cards.store(1, SeqCst);
+        scripted.failing_seeds.store(1, SeqCst);
+        f.deliver(NotifUpdate::Added(8));
+        assert!(received(&inbox).is_empty());
+        assert_eq!(f.retry_after(), Some(Duration::from_millis(250)), "afresh");
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(received(&inbox), ["seed [7, 8]"]);
+        // The set can be read when the card cannot: at once, then.
+        scripted.failing_cards.store(1, SeqCst);
+        f.deliver(NotifUpdate::Added(8));
+        assert_eq!(received(&inbox), ["seed [7, 8]"]);
+        // A card that is simply gone is not a failure.
+        f.deliver(NotifUpdate::Added(99));
+        assert!(received(&inbox).is_empty());
+        assert_eq!(f.retry_after(), None);
+    }
+
+    /// Mutation check: leave `up` as it is on `Down`, and it polls a daemon
+    /// that is not there.
+    #[test]
+    fn without_a_daemon_it_waits_to_be_told_of_one() {
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let (mut f, _queue) = forwarder(mock.clone());
+        let (_, inbox) = open(&f);
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(received(&inbox), ["seed [7]"]);
+        f.deliver(NotifUpdate::Down);
+        assert_eq!(f.retry_after(), None);
+        // A command that failed, or a new surface: nothing to read.
+        f.deliver(NotifUpdate::Stale);
+        let (_, inbox) = open(&f);
+        f.deliver(NotifUpdate::Stale);
+        assert_eq!(f.retry_after(), None);
+        assert!(received(&inbox).is_empty());
+        mock.set_active(vec![mk("mail", 1)]);
+        f.deliver(NotifUpdate::Up);
+        assert_eq!(received(&inbox), ["seed [1]"], "another daemon");
+    }
+
+    /// The loop itself: a surface opens on a daemon that fails at first, and
+    /// is seeded with no update but the one it opened with.
+    #[test]
+    fn the_loop_retries_by_itself() {
+        let scripted = Arc::new(Scripted {
+            inner: MockNotifier::with_active(vec![mk("mail", 7)]),
+            failing_seeds: 1.into(),
+            ..Scripted::default()
+        });
+        let (f, queue) = forwarder(scripted);
+        let (_, inbox) = open(&f);
+        std::thread::spawn(move || f.run(&queue));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        while got.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            got = received(&inbox);
+        }
+        assert_eq!(got, ["seed [7]"]);
     }
 
     #[test]
@@ -2692,11 +2702,11 @@ mod tests {
             holding: Mutex::new(Some(holding)),
             ..Scripted::default()
         });
-        let bridge = Bridge::new(scripted);
-        let (_first, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        bridge.attach(sender).expect("attached");
-        let forward = bridge.clone();
-        let stalled = std::thread::spawn(move || forward.deliver(NotifUpdate::Added(7)));
+        let (mut f, _queue) = forwarder(scripted);
+        let (_, _first) = open(&f);
+        f.deliver(NotifUpdate::Stale);
+        let bridge = f.bridge.clone();
+        let stalled = std::thread::spawn(move || f.deliver(NotifUpdate::Added(7)));
         held.recv_timeout(Duration::from_secs(5))
             .expect("the resolve is stalled in GetNotification");
 
@@ -2720,14 +2730,6 @@ mod tests {
             second.try_recv().is_none(),
             "a card resolved for the old surface is not sent to its successor"
         );
-    }
-
-    #[test]
-    fn the_bridge_reads_through_the_connection_surfaces_command_on() {
-        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-        let bridge = Bridge::new(mock.clone());
-        bridge.commands().dismiss(7);
-        assert_eq!(mock.dismissed(), vec![7], "one connection for both");
     }
 
     #[test]
@@ -2755,7 +2757,7 @@ mod tests {
         // Replaced in the meantime: a new timestamp, the pointer still on it.
         let mut replaced = mk("mail", 7);
         replaced.created_at_ms += 1;
-        let cmd = feed(&mut m, &mock, NotifUpdate::Snapshot(vec![replaced]));
+        let cmd = reseed(&mut m, &mock, vec![replaced]);
         assert!(
             armed(&cmd).is_empty(),
             "a card under the pointer is never timed"
@@ -2820,9 +2822,9 @@ mod tests {
         expire(&mut m, &mock, 7);
         assert!(kept(&m) <= 16 && image_of(&m, 7).is_none());
         // A reseed still tells the same image from another.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![with(0x40)]));
+        reseed(&mut m, &mock, vec![with(0x40)]);
         assert!(m.shown().is_empty(), "the same card, already seen");
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![with(0x41)]));
+        reseed(&mut m, &mock, vec![with(0x41)]);
         assert_eq!(shown_ids(&m), vec![7], "a new image is new content");
         assert!(kept(&m) <= 16);
     }
@@ -2884,7 +2886,7 @@ mod tests {
         assert!(m.stack.history().is_empty(), "7 is no longer live");
         // The center's own reseed does not take it either.
         mock.set_active(Vec::new());
-        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        reseed(&mut m, &mock, Vec::new());
         assert_eq!(shown_ids(&m), vec![7]);
 
         // From the body to the close button: a leave and an enter.
@@ -2919,48 +2921,6 @@ mod tests {
             feed(&mut m, &mock, NotifUpdate::Added(id));
         }
         assert!(m.stack.card(7).is_none(), "no leave will come for it");
-    }
-
-    /// Mutation check: have `resolve` map a failed read to "gone" and the
-    /// card is lost.
-    #[test]
-    fn a_failed_card_read_reseeds_instead_of_losing_the_card() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let scripted = Arc::new(Scripted {
-            inner: MockNotifier::with_active(vec![mk("mail", 7)]),
-            ..Scripted::default()
-        });
-        let bridge = Bridge::new(scripted.clone());
-        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        bridge.attach(sender).expect("attached");
-        // The card's own read fails, the whole set's works: seeded at once.
-        scripted.failing_cards.store(1, SeqCst);
-        bridge.deliver(NotifUpdate::Added(7));
-        assert_eq!(seeds(&inbox), 1);
-        // Both fail: the next update, whatever it is, seeds.
-        scripted.failing_cards.store(1, SeqCst);
-        scripted.failing_reads.store(1, SeqCst);
-        bridge.deliver(NotifUpdate::Added(7));
-        assert!(inbox.try_recv().is_none());
-        bridge.deliver(NotifUpdate::Removed(3));
-        assert_eq!(seeds(&inbox), 1);
-        // A card that is simply gone is not a failure.
-        bridge.deliver(NotifUpdate::Added(99));
-        assert!(inbox.try_recv().is_none());
-    }
-
-    /// Mutation check: drop `mark_unseeded` from `seed_aside` and nothing
-    /// ever seeds the surface.
-    #[test]
-    fn a_failed_seed_thread_leaves_the_seed_to_the_next_update() {
-        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-        let bridge = Bridge::new(mock);
-        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
-        let generation = bridge.attach(sender).expect("attached");
-        bridge.seed_aside(generation, &|_, _| Err(std::io::Error::other("EAGAIN")));
-        assert!(inbox.try_recv().is_none());
-        bridge.deliver(NotifUpdate::Removed(3));
-        assert_eq!(seeds(&inbox), 1);
     }
 
     /// Mutation check: count every character of `body` in `cut_body` and the
@@ -2998,7 +2958,8 @@ mod tests {
         feed(&mut m, &mock, NotifUpdate::Added(5));
         assert_eq!(mock.holds(), vec![(1, true)]);
         // A reconnect: the daemon may be a new one that knows of no hold.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(cards));
+        mock.forget_holds();
+        reseed(&mut m, &mock, cards);
         assert_eq!(mock.holds(), vec![(1, true), (1, true)]);
         update(&mut m, NotifMsg::Dismiss(5));
         assert_eq!(shown_ids(&m), vec![4, 3, 2, 1]);
@@ -3072,7 +3033,7 @@ mod tests {
             }),
             ("the surface ended", |m, _| drop(m)),
             ("seeded anew", |mut m, mock| {
-                feed(&mut m, mock, NotifUpdate::Snapshot(vec![mk("mail", 7)]));
+                reseed(&mut m, mock, vec![mk("mail", 7)]);
                 settle_then_forget(m);
             }),
             ("sent again", |mut m, mock| {
@@ -3093,7 +3054,7 @@ mod tests {
         for (what, then) in cases {
             let kept = Kept::default();
             let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
-            let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+            let mut m = seeded_view(&mock, kept);
             feed(&mut m, &mock, NotifUpdate::Added(7));
             update(&mut m, hover(7, true));
             update(&mut m, hover(7, false));
@@ -3110,14 +3071,14 @@ mod tests {
         let kept = Kept::default();
         let cards: Vec<Notification> = (1..=5).map(|id| mk(&format!("app{id}"), id)).collect();
         let mock = Arc::new(MockNotifier::with_active(cards.clone()));
-        let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept.clone());
-        feed(&mut m, &mock, NotifUpdate::Snapshot(cards));
+        let mut m = seeded_view(&mock, kept.clone());
+        reseed(&mut m, &mock, cards);
         update(&mut m, hover(5, true));
         assert_eq!(mock.holds(), vec![(1, true), (5, true)]);
         drop(m);
         assert_eq!(mock.holds()[2..], [(5, false)]);
-        let mut m = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("app1", 1)]));
+        let mut m = seeded_view(&mock, kept);
+        reseed(&mut m, &mock, vec![mk("app1", 1)]);
         assert_eq!(mock.holds()[3..], [(1, false)]);
         assert_eq!(shown_ids(&m), vec![1]);
     }
@@ -3152,11 +3113,11 @@ mod tests {
     fn a_restarted_daemons_reused_id_pops_up() {
         let (mut m, mock) = view_with(vec![mk("mail", 1)]);
         expire(&mut m, &mock, 1);
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![mk("mail", 1)]));
+        reseed(&mut m, &mock, vec![mk("mail", 1)]);
         assert!(m.shown().is_empty(), "the same one: seen");
         let mut other = mk("mail", 1);
         other.created_at_ms += 60_000;
-        feed(&mut m, &mock, NotifUpdate::Snapshot(vec![other]));
+        reseed(&mut m, &mock, vec![other]);
         assert_eq!(shown_ids(&m), vec![1], "same text, another notification");
     }
 
@@ -3195,7 +3156,7 @@ mod tests {
         assert!(!m.stack.card(1).expect("live").is_up());
     }
 
-    /// Mutation check: drop `StillHidden` from `seed` and 8 stays listed.
+    /// Mutation check: have the model's `seed` ignore `hidden` and 8 stays listed.
     #[test]
     fn a_seed_under_dnd_drops_the_hidden_cards_closed_meanwhile() {
         let (mut m, mock) = view_with(vec![mk("mail", 7), mk("mail", 8)]);
@@ -3208,10 +3169,407 @@ mod tests {
         }
         let listed = |m: &NotifView| m.stack.history().iter().map(|n| n.id).collect::<Vec<_>>();
         // An older daemon cannot say: both stay.
-        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        reseed(&mut m, &mock, Vec::new());
         assert_eq!(listed(&m), vec![7, 8]);
         mock.set_suppressed(Some(vec![(7, mk("mail", 7).created_at_ms)]));
-        feed(&mut m, &mock, NotifUpdate::Snapshot(Vec::new()));
+        reseed(&mut m, &mock, Vec::new());
         assert_eq!(listed(&m), vec![7]);
+    }
+
+    /// Mutation check: have `sync_holds` or `Drop` act unseeded.
+    #[test]
+    fn a_surface_decides_nothing_before_its_first_seed() {
+        let kept = Kept::default();
+        let cards: Vec<Notification> = (1..=6).map(|id| mk(&format!("app{id}"), id)).collect();
+        let mock = Arc::new(MockNotifier::with_active(Vec::new()));
+        let mut first = seeded_view(&mock, kept.clone());
+        reseed(&mut first, &mock, cards.clone());
+        let generation = first.stack.card(6).and_then(|card| card.timer);
+        let generation = generation.expect("armed");
+        update(&mut first, NotifMsg::Expired { id: 6, generation });
+        drop(first);
+        assert_eq!(mock.holds(), [(1, true), (2, true), (2, false)]);
+        // One that is never seeded lets go of nothing, whatever reaches it.
+        let mut second = NotifView::new(Rc::new(mock.clone())).with_kept(kept.clone());
+        assert!(armed(&update(&mut second, NotifMsg::Dnd(false))).is_empty());
+        update(&mut second, NotifMsg::Closed(99));
+        drop(second);
+        // Nor has the next one forgotten what the first knew.
+        let mut third = NotifView::new(Rc::new(mock.clone())).with_kept(kept);
+        reseed(&mut third, &mock, cards);
+        assert_eq!(shown_ids(&third), vec![5, 4, 3, 2], "6 was seen");
+        assert_eq!(mock.holds().len(), 3, "1 is held still");
+    }
+
+    /// Mutation check: have the daemon's word (`confirmed`) not count in
+    /// `NotifModel::holds`.
+    #[test]
+    fn a_hold_or_release_that_was_lost_is_repeated() {
+        let (mut m, mock) = view_with(vec![mk("mail", 7), mk("chat", 8)]);
+        let both = vec![mk("mail", 7), mk("chat", 8)];
+        reseed(&mut m, &mock, both.clone());
+        update(&mut m, hover(7, true));
+        // The daemon never heard of that one, and still has an earlier one.
+        mock.forget_holds();
+        mock.hold_expiry(8, true);
+        reseed(&mut m, &mock, both);
+        assert_eq!(mock.holds()[2..], [(8, false), (7, true)]);
+    }
+
+    /// Mutation check: drop the `was.image` arm of `Card::succeed`.
+    #[test]
+    fn a_reseed_that_cannot_decode_an_image_keeps_the_one_shown() {
+        let (mut m, mock) = view_with(Vec::new());
+        let seed = |card: Notification, image| {
+            NotifMsg::Seed(Arc::new(Seed {
+                dnd: false,
+                cards: vec![Ready { card, image }],
+                hidden: None,
+                held: Vec::new(),
+            }))
+        };
+        let image = DecodedPicture::from_rgba(1, 1, &[0, 0, 0, 255]);
+        update(&mut m, seed(mk("mail", 7), image));
+        update(&mut m, seed(mk("mail", 7), None));
+        assert!(image_of(&m, 7).is_some());
+        // Another card's image is not this one's.
+        let mut other = mk("mail", 7);
+        other.icon = IconSource::Named("/other.png".into());
+        update(&mut m, seed(other, None));
+        assert!(image_of(&m, 7).is_none());
+        assert!(mock.holds().is_empty());
+    }
+
+    /// The shell's name on the bus of [`Faulty`].
+    const SHELL: &str = ":1.shell";
+
+    /// The daemon's own store behind a bus that fails: calls get no answer,
+    /// signals are lost with the connection, the daemon restarts.
+    struct Faulty(Mutex<World>);
+
+    struct World {
+        store: icedtea_notifications::store::Store,
+        /// To the forwarder: what the link would send.
+        tx: Sender<NotifUpdate>,
+        up: bool,
+        /// How many of the next calls get no answer, and whether a command
+        /// among them is carried out all the same.
+        failing: u32,
+        half_done: bool,
+        /// DND is toggled right after the next snapshot is read, before
+        /// anyone has heard of the snapshot.
+        toggle: bool,
+        now: u64,
+        random: u64,
+    }
+
+    impl World {
+        fn pick(&mut self, below: u64) -> u64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.random % below
+        }
+
+        /// Whether the call being made is answered.
+        fn answers(&mut self) -> bool {
+            if self.up && self.failing == 0 {
+                return true;
+            }
+            self.failing = self.failing.saturating_sub(1);
+            false
+        }
+
+        /// Run a command: whether it is carried out.
+        fn obeys(&mut self) -> bool {
+            if self.answers() {
+                return true;
+            }
+            let _ = self.tx.send(NotifUpdate::Stale);
+            self.up && self.half_done
+        }
+
+        fn signal(&mut self, update: NotifUpdate) {
+            if self.up {
+                let _ = self.tx.send(update);
+            }
+        }
+
+        fn link(&mut self, up: bool) {
+            if self.up != up {
+                self.up = up;
+                let word = if up {
+                    NotifUpdate::Up
+                } else {
+                    NotifUpdate::Down
+                };
+                let _ = self.tx.send(word);
+            }
+        }
+
+        fn close(&mut self, id: u32, update: NotifUpdate) {
+            let reason = icedtea_contract::CloseReason::Dismissed;
+            if self.store.close(id, reason).is_some() {
+                self.signal(update);
+            }
+        }
+
+        fn toggle_dnd(&mut self) {
+            let on = !self.store.dnd();
+            let change = self.store.set_dnd(on, self.now).expect("a change");
+            self.signal(NotifUpdate::DndChanged(on));
+            for id in change.newly_suppressed {
+                self.signal(NotifUpdate::Suppressed(id));
+            }
+            for (id, _) in change.newly_visible {
+                self.signal(NotifUpdate::Added(id));
+            }
+        }
+
+        fn notify(&mut self, replaces: u32) {
+            self.now += 1;
+            let was_visible = self.store.is_visible(replaces);
+            let urgency = [Urgency::Normal, Urgency::Critical][usize::from(self.pick(4) == 0)];
+            let (id, hidden, _) = self.store.notify(
+                // An app each: the per-app cap is not the matter here.
+                format!("app{}", self.now),
+                replaces,
+                IconSource::None,
+                "same".into(),
+                String::new(),
+                Vec::new(),
+                urgency,
+                None,
+                false,
+                false,
+                0,
+                self.now,
+            );
+            if !hidden {
+                self.signal(NotifUpdate::Added(id));
+            } else if was_visible {
+                self.signal(NotifUpdate::Suppressed(id));
+            }
+        }
+    }
+
+    impl Faulty {
+        fn world(&self) -> std::sync::MutexGuard<'_, World> {
+            self.0.lock().expect("world")
+        }
+    }
+
+    impl NotifierCommands for Faulty {
+        fn get_state(&self) -> Result<Snapshot, Unreachable> {
+            let mut world = self.world();
+            if !world.answers() {
+                return Err(Unreachable);
+            }
+            let state = Snapshot {
+                dnd: world.store.dnd(),
+                active: world.store.active(),
+                hidden: Some(world.store.suppressed()),
+                held: world.store.held_by(SHELL),
+            };
+            if std::mem::take(&mut world.toggle) {
+                world.toggle_dnd();
+            }
+            Ok(state)
+        }
+        fn get_active(&self) -> Option<Vec<Notification>> {
+            None
+        }
+        fn get_history(&self) -> Option<Vec<Notification>> {
+            None
+        }
+        fn invoke_action(&self, _: u32, _: &str) {}
+        fn close_notification(&self, _: u32) {}
+        fn dismiss(&self, id: u32) {
+            let mut world = self.world();
+            if world.obeys() {
+                world.close(id, NotifUpdate::Removed(id));
+            }
+        }
+        fn hold_expiry(&self, id: u32, hold: bool) {
+            let mut world = self.world();
+            if world.obeys() {
+                let now = world.now;
+                if hold {
+                    world.store.hold(id, SHELL);
+                } else {
+                    world.store.release(id, SHELL, now);
+                }
+            }
+        }
+        fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
+            let mut world = self.world();
+            if world.answers() {
+                Ok(world.store.active_one(id))
+            } else {
+                Err(Unreachable)
+            }
+        }
+        fn get_dnd(&self) -> Option<bool> {
+            None
+        }
+        fn set_dnd(&self, _: bool) {}
+    }
+
+    /// Whatever the bus and the daemon do, and whenever, once they work again
+    /// the stack shows every live card the user has not seen, no other, and
+    /// has the daemon hold those that wait: with no signal to help it along.
+    ///
+    /// Mutation checks: ignore `Stale`, or a failed read, in `deliver`; leave
+    /// `seeded` as it is on `Up`; have `holds` go by its own word alone; seed
+    /// with DND as it was before.
+    #[test]
+    fn nothing_that_fails_on_the_way_leaves_the_stack_wrong() {
+        for seed in 1..=400u64 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let faulty = Arc::new(Faulty(Mutex::new(World {
+                store: icedtea_notifications::store::Store::new(HISTORY_MAX),
+                tx: tx.clone(),
+                up: false,
+                failing: 0,
+                half_done: false,
+                toggle: false,
+                now: 1_000,
+                random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            })));
+            let mut f = Forwarder::new(Bridge::new(faulty.clone(), tx));
+            let surface = |f: &Forwarder| {
+                let (number, inbox) = open(f);
+                let view = NotifView::new(Rc::new(faulty.clone())).with_kept(f.bridge.kept());
+                (number, inbox, view)
+            };
+            let (mut number, mut inbox, mut m) = surface(&f);
+            // The popups the user is done with, by the time they were sent.
+            let mut seen = std::collections::BTreeSet::new();
+            let mut log = Vec::new();
+            for step in 0..80 {
+                let dice = faulty.world().pick(24);
+                let live = faulty.world().store.live_ids();
+                let which = faulty.world().pick(live.len().max(1) as u64) as usize;
+                let one = live.get(which).copied();
+                let shown = shown_ids(&m);
+                let popup = shown.get(which % shown.len().max(1)).copied();
+                log.push(format!("{step}: {dice} live {one:?} popup {popup:?}"));
+                match (dice, one, popup) {
+                    (0..5, ..) => faulty.world().notify(0),
+                    (5, Some(id), _) => faulty.world().notify(id),
+                    (6, Some(id), _) => faulty.world().close(id, NotifUpdate::Removed(id)),
+                    (7, Some(id), _) => {
+                        let mut world = faulty.world();
+                        if world.store.is_visible(id) && !world.store.held_by(SHELL).contains(&id) {
+                            world.close(id, NotifUpdate::Expired(id));
+                        }
+                    }
+                    (8, ..) => faulty.world().toggle_dnd(),
+                    (9, ..) => faulty.world().toggle = true,
+                    (10 | 11, ..) => {
+                        let mut world = faulty.world();
+                        world.failing = 1 + world.pick(4) as u32;
+                        world.half_done = world.pick(2) == 0;
+                    }
+                    (12, ..) => {
+                        // The connection goes, and every hold with it.
+                        let mut world = faulty.world();
+                        world.link(false);
+                        let now = world.now;
+                        world.store.release_all(SHELL, now);
+                    }
+                    (13 | 14, ..) => faulty.world().link(true),
+                    (15, ..) => {
+                        let mut world = faulty.world();
+                        let up = world.up;
+                        world.link(false);
+                        world.store = icedtea_notifications::store::Store::new(HISTORY_MAX);
+                        world.now += 1_000;
+                        world.link(up);
+                    }
+                    (16, _, Some(id)) => {
+                        let card = m.stack.card(id).expect("shown");
+                        if let Some(generation) = card.timer {
+                            seen.insert((id, card.n.created_at_ms));
+                            update(&mut m, NotifMsg::Expired { id, generation });
+                        }
+                    }
+                    (17, _, Some(id)) => {
+                        if m.stack.card(id).expect("shown").hovered {
+                            leave(&mut m, id);
+                        } else {
+                            update(&mut m, hover(id, true));
+                        }
+                    }
+                    (18, _, Some(id)) => {
+                        update(&mut m, NotifMsg::Dismiss(id));
+                    }
+                    (19, ..) => {
+                        f.bridge.detach(number);
+                        drop(m);
+                        (number, inbox, m) = surface(&f);
+                    }
+                    // The forwarder, and then the stack, get to work.
+                    (20 | 21, ..) => {
+                        if let Ok(next) = rx.try_recv() {
+                            f.deliver(next);
+                        } else if f.retry_after().is_some() {
+                            f.deliver(NotifUpdate::Stale);
+                        }
+                    }
+                    _ => {
+                        while let Some(msg) = inbox.try_recv() {
+                            update(&mut m, msg);
+                        }
+                    }
+                }
+                if step % 20 != 19 {
+                    continue;
+                }
+                // Everything works again, and there is time enough.
+                {
+                    let mut world = faulty.world();
+                    (world.failing, world.toggle) = (0, false);
+                    world.link(true);
+                }
+                loop {
+                    if let Ok(next) = rx.try_recv() {
+                        f.deliver(next);
+                    } else if f.retry_after().is_some() {
+                        f.deliver(NotifUpdate::Stale);
+                    } else if let Some(msg) = inbox.try_recv() {
+                        update(&mut m, msg);
+                    } else {
+                        break;
+                    }
+                }
+                let world = faulty.world();
+                let what = format!("seed {seed}: {log:#?}");
+                let live = world.store.active();
+                let expected: std::collections::BTreeSet<u32> = live
+                    .iter()
+                    .filter(|n| !seen.contains(&(n.id, n.created_at_ms)))
+                    .map(|n| n.id)
+                    .collect();
+                let up: Vec<&Card> = m.stack.up().filter(|card| !card.is_closed()).collect();
+                let up: std::collections::BTreeSet<u32> = up.iter().map(|c| c.n.id).collect();
+                assert_eq!(up, expected, "{what}");
+                let hidden = world.store.suppressed();
+                for card in m.stack.history() {
+                    let known = live.contains(card) || hidden.iter().any(|(id, _)| *id == card.id);
+                    assert!(known, "{} is gone; {what}", card.id);
+                }
+                assert_eq!(m.stack.dnd(), world.store.dnd(), "{what}");
+                let waiting = m.stack.up().enumerate();
+                let mut wanted: Vec<u32> = waiting
+                    .filter(|(at, card)| !card.is_closed() && (*at >= MAX_SHOWN || card.hovered))
+                    .map(|(_, card)| card.n.id)
+                    .collect();
+                wanted.sort_unstable();
+                let mut held = world.store.held_by(SHELL);
+                held.sort_unstable();
+                assert_eq!(held, wanted, "{what}");
+            }
+        }
     }
 }

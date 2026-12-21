@@ -6,11 +6,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_shell::bus_link::Bus;
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
 use icedtea_shell::launcher_view;
-use icedtea_shell::notif_client::{self, NotifUpdate, NotifierProxy};
+use icedtea_shell::notif_client::{NotifUpdate, NotifierProxy};
 use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
@@ -173,23 +174,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // B3: the notification stack is a third surface on its own thread under
-    // `notif_view::supervise`, fed by the notification worker through a
-    // bridge that resolves each update (fetching cards, decoding images) on
-    // the forward thread, never the stack's. Like the clients above, no
-    // session bus means no worker and no surface; notifications are
-    // non-critical, so the bar runs on either way, even when a thread for
-    // them cannot be started.
-    match NotifierProxy::new() {
-        Ok(proxy) => {
-            let bridge = notif_view::Bridge::new(Arc::new(proxy));
-            let (notif_tx, notif_rx) = async_channel::unbounded::<NotifUpdate>();
-            if notif_view::start(bridge, notif_rx, &notif_view::spawn_named) {
-                notif_client::spawn(notif_tx);
-            }
-        }
-        Err(err) => {
-            tracing::error!(%err, "no session bus; notification popups disabled");
-        }
+    // `notif_view::supervise`, fed by a forwarder that does all its reading
+    // (fetching cards, decoding images) on a thread of its own, never the
+    // stack's. Notifications are non-critical: whatever fails here, a bus that
+    // cannot be reached or a thread that cannot be started, the bar runs on.
+    let (notif_tx, notif_rx) = std::sync::mpsc::channel::<NotifUpdate>();
+    let notifier = Arc::new(NotifierProxy::new(Bus::Session, notif_tx.clone()));
+    let bridge = notif_view::Bridge::new(notifier.clone(), notif_tx);
+    if notif_view::start(bridge, notif_rx, &notif_view::spawn_named)
+        && let Err(err) = notifier.connect()
+    {
+        tracing::error!(%err, "the notification link could not start; popups disabled");
     }
 
     // The clock thread wakes the panel on every minute boundary; the

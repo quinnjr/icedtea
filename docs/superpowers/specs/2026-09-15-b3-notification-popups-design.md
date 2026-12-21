@@ -24,12 +24,12 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   (overlay — never pushes windows), no keyboard (pointer-only
   dismissal; actions are buttons). Own `App` with stack/center states
   and its own rest gates; the bar is untouched.
-- **Data flow:** cold start reads `GetActive`; live updates come from
+- **Data flow:** cold start reads `GetState`; live updates come from
   the daemon's `Added`/`Closed`/`ActionInvoked`/`DndChanged` signals.
   The daemon stays the single source of truth (expiry/min-heap
   server-side); the shell caches nothing beyond the current frame's
   model, except which popups were already seen and put away, with their
-  content (so neither a re-read of `GetActive` nor the daemon's
+  content (so neither a re-read of the active cards nor the daemon's
   re-announcing what DND hid pops them up again; the app notifying again
   does, unchanged content included). Each live card has one record holding
   its content and its popup's state: *up*, *away* (timed out, clicked away,
@@ -42,19 +42,33 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   stack's thread; the stack itself never waits on the bus or a file. The
   stack's commands and those reads share one connection, so a read never
   overtakes a dismiss; every call on it gives up after 10 s. A read that
-  fails is not taken for a card that is gone: the whole set is read again,
-  at once or at the next update.
+  fails is not taken for a card that is gone.
+- **Staying true to the daemon:** one connection carries the daemon's signals,
+  the reads and the commands (`shell/src/bus_link.rs`, which knows nothing of
+  notifications, so the shell's other clients can move onto it). It is made
+  again when it is lost, after pauses of 250 ms growing to 5 s; while the name
+  has no owner it waits for the bus to say it has one, however long. One thread
+  (`notif_view::Forwarder`) knows whether the daemon can be reached and whether
+  the surface is up to date. Whenever it may not be (a new connection or owner,
+  a new surface, a card that could not be read, a command that got no answer),
+  the daemon's whole state is read (`GetState`: the active cards, DND, what DND
+  hides, and the holds it has from us, all as of one moment) and handed to the
+  surface as one message. A failed read is tried again after the same pauses,
+  without waiting for a signal. Until its first seed a surface lets go of no
+  hold and forgets no card. With each seed the holds it wants are compared with
+  those the daemon has, so a lost hold is asked for again and a lost release
+  repeated. From a daemon without `GetState` the parts are read one by one, DND
+  before and after: if it changed, the read counts as failed.
 - **Which popup was seen:** a card in `GetActive` is one already seen only
   with the same id, content *and* `created_at_ms`; a restarted daemon hands
   out its ids again from 1. The same rule holds for a card announced on its
   own, so what an app sends again while DND is on pops up when it lifts.
   `created_at_ms` is also the stack's order, however a card got there:
   `GetActive` lists a card updated in place where it first stood, but it is as
-  new as its update. A daemon from before `GetSuppressed` moved that time as
-  DND lifted, too; with one of those, a popup seen before DND shows once more
-  after it, rather than one sent again being missed. `GetActive` leaves out what DND hides, so a seed
-  under DND also reads `GetSuppressed`, and drops the hidden cards closed in
-  the meantime.
+  new as its update. A daemon from before `GetState` moved that time as DND lifted, too;
+  with one of those, a popup seen before DND shows once more after it, rather
+  than one sent again being missed. The active cards leave out what DND hides,
+  which a seed lists by id, so that a hidden card closed in the meantime goes.
 - **Images are untrusted input.** Every file goes through one entry point
   (`ui/src/decode.rs`): an allowlist of formats, and every size a decoder
   allocates from (nested images included) checked before it runs, at most
@@ -94,8 +108,7 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   being read. The pointer counts as gone once it has been off the card for
   150 ms: crossing from one part of a card to another is a leave and an enter.
   The holds of waiting cards carry over from one surface to the next (one held
-  for the pointer is let go as its surface ends), and are asked for again
-  after a reconnect, as the daemon may be a new one.
+  for the pointer is let go as its surface ends).
 - A daemon too old for `HoldExpiry` expires cards by its own clock. A card it
   expires under the pointer stays on screen until the pointer leaves, with
   its action buttons insensitive, and a click only puts it away: the
@@ -133,8 +146,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
 ## Risks
 
 - **Signal/disconnect races** — daemon restarts or missed signals
-  leaving a stale stack; mitigated by re-reading `GetActive` on
-  reconnect and on every center open.
+  leaving a stale stack; mitigated by re-reading the daemon's state
+  whenever something may have been missed (see "Staying true to the
+  daemon"), and tested with every kind of loss at random.
 - **Popup storms** — a chatty app flooding the stack; mitigated by
   per-app rate limiting (cap visible popups, overflow goes to center
   only, and does not come back when a slot frees) — simple count cap in

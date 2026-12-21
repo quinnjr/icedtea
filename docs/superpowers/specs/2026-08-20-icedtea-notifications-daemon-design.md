@@ -94,7 +94,11 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    `channel.recv_timeout(next_deadline)`, and on wake either (a) accepts a
    freshly-`Notify()`'d deadline pushed onto the heap, or (b) pops and closes
    every entry whose deadline has passed, publishing `Change::Closed(id,
-   Expired)` per entry. `expire_timeout` semantics per spec: `-1` = server
+   Expired)` per entry. The store keeps each deadline on the same monotonic
+   clock and checks a popped entry against that; `expire_at_ms`, in wall-clock
+   time, is for clients to read. (Checked against the wall clock, a
+   notification whose timer ran out just after that clock was set back was not
+   due yet, and never expired.) `expire_timeout` semantics per spec: `-1` = server
    default (a constant, 8000ms: the time the shell keeps a normal popup up,
    see the B3 popup spec; originally 5000ms, dunst's default, which closed
    cards from under their own popups), `0` = never expire, `>0` = that many ms. **Critical urgency
@@ -107,8 +111,8 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    deadline; when its last hold goes, its timeout starts afresh. A hold only
    stops the clock: every way of closing a notification still works, and a
    replace-in-place keeps the holds. Holds belong to the caller's unique bus
-   name and end when that name leaves the bus, so a crashed shell keeps
-   nothing alive. The connection that sent a notification may not hold it
+   name and end when the bus says that name has left it, so a crashed shell
+   keeps nothing alive (a bus that cannot be asked has not said so). The connection that sent a notification may not hold it
    (`AccessDenied`): how long it lives is `expire_timeout`'s to say. (An app
    that opens a second connection to get around this gains only what
    `expire_timeout = 0` already gives it.)
@@ -220,7 +224,7 @@ impl Store {
     pub fn notify(&mut self, app_name: String, replaces_id: u32, icon: IconSource,
                    summary: String, body: String, actions: Vec<NotificationAction>,
                    urgency: Urgency, category: Option<String>, resident: bool,
-                   transient: bool, expire_timeout_ms: Option<u64>, now_ms: u64) -> (u32, Change);
+                   transient: bool, expire_timeout_ms: Option<u64>, now: Now) -> (u32, Change);
     pub fn close(&mut self, id: u32, reason: CloseReason) -> Option<Change>;
     pub fn invoke_action(&mut self, id: u32, key: &str) -> Option<Change>;
     pub fn set_dnd(&mut self, on: bool) -> Option<Change>; // recomputes every `suppressed`
@@ -258,7 +262,7 @@ pub fn run(store: Arc<Mutex<Store>>, ticks: Receiver<Tick>, changes: Sender<Chan
         while let Some(&Reverse((deadline, id))) = heap.peek() {
             if deadline > now { break; }
             heap.pop();
-            if let Some(change) = store.lock().unwrap().close(id, CloseReason::Expired) {
+            if let Some(change) = store.lock().unwrap().close_if_due(id, Now::read().mono_ms) {
                 let _ = changes.send(change);
             }
         }
@@ -302,7 +306,9 @@ impl NotificationService {
 impl NotificationService {
     fn get_active(&self) -> Vec<Notification> { .. }
     fn get_notification(&self, id: u32) -> Vec<Notification> { .. } // zero or one
-    fn get_suppressed(&self) -> Vec<(u32, u64)> { .. } // hidden by DND: (id, created_at_ms)
+    // As of one moment: DND, what GetActive lists, what DND hides as
+    // (id, created_at_ms), and the ids whose expiry the caller holds.
+    fn get_state(&self, ..) -> (bool, Vec<Notification>, Vec<(u32, u64)>, Vec<u32>) { .. }
     fn get_history(&self) -> Vec<Notification> { .. }
     fn dismiss(&self, id: u32) { .. } // Dismissed, where CloseNotification says ClosedByRequest
     async fn hold_expiry(&self, id: u32, hold: bool, ..) -> fdo::Result<()> { .. }

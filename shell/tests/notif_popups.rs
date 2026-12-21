@@ -54,7 +54,7 @@ struct Stack {
     mock: Arc<MockNotifier>,
     /// The real bridge, as `main` wires it: cards reach the stack resolved
     /// (fetched and decoded) on the test's thread, as on the forward one.
-    bridge: notif_view::Bridge,
+    forwarder: notif_view::Forwarder,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     backdrop: LayerPanelClient,
@@ -127,13 +127,15 @@ impl Stack {
         let tx = handshake_rx
             .recv_timeout(timeout())
             .expect("the stack never opened its window");
-        let bridge = notif_view::Bridge::new(std::sync::Arc::new(mock.clone()));
+        // Nothing works off the queue: the test delivers by hand.
+        let (updates, _) = mpsc::channel();
+        let bridge = notif_view::Bridge::new(Arc::new(mock.clone()), updates);
         bridge
             .attach(tx)
             .expect("the bridge takes the stack's inbox");
         let mut stack = Stack {
             mock,
-            bridge,
+            forwarder: notif_view::Forwarder::new(bridge),
             pointer: VirtualPointerClient::spawn(&socket),
             screencopy: ScreencopyClient::spawn(&socket),
             backdrop,
@@ -188,9 +190,9 @@ impl Stack {
     }
 
     /// Show `cards` as the daemon's live set.
-    fn show(&self, cards: Vec<Notification>) {
-        self.mock.set_active(cards.clone());
-        self.bridge.deliver(NotifUpdate::Snapshot(cards));
+    fn show(&mut self, cards: Vec<Notification>) {
+        self.mock.set_active(cards);
+        self.forwarder.deliver(NotifUpdate::Up);
     }
 
     fn report(&self) -> Vec<String> {
@@ -736,7 +738,7 @@ fn a_link_in_the_body_still_activates_the_card() {
 /// cut off, its buttons unreachable.
 #[test]
 fn the_tallest_cards_fit_the_surface() {
-    let stack = Stack::spawn(Theme::Dark);
+    let mut stack = Stack::spawn(Theme::Dark);
     let cards: Vec<Notification> = (1..=MAX_SHOWN as u32)
         .map(|id| {
             let mut n = with_reply(

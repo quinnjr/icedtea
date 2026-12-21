@@ -613,6 +613,27 @@ fn full_notify_lifecycle_over_the_real_bus() {
     let orphaned = notify(&conn, "app-held", 0, vec![], 1, 600);
     hold(&shell, released, true).expect("held");
     hold(&shell, orphaned, true).expect("held");
+    // GetState: every part of the picture at once, the caller's own holds in
+    // it and no one else's.
+    type State = (
+        bool,
+        Vec<icedtea_contract::Notification>,
+        Vec<(u32, u64)>,
+        Vec<u32>,
+    );
+    let ids = |cards: &[icedtea_contract::Notification]| -> Vec<u32> {
+        cards.iter().map(|n| n.id).collect()
+    };
+    let (dnd, listed, hidden, held): State = call_icedtea(&shell, "GetState", &());
+    assert!(!dnd && hidden.is_empty());
+    assert!(
+        [released, orphaned]
+            .iter()
+            .all(|id| ids(&listed).contains(id))
+    );
+    assert_eq!(held, vec![released, orphaned]);
+    let (.., held): State = call_icedtea(&conn, "GetState", &());
+    assert!(held.is_empty(), "another client's holds are not its own");
     assert_eq!(
         wait_for_closed(&closed_rx, released, Duration::from_millis(1200)),
         None,

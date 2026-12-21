@@ -1,12 +1,14 @@
-//! The `org.icedtea.Notifications` client. A worker thread seeds from
-//! `GetActive` and forwards the daemon's signals as [`NotifUpdate`]s onto the
-//! shell's loop thread through its inbox; [`NotifierProxy`] issues commands
-//! (`InvokeAction`/`Dismiss`/`HoldExpiry`/DND) and reads single cards over a
-//! blocking connection of its own. [`NotifModel`] is the pure popup-stack both sides feed.
+//! The `org.icedtea.Notifications` client. [`NotifierProxy`] puts the daemon's
+//! interface on a [`BusLink`]: it turns the link's events into
+//! [`NotifUpdate`]s, reads the daemon's state ([`Snapshot`]) and single cards,
+//! and issues commands (`InvokeAction`/`Dismiss`/`HoldExpiry`/DND), all over
+//! the one connection. [`NotifModel`] is the pure popup-stack they feed;
+//! `notif_view::Forwarder` stands between the two, and keeps the stack true
+//! to the daemon through every loss of it.
 //!
 //! Wire-member source of truth: `notifications/src/service.rs`. The icedtea
-//! extension interface (`org.icedtea.Notifications`) serves `GetActive`,
-//! `GetNotification`, `GetSuppressed`, `GetHistory`, `Dismiss`, `DismissAll`,
+//! extension interface (`org.icedtea.Notifications`) serves `GetState`,
+//! `GetActive`, `GetNotification`, `GetHistory`, `Dismiss`, `DismissAll`,
 //! `HoldExpiry`, `InvokeAction`, `SetDoNotDisturb`, `GetDoNotDisturb`;
 //! `CloseNotification` lives on the standard
 //! `org.freedesktop.Notifications` interface at the same object path.
@@ -21,14 +23,16 @@
 //! via argv (B1 hardening rationale applies: no id/key ever touches a
 //! command line).
 
+use std::collections::BTreeSet;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use async_channel::Sender;
-use futures_util::StreamExt as _;
 use icedtea_contract::{
     CloseReason, IconSource, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction, Urgency,
 };
 use icedtea_ui::widgets::picture::DecodedPicture;
+
+use crate::bus_link::{Bus, BusLink, Line, LinkEvent, Service, is_unknown_method};
 
 /// The standard notifications interface `CloseNotification` and the
 /// `NotificationClosed`/`ActionInvoked` signals live on (same bus name and
@@ -52,12 +56,12 @@ const INVOKE_ACTION_MEMBER: &str = "InvokeAction";
 const CLOSE_NOTIFICATION_MEMBER: &str = "CloseNotification";
 const GET_DND_MEMBER: &str = "GetDoNotDisturb";
 const GET_NOTIFICATION_MEMBER: &str = "GetNotification";
-const GET_SUPPRESSED_MEMBER: &str = "GetSuppressed";
+const GET_STATE_MEMBER: &str = "GetState";
 const DISMISS_MEMBER: &str = "Dismiss";
 const HOLD_EXPIRY_MEMBER: &str = "HoldExpiry";
 const SET_DND_MEMBER: &str = "SetDoNotDisturb";
 
-/// Wire signal members, pinned for the same reason: the worker dispatches on
+/// Wire signal members, pinned for the same reason: [`classify`] goes by
 /// these, so a rename on the daemon side must break a test here, not just
 /// stop delivering popups.
 const NOTIFICATION_ADDED_MEMBER: &str = "NotificationAdded";
@@ -74,18 +78,24 @@ pub const MAX_VISIBLE_PER_APP: usize = 3;
 /// Max cards the model keeps in [`NotifModel::history`]. Mirrors the daemon's
 /// own `HISTORY_MAX` (`notifications/src/store.rs`): the client never needs
 /// more than the daemon remembers, and an unbounded `Vec` would let a chatty
-/// or hostile app balloon the shell process via `Snapshot` clones.
+/// or hostile app balloon the shell process via [`Snapshot`]s.
 pub const HISTORY_MAX: usize = 200;
 
-/// Deltas the signal worker forwards. Payloads are ids/keys only: a card's
+/// What the link to the daemon has to say. Payloads are ids/keys only: a card's
 /// contents are fetched from the daemon (`GetNotification`, off the UI
 /// thread — see `notif_view::Resolver`), so the daemon stays the source of
 /// truth. The shell keeps no expiry heap: the daemon expires and closes
 /// notifications; a popup's own timeout only retires the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifUpdate {
-    /// Full seed from `GetActive` (cold start; also re-read on reconnect).
-    Snapshot(Vec<Notification>),
+    /// A daemon is there: the first, or another one, or the same one over a
+    /// new connection. Whatever was known may be out of date.
+    Up,
+    /// No daemon can be reached; [`NotifUpdate::Up`] follows once one can.
+    Down,
+    /// Something may have been missed, though the daemon is still there: a
+    /// command got no answer, or a surface has opened that knows nothing yet.
+    Stale,
     /// `NotificationAdded(id)`: fetch the card via
     /// [`NotifierCommands::get_notification`], then
     /// [`NotifModel::apply_added`].
@@ -112,219 +122,42 @@ pub enum NotifUpdate {
     DndChanged(bool),
 }
 
-/// Spawn the signal worker. It seeds with `GetActive`, then forwards every
-/// matching signal as a [`NotifUpdate`] until the bus drops — and then
-/// reconnects with capped backoff, re-seeding on every reconnect (the design
-/// spec's stated mitigation for a daemon restart; `run` re-sends `Snapshot`
-/// each time it starts).
-///
-/// Unlike `compositor_client::spawn` this never exits the process on error:
-/// notifications are non-critical (a dead popup worker must not take the
-/// panel down the way a stale taskbar would). `run` returning `Ok` means the
-/// shell exited (inbox closed) and the thread ends; `Err` means the bus is
-/// down and the loop retries.
-pub fn spawn(tx: Sender<NotifUpdate>) {
-    let spawned = std::thread::Builder::new().name("notif-worker".into()).spawn(move || {
-        let mut backoff = std::time::Duration::from_secs(1);
-        loop {
-            let started = std::time::Instant::now();
-            match zbus::block_on(run(tx.clone())) {
-                Ok(()) => break, // The shell exited before the next signal.
-                Err(err) => {
-                    backoff = next_backoff(started.elapsed(), backoff);
-                    tracing::warn!(%err, ?backoff, "notification worker lost the bus; retrying");
-                    // Sleep interruptibly: a shell exit during backoff must
-                    // end the thread within ~1s, not after the full delay.
-                    let mut slept = std::time::Duration::ZERO;
-                    while slept < backoff {
-                        std::thread::sleep(std::time::Duration::from_secs(1).min(backoff - slept));
-                        slept += std::time::Duration::from_secs(1);
-                        if tx.is_closed() {
-                            return; // The shell exited during the backoff sleep.
-                        }
-                    }
-                }
-            }
-        }
-    });
-    if let Err(err) = spawned {
-        tracing::error!(%err, "the notification worker could not start; popups disabled");
+/// The daemon's state as of one moment: what the popup stack is seeded from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub dnd: bool,
+    /// What `GetActive` lists: live, and not hidden by DND.
+    pub active: Vec<Notification>,
+    /// The live cards DND hides, as `(id, created_at_ms)`; `None` when the
+    /// daemon (an older one) cannot say.
+    pub hidden: Option<Vec<(u32, u64)>>,
+    /// The cards whose expiry this client holds.
+    pub held: Vec<u32>,
+}
+
+/// The update a link event stands for, if any.
+fn update_for(event: &LinkEvent) -> Option<NotifUpdate> {
+    match event {
+        LinkEvent::Up => Some(NotifUpdate::Up),
+        LinkEvent::Down => Some(NotifUpdate::Down),
+        LinkEvent::Stale => Some(NotifUpdate::Stale),
+        LinkEvent::Signal(msg) => classify(msg),
     }
 }
 
-/// Pure backoff policy, extracted so tests can pin it: a run that lived a
-/// healthy life resets to 1s (a fresh failure after hours of stability must
-/// not wait out a delay earned by an old flap sequence), otherwise double
-/// capped at 30s.
-fn next_backoff(
-    healthy_for: std::time::Duration,
-    current: std::time::Duration,
-) -> std::time::Duration {
-    if healthy_for > std::time::Duration::from_secs(60) {
-        std::time::Duration::from_secs(1)
-    } else {
-        (current * 2).min(std::time::Duration::from_secs(30))
-    }
-}
-
-async fn run(tx: Sender<NotifUpdate>) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
-    let proxy = zbus::Proxy::new(&conn, NOTIF_BUS_NAME, NOTIF_PATH, ICEDTEA_IFACE).await?;
-
-    // Trust note: whoever owns the well-known name is trusted as the daemon
-    // (first-come ownership, the freedesktop convention mako/dunst share).
-    // A squatter racing the real daemon at login would be pinned instead —
-    // confining name ownership (bus policy / systemd activation) is system
-    // integration outside this client; the sender pin below at least forces
-    // an attacker to win the name openly rather than spoof signals quietly.
-    let owner = resolve_owner(&conn).await?;
-    let mut merged = subscribe(&conn, &owner).await?;
-
-    // Subscribe BEFORE seeding: any signal emitted between the `GetActive`
-    // read and the rule install would otherwise be lost with no resync until
-    // the next reconnect. Snapshot-then-delta stays safe because every delta
-    // handler is idempotent (`apply_added` dedups by id, closes/suppressions
-    // are retains).
-    let seed: Vec<Notification> = proxy.call(GET_ACTIVE_MEMBER, &()).await?;
-    if tx.send(NotifUpdate::Snapshot(seed)).await.is_err() {
-        return Ok(()); // The shell exited before the first signal.
-    }
-
-    loop {
-        match merged.next().await {
-            Some(Ok(msg)) => match classify(&msg, &owner) {
-                SignalAction::Forward(update) => {
-                    if tx.send(update).await.is_err() {
-                        break; // The shell exited.
-                    }
-                }
-                SignalAction::Drop => {}
-                SignalAction::Reconnect => {
-                    return Err(zbus::Error::Failure(
-                        "notification daemon owner changed; re-resolving".to_string(),
-                    ));
-                }
-            },
-            Some(Err(err)) => {
-                // A mid-stream transport error kills delivery for the rest of
-                // the process unless someone retries — log loudly and return
-                // `Err` so `spawn`'s reconnect loop picks it up.
-                tracing::error!(?err, "notification signal stream failed");
-                return Err(err);
-            }
-            None => {
-                return Err(zbus::Error::Failure(
-                    "notification signal stream ended unexpectedly".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolve the unique name currently owning the notification bus name.
-/// Called on every (re)connect so a daemon restart re-pins cleanly.
-async fn resolve_owner(conn: &zbus::Connection) -> zbus::Result<zbus::names::OwnedUniqueName> {
-    conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "GetNameOwner",
-        &(NOTIF_BUS_NAME,),
-    )
-    .await?
-    .body()
-    .deserialize()
-}
-
-/// Install the sender-pinned notification rule plus the bus-daemon
-/// `NameOwnerChanged` watch, merged into one stream. The pin goes stale if
-/// the daemon restarts under a new unique name — the bus stays up, so no
-/// transport error would ever fire and the worker would idle forever on a
-/// dead pin; the owner watch lets `classify` bail to `spawn`'s reconnect
-/// path (fresh owner + fresh seed) instead.
-async fn subscribe(
-    conn: &zbus::Connection,
-    owner: &zbus::names::OwnedUniqueName,
-) -> zbus::Result<impl futures_util::Stream<Item = zbus::Result<zbus::message::Message>>> {
-    // Signals span both interfaces at this path (standard:
-    // `NotificationClosed`/`ActionInvoked`; icedtea: the rest), so one
-    // sender-pinned rule covers the path and `classify` checks the interface.
-    // Pinning the sender rejects impostors: any session-bus peer can emit a
-    // signal with our path and member, so a path-only rule would let a
-    // hostile app spoof `DoNotDisturbChanged` (silently suppressing popups)
-    // or `NotificationRemoved` (hiding a live alert).
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .path(NOTIF_PATH)?
-        .sender(owner.clone())?
-        .build();
-    let stream = zbus::MessageStream::for_match_rule(rule, conn, None).await?;
-    let owner_rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.DBus")?
-        .path("/org/freedesktop/DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .build();
-    let owner_stream = zbus::MessageStream::for_match_rule(owner_rule, conn, None).await?;
-    Ok(futures_util::stream::select(stream, owner_stream))
-}
-
-/// What `run` should do with one incoming signal. Pure — every sender,
-/// interface, member, and body decision lives here so unit tests can drive
-/// it with `Message::signal` bodies and no bus.
-#[derive(Debug, PartialEq, Eq)]
-enum SignalAction {
-    /// Forward to the shell loop thread.
-    Forward(NotifUpdate),
-    /// Drop (impostor, unknown member, malformed body) — already logged.
-    Drop,
-    /// The daemon owner changed: bail to `spawn`'s reconnect path.
-    Reconnect,
-}
-
-fn classify(msg: &zbus::message::Message, owner: &zbus::names::OwnedUniqueName) -> SignalAction {
+/// What one of the daemon's signals says; `None` for one that is not on
+/// either of its interfaces, is unknown, or is malformed (already logged).
+/// The link has checked who sent it.
+fn classify(msg: &zbus::message::Message) -> Option<NotifUpdate> {
     let header = msg.header();
-    let sender = header.sender().map(|s| s.as_str().to_string());
     let iface = header.interface().map(|i| i.as_str().to_string());
     let member = header.member().map(|m| m.as_str().to_string());
-    // Owner changes come from the bus daemon itself, never from the pinned
-    // notification daemon — authenticate the sender BEFORE honoring them, so
-    // a same-named signal from anyone else can only be dropped, never obeyed.
-    if member.as_deref() == Some("NameOwnerChanged") {
-        if sender.as_deref() != Some("org.freedesktop.DBus") {
-            tracing::warn!(?sender, "NameOwnerChanged from non-bus sender; dropping");
-            return SignalAction::Drop;
-        }
-        match msg.body().deserialize::<(String, String, String)>() {
-            Ok((name, _, _)) if name == NOTIF_BUS_NAME => return SignalAction::Reconnect,
-            Ok(_) => return SignalAction::Drop,
-            // Fail closed: an undecodable owner-change from the bus itself
-            // may mean our pin just died — re-resolve rather than idle on a
-            // possibly-stale pin with nothing in the logs.
-            Err(err) => {
-                tracing::warn!(?err, "NameOwnerChanged body decode failed; reconnecting");
-                return SignalAction::Reconnect;
-            }
-        }
-    }
-    // Belt and suspenders: the match rule already pins the sender, but a
-    // rule is only as trustworthy as the bus that enforces it — drop
-    // anything that is not from the daemon owner or not on one of the two
-    // notification interfaces.
-    let from_daemon = sender.as_deref() == Some(owner.as_str());
-    let known_iface = matches!(iface.as_deref(), Some(STANDARD_IFACE) | Some(ICEDTEA_IFACE));
-    if !from_daemon || !known_iface {
-        tracing::warn!(
-            ?sender,
-            ?iface,
-            "dropping signal from unexpected sender/interface"
-        );
-        return SignalAction::Drop;
+    if !matches!(iface.as_deref(), Some(STANDARD_IFACE | ICEDTEA_IFACE)) {
+        tracing::warn!(?iface, "dropping signal from unexpected interface");
+        return None;
     }
     let body = msg.body();
-    let update = match member.as_deref() {
+    match member.as_deref() {
         Some(NOTIFICATION_ADDED_MEMBER) => decode_id(&body).map(NotifUpdate::Added),
         Some(NOTIFICATION_CLOSED_MEMBER) => decode_closed(&body),
         // `NotificationRemoved` is ambiguous on the wire: a real close
@@ -345,10 +178,6 @@ fn classify(msg: &zbus::message::Message, owner: &zbus::names::OwnedUniqueName) 
             tracing::warn!(?member, ?iface, "unknown notification signal; dropping");
             None
         }
-    };
-    match update {
-        Some(update) => SignalAction::Forward(update),
-        None => SignalAction::Drop,
     }
 }
 
@@ -428,6 +257,11 @@ pub struct Unreachable;
 /// instead of reconciling against a phantom empty set (a transient bus error
 /// must not wipe the stack or flip DND off).
 pub trait NotifierCommands {
+    /// Everything the stack is seeded from, as of one moment.
+    ///
+    /// # Errors
+    /// [`Unreachable`] when it could not be read; worth another try.
+    fn get_state(&self) -> Result<Snapshot, Unreachable>;
     fn get_active(&self) -> Option<Vec<Notification>>;
     fn get_history(&self) -> Option<Vec<Notification>>;
     fn invoke_action(&self, id: u32, key: &str);
@@ -438,9 +272,6 @@ pub trait NotifierCommands {
     /// afresh. A daemon without the method goes on expiring cards by its own
     /// clock.
     fn hold_expiry(&self, id: u32, hold: bool);
-    /// The live cards DND hides, as `(id, created_at_ms)`; `None` when the
-    /// daemon could not be read, or cannot say (an older one).
-    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>>;
     /// One active notification; `Ok(None)` when it is gone or suppressed.
     ///
     /// # Errors
@@ -455,6 +286,9 @@ pub trait NotifierCommands {
 /// (a test's [`MockNotifier`]) serve the stack and the thread that resolves
 /// its cards at once.
 impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
+    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+        (**self).get_state()
+    }
     fn get_active(&self) -> Option<Vec<Notification>> {
         (**self).get_active()
     }
@@ -473,9 +307,6 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     fn hold_expiry(&self, id: u32, hold: bool) {
         (**self).hold_expiry(id, hold);
     }
-    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
-        (**self).get_suppressed()
-    }
     fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         (**self).get_notification(id)
     }
@@ -487,351 +318,174 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     }
 }
 
-/// Talks to the daemon over one blocking connection.
+/// Talks to the daemon over its [`BusLink`].
 ///
 /// Commands (`invoke_action`, `dismiss`, `hold_expiry`, …) never block their
-/// caller, the shell's loop thread: they are queued, and a thread of the
-/// proxy's own sends each and waits for its reply, in order.
+/// caller, the shell's loop thread: the link queues them, in order.
 ///
-/// Reads (`get_active`, `get_notification`, …) do block: first for the
-/// commands queued before them (at most [`COMMAND_DRAIN_TIMEOUT`]), then for
-/// the reply (at most [`CALL_TIMEOUT`]), so up to 40 s against a daemon that
-/// answers nothing. They belong on a worker thread, never the loop thread.
+/// Reads (`get_state`, `get_notification`, …) do block, first for the
+/// commands issued before them ([`BusLink::read`]). They belong on a worker
+/// thread, never the loop thread.
 ///
 /// Every failure collapses to a default (logged), never a panic on a foreign
 /// thread.
 pub struct NotifierProxy {
-    conn: zbus::blocking::Connection,
-    /// The command queue (see [`NotifierProxy::fire`]); `None` when its
-    /// thread could not start, and commands then run on the caller.
-    commands: Option<CommandQueue>,
-}
-
-/// One command for the queue's thread.
-type Command = Box<dyn FnOnce(&zbus::blocking::Connection) + Send>;
-
-/// Commands run one at a time, in order, on a thread of their own, with a
-/// count of those not yet done (so a read can wait for them first).
-struct CommandQueue {
-    tx: std::sync::mpsc::Sender<Command>,
-    pending: Pending,
-}
-
-/// How many queued commands have not finished, and a signal when one does.
-type Pending = Arc<(Mutex<usize>, std::sync::Condvar)>;
-
-/// Run one queued command: whatever happens in it, a panic included, it is
-/// counted done and the thread lives on to run the next one (a panicking
-/// command must not leave every later read waiting out its timeout, nor end
-/// every later command).
-fn run_command<C: ?Sized>(pending: &Pending, command: impl FnOnce(&C), conn: &C) {
-    /// Counts the command done when dropped, unwinding or not.
-    struct Done<'a>(&'a Pending);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            let (count, changed) = &**self.0;
-            if let Ok(mut count) = count.lock() {
-                *count = count.saturating_sub(1);
-            }
-            changed.notify_all();
-        }
-    }
-    let _done = Done(pending);
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(conn)));
-    if ran.is_err() {
-        tracing::error!("a notification command panicked; the queue carries on");
-    }
-}
-
-/// How long one call waits for the daemon's reply. zbus waits forever unless
-/// told otherwise, and a name owner that never replies would then hold the
-/// forward thread, or the command queue, for the rest of the session.
-pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long a read waits for the commands queued before it. A daemon that
-/// never answers holds the queue at most [`CALL_TIMEOUT`] per command; past
-/// this the read goes ahead, unordered, rather than hang.
-const COMMAND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-impl CommandQueue {
-    fn spawn(conn: zbus::blocking::Connection) -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Command>();
-        let pending: Pending = Arc::default();
-        let done = Arc::clone(&pending);
-        let spawned = std::thread::Builder::new()
-            .name("notif-commands".into())
-            .spawn(move || {
-                // Ends when the proxy (the only sender) is dropped.
-                while let Ok(command) = rx.recv() {
-                    run_command(&done, command, &conn);
-                }
-            });
-        match spawned {
-            Ok(_) => Some(CommandQueue { tx, pending }),
-            Err(err) => {
-                tracing::warn!(%err, "no notification command thread; commands will block");
-                None
-            }
-        }
-    }
-
-    /// Queue `command`; `Err` gives it back when the thread has gone.
-    fn push(&self, command: Command) -> Result<(), Command> {
-        let (count, _) = &*self.pending;
-        if let Ok(mut count) = count.lock() {
-            *count += 1;
-        }
-        self.tx.send(command).map_err(|err| {
-            if let Ok(mut count) = count.lock() {
-                *count = count.saturating_sub(1);
-            }
-            err.0
-        })
-    }
-
-    /// Wait until every command queued so far has run.
-    fn drain(&self) {
-        drain(&self.pending, COMMAND_DRAIN_TIMEOUT);
-    }
-}
-
-/// Wait, at most `limit`, until no command is pending.
-fn drain(pending: &Pending, limit: std::time::Duration) {
-    let (count, changed) = &**pending;
-    if let Ok(count) = count.lock() {
-        let _ = changed.wait_timeout_while(count, limit, |n| *n > 0);
-    }
+    link: BusLink,
 }
 
 impl NotifierProxy {
-    pub fn new() -> zbus::Result<Self> {
-        Self::from_builder(zbus::blocking::connection::Builder::session()?)
+    /// A proxy for the daemon on `bus`, which sends every [`NotifUpdate`] to
+    /// `tx` once connected ([`NotifierProxy::connect`]), and connects again
+    /// until the receiver has gone.
+    #[must_use]
+    pub fn new(bus: Bus, tx: Sender<NotifUpdate>) -> Self {
+        let service = Service {
+            name: NOTIF_BUS_NAME,
+            path: NOTIF_PATH,
+        };
+        let sink = move |event| match update_for(&event) {
+            Some(update) => tx.send(update).is_ok(),
+            None => true,
+        };
+        NotifierProxy {
+            link: BusLink::new(bus, service, sink),
+        }
     }
 
-    /// Connect with `builder`, every call bounded by [`CALL_TIMEOUT`].
+    /// Start connecting; see [`BusLink::connect`].
     ///
     /// # Errors
-    /// When the connection cannot be made.
-    pub fn from_builder(builder: zbus::blocking::connection::Builder<'_>) -> zbus::Result<Self> {
-        Ok(Self::from_connection(
-            builder.method_timeout(CALL_TIMEOUT).build()?,
-        ))
+    /// When the link's thread cannot be started.
+    pub fn connect(&self) -> std::io::Result<()> {
+        self.link.connect()
     }
 
-    /// Inject a connection (tests, or a Task 4 harness stub bus) instead of
-    /// grabbing the session bus — the seam that keeps this proxy testable.
-    pub fn from_connection(conn: zbus::blocking::Connection) -> Self {
-        let commands = CommandQueue::spawn(conn.clone());
-        NotifierProxy { conn, commands }
-    }
-
-    /// One call-warn-`None` helper behind every read, so the
+    /// One read-warn-`None` helper behind every plain read, so the
     /// "unreachable, retain last-known" policy lives in exactly one place.
-    fn call<T>(&self, iface: &str, member: &str) -> Option<T>
+    fn read<T>(&self, member: &str) -> Option<T>
     where
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
-        self.call_with(iface, member, &())
+        self.link
+            .read(ICEDTEA_IFACE, member, &())
+            .map_err(|err| tracing::warn!(?err, member, "a read failed"))
+            .ok()
     }
 
-    /// [`NotifierProxy::call`] with arguments.
-    fn call_with<A, T>(&self, iface: &str, member: &str, args: &A) -> Option<T>
-    where
-        A: serde::Serialize + zbus::zvariant::DynamicType,
-        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
-    {
-        match self.try_call_with(iface, member, args) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(?err, member, "call failed; treating as unreachable");
-                None
-            }
-        }
-    }
-
-    /// [`NotifierProxy::call_with`], handing back a failed call's error so
-    /// the caller can tell a missing method (an older daemon) from an
-    /// unreachable one. A reply that does not decode is `Ok(None)`.
-    fn try_call_with<A, T>(&self, iface: &str, member: &str, args: &A) -> zbus::Result<Option<T>>
-    where
-        A: serde::Serialize + zbus::zvariant::DynamicType,
-        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
-    {
-        // A read sees every command issued before it.
-        if let Some(commands) = &self.commands {
-            commands.drain();
-        }
-        let msg =
-            self.conn
-                .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)?;
-        Ok(match msg.body().deserialize::<T>() {
-            Ok(v) => Some(v),
-            Err(err) => {
-                tracing::warn!(?err, member, "reply decode failed; treating as unreachable");
-                None
-            }
-        })
-    }
-
-    /// Call a command without waiting for it: the call, and the wait for
-    /// its reply, run on the command thread, in the order issued, and a
-    /// failure is logged there.
-    fn fire<B>(&self, iface: &'static str, member: &'static str, body: B, what: &'static str)
+    /// Call one method of the extension interface, without waiting for it.
+    fn fire<B>(&self, member: &'static str, body: B)
     where
         B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
     {
-        let command: Command = Box::new(move |conn: &zbus::blocking::Connection| {
-            if let Err(err) =
-                conn.call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, &body)
-            {
-                tracing::warn!(?err, what, "a notification command failed");
-            }
+        self.link.command(member, move |daemon: &Line| {
+            daemon.call(ICEDTEA_IFACE, member, &body).map(drop)
         });
-        self.queue(command);
     }
 
-    /// Run `command` on the command thread, or here when there is none.
-    fn queue(&self, command: Command) {
-        let unqueued = match &self.commands {
-            Some(commands) => commands.push(command).err(),
-            None => Some(command),
-        };
-        // No command thread: run it here, blocking, rather than drop it.
-        if let Some(command) = unqueued {
-            command(&self.conn);
+    /// [`NotifierCommands::get_state`] from a daemon without `GetState`. It
+    /// has only one read for each part, so the parts are of one moment only
+    /// if DND was not toggled in between; if it was, this is a failed read
+    /// like any other. Such a daemon cannot say what DND hides, and has no
+    /// holds.
+    fn state_in_parts(&self) -> Result<Snapshot, Unreachable> {
+        let dnd = self.get_dnd().ok_or(Unreachable)?;
+        let active = self.get_active().ok_or(Unreachable)?;
+        if self.get_dnd() != Some(dnd) {
+            return Err(Unreachable);
         }
+        Ok(Snapshot {
+            dnd,
+            active,
+            hidden: None,
+            held: Vec::new(),
+        })
     }
-
-    fn get_vec(&self, iface: &str, member: &str) -> Option<Vec<Notification>> {
-        self.call(iface, member)
-    }
-}
-
-/// Whether a call failed because the daemon has no such method (or
-/// interface): an older daemon, not an unreachable one.
-fn is_unknown_method(err: &zbus::Error) -> bool {
-    matches!(
-        err,
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-                || name.as_str() == "org.freedesktop.DBus.Error.UnknownInterface"
-    )
 }
 
 impl NotifierCommands for NotifierProxy {
     // zbus's #[interface] exposes Rust methods in PascalCase, so the wire
-    // members are GetActive/GetHistory/... (matching GetState's rule).
+    // members are GetState/GetActive/... .
+    //
+    // `GetState`, `GetNotification`, `Dismiss` and `HoldExpiry` are newer than
+    // the daemon may be: it is long-lived, so after an upgrade the old binary
+    // can still own the name. The first three fall back to what such a daemon
+    // has. The last has no equivalent there: cards expire by the daemon's
+    // clock alone.
+    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+        match self.link.read(ICEDTEA_IFACE, GET_STATE_MEMBER, &()) {
+            Ok((dnd, active, hidden, held)) => Ok(Snapshot {
+                dnd,
+                active,
+                hidden: Some(hidden),
+                held,
+            }),
+            Err(err) if is_unknown_method(&err) => self.state_in_parts(),
+            Err(err) => {
+                tracing::warn!(?err, "GetState failed");
+                Err(Unreachable)
+            }
+        }
+    }
     fn get_active(&self) -> Option<Vec<Notification>> {
-        self.get_vec(ICEDTEA_IFACE, GET_ACTIVE_MEMBER)
+        self.read(GET_ACTIVE_MEMBER)
     }
     fn get_history(&self) -> Option<Vec<Notification>> {
-        self.get_vec(ICEDTEA_IFACE, GET_HISTORY_MEMBER)
+        self.read(GET_HISTORY_MEMBER)
     }
-    // The commands below run on the proxy's command thread, in order,
-    // so the UI thread that issues them never waits on the bus (a stalled
-    // daemon, or a name owner that never replies, must not freeze a click),
-    // while the daemon's answer is still read: a failure (no such method on
-    // an older daemon, an unknown id, a dead bus) is logged, a lie the UI
-    // would otherwise tell silently.
     fn invoke_action(&self, id: u32, key: &str) {
-        self.fire(
-            ICEDTEA_IFACE,
-            INVOKE_ACTION_MEMBER,
-            (id, key.to_owned()),
-            "InvokeAction",
-        );
+        self.fire(INVOKE_ACTION_MEMBER, (id, key.to_owned()));
     }
     // `CloseNotification` lives on the *standard* interface, not the icedtea
     // extension one — same bus name and object path, different interface.
     fn close_notification(&self, id: u32) {
-        self.fire(
-            STANDARD_IFACE,
-            CLOSE_NOTIFICATION_MEMBER,
-            (id,),
-            "CloseNotification",
-        );
+        self.link
+            .command(CLOSE_NOTIFICATION_MEMBER, move |daemon| close(daemon, id));
     }
-    // `Dismiss`, `GetNotification`, `HoldExpiry` and `GetSuppressed` are
-    // newer than the daemon may be: it is bus-activated and long-lived, so
-    // after an upgrade the old binary can still own the name. The first two
-    // fall back to what such a daemon has: a call's close, and the active
-    // set filtered by id. The other two have no equivalent there: cards
-    // expire by the daemon's clock alone, and the hidden ones are not known.
     fn dismiss(&self, id: u32) {
-        let command: Command = Box::new(move |conn: &zbus::blocking::Connection| {
-            let call = |iface: &str, member: &str| {
-                conn.call_method(
-                    Some(NOTIF_BUS_NAME),
-                    NOTIF_PATH,
-                    Some(iface),
-                    member,
-                    &(id,),
-                )
-            };
-            let result = match call(ICEDTEA_IFACE, DISMISS_MEMBER) {
-                Err(err) if is_unknown_method(&err) => {
-                    call(STANDARD_IFACE, CLOSE_NOTIFICATION_MEMBER)
-                }
-                other => other,
-            };
-            if let Err(err) = result {
-                tracing::warn!(?err, what = "Dismiss", "a notification command failed");
+        self.link.command(DISMISS_MEMBER, move |daemon| {
+            match daemon.call(ICEDTEA_IFACE, DISMISS_MEMBER, &(id,)) {
+                Err(err) if is_unknown_method(&err) => close(daemon, id),
+                done => done.map(drop),
             }
         });
-        self.queue(command);
     }
     fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
-        // Bounded like every other read: one card, never a list's worth.
-        let cards = match self.try_call_with::<_, Vec<Notification>>(
-            ICEDTEA_IFACE,
-            GET_NOTIFICATION_MEMBER,
-            &(id,),
-        ) {
-            Ok(cards) => cards.ok_or(Unreachable)?,
-            Err(err) if is_unknown_method(&err) => self.get_active().ok_or(Unreachable)?,
-            Err(err) => {
-                tracing::warn!(?err, "GetNotification failed; treating as unreachable");
-                return Err(Unreachable);
-            }
-        };
+        // One card, never a list's worth.
+        let cards: Vec<Notification> =
+            match self
+                .link
+                .read(ICEDTEA_IFACE, GET_NOTIFICATION_MEMBER, &(id,))
+            {
+                Ok(cards) => cards,
+                Err(err) if is_unknown_method(&err) => self.get_active().ok_or(Unreachable)?,
+                Err(err) => {
+                    tracing::warn!(?err, "GetNotification failed");
+                    return Err(Unreachable);
+                }
+            };
         Ok(cards.into_iter().find(|n| n.id == id))
     }
     fn hold_expiry(&self, id: u32, hold: bool) {
-        self.queue(Box::new(move |conn: &zbus::blocking::Connection| {
-            let result = conn.call_method(
-                Some(NOTIF_BUS_NAME),
-                NOTIF_PATH,
-                Some(ICEDTEA_IFACE),
-                HOLD_EXPIRY_MEMBER,
-                &(id, hold),
-            );
-            match result {
-                Ok(_) => {}
-                Err(err) if is_unknown_method(&err) => {
-                    tracing::debug!("the notification daemon has no HoldExpiry");
-                }
-                Err(err) => {
-                    tracing::warn!(?err, what = "HoldExpiry", "a notification command failed");
-                }
+        self.link.command(HOLD_EXPIRY_MEMBER, move |daemon| {
+            match daemon.call(ICEDTEA_IFACE, HOLD_EXPIRY_MEMBER, &(id, hold)) {
+                Err(err) if is_unknown_method(&err) => Ok(()),
+                done => done.map(drop),
             }
-        }));
-    }
-    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
-        match self.try_call_with(ICEDTEA_IFACE, GET_SUPPRESSED_MEMBER, &()) {
-            Ok(hidden) => hidden,
-            Err(err) if is_unknown_method(&err) => None,
-            Err(err) => {
-                tracing::warn!(?err, "GetSuppressed failed; treating as unreachable");
-                None
-            }
-        }
+        });
     }
     fn get_dnd(&self) -> Option<bool> {
-        self.call(ICEDTEA_IFACE, GET_DND_MEMBER)
+        self.read(GET_DND_MEMBER)
     }
     fn set_dnd(&self, on: bool) {
-        self.fire(ICEDTEA_IFACE, SET_DND_MEMBER, (on,), "SetDoNotDisturb");
+        self.fire(SET_DND_MEMBER, (on,));
     }
+}
+
+/// The standard interface's close, a call's (reason 3).
+fn close(daemon: &Line, id: u32) -> zbus::Result<()> {
+    daemon
+        .call(STANDARD_IFACE, CLOSE_NOTIFICATION_MEMBER, &(id,))
+        .map(drop)
 }
 
 /// A recording [`NotifierCommands`] for tests: stubbed reads, recorded
@@ -846,6 +500,7 @@ pub struct MockNotifier {
     closed: Mutex<Vec<u32>>,
     dismissed: Mutex<Vec<u32>>,
     holds: Mutex<Vec<(u32, bool)>>,
+    held: Mutex<BTreeSet<u32>>,
     suppressed: Mutex<Option<Vec<(u32, u64)>>>,
     dnd_sets: Mutex<Vec<bool>>,
 }
@@ -883,7 +538,15 @@ impl MockNotifier {
         snapshot(&self.holds)
     }
 
-    /// What `get_suppressed` answers (`None`, an older daemon, by default).
+    /// Forget every hold, as a daemon that restarted has.
+    pub fn forget_holds(&self) {
+        if let Ok(mut held) = self.held.lock() {
+            held.clear();
+        }
+    }
+
+    /// The cards `get_state` says DND hides (`None`, an older daemon, by
+    /// default).
     pub fn set_suppressed(&self, hidden: Option<Vec<(u32, u64)>>) {
         if let Ok(mut guard) = self.suppressed.lock() {
             *guard = hidden;
@@ -915,6 +578,14 @@ fn record<T>(m: &Mutex<Vec<T>>, v: T) {
 }
 
 impl NotifierCommands for MockNotifier {
+    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+        Ok(Snapshot {
+            dnd: self.dnd(),
+            active: snapshot(&self.active),
+            hidden: snapshot(&self.suppressed),
+            held: snapshot(&self.held).into_iter().collect(),
+        })
+    }
     fn get_active(&self) -> Option<Vec<Notification>> {
         Some(snapshot(&self.active))
     }
@@ -932,9 +603,13 @@ impl NotifierCommands for MockNotifier {
     }
     fn hold_expiry(&self, id: u32, hold: bool) {
         record(&self.holds, (id, hold));
-    }
-    fn get_suppressed(&self) -> Option<Vec<(u32, u64)>> {
-        snapshot(&self.suppressed)
+        if let Ok(mut held) = self.held.lock() {
+            if hold {
+                held.insert(id);
+            } else {
+                held.remove(&id);
+            }
+        }
     }
     fn get_notification(&self, id: u32) -> Result<Option<Notification>, Unreachable> {
         Ok(snapshot(&self.active).into_iter().find(|n| n.id == id))
@@ -1016,7 +691,7 @@ impl Card {
     /// notified again, or a restarted daemon gave the id to another: it pops
     /// up afresh.
     ///
-    /// Daemons before `GetSuppressed` moved the time as DND lifted too. With
+    /// Daemons before `GetState` moved the time as DND lifted too. With
     /// one of those, a popup seen before DND pops up once more after it: that
     /// cannot be told from its app sending it again, which must not be
     /// missed.
@@ -1032,6 +707,11 @@ impl Card {
         card.hovered = was.hovered;
         card.leaving = was.leaving;
         card.timer = was.timer.filter(|_| same);
+        // A decode that failed this time (the file is gone, or a seed's budget
+        // was spent) takes nothing from a card already showing its image.
+        if same && card.image.is_none() {
+            card.image = was.image.clone();
+        }
         (card, same && was.seen())
     }
 
@@ -1102,7 +782,7 @@ pub struct NotifModel {
     dnd: bool,
     /// The ids the daemon was asked to hold. Outlives a surface, as the
     /// cards waiting for the next one stay held.
-    held: std::collections::BTreeSet<u32>,
+    held: BTreeSet<u32>,
 }
 
 impl NotifModel {
@@ -1199,8 +879,24 @@ impl NotifModel {
         }
     }
 
-    /// Seed (or re-seed after a reconnect) from `GetActive`: the cards become
-    /// what it lists, oldest first.
+    /// Take over the daemon's state as of one moment, each active card with
+    /// its decoded image. All of it at once: DND says what the cards missing
+    /// from the active set are (hidden, or gone), and `hidden` which.
+    pub(crate) fn seed(
+        &mut self,
+        dnd: bool,
+        active: Vec<(Notification, Option<DecodedPicture>)>,
+        hidden: Option<&[(u32, u64)]>,
+    ) {
+        self.dnd = dnd;
+        self.reseed(active);
+        if let Some(hidden) = hidden {
+            self.still_hidden(hidden);
+        }
+    }
+
+    /// Replace the active set alone: the cards become what it lists, oldest
+    /// first.
     pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
         self.reseed(active.into_iter().map(|n| (n, None)).collect());
     }
@@ -1246,7 +942,7 @@ impl NotifModel {
     /// The daemon's own list of the cards DND hides, as `(id,
     /// created_at_ms)`: a hidden card it lacks was closed (or replaced) while
     /// no one was listening, and goes.
-    pub(crate) fn still_hidden(&mut self, hidden: &[(u32, u64)]) {
+    fn still_hidden(&mut self, hidden: &[(u32, u64)]) {
         self.cards.retain(|card| {
             !matches!(card.popup, Popup::Hidden { .. })
                 || hidden.contains(&(card.n.id, card.n.created_at_ms))
@@ -1258,28 +954,29 @@ impl NotifModel {
     /// the `shown` on screen, not seen yet, and the one under the pointer.
     /// As `(id, hold)`, releases first.
     ///
-    /// `afresh` repeats the holds already asked for: the daemon may be
-    /// another one by now, which knows of none.
-    pub(crate) fn holds(&mut self, shown: usize, afresh: bool) -> Vec<(u32, bool)> {
-        let wanted: std::collections::BTreeSet<u32> = self
+    /// `confirmed` is, right after a seed, what the daemon said it holds. That
+    /// need not be what it was asked to: a call may have been lost, or the
+    /// daemon may be another one by now. Nor is it the last word: calls made
+    /// since the seed was read are not in it. So only a hold both agree on is
+    /// taken as standing, and one either knows of is let go of when it is no
+    /// longer wanted. A call too many changes nothing in the daemon.
+    pub(crate) fn holds(&mut self, shown: usize, confirmed: Option<&[u32]>) -> Vec<(u32, bool)> {
+        let wanted: BTreeSet<u32> = self
             .up()
             .enumerate()
             .filter(|(at, card)| !card.closed && (card.hovered || *at >= shown))
             .map(|(_, card)| card.n.id)
             .collect();
-        let calls = self
-            .held
-            .difference(&wanted)
+        let asked = std::mem::replace(&mut self.held, wanted.clone());
+        let said = confirmed.map_or_else(|| asked.clone(), |ids| ids.iter().copied().collect());
+        let releases = asked.union(&said).filter(|id| !wanted.contains(id));
+        let holds = wanted
+            .iter()
+            .filter(|id| !(asked.contains(id) && said.contains(id)));
+        releases
             .map(|id| (*id, false))
-            .chain(
-                wanted
-                    .iter()
-                    .filter(|id| afresh || !self.held.contains(id))
-                    .map(|id| (*id, true)),
-            )
-            .collect();
-        self.held = wanted;
-        calls
+            .chain(holds.map(|id| (*id, true)))
+            .collect()
     }
 
     /// Whether `id` is up only because the pointer kept [`NotifModel::bound`]
@@ -1547,9 +1244,11 @@ mod tests {
                         }
                     }
                 }
-                reseeded.set_dnd(store.dnd());
-                reseeded.apply_snapshot(store.active());
-                reseeded.still_hidden(&store.suppressed());
+                let reseed = |model: &mut NotifModel| {
+                    let active = store.active().into_iter().map(|n| (n, None)).collect();
+                    model.seed(store.dnd(), active, Some(&store.suppressed()));
+                };
+                reseed(&mut reseeded);
                 assert_eq!(
                     ids(&told.visible()),
                     ids(&reseeded.visible()),
@@ -1557,8 +1256,7 @@ mod tests {
                 );
                 // One that reconnects now and then is no different.
                 if pick(8) == 0 {
-                    told.apply_snapshot(store.active());
-                    told.still_hidden(&store.suppressed());
+                    reseed(&mut told);
                 }
             }
         }
@@ -1719,7 +1417,7 @@ mod tests {
             (INVOKE_ACTION_MEMBER, "fn invoke_action"),
             (GET_DND_MEMBER, "fn get_do_not_disturb"),
             (GET_NOTIFICATION_MEMBER, "fn get_notification"),
-            (GET_SUPPRESSED_MEMBER, "fn get_suppressed"),
+            (GET_STATE_MEMBER, "fn get_state"),
             (DISMISS_MEMBER, "fn dismiss"),
             (HOLD_EXPIRY_MEMBER, "fn hold_expiry"),
             (SET_DND_MEMBER, "fn set_do_not_disturb"),
@@ -1896,26 +1594,6 @@ mod tests {
         signal_msg(iface, member, body).body()
     }
 
-    /// A classified message stamped with a sender, like the bus would stamp
-    /// it: `classify` authenticates the sender, so tests must set one.
-    fn signal_from<T>(sender: &str, iface: &str, member: &str, body: &T) -> zbus::message::Message
-    where
-        T: serde::Serialize + zbus::zvariant::Type,
-    {
-        zbus::message::Message::signal(NOTIF_PATH, iface, member)
-            .expect("test signal builds")
-            .sender(sender)
-            .expect("test sender sets")
-            .build(body)
-            .expect("test body serializes")
-    }
-
-    fn owner() -> zbus::names::OwnedUniqueName {
-        ":1.42".try_into().expect("test owner parses")
-    }
-
-    const BUS_DAEMON: &str = "org.freedesktop.DBus";
-
     #[test]
     fn decode_accepts_tuple_and_bare_id_forms() {
         assert_eq!(
@@ -1986,169 +1664,61 @@ mod tests {
         assert_eq!(decode_action(&action), Some((7, "default".to_string())));
     }
 
-    /// `classify` is the worker's whole dispatch decision, pure: every arm
-    /// below drives it with stamped `Message::signal` messages and no bus.
+    /// What becomes of each signal, pure: every arm below drives it with
+    /// `Message::signal` messages and no bus.
     /// Gutting any arm (the plan's deletion gate) must break its test.
     #[test]
     fn classify_forwards_daemon_signals() {
-        let o = owner();
-        let added = signal_from(":1.42", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
-        assert_eq!(
-            classify(&added, &o),
-            SignalAction::Forward(NotifUpdate::Added(7))
-        );
+        let added = signal_msg(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
+        assert_eq!(classify(&added), Some(NotifUpdate::Added(7)));
 
-        let suppressed = signal_from(
-            ":1.42",
+        let suppressed = signal_msg(
             ICEDTEA_IFACE,
             NOTIFICATION_REMOVED_MEMBER,
             &(5u32, CloseReason::Undefined),
         );
-        assert_eq!(
-            classify(&suppressed, &o),
-            SignalAction::Forward(NotifUpdate::Suppressed(5))
-        );
+        assert_eq!(classify(&suppressed), Some(NotifUpdate::Suppressed(5)));
 
-        let closed = signal_from(
-            ":1.42",
-            STANDARD_IFACE,
-            NOTIFICATION_CLOSED_MEMBER,
-            &(4u32, 2u32),
-        );
-        assert_eq!(
-            classify(&closed, &o),
-            SignalAction::Forward(NotifUpdate::Removed(4))
-        );
+        let closed = signal_msg(STANDARD_IFACE, NOTIFICATION_CLOSED_MEMBER, &(4u32, 2u32));
+        assert_eq!(classify(&closed), Some(NotifUpdate::Removed(4)));
 
         // A reasoned close on the icedtea interface is a real close, not a
         // suppression: gutting the `else` arm must break this test.
-        let reasoned = signal_from(
-            ":1.42",
+        let reasoned = signal_msg(
             ICEDTEA_IFACE,
             NOTIFICATION_REMOVED_MEMBER,
             &(6u32, CloseReason::Dismissed),
         );
-        assert_eq!(
-            classify(&reasoned, &o),
-            SignalAction::Forward(NotifUpdate::Removed(6))
-        );
+        assert_eq!(classify(&reasoned), Some(NotifUpdate::Removed(6)));
 
-        let action = signal_from(
-            ":1.42",
+        let action = signal_msg(
             STANDARD_IFACE,
             ACTION_INVOKED_MEMBER,
             &(7u32, "default".to_string()),
         );
         assert_eq!(
-            classify(&action, &o),
-            SignalAction::Forward(NotifUpdate::ActionInvoked {
+            classify(&action),
+            Some(NotifUpdate::ActionInvoked {
                 id: 7,
                 key: "default".to_string()
             })
         );
 
-        let dnd = signal_from(":1.42", ICEDTEA_IFACE, DND_CHANGED_MEMBER, &(true,));
-        assert_eq!(
-            classify(&dnd, &o),
-            SignalAction::Forward(NotifUpdate::DndChanged(true))
-        );
+        let dnd = signal_msg(ICEDTEA_IFACE, DND_CHANGED_MEMBER, &(true,));
+        assert_eq!(classify(&dnd), Some(NotifUpdate::DndChanged(true)));
     }
 
     #[test]
-    fn classify_drops_impostors_and_unknown_members() {
-        let o = owner();
-        // Same path and member, wrong sender: a hostile peer's spoof.
-        let spoof = signal_from(":9.99", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
-        assert_eq!(classify(&spoof, &o), SignalAction::Drop);
-        // Right sender, wrong interface.
-        let wrong_iface = signal_from(
-            ":1.42",
-            "org.example.Evil",
-            NOTIFICATION_ADDED_MEMBER,
-            &(7u32,),
-        );
-        assert_eq!(classify(&wrong_iface, &o), SignalAction::Drop);
-        // No sender at all (never happens on a real bus, must still drop).
-        let nosender = signal_msg(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &(7u32,));
-        assert_eq!(classify(&nosender, &o), SignalAction::Drop);
+    fn classify_drops_what_it_does_not_know() {
+        // The daemon speaks on two interfaces at this path, and no other.
+        let wrong_iface = signal_msg("org.example.Evil", NOTIFICATION_ADDED_MEMBER, &(7u32,));
+        assert_eq!(classify(&wrong_iface), None);
         // Unknown member from the real daemon: visible drop, not silent.
-        let unknown = signal_from(":1.42", ICEDTEA_IFACE, "SomethingNew", &(7u32,));
-        assert_eq!(classify(&unknown, &o), SignalAction::Drop);
+        let unknown = signal_msg(ICEDTEA_IFACE, "SomethingNew", &(7u32,));
+        assert_eq!(classify(&unknown), None);
         // Malformed body on a known member: drop, never panic.
-        let malformed = signal_from(":1.42", ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &("x",));
-        assert_eq!(classify(&malformed, &o), SignalAction::Drop);
-    }
-
-    #[test]
-    fn classify_reconnects_only_on_bus_authenticated_owner_change() {
-        let o = owner();
-        // Genuine restart: bus daemon reports our name moved owners.
-        let changed = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                NOTIF_BUS_NAME.to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&changed, &o), SignalAction::Reconnect);
-        // Someone else's name churn is none of our business.
-        let other = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                "org.example.Other".to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&other, &o), SignalAction::Drop);
-        // Same-named signal from a non-bus sender: dropped, never obeyed.
-        let forged = signal_from(
-            ":9.99",
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &(
-                NOTIF_BUS_NAME.to_string(),
-                ":1.10".to_string(),
-                ":1.11".to_string(),
-            ),
-        );
-        assert_eq!(classify(&forged, &o), SignalAction::Drop);
-        // Undecodable body from the bus itself: fail closed (reconnect and
-        // re-resolve) rather than idle on a possibly-stale pin.
-        let garbled = signal_from(
-            BUS_DAEMON,
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &("x",),
-        );
-        assert_eq!(classify(&garbled, &o), SignalAction::Reconnect);
-    }
-
-    #[test]
-    fn backoff_resets_after_a_healthy_run_and_caps_at_30s() {
-        use std::time::Duration;
-        assert_eq!(
-            next_backoff(Duration::from_secs(61), Duration::from_secs(16)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            next_backoff(Duration::from_secs(0), Duration::from_secs(16)),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            next_backoff(Duration::from_secs(0), Duration::from_secs(1)),
-            Duration::from_secs(2)
-        );
-        // Exactly 60s is not "healthy": strict `>` keeps the backoff.
-        assert_eq!(
-            next_backoff(Duration::from_secs(60), Duration::from_secs(8)),
-            Duration::from_secs(16)
-        );
+        let malformed = signal_msg(ICEDTEA_IFACE, NOTIFICATION_ADDED_MEMBER, &("x",));
+        assert_eq!(classify(&malformed), None);
     }
 
     #[test]
@@ -2162,34 +1732,5 @@ mod tests {
         assert_eq!(mock.closed(), vec![7]);
         assert_eq!(mock.get_dnd(), Some(true));
         assert_eq!(mock.dnd_sets(), vec![true]);
-    }
-
-    #[test]
-    fn a_panicking_command_is_counted_done_and_the_queue_lives_on() {
-        let pending: Pending = Arc::default();
-        *pending.0.lock().expect("count") = 2;
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce(&()) + Send>>();
-        let worker = Arc::clone(&pending);
-        let thread = std::thread::spawn(move || {
-            while let Ok(command) = rx.recv() {
-                run_command(&worker, command, &());
-            }
-        });
-        let ran = Arc::new(Mutex::new(false));
-        let later = Arc::clone(&ran);
-        tx.send(Box::new(|_: &()| panic!("a zbus bug")))
-            .expect("queued");
-        tx.send(Box::new(move |_: &()| *later.lock().expect("flag") = true))
-            .expect("queued");
-        let started = std::time::Instant::now();
-        drain(&pending, std::time::Duration::from_secs(5));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        assert_eq!(*pending.0.lock().expect("count"), 0);
-        assert!(
-            *ran.lock().expect("flag"),
-            "the command after the panic ran"
-        );
-        drop(tx);
-        thread.join().expect("the queue thread survived the panic");
     }
 }

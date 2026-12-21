@@ -299,11 +299,18 @@ impl IcedteaInterface {
             .collect()
     }
 
-    /// The live notifications DND hides, as `(id, created_at_ms)`: what
-    /// `GetActive` leaves out. A client that was away while DND was on tells
-    /// a card still hidden from one closed in the meantime by it.
-    fn get_suppressed(&self) -> Vec<(u32, u64)> {
-        self.0.store.lock().unwrap().suppressed()
+    /// Everything a popup UI's picture of the daemon is made of, as of one
+    /// moment: whether do-not-disturb is on; what `GetActive` lists; the live
+    /// notifications DND hides from that, as `(id, created_at_ms)`; and the
+    /// ids whose expiry the caller holds (`HoldExpiry`). What a client reads
+    /// whenever it may have missed something: read one by one, the parts can
+    /// disagree (DND toggled in between).
+    fn get_state(&self, #[zbus(header)] header: Header<'_>) -> State {
+        let store = self.0.store.lock().unwrap();
+        let held = header
+            .sender()
+            .map_or_else(Vec::new, |caller| store.held_by(caller));
+        (store.dnd(), store.active(), store.suppressed(), held)
     }
 
     /// Hold `id`'s expiry (`hold`), or let it go again: what a popup calls
@@ -423,6 +430,10 @@ impl IcedteaInterface {
         self.0.store.lock().unwrap().dnd()
     }
 }
+
+/// `GetState`'s reply: DND, the active notifications, the suppressed ones and
+/// the ids the caller holds.
+type State = (bool, Vec<Notification>, Vec<(u32, u64)>, Vec<u32>);
 
 /// Whether the bus said that a client has left, given its answer to
 /// `NameHasOwner`. A failed question is not an answer.
