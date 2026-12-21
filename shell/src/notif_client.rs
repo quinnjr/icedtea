@@ -586,26 +586,37 @@ impl NotifierProxy {
         A: serde::Serialize + zbus::zvariant::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
-        // A read sees every command issued before it.
-        if let Some(commands) = &self.commands {
-            commands.drain();
-        }
-        match self
-            .conn
-            .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)
-        {
-            Ok(msg) => match msg.body().deserialize::<T>() {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    tracing::warn!(?err, member, "reply decode failed; treating as unreachable");
-                    None
-                }
-            },
+        match self.try_call_with(iface, member, args) {
+            Ok(v) => v,
             Err(err) => {
                 tracing::warn!(?err, member, "call failed; treating as unreachable");
                 None
             }
         }
+    }
+
+    /// [`NotifierProxy::call_with`], handing back a failed call's error so
+    /// the caller can tell a missing method (an older daemon) from an
+    /// unreachable one. A reply that does not decode is `Ok(None)`.
+    fn try_call_with<A, T>(&self, iface: &str, member: &str, args: &A) -> zbus::Result<Option<T>>
+    where
+        A: serde::Serialize + zbus::zvariant::DynamicType,
+        T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
+        // A read sees every command issued before it.
+        if let Some(commands) = &self.commands {
+            commands.drain();
+        }
+        let msg =
+            self.conn
+                .call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)?;
+        Ok(match msg.body().deserialize::<T>() {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(?err, member, "reply decode failed; treating as unreachable");
+                None
+            }
+        })
     }
 
     /// Call a command without waiting for it: the call, and the wait for
@@ -622,6 +633,11 @@ impl NotifierProxy {
                 tracing::warn!(?err, what, "a notification command failed");
             }
         });
+        self.queue(command);
+    }
+
+    /// Run `command` on the command thread, or here when there is none.
+    fn queue(&self, command: Command) {
         let unqueued = match &self.commands {
             Some(commands) => commands.push(command).err(),
             None => Some(command),
@@ -635,6 +651,17 @@ impl NotifierProxy {
     fn get_vec(&self, iface: &str, member: &str) -> Option<Vec<Notification>> {
         self.call(iface, member)
     }
+}
+
+/// Whether a call failed because the daemon has no such method (or
+/// interface): an older daemon, not an unreachable one.
+fn is_unknown_method(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+                || name.as_str() == "org.freedesktop.DBus.Error.UnknownInterface"
+    )
 }
 
 impl NotifierCommands for NotifierProxy {
@@ -670,14 +697,48 @@ impl NotifierCommands for NotifierProxy {
             "CloseNotification",
         );
     }
+    // `Dismiss` and `GetNotification` are newer than the daemon may be:
+    // it is bus-activated and long-lived, so after an upgrade the old
+    // binary can still own the name. Each falls back to what such a daemon
+    // has: a call's close, and the active set filtered by id.
     fn dismiss(&self, id: u32) {
-        self.fire(ICEDTEA_IFACE, DISMISS_MEMBER, (id,), "Dismiss");
+        let command: Command = Box::new(move |conn: &zbus::blocking::Connection| {
+            let call = |iface: &str, member: &str| {
+                conn.call_method(
+                    Some(NOTIF_BUS_NAME),
+                    NOTIF_PATH,
+                    Some(iface),
+                    member,
+                    &(id,),
+                )
+            };
+            let result = match call(ICEDTEA_IFACE, DISMISS_MEMBER) {
+                Err(err) if is_unknown_method(&err) => {
+                    call(STANDARD_IFACE, CLOSE_NOTIFICATION_MEMBER)
+                }
+                other => other,
+            };
+            if let Err(err) = result {
+                tracing::warn!(?err, what = "Dismiss", "a notification command failed");
+            }
+        });
+        self.queue(command);
     }
     fn get_notification(&self, id: u32) -> Option<Notification> {
         // Bounded like every other read: one card, never a list's worth.
-        self.call_with::<_, Vec<Notification>>(ICEDTEA_IFACE, GET_NOTIFICATION_MEMBER, &(id,))?
-            .into_iter()
-            .find(|n| n.id == id)
+        let cards = match self.try_call_with::<_, Vec<Notification>>(
+            ICEDTEA_IFACE,
+            GET_NOTIFICATION_MEMBER,
+            &(id,),
+        ) {
+            Ok(cards) => cards?,
+            Err(err) if is_unknown_method(&err) => self.get_active()?,
+            Err(err) => {
+                tracing::warn!(?err, "GetNotification failed; treating as unreachable");
+                return None;
+            }
+        };
+        cards.into_iter().find(|n| n.id == id)
     }
     fn get_dnd(&self) -> Option<bool> {
         self.call(ICEDTEA_IFACE, GET_DND_MEMBER)

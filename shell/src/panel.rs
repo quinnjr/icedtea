@@ -1409,6 +1409,58 @@ mod tests {
         (m, wm, clip)
     }
 
+    /// The bar's buttons are spaced by `#bar button { margin: 0 2px }` alone:
+    /// 2px from the bar's leading edge, and 4px (the two margins, no box
+    /// spacing on top) between neighbours, across the start group's own
+    /// boxes. Mutation check: drop the margin from `shell/style.css`, or
+    /// give a group box a `spacing`, and the gaps stop being 2 and 4.
+    #[test]
+    fn the_bars_buttons_are_spaced_by_their_margin_alone() {
+        use icedtea_ui::anim::{Clock, ManualClock};
+        use icedtea_ui::icons::IconTheme;
+        use icedtea_ui::text::FontDatabase;
+
+        let (mut m, _, _) = seeded();
+        m.bar_width = 1280;
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+        let probe = icedtea_ui::view::App::new(m, update, view)
+            .probe(
+                (1280, 28),
+                crate::style::sheet_for(icedtea_ui::gallery::Theme::Dark),
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", vec![]),
+                clock,
+            )
+            .expect("the bar lays out offscreen");
+        let border_box = |id: &str| {
+            let node = probe
+                .root()
+                .descendants()
+                .find(|n| n.id().is_some_and(|got| got.as_str() == id))
+                .unwrap_or_else(|| panic!("no #{id}"));
+            probe
+                .allocation(&node)
+                .unwrap_or_else(|| panic!("#{id} has no allocation"))
+                .border_box
+        };
+        let bar = border_box("bar");
+        let start = border_box("start");
+        assert!(
+            (start.x - bar.x - 2.0).abs() < 0.5,
+            "the first button sits its 2px margin in: {start:?} in {bar:?}"
+        );
+        let mut previous = start;
+        for id in ["ws_0", "ws_1"] {
+            let next = border_box(id);
+            let gap = next.x - (previous.x + previous.width);
+            assert!(
+                (gap - 4.0).abs() < 0.5,
+                "#{id} is the two margins from its neighbour, not {gap}px"
+            );
+            previous = next;
+        }
+    }
+
     #[test]
     fn the_bar_holds_start_workspaces_windows_and_the_clip_button() {
         let (m, _, _) = seeded();

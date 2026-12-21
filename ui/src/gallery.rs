@@ -1881,6 +1881,106 @@ mod tests {
         }
     }
 
+    /// The scrolled sample's rows, on the full page and in every theme: the
+    /// ones inside the viewport are rows 0, 1, 2… in order from its top, and
+    /// every other row is below it, scrolled out. That is what lets
+    /// `ui/tests/gallery_gate.rs` skip (`CLIPPING_SAMPLES`) this sample's
+    /// probe points outside its entry: they are rows the viewport clips, not
+    /// content the page's margins pushed somewhere it should not be.
+    ///
+    /// Mutation check: append `scrolledwindow label { margin-top: 40px; }`
+    /// to `compile_sheet`'s rule (content pushed down inside the viewport)
+    /// and the first-row assertion fails.
+    #[test]
+    fn the_scrolled_sample_shows_its_first_rows_and_clips_the_rest_below() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            let (widget, instance) = entry_instances(&opts, &probe)
+                .into_iter()
+                .find(|(w, _)| *w == "scrolled_window")
+                .expect("the page has a scrolled_window sample");
+            let entry = probe.allocation(&instance.node).expect("entry allocation");
+            let top = entry.border_box.y;
+            let bottom = top + entry.border_box.height;
+            let rows: Vec<ProbePoint> = probe_points_of(instance, widget, &probe)
+                .into_iter()
+                .filter(|p| p.label.starts_with("label"))
+                .collect();
+            assert_eq!(rows.len(), 12, "{theme}: every row has a point");
+            let shown: Vec<&str> = rows
+                .iter()
+                .filter(|p| (top..bottom).contains(&(p.y as f32)))
+                .map(|p| p.label.as_str())
+                .collect();
+            assert!(
+                shown.len() >= 2,
+                "{theme}: an 80px viewport shows a few rows: {shown:?}"
+            );
+            let expected: Vec<String> = (0..shown.len()).map(|i| format!("label{i}")).collect();
+            assert_eq!(
+                shown, expected,
+                "{theme}: the rows shown are the first ones"
+            );
+            assert!(
+                rows[0].y as f32 - top < 24.0,
+                "{theme}: row 0 sits at the viewport's top, not shifted down: {} vs {top}",
+                rows[0].y
+            );
+            for row in &rows[shown.len()..] {
+                assert!(
+                    row.y as f32 >= bottom,
+                    "{theme}: {} is neither shown nor below the viewport: {} vs {bottom}",
+                    row.label,
+                    row.y
+                );
+            }
+        }
+    }
+
+    /// The Adwaita rules with negative margins (`scrollbar … slider`,
+    /// `notebook > header > tabs`, `stackswitcher > button > label`), now
+    /// that box children take their CSS margins: each node still lies
+    /// inside its parent, give or take the theme's own 1px overhang, in
+    /// every theme. Mutation check: have `plus_margin` return a CSS px margin
+    /// twentyfold (`length(px * 20.0)`) and the containment fails.
+    #[test]
+    fn adwaitas_negative_margins_keep_each_node_inside_its_parent() {
+        for theme in ["light", "dark", "hc"] {
+            let opts = Options::parse(vec!["--theme".into(), theme.into()]).unwrap();
+            let probe = build(&opts).expect("the page lays out headlessly");
+            for (widget, instance) in entry_instances(&opts, &probe) {
+                if !matches!(widget, "scrolled_window" | "notebook" | "stack_switcher") {
+                    continue;
+                }
+                for node in instance.node.descendants() {
+                    let name = node.name();
+                    if !matches!(&*name, "slider" | "tabs" | "tab" | "label") {
+                        continue;
+                    }
+                    let Some(parent) = node.parent() else {
+                        continue;
+                    };
+                    let (Some(inner), Some(outer)) =
+                        (probe.allocation(&node), probe.allocation(&parent))
+                    else {
+                        continue;
+                    };
+                    let (i, o) = (inner.border_box, outer.border_box);
+                    let slack = 1.5;
+                    assert!(
+                        i.x >= o.x - slack
+                            && i.y >= o.y - slack
+                            && i.x + i.width <= o.x + o.width + slack
+                            && i.y + i.height <= o.y + o.height + slack,
+                        "{theme}/{widget}: {name} {i:?} escapes its {} {o:?}",
+                        parent.name()
+                    );
+                }
+            }
+        }
+    }
+
     /// Repetition gets indices, uniqueness does not — GTK's own `tab0`/`row0`
     /// convention, derived rather than hard-coded.
     ///

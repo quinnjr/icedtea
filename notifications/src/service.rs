@@ -199,9 +199,12 @@ impl StdInterface {
         let transient = hint::<bool>(&mut hints, "transient").unwrap_or(false);
         let now = now_ms();
 
-        let (id, suppressed, expire_at_ms) = {
+        let (id, suppressed, expire_at_ms, was_visible) = {
             let mut store = self.0.store.lock().unwrap();
-            store.notify(
+            // Read under the same lock as the replace: whether the card a
+            // replace-in-place overwrites is on screen right now.
+            let was_visible = replaces_id != 0 && store.is_visible(replaces_id);
+            let (id, suppressed, expire_at_ms) = store.notify(
                 app_name,
                 replaces_id,
                 icon,
@@ -214,10 +217,19 @@ impl StdInterface {
                 transient,
                 expire_timeout,
                 now,
-            )
+            );
+            (id, suppressed, expire_at_ms, was_visible)
         };
 
         if suppressed {
+            // A replace that hides a card a client is showing (DND on, and a
+            // critical notification replaced by a non-critical one): tell it
+            // the card left the active view, exactly as `set_do_not_disturb`
+            // does for each newly suppressed id. Silence here would leave
+            // the stale card up, and a critical card has no timeout.
+            if was_visible {
+                let _ = self.0.changes.send(Change::Suppressed(id));
+            }
             // DND-hidden: do not announce it as Added and do not arm expiry
             // (a hidden notification must not count down and vanish). Still
             // cancel any prior tick in case this was a replace-in-place of a

@@ -83,6 +83,12 @@ fn visible_in_slice(
 /// screen at rest wherever the page puts the entry, and is not checked. Only
 /// these: other samples (an expander's label beside its arrow, a popover's
 /// zero-size anchor) have probe points outside the entry that *are* drawn.
+///
+/// That the skipped points really are clipped rows, not content the page's
+/// margins shifted, is pinned by `icedtea_ui::gallery`'s
+/// `the_scrolled_sample_shows_its_first_rows_and_clips_the_rest_below`: the
+/// rows inside the viewport are the first ones from its top, and the rest
+/// lie below it.
 const CLIPPING_SAMPLES: &[&str] = &["scrolled_window"];
 
 /// Widgets whose entry is entirely the page background at rest, tracked as

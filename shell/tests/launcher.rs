@@ -1015,6 +1015,28 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
 /// offscreen allocation at both ends and the shape surviving a mode switch
 /// driven by the rendered control, so a dispatch that renders the right ids in
 /// the wrong place (or a rail that stops being a left column) fails here.
+/// The rail's entries fill its column, and the content starts one 8px gap
+/// (`#launcher_rail`'s padding) past them, the rail's own box ending where
+/// the content begins. Mutation check: drop the padding and the gap reads 0.
+#[test]
+fn the_rail_is_one_gap_from_the_content() {
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let probe = probe(Theme::Dark, model);
+    let rail = border_box_of(&probe, "launcher_rail");
+    let actions = border_box_of(&probe, "launcher_rail_actions");
+    let content = border_box_of(&probe, "launcher_content");
+    let gap = content.x - (actions.x + actions.width);
+    assert!(
+        (gap - 8.0).abs() < 0.5,
+        "one 8px gap between the rail's entries and the content, not {gap}px: {actions:?} {content:?}"
+    );
+    assert!(
+        content.x - (rail.x + rail.width) < 0.5,
+        "the rail's own box ends where the content starts: {rail:?} {content:?}"
+    );
+}
+
 #[test]
 fn win10_panel_shape_carries_the_rail_the_toggle_and_the_az_list_across_the_switch() {
     use icedtea_ui::view::EventKind;

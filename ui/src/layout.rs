@@ -448,6 +448,9 @@ pub struct LayoutTree {
     /// report the new, never-mirrored tree as already synced.
     synced_generation: Option<(u64, u64)>,
     env: ResolveEnv,
+    /// Whether the root's width is capped at the available width (see
+    /// [`LayoutTree::set_root_width_capped`]). Off by default.
+    root_width_capped: bool,
 }
 
 impl Default for LayoutTree {
@@ -468,6 +471,7 @@ impl LayoutTree {
             frames: HashMap::new(),
             synced_generation: None,
             env: ResolveEnv::default(),
+            root_width_capped: false,
         }
     }
 
@@ -942,6 +946,26 @@ impl LayoutTree {
             ctx.size_floor = (clamp(w), clamp(h));
         }
         self.write_taffy_style(id);
+    }
+
+    /// Opt this tree's root into a width capped at the available width: the
+    /// root is then exactly the surface's width, so content wider than it
+    /// wraps or ellipsizes inside instead of widening the layout. For a
+    /// surface whose content must fit (the notification stack's cards).
+    ///
+    /// Off by default: every minimum in the layout is an explicit 0, so a
+    /// capped root's flex children shrink below their content rather than
+    /// overflowing and being clipped at the surface edge, which is what a
+    /// row of buttons (the taskbar) or any other fixed content must do.
+    pub fn set_root_width_capped(&mut self, on: bool) {
+        self.root_width_capped = on;
+    }
+
+    /// The width cap [`LayoutTree::set_root_width_capped`] puts on the
+    /// root, for `available`: `None` when the tree has not opted in.
+    #[must_use]
+    pub fn root_width_cap(&self, available: Option<f32>) -> Option<f32> {
+        available.filter(|_| self.root_width_capped)
     }
 
     /// Cap `node`'s size at `(w, h)` px, `None` meaning no cap on that axis.

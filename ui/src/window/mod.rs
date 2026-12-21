@@ -157,12 +157,14 @@ pub fn restyle(
         }
     }
     // The ceiling half of "the root is the surface" (the floor is above), on
-    // the width only: see `view::render::layout_tree`.
+    // the width only and for a tree that opts in: see
+    // `view::render::layout_tree`.
     let width = match available.width {
         taffy::AvailableSpace::Definite(v) => Some(v),
         _ => None,
     };
-    tree.set_size_cap(root, width, None);
+    let cap = tree.root_width_cap(width);
+    tree.set_size_cap(root, cap, None);
     tree.compute(root, available, measure)
 }
 
@@ -4185,16 +4187,16 @@ mod root_size_tests {
     use crate::css::node::Node;
     use crate::layout::{FixedMeasure, LayoutTree};
 
-    #[test]
-    fn the_root_is_exactly_the_available_width_whatever_its_content() {
-        // A leaf far wider than the surface must not widen the root: the
-        // floor keeps it from being narrower, the cap from wider.
+    /// A window root holding a 3000 px leaf, restyled into a 300x160
+    /// surface; the root's allocation.
+    fn root_with_wide_leaf(capped: bool) -> crate::layout::Allocation {
         let root = Node::new("window");
         let wide = Node::new("label");
         root.append_child(&wide);
         let sheet = CompiledSheet::compile("");
         let env = ResolveEnv::default();
         let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(capped);
         let mut styles = StyleMap::new();
         let mut measure = FixedMeasure(taffy::Size {
             width: 3000.0,
@@ -4213,8 +4215,21 @@ mod root_size_tests {
             &mut measure,
         )
         .expect("the tree lays out");
-        let alloc = tree.allocation(&root).expect("root allocation");
+        tree.allocation(&root).expect("root allocation")
+    }
+
+    #[test]
+    fn a_capped_root_is_exactly_the_available_width_whatever_its_content() {
+        // A leaf far wider than the surface must not widen an opted-in root:
+        // the floor keeps it from being narrower, the cap from wider.
+        let alloc = root_with_wide_leaf(true);
         assert!((alloc.content_box.width - 300.0).abs() < 0.5, "{alloc:?}");
         assert!((alloc.content_box.height - 160.0).abs() < 0.5, "{alloc:?}");
+    }
+
+    #[test]
+    fn by_default_the_root_grows_with_its_content_to_be_clipped() {
+        let alloc = root_with_wide_leaf(false);
+        assert!(alloc.content_box.width >= 3000.0, "{alloc:?}");
     }
 }

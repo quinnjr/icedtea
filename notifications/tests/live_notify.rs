@@ -505,6 +505,41 @@ fn full_notify_lifecycle_over_the_real_bus() {
         "after DND lifts, the fresh countdown eventually expires it (Expired=1)"
     );
 
+    // --- A replace under DND that turns a shown critical card into a
+    // suppressed normal one removes it from the active view, with the same
+    // signal a DND switch sends. ---
+    let removed_rx: mpsc::Receiver<(u32, u32)> = subscribe(ICEDTEA_IFACE, "NotificationRemoved");
+    set_dnd(&conn, true);
+    let battery = notify(&conn, "app-battery", 0, vec![], 2, 0);
+    assert!(
+        drain_added(&added_rx, battery, SIGNAL_TIMEOUT),
+        "a critical notification shows through DND"
+    );
+    let replaced = notify(&conn, "app-battery", battery, vec![], 1, 0);
+    assert_eq!(replaced, battery, "replaced in place");
+    let deadline = Instant::now() + SIGNAL_TIMEOUT;
+    let mut removed = false;
+    while !removed && Instant::now() < deadline {
+        if let Ok((id, _)) = removed_rx.recv_timeout(Duration::from_millis(100)) {
+            removed = id == battery;
+        }
+    }
+    assert!(
+        removed,
+        "the replace that suppresses a shown card must announce its removal"
+    );
+    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
+    assert!(!active.iter().any(|n| n.id == battery));
+    set_dnd(&conn, false);
+    conn.call_method(
+        Some(NOTIF_BUS_NAME),
+        NOTIF_PATH,
+        Some(NOTIF_BUS_NAME),
+        "CloseNotification",
+        &(battery,),
+    )
+    .expect("CloseNotification call failed");
+
     // --- #2 DismissAll clears DND-suppressed notifications too. ---
     set_dnd(&conn, true);
     let hidden = notify(&conn, "app-dnd-hidden", 0, vec![], 1, 0);

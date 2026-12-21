@@ -94,14 +94,93 @@ fn bounded(image: skia_rs_safe::codec::Image) -> Option<skia_rs_safe::codec::Ima
     )
 }
 
-/// The declared size of an encoded image, from its header alone. The
-/// codec's own probe covers PNG, JPEG, BMP, ICO and the like; GIF, which it
-/// decodes but has no probe for, is read here.
+/// The size the codec will allocate for an encoded image, from its headers
+/// alone, so it can be checked with [`source_fits`] before decoding. The
+/// codec's own probe covers PNG, JPEG, BMP, WBMP and the like; GIF, which it
+/// decodes but has no probe for, is read here; and an ICO is sized by the
+/// image it embeds (see [`ico_embedded_size`]), not by its directory.
 fn declared_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if is_ico(bytes) {
+        return ico_embedded_size(bytes);
+    }
+    if is_png(bytes) {
+        return png_size(bytes);
+    }
     let (w, h) = skia_rs_safe::codec::get_image_dimensions(bytes)
         .ok()
         .or_else(|| gif_size(bytes))?;
     Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(&PNG_MAGIC)
+}
+
+/// A PNG's size from its IHDR, which the format requires to be the first
+/// chunk (the decoder refuses any other). `None` when the first chunk is
+/// not an IHDR, rather than trusting bytes that are not one.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let be32 = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    Some((be32(16)?, be32(20)?))
+}
+
+fn is_ico(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0, 0, 1, 0])
+}
+
+/// The size of the image an ICO's decoder will actually decode.
+///
+/// The directory lists each entry as at most 256x256, but the decoder then
+/// decodes the embedded PNG or BMP at whatever size *its* header declares,
+/// allocating for it before reading a pixel: a 16x16 entry can hold a PNG
+/// whose IHDR claims 65536x65536. So this picks the entry the codec picks
+/// (the largest listed, the first on a tie) and reads the embedded header.
+/// `None` for anything the decoder would not accept or this cannot read.
+fn ico_embedded_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le16 = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let le32 = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if le16(0)? != 0 || le16(2)? != 1 {
+        return None;
+    }
+    let count = usize::from(le16(4)?);
+    let side = |b: u8| if b == 0 { 256 } else { u32::from(b) };
+    let mut best: Option<(usize, u32)> = None;
+    for i in 0..count {
+        let entry = 6 + i * 16;
+        if entry + 16 > bytes.len() {
+            break;
+        }
+        let area = side(bytes[entry]) * side(bytes[entry + 1]);
+        if best.is_none_or(|(_, b)| area > b) {
+            best = Some((entry, area));
+        }
+    }
+    let (entry, _) = best?;
+    let size = usize::try_from(le32(entry + 8)?).ok()?;
+    let offset = usize::try_from(le32(entry + 12)?).ok()?;
+    let image = bytes.get(offset..offset.checked_add(size)?)?;
+    if image.is_empty() {
+        return None;
+    }
+    if is_png(image) {
+        return png_size(image);
+    }
+    // A BITMAPINFOHEADER without the file header; its height counts the
+    // colour bitmap and the AND mask, so the image is half of it.
+    let ile32 = |at: usize| Some(i32::from_le_bytes(image.get(at..at + 4)?.try_into().ok()?));
+    if u32::from_le_bytes(image.get(0..4)?.try_into().ok()?) < 40 {
+        return None;
+    }
+    let (w, h) = (ile32(4)?, ile32(8)?);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((w.unsigned_abs(), (h.unsigned_abs() / 2).max(1)))
 }
 
 /// A GIF's logical screen size: little-endian `u16`s after the signature.
@@ -388,6 +467,14 @@ impl PictureC {
             PictureSource::File(path) => std::fs::read(path.as_ref()).ok()?,
             PictureSource::Bytes(bytes) => bytes.to_vec(),
         };
+        // The same pre-decode bound `DecodedPicture::from_file` applies: a
+        // small file can declare a canvas the codec would try to allocate.
+        if !declared_size(&bytes).is_some_and(|(w, h)| source_fits(w, h)) {
+            DECODE_WARNED.call_once(|| {
+                tracing::warn!("a picture source could not be decoded; nothing is drawn");
+            });
+            return None;
+        }
         match skia_rs_safe::codec::decode_image(&bytes) {
             Ok(image) => Some(Rc::new(image)),
             Err(_) => {
@@ -606,6 +693,54 @@ mod tests {
         huge[21..25].copy_from_slice(&(0x3fff_u32 | 0x3fff << 14).to_le_bytes());
         assert!(decode_webp(&huge).is_none());
         assert!(is_webp(WEBP_1X1) && !is_webp(GIF_1X1));
+    }
+
+    #[test]
+    fn an_ico_is_sized_by_the_image_it_embeds_not_its_directory() {
+        // A one-entry directory listing 16x16, pointing at a PNG whose IHDR
+        // claims 65536x65536: the codec's decoder would allocate 16 GiB for
+        // it before reading a pixel.
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&65536u32.to_be_bytes());
+        png.extend_from_slice(&65536u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut ico = vec![0, 0, 1, 0, 1, 0];
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        assert_eq!(declared_size(&ico), Some((65536, 65536)));
+
+        let dir = std::env::temp_dir().join(format!("icedtea-ico-bomb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("bomb.ico");
+        std::fs::write(&path, &ico).expect("write ico");
+        assert!(
+            DecodedPicture::from_file(&path).is_none(),
+            "refused before the codec allocates for it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The embedded-BMP form: a BITMAPINFOHEADER whose height counts the
+        // AND mask, so 64x(2*48) is a 64x48 image.
+        let mut bmp = 40u32.to_le_bytes().to_vec();
+        bmp.extend_from_slice(&64i32.to_le_bytes());
+        bmp.extend_from_slice(&96i32.to_le_bytes());
+        bmp.resize(40, 0);
+        let mut ico = vec![0, 0, 1, 0, 1, 0];
+        ico.extend_from_slice(&[64, 48, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(bmp.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&bmp);
+        assert_eq!(declared_size(&ico), Some((64, 48)));
+        // A PNG whose first chunk is not IHDR is not sized at all.
+        let mut odd = PNG_MAGIC.to_vec();
+        odd.extend_from_slice(&[0, 0, 0, 13]);
+        odd.extend_from_slice(b"tEXt");
+        odd.extend_from_slice(&[0; 13]);
+        assert_eq!(declared_size(&odd), None);
     }
 
     #[test]

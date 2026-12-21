@@ -191,6 +191,13 @@ impl Store {
         (id, suppressed, expire_at_ms)
     }
 
+    /// Whether `id` is live and shown (not DND-suppressed): what a client
+    /// tracking `GetActive` currently has on screen.
+    #[must_use]
+    pub fn is_visible(&self, id: u32) -> bool {
+        self.items.iter().any(|n| n.id == id && !n.suppressed)
+    }
+
     /// Close a live notification. A no-op (`None`) if `id` isn't live —
     /// already closed, or never existed — so a stale expiry-worker pop or a
     /// double `CloseNotification` call is harmless.

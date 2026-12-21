@@ -601,6 +601,8 @@ pub struct App<M, Msg> {
     /// launcher surface boot sets this (via
     /// [`App::with_autofocus_first`]).
     autofocus_first: bool,
+    /// Opt-in, see [`App::with_root_width_capped`].
+    root_width_capped: bool,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
@@ -838,6 +840,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             autofocus_first: false,
+            root_width_capped: false,
             press_dismisses_popups: false,
             drag_seat: None,
         }
@@ -935,6 +938,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         self
     }
 
+    /// Opt in to a root exactly as wide as the surface: content wider than it
+    /// wraps or ellipsizes inside instead of widening the layout (see
+    /// [`crate::layout::LayoutTree::set_root_width_capped`] for why it is
+    /// not the default). The notification stack sets it; its cards must fit.
+    #[must_use]
+    pub fn with_root_width_capped(mut self, on: bool) -> Self {
+        self.root_width_capped = on;
+        self
+    }
+
     /// Opt in to open-time focus landing: a `KeyboardEnter` that finds an
     /// empty focus ring focuses the first focusable node in reading order,
     /// so typing reaches (e.g.) the launcher's search box with no prior
@@ -1015,7 +1028,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // Same body as `run`'s per-frame pass, minus the surface: build the
         // view from the model, reconcile it into instances, restyle the
         // whole tree, then lay out against `size` as the available space.
-        let App { model, view, .. } = self;
+        let App {
+            model,
+            view,
+            root_width_capped,
+            ..
+        } = self;
         let env = ResolveEnv::default();
         let root = Node::with_classes(Kind::Window.css_name(), Kind::Window.base_classes());
         let mut instances: Vec<Instance<Msg>> = Vec::new();
@@ -1023,6 +1041,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut styles = StyleMap::new();
         let mut anims = Animations::new();
         let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(root_width_capped);
         {
             let mut cx = BuildCx {
                 sheet: &sheet,
@@ -1177,7 +1196,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,
@@ -2890,7 +2913,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,

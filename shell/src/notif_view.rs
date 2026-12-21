@@ -894,7 +894,10 @@ fn region_pixels(region: &[Rect]) -> Vec<(i32, i32, i32, i32)> {
 /// one factory, so the two cannot drift apart.
 #[must_use]
 pub fn build_app(model: NotifView, inbox: Inbox<NotifMsg>) -> App<NotifView, NotifMsg> {
+    // Cards must fit the stack's width: a long summary ellipsizes and a
+    // long body wraps inside it rather than widening the layout.
     App::new(model, update, view)
+        .with_root_width_capped(true)
         .with_inbox(inbox)
         .on_frame(frame_hook())
 }
@@ -904,13 +907,21 @@ pub fn build_app(model: NotifView, inbox: Inbox<NotifMsg>) -> App<NotifView, Not
 /// Everything that touches the bus or a file on the stack's behalf happens
 /// here, on the caller's thread (the worker's forward thread, or a surface's
 /// seeding thread), never on the stack's own: fetching a card, reading the
-/// active set, decoding an image. One lock serializes it all, so a seed and
-/// the deltas around it reach the inbox in the order they were read: a delta
-/// processed before the seed's read is reflected in it, one after it is
-/// queued behind it.
+/// active set, decoding an image. That work is serialized by its own lock,
+/// so a seed and the deltas around it reach the inbox in the order they
+/// were read: a delta processed before the seed's read is reflected in it,
+/// one after it is queued behind it. Attaching, detaching and the retired
+/// record never take that lock: a stalled daemon or file must not hold up a
+/// surface opening.
 #[derive(Clone)]
 pub struct Bridge {
+    /// Which surface is live; held only to read or swap it.
     link: Arc<Mutex<Link>>,
+    /// The bus and file work, one at a time, in order.
+    resolver: Arc<Mutex<Resolver>>,
+    /// Which popups already timed out, kept across surfaces: a reopened
+    /// surface must not pop them up again either.
+    retired: Retired,
     /// The one notifier connection, the stack surfaces' commands (dismiss,
     /// invoke) and the bridge's reads (`GetActive`, `GetNotification`)
     /// alike: its reads wait for the commands sent before them, so a seed
@@ -923,10 +934,9 @@ struct Link {
     /// is open (updates are dropped; the next surface seeds afresh).
     sender: Option<(u64, InboxSender<NotifMsg>)>,
     generation: u64,
-    resolver: Resolver,
-    /// Which popups already timed out, kept across surfaces: a reopened
-    /// surface must not pop them up again either.
-    retired: Retired,
+    /// Every seed attempt for the live surface failed (the daemon was busy
+    /// or gone): the next update seeds it first.
+    seed_failed: bool,
 }
 
 /// Popups already seen and gone (timed out, or clicked away while their
@@ -937,6 +947,14 @@ struct Link {
 /// Shared by every surface the [`Bridge`] feeds.
 pub type Retired = Arc<Mutex<HashMap<u32, Notification>>>;
 
+/// How often, and how far apart, a surface's seed is tried before it is
+/// left to the next update (see [`Link::seed_failed`]).
+const SEED_ATTEMPTS: u32 = 5;
+#[cfg(not(test))]
+const SEED_FIRST_RETRY: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const SEED_FIRST_RETRY: Duration = Duration::from_millis(5);
+
 impl Bridge {
     #[must_use]
     pub fn new(cmds: Arc<dyn NotifierCommands + Send + Sync>) -> Self {
@@ -944,12 +962,13 @@ impl Bridge {
             link: Arc::new(Mutex::new(Link {
                 sender: None,
                 generation: 0,
-                retired: Retired::default(),
-                resolver: Resolver {
-                    cmds: Arc::clone(&cmds),
-                    icons: IconDecoder::default(),
-                },
+                seed_failed: false,
             })),
+            resolver: Arc::new(Mutex::new(Resolver {
+                cmds: Arc::clone(&cmds),
+                icons: IconDecoder::default(),
+            })),
+            retired: Retired::default(),
             cmds,
         }
     }
@@ -961,19 +980,48 @@ impl Bridge {
         Arc::clone(&self.cmds)
     }
 
-    /// Hand a worker update to the live surface, resolved.
-    pub fn deliver(&self, update: NotifUpdate) {
-        let Ok(mut link) = self.link.lock() else {
+    /// The live surface, as `(generation, inbox, seed_failed)`.
+    fn live(&self) -> Option<(u64, InboxSender<NotifMsg>, bool)> {
+        let link = self.link.lock().ok()?;
+        let (generation, sender) = link.sender.clone()?;
+        Some((generation, sender, link.seed_failed))
+    }
+
+    /// Send `msgs` to the surface attached as `generation`, if it is still
+    /// the live one. A failed send means the surface is closing; its
+    /// successor seeds afresh.
+    fn send_to(&self, generation: u64, msgs: Vec<NotifMsg>) {
+        let Some((current, sender, _)) = self.live() else {
             return;
         };
-        let Some((_, sender)) = link.sender.clone() else {
+        if current != generation {
             return;
-        };
-        for msg in link.resolver.resolve(update) {
-            // A failed send means the surface is closing; its successor
-            // seeds afresh.
+        }
+        for msg in msgs {
             let _ = sender.send(msg);
         }
+    }
+
+    /// Hand a worker update to the live surface, resolved. A surface whose
+    /// seed never landed is seeded instead, from a fresh read.
+    pub fn deliver(&self, update: NotifUpdate) {
+        if self.live().is_none() {
+            return;
+        }
+        let Ok(mut resolver) = self.resolver.lock() else {
+            return;
+        };
+        // Read under the resolver lock: the surface may have changed, or
+        // been seeded, while this waited for it.
+        let Some((generation, _, seed_failed)) = self.live() else {
+            return;
+        };
+        if seed_failed && self.seed_once(&mut resolver, generation) {
+            // The fresh seed already reflects this update.
+            return;
+        }
+        let msgs = resolver.resolve(update);
+        self.send_to(generation, msgs);
     }
 
     /// Make `sender` the live surface's inbox. Returns its generation, for
@@ -984,36 +1032,70 @@ impl Bridge {
         link.generation += 1;
         let generation = link.generation;
         link.sender = Some((generation, sender));
+        link.seed_failed = false;
         Some(generation)
     }
 
-    /// Seed the surface attached as `generation` from the daemon: its DND
-    /// flag first (so the seed is filtered by it), then its active set. A
-    /// surface replaced in the meantime is not seeded.
+    /// Seed the surface attached as `generation` from the daemon, retrying
+    /// a failed read with a growing pause (the lock is free between tries,
+    /// so updates keep flowing). Past the last try the surface is marked
+    /// [`Link::seed_failed`], and the next update seeds it.
     fn seed(&self, generation: u64) {
-        let Ok(mut link) = self.link.lock() else {
-            return;
-        };
-        let Some((current, sender)) = link.sender.clone() else {
-            return;
-        };
-        if current != generation {
-            return;
+        let mut pause = SEED_FIRST_RETRY;
+        for attempt in 1..=SEED_ATTEMPTS {
+            {
+                let Ok(mut resolver) = self.resolver.lock() else {
+                    return;
+                };
+                if self
+                    .live()
+                    .is_none_or(|(current, _, _)| current != generation)
+                {
+                    return;
+                }
+                if self.seed_once(&mut resolver, generation) {
+                    return;
+                }
+            }
+            tracing::warn!(
+                attempt,
+                "reading the active notifications failed; the stack is unseeded"
+            );
+            if attempt < SEED_ATTEMPTS {
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
         }
-        let Some(active) = link.resolver.cmds.get_active() else {
-            return;
-        };
-        for msg in link.resolver.seed(active) {
-            let _ = sender.send(msg);
+        if let Ok(mut link) = self.link.lock()
+            && link.generation == generation
+        {
+            link.seed_failed = true;
         }
+        tracing::error!("the notification stack stays unseeded until the next notification update");
+    }
+
+    /// One seed of the surface attached as `generation`, under the resolver
+    /// lock the caller holds: its DND flag first (so the seed is filtered by
+    /// it), then its active set. `false` when the active set could not be
+    /// read.
+    fn seed_once(&self, resolver: &mut Resolver, generation: u64) -> bool {
+        let Some(active) = resolver.cmds.get_active() else {
+            return false;
+        };
+        let msgs = resolver.seed(active);
+        if let Ok(mut link) = self.link.lock()
+            && link.generation == generation
+        {
+            link.seed_failed = false;
+        }
+        self.send_to(generation, msgs);
+        true
     }
 
     /// The record of timed-out popups every surface shares.
     #[must_use]
     pub fn retired(&self) -> Retired {
-        self.link
-            .lock()
-            .map_or_else(|_| Retired::default(), |link| link.retired.clone())
+        self.retired.clone()
     }
 
     /// The surface attached as `generation` has ended.
@@ -1036,7 +1118,19 @@ struct Resolver {
 impl Resolver {
     fn resolve(&mut self, update: NotifUpdate) -> Vec<NotifMsg> {
         match update {
-            NotifUpdate::Snapshot(active) => self.seed(active),
+            // The worker read this set on its own connection, which never
+            // waits for the commands queued on this one: re-read it here, so
+            // a card dismissed a moment ago is not shown again. The worker's
+            // copy is the fallback when the read fails.
+            NotifUpdate::Snapshot(active) => {
+                let fresh = self.cmds.get_active();
+                if fresh.is_none() {
+                    tracing::warn!(
+                        "re-reading the active notifications failed; using the worker's"
+                    );
+                }
+                self.seed(fresh.unwrap_or(active))
+            }
             // The signal carries the id only. A card that is already gone
             // again (closed between the signal and this read) is not shown.
             NotifUpdate::Added(id) => self
@@ -1329,6 +1423,11 @@ mod tests {
     /// A worker update, through the resolver the bridge runs, into the
     /// stack: what the forward thread does, inline.
     fn feed(m: &mut NotifView, mock: &Arc<MockNotifier>, update: NotifUpdate) -> Cmd<NotifMsg> {
+        // A worker snapshot is the daemon's set as read: the daemon agrees
+        // with it, as the resolver re-reads it.
+        if let NotifUpdate::Snapshot(active) = &update {
+            mock.set_active(active.clone());
+        }
         let mut resolver = Resolver {
             cmds: mock.clone(),
             icons: IconDecoder::default(),
@@ -2211,6 +2310,175 @@ mod tests {
         ))
         .expect("kept, scaled down");
         assert_eq!((image.width(), image.height()), (1024, 7));
+    }
+
+    /// A notifier whose `GetActive` fails a set number of times and whose
+    /// `GetNotification` can be held until a test lets it go, around a
+    /// [`MockNotifier`] for everything else.
+    #[derive(Default)]
+    struct Scripted {
+        inner: MockNotifier,
+        failing_reads: std::sync::atomic::AtomicUsize,
+        hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        holding: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl NotifierCommands for Scripted {
+        fn get_active(&self) -> Option<Vec<Notification>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let failed = self
+                .failing_reads
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if failed {
+                return None;
+            }
+            self.inner.get_active()
+        }
+        fn get_history(&self) -> Option<Vec<Notification>> {
+            self.inner.get_history()
+        }
+        fn invoke_action(&self, id: u32, key: &str) {
+            self.inner.invoke_action(id, key);
+        }
+        fn close_notification(&self, id: u32) {
+            self.inner.close_notification(id);
+        }
+        fn dismiss(&self, id: u32) {
+            self.inner.dismiss(id);
+        }
+        fn get_notification(&self, id: u32) -> Option<Notification> {
+            if let Some(holding) = self.holding.lock().ok().and_then(|mut h| h.take()) {
+                let _ = holding.send(());
+                if let Some(hold) = self.hold.lock().ok().and_then(|mut h| h.take()) {
+                    let _ = hold.recv();
+                }
+            }
+            self.inner.get_notification(id)
+        }
+        fn get_dnd(&self) -> Option<bool> {
+            self.inner.get_dnd()
+        }
+        fn set_dnd(&self, on: bool) {
+            self.inner.set_dnd(on);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_is_reread_through_the_command_connection() {
+        // The worker's snapshot, read on its own connection, still lists 8,
+        // which the user dismissed a moment ago; the re-read does not.
+        let mock = Arc::new(MockNotifier::with_active(vec![mk("mail", 7)]));
+        let mut resolver = Resolver {
+            cmds: mock.clone(),
+            icons: IconDecoder::default(),
+        };
+        let msgs = resolver.resolve(NotifUpdate::Snapshot(vec![mk("mail", 7), mk("mail", 8)]));
+        let seeded: Vec<u32> = msgs
+            .iter()
+            .find_map(|msg| match msg {
+                NotifMsg::Seed(ready) => Some(ready.iter().map(|r| r.card.id).collect()),
+                _ => None,
+            })
+            .expect("a seed");
+        assert_eq!(seeded, vec![7]);
+        // A failed re-read falls back to the worker's copy.
+        let failing = Arc::new(Scripted::default());
+        failing
+            .failing_reads
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut resolver = Resolver {
+            cmds: failing,
+            icons: IconDecoder::default(),
+        };
+        let msgs = resolver.resolve(NotifUpdate::Snapshot(vec![mk("mail", 8)]));
+        assert!(
+            msgs.iter()
+                .any(|msg| matches!(msg, NotifMsg::Seed(r) if r.len() == 1 && r[0].card.id == 8))
+        );
+    }
+
+    fn seeds(inbox: &Inbox<NotifMsg>) -> usize {
+        std::iter::from_fn(|| inbox.try_recv())
+            .filter(|msg| matches!(msg, NotifMsg::Seed(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_failed_seed_is_retried_and_then_left_to_the_next_update() {
+        let scripted = Arc::new(Scripted {
+            inner: MockNotifier::with_active(vec![mk("mail", 7)]),
+            ..Scripted::default()
+        });
+        let bridge = Bridge::new(scripted.clone());
+        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
+        let generation = bridge.attach(sender).expect("attached");
+        // Two failed reads, then one that works: the retries land it.
+        scripted
+            .failing_reads
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        bridge.seed(generation);
+        assert_eq!(seeds(&inbox), 1, "a retry seeds the surface");
+
+        let (inbox, sender) = Inbox::<NotifMsg>::new().expect("inbox");
+        let generation = bridge.attach(sender).expect("attached");
+        scripted
+            .failing_reads
+            .store(SEED_ATTEMPTS as usize, std::sync::atomic::Ordering::SeqCst);
+        bridge.seed(generation);
+        assert_eq!(seeds(&inbox), 0, "every attempt failed");
+        // The daemon answers again; the next update seeds the surface.
+        bridge.deliver(NotifUpdate::Removed(3));
+        assert_eq!(
+            seeds(&inbox),
+            1,
+            "the next update seeds a surface left unseeded"
+        );
+        bridge.deliver(NotifUpdate::Removed(3));
+        assert!(
+            matches!(inbox.try_recv(), Some(NotifMsg::Closed(3))),
+            "once seeded, updates are delivered as usual"
+        );
+    }
+
+    #[test]
+    fn a_stalled_resolve_does_not_hold_up_a_surface_opening() {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (holding, held) = std::sync::mpsc::channel();
+        let scripted = Arc::new(Scripted {
+            inner: MockNotifier::with_active(vec![mk("mail", 7)]),
+            hold: Mutex::new(Some(hold)),
+            holding: Mutex::new(Some(holding)),
+            ..Scripted::default()
+        });
+        let bridge = Bridge::new(scripted);
+        let (_first, sender) = Inbox::<NotifMsg>::new().expect("inbox");
+        bridge.attach(sender).expect("attached");
+        let forward = bridge.clone();
+        let stalled = std::thread::spawn(move || forward.deliver(NotifUpdate::Added(7)));
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the resolve is stalled in GetNotification");
+
+        // The compositor recycled the surface meanwhile.
+        let (second, sender) = Inbox::<NotifMsg>::new().expect("inbox");
+        let (opened_tx, opened) = std::sync::mpsc::channel();
+        let opening = bridge.clone();
+        std::thread::spawn(move || {
+            let generation = opening.attach(sender);
+            let _ = opening.retired();
+            let _ = opened_tx.send(generation);
+        });
+        let opened = opened.recv_timeout(Duration::from_secs(2));
+        let _ = release.send(());
+        stalled.join().expect("the forward thread finishes");
+        assert!(
+            matches!(opened, Ok(Some(_))),
+            "attach and retired() must not wait for a stalled resolve"
+        );
+        assert!(
+            second.try_recv().is_none(),
+            "a card resolved for the old surface is not sent to its successor"
+        );
     }
 
     #[test]

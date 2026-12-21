@@ -171,3 +171,112 @@ fn proxy_reads_return_none_when_the_name_is_unowned() {
     assert_eq!(history, None);
     assert_eq!(dnd, None);
 }
+
+/// An older daemon, still running after an upgrade restarted the shell: it
+/// has `GetActive` and the standard `CloseNotification`, but neither
+/// `GetNotification` nor `Dismiss`.
+struct OldDaemon;
+
+#[zbus::interface(name = "org.icedtea.Notifications")]
+impl OldDaemon {
+    fn get_active(&self) -> Vec<icedtea_contract::Notification> {
+        vec![old_card(7), old_card(9)]
+    }
+}
+
+struct OldStandard {
+    closed: Arc<Mutex<Vec<u32>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl OldStandard {
+    fn close_notification(&self, id: u32) {
+        if let Ok(mut closed) = self.closed.lock() {
+            closed.push(id);
+        }
+    }
+}
+
+fn old_card(id: u32) -> icedtea_contract::Notification {
+    icedtea_contract::Notification {
+        id,
+        app_name: "old".into(),
+        icon: icedtea_contract::IconSource::None,
+        summary: format!("card {id}"),
+        body: String::new(),
+        actions: Vec::new(),
+        urgency: icedtea_contract::Urgency::Normal,
+        category: None,
+        resident: false,
+        transient: false,
+        created_at_ms: 1,
+        expire_at_ms: None,
+        suppressed: false,
+    }
+}
+
+/// The proxy against an older daemon: a card it cannot fetch by id is read
+/// from the active set, and a dismissal it has no method for is sent as a
+/// close, instead of new popups silently stopping and dismissed cards
+/// coming back.
+#[test]
+fn the_proxy_falls_back_on_an_older_daemon() {
+    use std::io::BufRead as _;
+
+    let must_run = std::env::var("NOTIF_LIVE_MUST_RUN").is_ok();
+    let mut bus = match std::process::Command::new("dbus-daemon")
+        .args(["--session", "--print-address=1", "--nofork"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(bus) => bus,
+        Err(err) => {
+            if must_run {
+                panic!("NOTIF_LIVE_MUST_RUN=1 but dbus-daemon is unavailable: {err:?}");
+            }
+            eprintln!("SKIP: dbus-daemon unavailable ({err:?})");
+            return;
+        }
+    };
+    let address = {
+        let stdout = bus.stdout.take().expect("piped stdout");
+        std::io::BufReader::new(stdout)
+            .lines()
+            .next()
+            .expect("bus prints an address")
+            .expect("address line reads")
+    };
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let _daemon = zbus::blocking::connection::Builder::address(address.as_str())
+        .expect("private bus address parses")
+        .name(NOTIF_BUS_NAME)
+        .expect("name")
+        .serve_at(icedtea_contract::NOTIF_PATH, OldDaemon)
+        .expect("serve the extension interface")
+        .serve_at(
+            icedtea_contract::NOTIF_PATH,
+            OldStandard {
+                closed: closed.clone(),
+            },
+        )
+        .expect("serve the standard interface")
+        .build()
+        .expect("old daemon connects");
+    let conn = zbus::blocking::connection::Builder::address(address.as_str())
+        .expect("private bus address parses")
+        .build()
+        .expect("private bus connects");
+    let proxy = NotifierProxy::from_connection(conn);
+
+    let card = proxy.get_notification(9);
+    let unknown = proxy.get_notification(8);
+    proxy.dismiss(7);
+    // A read drains the command queue, so the dismissal has been answered.
+    let _ = proxy.get_active();
+    let got = closed.lock().map(|c| c.clone()).unwrap_or_default();
+    let _ = bus.kill();
+    assert_eq!(card.map(|c| c.id), Some(9), "fetched from the active set");
+    assert_eq!(unknown, None, "an id the active set lacks is gone");
+    assert_eq!(got, vec![7], "the dismissal reaches the daemon as a close");
+}
