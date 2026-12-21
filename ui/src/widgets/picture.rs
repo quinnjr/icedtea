@@ -77,6 +77,22 @@ pub fn source_fits(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS
 }
 
+/// The largest image a [`picture`] decodes: far past any photo or wallpaper
+/// (128 megapixels, 512 MiB as RGBA), since its file is one the user or the
+/// application chose, yet short of what a damaged header can declare.
+const MAX_CHOSEN_SIDE: u32 = 32_768;
+const MAX_CHOSEN_PIXELS: u64 = 128 * 1024 * 1024;
+
+/// [`source_fits`] for a [`picture`]'s own file, within the larger bounds of
+/// one that was chosen rather than sent by another process.
+fn chosen_fits(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_CHOSEN_SIDE
+        && height <= MAX_CHOSEN_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_CHOSEN_PIXELS
+}
+
 /// `image`, scaled down to fit [`MAX_DECODED_SIDE`] on both sides (aspect
 /// kept, each side at least one pixel) when it is larger.
 fn bounded(image: skia_rs_safe::codec::Image) -> Option<skia_rs_safe::codec::Image> {
@@ -467,9 +483,9 @@ impl PictureC {
             PictureSource::File(path) => std::fs::read(path.as_ref()).ok()?,
             PictureSource::Bytes(bytes) => bytes.to_vec(),
         };
-        // The same pre-decode bound `DecodedPicture::from_file` applies: a
-        // small file can declare a canvas the codec would try to allocate.
-        if !declared_size(&bytes).is_some_and(|(w, h)| source_fits(w, h)) {
+        // Bounded before decoding, as `DecodedPicture::from_file` is: a small
+        // file can declare a canvas the codec would try to allocate.
+        if !declared_size(&bytes).is_some_and(|(w, h)| chosen_fits(w, h)) {
             DECODE_WARNED.call_once(|| {
                 tracing::warn!("a picture source could not be decoded; nothing is drawn");
             });
@@ -608,6 +624,46 @@ mod tests {
             "past the source bound"
         );
         assert!(!source_fits(4096, 4097), "past the pixel bound");
+    }
+
+    /// A 24-bit BMP, white.
+    fn bmp(width: u32, height: u32) -> Vec<u8> {
+        let row = (width as usize * 3).next_multiple_of(4);
+        let pixels = row * height as usize;
+        let mut out = b"BM".to_vec();
+        out.extend((54 + pixels as u32).to_le_bytes());
+        out.extend([0; 4]);
+        out.extend(54u32.to_le_bytes());
+        out.extend(40u32.to_le_bytes());
+        out.extend((width as i32).to_le_bytes());
+        out.extend((height as i32).to_le_bytes());
+        out.extend([1, 0, 24, 0]);
+        out.extend([0; 4]);
+        out.extend((pixels as u32).to_le_bytes());
+        out.extend([0; 16]);
+        out.resize(54 + pixels, 0xff);
+        out
+    }
+
+    /// Mutation check: bound `PictureC::decode` by `source_fits` again and
+    /// the wide picture is blank.
+    #[test]
+    fn a_chosen_picture_is_not_held_to_the_bounds_of_an_untrusted_icon() {
+        let wide = bmp(MAX_SOURCE_SIDE + 8, 2);
+        let dir = std::env::temp_dir().join(format!("icedtea-wide-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("wide.bmp");
+        std::fs::write(&path, &wide).expect("write");
+        let untrusted = DecodedPicture::from_file(&path);
+        let chosen = PictureC::decode(&PictureSource::File(Rc::from(path.as_path())));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(untrusted.is_none(), "an icon this wide is refused");
+        assert_eq!(chosen.map(|i| i.width()), Some(MAX_SOURCE_SIDE as i32 + 8));
+        // A 24 MP photo, an 8K wallpaper, a 108 MP phone photo.
+        for (w, h) in [(6000, 4000), (7680, 4320), (12_000, 9000)] {
+            assert!(!source_fits(w, h) && chosen_fits(w, h), "{w}x{h}");
+        }
+        assert!(!chosen_fits(65_535, 65_535), "a hostile header");
     }
 
     #[test]
