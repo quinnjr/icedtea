@@ -29,8 +29,3 @@ jiff = "0.2"
 opt-level = 2
 
 
-
-# SPIKE ONLY (not for merge): the wlr accessors this branch needs, from the
-# local crate branch, until wlr 0.20.39 is released.
-[patch.crates-io]
-wlr = { path = "/home/joseph/Projects/wlroots-sys/.worktrees/feature/toplevel-geometry-and-layer-margins/crates/wlr" }
