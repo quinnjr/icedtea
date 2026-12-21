@@ -23,6 +23,7 @@
 //! name and no client-side cursor theme is ever loaded.
 
 mod color;
+pub mod desktop;
 pub mod lookup;
 pub mod render;
 pub mod symbolic;

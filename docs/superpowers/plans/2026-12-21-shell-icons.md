@@ -27,13 +27,15 @@ test is mutation-checked (break the code it guards, see it fail).
 
 ## Task 2 — app id to icon
 
-- `icons/src/desktop.rs`: a minimal `.desktop` reader for the keys icon
-  resolution needs (`Name`, `Icon`, `StartupWMClass`, `NoDisplay`), the XDG
+- `icons/src/desktop.rs`: a minimal, bounded `.desktop` reader for the keys
+  icon resolution needs (`Icon`, `StartupWMClass`, `Hidden`), the XDG
   application dirs, and `AppIcons` (an index keyed by lower-cased desktop id
   and `StartupWMClass`, rescanned when the dirs' mtimes change).
 - `AppIcons::icon_for(app_id, theme)`: desktop id match → WM class match →
   `app_id` itself if the theme has it → `application-x-executable`.
-- `shell/src/launcher/entry.rs` parses `StartupWMClass` too.
+- The launcher's own `DesktopEntry` already parses `StartupWMClass`
+  (`wm_class`) and keeps its richer parser; `AppIcons` is the one resolver
+  for app ids (panel, compositor, notifications).
 - Tests (fixture XDG dir): id match (case-insensitive, `.desktop`
   stripped), WM-class match, a bare icon name, the generic fallback, a
   rescan after a new file.
