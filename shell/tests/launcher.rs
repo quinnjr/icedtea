@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::launcher::ProviderKind;
-use icedtea_shell::launcher_view::{self, LAUNCHER_SIZE, LauncherModel, LauncherMsg};
+use icedtea_shell::launcher_view::{
+    self, LAUNCHER_SIZE, LauncherModel, LauncherMsg, RAIL_PX, SURFACE_SIZE,
+};
 use icedtea_shell::style;
 use icedtea_ui::anim::{Clock, ManualClock};
 use icedtea_ui::css::node::Node;
@@ -111,7 +113,7 @@ fn probe(theme: Theme, model: LauncherModel) -> Probe<LauncherMsg> {
     let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
     App::new(model, launcher_view::update, launcher_view::view)
         .probe(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             style::sheet_for(theme),
             FontDatabase::new(),
             IconTheme::with_name_and_roots("hicolor", vec![]),
@@ -181,7 +183,7 @@ fn assert_beside(left: icedtea_ui::layout::Rect, right: icedtea_ui::layout::Rect
 /// Ids the launcher must have painted something into at rest.
 ///
 /// Deliberately the leaves a user can see and touch, not every container:
-/// `launcher`, `launcher_body` and `launcher_left` own no paint of their
+/// `launcher_surface` and `launcher_column` own no paint of their
 /// own, and asserting on them would pass for free.
 const REST_IDS: &[&str] = &[
     "launcher_search",
@@ -242,7 +244,7 @@ fn the_new_chrome_paints_in_light_and_dark() {
             .with_sheet(style::sheet_for(theme))
             .with_fonts(FontDatabase::new())
             .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
-            .run_offscreen(LAUNCHER_SIZE, clock, vec![ScriptStep::Capture])
+            .run_offscreen(SURFACE_SIZE, clock, vec![ScriptStep::Capture])
             .expect("the rest frame renders offscreen");
 
         // The launcher's own background: inside its 8px padding, before any
@@ -316,31 +318,41 @@ fn launcher_rows_restore_the_text_button_inset_and_icon_label_gap() {
     let row = node_by_id(&probe, "app_firefox");
     let alloc = allocation_of(&probe, "app_firefox");
     assert!(
-        alloc.padding[1] >= 16.0 && alloc.padding[3] >= 16.0,
-        "the row must keep the 16px text-button inset, got padding {:?}",
+        alloc.padding[1] >= 10.0 && alloc.padding[3] >= 10.0,
+        "the row must keep its 10px inset, got padding {:?}",
         alloc.padding
     );
-    // The fixture has no `Icon=`, so the row is a glyph label then the name
-    // label; the name label (last child) carries the 8px leading gap.
-    let children = row.children();
-    assert_eq!(children.len(), 2, "a row is icon/glyph + name");
-    assert_eq!(children[1].name().as_ref(), "label", "the name is a label");
-    let name_alloc = probe
-        .allocation(&children[1])
-        .expect("the row's name label has an allocation");
     assert!(
-        name_alloc.padding[3] >= 8.0,
-        "the name label must keep an 8px leading gap from the icon, got padding {:?}",
-        name_alloc.padding
+        alloc.border_box.height >= 38.0,
+        "a list row is 40px tall: {:?}",
+        alloc.border_box
+    );
+    // The fixture has no `Icon=`, so the row's content is a glyph label
+    // then the name label, 12px apart.
+    let content = row.children();
+    assert_eq!(content.len(), 1, "a row's content is one box");
+    let children = content[0].children();
+    assert_eq!(children.len(), 3, "a row is icon/glyph, name, filler");
+    assert_eq!(children[1].name().as_ref(), "label", "the name is a label");
+    let glyph = probe
+        .allocation(&children[0])
+        .expect("the row's glyph has an allocation")
+        .border_box;
+    let name = probe
+        .allocation(&children[1])
+        .expect("the row's name label has an allocation")
+        .border_box;
+    assert!(
+        name.x - glyph.right() >= 12.0,
+        "the name must keep a 12px gap from the icon: {glyph:?} then {name:?}"
     );
 }
 
-/// Spec §1: the rail's actions sit at its top and Power is pinned to its
-/// bottom, not stacked under the actions. Child order in the view is not
-/// enough to prove this — the toolkit's `Box` centres its children as a
-/// group — so this asserts the real offscreen allocation: Power's box starts
-/// below the actions' box with a positive gap, and reaches the rail's lower
-/// edge.
+/// Spec §3: the rail's buttons sit at its foot, Power last. Child order in
+/// the view is not enough to prove this — the toolkit's `Box` centres its
+/// children as a group — so this asserts the real offscreen allocation: the
+/// actions end where Power starts, Power reaches the rail's lower edge (less
+/// its 4px foot), and the rail is its 48px column.
 #[test]
 fn power_is_pinned_to_the_bottom_of_the_left_rail() {
     let dir = app_dir();
@@ -349,17 +361,21 @@ fn power_is_pinned_to_the_bottom_of_the_left_rail() {
     let rail = border_box_of(&probe, "launcher_rail");
     let actions = border_box_of(&probe, "launcher_rail_actions");
     let power = border_box_of(&probe, "launcher_power");
-    let gap = power.y - (actions.y + actions.height);
     assert!(
-        gap > 1.0,
-        "Power must sit below the rail actions with a gap (a spacer absorbs \
-         the rail's free space), got {gap}: actions {actions:?}, power {power:?}"
+        (rail.width - RAIL_PX as f32).abs() < 1.0,
+        "the rail is {RAIL_PX}px wide: {rail:?}"
     );
-    let rail_bottom = rail.y + rail.height;
-    let power_bottom = power.y + power.height;
     assert!(
-        (rail_bottom - power_bottom).abs() < 1.0,
-        "Power's lower edge must reach the rail's bottom: rail {rail:?}, power {power:?}"
+        (power.y - actions.bottom()).abs() < 1.0,
+        "Power sits right under the other buttons: actions {actions:?}, power {power:?}"
+    );
+    assert!(
+        actions.y > rail.y + rail.height / 2.0,
+        "the buttons are at the rail's foot, not its top: {actions:?} in {rail:?}"
+    );
+    assert!(
+        (rail.bottom() - power.bottom() - 4.0).abs() < 1.0,
+        "Power's lower edge must reach the rail's foot: rail {rail:?}, power {power:?}"
     );
 }
 
@@ -407,7 +423,7 @@ fn dismissal_quits_the_offscreen_loop() {
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             clock,
             vec![
                 ScriptStep::Message(LauncherMsg::SearchChanged("mus".into())),
@@ -622,12 +638,12 @@ fn open_type_launch_reaches_the_compositor_and_records_recency() {
 
     let clock = Rc::new(ManualClock::new());
     App::new(model, launcher_view::update, launcher_view::view)
-        .with_autofocus_first(true)
+        .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
         .with_sheet(style::sheet_for(Theme::Dark))
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             clock,
             vec![
                 // The live open path: the compositor grants the Exclusive
@@ -717,12 +733,12 @@ fn typing_at_open_reaches_the_search_box_without_a_prior_tab() {
     let (model, _) = seeded_model(&dir);
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(model, launcher_view::update, launcher_view::view)
-        .with_autofocus_first(true)
+        .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
         .with_sheet(style::sheet_for(Theme::Dark))
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             clock,
             vec![
                 ScriptStep::Capture,
@@ -815,13 +831,13 @@ fn the_context_menu_popup_opens_and_closes_offscreen() {
     let (model, _) = seeded_model(&dir);
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(model, launcher_view::update, launcher_view::view)
-        .with_autofocus_first(true)
+        .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
         .with_sheet(style::sheet_for(Theme::Dark))
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .on_popup(launcher_view::menu_popup_message)
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             clock,
             vec![
                 ScriptStep::Capture,
@@ -883,13 +899,13 @@ fn escape_reaches_the_open_popup_and_dismisses_it() {
     let (model, _) = seeded_model(&dir);
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(model, launcher_view::update, launcher_view::view)
-        .with_autofocus_first(true)
+        .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
         .with_sheet(style::sheet_for(Theme::Dark))
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .on_popup(launcher_view::menu_popup_message)
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             clock,
             vec![
                 ScriptStep::Capture,
@@ -1274,7 +1290,7 @@ fn the_last_app_is_reachable_with_the_wheel() {
         .with_fonts(FontDatabase::new())
         .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
         .run_offscreen(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             Rc::new(ManualClock::new()),
             vec![
                 // One layout first: there is nothing to point at before it.
@@ -1364,13 +1380,13 @@ fn run_logged(
         },
         launcher_view::view,
     )
-    .with_autofocus_first(true)
+    .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
     .with_popups_dismissed_by_press(true)
     .on_popup(launcher_view::menu_popup_message)
     .with_sheet(small_sheet())
     .with_fonts(FontDatabase::new())
     .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
-    .run_offscreen(LAUNCHER_SIZE, Rc::new(ManualClock::new()), steps)
+    .run_offscreen(SURFACE_SIZE, Rc::new(ManualClock::new()), steps)
     .expect("the launcher runs offscreen");
     let log = log.borrow().clone();
     (frames, log)
@@ -1385,21 +1401,27 @@ fn small_sheet() -> icedtea_ui::css::cascade::CompiledSheet {
 
 /// The middle of a node in the pinned view, as [`run_logged`] lays it out.
 fn middle_of(id: &str) -> (f64, f64) {
+    let rect = rect_of(id);
+    (
+        f64::from(rect.x + rect.width / 2.0),
+        f64::from(rect.y + rect.height / 2.0),
+    )
+}
+
+/// The border box of a node in the pinned view, as [`run_logged`] lays it
+/// out.
+fn rect_of(id: &str) -> icedtea_ui::layout::Rect {
     let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
     let probe = App::new(pinned_model(), launcher_view::update, launcher_view::view)
         .probe(
-            LAUNCHER_SIZE,
+            SURFACE_SIZE,
             small_sheet(),
             FontDatabase::new(),
             IconTheme::with_name_and_roots("hicolor", vec![]),
             clock,
         )
         .expect("the launcher lays out offscreen");
-    let rect = border_box_of(&probe, id);
-    (
-        f64::from(rect.x + rect.width / 2.0),
-        f64::from(rect.y + rect.height / 2.0),
-    )
+    border_box_of(&probe, id)
 }
 
 fn pinned_model() -> LauncherModel {
@@ -1652,9 +1674,14 @@ fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
     use icedtea_ui::window::SurfaceTarget;
     use icedtea_ui::window::popup::PopupKey;
     let popup = SurfaceTarget::Popup(PopupKey::from_raw(0));
-    // The overlap of two buttons, each in its own surface's space: the rail's
-    // Settings (0 to 74 across) and a menu item, centred on x 100.
-    let (x, y) = (65.0, middle_of("launcher_rail_settings").1 + 10.0);
+    // The overlap of two buttons, each in its own surface's space: the first
+    // A–Z row's top edge and a menu item, which spans the 200px menu.
+    let row = rect_of("app_a0");
+    let (x, y) = (f64::from(row.x) + 20.0, f64::from(row.y) + 4.0);
+    assert!(
+        x < 190.0 && y < 140.0,
+        "the point must be on a menu item as well: {row:?}"
+    );
     let steps = vec![
         ScriptStep::Capture,
         ScriptStep::Message(LauncherMsg::ContextMenuOpened {
@@ -1684,11 +1711,16 @@ fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
     );
 }
 
-/// "Log out" asks for a second click. Nothing may move under the pointer in
-/// between, with "Suspend" right below it.
+/// "Log out" asks for a second click, and its prompt is the status line.
+/// Nothing in the rail may move under the pointer meanwhile.
 #[test]
 fn a_status_line_does_not_move_the_power_buttons() {
-    let ids = ["power_lock", "power_logout", "power_suspend", "power_off"];
+    let ids = [
+        "launcher_user",
+        "launcher_rail_files",
+        "launcher_rail_settings",
+        "launcher_power",
+    ];
     let boxes = |model| {
         let probe = probe(Theme::Dark, model);
         let status =
@@ -1706,10 +1738,17 @@ fn a_status_line_does_not_move_the_power_buttons() {
     let (after, status) = boxes(model);
     assert_eq!(before, after);
     let status = status.expect("the status line is laid out");
-    let (width, height) = (LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32);
+    let panel = {
+        let mut model = pinned_model();
+        let _ = launcher_view::update(
+            &mut model,
+            LauncherMsg::OpenFileLocation("a long name ".repeat(20)),
+        );
+        border_box_of(&probe(Theme::Dark, model), "launcher")
+    };
     assert!(
-        status.height > 0.0 && status.right() <= width && status.bottom() <= height,
-        "the status line does not fit: {status:?}"
+        status.height > 0.0 && status.right() <= panel.right() && status.bottom() <= panel.bottom(),
+        "the status line does not fit: {status:?} in {panel:?}"
     );
 }
 
@@ -1859,24 +1898,81 @@ fn typing_searches_after_a_click_took_the_focus() {
     );
 }
 
-/// The A–Z list's letters work from the rail's buttons as well.
+/// The rail comes first in the tree, but the keyboard opens on the search
+/// box: Enter there must never press the rail's first button.
+// Mutation check: open with `with_autofocus_first(true)` and the avatar
+// takes the focus.
+#[test]
+fn the_menu_opens_with_the_focus_in_the_search_box() {
+    let steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::KeyboardEnter {
+            serial: 1,
+            target: icedtea_ui::window::SurfaceTarget::Window,
+        }),
+        ScriptStep::Capture,
+    ];
+    let (_, log) = run_logged(pinned_model(), steps);
+    assert!(log.contains(&"SearchFocused(true)".to_string()), "{log:?}");
+}
+
+/// Spec §3: four 126x96 tiles cross the column without running off it,
+/// border and padding included.
+// Mutation check: request `TILE_PX` without taking the chrome off and the
+// tiles are 152px wide.
+#[test]
+fn four_pinned_tiles_fit_the_column_at_their_spec_size() {
+    let mut model = pinned_model();
+    for id in ["a0", "a1", "b0", "b1", "c0"] {
+        let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin(id.to_string()));
+    }
+    let probe = probe(Theme::Dark, model);
+    let view = border_box_of(&probe, "launcher_pinned_scroll");
+    let tile = |id: &str| border_box_of(&probe, &format!("pinned_{id}"));
+    for id in ["a0", "a1", "b0", "b1"] {
+        let rect = tile(id);
+        assert_eq!(
+            (rect.width, rect.height),
+            (
+                launcher_view::TILE_PX as f32,
+                launcher_view::TILE_HEIGHT_PX as f32
+            ),
+            "{id}: {rect:?}"
+        );
+        assert!(rect.right() <= view.right(), "{id}: {rect:?} in {view:?}");
+        assert_eq!(rect.y, tile("a0").y, "{id} is in the first row");
+    }
+    assert!(tile("c0").y > tile("a0").bottom(), "the fifth wraps");
+}
+
+/// The A–Z list's letters work from the rail's buttons as well, once the
+/// power flyout they opened is closed.
 #[test]
 fn a_letter_jumps_with_the_focus_on_a_power_button() {
-    use xkbcommon::xkb::keysyms::KEY_t;
+    use xkbcommon::xkb::keysyms::{KEY_Escape, KEY_t};
     let mut steps = vec![ScriptStep::Capture];
     steps.extend(click(middle_of("launcher_all_toggle")));
     steps.push(ScriptStep::Capture);
-    steps.extend(click(middle_of("power_logout")));
-    steps.extend([ScriptStep::Capture, key(KEY_t, Some("t"))]);
+    steps.extend(click(middle_of("launcher_power")));
+    steps.extend([
+        ScriptStep::Capture,
+        key(KEY_Escape, None),
+        ScriptStep::Capture,
+        key(KEY_t, Some("t")),
+    ]);
     let (_, log) = run_logged(pinned_model(), steps);
-    assert!(log.contains(&"Power(Logout)".to_string()), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|msg| msg.starts_with("ContextMenuOpened { target: Power")),
+        "{log:?}"
+    );
     assert_eq!(log.last().map(String::as_str), Some("LetterJump('t')"));
 }
 
 /// The box takes over at the end of the text, wherever its caret was left.
 #[test]
 fn typing_goes_on_at_the_end_of_the_search() {
-    use xkbcommon::xkb::keysyms::{KEY_Home, KEY_a, KEY_b, KEY_c};
+    use xkbcommon::xkb::keysyms::{KEY_Escape, KEY_Home, KEY_a, KEY_b, KEY_c};
     let mut steps = vec![ScriptStep::Capture];
     steps.extend(click(middle_of("launcher_search")));
     steps.extend([
@@ -1884,8 +1980,10 @@ fn typing_goes_on_at_the_end_of_the_search() {
         ScriptStep::Capture,
         key(KEY_Home, None),
     ]);
-    steps.extend(click(middle_of("power_logout")));
+    steps.extend(click(middle_of("launcher_power")));
     steps.extend([
+        ScriptStep::Capture,
+        key(KEY_Escape, None),
         ScriptStep::Capture,
         key(KEY_b, Some("b")),
         ScriptStep::Capture,
@@ -1898,4 +1996,42 @@ fn typing_goes_on_at_the_end_of_the_search() {
         Some(r#"SearchChanged("abc")"#),
         "{log:?}"
     );
+}
+
+/// Spec §3's flat palette, sampled from a rendered frame: the rail, the
+/// panel and a tile are their mockup colours, under either theme.
+// Mutation check: drop `background-image: none` or a tile's background and
+// the theme's button shows through.
+#[test]
+fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let model = || {
+            let mut model = pinned_model();
+            let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
+            model
+        };
+        let layout = probe(theme, model());
+        let frames = App::new(model(), launcher_view::update, launcher_view::view)
+            .with_sheet(style::sheet_for(theme))
+            .with_fonts(FontDatabase::new())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(
+                SURFACE_SIZE,
+                Rc::new(ManualClock::new()),
+                vec![ScriptStep::Capture],
+            )
+            .expect("the rest frame renders offscreen");
+        for (id, dx, dy, want) in [
+            ("launcher_rail", 4.0, 40.0, (0x12, 0x12, 0x16)),
+            ("launcher_column", 6.0, 6.0, (0x18, 0x18, 0x1d)),
+            // Clear of the tile's border, icon and name.
+            ("pinned_a0", 90.0, 40.0, (0x24, 0x24, 0x2c)),
+        ] {
+            let rect = border_box_of(&layout, id);
+            let px = frames
+                .pixel(0, (rect.x + dx) as u32, (rect.y + dy) as u32)
+                .expect("inside the frame");
+            assert_eq!((px.0, px.1, px.2), want, "{theme:?}: #{id} at {rect:?}");
+        }
+    }
 }

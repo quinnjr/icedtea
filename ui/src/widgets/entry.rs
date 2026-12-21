@@ -164,6 +164,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // Tab stop.
         node.add_class(FOCUSABLE_CLASS);
         let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         edit.visibility = props.bool(PropName::Visibility, true);
         edit.max_length = match props.int(PropName::MaxLength, 0) {
             0 => None,
@@ -211,6 +212,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         }
         match (name, value) {
             (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
             (PropName::Editable, Prop::Bool(on)) => self.editable = *on,
             (PropName::Visibility, Prop::Bool(on)) => {
                 self.edit.visibility = *on;
@@ -383,6 +387,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             style.color(),
         );
         // An in-flight composition paints at the caret, ahead of it.
+        self.edit
+            .paint_placeholder(canvas, &content, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
         // The caret.
         let caret = self.edit.layout.caret_rect(self.edit.cursor);

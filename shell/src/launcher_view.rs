@@ -24,8 +24,8 @@ use std::time::SystemTime;
 
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
-    LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, image_named, label,
-    scrolled_window, search_entry,
+    BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
+    image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, PopupEvent, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -46,9 +46,65 @@ use crate::launcher::{
     rank_results, resolve_taskbar_pins, run_power_command as core_run_power_command,
 };
 
-/// The launcher's surface size: a Win10-Start-shaped menu. Fixed so the
+/// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
 pub const LAUNCHER_SIZE: (u32, u32) = (640, 600);
+
+/// The room the panel's drop shadow gets, on its right and on the side away
+/// from the bar. Transparent, and outside [`input_region`].
+pub const SHADOW_INSET: u32 = 24;
+
+/// The layer surface: the panel plus its [`SHADOW_INSET`].
+pub const SURFACE_SIZE: (u32, u32) = (
+    LAUNCHER_SIZE.0 + SHADOW_INSET,
+    LAUNCHER_SIZE.1 + SHADOW_INSET,
+);
+
+/// Where the surface takes pointer input, `(x, y, width, height)` in
+/// surface pixels: the panel alone, so a click on the shadow reaches the
+/// window beneath it. The panel hugs the bar, so the inset is above it for
+/// a bottom bar and below it for a top one.
+#[must_use]
+pub fn input_region(bar_position: &str) -> (i32, i32, i32, i32) {
+    let inset = if bar_position == "top" {
+        0
+    } else {
+        SHADOW_INSET.cast_signed()
+    };
+    (
+        0,
+        inset,
+        LAUNCHER_SIZE.0.cast_signed(),
+        LAUNCHER_SIZE.1.cast_signed(),
+    )
+}
+
+/// Where the keyboard focus lands on open: the search box, not the rail's
+/// first button, though the rail comes first.
+pub const AUTOFOCUS_ID: &str = "launcher_search";
+
+/// The rail's width: one column of 48 px icon buttons.
+pub const RAIL_PX: i32 = 48;
+
+/// A rail or search glyph, in px.
+const RAIL_ICON_PX: i32 = 18;
+
+/// A tile's app icon, in px.
+const TILE_ICON_PX: i32 = 32;
+
+/// A list row's app icon, in px.
+const ROW_ICON_PX: i32 = 24;
+
+/// A tile's height, in px, border and padding included.
+pub const TILE_HEIGHT_PX: i32 = 96;
+
+/// A tile's border and padding, both sides, in px (`.launcher-tile` in
+/// `style.css`). A size request floors the content box, so a tile asks for
+/// its size less this.
+const TILE_CHROME_PX: i32 = 26;
+
+/// The gap between tiles, both ways, in px.
+const TILE_GAP_PX: i32 = 8;
 
 /// The context menu's surface width: a narrow column of action rows.
 pub const MENU_WIDTH: u32 = 200;
@@ -57,18 +113,19 @@ pub const MENU_WIDTH: u32 = 200;
 /// click on an empty part of the popup is a click on the menu, which then
 /// stays open.
 fn menu_height(rows: usize) -> u32 {
-    8 + 36 * u32::try_from(rows).unwrap_or(1)
+    // The menu's 4px padding and 1px border, both ends, round 36px rows.
+    10 + 36 * u32::try_from(rows).unwrap_or(1)
 }
 
-/// One tile grid unit in px: a size-`n` tile requests `n` units of width.
-/// 96px keeps a 1x1 tile finger-sized without overflowing the 640px menu.
-pub const TILE_PX: i32 = 96;
+/// One tile grid column in px: a size-`n` tile requests `n` columns of
+/// width plus the gaps between them. Four columns and three gaps (528 px)
+/// fit the content column (640 - the rail - padding, with room for the
+/// scrollbar).
+pub const TILE_PX: i32 = 126;
 
-/// Columns in a tile row: the tiles pane sits beside the pinned list at the
-/// 640px menu width and fits two [`TILE_PX`] columns (measured, ~226px of
-/// tiles column). A tile's group `size` is its column span, so a size-2 tile
-/// fills a row and two size-1 tiles share one (spec §4's row-major grid).
-pub const TILE_COLUMNS: u32 = 2;
+/// Columns in a tile row. A tile's group `size` is its column span, so a
+/// size-2 tile takes half a row (spec §4's row-major grid).
+pub const TILE_COLUMNS: u32 = 4;
 
 /// Ceiling for a tile group's span in [`TILE_PX`] units. `size` is
 /// config-controlled (hand-editable redb), so the width product must clamp
@@ -104,7 +161,7 @@ pub fn spec(bar_position: &str) -> SurfaceSpec {
             exclusive_zone: 0,
             keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         }),
-        size: LAUNCHER_SIZE,
+        size: SURFACE_SIZE,
         // A layer surface has no `namespace` field: `title` is the namespace.
         title: "icedtea-launcher".to_string(),
         app_id: "org.icedtea.Launcher".to_string(),
@@ -126,7 +183,7 @@ pub enum LauncherMsg {
     /// is a search all the same, and the box takes over from here.
     Typed(String),
     /// Arrow keys: Up/Down move within the filtered list, Left/Right jump
-    /// across panes (pinned / all-apps / tiles section starts).
+    /// across panes (pinned / tiles / all-apps section starts).
     MoveUp,
     MoveDown,
     MoveLeft,
@@ -263,6 +320,8 @@ pub enum MenuTarget {
     App { id: String },
     /// A tile; the id is the app id the tile renders.
     Tile { id: String },
+    /// The rail's Power button: the flyout of power actions.
+    Power,
 }
 
 /// The open right-click menu: what it targets and where it was opened.
@@ -351,6 +410,9 @@ pub struct LauncherModel {
     taskbar_pins: TaskbarPins,
     /// Whether the search box has the keyboard focus, and so takes text itself.
     search_focused: bool,
+    /// Whether the bar, and so the panel, is at the top of the output: the
+    /// shadow's room ([`SHADOW_INSET`]) is then below the panel, not above.
+    pub bar_top: bool,
     selected: Option<usize>,
     /// Which pane the selection is in: an app can have a row in several, and
     /// this is the one the arrows move from and the list scrolls to.
@@ -552,6 +614,7 @@ impl LauncherModel {
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
             search_focused: false,
+            bar_top: false,
             selected: None,
             selected_pane: Section::All,
             selections: 0,
@@ -781,9 +844,9 @@ impl LauncherModel {
         rank_results(results)
     }
 
-    /// The keyboard's one index space, in visual order: the pinned rail's
-    /// rows, then every All row, then the tiles pane's rows (group and member
-    /// order — the exact order [`tiles_pane`] renders). A result can render
+    /// The keyboard's one index space, in visual order: the pinned tiles,
+    /// then the tile groups' tiles (group and member order — the exact order
+    /// [`tiles_pane`] renders), then every All row. A result can render
     /// in several panes at once (a pinned tile appears three times), so one
     /// result index may own several visual rows; each row carries its pane
     /// and its result index.
@@ -808,7 +871,6 @@ impl LauncherModel {
                 })
                 .map(|(i, _)| (Section::Pinned, i)),
         );
-        rows.extend((0..results.len()).map(|i| (Section::All, i)));
         for group in self.tiles.groups() {
             for id in &group.ids {
                 if let Some(i) = results
@@ -819,6 +881,7 @@ impl LauncherModel {
                 }
             }
         }
+        rows.extend((0..results.len()).map(|i| (Section::All, i)));
         rows
     }
 
@@ -1334,9 +1397,9 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
 }
 
 /// Left/Right across panes (extracted from [`update`]): jump between the
-/// section starts of [`LauncherModel::visual_rows`] — pinned rail, then
-/// All-apps, then tiles — so the tiles pane is reachable even when every
-/// tile is also pinned. The selection stays a result index (what Up/Down,
+/// section starts of [`LauncherModel::visual_rows`] — pinned tiles, then
+/// the tile groups, then All-apps — so the tiles pane is reachable even when
+/// every tile is also pinned. The selection stays a result index (what Up/Down,
 /// launch and highlight all address) plus the pane it landed in; every
 /// occurrence of an app shares one id, so all of them light together.
 fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
@@ -1560,6 +1623,12 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
             bar_pinned: false,
             bar_label: None,
         }),
+        MenuTarget::Power => Some(MenuSnapshot {
+            target: target.clone(),
+            pin_label: "",
+            bar_pinned: false,
+            bar_label: None,
+        }),
     }
 }
 
@@ -1616,6 +1685,7 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
                     .on_click(LauncherMsg::UnpinFromStart(id.clone())),
             );
         }
+        MenuTarget::Power => rows.extend(power_rows()),
     }
     box_(Orientation::Vertical, rows)
         .id("launcher_menu")
@@ -1631,15 +1701,16 @@ fn menu_root_key(ev: &KeyEvent) -> Option<LauncherMsg> {
     matches!(ev.keysym, xkb::Keysym::Escape).then_some(LauncherMsg::ContextMenuDismissed)
 }
 
-/// The whole menu. `#launcher` is what `style.css`'s launcher rule names.
+/// The whole menu: a transparent `#launcher_surface` whose padding is the
+/// shadow's room ([`SHADOW_INSET`]), holding the `#launcher` panel. Every
+/// launcher rule in `style.css` is scoped under those two ids.
 ///
-/// Layout is the spec's Win10 Start shape: a top strip (search box + user
-/// chip), then the middle — the left icon rail (Files/Settings, then Power
-/// pinned at the bottom) beside the mode-dispatched content. The status line
-/// renders only while some failure owns one. The top hit carries
-/// `.suggested-action` (existing toolkit vocabulary — no new theme
-/// machinery); the keyboard selection carries `active`, the same class the
-/// bar uses for the same "this is the one" meaning.
+/// The panel is the rail beside one column: the search field, then the
+/// mode-dispatched content. The status line renders only while some failure
+/// owns one. The top hit carries `.suggested-action` (existing toolkit
+/// vocabulary — no new theme machinery); the keyboard selection carries
+/// `active`, the same class the bar uses for the same "this is the one"
+/// meaning.
 pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     let menu_open = m.menu.is_some();
     let text_key: fn(&str) -> Option<LauncherMsg> = match m.mode() {
@@ -1648,28 +1719,40 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         Mode::Pinned | Mode::Results => typed,
     };
     let selected = m.selected.is_some();
-    box_(Orientation::Vertical, [top_strip(m), body(m)])
+    let panel = box_(Orientation::Horizontal, [left_rail(m), column(m)])
         .id("launcher")
-        // The panel is its whole surface, whatever the mode has to show.
+        // The panel is its whole surface, less the shadow's room.
         .halign(Align::Fill)
         .vexpand(true)
+        // The panel holds every control, so it sees every key first.
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key))
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key));
+    let surface = box_(Orientation::Vertical, [panel])
+        .id("launcher_surface")
+        .halign(Align::Fill)
+        .vexpand(true);
+    if m.bar_top {
+        surface.class("bar-top")
+    } else {
+        surface
+    }
 }
 
-/// The search box across the width, with the user chip at its trailing edge.
-fn top_strip(m: &LauncherModel) -> View<LauncherMsg> {
-    box_(
-        Orientation::Horizontal,
-        [search_box(m).hexpand(true), user_chip()],
-    )
-    .id("launcher_top")
-    .halign(Align::Fill)
+/// The column beside the rail: search, then content, then any status.
+fn column(m: &LauncherModel) -> View<LauncherMsg> {
+    let mut column = vec![search_box(m), content(m).halign(Align::Fill).vexpand(true)];
+    if let Some(status) = &m.status {
+        column.push(label(status).wrap(true).id("launcher_status"));
+    }
+    box_(Orientation::Vertical, column)
+        .id("launcher_column")
+        .spacing(16)
+        .hexpand(true)
+        .valign(Align::Fill)
 }
 
-/// A display-only chip: the user's initial and login name (spec §1). The
-/// initial is a fixed-size circular badge (`#launcher_user_initial` +
-/// `.user-initial` in `shell/style.css`); there is no user menu in this pass.
+/// The user's avatar: their initial on a disc (spec §3). It opens Settings,
+/// where the account lives; its tooltip names the user.
 fn user_chip() -> View<LauncherMsg> {
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let initial = user
@@ -1677,50 +1760,52 @@ fn user_chip() -> View<LauncherMsg> {
         .next()
         .map(|c| c.to_ascii_uppercase())
         .unwrap_or('U');
-    box_(
-        Orientation::Horizontal,
-        [
-            label(&initial.to_string())
-                .id("launcher_user_initial")
-                .class("user-initial"),
-            label(&user),
-        ],
+    button_from(
+        badge(&initial.to_string())
+            .id("launcher_user_initial")
+            .class("user-initial"),
     )
     .id("launcher_user")
+    .class("rail")
+    .tooltip(&user)
+    .halign(Align::Fill)
+    .on_click(LauncherMsg::OpenSettings)
 }
 
-/// The middle: the left icon rail beside the content for the current mode.
-fn body(m: &LauncherModel) -> View<LauncherMsg> {
-    let mut column = vec![content(m).halign(Align::Fill).vexpand(true)];
-    if let Some(status) = &m.status {
-        // Beside the rail, not under it: there it would push the power
-        // buttons up, and the click confirming "Log out" would land on
-        // "Suspend".
-        column.push(label(status).wrap(true).id("launcher_status"));
-    }
-    let column = box_(Orientation::Vertical, column)
-        .id("launcher_column")
-        .hexpand(true)
-        .valign(Align::Fill);
-    box_(Orientation::Horizontal, [left_rail(m), column])
-        .id("launcher_body")
-        .halign(Align::Fill)
-        .vexpand(true)
-}
-
-/// The IME-capable search box (M6.1 Spec 2, the same `SearchEntry` the
-/// clipboard popover uses): per-keystroke `on_change` filtering — IME
-/// commits land as buffer writes — plus the debounced `on_search`, both
-/// folding [`LauncherMsg::SearchChanged`]; Enter launches the top hit.
+/// The search field: `edit-find-symbolic` leading the IME-capable search
+/// box (M6.1 Spec 2, the same `SearchEntry` the clipboard popover uses):
+/// per-keystroke `on_change` filtering — IME commits land as buffer writes
+/// — plus the debounced `on_search`, both folding
+/// [`LauncherMsg::SearchChanged`]; Enter launches the top hit. The field
+/// carries `.focused` while the box has the focus, for its accent
+/// underline.
 fn search_box(m: &LauncherModel) -> View<LauncherMsg> {
-    search_entry(&m.query)
-        .id("launcher_search")
-        .placeholder("Search applications")
-        .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
-        .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
-        .on_activate(LauncherMsg::SearchActivated)
-        .on_focus_in(LauncherMsg::SearchFocused(true))
-        .on_focus_out(LauncherMsg::SearchFocused(false))
+    let field = box_(
+        Orientation::Horizontal,
+        [
+            image_named("edit-find-symbolic")
+                .pixel_size(16)
+                .id("launcher_search_icon"),
+            search_entry(&m.query)
+                .id(AUTOFOCUS_ID)
+                .placeholder("Search applications")
+                .hexpand(true)
+                .valign(Align::Center)
+                .on_change(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
+                .on_search(|text: &str| LauncherMsg::SearchChanged(text.to_owned()))
+                .on_activate(LauncherMsg::SearchActivated)
+                .on_focus_in(LauncherMsg::SearchFocused(true))
+                .on_focus_out(LauncherMsg::SearchFocused(false)),
+        ],
+    )
+    .id("launcher_top")
+    .spacing(10)
+    .halign(Align::Fill);
+    if m.search_focused {
+        field.class("focused")
+    } else {
+        field
+    }
 }
 
 /// The mode-selected middle content.
@@ -1737,8 +1822,10 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
 }
 
 /// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
-/// empty-query sections (only when the query is empty and recency exists),
-/// then the old two-column body (pinned rail + tiles), re-housed.
+/// pinned apps and the tile groups as tile grids (`#launcher_content`), then
+/// the empty-query sections (only when the query is empty and recency
+/// exists), then the All list. In `Results` the same shape holds the
+/// matches.
 fn pinned_content(
     m: &LauncherModel,
     results: &[SearchResult],
@@ -1752,7 +1839,12 @@ fn pinned_content(
     } else {
         "Pinned"
     };
-    let mut header: Vec<View<LauncherMsg>> = vec![label(title).id("launcher_content_title")];
+    let mut header: Vec<View<LauncherMsg>> = vec![
+        label(title)
+            .id("launcher_content_title")
+            .valign(Align::Center),
+        header_spacer(),
+    ];
     // Spec §2: the `All apps ›` toggle is offered in `Pinned` only, never in
     // the search `Results` view.
     if m.mode() == Mode::Pinned {
@@ -1762,11 +1854,26 @@ fn pinned_content(
                 .on_click(LauncherMsg::AllAppsToggled),
         );
     }
-    let header = box_(Orientation::Horizontal, header).id("launcher_pinned_header");
-    let mut rows: Vec<View<LauncherMsg>> = Vec::new();
+    let header = box_(Orientation::Horizontal, header)
+        .id("launcher_pinned_header")
+        .halign(Align::Fill);
+    let mut rows: Vec<View<LauncherMsg>> = vec![
+        box_(
+            Orientation::Vertical,
+            [pinned_tiles(m, results, top), tiles_pane(m, results, &ids)],
+        )
+        .id("launcher_content")
+        .halign(Align::Fill)
+        .spacing(TILE_GAP_PX),
+    ];
     if m.query.trim().is_empty() {
         for section in m.sections() {
-            rows.push(label(section.title).id(&format!("launcher_section_{}", section.title)));
+            rows.push(
+                label(section.title)
+                    .id(&format!("launcher_section_{}", section.title))
+                    .class("section-title")
+                    .halign(Align::Start),
+            );
             // A per-section id prefix: the same app can list in both sections,
             // so a shared `"section"` prefix would still emit a duplicate id.
             let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
@@ -1779,19 +1886,16 @@ fn pinned_content(
             );
         }
     }
-    rows.push(
-        box_(
-            Orientation::Horizontal,
-            [
-                left_rail_list(m, results, top),
-                tiles_pane(m, results, &ids),
-            ],
-        )
-        .id("launcher_content"),
-    );
+    let all_rows: Vec<View<LauncherMsg>> = results
+        .iter()
+        .map(|result| result_row(m, result, RowKind::All, results, top))
+        .collect();
+    rows.push(box_(Orientation::Vertical, all_rows).id("launcher_all"));
     // Every app is listed here too (and every match, in `Results`), so this
     // scrolls for the same reason the A–Z list does.
-    let list = box_(Orientation::Vertical, rows).id("launcher_pinned_list");
+    let list = box_(Orientation::Vertical, rows)
+        .id("launcher_pinned_list")
+        .spacing(12);
     content_column(
         header,
         scrolling(
@@ -1802,6 +1906,11 @@ fn pinned_content(
         ),
     )
     .id("launcher_pinned")
+}
+
+/// A flexible gap that pushes a row's other children to its edges.
+fn header_spacer() -> View<LauncherMsg> {
+    box_(Orientation::Horizontal, [] as [View<LauncherMsg>; 0]).hexpand(true)
 }
 
 /// A content view: its header, fixed, over the list that scrolls under it.
@@ -1823,7 +1932,7 @@ fn selected_node_id(m: &LauncherModel, results: &[SearchResult]) -> Option<Strin
 }
 
 /// The node id of `id`'s row in the All pane, for every kind of result: apps
-/// by [`row_button`]'s `app_` prefix, the rest as [`result_button`] hashes
+/// by [`entry_button`]'s `app_` prefix, the rest as [`result_button`] hashes
 /// them.
 fn result_node_id(kind: ProviderKind, id: &str) -> String {
     match kind {
@@ -1870,14 +1979,23 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     let selected = m.selected.and_then(|index| results.get(index));
     let header = box_(
         Orientation::Horizontal,
-        [button("\u{2039} Back")
-            .id("launcher_back")
-            .on_click(LauncherMsg::BackToPinned)],
+        [
+            button("\u{2039} Back")
+                .id("launcher_back")
+                .on_click(LauncherMsg::BackToPinned),
+            header_spacer(),
+        ],
     )
-    .id("launcher_allapps_header");
+    .id("launcher_allapps_header")
+    .halign(Align::Fill);
     let mut rows: Vec<View<LauncherMsg>> = Vec::new();
     rows.extend(m.alphabet().into_iter().flat_map(|(letter, ids)| {
-        let mut group = vec![label(&letter.to_string()).id(&format!("launcher_letter_{letter}"))];
+        let mut group = vec![
+            label(&letter.to_string())
+                .id(&format!("launcher_letter_{letter}"))
+                .class("section-title")
+                .halign(Align::Start),
+        ];
         group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
             let active = selected.is_some_and(|result| result.id == entry.id);
             app_row(entry, RowKind::Index, active, None)
@@ -1899,37 +2017,44 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     .id("launcher_allapps_view")
 }
 
-/// The left rail: Files and Settings at the top, Power pinned to the bottom
-/// so the power actions keep the panel's lower-left corner the way Win10's
-/// Start does.
+/// The left rail (spec §3): a 48 px column of icon buttons at its bottom —
+/// the user's avatar, Files, Settings, then Power — the way Win10's Start
+/// keeps them in the panel's lower-left corner.
 ///
-/// The [`rail_spacer`] is what pins Power: the toolkit's `Box` centres its
-/// children as a group (`justify_content: center`, `ui/src/layout.rs`), so
-/// without a flexible child the actions and power would sit stacked in the
-/// rail's vertical centre.
+/// The [`rail_spacer`] is what pushes them down: the toolkit's `Box`
+/// centres its children as a group (`justify_content: center`,
+/// `ui/src/layout.rs`), so without a flexible child the buttons would sit
+/// in the rail's vertical centre.
 fn left_rail(_m: &LauncherModel) -> View<LauncherMsg> {
     box_(
         Orientation::Vertical,
         [
+            rail_spacer(),
             box_(
                 Orientation::Vertical,
                 [
-                    rail_action("files", "Files", LauncherMsg::OpenHome),
-                    rail_action("settings", "Settings", LauncherMsg::OpenSettings),
+                    user_chip(),
+                    rail_action("files", "Files", "folder-symbolic", LauncherMsg::OpenHome),
+                    rail_action(
+                        "settings",
+                        "Settings",
+                        "preferences-system-symbolic",
+                        LauncherMsg::OpenSettings,
+                    ),
                 ],
             )
             .id("launcher_rail_actions")
             .halign(Align::Fill),
-            rail_spacer(),
             rail_power(),
         ],
     )
     .id("launcher_rail")
+    .width_request(RAIL_PX)
     .valign(Align::Fill)
 }
 
 /// A flexible gap that absorbs the rail's free vertical space, pushing the
-/// power row to the rail's bottom (`vexpand` is the plain-child growth prop,
+/// buttons to the rail's bottom (`vexpand` is the plain-child growth prop,
 /// `ui/src/widgets/mod.rs`).
 fn rail_spacer() -> View<LauncherMsg> {
     box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0])
@@ -1937,47 +2062,60 @@ fn rail_spacer() -> View<LauncherMsg> {
         .vexpand(true)
 }
 
-/// One rail entry: an icon-led button folding `msg` on click (spec §1: Files
-/// opens `$HOME`, Settings opens the settings app).
-fn rail_action(id: &str, name: &str, msg: LauncherMsg) -> View<LauncherMsg> {
-    button(name)
+/// One rail entry: an icon-only button folding `msg` on click (spec §1:
+/// Files opens `$HOME`, Settings opens the settings app). Its tooltip is
+/// its name, for the eye and for the accessibility tree alike.
+fn rail_action(id: &str, name: &str, icon: &str, msg: LauncherMsg) -> View<LauncherMsg> {
+    button_from(image_named(icon).pixel_size(RAIL_ICON_PX))
         .id(&format!("launcher_rail_{id}"))
         .class("rail")
+        .tooltip(name)
         .halign(Align::Fill)
         .on_click(msg)
 }
 
-/// Pinned rail over the scrollable All-results list.
-fn left_rail_list(
+/// The pinned apps as a tile grid (spec §3), in result order.
+fn pinned_tiles(
     m: &LauncherModel,
     results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let pinned_rows: Vec<View<LauncherMsg>> = results
+    let tiles: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
-        .map(|result| result_row(m, result, RowKind::Pinned, results, top))
+        .filter_map(|result| {
+            let entry = m.index.find(&result.id)?;
+            let mut tile = entry_button(
+                "pinned",
+                stable_key(&format!("pinned:{}", entry.id)),
+                entry,
+                tile_content("pinned", entry, 1),
+                MenuTarget::App {
+                    id: entry.id.clone(),
+                },
+            )
+            .class("launcher-tile")
+            .width_request(TILE_PX - TILE_CHROME_PX)
+            .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX);
+            if top == Some(entry.id.as_str()) {
+                tile = tile.class("suggested-action");
+            }
+            if m.selected_for(ProviderKind::App, &entry.id, results) {
+                tile = tile.class("active");
+            }
+            Some(tile)
+        })
         .collect();
-    let all_rows: Vec<View<LauncherMsg>> = results
-        .iter()
-        .map(|result| result_row(m, result, RowKind::All, results, top))
-        .collect();
-    // The letter jump moved into the A–Z list (`all_apps`); the pinned view's
-    // All list is filtered through the search box instead.
-    let all = box_(Orientation::Vertical, all_rows).id("launcher_all");
-    box_(
-        Orientation::Vertical,
-        [
-            box_(Orientation::Vertical, pinned_rows).id("launcher_pinned_rows"),
-            all,
-        ],
+    pack_tiles(
+        "launcher_pinned_rows".to_string(),
+        |i| format!("launcher_pinned_row_{i}"),
+        1,
+        tiles,
     )
-    .id("launcher_left")
-    .valign(Align::Start)
 }
 
 /// The tiles pane: one group container per tile group, holding the member
-/// rows that match the filter. Spec §4's grouped, row-major grid: each
+/// tiles that match the filter. Spec §4's grouped, row-major grid: each
 /// tile's width follows its group's `size` in [`TILE_PX`] columns and
 /// [`tile_grid`] packs the members into rows of [`TILE_COLUMNS`].
 /// Tiles are drag sources and drop targets, so a drop reorders them.
@@ -2011,19 +2149,23 @@ fn tiles_pane(
                 box_(
                     Orientation::Vertical,
                     [
-                        label(&row_text(&group.name, NARROW_ROW_CHARS))
-                            .id(&format!("tile_group_header_{}", group.name)),
+                        label(&row_text(&group.name, WIDE_ROW_CHARS))
+                            .id(&format!("tile_group_header_{}", group.name))
+                            .class("section-title")
+                            .halign(Align::Start),
                         tile_grid(&group.name, group.size, members),
                     ],
                 )
+                .spacing(6)
+                .halign(Align::Start)
                 .id(&format!("tile_group_{}", group.name)),
             )
         })
         .collect();
-    // At the top, beside the first rows: centred against a list several pages
-    // long, the tiles would open off-screen.
     box_(Orientation::Vertical, groups)
         .id("launcher_tiles")
+        .spacing(12)
+        .halign(Align::Fill)
         .valign(Align::Start)
 }
 
@@ -2034,6 +2176,22 @@ fn tiles_pane(
 /// every member here shares the same span; a config-controlled span is
 /// clamped to at least one unit.
 fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
+    pack_tiles(
+        format!("tile_grid_{name}"),
+        |i| format!("tile_row_{name}_{i}"),
+        size,
+        members,
+    )
+}
+
+/// [`tile_grid`]'s packing under any ids: `grid_id` for the grid and
+/// `row_id(i)` for its `i`th row. Rows and tiles are [`TILE_GAP_PX`] apart.
+fn pack_tiles(
+    grid_id: String,
+    row_id: impl Fn(usize) -> String,
+    size: u32,
+    members: Vec<View<LauncherMsg>>,
+) -> View<LauncherMsg> {
     let span = size.clamp(1, MAX_TILE_SPAN);
     let mut rows: Vec<Vec<View<LauncherMsg>>> = Vec::new();
     let mut row: Vec<View<LauncherMsg>> = Vec::new();
@@ -2052,15 +2210,22 @@ fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<Lau
     let rows: Vec<View<LauncherMsg>> = rows
         .into_iter()
         .enumerate()
-        .map(|(i, row)| box_(Orientation::Horizontal, row).id(&format!("tile_row_{name}_{i}")))
+        .map(|(i, row)| {
+            box_(Orientation::Horizontal, row)
+                .id(&row_id(i))
+                .spacing(TILE_GAP_PX)
+                .halign(Align::Start)
+        })
         .collect();
-    box_(Orientation::Vertical, rows).id(&format!("tile_grid_{name}"))
+    box_(Orientation::Vertical, rows)
+        .id(&grid_id)
+        .spacing(TILE_GAP_PX)
+        .halign(Align::Fill)
 }
 
 /// Where a row renders: the id prefix keeps probe ids unique across panes.
 #[derive(Clone)]
 enum RowKind {
-    Pinned,
     All,
     /// A row of the A–Z list: an `All` row with the whole column to itself.
     Index,
@@ -2075,20 +2240,21 @@ impl RowKind {
     /// How much of an app's name the row shows; see [`row_text`].
     fn max_chars(&self) -> usize {
         match self {
-            RowKind::Pinned | RowKind::All => NARROW_ROW_CHARS,
-            RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
+            RowKind::All | RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
         }
     }
 }
 
-/// Characters of a name a row beside the tiles shows.
-const NARROW_ROW_CHARS: usize = 26;
-
 /// Characters of a name a row with the content column to itself shows.
 const WIDE_ROW_CHARS: usize = 48;
 
+/// Characters of a settings or file result's title, and of the subtitle
+/// beside it.
+const RESULT_TITLE_CHARS: usize = 32;
+const RESULT_SUBTITLE_CHARS: usize = 28;
+
 /// Characters of a name each unit of a tile's width shows.
-const TILE_UNIT_CHARS: usize = 7;
+const TILE_UNIT_CHARS: usize = 12;
 
 /// `text` cut to `max` characters, with an ellipsis where it was longer. A
 /// full-width character counts as the two it is as wide as.
@@ -2113,8 +2279,9 @@ fn row_text(text: &str, max: usize) -> String {
     out
 }
 
-/// The icon for one entry: a themed `image` for a non-empty `Icon` name,
-/// else a single-letter text glyph so a missing icon is never an empty box.
+/// The icon for one entry at `px`: a themed `image` for a non-empty `Icon`
+/// name, else a single-letter text glyph so a missing icon is never an empty
+/// box.
 ///
 /// `.desktop` files carry either a theme name or an absolute path; this
 /// pass renders the theme-name case (`image_named`) and falls back to the
@@ -2125,11 +2292,11 @@ fn row_text(text: &str, max: usize) -> String {
 /// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
 /// `section_…`): the same app renders in several panes at once, so the icon
 /// node must carry the row's prefix or the empty-query view repeats ids.
-fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
+fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<LauncherMsg> {
     match entry.icon.as_deref() {
-        Some(name) if !name.is_empty() && !name.contains('/') => {
-            image_named(name).id(&format!("{prefix}_{}_image", entry.id))
-        }
+        Some(name) if !name.is_empty() && !name.contains('/') => image_named(name)
+            .pixel_size(px)
+            .id(&format!("{prefix}_{}_image", entry.id)),
         _ => {
             let glyph = entry
                 .name
@@ -2137,32 +2304,75 @@ fn entry_icon(prefix: &str, entry: &DesktopEntry) -> View<LauncherMsg> {
                 .next()
                 .map(|c| c.to_ascii_uppercase())
                 .unwrap_or('?');
-            label(&glyph.to_string()).id(&format!("{prefix}_{}_glyph", entry.id))
+            badge(&glyph.to_string())
+                .id(&format!("{prefix}_{}_glyph", entry.id))
+                .class("app-glyph")
+                .width_request(px)
+                .height_request(px)
         }
     }
 }
 
-/// One row button: click launches, right-click opens the row/tile context
+/// One letter centred in a box, for whoever sizes and colours it.
+fn badge(letter: &str) -> View<LauncherMsg> {
+    box_(
+        Orientation::Horizontal,
+        [label(letter).valign(Align::Center)],
+    )
+    .valign(Align::Center)
+}
+
+/// A list row's content: the 24 px icon, then the name.
+fn row_content(prefix: &str, entry: &DesktopEntry, max_chars: usize) -> View<LauncherMsg> {
+    row_box(vec![
+        entry_icon(prefix, entry, ROW_ICON_PX),
+        label(&row_text(&entry.name, max_chars)).valign(Align::Center),
+    ])
+}
+
+/// A list row's children, 12 px apart from its left edge.
+fn row_box(mut children: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
+    // The filler keeps the rest left: a `Box` centres its children.
+    children.push(header_spacer());
+    box_(Orientation::Horizontal, children)
+        .spacing(12)
+        .halign(Align::Fill)
+        .hexpand(true)
+}
+
+/// A tile's content (spec §3): the 32 px icon top-left, the name
+/// bottom-left, `span` columns wide.
+fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> View<LauncherMsg> {
+    let chars = (span.max(1) as usize * TILE_UNIT_CHARS).min(WIDE_ROW_CHARS);
+    box_(
+        Orientation::Vertical,
+        [
+            entry_icon(prefix, entry, TILE_ICON_PX).halign(Align::Start),
+            box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0]).vexpand(true),
+            label(&row_text(&entry.name, chars)).halign(Align::Start),
+        ],
+    )
+    .halign(Align::Fill)
+    .hexpand(true)
+    .valign(Align::Fill)
+    .vexpand(true)
+}
+
+/// One entry button: click launches, right-click opens the row/tile context
 /// menu at the release point (`target` distinguishes an app row from a
 /// tile), any other button is inert. Exactly one handler
 /// (`on_pointer_up_with_button`) so a left release can never double-fire
-/// through a second `on_click` (M5-D5 §5). `width` is `Some` for tiles
-/// (group-size units), `None` for plain app rows.
+/// through a second `on_click` (M5-D5 §5).
 ///
-/// The content is the icon first, the name second (both view children of
-/// the button, not the `Label` prop, so the icon can lead the row).
-///
-/// Because neither `Label` nor `Icon` is a prop, `ButtonC` sets neither
-/// `.text-button` nor `.image-button`; the `.launcher-entry` class is what
-/// the launcher sheet targets to restore the Adwaita text-button inset and
-/// the icon/label gap (see `shell/style.css`). Without it every row and tile
-/// loses its horizontal padding and the icon abuts the name.
-fn row_button(
+/// `content` is the row's or tile's body, a view child of the button (not
+/// the `Label` prop, so the icon can lead), so `ButtonC` sets neither
+/// `.text-button` nor `.image-button`: the `.launcher-entry` class is what
+/// the launcher sheet styles instead.
+fn entry_button(
     prefix: &str,
     key: u64,
     entry: &DesktopEntry,
-    max_chars: usize,
-    width: Option<i32>,
+    content: View<LauncherMsg>,
     target: MenuTarget,
 ) -> View<LauncherMsg> {
     let id = entry.id.as_str();
@@ -2171,8 +2381,7 @@ fn row_button(
         id: entry.id.clone(),
     };
     let node = format!("{prefix}_{id}");
-    let mut row = button_from(entry_icon(prefix, entry))
-        .child(label(&row_text(&entry.name, max_chars)))
+    button_from(content)
         .class("launcher-entry")
         .key(key)
         .id(&node)
@@ -2189,14 +2398,10 @@ fn row_button(
             } else {
                 LauncherMsg::Ignore
             }
-        });
-    if let Some(width) = width {
-        row = row.width_request(width);
-    }
-    row
+        })
 }
 
-/// One app row: a [`row_button`] with the pane's id prefix, plus the
+/// One app row: an [`entry_button`] with the pane's id prefix, plus the
 /// top-hit and keyboard-selection classes.
 fn app_row(
     entry: &DesktopEntry,
@@ -2205,17 +2410,15 @@ fn app_row(
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let prefix = match &kind {
-        RowKind::Pinned => "pinned",
         RowKind::All | RowKind::Index => "app",
         RowKind::Section(prefix) => prefix.as_str(),
     };
-    let mut row = row_button(
+    let mut row = entry_button(
         prefix,
         // Both derived sections share one parent and may list the same app.
         stable_key(&format!("{prefix}:{}", entry.id)),
         entry,
-        kind.max_chars(),
-        None,
+        row_content(prefix, entry, kind.max_chars()),
         MenuTarget::App {
             id: entry.id.clone(),
         },
@@ -2249,22 +2452,39 @@ fn result_row(
     }
 }
 
-/// One non-app result row: a plain button that activates its result. The
-/// node id is hashed (a file id is a path) and prefixed per provider so the
-/// `app_`/`pinned_` probes never collide with it.
+/// One non-app result row: a button that activates its result, dressed as an
+/// app row (24 px icon, then the title) with its subtitle — a file's
+/// directory — after it in secondary text. The node id is hashed (a file id
+/// is a path) and prefixed per provider so the `app_`/`pinned_` probes never
+/// collide with it.
 fn result_button(
     prefix: &str,
     result: &SearchResult,
     selected: bool,
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let id = result.id.clone();
-    let mut row = button(&row_text(&result.title, NARROW_ROW_CHARS))
+    let icon = match result.kind {
+        ProviderKind::Settings => "preferences-system-symbolic",
+        ProviderKind::App | ProviderKind::File => "text-x-generic-symbolic",
+    };
+    let mut content = vec![
+        image_named(icon).pixel_size(ROW_ICON_PX),
+        label(&row_text(&result.title, RESULT_TITLE_CHARS)).valign(Align::Center),
+    ];
+    if let Some(subtitle) = &result.subtitle {
+        content.push(
+            label(&row_text(subtitle, RESULT_SUBTITLE_CHARS))
+                .class("secondary")
+                .valign(Align::Center),
+        );
+    }
+    let mut row = button_from(row_box(content))
+        .class("launcher-entry")
         .key(stable_key(&format!("{prefix}:{}", result.id)))
         .id(&result_node_id(result.kind, &result.id))
         .on_click(LauncherMsg::ActivateResult {
             kind: result.kind,
-            id,
+            id: result.id.clone(),
         });
     if top == Some(result.id.as_str()) {
         row = row.class("suggested-action");
@@ -2275,11 +2495,10 @@ fn result_button(
     row
 }
 
-/// One tile: an app row ([`row_button`]) carrying the group-size width, the
-/// app id as its drag payload, a `text/plain` drop target, and the
+/// One tile: an [`entry_button`] carrying the group-size width, the app id
+/// as its drag payload, a `text/plain` drop target, and the
 /// keyboard-selection class so a pane jump into the tiles pane lights the
-/// tile, not just its All twin. `ButtonC` carries DnD, so the tile keeps the
-/// theme's button chrome and needs no bespoke `.tile` rule.
+/// tile, not just its All twin.
 ///
 /// Left-click launches and right-click opens the tile's context menu through
 /// the same handlers an app row uses (with a `Tile` target); a drag's
@@ -2290,23 +2509,26 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     // redb), so a 0 span must still paint one unit and a huge span must
     // clamp, never wrap (debug) or truncate the surface (release). The
     // product below cannot overflow `i32` (see [`MAX_TILE_SPAN`]).
+    let span = size.clamp(1, MAX_TILE_SPAN);
     #[allow(
         clippy::cast_possible_wrap,
         reason = "the span is capped at MAX_TILE_SPAN units, far below i32::MAX / TILE_PX"
     )]
-    let width = size.clamp(1, MAX_TILE_SPAN) as i32 * TILE_PX;
+    let width = span as i32 * TILE_PX + (span as i32 - 1) * TILE_GAP_PX - TILE_CHROME_PX;
     let source = entry.id.clone();
     let target = entry.id.clone();
-    let mut row = row_button(
+    let mut row = entry_button(
         "tile",
         stable_key(&format!("tile:{}", entry.id)),
         entry,
-        (size.max(1) as usize * TILE_UNIT_CHARS).min(NARROW_ROW_CHARS),
-        Some(width),
+        tile_content("tile", entry, span),
         MenuTarget::Tile {
             id: entry.id.clone(),
         },
     )
+    .class("launcher-tile")
+    .width_request(width)
+    .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX)
     .drag_source(&source)
     .drop_accept("text/plain")
     .on_drop(move |payload: &str| LauncherMsg::ReorderTile {
@@ -2319,32 +2541,79 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     row
 }
 
-/// The rail's bottom block: lock / log out / suspend / restart / shut down,
-/// stacked so the rail stays a narrow column (spec §1) and the content keeps
-/// the panel's width.
-/// View-only: each button folds `LauncherMsg::Power`, which [`update`]
-/// routes through [`power_argv`] (the `icedtea-session` CLI via `power_run`,
-/// logout via the compositor quit path with a confirm press); every failure
-/// surfaces as `status`, never silently.
+/// The rail's Power button: it opens the power flyout ([`power_rows`]) the
+/// way a right-click opens a row's menu, anchored at the button's top-right
+/// corner.
 fn rail_power() -> View<LauncherMsg> {
-    let action = |name: &str, id: &str, action: PowerAction| {
-        button(name)
-            .id(id)
-            .halign(Align::Fill)
-            .on_click(LauncherMsg::Power(action))
-    };
-    box_(
-        Orientation::Vertical,
-        [
-            action("Lock", "power_lock", PowerAction::Lock),
-            action("Log out", "power_logout", PowerAction::Logout),
-            action("Suspend", "power_suspend", PowerAction::Suspend),
-            action("Restart", "power_reboot", PowerAction::Reboot),
-            action("Shut down", "power_off", PowerAction::PowerOff),
-        ],
-    )
-    .halign(Align::Fill)
-    .id("launcher_power")
+    button_from(image_named("system-shutdown-symbolic").pixel_size(RAIL_ICON_PX))
+        .id("launcher_power")
+        .class("rail")
+        .tooltip("Power")
+        .halign(Align::Fill)
+        .on_click(LauncherMsg::ContextMenuOpened {
+            target: MenuTarget::Power,
+            at: (f64::from(RAIL_PX), 0.0),
+            node: "launcher_power".to_string(),
+        })
+}
+
+/// The power flyout's rows: lock / log out / suspend / restart / shut down,
+/// each an icon and a name. View-only: each folds `LauncherMsg::Power`,
+/// which [`update`] routes through [`power_argv`] (the `icedtea-session`
+/// CLI via `power_run`, logout via the compositor quit path with a confirm
+/// press); every failure surfaces as `status`, never silently.
+fn power_rows() -> Vec<View<LauncherMsg>> {
+    [
+        (
+            "Lock",
+            "power_lock",
+            "system-lock-screen-symbolic",
+            PowerAction::Lock,
+        ),
+        (
+            "Log out",
+            "power_logout",
+            "system-log-out-symbolic",
+            PowerAction::Logout,
+        ),
+        (
+            "Suspend",
+            "power_suspend",
+            "weather-clear-night-symbolic",
+            PowerAction::Suspend,
+        ),
+        (
+            "Restart",
+            "power_reboot",
+            "system-reboot-symbolic",
+            PowerAction::Reboot,
+        ),
+        (
+            "Shut down",
+            "power_off",
+            "system-shutdown-symbolic",
+            PowerAction::PowerOff,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, id, icon, action)| {
+        button_from(
+            box_(
+                Orientation::Horizontal,
+                [
+                    image_named(icon).pixel_size(16),
+                    label(name).valign(Align::Center),
+                    header_spacer(),
+                ],
+            )
+            .spacing(12)
+            .hexpand(true),
+        )
+        .id(id)
+        .halign(Align::Fill)
+        .on_click(LauncherMsg::Power(action))
+    })
+    .collect()
 }
 
 /// The root key map: typing filters, arrows move within and across panes,
@@ -2357,7 +2626,7 @@ fn rail_power() -> View<LauncherMsg> {
 ///
 /// Precondition: some node must hold the keyboard focus — with an empty
 /// focus ring `App` drops keys before any view sees them. `run_surface` opts
-/// in to [`App::with_autofocus_first`](icedtea_ui::view::App), which focuses
+/// in to [`App::with_autofocus_id`](icedtea_ui::view::App), which focuses
 /// the search box on open.
 ///
 /// `menu_open` is captured at view time: an open context menu owns Escape
@@ -2635,6 +2904,7 @@ fn run_surface(
         }
     };
     let mut model = LauncherModel::new(wm);
+    model.bar_top = bar_position == "top";
     // The launcher's pins/tiles/recency live in the registry; an unreachable
     // daemon degrades to the defaults and no write-back, never a panic.
     // That includes a daemon that answers but cannot be read: writing the
@@ -2690,7 +2960,14 @@ fn run_surface(
         crate::style::sheet(),
         icedtea_ui::text::FontDatabase::new(),
     ) {
-        Ok(window) => window,
+        Ok(window) => {
+            // Only the panel takes input, and the shadow's room around it is
+            // see-through: the root's `.launcher-surface` drops the theme's
+            // window background (`style.css`).
+            window.set_input_region(Some(input_region(bar_position)));
+            window.root().add_class("launcher-surface");
+            window
+        }
         Err(err) => {
             tracing::error!(%err, "the launcher could not open its layer surface");
             let _ = done.send(());
@@ -2714,7 +2991,7 @@ fn run_surface(
     let frame_tx = inbox.sender();
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
-        .with_autofocus_first(true)
+        .with_autofocus_id(AUTOFOCUS_ID)
         .with_popups_dismissed_by_press(true)
         // The menu popup's lifecycle: `Opened` records the key Escape and a
         // menu action close, `Dismissed` folds the outside-click that already
@@ -2873,6 +3150,16 @@ mod tests {
         }
     }
 
+    /// The theme icon name an `image` view shows.
+    fn icon_name(v: &View<LauncherMsg>) -> Option<String> {
+        use icedtea_ui::css::value::image::IconRef;
+        use icedtea_ui::view::Prop;
+        match v.props.get(PropName::Icon) {
+            Some(Prop::Icon(IconRef::Theme { name })) => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
     /// Find the first descendant of `v` whose `id` prop is `id`.
     fn by_id<'a>(v: &'a View<LauncherMsg>, id: &str) -> Option<&'a View<LauncherMsg>> {
         if v.props.str(PropName::Id) == Some(id) {
@@ -2933,6 +3220,79 @@ mod tests {
         assert_eq!(LAUNCHER_SIZE, (640, 600));
     }
 
+    /// Spec §3: the surface is the panel plus the shadow's room, and only
+    /// the panel takes input. The room is above a panel over a bottom bar
+    /// and below one under a top bar.
+    // Mutation check: return the whole surface (or ignore the bar's side)
+    // and an assertion below fails.
+    #[test]
+    fn the_shadow_inset_is_outside_the_input_region() {
+        let inset = SHADOW_INSET.cast_signed();
+        let (w, h) = (SURFACE_SIZE.0.cast_signed(), SURFACE_SIZE.1.cast_signed());
+        assert_eq!(spec("bottom").size, SURFACE_SIZE);
+        for (position, panel_y) in [("bottom", inset), ("top", 0)] {
+            let (x, y, width, height) = input_region(position);
+            assert_eq!((x, y), (0, panel_y), "{position}: the panel's corner");
+            assert_eq!(
+                (width, height),
+                (LAUNCHER_SIZE.0.cast_signed(), LAUNCHER_SIZE.1.cast_signed()),
+                "{position}: the panel's size"
+            );
+            assert!(x + width <= w - inset, "{position}: the right inset is out");
+            assert!(y + height <= h, "{position}: inside the surface");
+            assert_eq!(
+                h - height,
+                inset,
+                "{position}: one inset's height is not input"
+            );
+        }
+    }
+
+    /// Spec §3: pinned apps are tiles in a four-column grid, each with its
+    /// 32 px app icon; list rows carry 24 px icons.
+    // Mutation check: pack the pinned tiles into rows of 2 (or size their
+    // icons at the row size) and an assertion fails.
+    #[test]
+    fn pinned_apps_are_tiles_in_a_four_column_grid_with_32_px_icons() {
+        let wm = Rc::new(MockWm::ok());
+        let mut m = LauncherModel::new(wm);
+        let mut entries = Vec::new();
+        for n in 0..6 {
+            let mut app = entry(&format!("app{n}"), &format!("App {n}"));
+            app.icon = Some("utilities-terminal".to_string());
+            entries.push(app);
+        }
+        m.index = DesktopIndex::from_entries(entries);
+        for n in 0..6 {
+            m.pins.pin(&format!("app{n}"));
+        }
+        let v = view(&m);
+        let grid = by_id(&v, "launcher_pinned_rows").expect("the pinned grid");
+        let per_row: Vec<usize> = grid.children.iter().map(|row| row.children.len()).collect();
+        assert_eq!(per_row, [4, 2], "four columns, then the rest");
+        let tile = by_id(&v, "pinned_app0").expect("a pinned tile");
+        assert!(classes(&v, "pinned_app0").contains(&"launcher-tile".to_string()));
+        assert_eq!(
+            tile.props.int(PropName::WidthRequest, 0),
+            i64::from(TILE_PX - TILE_CHROME_PX)
+        );
+        assert_eq!(
+            tile.props.int(PropName::HeightRequest, 0),
+            i64::from(TILE_HEIGHT_PX - TILE_CHROME_PX)
+        );
+        let icon = by_id(&v, "pinned_app0_image").expect("the tile's icon");
+        assert_eq!(icon_name(icon), Some("utilities-terminal".to_string()));
+        assert_eq!(
+            icon.props.int(PropName::IconSize, 0),
+            i64::from(TILE_ICON_PX)
+        );
+        let row_icon = by_id(&v, "app_app0_image").expect("the list row's icon");
+        assert_eq!(
+            row_icon.props.int(PropName::IconSize, 0),
+            i64::from(ROW_ICON_PX)
+        );
+    }
+
     #[test]
     fn the_view_is_three_regions_with_a_rail_and_power_at_its_bottom() {
         let wm = Rc::new(MockWm::ok());
@@ -2940,25 +3300,26 @@ mod tests {
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
         let v = view(&m);
         for id in [
+            "launcher_surface",
             "launcher",
             "launcher_top",
-            "launcher_body",
+            "launcher_column",
             "launcher_rail",
             "launcher_content",
         ] {
             assert!(has_id(&v, id), "the view must carry #{id}");
         }
         assert!(has_id(&v, "launcher_power"), "power lives in the rail");
+        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
         assert!(
-            has_id(&v, "launcher_user"),
-            "the user chip is in the top strip"
+            by_id(rail, "launcher_user").is_some(),
+            "the avatar is in the rail"
         );
         // `has_id` walks the whole tree, so it would pass with Power as a
         // sibling of the rail. Scope to the rail: Power must be a descendant
         // of `#launcher_rail` and come *after* `#launcher_rail_actions` in
         // the rail's children order (the rail is a column; that order is
         // what pins Power under the actions).
-        let rail = by_id(&v, "launcher_rail").expect("#launcher_rail");
         assert!(
             by_id(rail, "launcher_power").is_some(),
             "power must be a descendant of #launcher_rail, not a sibling"
@@ -3041,15 +3402,16 @@ mod tests {
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
         );
         assert_eq!(layer.exclusive_zone, 0);
-        assert_eq!(spec.size, LAUNCHER_SIZE);
+        assert_eq!(spec.size, SURFACE_SIZE);
     }
 
     #[test]
     fn a_fresh_launcher_renders_search_pinned_all_tiles_and_power() {
         let (m, _) = seeded();
         let v = view(&m);
-        assert_eq!(v.props.str(PropName::Id), Some("launcher"));
+        assert_eq!(v.props.str(PropName::Id), Some("launcher_surface"));
         for id in [
+            "launcher",
             "launcher_search",
             "launcher_pinned",
             "launcher_all",
@@ -3151,37 +3513,37 @@ mod tests {
 
     #[test]
     fn left_and_right_jump_across_panes() {
-        // Visual order mirrors the layout: the pinned rail's rows, then
-        // every All-apps row, then the tiles pane's rows. firefox is pinned
-        // AND tiled, so it owns a row in each pane: the visual rows are
-        // [(Pinned,0), (All,0..3), (Tiled,0)] with section starts {0, 1, 5}.
+        // Visual order mirrors the column: the pinned tiles, then the tile
+        // groups, then every All-apps row. firefox is pinned AND tiled, so
+        // it owns a row in each pane: the visual rows are
+        // [(Pinned,0), (Tiled,0), (All,0..3)] with section starts {0, 1, 2}.
         let (mut m, _) = seeded();
         let _ = update(&mut m, LauncherMsg::MoveDown);
         let _ = update(&mut m, LauncherMsg::MoveDown);
         assert_eq!(m.selected, Some(1));
         let _ = update(&mut m, LauncherMsg::MoveLeft);
-        assert_eq!(
-            m.selected,
-            Some(0),
-            "Left jumps to the pinned section's app"
-        );
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(
-            m.selected,
-            Some(0),
-            "Right steps from the rail into the All pane on the same app"
-        );
-        // Reach the tiles pane: from Music, Right jumps to the tile
-        // section, and the tile itself carries the selection.
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(m.selected, Some(2));
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(m.selected, Some(0), "Right jumps to the tiles section");
+        assert_eq!(m.selected, Some(0), "Left steps back to the tile groups");
         assert!(
             classes(&view(&m), "tile_firefox").contains(&"active".to_string()),
             "the tile lights with the selection, not just its All-apps twin"
         );
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(
+            m.selected,
+            Some(0),
+            "Left again reaches the pinned section's app"
+        );
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(m.selected, Some(0), "past the first pane it stays");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(
+            m.selected,
+            Some(0),
+            "Right twice reaches the All pane on its first row"
+        );
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(m.selected, Some(1), "and Down moves within it");
         // No rows, no selection — in either direction.
         let _ = update(&mut m, LauncherMsg::SearchChanged("zzzz".into()));
         let _ = update(&mut m, LauncherMsg::MoveLeft);
@@ -3336,18 +3698,91 @@ mod tests {
         assert_eq!(m.selected, None, "no match, no selection");
     }
 
+    /// Spec §3: Power opens a flyout through the context-menu path; the
+    /// panel itself carries no power row any more.
+    // Mutation check: drop `MenuTarget::Power`'s rows from `menu_body` and
+    // the flyout lists nothing; point the click at another target and the
+    // first assertion fails.
     #[test]
-    fn power_row_renders_all_five_buttons() {
+    fn the_power_flyout_lists_five_actions_and_dispatches_each() {
+        use icedtea_ui::view::EventKind;
+        let (mut m, _) = seeded();
+        let v = view(&m);
+        let click = by_id(&v, "launcher_power")
+            .expect("the rail's Power button")
+            .handlers
+            .fire_unit(EventKind::Click)
+            .expect("Power folds a message");
+        assert!(
+            matches!(
+                &click,
+                LauncherMsg::ContextMenuOpened {
+                    target: MenuTarget::Power,
+                    ..
+                }
+            ),
+            "Power opens the flyout: {click:?}"
+        );
+        assert!(
+            by_id(&v, "power_lock").is_none(),
+            "no power row in the panel: {:?}",
+            "power_lock"
+        );
+        let _ = update(&mut m, click);
+        let flyout = context_menu_view(&m);
+        let want = [
+            ("power_lock", PowerAction::Lock),
+            ("power_logout", PowerAction::Logout),
+            ("power_suspend", PowerAction::Suspend),
+            ("power_reboot", PowerAction::Reboot),
+            ("power_off", PowerAction::PowerOff),
+        ];
+        assert_eq!(flyout.children.len(), want.len(), "five rows, no more");
+        for (id, action) in want {
+            let msg = by_id(&flyout, id)
+                .unwrap_or_else(|| panic!("#{id} in the flyout"))
+                .handlers
+                .fire_unit(EventKind::Click);
+            assert!(
+                matches!(msg, Some(LauncherMsg::Power(got)) if got == action),
+                "#{id} dispatches {action:?}"
+            );
+        }
+    }
+
+    /// Spec §3: the rail is four icon buttons, each named by its tooltip
+    /// (the accessibility tree's name for an icon-only button).
+    // Mutation check: drop a `.tooltip` and its name is missing; swap an
+    // icon name and the icon assertion fails.
+    #[test]
+    fn the_rail_is_four_named_icon_buttons() {
         let (m, _) = seeded();
         let v = view(&m);
-        for id in [
-            "power_lock",
-            "power_logout",
-            "power_suspend",
-            "power_reboot",
-            "power_off",
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        for (id, name, icon) in [
+            ("launcher_user", user.as_str(), None),
+            ("launcher_rail_files", "Files", Some("folder-symbolic")),
+            (
+                "launcher_rail_settings",
+                "Settings",
+                Some("preferences-system-symbolic"),
+            ),
+            ("launcher_power", "Power", Some("system-shutdown-symbolic")),
         ] {
-            assert!(by_id(&v, id).is_some(), "#{id} renders at rest");
+            let button = by_id(&v, id).unwrap_or_else(|| panic!("#{id}"));
+            assert_eq!(button.kind, Kind::Button, "#{id} is a button");
+            assert_eq!(
+                button.props.str(PropName::Tooltip),
+                Some(name),
+                "#{id}'s name"
+            );
+            if let Some(icon) = icon {
+                assert_eq!(
+                    icon_name(&button.children[0]),
+                    Some(icon.to_string()),
+                    "#{id}'s icon"
+                );
+            }
         }
     }
 
@@ -3617,8 +4052,8 @@ mod tests {
             .int(PropName::WidthRequest, 0);
         assert_eq!(
             width,
-            i64::from(2 * TILE_PX),
-            "tile width follows TileGroup.size"
+            i64::from(2 * TILE_PX + TILE_GAP_PX - TILE_CHROME_PX),
+            "tile width follows TileGroup.size, gap included"
         );
     }
 
@@ -3648,7 +4083,11 @@ mod tests {
             .expect("tile")
             .props
             .int(PropName::WidthRequest, 0);
-        assert_eq!(width, i64::from(TILE_PX), "a clamped tile is one unit wide");
+        assert_eq!(
+            width,
+            i64::from(TILE_PX - TILE_CHROME_PX),
+            "a clamped tile is one unit wide"
+        );
     }
 
     #[test]
@@ -4431,7 +4870,8 @@ mod tests {
         // With no menu open, the launcher root still maps Escape to Close.
         m.menu = None;
         let closed = view(&m);
-        let msg = closed
+        let msg = by_id(&closed, "launcher")
+            .expect("the panel")
             .handlers
             .fire_key(EventKind::KeyPressed, &event)
             .expect("the root key map");
@@ -5217,16 +5657,16 @@ mod tests {
         let small = by_id(&v, "tile_a").expect("tile_a");
         assert_eq!(
             small.props.float(PropName::WidthRequest, 0.0),
-            f64::from(TILE_PX),
+            f64::from(TILE_PX - TILE_CHROME_PX),
             "a size-1 tile is one column"
         );
         let wide = by_id(&v, "tile_grid_Wide").expect("the Wide grid");
-        assert_eq!(wide.children.len(), 1, "a size-2 tile fills its own row");
+        assert_eq!(wide.children.len(), 1, "a size-2 tile takes half a row");
         let big = by_id(&v, "tile_big").expect("tile_big");
         assert_eq!(
             big.props.float(PropName::WidthRequest, 0.0),
-            f64::from(TILE_PX) * 2.0,
-            "a size-2 tile spans two columns"
+            f64::from(2 * TILE_PX + TILE_GAP_PX - TILE_CHROME_PX),
+            "a size-2 tile spans two columns and the gap between them"
         );
     }
 
@@ -5257,13 +5697,15 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::MoveDown);
         assert_eq!(at(&m), "app_firefox");
         let _ = update(&mut m, LauncherMsg::MoveLeft);
-        assert_eq!(at(&m), "pinned_firefox");
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(at(&m), "app_firefox");
-        let _ = update(&mut m, LauncherMsg::MoveRight);
-        assert_eq!(at(&m), "tile_firefox", "Right must not stick on the list");
+        assert_eq!(at(&m), "tile_firefox");
         let _ = update(&mut m, LauncherMsg::MoveDown);
         assert_eq!(at(&m), "tile_firefox", "one tile: Down stays in its pane");
+        let _ = update(&mut m, LauncherMsg::MoveLeft);
+        assert_eq!(at(&m), "pinned_firefox", "Left must not stick on the tiles");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "tile_firefox");
+        let _ = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(at(&m), "app_firefox");
     }
 
     /// The index is ordered by desktop id, the A–Z list by name.

@@ -101,6 +101,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         // is ever a Tab stop.
         node.add_class(FOCUSABLE_CLASS);
         let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         edit.visibility = false;
         edit.reshape(cx);
         let caps_node = Node::with_classes("image", &["caps-lock-indicator"]);
@@ -121,8 +122,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
     }
 
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
-        if let (PropName::Text, Prop::Str(text)) = (name, value) {
-            self.edit.set_text(text, cx);
+        match (name, value) {
+            (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
+            _ => {}
         }
     }
 
@@ -297,6 +302,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             .draw(canvas, (content.x, content.y), style.color());
         // Masked like the buffer itself (`preedit_display` bullets the raw
         // composing text while `visibility` is off).
+        self.edit
+            .paint_placeholder(canvas, &content, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
         let caret = self.edit.layout.caret_rect(self.edit.cursor);
         let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);

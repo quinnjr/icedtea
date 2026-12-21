@@ -188,6 +188,8 @@ pub struct TextEditState {
     pub text_node: Node,
     /// The `placeholder` subnode.
     pub placeholder_node: Node,
+    /// `placeholder-text`: painted while there is nothing else to show.
+    pub placeholder: String,
     /// The in-flight IME preedit: display-only text that never touches
     /// [`TextEditState::buffer`] until a `commit_string` arrives. Painted by
     /// the embedding controller after the buffer's own text.
@@ -227,6 +229,7 @@ impl TextEditState {
             max_length: None,
             text_node,
             placeholder_node,
+            placeholder: String::new(),
             preedit: None,
             selection_node: None,
         };
@@ -541,6 +544,38 @@ impl TextEditState {
         );
     }
 
+    /// Paint the placeholder at the content origin, at the half strength
+    /// GTK gives `text > placeholder`, while the buffer and any composition
+    /// are empty.
+    pub fn paint_placeholder(
+        &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
+        color: crate::css::value::Rgba,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) {
+        if self.placeholder.is_empty() || !self.buffer.is_empty() || self.preedit.is_some() {
+            return;
+        }
+        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
+        TextLayout::build(
+            &self.placeholder,
+            &style,
+            cx.fonts,
+            Some(content.width),
+            WrapMode::None,
+            Ellipsize::End,
+        )
+        .draw(
+            canvas,
+            (content.x, content.y),
+            crate::css::value::Rgba {
+                a: color.a * 0.5,
+                ..color
+            },
+        );
+    }
+
     /// Apply an IME `commit_string`: splice `text` over the selection, record
     /// one undo step, and consume any pending preedit. Returns whether the
     /// buffer changed (an empty commit over no selection is a no-op, so the
@@ -800,6 +835,54 @@ mod tests {
         let parent = Node::new("entry");
         let state = TextEditState::build(&parent, text, &mut hx.cx());
         (hx, state)
+    }
+
+    /// The placeholder shows in an empty entry, goes with the first
+    /// character, and is absent without the prop.
+    // Mutation check: drop the `buffer.is_empty()` test and the typed frame
+    // still carries it; drop the draw and the first pair is equal.
+    #[test]
+    fn an_empty_entry_paints_its_placeholder_until_text_arrives() {
+        use crate::view::builders::{EntryExt, PasswordEntryExt, SearchEntryExt};
+        use crate::view::{Cmd, View, app::App, app::ScriptStep};
+        use crate::widgets::{
+            entry::entry, password_entry::password_entry, search_entry::search_entry,
+        };
+        let ink = |view: fn(&'static str, &'static str) -> View<()>,
+                   text: &'static str,
+                   hint: &'static str| {
+            let frames = App::new(
+                (),
+                |(): &mut (), ()| Cmd::None,
+                move |(): &()| view(text, hint),
+            )
+            .with_fonts(crate::text::FontDatabase::new())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 40),
+                std::rc::Rc::new(crate::anim::ManualClock::new()),
+                vec![ScriptStep::Capture],
+            )
+            .expect("the offscreen loop runs");
+            (0..40)
+                .flat_map(|y| (0..200).map(move |x| (x, y)))
+                .map(|(x, y)| frames.pixel(0, x, y))
+                .collect::<Vec<_>>()
+        };
+        let kinds: [fn(&'static str, &'static str) -> View<()>; 3] = [
+            |text, hint| EntryExt::placeholder(entry(text), hint).width_request(180),
+            |text, hint| SearchEntryExt::placeholder(search_entry(text), hint).width_request(180),
+            |text, hint| {
+                PasswordEntryExt::placeholder(password_entry(text), hint).width_request(180)
+            },
+        ];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            assert_ne!(ink(kind, "", "Hint"), ink(kind, "", ""), "kind {i}: shown");
+            assert_eq!(ink(kind, "a", "Hint"), ink(kind, "a", ""), "kind {i}: gone");
+        }
     }
 
     #[test]

@@ -95,8 +95,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         // they are left untouched on purpose (out of scope — widening Tab
         // order toolkit-wide is a separate change with its own gates).
         node.add_class(crate::window::focus::FOCUSABLE_CLASS);
+        let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         SearchEntryC {
-            edit: TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx),
+            edit,
             delay_ms: u32::try_from(
                 props.int(PropName::TransitionDuration, i64::from(DEFAULT_DELAY_MS)),
             )
@@ -109,6 +111,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
             (PropName::TransitionDuration, Prop::Int(ms)) => {
                 self.delay_ms = u32::try_from(*ms).unwrap_or(DEFAULT_DELAY_MS);
             }
@@ -254,6 +259,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
             style.color(),
         );
         // An in-flight composition paints at the caret, ahead of it.
+        self.edit
+            .paint_placeholder(canvas, &content, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
         let caret = self.edit.layout.caret_rect(self.edit.cursor);
         let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);

@@ -389,7 +389,12 @@ fn fill<Msg>(instance: &Instance<Msg>, node: &mut A11yNode, option_at: Option<(u
     let props = &instance.props;
     match instance.kind {
         Kind::Button | Kind::ToggleButton | Kind::MenuButton => {
-            if let Some(name) = label_text(instance) {
+            // An icon-only button has no text of its own: its tooltip is
+            // what a sighted user reads, so it is the name too (GTK's
+            // advice for an `.image-button`).
+            let name =
+                label_text(instance).or_else(|| props.str(PropName::Tooltip).map(str::to_owned));
+            if let Some(name) = name {
                 node.set_label(name);
             }
             node.add_action(Action::Click);

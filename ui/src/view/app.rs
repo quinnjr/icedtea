@@ -597,6 +597,8 @@ pub struct App<M, Msg> {
     /// launcher surface boot sets this (via
     /// [`App::with_autofocus_first`]).
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
@@ -687,6 +689,8 @@ struct Runtime<Msg> {
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
 }
@@ -834,6 +838,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             autofocus_first: false,
+            autofocus_id: None,
             press_dismisses_popups: false,
             drag_seat: None,
         }
@@ -940,6 +945,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_autofocus_first(mut self, on: bool) -> Self {
         self.autofocus_first = on;
+        self
+    }
+
+    /// [`App::with_autofocus_first`], landing on the focusable node named
+    /// `id` rather than the first one: for a surface whose main widget is
+    /// not first in reading order (the launcher's search box, after its
+    /// rail). While no such node is laid out, the first one takes it.
+    #[must_use]
+    pub fn with_autofocus_id(mut self, id: &str) -> Self {
+        self.autofocus_first = true;
+        self.autofocus_id = Some(Rc::from(id));
         self
     }
 
@@ -1195,6 +1211,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -1919,6 +1936,22 @@ fn focus_in_tree<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
     rt.focus.focus().filter(inside).or_else(below)
 }
 
+/// Where an autofocusing app's focus lands: the node it named, else the
+/// first focusable one.
+fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
+    rt.autofocus_id
+        .as_deref()
+        .and_then(|id| {
+            rt.root.descendants().find(|node| {
+                node.id().is_some_and(|got| got.as_str() == id)
+                    && crate::window::focus::is_focusable(node, &rt.layout)
+                    && !is_insensitive(node)
+                    && !is_hidden(&rt.layout, node)
+            })
+        })
+        .or_else(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -1938,11 +1971,7 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
             .window_focus
             .take()
             .filter(|node| rt.root.is_ancestor_of(node))
-            .or_else(|| {
-                rt.autofocus_first
-                    .then(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
-                    .flatten()
-            });
+            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten());
         rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
     }
 }
@@ -2105,12 +2134,12 @@ fn route<Msg: Clone + 'static>(
             // `App::with_autofocus_first(true)` — the B1 launcher — lands
             // focus here. Every other window keeps the neutral behavior
             // (no focus stolen on enter).
-            if rt.autofocus_first && *target == SurfaceTarget::Window && rt.focus.focus().is_none()
+            if rt.autofocus_first
+                && *target == SurfaceTarget::Window
+                && rt.focus.focus().is_none()
+                && let Some(node) = autofocus_target(rt)
             {
-                let next = navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward);
-                if let Some(node) = next {
-                    rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
-                }
+                rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
             }
             *target
         }
@@ -2908,6 +2937,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -3656,6 +3686,7 @@ mod tests {
             popups: Vec::new(),
             next_popup_key: 0,
             autofocus_first: false,
+            autofocus_id: None,
             press_dismisses_popups: false,
         }
     }
@@ -3991,6 +4022,57 @@ mod tests {
         let a: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(0, x, 20)).collect();
         let b: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(1, x, 20)).collect();
         assert_ne!(a, b, "the label did not repaint after the model changed");
+    }
+
+    /// `with_autofocus_id` lands on the named widget past an earlier
+    /// focusable one, and on the first one when the name is not there.
+    // Mutation check: ignore the id in `autofocus_target` and the first run
+    // focuses "first".
+    #[test]
+    fn autofocus_by_id_skips_earlier_widgets() {
+        use crate::layout::Align;
+        use crate::view::builders::{box_, button};
+        use crate::widgets::Orientation;
+        let focused = |id: &str| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            App::new(
+                (),
+                move |(): &mut (), msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                |(): &()| {
+                    box_(
+                        Orientation::Vertical,
+                        [
+                            button("a").id("first").on_focus_in("first"),
+                            button("b").id("second").on_focus_in("second"),
+                        ],
+                    )
+                    .halign(Align::Fill)
+                },
+            )
+            .with_autofocus_id(id)
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 120),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the offscreen loop runs");
+            log.borrow().clone()
+        };
+        assert_eq!(focused("second"), ["second"]);
+        assert_eq!(focused("absent"), ["first"]);
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind

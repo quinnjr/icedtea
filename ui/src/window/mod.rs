@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
@@ -1543,6 +1543,27 @@ impl Window {
         &self.root
     }
 
+    /// Limit where this surface takes pointer input to `rect`, in
+    /// surface-local pixels; `None` restores the whole surface.
+    ///
+    /// For a surface that draws outside its hit area (the launcher's drop
+    /// shadow): a click on the shadow reaches whatever is beneath it.
+    /// Double-buffered: it applies with the next frame's commit.
+    pub fn set_input_region(&self, rect: Option<(i32, i32, i32, i32)>) {
+        let surface = self.surface.wl_surface();
+        match (rect, self.state.compositor.as_ref()) {
+            (Some((x, y, width, height)), Some(compositor)) => {
+                let region = compositor.create_region(&self.qh, ());
+                region.add(x, y, width, height);
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            _ => {
+                surface.set_input_region(None);
+            }
+        }
+    }
+
     /// Every laid-out node of this window's tree, labelled and centred.
     ///
     /// The live counterpart of `App::probe`, which is offscreen-only: a
@@ -3030,6 +3051,7 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
 }
 
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
