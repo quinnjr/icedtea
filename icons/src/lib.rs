@@ -340,6 +340,18 @@ mod mod_tests {
         ] {
             assert_eq!(super::hex_percent_colours(as_it_is), as_it_is);
         }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <rect width="8" height="8" fill="rgb(100%, 50%, 0%)"/></svg>"#;
+        let dom = super::svg_parse_logged(std::path::Path::new("percent.svg"), svg);
+        let palette = super::Palette::for_color(super::Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        let image = super::render::render_dom(&dom.expect("parsed"), 8, false, &palette);
+        let pixels = super::render::premultiplied_rgba(&image.expect("rendered"));
+        assert_eq!(pixels.expect("pixels")[..4], [255, 128, 0, 255]);
     }
 
     // Every parsed document is measured, not only the symbolic ones: the
