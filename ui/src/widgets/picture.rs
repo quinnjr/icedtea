@@ -51,6 +51,125 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
     )
 }
 
+/// The largest side a [`DecodedPicture`] accepts, in pixels. Its pixels often
+/// come from another process (a notification's `image-data`, an icon file
+/// it names), so the size is bounded before anything is allocated.
+pub const MAX_DECODED_SIDE: u32 = 1024;
+
+/// The largest file [`DecodedPicture::from_file`] reads, in bytes.
+const MAX_PICTURE_FILE: u64 = 8 * 1024 * 1024;
+
+/// An image decoded once and drawn at any size by [`picture_sized`].
+///
+/// [`picture`] decodes its file every time its node is built and lays out at
+/// the image's own size; a caller showing one small image per row of
+/// untrusted content (a notification's icon) decodes once, keeps this
+/// handle, and draws it into a fixed box.
+#[derive(Clone)]
+pub struct DecodedPicture(Rc<skia_rs_safe::codec::Image>);
+
+impl std::fmt::Debug for DecodedPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedPicture")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .finish()
+    }
+}
+
+impl DecodedPicture {
+    /// Tightly packed 8-bit RGBA rows with straight (not premultiplied)
+    /// alpha. `None` for an empty or oversized image, or too few bytes.
+    #[must_use]
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        use skia_rs_safe::codec::ImageInfo;
+        use skia_rs_safe::core::{AlphaType, ColorType};
+        if width == 0 || height == 0 || width > MAX_DECODED_SIDE || height > MAX_DECODED_SIDE {
+            return None;
+        }
+        let row = width as usize * 4;
+        let len = row * height as usize;
+        let pixels = rgba.get(..len)?;
+        let info = ImageInfo::new(
+            i32::try_from(width).ok()?,
+            i32::try_from(height).ok()?,
+            ColorType::Rgba8888,
+            AlphaType::Unpremul,
+        );
+        skia_rs_safe::codec::Image::from_raster_data(&info, pixels, row)
+            .map(|image| DecodedPicture(Rc::new(image)))
+    }
+
+    /// An encoded image file. `None` for a file that is missing, larger than
+    /// a few MiB, undecodable, or decodes to an oversized image.
+    #[must_use]
+    pub fn from_file(path: &Path) -> Option<Self> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PICTURE_FILE + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_PICTURE_FILE {
+            return None;
+        }
+        let image = skia_rs_safe::codec::decode_image(&bytes).ok()?;
+        let side_ok =
+            |side: i32| u32::try_from(side).is_ok_and(|side| side > 0 && side <= MAX_DECODED_SIDE);
+        if !side_ok(image.width()) || !side_ok(image.height()) {
+            return None;
+        }
+        Some(DecodedPicture(Rc::new(image)))
+    }
+
+    #[must_use]
+    pub fn width(&self) -> i32 {
+        self.0.width()
+    }
+
+    #[must_use]
+    pub fn height(&self) -> i32 {
+        self.0.height()
+    }
+}
+
+/// A `width` x `height` box showing `picture` scaled to fit, aspect kept and
+/// centred: never laid out at the image's own size.
+#[must_use]
+pub fn picture_sized<Msg: Clone + 'static>(
+    picture: &DecodedPicture,
+    width: i32,
+    height: i32,
+) -> View<Msg> {
+    use crate::widgets::drawing_area::{DrawingAreaExt as _, drawing_area};
+    let image = picture.0.clone();
+    drawing_area(
+        move |canvas: &mut Canvas<'_>, rect: Rect, _cx: &mut PaintCx<'_>| {
+            let dest = contain(rect, image.width() as f32, image.height() as f32);
+            if !dest.is_empty() {
+                canvas.draw_image_rect(&image, None, &dest.to_skia(), Some(&Paint::new()));
+            }
+        },
+    )
+    .content_width(width)
+    .content_height(height)
+}
+
+/// `image_w` x `image_h` scaled to fit inside `content`, aspect kept, centred.
+fn contain(content: Rect, image_w: f32, image_h: f32) -> Rect {
+    if image_w <= 0.0 || image_h <= 0.0 || content.is_empty() {
+        return Rect::zero();
+    }
+    let scale = (content.width / image_w).min(content.height / image_h);
+    let (w, h) = (image_w * scale, image_h * scale);
+    Rect::new(
+        content.x + (content.width - w) / 2.0,
+        content.y + (content.height - h) / 2.0,
+        w,
+        h,
+    )
+}
+
 /// Register `bytes` in the process-wide byte-source table and return its key.
 ///
 /// `Prop` has no byte-slice variant and must stay `PartialEq`-cheap, so an
@@ -226,5 +345,45 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
         }
         canvas.draw_image_rect(image, None, &dest.to_skia(), Some(&Paint::new()));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_pixels_decode_within_bounds_only() {
+        let pixels = vec![0xffu8; 4 * 4 * 4];
+        let picture = DecodedPicture::from_rgba(4, 4, &pixels).expect("a 4x4 image");
+        assert_eq!((picture.width(), picture.height()), (4, 4));
+        assert!(
+            DecodedPicture::from_rgba(4, 4, &pixels[..63]).is_none(),
+            "too few bytes"
+        );
+        assert!(DecodedPicture::from_rgba(0, 4, &pixels).is_none(), "empty");
+        let side = MAX_DECODED_SIDE + 1;
+        assert!(
+            DecodedPicture::from_rgba(side, 1, &vec![0u8; side as usize * 4]).is_none(),
+            "oversized"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_undecodable_file_is_none() {
+        assert!(DecodedPicture::from_file(Path::new("/nonexistent/icon.png")).is_none());
+        let dir = std::env::temp_dir().join(format!("icedtea-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let junk = dir.join("junk.png");
+        std::fs::write(&junk, b"not an image").expect("write");
+        assert!(DecodedPicture::from_file(&junk).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contain_keeps_the_aspect_and_centres() {
+        let fit = contain(Rect::new(0.0, 0.0, 20.0, 20.0), 40.0, 20.0);
+        assert_eq!(fit, Rect::new(0.0, 5.0, 20.0, 10.0));
+        assert!(contain(Rect::new(0.0, 0.0, 20.0, 20.0), 0.0, 20.0).is_empty());
     }
 }

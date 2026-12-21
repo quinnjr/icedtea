@@ -1275,7 +1275,9 @@ pub use crate::widgets::level_bar::{LevelBarExt, level_bar};
 pub use crate::widgets::link_button::{LinkButtonExt, link_button};
 pub use crate::widgets::menu_button::{MenuButtonExt, menu_button};
 pub use crate::widgets::password_entry::{PasswordEntryExt, password_entry};
-pub use crate::widgets::picture::{PictureExt, picture, picture_from_bytes};
+pub use crate::widgets::picture::{
+    DecodedPicture, PictureExt, picture, picture_from_bytes, picture_sized,
+};
 pub use crate::widgets::popover::{PopoverExt, popover};
 pub use crate::widgets::popover_menu::{
     PopoverMenuExt, PopoverMenuItemExt, popover_menu, popover_menu_item,
