@@ -7,20 +7,11 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use crate::store::{Change, Store};
-
-/// Wall-clock unix epoch in ms — matches the clock `Store` stores
-/// `expire_at_ms` in, so [`Store::close_if_due`] compares like against like.
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use crate::store::{Change, Now, Store};
 
 /// A message from the D-Bus service thread to the expiry worker.
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +52,8 @@ pub fn run(store: Arc<Mutex<Store>>, ticks: Receiver<Tick>, changes: Sender<Chan
 
         // Collect every heap entry whose (monotonic) deadline has passed,
         // then drain the batch under a single store lock (not one lock per
-        // id). Each id is closed only if the store's *current* deadline is
+        // id). Read after the pop, and on the same clock, the time below is
+        // never short of the deadline popped. Each id is closed only if the store's *current* deadline is
         // genuinely due — `close_if_due` guards against a stale entry whose
         // notification was replaced/extended/suppressed after scheduling.
         let now = Instant::now();
@@ -74,7 +66,7 @@ pub fn run(store: Arc<Mutex<Store>>, ticks: Receiver<Tick>, changes: Sender<Chan
             due.push(id);
         }
         if !due.is_empty() {
-            let now_ms = epoch_ms();
+            let now_ms = Now::read().mono_ms;
             let mut store = store.lock().unwrap();
             for id in due {
                 if let Some(change) = store.close_if_due(id, now_ms) {
@@ -96,6 +88,10 @@ mod tests {
     }
 
     fn push(store: &Arc<Mutex<Store>>) -> u32 {
+        push_at(store, Now::read())
+    }
+
+    fn push_at(store: &Arc<Mutex<Store>>, now: Now) -> u32 {
         store
             .lock()
             .unwrap()
@@ -110,8 +106,8 @@ mod tests {
                 None,
                 false,
                 false,
-                -1,
-                0,
+                20,
+                now,
             )
             .0
     }
@@ -139,6 +135,29 @@ mod tests {
 
         drop(tick_tx);
         let _ = handle.join();
+    }
+
+    /// Mutation check: have `run` pass `Now::read().wall_ms`, or `close_if_due`
+    /// compare `expire_at_ms`.
+    #[test]
+    fn a_clock_set_back_or_forward_since_does_not_keep_it_from_firing() {
+        const DAY: u64 = 86_400_000;
+        let now = Now::read();
+        for wall_ms in [now.wall_ms + DAY, now.wall_ms - DAY] {
+            let store = store();
+            let id = push_at(&store, Now { wall_ms, ..now });
+            let (tick_tx, tick_rx) = crossbeam_channel::unbounded();
+            let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
+            let handle = thread::spawn(move || run(store, tick_rx, chg_tx));
+            let at = Instant::now() + Duration::from_millis(20);
+            tick_tx.send(Tick::Deadline(id, at)).unwrap();
+            assert_eq!(
+                chg_rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Change::Closed(id, CloseReason::Expired))
+            );
+            drop(tick_tx);
+            let _ = handle.join();
+        }
     }
 
     #[test]

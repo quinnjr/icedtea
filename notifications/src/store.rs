@@ -4,6 +4,8 @@
 //! No I/O — mirrors `clipboard/src/history.rs`'s split.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use icedtea_contract::{CloseReason, IconSource, Notification, NotificationAction, Urgency};
 
@@ -15,6 +17,43 @@ pub const HISTORY_MAX: usize = 200;
 /// (`timeout_for` in `shell/src/notif_view.rs`), so that a card is not closed
 /// from under a popup still showing it.
 pub const SERVER_DEFAULT_EXPIRE_MS: u64 = 8000;
+
+/// One moment, on the two clocks the store needs, in ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// The unix epoch time: what a notification says of when it was sent and
+    /// when it expires, for clients to read.
+    pub wall_ms: u64,
+    /// Time since this process first asked, which nothing sets: what
+    /// deadlines are kept in and checked against, here and in the expiry
+    /// worker. The wall clock may be set back or forward at any moment, and
+    /// a deadline read off it would then never come, or come at once.
+    pub mono_ms: u64,
+}
+
+impl Now {
+    /// The current time.
+    #[must_use]
+    pub fn read() -> Self {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Now {
+            wall_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, ms),
+            mono_ms: ms(START.elapsed()),
+        }
+    }
+}
+
+/// Both clocks reading the same: what a test that does not care which is
+/// which passes.
+impl From<u64> for Now {
+    fn from(ms: u64) -> Self {
+        Now {
+            wall_ms: ms,
+            mono_ms: ms,
+        }
+    }
+}
 
 /// What a mutation produced, so the service layer knows which signal(s) to
 /// emit without re-deriving it from a before/after diff.
@@ -43,7 +82,7 @@ pub struct DndChange {
     /// expiry tick and emit a removal.
     pub newly_suppressed: Vec<u32>,
     /// Ids that became visible (were hidden, now shown), each paired with a
-    /// freshly-recomputed `expire_at_ms` (a full countdown from "now", so a
+    /// freshly-recomputed deadline (a full countdown from "now", so a
     /// notification that sat out DND isn't instantly expired): re-arm expiry
     /// and emit an add.
     pub newly_visible: Vec<(u32, Option<u64>)>,
@@ -61,7 +100,7 @@ pub fn resolve_expire_timeout(expire_timeout: i32) -> Option<u64> {
     }
 }
 
-/// The absolute deadline (unix epoch ms) a fresh or replaced notification
+/// The absolute deadline (on `now_ms`'s clock) a fresh or replaced notification
 /// should expire at, or `None` if it never auto-expires. Critical urgency
 /// always overrides the argument and never expires, per the universal
 /// convention every reference daemon follows.
@@ -88,6 +127,9 @@ struct Live {
     /// How long it lives once shown: `expire_timeout`, resolved. `None`
     /// never expires.
     timeout_ms: Option<u64>,
+    /// When it expires, as [`Now::mono_ms`]; `None` while nothing counts
+    /// down. `n.expire_at_ms` says the same in wall-clock time, for clients.
+    deadline_ms: Option<u64>,
     /// The bus name of whoever last notified it, which may not hold it.
     sender: Option<String>,
     /// The bus names holding its expiry ([`Store::hold`]).
@@ -95,14 +137,13 @@ struct Live {
 }
 
 impl Live {
-    /// Start its countdown afresh from `now_ms`, unless it is held, and then
-    /// it has no deadline until the last hold goes.
-    fn arm(&mut self, now_ms: u64) -> Option<u64> {
-        self.n.expire_at_ms = self
-            .timeout_ms
-            .filter(|_| self.holders.is_empty())
-            .map(|timeout| now_ms.saturating_add(timeout));
-        self.n.expire_at_ms
+    /// Start its countdown afresh from `now`, unless it is held, and then
+    /// it has no deadline until the last hold goes. Returns the deadline.
+    fn arm(&mut self, now: Now) -> Option<u64> {
+        let timeout = self.timeout_ms.filter(|_| self.holders.is_empty());
+        self.n.expire_at_ms = timeout.map(|t| now.wall_ms.saturating_add(t));
+        self.deadline_ms = timeout.map(|t| now.mono_ms.saturating_add(t));
+        self.deadline_ms
     }
 }
 
@@ -184,11 +225,12 @@ impl Store {
     /// never existed), a fresh one is allocated instead — matching the D-Bus
     /// spec's own fallback.
     ///
-    /// Returns `(id, suppressed, expire_at_ms)`: `suppressed` tells the
+    /// Returns `(id, suppressed, deadline_ms)`: `suppressed` tells the
     /// service whether the notification is currently DND-hidden (so it must
     /// *not* emit `NotificationAdded` nor arm expiry — a suppressed
     /// notification neither shows nor counts down while hidden), and
-    /// `expire_at_ms` is the deadline to arm when it *is* visible.
+    /// `deadline_ms` is the deadline to arm when it *is* visible (as every
+    /// deadline this store returns, in [`Now::mono_ms`]).
     #[allow(clippy::too_many_arguments)]
     pub fn notify(
         &mut self,
@@ -203,12 +245,13 @@ impl Store {
         resident: bool,
         transient: bool,
         expire_timeout: i32,
-        now_ms: u64,
+        now: impl Into<Now>,
     ) -> (u32, bool, Option<u64>) {
+        let now = now.into();
         // Relative to an epoch of 0, a deadline is the timeout itself.
         let timeout_ms = compute_expire_at(urgency, expire_timeout, 0);
         let suppressed = self.dnd && urgency != Urgency::Critical;
-        let created_at_ms = self.sent_at(now_ms);
+        let created_at_ms = self.sent_at(now.wall_ms);
 
         if replaces_id != 0
             && let Some(live) = self.find_mut(replaces_id)
@@ -216,7 +259,7 @@ impl Store {
             // Holds stay: they are about the card under this id (the pointer
             // is still on it), whatever it now says.
             live.timeout_ms = timeout_ms;
-            let expire_at_ms = live.arm(now_ms);
+            let deadline_ms = live.arm(now);
             let existing = &mut live.n;
             existing.app_name = app_name;
             existing.icon = icon;
@@ -230,7 +273,7 @@ impl Store {
             existing.created_at_ms = created_at_ms;
             existing.suppressed = suppressed;
             let id = existing.id;
-            return (id, suppressed, expire_at_ms);
+            return (id, suppressed, deadline_ms);
         }
 
         let id = self.alloc_id();
@@ -252,12 +295,13 @@ impl Store {
         let mut live = Live {
             n: notification,
             timeout_ms,
+            deadline_ms: None,
             sender: None,
             holders: BTreeSet::new(),
         };
-        let expire_at_ms = live.arm(now_ms);
+        let deadline_ms = live.arm(now);
         self.items.push(live);
-        (id, suppressed, expire_at_ms)
+        (id, suppressed, deadline_ms)
     }
 
     fn find(&self, id: u32) -> Option<&Live> {
@@ -271,7 +315,7 @@ impl Store {
     /// Record who sent (or last replaced) `id`: the one bus name that may
     /// not hold it, so a hold it had from before ends. Returns the deadline
     /// to arm.
-    pub fn sent_by(&mut self, id: u32, sender: Option<String>, now_ms: u64) -> Option<u64> {
+    pub fn sent_by(&mut self, id: u32, sender: Option<String>, now: impl Into<Now>) -> Option<u64> {
         let live = self.find_mut(id)?;
         live.sender = sender;
         let held = live
@@ -279,9 +323,9 @@ impl Store {
             .as_ref()
             .is_some_and(|sender| live.holders.remove(sender));
         if held {
-            live.arm(now_ms);
+            live.arm(now.into());
         }
-        live.n.expire_at_ms
+        live.deadline_ms
     }
 
     /// `holder` stops `id` from expiring until it [`Store::release`]s it (or
@@ -300,36 +344,43 @@ impl Store {
             return HoldChange::Unchanged;
         }
         live.n.expire_at_ms = None;
+        live.deadline_ms = None;
         HoldChange::Held
     }
 
     /// Drop `holder`'s hold on `id`. With the last one the countdown starts
     /// afresh: what was held had not been seen, or was being read.
-    pub fn release(&mut self, id: u32, holder: &str, now_ms: u64) -> HoldChange {
+    pub fn release(&mut self, id: u32, holder: &str, now: impl Into<Now>) -> HoldChange {
         let Some(live) = self.find_mut(id) else {
             return HoldChange::Unchanged;
         };
         if !live.holders.remove(holder) || !live.holders.is_empty() {
             return HoldChange::Unchanged;
         }
-        let expire_at_ms = live.arm(now_ms);
-        HoldChange::Released(expire_at_ms.filter(|_| !live.n.suppressed))
+        let deadline_ms = live.arm(now.into());
+        HoldChange::Released(deadline_ms.filter(|_| !live.n.suppressed))
     }
 
     /// `holder` left the bus: drop every hold it had. Each id that is no
     /// longer held, with the deadline to arm.
-    pub fn release_all(&mut self, holder: &str, now_ms: u64) -> Vec<(u32, Option<u64>)> {
-        let held: Vec<u32> = self
-            .items
-            .iter()
-            .filter(|live| live.holders.contains(holder))
-            .map(|live| live.n.id)
-            .collect();
-        held.into_iter()
-            .filter_map(|id| match self.release(id, holder, now_ms) {
+    pub fn release_all(&mut self, holder: &str, now: impl Into<Now>) -> Vec<(u32, Option<u64>)> {
+        let now = now.into();
+        self.held_by(holder)
+            .into_iter()
+            .filter_map(|id| match self.release(id, holder, now) {
                 HoldChange::Released(deadline) => Some((id, deadline)),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The ids `holder` holds.
+    #[must_use]
+    pub fn held_by(&self, holder: &str) -> Vec<u32> {
+        self.items
+            .iter()
+            .filter(|live| live.holders.contains(holder))
+            .map(|live| live.n.id)
             .collect()
     }
 
@@ -359,19 +410,20 @@ impl Store {
     }
 
     /// Expire a notification **only if** its *current* stored deadline is
-    /// actually due at `now_ms` — the expiry worker calls this instead of
+    /// actually due at `mono_ms` ([`Now::mono_ms`], the clock the worker's own
+    /// timer runs on, so what it pops as due is due here) — the expiry worker calls this instead of
     /// `close(id, Expired)` on a popped heap entry so a stale deadline can't
     /// wrongly close a notification whose deadline changed after the entry
     /// was scheduled. Skips closing when the notification: is no longer live
     /// (already closed — the entry is simply gone, no wrong-reason close);
-    /// was replaced to never-expire (`expire_at_ms == None`); was extended
-    /// (`expire_at_ms > now_ms`, a later heap entry will handle it); or is
+    /// was replaced to never-expire, or is held (no deadline); was extended
+    /// (a later heap entry will handle it); or is
     /// currently DND-suppressed (a hidden notification must not expire —
     /// its countdown is re-armed fresh when DND lifts).
-    pub fn close_if_due(&mut self, id: u32, now_ms: u64) -> Option<Change> {
-        let n = &self.find(id)?.n;
-        match n.expire_at_ms {
-            Some(deadline) if !n.suppressed && deadline <= now_ms => {
+    pub fn close_if_due(&mut self, id: u32, mono_ms: u64) -> Option<Change> {
+        let live = self.find(id)?;
+        match live.deadline_ms {
+            Some(deadline) if !live.n.suppressed && deadline <= mono_ms => {
                 self.close(id, CloseReason::Expired)
             }
             _ => None,
@@ -412,7 +464,8 @@ impl Store {
     /// user could first see it. Its `created_at_ms` stays what it was: that
     /// moves only when its app notifies again, which is how a client tells a
     /// re-sent notification from one it has already shown.
-    pub fn set_dnd(&mut self, on: bool, now_ms: u64) -> Option<DndChange> {
+    pub fn set_dnd(&mut self, on: bool, now: impl Into<Now>) -> Option<DndChange> {
+        let now = now.into();
         if self.dnd == on {
             return None;
         }
@@ -433,8 +486,8 @@ impl Store {
                 n.suppressed = false;
                 // A fresh countdown for what sat out DND (none for what
                 // never expires, or is held).
-                let expire_at_ms = live.arm(now_ms);
-                newly_visible.push((live.n.id, expire_at_ms));
+                let deadline_ms = live.arm(now);
+                newly_visible.push((live.n.id, deadline_ms));
             }
         }
         Some(DndChange {
@@ -614,6 +667,33 @@ mod tests {
             Some(SERVER_DEFAULT_EXPIRE_MS)
         );
         assert_eq!(resolve_expire_timeout(-2), Some(SERVER_DEFAULT_EXPIRE_MS));
+    }
+
+    // --- the two clocks ---
+
+    /// Mutation check: have `close_if_due` compare `n.expire_at_ms`, or `arm`
+    /// count either deadline from the other clock.
+    #[test]
+    fn setting_the_clock_neither_hastens_nor_stops_an_expiry() {
+        const HOUR: u64 = 3_600_000;
+        for stepped in [10 * HOUR - HOUR, 10 * HOUR, 10 * HOUR + HOUR] {
+            let mut s = store();
+            let at = |wall_ms, mono_ms| Now { wall_ms, mono_ms };
+            let id = timed(&mut s, 100, at(10 * HOUR, 1_000));
+            let says = |s: &Store| s.find(id).expect("live").n.expire_at_ms;
+            assert_eq!(says(&s), Some(10 * HOUR + 100));
+            assert_eq!(s.close_if_due(id, 1_099), None);
+            // The clock is set; the pointer passes over the card.
+            s.hold(id, ":1.shell");
+            assert_eq!(s.close_if_due(id, 1_200), None);
+            assert_eq!(
+                s.release(id, ":1.shell", at(stepped, 1_200)),
+                HoldChange::Released(Some(1_300))
+            );
+            assert_eq!(says(&s), Some(stepped + 100), "in the clock's new time");
+            assert_eq!(s.close_if_due(id, 1_299), None);
+            assert!(s.close_if_due(id, 1_300).is_some());
+        }
     }
 
     // --- Store::notify / replace-in-place ---
@@ -1033,7 +1113,8 @@ mod tests {
         assert_eq!(s.is_resident(999), None, "unknown id");
     }
 
-    fn timed(s: &mut Store, timeout: i32, now_ms: u64) -> u32 {
+    fn timed(s: &mut Store, timeout: i32, now: impl Into<Now>) -> u32 {
+        let now = now.into();
         let (id, _, _) = s.notify(
             "app".into(),
             0,
@@ -1046,9 +1127,9 @@ mod tests {
             false,
             false,
             timeout,
-            now_ms,
+            now,
         );
-        s.sent_by(id, Some(":1.app".into()), now_ms);
+        s.sent_by(id, Some(":1.app".into()), now);
         id
     }
 

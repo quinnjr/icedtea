@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use icedtea_contract::{
@@ -29,7 +29,7 @@ use zbus::message::Header;
 use zbus::zvariant::{OwnedValue, Structure, Value};
 
 use crate::expiry::Tick;
-use crate::store::{Change, HoldChange, Store, parse_urgency};
+use crate::store::{Change, HoldChange, Now, Store, parse_urgency};
 
 /// Well-known bus name for the icedtea extension interface. The standard
 /// interface is served at the same object path under [`NOTIF_BUS_NAME`]
@@ -43,13 +43,6 @@ use crate::store::{Change, HoldChange, Store, parse_urgency};
 /// object (every sender does) can introspect it for the extension
 /// interface without a second connection.
 const ICEDTEA_INTERFACE: &str = "org.icedtea.Notifications";
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Standard freedesktop close-reason wire codes — fixed by the spec, not the
 /// same as [`CloseReason`]'s Rust enum discriminant order.
@@ -138,12 +131,12 @@ impl Shared {
     /// (a no-op cancel, nothing pending yet) and `Notify`'s replace-in-place
     /// path (a live notification getting a new deadline), so a stale timer
     /// from the *previous* deadline can never fire early against the
-    /// replaced one. `expire_at_ms` of `None` (never-expire, or critical)
+    /// replaced one. `deadline_ms` of `None` (never-expire, held, or critical)
     /// leaves nothing scheduled after the cancel.
-    fn reschedule(&self, id: u32, expire_at_ms: Option<u64>, now_ms: u64) {
+    fn reschedule(&self, id: u32, deadline_ms: Option<u64>, now: Now) {
         let _ = self.ticks.send(Tick::Cancel(id));
-        if let Some(deadline_ms) = expire_at_ms {
-            let delay = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
+        if let Some(deadline_ms) = deadline_ms {
+            let delay = Duration::from_millis(deadline_ms.saturating_sub(now.mono_ms));
             let _ = self.ticks.send(Tick::Deadline(id, Instant::now() + delay));
         }
     }
@@ -151,10 +144,10 @@ impl Shared {
     /// `holder` left the bus: end its holds, so a client that crashed keeps
     /// nothing alive.
     fn release_all(&self, holder: &str) {
-        let now = now_ms();
+        let now = Now::read();
         let mut store = self.store.lock().unwrap();
-        for (id, expire_at_ms) in store.release_all(holder, now) {
-            self.reschedule(id, expire_at_ms, now);
+        for (id, deadline_ms) in store.release_all(holder, now) {
+            self.reschedule(id, deadline_ms, now);
         }
     }
 
@@ -210,7 +203,7 @@ impl StdInterface {
         let category = hint::<String>(&mut hints, "category");
         let resident = hint::<bool>(&mut hints, "resident").unwrap_or(false);
         let transient = hint::<bool>(&mut hints, "transient").unwrap_or(false);
-        let now = now_ms();
+        let now = Now::read();
 
         // Held until the tick below is sent: a deadline another call sets in
         // between must not be the one this cancels.
@@ -231,7 +224,7 @@ impl StdInterface {
             expire_timeout,
             now,
         );
-        let expire_at_ms = store.sent_by(id, sender, now);
+        let deadline_ms = store.sent_by(id, sender, now);
 
         if suppressed {
             // A replace that hides a card a client is showing (DND on, and a
@@ -252,7 +245,7 @@ impl StdInterface {
             // change stream Added always precedes any Closed for this id
             // (even a 1ms timeout can't emit Closed first).
             let _ = self.0.changes.send(Change::Added(id));
-            self.0.reschedule(id, expire_at_ms, now);
+            self.0.reschedule(id, deadline_ms, now);
         }
         id
     }
@@ -335,7 +328,7 @@ impl IcedteaInterface {
             return Err(zbus::fdo::Error::AccessDenied("no sender".into()));
         };
         let changed = {
-            let now = now_ms();
+            let now = Now::read();
             let mut store = self.0.store.lock().unwrap();
             let change = if hold {
                 store.hold(id, &holder)
@@ -344,7 +337,7 @@ impl IcedteaInterface {
             };
             match change {
                 HoldChange::Held => self.0.reschedule(id, None, now),
-                HoldChange::Released(expire_at_ms) => self.0.reschedule(id, expire_at_ms, now),
+                HoldChange::Released(deadline_ms) => self.0.reschedule(id, deadline_ms, now),
                 HoldChange::Unchanged | HoldChange::Refused => {}
             }
             change
@@ -356,16 +349,14 @@ impl IcedteaInterface {
         }
         // The caller may have left the bus before its hold was recorded, and
         // the watch for that (`watch_holders`) found nothing to end. Asked
-        // after recording it, one of the two always sees it.
+        // after recording it, one of the two always sees it. No answer says
+        // nothing about the caller: its holds stand, and are still watched.
         if hold {
-            let gone = match zbus::fdo::DBusProxy::new(conn).await {
-                Ok(bus) => !bus
-                    .name_has_owner(holder.clone().into())
-                    .await
-                    .unwrap_or(false),
-                Err(_) => true,
+            let there = match zbus::fdo::DBusProxy::new(conn).await {
+                Ok(bus) => bus.name_has_owner(holder.clone().into()).await,
+                Err(err) => Err(err.into()),
             };
-            if gone {
+            if has_left(&there) {
                 self.0.release_all(&holder);
             }
         }
@@ -407,7 +398,7 @@ impl IcedteaInterface {
     }
 
     fn set_do_not_disturb(&self, on: bool) {
-        let now = now_ms();
+        let now = Now::read();
         let mut store = self.0.store.lock().unwrap();
         let Some(dc) = store.set_dnd(on, now) else {
             return;
@@ -422,15 +413,21 @@ impl IcedteaInterface {
         }
         // Notifications that just became visible: announce them and (re-)arm
         // their fresh countdown. Added is emitted before arming (#7 ordering).
-        for (id, expire_at_ms) in dc.newly_visible {
+        for (id, deadline_ms) in dc.newly_visible {
             let _ = self.0.changes.send(Change::Added(id));
-            self.0.reschedule(id, expire_at_ms, now);
+            self.0.reschedule(id, deadline_ms, now);
         }
     }
 
     fn get_do_not_disturb(&self) -> bool {
         self.0.store.lock().unwrap().dnd()
     }
+}
+
+/// Whether the bus said that a client has left, given its answer to
+/// `NameHasOwner`. A failed question is not an answer.
+fn has_left(there: &zbus::fdo::Result<bool>) -> bool {
+    matches!(there, Ok(false))
 }
 
 /// Why [`spawn`] failed. Distinguished so `main` can exit *cleanly* (never
@@ -620,5 +617,19 @@ fn emit(conn: &Connection, dest: Option<&str>, change: Change) {
     };
     if let Err(err) = result {
         tracing::warn!(error = %err, "failed to emit D-Bus signal");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mutation check: have `has_left` take an error for a departure, and a
+    /// bus too busy to answer ends every hold of a client that is still there.
+    #[test]
+    fn only_the_buss_word_counts_as_a_client_leaving() {
+        assert!(has_left(&Ok(false)));
+        assert!(!has_left(&Ok(true)));
+        assert!(!has_left(&Err(zbus::fdo::Error::NoReply("busy".into()))));
     }
 }
