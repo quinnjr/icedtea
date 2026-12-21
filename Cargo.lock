@@ -1587,6 +1587,7 @@ dependencies = [
  "icedtea-contract",
  "icedtea-harness",
  "image-webp",
+ "jpeg-decoder",
  "precomputed-hash",
  "rustix 1.1.4",
  "selectors",

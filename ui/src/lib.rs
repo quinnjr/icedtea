@@ -12,6 +12,7 @@ pub mod a11y_bus;
 pub mod anim;
 pub mod app;
 pub mod css;
+pub(crate) mod decode;
 pub mod dnd;
 pub mod gallery;
 pub mod icons;

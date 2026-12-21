@@ -5,8 +5,9 @@
 //! ```
 //!
 //! A picture is a decoded image file, not a themed icon: it goes through
-//! `skia_rs_safe::codec` directly. Decoding is untrusted input — a truncated or
-//! hostile file yields `None`, logged once, and the node paints only its box.
+//! [`crate::decode`], which checks what a file declares before decoding it. A
+//! truncated or hostile file yields `None`, logged once, and the node paints
+//! only its box.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -17,6 +18,7 @@ use skia_rs_safe::paint::Paint;
 
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
+use crate::decode::{self, Bounds};
 use crate::layout::{Allocation, Rect};
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
@@ -56,42 +58,7 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
 /// far smaller than this anyway.
 pub const MAX_DECODED_SIDE: u32 = 1024;
 
-/// The largest side a source image may have before it is scaled to
-/// [`MAX_DECODED_SIDE`]. Its pixels often come from another process (a
-/// notification's `image-data`, an icon file it names), so the size is
-/// bounded before anything is allocated: by side, and by
-/// [`MAX_SOURCE_PIXELS`] in all.
-pub const MAX_SOURCE_SIDE: u32 = 8192;
-
-/// The most pixels a source image may have (64 MiB as RGBA).
-pub const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
-
-/// Whether a `width` x `height` source is within the bounds a
-/// [`DecodedPicture`] decodes (and then scales down if need be).
-#[must_use]
-pub fn source_fits(width: u32, height: u32) -> bool {
-    width > 0
-        && height > 0
-        && width <= MAX_SOURCE_SIDE
-        && height <= MAX_SOURCE_SIDE
-        && u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS
-}
-
-/// The largest image a [`picture`] decodes: far past any photo or wallpaper
-/// (128 megapixels, 512 MiB as RGBA), since its file is one the user or the
-/// application chose, yet short of what a damaged header can declare.
-const MAX_CHOSEN_SIDE: u32 = 32_768;
-const MAX_CHOSEN_PIXELS: u64 = 128 * 1024 * 1024;
-
-/// [`source_fits`] for a [`picture`]'s own file, within the larger bounds of
-/// one that was chosen rather than sent by another process.
-fn chosen_fits(width: u32, height: u32) -> bool {
-    width > 0
-        && height > 0
-        && width <= MAX_CHOSEN_SIDE
-        && height <= MAX_CHOSEN_SIDE
-        && u64::from(width) * u64::from(height) <= MAX_CHOSEN_PIXELS
-}
+pub use crate::decode::{MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE, source_fits};
 
 /// `image`, scaled down to fit [`MAX_DECODED_SIDE`] on both sides (aspect
 /// kept, each side at least one pixel) when it is larger.
@@ -108,136 +75,6 @@ fn bounded(image: skia_rs_safe::codec::Image) -> Option<skia_rs_safe::codec::Ima
         side(h),
         skia_rs_safe::codec::SamplingOptions::Linear,
     )
-}
-
-/// The size the codec will allocate for an encoded image, from its headers
-/// alone, so it can be checked with [`source_fits`] before decoding. The
-/// codec's own probe covers PNG, JPEG, BMP, WBMP and the like; GIF, which it
-/// decodes but has no probe for, is read here; and an ICO is sized by the
-/// image it embeds (see [`ico_embedded_size`]), not by its directory.
-fn declared_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if is_ico(bytes) {
-        return ico_embedded_size(bytes);
-    }
-    if is_png(bytes) {
-        return png_size(bytes);
-    }
-    let (w, h) = skia_rs_safe::codec::get_image_dimensions(bytes)
-        .ok()
-        .or_else(|| gif_size(bytes))?;
-    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
-}
-
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-fn is_png(bytes: &[u8]) -> bool {
-    bytes.starts_with(&PNG_MAGIC)
-}
-
-/// A PNG's size from its IHDR, which the format requires to be the first
-/// chunk (the decoder refuses any other). `None` when the first chunk is
-/// not an IHDR, rather than trusting bytes that are not one.
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.get(12..16)? != b"IHDR" {
-        return None;
-    }
-    let be32 = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    Some((be32(16)?, be32(20)?))
-}
-
-fn is_ico(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0, 0, 1, 0])
-}
-
-/// The size of the image an ICO's decoder will actually decode.
-///
-/// The directory lists each entry as at most 256x256, but the decoder then
-/// decodes the embedded PNG or BMP at whatever size *its* header declares,
-/// allocating for it before reading a pixel: a 16x16 entry can hold a PNG
-/// whose IHDR claims 65536x65536. So this picks the entry the codec picks
-/// (the largest listed, the first on a tie) and reads the embedded header.
-/// `None` for anything the decoder would not accept or this cannot read.
-fn ico_embedded_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let le16 = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-    let le32 = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    if le16(0)? != 0 || le16(2)? != 1 {
-        return None;
-    }
-    let count = usize::from(le16(4)?);
-    let side = |b: u8| if b == 0 { 256 } else { u32::from(b) };
-    let mut best: Option<(usize, u32)> = None;
-    for i in 0..count {
-        let entry = 6 + i * 16;
-        if entry + 16 > bytes.len() {
-            break;
-        }
-        let area = side(bytes[entry]) * side(bytes[entry + 1]);
-        if best.is_none_or(|(_, b)| area > b) {
-            best = Some((entry, area));
-        }
-    }
-    let (entry, _) = best?;
-    let size = usize::try_from(le32(entry + 8)?).ok()?;
-    let offset = usize::try_from(le32(entry + 12)?).ok()?;
-    let image = bytes.get(offset..offset.checked_add(size)?)?;
-    if image.is_empty() {
-        return None;
-    }
-    if is_png(image) {
-        return png_size(image);
-    }
-    // A BITMAPINFOHEADER without the file header; its height counts the
-    // colour bitmap and the AND mask, so the image is half of it.
-    let ile32 = |at: usize| Some(i32::from_le_bytes(image.get(at..at + 4)?.try_into().ok()?));
-    if u32::from_le_bytes(image.get(0..4)?.try_into().ok()?) < 40 {
-        return None;
-    }
-    let (w, h) = (ile32(4)?, ile32(8)?);
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some((w.unsigned_abs(), (h.unsigned_abs() / 2).max(1)))
-}
-
-/// A GIF's logical screen size: little-endian `u16`s after the signature.
-fn gif_size(bytes: &[u8]) -> Option<(i32, i32)> {
-    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        return None;
-    }
-    let le16 = |at: usize| {
-        Some(i32::from(u16::from_le_bytes([
-            *bytes.get(at)?,
-            *bytes.get(at + 1)?,
-        ])))
-    };
-    Some((le16(6)?, le16(8)?))
-}
-
-/// Whether `bytes` is a WebP file (a RIFF container of form `WEBP`).
-fn is_webp(bytes: &[u8]) -> bool {
-    bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
-}
-
-/// A WebP file as RGBA, its first frame for an animation. The canvas size
-/// is read from the header and checked before any pixel is decoded.
-fn decode_webp(bytes: &[u8]) -> Option<DecodedPicture> {
-    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let (width, height) = decoder.dimensions();
-    if !source_fits(width, height) {
-        return None;
-    }
-    let mut buf = vec![0u8; decoder.output_buffer_size()?];
-    decoder.read_image(&mut buf).ok()?;
-    let rgba = if decoder.has_alpha() {
-        buf
-    } else {
-        buf.as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 0xff])
-            .collect()
-    };
-    DecodedPicture::from_rgba(width, height, &rgba)
 }
 
 /// The largest file [`DecodedPicture::from_file`] reads, in bytes.
@@ -306,18 +143,7 @@ impl DecodedPicture {
     #[must_use]
     pub fn from_file(path: &Path) -> Option<Self> {
         let bytes = read_bounded(path)?;
-        if is_webp(&bytes) {
-            return decode_webp(&bytes);
-        }
-        let (width, height) = declared_size(&bytes)?;
-        if !source_fits(width, height) {
-            return None;
-        }
-        let image = skia_rs_safe::codec::decode_image(&bytes).ok()?;
-        let decoded = |side: i32| u32::try_from(side).ok();
-        if !source_fits(decoded(image.width())?, decoded(image.height())?) {
-            return None;
-        }
+        let image = decode::decode(&bytes, Bounds::UNTRUSTED)?;
         Some(DecodedPicture(std::sync::Arc::new(bounded(image)?)))
     }
 
@@ -325,13 +151,15 @@ impl DecodedPicture {
     /// toolkit renders an icon), `px` clamped to [`MAX_DECODED_SIDE`]. The
     /// file is read as [`DecodedPicture::from_file`] reads, and parsed under
     /// the icon renderer's depth and node budget. `None` for a file that is
-    /// unreadable or not an SVG document. Call it off the UI thread, as
-    /// [`DecodedPicture::from_file`].
+    /// unreadable or not an SVG document, or for a document that is not
+    /// plain vector work of a bounded size (an embedded image, a reference
+    /// outside itself, `<use>` nested into a render that never ends). Call it
+    /// off the UI thread, as [`DecodedPicture::from_file`].
     #[must_use]
     pub fn from_svg_file(path: &Path, px: i32) -> Option<Self> {
         let bytes = read_bounded(path)?;
         let text = String::from_utf8_lossy(&bytes);
-        let dom = crate::icons::svg_parse_logged(path, &text)?;
+        let dom = decode::tame_svg(crate::icons::svg_parse_logged(path, &text)?)?;
         let px = px.clamp(1, MAX_DECODED_SIDE as i32);
         // Not a symbolic icon: the palette is never consulted.
         let palette = crate::icons::Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
@@ -483,23 +311,13 @@ impl PictureC {
             PictureSource::File(path) => std::fs::read(path.as_ref()).ok()?,
             PictureSource::Bytes(bytes) => bytes.to_vec(),
         };
-        // Bounded before decoding, as `DecodedPicture::from_file` is: a small
-        // file can declare a canvas the codec would try to allocate.
-        if !declared_size(&bytes).is_some_and(|(w, h)| chosen_fits(w, h)) {
+        let image = decode::decode(&bytes, Bounds::CHOSEN);
+        if image.is_none() {
             DECODE_WARNED.call_once(|| {
                 tracing::warn!("a picture source could not be decoded; nothing is drawn");
             });
-            return None;
         }
-        match skia_rs_safe::codec::decode_image(&bytes) {
-            Ok(image) => Some(Rc::new(image)),
-            Err(_) => {
-                DECODE_WARNED.call_once(|| {
-                    tracing::warn!("a picture source could not be decoded; nothing is drawn");
-                });
-                None
-            }
-        }
+        image.map(Rc::new)
     }
 
     fn source_from(props: &Props) -> PictureSource {
@@ -645,7 +463,7 @@ mod tests {
         out
     }
 
-    /// Mutation check: bound `PictureC::decode` by `source_fits` again and
+    /// Mutation check: bound `PictureC::decode` by `Bounds::UNTRUSTED` and
     /// the wide picture is blank.
     #[test]
     fn a_chosen_picture_is_not_held_to_the_bounds_of_an_untrusted_icon() {
@@ -661,9 +479,9 @@ mod tests {
         assert_eq!(chosen.map(|i| i.width()), Some(MAX_SOURCE_SIDE as i32 + 8));
         // A 24 MP photo, an 8K wallpaper, a 108 MP phone photo.
         for (w, h) in [(6000, 4000), (7680, 4320), (12_000, 9000)] {
-            assert!(!source_fits(w, h) && chosen_fits(w, h), "{w}x{h}");
+            assert!(!source_fits(w, h) && Bounds::CHOSEN.fit(w, h), "{w}x{h}");
         }
-        assert!(!chosen_fits(65_535, 65_535), "a hostile header");
+        assert!(!Bounds::CHOSEN.fit(65_535, 65_535), "a hostile header");
     }
 
     #[test]
@@ -679,8 +497,7 @@ mod tests {
         );
     }
 
-    /// A 1x1 GIF and a 1x1 lossless WebP: formats the codec decodes but has
-    /// no header probe for.
+    /// A 1x1 GIF and a 1x1 lossless WebP.
     const GIF_1X1: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
     const WEBP_1X1: &[u8] = &[
         0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
@@ -707,6 +524,10 @@ mod tests {
                 Some((1, 1)),
                 "{name} decodes"
             );
+            // The widget shows every format an icon may have: a WebP
+            // wallpaper previews in Settings.
+            let shown = PictureC::decode(&PictureSource::File(Rc::from(path.as_path())));
+            assert_eq!(shown.map(|i| i.width()), Some(1), "{name} shows");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -733,70 +554,6 @@ mod tests {
         std::fs::write(&png_named_svg, b"not an svg").expect("write");
         assert!(DecodedPicture::from_svg_file(&png_named_svg, 40).is_none());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn oversized_gif_and_webp_headers_are_refused_before_decoding() {
-        assert_eq!(gif_size(GIF_1X1), Some((1, 1)));
-        // A GIF declaring a huge canvas is refused from its header.
-        let mut wide = GIF_1X1.to_vec();
-        wide[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
-        wide[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
-        let (w, h) = declared_size(&wide).expect("declared");
-        assert!(!source_fits(w, h));
-        // A lossless WebP declaring 16384x16384 (its header's maximum).
-        let mut huge = WEBP_1X1.to_vec();
-        huge[21..25].copy_from_slice(&(0x3fff_u32 | 0x3fff << 14).to_le_bytes());
-        assert!(decode_webp(&huge).is_none());
-        assert!(is_webp(WEBP_1X1) && !is_webp(GIF_1X1));
-    }
-
-    #[test]
-    fn an_ico_is_sized_by_the_image_it_embeds_not_its_directory() {
-        // A one-entry directory listing 16x16, pointing at a PNG whose IHDR
-        // claims 65536x65536: the codec's decoder would allocate 16 GiB for
-        // it before reading a pixel.
-        let mut png = PNG_MAGIC.to_vec();
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&65536u32.to_be_bytes());
-        png.extend_from_slice(&65536u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let mut ico = vec![0, 0, 1, 0, 1, 0];
-        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
-        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&22u32.to_le_bytes());
-        ico.extend_from_slice(&png);
-        assert_eq!(declared_size(&ico), Some((65536, 65536)));
-
-        let dir = std::env::temp_dir().join(format!("icedtea-ico-bomb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("bomb.ico");
-        std::fs::write(&path, &ico).expect("write ico");
-        assert!(
-            DecodedPicture::from_file(&path).is_none(),
-            "refused before the codec allocates for it"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // The embedded-BMP form: a BITMAPINFOHEADER whose height counts the
-        // AND mask, so 64x(2*48) is a 64x48 image.
-        let mut bmp = 40u32.to_le_bytes().to_vec();
-        bmp.extend_from_slice(&64i32.to_le_bytes());
-        bmp.extend_from_slice(&96i32.to_le_bytes());
-        bmp.resize(40, 0);
-        let mut ico = vec![0, 0, 1, 0, 1, 0];
-        ico.extend_from_slice(&[64, 48, 0, 0, 1, 0, 32, 0]);
-        ico.extend_from_slice(&(bmp.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&22u32.to_le_bytes());
-        ico.extend_from_slice(&bmp);
-        assert_eq!(declared_size(&ico), Some((64, 48)));
-        // A PNG whose first chunk is not IHDR is not sized at all.
-        let mut odd = PNG_MAGIC.to_vec();
-        odd.extend_from_slice(&[0, 0, 0, 13]);
-        odd.extend_from_slice(b"tEXt");
-        odd.extend_from_slice(&[0; 13]);
-        assert_eq!(declared_size(&odd), None);
     }
 
     #[test]

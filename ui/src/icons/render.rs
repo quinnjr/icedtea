@@ -3,7 +3,7 @@
 //! SVG goes through `render_svg_in_container`, which maps the document's
 //! `viewBox` into the target box via `preserveAspectRatio` without
 //! distorting it — GTK's icon-scaling contract exactly. PNG goes through
-//! `decode_image` and `draw_image_rect`.
+//! [`decode`] and `draw_image_rect`.
 //!
 //! Every failure is `None`, logged once per path: an icon file is untrusted
 //! input, and a theme with one corrupt PNG in it must draw `image-missing`
@@ -14,13 +14,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use skia_rs_safe::canvas::Surface;
-use skia_rs_safe::codec::{Image, decode_image};
+use skia_rs_safe::codec::Image;
 use skia_rs_safe::core::{Color, Rect};
 use skia_rs_safe::paint::Paint;
 use skia_rs_safe::svg::{SvgDom, render_svg_in_container};
 
 use super::theme::{IconFile, Palette};
 use super::{IconFormat, MAX_ICON_PX, symbolic};
+use crate::decode::{Bounds, decode};
 
 thread_local! {
     /// Paths already complained about, so a broken icon in a hot paint path
@@ -125,16 +126,12 @@ fn render_svg_file(path: &Path, px: i32, symbolic_file: bool, palette: &Palette)
 /// Decode a raster file and resample it to `px × px` if it is not already.
 fn render_raster_file(path: &Path, px: i32) -> Option<Image> {
     let bytes = read_icon_bytes(path)?;
-    let image = decode_image(&bytes)
-        .map_err(|_| log_once(path, "icon image could not be decoded"))
-        .ok()?;
-    // A small file may still declare enormous dimensions; the decoder that
-    // honoured them has already allocated, but nothing downstream needs to
-    // resample a gigapixel surface on top of it.
-    if image.width() > MAX_ICON_PX as i32 || image.height() > MAX_ICON_PX as i32 {
-        log_once(path, "icon image is larger than the icon pixel cap");
+    // The declared size is checked before anything is decoded: a small file
+    // may declare enormous dimensions.
+    let Some(image) = decode(&bytes, Bounds::ICON) else {
+        log_once(path, "icon image could not be decoded, or is too large");
         return None;
-    }
+    };
     if image.width() == px && image.height() == px {
         return Some(image);
     }
@@ -155,7 +152,7 @@ fn render_raster_file(path: &Path, px: i32) -> Option<Image> {
 
 /// SVG via `skia_rs_safe::svg::{parse_svg, render_svg_in_container}` (which
 /// honours `preserveAspectRatio`, i.e. GTK's icon-scaling contract); PNG via
-/// `skia_rs_safe::codec::decode_image` + `Canvas::draw_image_rect`.
+/// [`decode`] + `Canvas::draw_image_rect`.
 /// A decode failure resolves to `image-missing` and is **logged once per
 /// path**.
 ///
