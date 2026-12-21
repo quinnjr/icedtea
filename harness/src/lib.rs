@@ -3316,7 +3316,7 @@ impl TestClient {
         app_id: &str,
         title: &str,
     ) -> TestClient {
-        Self::map_with(socket, app_id, title, false, |state, qh| {
+        Self::map_with(socket, app_id, title, false, (0, 0), |state, qh| {
             if let (Some(mgr), Some(seat)) =
                 (state.text_input_manager.as_ref(), state.seat.as_ref())
             {
@@ -3326,7 +3326,21 @@ impl TestClient {
     }
 
     fn map(socket: &str, app_id: &str, title: &str, decorated: bool) -> TestClient {
-        Self::map_with(socket, app_id, title, decorated, |_, _| {})
+        Self::map_with(socket, app_id, title, decorated, (0, 0), |_, _| {})
+    }
+
+    /// As [`TestClient::map_toplevel`], but the client maps with a buffer
+    /// `delta` off the size it was configured to -- what a client that
+    /// snaps to a grid (a terminal's cell size) or honours its own minimum
+    /// does with its very first frame. [`TestClient::mapped_size`] reports
+    /// the size actually drawn.
+    pub fn map_toplevel_drawn(
+        socket: &str,
+        app_id: &str,
+        title: &str,
+        delta: (i32, i32),
+    ) -> TestClient {
+        Self::map_with(socket, app_id, title, false, delta, |_, _| {})
     }
 
     fn map_with(
@@ -3334,6 +3348,7 @@ impl TestClient {
         app_id: &str,
         title: &str,
         decorated: bool,
+        delta: (i32, i32),
         pre_map: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>),
     ) -> TestClient {
         let (conn, mut queue, qh, mut state) = connect_and_bind(socket);
@@ -3353,6 +3368,7 @@ impl TestClient {
             Some((w, h)) if w > 0 && h > 0 => (w, h),
             _ => FALLBACK_SIZE,
         };
+        let (w, h) = (w + delta.0, h + delta.1);
         let (shm_file, pool, buffer) = create_shm_buffer(&shm, &qh, w, h);
 
         surface.attach(Some(&buffer), 0, 0);
