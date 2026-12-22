@@ -17,6 +17,9 @@ use icedtea_registry_schema::{Config, KeyCombo, MODIFIER_TOKENS, keysym_to_key_n
 pub struct Model {
     pub working: Config,
     pub saved: Config,
+    /// Whether these came from the registry. If not they are the defaults, which
+    /// must not replace what is saved there.
+    pub is_loaded: bool,
 }
 
 impl Model {
@@ -24,10 +27,14 @@ impl Model {
     /// unreachable) into a fresh working copy whose `saved` snapshot matches,
     /// so a freshly-loaded `Model` is never dirty.
     pub fn load(registry: &Registry) -> Self {
-        let cfg = Config::load_or_default(registry);
+        let loaded = Config::load(registry)
+            .inspect_err(|err| tracing::error!(%err, "cannot read the saved settings"));
+        let is_loaded = loaded.is_ok();
+        let cfg = loaded.unwrap_or_default();
         Self {
             working: cfg.clone(),
             saved: cfg,
+            is_loaded,
         }
     }
 
@@ -40,9 +47,7 @@ impl Model {
     /// Discard any unsaved edits: reload the registry into both `working` and
     /// `saved`, so `is_dirty()` is `false` immediately after.
     pub fn revert(&mut self, registry: &Registry) {
-        let cfg = Config::load_or_default(registry);
-        self.working = cfg.clone();
-        self.saved = cfg;
+        *self = Self::load(registry);
     }
 }
 
@@ -508,6 +513,16 @@ mod tests {
             reloaded.displays, persisted,
             "Apply must not clobber persisted displays"
         );
+    }
+
+    #[test]
+    fn a_model_knows_whether_it_was_read() {
+        assert!(Model::load(&direct()).is_loaded);
+        // A registry that has none of it.
+        let schema = icedtea_registry::Schema::new(Vec::new()).unwrap();
+        let store = icedtea_registry::Store::in_memory(schema).unwrap();
+        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert!(!Model::load(&registry).is_loaded);
     }
 
     #[test]
