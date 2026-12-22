@@ -24,6 +24,8 @@ struct FakeWm {
     display: Mutex<String>,
     /// How long it takes to answer.
     delay: Mutex<Duration>,
+    /// How often it was locked, if it tells.
+    count: Mutex<Option<u32>>,
     /// What a locker's connection is to be.
     connection: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
@@ -62,6 +64,10 @@ impl WmClient for FakeWm {
         self.connection.lock().unwrap().take().map(Into::into)
     }
 
+    fn lock_count(&self) -> Option<u32> {
+        *self.count.lock().unwrap()
+    }
+
     fn quit(&self) -> bool {
         false
     }
@@ -90,6 +96,7 @@ impl Session {
             screen: Mutex::new(screen),
             display: Mutex::new("wayland-1".to_string()),
             delay: Mutex::default(),
+            count: Mutex::default(),
             connection: Mutex::default(),
         });
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
@@ -331,6 +338,55 @@ fn a_lock_that_is_asked_for_while_the_old_locker_ends_is_kept() {
     session.wait_for_lockers(2);
 }
 
+/// As a wrapper that starts nothing, or one that cannot reach the compositor and
+/// says so in good order. The desktop is open, and nobody unlocked it.
+#[test]
+fn a_locker_that_ends_in_good_order_without_a_lock_has_failed() {
+    let session = Session::new(LockScreen::Unlocked, "exit 0");
+    *session.wm.count.lock().unwrap() = Some(3);
+    session.flow.on_lock();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.troubles().is_empty() {
+        assert!(Instant::now() < deadline, "the user is not told");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(session.troubles(), [Trouble::NotLocking]);
+    assert_eq!(session.lockers().len(), 5);
+    assert_eq!(session.unlocks(), 0, "logind was told of an unlock");
+}
+
+/// `swaylock &`: the shell is gone at once, and swaylock takes its time.
+#[test]
+fn what_a_locker_left_in_the_background_gets_to_lock() {
+    let session = Session::new(LockScreen::Unlocked, "sleep 4 & exit 0");
+    session.flow.adopt_lockers();
+    *session.wm.count.lock().unwrap() = Some(3);
+    session.flow.on_lock();
+    session.wait_for_lockers(1);
+    session.no_more_lockers_than(1);
+    // It ends, and has not locked either.
+    session.wait_for_lockers(2);
+    session.wm.set(SHOWN);
+    *session.wm.count.lock().unwrap() = Some(4);
+    session.flow.on_session_lock_changed(true);
+    std::thread::sleep(Duration::from_secs(3));
+    session.no_more_lockers_than(2);
+    assert_eq!(session.troubles(), []);
+}
+
+/// It locked and unlocked before anyone looked.
+#[test]
+fn a_locker_that_was_quick_to_unlock_is_not_started_again() {
+    let session = Session::new(LockScreen::Unlocked, "sleep 0.5");
+    *session.wm.count.lock().unwrap() = Some(3);
+    session.flow.on_lock();
+    session.wait_for_lockers(1);
+    *session.wm.count.lock().unwrap() = Some(4);
+    session.no_more_lockers_than(1);
+    assert_eq!(session.unlocks(), 1);
+    assert_eq!(session.troubles(), []);
+}
+
 /// logind hears of an unlock by a locker that nobody waits for.
 #[test]
 fn an_unlock_by_a_locker_in_the_background_is_passed_on_once() {
@@ -541,7 +597,16 @@ fn idle_locking_follows_the_compositor_to_another_socket() {
     std::thread::sleep(Duration::from_secs(1));
     assert!(listeners[1].accept().is_err(), "it is off");
     idle.set_timeout(Some(60_000));
-    accept(&listeners[1]);
+    let mut last = accept(&listeners[1]);
+    // As from a slider: no change is taken for a connection that failed.
+    let started = Instant::now();
+    for seconds in 1..=6 {
+        idle.set_timeout(Some(60_000 + seconds * 1000));
+        is_over(&mut last);
+        last = accept(&listeners[1]);
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
     for n in [1, 2] {
         let _ = std::fs::remove_file(runtime_dir.join(name(n)));
     }

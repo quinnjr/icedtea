@@ -48,6 +48,7 @@ const QUIT_MEMBER: &str = "Quit";
 const LOCK_SCREEN_MEMBER: &str = "LockScreen";
 const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
 const LOCKER_CONNECTION_MEMBER: &str = "LockerConnection";
+const LOCK_COUNT_MEMBER: &str = "LockCount";
 
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
 /// (`(seq, locked)` on the wire, `compositor/src/dbus.rs`'s emitter arm).
@@ -119,6 +120,11 @@ pub trait WmClient {
     }
     /// A connection to it that it knows for its session daemon's, for a locker.
     fn locker_connection(&self) -> Option<OwnedFd> {
+        None
+    }
+    /// How often it was locked since that compositor started. `None` if it does not
+    /// tell.
+    fn lock_count(&self) -> Option<u32> {
         None
     }
     /// End the session through the compositor's `Quit` path. Returns whether
@@ -292,6 +298,13 @@ impl WmClient for ZbusWmClient {
             .inspect_err(|err| tracing::warn!(%err, "no connection for the locker"))
             .ok()
             .map(Into::into)
+    }
+
+    fn lock_count(&self) -> Option<u32> {
+        self.call(LOCK_COUNT_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<u32>())
+            .inspect_err(|err| tracing::warn!(%err, "the compositor does not count its locks"))
+            .ok()
     }
 
     fn quit(&self) -> bool {

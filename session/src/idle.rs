@@ -113,6 +113,8 @@ enum SessionEnd {
     /// The compositor connection dropped (or the initial roundtrip failed):
     /// reconnect and re-arm.
     Disconnected,
+    /// There is another timeout, which takes another connection.
+    Retimed,
     /// No idle protocol/seat/notification was advertised after a settled
     /// roundtrip. Retried a bounded number of times (a compositor restart can
     /// race global advertisement), then treated as terminal.
@@ -177,6 +179,10 @@ fn run_reconnecting<S>(
                 }
                 std::thread::sleep(backoff);
                 backoff = policy.next(backoff);
+            }
+            SessionEnd::Retimed => {
+                unsupported_streak = 0;
+                backoff = policy.min;
             }
             SessionEnd::Unsupported => {
                 unsupported_streak += 1;
@@ -359,6 +365,8 @@ struct Idle {
     timeout_ms: Option<u32>,
     /// The connection that has the timer.
     live: Option<UnixStream>,
+    /// Whether that was ended for another timeout.
+    retimed: bool,
 }
 
 /// The idle-lock client, on its own thread, and after how long it locks.
@@ -381,12 +389,21 @@ impl IdleLock {
         // another.
         if let Some(live) = idle.live.take() {
             let _ = live.shutdown(std::net::Shutdown::Both);
+            idle.retimed = true;
         }
         self.idle.1.notify_all();
     }
 
     fn idle(&self) -> MutexGuard<'_, Idle> {
         self.idle.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why a connection ended that did so with `end`.
+    fn ended(&self, end: SessionEnd) -> SessionEnd {
+        match std::mem::take(&mut self.idle().retimed) {
+            true => SessionEnd::Retimed,
+            false => end,
+        }
     }
 
     /// Wait until there is a timeout.
@@ -402,7 +419,11 @@ impl IdleLock {
         self.wait_until_wanted();
         let stream = connect_with_retry(flow)?;
         // Before the timeout is read: from here on a new one ends this.
-        self.idle().live = Some(stream.try_clone()?);
+        let live = stream.try_clone()?;
+        let mut idle = self.idle();
+        idle.live = Some(live);
+        idle.retimed = false;
+        drop(idle);
         open(stream)
     }
 }
@@ -425,8 +446,8 @@ pub fn spawn(flow: Arc<LockFlow>, timeout_ms: Option<u64>) -> io::Result<IdleLoc
                 |conn| {
                     let timeout_ms = client.idle().timeout_ms;
                     match timeout_ms {
-                        Some(timeout_ms) => run_session(conn, timeout_ms, &flow),
-                        None => SessionEnd::Disconnected,
+                        Some(timeout_ms) => client.ended(run_session(conn, timeout_ms, &flow)),
+                        None => SessionEnd::Retimed,
                     }
                 },
                 BackoffPolicy::PRODUCTION,
