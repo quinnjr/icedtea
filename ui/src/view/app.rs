@@ -523,6 +523,14 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+impl AppError {
+    /// See [`SurfaceError::is_disconnect`].
+    #[must_use]
+    pub fn is_disconnect(&self) -> bool {
+        matches!(self, Self::Surface(err) if err.is_disconnect())
+    }
+}
+
 impl From<SurfaceError> for AppError {
     fn from(value: SurfaceError) -> Self {
         AppError::Surface(value)

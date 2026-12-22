@@ -837,13 +837,7 @@ pub(crate) struct WindowState {
     /// A paint found every buffer still held, so the next `wl_buffer.release`
     /// makes a repaint due.
     starved: bool,
-    /// A pending scroll frame, accumulated until `wl_pointer.frame`.
-    axis: Option<Scroll>,
-    /// The notches of the wheel in it, `(horizontal, vertical)`, as far as the
-    /// compositor counts them.
-    notches: (i32, i32),
-    /// See [`Scroll::wheel_steps`].
-    ahead: (f32, f32),
+    axes: Axes,
     /// Set by Task 14's popup dispatch.
     #[allow(dead_code)]
     pub(crate) popup_events: Vec<InputEvent>,
@@ -892,9 +886,7 @@ impl WindowState {
             closed: false,
             repaint_due: false,
             starved: false,
-            axis: None,
-            notches: (0, 0),
-            ahead: (0.0, 0.0),
+            axes: Axes::default(),
             popup_events: Vec::new(),
             popup_configures: Vec::new(),
             surface_targets: Vec::new(),
@@ -3385,30 +3377,94 @@ fn scroll_source_of(source: WEnum<wl_pointer::AxisSource>) -> ScrollSource {
     }
 }
 
-/// Fold one `wl_pointer.axis` event into the scroll frame being assembled.
-///
-/// `axis`, `axis_source` and `axis_stop` are separate events that mean
-/// nothing apart: two axes reported within the same frame are one diagonal
-/// scroll, not two, so this accumulates rather than overwrites.
-fn accumulate_axis(
-    pending: &mut Option<Scroll>,
-    axis: WEnum<wl_pointer::Axis>,
-    value: f32,
-    time_ms: u32,
-) {
-    let scroll = pending.get_or_insert(Scroll {
-        dx: 0.0,
-        dy: 0.0,
-        source: ScrollSource::Unknown,
-        stop: false,
-        time_ms,
-    });
-    match axis {
-        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => scroll.dx += value,
-        WEnum::Value(wl_pointer::Axis::VerticalScroll) => scroll.dy += value,
-        _ => {}
+/// What the pointer scrolls while it is on a surface.
+#[derive(Debug)]
+struct Axes {
+    /// The frame being assembled, until `wl_pointer.frame`.
+    ///
+    /// `axis`, `axis_source` and `axis_stop` are separate events that mean
+    /// nothing apart: two axes reported within the same frame are one diagonal
+    /// scroll, not two, so they are added up.
+    frame: Option<Scroll>,
+    /// The notches of the wheel in it, `(horizontal, vertical)`, as far as the
+    /// compositor counts them.
+    notches: (i32, i32),
+    /// See [`Scroll::wheel_steps`].
+    ahead: (f32, f32),
+    /// The source of the last frame, for one that only says that it is over.
+    source: ScrollSource,
+}
+
+impl Default for Axes {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            notches: (0, 0),
+            ahead: (0.0, 0.0),
+            source: ScrollSource::Unknown,
+        }
     }
-    scroll.time_ms = time_ms;
+}
+
+impl Axes {
+    /// Take in `event`, whatever it is. Returns the scroll that it completes.
+    fn hear(&mut self, event: &wl_pointer::Event) -> Option<Scroll> {
+        match event {
+            // Of one visit nothing is left for the next.
+            wl_pointer::Event::Enter { .. } | wl_pointer::Event::Leave { .. } => {
+                *self = Self::default();
+            }
+            wl_pointer::Event::Axis { time, axis, value } => {
+                let scroll = self.frame();
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => scroll.dx += *value as f32,
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => scroll.dy += *value as f32,
+                    _ => {}
+                }
+                scroll.time_ms = *time;
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => match axis {
+                WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                    self.notches.0 = self.notches.0.saturating_add(*discrete);
+                }
+                WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                    self.notches.1 = self.notches.1.saturating_add(*discrete);
+                }
+                _ => {}
+            },
+            wl_pointer::Event::AxisSource { axis_source } => {
+                self.frame().source = scroll_source_of(*axis_source);
+            }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                let scroll = self.frame();
+                scroll.stop = true;
+                scroll.time_ms = *time;
+            }
+            wl_pointer::Event::Frame => {
+                let notches = std::mem::take(&mut self.notches);
+                let mut scroll = self.frame.take()?;
+                let only_stops = scroll.stop && (scroll.dx, scroll.dy) == (0.0, 0.0);
+                if only_stops && scroll.source == ScrollSource::Unknown {
+                    scroll.source = self.source;
+                }
+                self.source = scroll.source;
+                scroll.wheel_steps(notches, &mut self.ahead);
+                return Some(scroll);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn frame(&mut self) -> &mut Scroll {
+        self.frame.get_or_insert(Scroll {
+            dx: 0.0,
+            dy: 0.0,
+            source: ScrollSource::Unknown,
+            stop: false,
+            time_ms: 0,
+        })
+    }
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
@@ -3420,6 +3476,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Some(scroll) = state.axes.hear(&event) {
+            state.events.push(InputEvent::Scroll(scroll));
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -3464,51 +3523,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                     serial,
                     time_ms: time,
                 });
-            }
-            wl_pointer::Event::Axis { time, axis, value } => {
-                accumulate_axis(&mut state.axis, axis, value as f32, time);
-            }
-            wl_pointer::Event::AxisDiscrete { axis, discrete } => match axis {
-                WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
-                    state.notches.0 = state.notches.0.saturating_add(discrete);
-                }
-                WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
-                    state.notches.1 = state.notches.1.saturating_add(discrete);
-                }
-                _ => {}
-            },
-            wl_pointer::Event::AxisSource { axis_source } => {
-                let source = scroll_source_of(axis_source);
-                state
-                    .axis
-                    .get_or_insert(Scroll {
-                        dx: 0.0,
-                        dy: 0.0,
-                        source,
-                        stop: false,
-                        time_ms: 0,
-                    })
-                    .source = source;
-            }
-            wl_pointer::Event::AxisStop { time, .. } => {
-                let scroll = state.axis.get_or_insert(Scroll {
-                    dx: 0.0,
-                    dy: 0.0,
-                    source: ScrollSource::Unknown,
-                    stop: true,
-                    time_ms: time,
-                });
-                scroll.stop = true;
-                scroll.time_ms = time;
-            }
-            // One `frame` is one logical scroll: the axis, its source and its
-            // stop arrive as separate events and mean nothing apart.
-            wl_pointer::Event::Frame => {
-                let notches = std::mem::take(&mut state.notches);
-                if let Some(mut scroll) = state.axis.take() {
-                    scroll.wheel_steps(notches, &mut state.ahead);
-                    state.events.push(InputEvent::Scroll(scroll));
-                }
             }
             _ => {}
         }
@@ -4020,68 +4034,159 @@ mod tests {
         );
     }
 
+    /// Whole frames as they are sent, and what is made of each: the distance, the source
+    /// and whether it is over.
+    // Mutation check: overwrite an axis, guess a source, keep what is ahead of a notch or
+    // the source for the next visit, or do not keep it for the end of a gesture.
     #[test]
-    fn a_scroll_is_assembled_across_its_parts_and_emitted_whole() {
-        // `axis`, `axis_source` and `axis_stop` are separate events and mean
-        // nothing apart: two axes in one frame are one diagonal scroll, not two.
-        use super::accumulate_axis;
-        use wayland_client::WEnum;
-        use wayland_client::protocol::wl_pointer;
-
-        let mut pending = None;
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::VerticalScroll),
-            -10.0,
-            5,
-        );
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::HorizontalScroll),
-            4.0,
-            5,
-        );
-        accumulate_axis(
-            &mut pending,
-            WEnum::Value(wl_pointer::Axis::VerticalScroll),
-            -6.0,
-            7,
-        );
-        let scroll = pending.take().expect("a pending scroll");
-        assert_eq!(scroll.dy, -16.0, "the two vertical steps accumulate");
-        assert_eq!(scroll.dx, 4.0);
-        assert_eq!(scroll.time_ms, 7, "the latest timestamp wins");
-        assert!(pending.is_none(), "taking the frame clears it");
-    }
-
-    #[test]
-    fn an_unknown_axis_or_source_is_ignored_rather_than_guessed() {
-        use super::{accumulate_axis, scroll_source_of};
+    fn a_scroll_is_what_its_frame_says() {
+        use super::Axes;
         use crate::window::pointer::ScrollSource;
-        use wayland_client::WEnum;
-        use wayland_client::protocol::wl_pointer;
+        use ScrollSource::{Finger, Unknown, Wheel, WheelTilt};
+        use wayland_client::protocol::{wl_pointer, wl_surface};
+        use wayland_client::{Connection, Proxy, WEnum};
+        use wl_pointer::{Axis, AxisSource, Event};
 
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::Finger)),
-            ScrollSource::Finger
-        );
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::Wheel)),
-            ScrollSource::Wheel
-        );
-        assert_eq!(
-            scroll_source_of(WEnum::Value(wl_pointer::AxisSource::WheelTilt)),
-            ScrollSource::WheelTilt
-        );
-        assert_eq!(scroll_source_of(WEnum::Unknown(99)), ScrollSource::Unknown);
-        let mut pending = None;
-        accumulate_axis(&mut pending, WEnum::Unknown(7), 10.0, 1);
-        assert!(
-            pending.as_ref().is_none_or(|s| s.dx == 0.0 && s.dy == 0.0),
-            "an unknown axis moved something"
-        );
-        let source = pending.map(|scroll| scroll.source);
-        assert_eq!(source, Some(ScrollSource::Unknown), "none was sent");
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().expect("a socket");
+        let connection = Connection::from_socket(socket).expect("a connection");
+        let surface = wl_surface::WlSurface::inert(connection.backend().downgrade());
+        let enter = || Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            surface_x: 0.0,
+            surface_y: 0.0,
+        };
+        let leave = || Event::Leave {
+            serial: 1,
+            surface: surface.clone(),
+        };
+        let axis = |axis, value| Event::Axis {
+            time: 1,
+            axis: WEnum::Value(axis),
+            value,
+        };
+        let down = |value| axis(Axis::VerticalScroll, value);
+        let notch = || Event::AxisDiscrete {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            discrete: 1,
+        };
+        let source = |source| Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        };
+        let stop = || Event::AxisStop {
+            time: 2,
+            axis: WEnum::Value(Axis::VerticalScroll),
+        };
+        type Frame = (Vec<Event>, Option<(f32, f32, ScrollSource, bool)>);
+        let cases: Vec<(&str, Vec<Frame>)> = vec![
+            (
+                "both axes, in parts",
+                vec![(
+                    vec![down(-10.0), axis(Axis::HorizontalScroll, 4.0), down(-6.0)],
+                    Some((4.0, -16.0, Unknown, false)),
+                )],
+            ),
+            ("nothing", vec![(vec![], None)]),
+            (
+                "axes and sources to come",
+                vec![(
+                    vec![
+                        Event::AxisSource {
+                            axis_source: WEnum::Unknown(99),
+                        },
+                        Event::Axis {
+                            time: 1,
+                            axis: WEnum::Unknown(7),
+                            value: 10.0,
+                        },
+                    ],
+                    Some((0.0, 0.0, Unknown, false)),
+                )],
+            ),
+            (
+                "a tilted wheel",
+                vec![(
+                    vec![source(AxisSource::WheelTilt), down(15.0), notch()],
+                    Some((0.0, 60.0, WheelTilt, false)),
+                )],
+            ),
+            (
+                "a finger, and its end with and without a source",
+                vec![
+                    (
+                        vec![source(AxisSource::Finger), down(9.0)],
+                        Some((0.0, 9.0, Finger, false)),
+                    ),
+                    (vec![stop()], Some((0.0, 0.0, Finger, true))),
+                    (
+                        vec![source(AxisSource::Finger), stop()],
+                        Some((0.0, 0.0, Finger, true)),
+                    ),
+                ],
+            ),
+            (
+                "what moves without a source is no finger",
+                vec![
+                    (
+                        vec![source(AxisSource::Finger), down(9.0)],
+                        Some((0.0, 9.0, Finger, false)),
+                    ),
+                    (vec![down(9.0)], Some((0.0, 9.0, Unknown, false))),
+                    (vec![stop()], Some((0.0, 0.0, Unknown, true))),
+                ],
+            ),
+            (
+                "half a notch, and the rest of it",
+                vec![
+                    (
+                        vec![source(AxisSource::Wheel), down(7.5)],
+                        Some((0.0, 30.0, Wheel, false)),
+                    ),
+                    (
+                        vec![source(AxisSource::Wheel), down(7.5), notch()],
+                        Some((0.0, 30.0, Wheel, false)),
+                    ),
+                ],
+            ),
+        ];
+        for (what, frames) in cases {
+            let mut axes = Axes::default();
+            for (events, expected) in frames {
+                for event in events {
+                    assert_eq!(axes.hear(&event), None, "{what}");
+                }
+                let scroll = axes.hear(&Event::Frame);
+                let scroll = scroll.map(|s| (s.dx, s.dy, s.source, s.stop));
+                assert_eq!(scroll, expected, "{what}");
+            }
+        }
+        // The pointer went away with half a notch and a finger, in either order.
+        for between in [vec![leave()], vec![enter()], vec![leave(), enter()]] {
+            let what = format!("{between:?}");
+            let mut axes = Axes::default();
+            for event in [source(AxisSource::Wheel), down(7.5), Event::Frame] {
+                axes.hear(&event);
+            }
+            axes.hear(&down(100.0));
+            for event in &between {
+                axes.hear(event);
+            }
+            assert_eq!(axes.hear(&Event::Frame), None, "{what}: half a frame");
+            for event in [source(AxisSource::Wheel), down(15.0), notch()] {
+                axes.hear(&event);
+            }
+            let scroll = axes.hear(&Event::Frame).expect("a scroll");
+            assert_eq!(scroll.dy, 60.0, "{what}: a whole notch");
+            for event in [source(AxisSource::Finger), down(1.0), Event::Frame] {
+                axes.hear(&event);
+            }
+            for event in &between {
+                axes.hear(event);
+            }
+            axes.hear(&stop());
+            let scroll = axes.hear(&Event::Frame).expect("a scroll");
+            assert_eq!(scroll.source, Unknown, "{what}: another's end");
+        }
     }
 
     #[test]

@@ -239,7 +239,15 @@ fn a_notification_daemon_that_hangs_is_not_waited_for() {
             }
         }
     });
-    login.inhibited.1.store(true, Ordering::Relaxed);
+    {
+        // To be locked, and with nothing: that lasts.
+        use icedtea_registry_schema::power::LOCK_IDLE_TIMEOUT_MS;
+        let db = login.dir.path().join("registry.redb");
+        let store = icedtea_registry::Store::open(&db, icedtea_registry_schema::schema());
+        let timeout = icedtea_registry::Value::Uint(600_000);
+        let set = store.expect("a store").set(LOCK_IDLE_TIMEOUT_MS, &timeout);
+        set.expect("set the timeout");
+    }
     let _daemon = login.start();
     // Also a second time, so the first one is over.
     wait_for("questions", || calls.lock().expect("lock").len() > 1);
@@ -301,19 +309,19 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
         (
             power::LOCKER_COMMAND,
             "This computer is not locked",
-            "The lock command that is set is damaged",
+            "then set the lock command again. It is damaged",
             "the locker_command is damaged",
         ),
         (
             power::LOCK_IDLE_TIMEOUT_MS,
             "A lock setting is damaged",
-            "What cannot be is taken for yes",
+            "Until then it locks when idle and before sleep",
             "timeout_ms=Some(600000)",
         ),
         (
             power::LOCK_BEFORE_SLEEP,
             "A lock setting is damaged",
-            "What cannot be is taken for yes",
+            "Until then it locks when idle and before sleep",
             "my-own-locker --now",
         ),
     ] {
@@ -351,7 +359,7 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
                 .emit_signal(None::<&str>, SESSION_PATH, session, "Lock", &())
                 .expect("emit");
             wait_for("second notice", || told.1.lock().expect("lock").len() > 1);
-            assert!(told.1.lock().expect("lock")[1].starts_with(text));
+            assert!(told.1.lock().expect("lock")[1].contains(text));
         }
     }
 }

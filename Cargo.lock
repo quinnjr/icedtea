@@ -1597,6 +1597,7 @@ dependencies = [
  "icedtea-notifications",
  "icedtea-registry",
  "icedtea-registry-schema",
+ "icedtea-session",
  "icedtea-settings",
  "icedtea-ui",
  "jiff",

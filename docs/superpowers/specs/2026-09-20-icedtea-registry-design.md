@@ -364,8 +364,11 @@ read. An import that fails is tried again at every start. `icedtea-registryd
 --import <config.redb>` does the same by hand, at any time, and fails if it did
 not import: when a daemon is already serving, or when the file is missing,
 corrupt or without settings. Neither overwrites a key that is set by then, if
-only to what cannot be read, nor one that was reset before the first import. The mapping is
-mechanical:
+only to what cannot be read, nor one that was reset before the first import. An
+old shortcut or locker command that is there but cannot be read becomes a damaged
+row, of which the user hears, and not a missing one. What a start does, with
+`--import` or without, is decided in one place, `plan` in `registryd`. The mapping
+is mechanical:
 
 | Today | Registry |
 |-------|----------|

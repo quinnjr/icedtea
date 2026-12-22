@@ -26,6 +26,7 @@ use crate::widgets::{
     Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, focus_on_press, is_for_child,
     left_press, shift_event,
 };
+use crate::window::pointer::{Scroll, WHEEL_STEP};
 
 /// Delay before a held stepper starts repeating, and the initial interval.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -117,6 +118,8 @@ pub struct SpinButtonC {
     typed: bool,
     /// A number was among what was typed, and is the value.
     entered: bool,
+    /// How far it was scrolled since the last step, in px.
+    scrolled: f32,
 }
 
 /// The pixel width (horizontal form) or height (vertical form) reserved for
@@ -222,6 +225,25 @@ impl SpinButtonC {
         }
     }
 
+    /// The steps up that are due after `scroll`: one for each notch of a wheel, or for as
+    /// far on a touchpad, however it is sent.
+    fn steps_scrolled(&mut self, scroll: &Scroll) -> i32 {
+        // A notch in parts may be a little less than one.
+        const ALMOST: f32 = 0.01;
+        if scroll.dy * self.scrolled < 0.0 {
+            // It was turned back.
+            self.scrolled = 0.0;
+        }
+        self.scrolled += scroll.dy;
+        let notches = self.scrolled / WHEEL_STEP;
+        let whole = (notches + ALMOST.copysign(notches)).trunc();
+        self.scrolled -= whole * WHEEL_STEP;
+        if scroll.stop {
+            self.scrolled = 0.0;
+        }
+        -(whole as i32)
+    }
+
     /// The `up`/`down` stepper hit boxes, in the root node's own border-box
     /// space — see [`STEPPER_SIZE`] for why these are computed rather than
     /// read off `local_rect`.
@@ -291,6 +313,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             orientation,
             typed: false,
             entered: false,
+            scrolled: 0.0,
         };
         this.arrange(node);
         this
@@ -409,16 +432,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             if !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
                 return Vec::new();
             }
-            // Sideways, or the end of a gesture.
-            if scroll.dy == 0.0 {
+            let steps = self.steps_scrolled(scroll);
+            // Not sideways, nor the end of a gesture.
+            cx.handled |= scroll.dy != 0.0;
+            if steps == 0 {
                 return Vec::new();
             }
-            let steps = if scroll.dy > 0.0 { -1 } else { 1 };
             let before = self.adj.value;
             self.end_typing();
             self.step_by(steps, false);
-            cx.handled = true;
             return self.tell(before, cx);
+        }
+        if matches!(ev, Event::PointerLeave) {
+            self.scrolled = 0.0;
         }
         let Event::Key(key) = ev else {
             return Vec::new();

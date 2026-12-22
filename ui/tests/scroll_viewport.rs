@@ -474,6 +474,68 @@ fn the_wheel_passes_an_unfocused_spin_button_by() {
     assert!(!seen.contains(&Msg::Clicked(999)), "{seen:?}");
 }
 
+/// One that has the focus steps once for each notch, or for as far on a touchpad, and
+/// keeps the rest from the page around it.
+// Mutation check: step at every event, step once however far, forget the rest of a
+// step, or keep it over a turn, the end of a gesture or another visit.
+#[test]
+fn a_focused_spin_button_steps_once_for_each_notch() {
+    let shape = |_: &Model| {
+        let spin = icedtea_ui::widgets::spin_button::spin_button(50.0, 0.0, 100.0)
+            .halign(Align::Fill)
+            .height_request(100)
+            .on_value_changed(|value| Msg::Clicked(value as usize));
+        framed(
+            scrolled_window(box_(Orientation::Vertical, [spin, rows(ROWS)]))
+                .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let end = || {
+        ScriptStep::Event(InputEvent::Scroll(Scroll {
+            dx: 0.0,
+            dy: 0.0,
+            source: ScrollSource::Finger,
+            stop: true,
+            time_ms: 0,
+        }))
+    };
+    let enter = || ScriptStep::Event(InputEvent::pointer_enter(20.0, 60.0, 1));
+    let parts = |count: usize| (0..count).map(|_| wheel(60.0 / count as f32)).collect();
+    type Case = (&'static str, Vec<ScriptStep<Msg>>, &'static [usize]);
+    let cases: Vec<Case> = vec![
+        ("a notch", vec![wheel(60.0)], &[49]),
+        ("up", vec![wheel(-60.0)], &[51]),
+        ("three at once", vec![wheel(180.0)], &[47]),
+        ("in quarters", parts(4), &[49]),
+        ("in sevenths", parts(7), &[49]),
+        ("in hundredths", parts(100), &[49]),
+        ("not quite", vec![wheel(58.0)], &[]),
+        ("one and a half", vec![wheel(90.0), wheel(30.0)], &[49, 48]),
+        (
+            "turned back",
+            vec![wheel(45.0), wheel(-45.0), wheel(-15.0)],
+            &[51],
+        ),
+        ("two gestures", vec![wheel(58.0), end(), wheel(58.0)], &[]),
+        (
+            "two visits",
+            vec![
+                wheel(58.0),
+                ScriptStep::Event(InputEvent::PointerLeave),
+                enter(),
+                wheel(58.0),
+            ],
+            &[],
+        ),
+    ];
+    for (what, scrolls, expected) in cases {
+        let focus = vec![enter(), press(true), press(false)];
+        let (_, seen, _) = run(shape, steps(vec![settle(), focus, scrolls, settle()]));
+        let expected: Vec<Msg> = expected.iter().map(|v| Msg::Clicked(*v)).collect();
+        assert_eq!(seen, expected, "{what}");
+    }
+}
+
 /// New content in a scroller starts at its top, not where the old one was.
 #[test]
 fn different_content_starts_at_the_top() {
