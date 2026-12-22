@@ -43,7 +43,7 @@ impl Policy {
     ///
     /// When the registry cannot be read, or when what is damaged is the locker and
     /// none is known: nothing can stand in for that one.
-    fn load(reg: &Registry, known: Option<&Power>) -> Result<Policy, RegistryError> {
+    pub fn load(reg: &Registry, known: Option<&Power>) -> Result<Policy, RegistryError> {
         let mut damaged = Vec::new();
         let locker_command = match strict(reg, LOCKER_COMMAND, as_opt_str) {
             Err(err) if is_damage(&err) => {

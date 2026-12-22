@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn a_damaged_setting_does_not_leave_the_desktop_open() {
         use icedtea_registry_schema::power::{
-            LOCK_BEFORE_SLEEP, LOCK_IDLE_TIMEOUT_MS, LOCKER_COMMAND, follow,
+            LOCK_BEFORE_SLEEP, LOCK_IDLE_TIMEOUT_MS, LOCKER_COMMAND, Policy,
         };
         let set = |command: Option<&str>, lock_before_sleep| Power {
             locker_command: command.map(str::to_string),
@@ -356,22 +356,19 @@ mod tests {
                 if !is_later {
                     damage();
                 }
-                let known = Arc::new(Mutex::new(None));
-                let learned = Arc::clone(&known);
-                let (heard_tx, heard) = crossbeam_channel::unbounded();
-                follow(Some(registry), move |policy| {
-                    learn(&learned, policy);
-                    let _ = heard_tx.send(());
-                })
-                .expect("follow");
-                let next = || heard.recv_timeout(Duration::from_secs(20)).expect("heard");
-                next();
+                // As `follow` does it, which would look again only after a while: nobody
+                // says of this store that it has changed.
+                let known = Mutex::new(None);
+                let follow = |known_before: Option<&Power>| {
+                    learn(&known, Policy::load(&registry, known_before));
+                };
+                follow(None);
                 if is_later {
-                    let wanted = is_wanted(known.lock().expect("known").as_ref());
+                    let before = known.lock().expect("known").clone();
                     let expected = stored.locker_command.is_some() && stored.lock_before_sleep;
-                    assert_eq!(wanted, expected, "control");
+                    assert_eq!(is_wanted(before.as_ref()), expected, "control");
                     damage();
-                    next();
+                    follow(before.as_ref());
                 }
                 let known = known.lock().expect("known");
                 assert!(is_wanted(known.as_ref()), "{path}, {is_later}: {known:?}");
