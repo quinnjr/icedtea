@@ -72,7 +72,8 @@ pub enum LockState {
 pub enum LockScreen {
     Unlocked,
     Locked {
-        /// Whether a lock screen is on it, whoever started that.
+        /// Whether a lock screen is on it, whoever started that, or there is no
+        /// output for one.
         shown: bool,
     },
     /// The compositor did not answer. It says nothing about the lock: a

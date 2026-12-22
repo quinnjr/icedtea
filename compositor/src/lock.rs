@@ -421,6 +421,11 @@ impl State {
         self.session_locked && self.lock_screen.showing.0.is_empty()
     }
 
+    /// Whether there is a lock screen, or no output that it could be on.
+    pub(crate) fn has_lock_screen(&self) -> bool {
+        self.lock_screen.is_shown() || self.output_ids.is_empty()
+    }
+
     pub(crate) fn output_has_committed(&mut self, id: wlr::OutputId) {
         self.lock_screen.showing.committed(id);
     }

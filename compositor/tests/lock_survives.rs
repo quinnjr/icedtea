@@ -494,3 +494,18 @@ fn it_is_not_locked_while_an_output_still_shows_the_desktop() {
     power.set(false);
     wait_for("the other output", || is_locked().then_some(()));
 }
+
+/// As when another console is in front. A locker is not missed then, nor does
+/// one hang that shows nothing.
+#[test]
+fn without_an_output_no_lock_screen_is_missing() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(0);
+    let _locker = SessionLockClient::spawn(&socket).lock_without_covering();
+    wait_for("the lock", || {
+        (session.lock_screen() == (true, true)).then_some(())
+    });
+    assert_eq!(session.call::<bool>("IsLocked"), Some(true));
+}

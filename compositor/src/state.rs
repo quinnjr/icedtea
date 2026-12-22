@@ -5229,7 +5229,7 @@ impl State {
                 return Some(());
             }
             DbCommand::LockScreen { reply } => {
-                let _ = reply.send((self.session_locked, self.lock_screen.is_shown()));
+                let _ = reply.send((self.session_locked, self.has_lock_screen()));
                 return Some(());
             }
             DbCommand::WaylandDisplay { reply } => {
