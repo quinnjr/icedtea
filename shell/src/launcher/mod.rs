@@ -714,9 +714,10 @@ mod tests {
 
     #[test]
     fn locale_selection_follows_the_documented_precedence_table() {
-        // Rule (desktop-entry): exact `$LANG` (full value, then without the
-        // codeset/modifier, then the bare language) → each `$LANGUAGE`
-        // entry in order → plain `Name` → first `Name[xx]` in file order.
+        // Rule (desktop-entry): each `$LANGUAGE` entry in order, then the
+        // locale of messages (each as its full value, then without the
+        // codeset/modifier, then the bare language) → plain `Name` → first
+        // `Name[xx]` in file order.
         let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
         let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
         let locale = |lang: Option<&str>, language: &[&str]| Locale {
@@ -741,6 +742,12 @@ mod tests {
                 Some(locale(Some("es"), &["de", "fr"])),
                 text,
                 "Dateien",
+            ),
+            (
+                "LANGUAGE is before LANG, and of a country is its language",
+                Some(locale(Some("de_DE.UTF-8"), &["fr_CH"])),
+                text,
+                "Fichiers",
             ),
             (
                 "no exact match anywhere falls back to plain Name",

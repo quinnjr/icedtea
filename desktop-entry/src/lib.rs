@@ -523,7 +523,8 @@ pub fn parse_entry(text: &str) -> Option<DesktopEntry> {
 }
 
 /// Parse one `.desktop` file's text with an explicit app id, using the
-/// process locale (`LANG`/`LANGUAGE`) for localized `Name` selection.
+/// process locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`) for localized
+/// `Name` selection.
 pub fn parse_entry_with_id(id: &str, text: &str) -> Option<DesktopEntry> {
     parse_entry_with_id_and_locale(id, text, locale_from_env().as_ref())
 }
@@ -665,11 +666,12 @@ fn localized_tag(key: &str) -> Option<&str> {
     Some(&localized[open + 1..])
 }
 
-/// The process locale for localized-`Name` selection: `$LANG` plus the
-/// colon-separated `$LANGUAGE` list, empty parts dropped.
+/// The process locale for localized-`Name` selection: that of messages, and the
+/// colon-separated `$LANGUAGE` list, which comes before it, empty parts dropped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Locale {
-    /// Raw `$LANG` value (e.g. `"de_DE.UTF-8"`).
+    /// The first of `$LC_ALL`, `$LC_MESSAGES` and `$LANG` that is set (e.g.
+    /// `"de_DE.UTF-8"`).
     pub lang: Option<String>,
     /// `$LANGUAGE` entries in priority order (e.g. `["de", "fr"]`).
     pub language: Vec<String>,
@@ -677,8 +679,17 @@ pub struct Locale {
 
 /// Read the process locale from the environment.
 fn locale_from_env() -> Option<Locale> {
-    let lang = std::env::var("LANG").ok().filter(|v| !v.is_empty());
-    let language: Vec<String> = std::env::var("LANGUAGE")
+    locale_from(|name| std::env::var(name).ok())
+}
+
+/// [`locale_from_env`], where `var` has the environment.
+fn locale_from(var: impl Fn(&str) -> Option<String>) -> Option<Locale> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    let lang = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(set);
+    // Who asks for no translation gets none, as from gettext.
+    let untranslated = matches!(lang.as_deref(), Some("C" | "POSIX"));
+    let language: Vec<String> = set("LANGUAGE")
+        .filter(|_| !untranslated)
         .map(|v| {
             v.split(':')
                 .filter(|part| !part.is_empty())
@@ -692,7 +703,7 @@ fn locale_from_env() -> Option<Locale> {
     Some(Locale { lang, language })
 }
 
-/// Candidate tags for one `$LANG` value, most specific first: the full
+/// Candidate tags for one locale, most specific first: the full
 /// value (`"de_DE.UTF-8"`), without the codeset/modifier (`"de_DE"`),
 /// then the bare language (`"de"`).
 fn lang_candidates(lang: &str) -> Vec<&str> {
@@ -715,12 +726,9 @@ fn lang_candidates(lang: &str) -> Vec<&str> {
 /// The first of the `Name[locale]` variants that `locale` has a use for.
 fn select_locale_name(variants: &[(String, String)], locale: Option<&Locale>) -> Option<String> {
     let locale = locale?;
-    let mut candidates: Vec<&str> = Vec::new();
-    if let Some(lang) = &locale.lang {
-        candidates.extend(lang_candidates(lang));
-    }
-    candidates.extend(locale.language.iter().map(String::as_str));
-    candidates.into_iter().find_map(|candidate| {
+    let wanted = locale.language.iter().chain(&locale.lang);
+    let mut candidates = wanted.flat_map(|lang| lang_candidates(lang));
+    candidates.find_map(|candidate| {
         let (_, name) = variants.iter().find(|(tag, _)| tag == candidate)?;
         Some(name.clone())
     })
@@ -739,6 +747,32 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation check: leave out a variable, or have two in another order, or
+    /// `LANGUAGE` count in the C locale.
+    #[test]
+    fn names_are_in_the_language_of_messages() {
+        let name = |vars: &[(&str, &str)]| {
+            let var = |name: &str| {
+                let found = vars.iter().find(|(var, _)| *var == name);
+                found.map(|(_, value)| (*value).to_owned())
+            };
+            let text = "[Desktop Entry]\nName=Files\nName[de]=Dateien\nName[fr]=Fichiers\n\
+                        Name[it]=File\nExec=files\n";
+            let locale = locale_from(var);
+            let entry = parse_entry_with_id_and_locale("files", text, locale.as_ref());
+            entry.expect("an entry").name
+        };
+        let (english, german) = (("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "de_DE.UTF-8"));
+        assert_eq!(name(&[]), "Files");
+        assert_eq!(name(&[english]), "Files");
+        assert_eq!(name(&[english, german]), "Dateien");
+        assert_eq!(name(&[english, german, ("LC_ALL", "it_IT")]), "File");
+        assert_eq!(name(&[german, ("LC_ALL", "")]), "Dateien");
+        assert_eq!(name(&[german, ("LANGUAGE", "fr")]), "Fichiers");
+        assert_eq!(name(&[german, ("LANGUAGE", "xx:fr_CH")]), "Fichiers");
+        assert_eq!(name(&[("LC_ALL", "C"), ("LANGUAGE", "fr")]), "Files");
+    }
 
     /// Mutation check: take a relative dir, or leave out a default.
     #[test]
