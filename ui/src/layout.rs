@@ -1010,7 +1010,8 @@ impl LayoutTree {
     /// Opt this tree's root into a width capped at the available width: the
     /// root is then exactly the surface's width, so content wider than it
     /// wraps or ellipsizes inside instead of widening the layout. For a
-    /// surface whose content must fit (the notification stack's cards).
+    /// surface whose content must fit (the notification stack's cards). Its
+    /// height is at least the surface's, and that of content which is taller.
     ///
     /// Off by default: every minimum in the layout is an explicit 0, so a
     /// capped root's flex children shrink below their content rather than

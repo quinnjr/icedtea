@@ -158,13 +158,17 @@ pub fn restyle(
     }
     // The ceiling half of "the root is the surface" (the floor is above), on
     // the width only and for a tree that opts in: see
-    // `view::render::layout_tree`.
+    // `view::render::layout_tree`, which says why the height is then open.
+    let mut available = available;
     let width = match available.width {
         taffy::AvailableSpace::Definite(v) => Some(v),
         _ => None,
     };
     let cap = tree.root_width_cap(width);
     tree.set_size_cap(root, cap, None);
+    if cap.is_some() {
+        available.height = taffy::AvailableSpace::MaxContent;
+    }
     tree.compute(root, available, measure)
 }
 
@@ -4225,6 +4229,47 @@ mod root_size_tests {
         let alloc = root_with_wide_leaf(true);
         assert!((alloc.content_box.width - 300.0).abs() < 0.5, "{alloc:?}");
         assert!((alloc.content_box.height - 160.0).abs() < 0.5, "{alloc:?}");
+    }
+
+    /// Mutation check: leave the height of a capped root definite.
+    #[test]
+    fn a_capped_root_does_not_squeeze_a_column_that_is_too_tall() {
+        let root = Node::new("window");
+        let column = Node::new("column");
+        root.append_child(&column);
+        let labels = [Node::new("label"), Node::new("label")];
+        for label in &labels {
+            column.append_child(label);
+        }
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(true);
+        // An expanding child's flex basis is 0, so it asks for no height.
+        let expanding = crate::layout::ChildLayout {
+            vexpand: true,
+            ..Default::default()
+        };
+        tree.sync(&root).expect("the tree syncs");
+        tree.set_child_layout(&column, expanding);
+        restyle(
+            &root,
+            &CompiledSheet::compile(""),
+            &ResolveEnv::default(),
+            &mut StyleMap::new(),
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(10.0),
+            },
+            &mut FixedMeasure(taffy::Size {
+                width: 50.0,
+                height: 20.0,
+            }),
+        )
+        .expect("the tree lays out");
+        for label in &labels {
+            let alloc = tree.allocation(label).expect("label allocation");
+            assert!(alloc.border_box.height >= 20.0, "{alloc:?}");
+        }
     }
 
     #[test]

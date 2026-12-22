@@ -309,15 +309,17 @@ pub fn layout_tree(
     // instead of widening the whole layout
     // (`LayoutTree::set_root_width_capped`). Width only: every minimum here
     // is an explicit 0, so a height cap would squeeze a too-tall column's
-    // children to nothing instead of letting it overflow and clip.
+    // children to nothing instead of letting it overflow and clip. (So would
+    // laying it out for a definite height, which a column fits itself into.)
     let cap = tree.root_width_cap(available.0);
     tree.set_size_cap(root, cap, None);
+    let height = available.1.filter(|_| cap.is_none());
     let space = taffy::Size {
         width: available.0.map_or(
             taffy::AvailableSpace::MaxContent,
             taffy::AvailableSpace::Definite,
         ),
-        height: available.1.map_or(
+        height: height.map_or(
             taffy::AvailableSpace::MaxContent,
             taffy::AvailableSpace::Definite,
         ),
@@ -777,6 +779,62 @@ mod tests {
             "the root took its content's width: {}",
             root.content_box.width
         );
+    }
+
+    /// Mutation check: lay a capped root out for the height there is.
+    #[test]
+    fn a_capped_root_keeps_the_height_of_a_column_that_is_too_tall() {
+        let (sheet, env, ..) = fixture();
+        let window = Node::new("window");
+        let column = Node::new("column");
+        window.append_child(&column);
+        let labels = [Node::new("label"), Node::new("label")];
+        let mut containers: HashMap<NodeAddr, Container> = HashMap::new();
+        for node in [&window, &column] {
+            let direction = BoxDirection::Column;
+            containers.insert(node_addr(node), Container::Box { direction });
+        }
+        for label in &labels {
+            column.append_child(label);
+            containers.insert(node_addr(label), Container::Leaf);
+        }
+        let mut styles = StyleMap::new();
+        let mut anims = Animations::new();
+        restyle_tree(
+            &window,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut anims,
+            Duration::ZERO,
+        );
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(true);
+        // An expanding child's flex basis is 0, so it asks for no height.
+        let expanding = crate::layout::ChildLayout {
+            vexpand: true,
+            ..Default::default()
+        };
+        tree.sync(&window).expect("the tree syncs");
+        tree.set_child_layout(&column, expanding);
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 50.0,
+            height: 16.0,
+        });
+        layout_tree(
+            &window,
+            &styles,
+            &containers,
+            &mut tree,
+            &env,
+            (Some(200.0), Some(10.0)),
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        for label in &labels {
+            let alloc = tree.allocation(label).expect("label allocation");
+            assert!(alloc.border_box.height >= 16.0, "{alloc:?}");
+        }
     }
 
     #[test]
