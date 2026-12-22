@@ -117,7 +117,7 @@ fn record_to_tile_group(
 }
 
 /// One recency row's `(count, last_seq)`.
-fn recency_of(
+pub(crate) fn recency_of(
     row: &std::collections::BTreeMap<String, Value>,
     path: &str,
 ) -> Result<(u64, u64), RegistryError> {

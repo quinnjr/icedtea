@@ -88,7 +88,7 @@ impl DisplayConfig {
         vec![(output_root(&self.name), record_of(self))]
     }
 
-    fn from_record(
+    pub(crate) fn from_record(
         name: &str,
         row: std::collections::BTreeMap<String, Value>,
     ) -> Result<Self, RegistryError> {
