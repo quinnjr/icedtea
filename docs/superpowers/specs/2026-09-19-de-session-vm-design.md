@@ -228,6 +228,9 @@ that but the person in front of it. So what the user can do does not depend on i
   It is on the screen once the shell draws notifications (B3); until then only
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
+- A lock that is asked for while the daemon starts is kept until the daemon is ready:
+  it listens to logind before it has its name. One that comes by `loginctl` while no
+  daemon runs is lost, as logind keeps none.
 - The session daemon is restarted however it ended and however often, up to 30 s
   apart.
 

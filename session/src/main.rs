@@ -128,29 +128,31 @@ fn run_daemon() -> ExitCode {
     let wm: SharedWm = Arc::new(wm);
 
     let flow = Arc::new(LockFlow::without_policy(logind, Arc::clone(&wm)));
+    // Before anyone can ask us for a lock, which comes back as a signal. It is kept
+    // until the rest is ready.
+    let events: logind::SharedLogindEvents = flow.clone();
+    let (signal, start) = match logind::spawn_signal_loop(session_path, events) {
+        Ok(spawned) => spawned,
+        Err(err) => {
+            tracing::error!(%err, "could not spawn the logind signal thread; exiting");
+            return ExitCode::FAILURE;
+        }
+    };
     // Before anything that locks: two daemons would each start a locker.
     let service = match service::claim(flow.logind(), Arc::clone(&wm)) {
         Ok(Claim::OtherDaemon) => return leave(),
         claim => claim,
     };
 
-    // Arm the power-key block inhibitor and the sleep delay inhibitor, then
-    // drive them (and the locker funnel) from logind's signals on their own
-    // thread.
+    // Arm the power-key block inhibitor and the sleep delay inhibitor, then have
+    // logind's signals drive them (and the locker funnel).
     flow.arm();
     flow.adopt_lockers();
     match notice::notifier() {
         Ok(tell) => flow.tell_user_with(tell),
         Err(err) => tracing::error!(%err, "the user will not be told when locking fails"),
     }
-    let events: logind::SharedLogindEvents = flow.clone();
-    let signal = match logind::spawn_signal_loop(session_path, events) {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::error!(%err, "could not spawn the logind signal thread; exiting");
-            return ExitCode::FAILURE;
-        }
-    };
+    drop(start);
 
     // Idle→lock rides the same `LockFlow` funnel as lock-before-sleep, so an
     // idle timeout and an imminent suspend cannot spawn two lockers. It connects

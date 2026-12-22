@@ -2,6 +2,7 @@
 //! program that only takes its name does not end the locking.
 
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,10 @@ use support::{PrivateBus, SKIP_MARKER, spawn};
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const SESSION_PATH: &str = "/org/freedesktop/login1/session/c1";
 
-/// logind, which notes what is inhibited.
+/// logind, which notes what is inhibited, and may have someone lock at that very
+/// moment.
 #[derive(Default, Clone)]
-struct Logind(Arc<Mutex<Vec<String>>>);
+struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
@@ -25,7 +27,20 @@ impl Logind {
         SESSION_PATH.try_into().expect("a path")
     }
 
-    fn inhibit(&self, what: &str, _who: &str, _why: &str, _mode: &str) -> OwnedFd {
+    async fn inhibit(
+        &self,
+        what: &str,
+        _who: &str,
+        _why: &str,
+        _mode: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) -> OwnedFd {
+        if self.1.load(Ordering::Relaxed) {
+            let session = "org.freedesktop.login1.Session";
+            bus.emit_signal(None::<&str>, SESSION_PATH, session, "Lock", &())
+                .await
+                .expect("emit");
+        }
         self.0.lock().expect("lock").push(what.to_string());
         let null = std::fs::File::open("/dev/null").expect("open");
         std::os::fd::OwnedFd::from(null).into()
@@ -103,6 +118,17 @@ impl Login {
         Daemon(daemon)
     }
 
+    fn notifications(&self) -> Notifications {
+        let told = Notifications::default();
+        let path = "/org/freedesktop/Notifications";
+        let served = self.conn.object_server().at(path, told.clone());
+        assert!(served.expect("serve"));
+        self.conn
+            .request_name("org.freedesktop.Notifications")
+            .expect("the notifications");
+        told
+    }
+
     fn inhibits(&self) -> usize {
         self.inhibited.0.lock().expect("lock").len()
     }
@@ -143,14 +169,7 @@ fn a_program_that_takes_the_name_does_not_end_the_locking() {
         eprintln!("{SKIP_MARKER} no dbus-daemon");
         return;
     };
-    let told = Notifications::default();
-    let path = "/org/freedesktop/Notifications";
-    let served = login.conn.object_server().at(path, told.clone());
-    assert!(served.expect("serve"));
-    login
-        .conn
-        .request_name("org.freedesktop.Notifications")
-        .expect("the notifications");
+    let told = login.notifications();
     let name = icedtea_session::service::SESSION_BUS_NAME;
     login.conn.request_name(name).expect("the name");
     let mut daemon = login.start();
@@ -165,4 +184,23 @@ fn a_program_that_takes_the_name_does_not_end_the_locking() {
         bus.name_has_owner(name.try_into().expect("a name"))
             .expect("an answer")
     });
+}
+
+/// Here the user hears of it, as there are no settings that name a locker. By itself
+/// the daemon says so only later.
+#[test]
+fn a_lock_that_is_asked_for_while_the_daemon_starts_is_not_lost() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let told = login.notifications();
+    login.inhibited.1.store(true, Ordering::Relaxed);
+    let _daemon = login.start();
+    wait_for("inhibitors", || login.inhibits() == 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while told.0.lock().expect("lock").is_empty() {
+        assert!(Instant::now() < deadline, "the lock was lost");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
