@@ -27,17 +27,6 @@ use skia_rs_safe::svg::{
 use super::theme::{IconFile, Palette};
 use crate::Rgba;
 
-/// The deepest SVG tree this will recolour.
-///
-/// `apply_stylesheet` recurses, so a document deeper than this is refused
-/// rather than recoloured — a 100 000-deep `<g>` chain in a file called
-/// `foo-symbolic.svg` must not be able to overflow the stack. Real icons are
-/// under twenty deep.
-pub(crate) const MAX_SVG_DEPTH: usize = 128;
-
-/// The most nodes this will walk.
-pub(crate) const MAX_SVG_NODES: usize = 100_000;
-
 /// `#rrggbb` for a colour, which is what the SVG paint parser accepts.
 fn hex(color: Rgba) -> String {
     let packed = color.to_color32().0;
@@ -99,33 +88,8 @@ fn strip_fill_from_stylesheet(sheet: &mut Stylesheet) {
     }
 }
 
-/// The tree's depth and node count, walked iteratively.
-///
-/// `None` when either bound is exceeded.
-///
-/// Visible to the module because *every* parsed document is measured at
-/// parse time (`super::svg_parse_logged`), not only the symbolic ones: the
-/// renderer recurses over the tree whether or not it was recoloured.
-pub(crate) fn measure(root: &SvgNode) -> Option<()> {
-    let mut stack: Vec<(&SvgNode, usize)> = vec![(root, 1)];
-    let mut nodes = 0usize;
-    while let Some((node, depth)) = stack.pop() {
-        nodes += 1;
-        if depth > MAX_SVG_DEPTH || nodes > MAX_SVG_NODES {
-            return None;
-        }
-        for child in &node.children {
-            stack.push((child, depth + 1));
-        }
-    }
-    Some(())
-}
-
 /// Remove `fill`/`fill-opacity` from every inline `style=` attribute.
 ///
-/// Walked with an explicit stack: the depth is already bounded by
-/// [`measure`], and an explicit stack keeps this function itself off the
-/// recursion budget `apply_stylesheet` is about to spend.
 fn strip_inline_fill(root: &mut SvgNode) {
     let mut stack: Vec<&mut SvgNode> = vec![root];
     while let Some(node) = stack.pop() {
@@ -152,16 +116,9 @@ fn strip_inline_fill(root: &mut SvgNode) {
 ///
 /// Returns a clone: the caller's `SvgDom` is a cached parse shared by every
 /// palette, and mutating it would recolour every other node that shares it.
-/// A document that exceeds `MAX_SVG_DEPTH`/`MAX_SVG_NODES` comes back
-/// cloned and unrecoloured — a bounded wrong colour, never an unbounded
-/// stack.
 #[must_use]
 pub fn recolour(dom: &SvgDom, palette: &Palette) -> SvgDom {
     let mut working = dom.clone();
-    if measure(&working.root).is_none() {
-        tracing::debug!("symbolic SVG exceeds the depth or node budget; drawn without recolouring");
-        return working;
-    }
     strip_fill_from_stylesheet(&mut working.stylesheet);
     strip_inline_fill(&mut working.root);
     let rules = palette_rules(palette);
@@ -181,7 +138,7 @@ pub fn is_symbolic(file: &IconFile) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SVG_DEPTH, is_symbolic, recolour};
+    use super::{is_symbolic, recolour};
     use crate::Rgba;
     use crate::test_support::roots;
     use crate::{DirKind, IconFile, IconFormat, Palette};
@@ -334,28 +291,9 @@ mod tests {
         assert!(!is_symbolic(&make("/t/scalable/actions/symbolics.svg")));
     }
 
-    // An SVG is untrusted input, and a pathological one must cost a bounded
-    // amount of work rather than the stack.
-    // Mutation check: recurse instead of walking with an explicit stack, or
-    // drop the depth guard, and this overflows the stack.
+    // Mutation check: index into the root's children in `recolour`.
     #[test]
-    fn a_pathological_dom_is_refused_rather_than_recoloured() {
-        let mut root = SvgNode::new(SvgNodeKind::Svg);
-        let mut deep = SvgNode::new(SvgNodeKind::Group);
-        for _ in 0..(MAX_SVG_DEPTH * 4) {
-            let mut parent = SvgNode::new(SvgNodeKind::Group);
-            parent.add_child(deep);
-            deep = parent;
-        }
-        root.add_child(deep);
-        let dom = SvgDom {
-            root,
-            ..SvgDom::new()
-        };
-        // Returns a clone, unrecoloured, rather than panicking or recursing.
-        let out = recolour(&dom, &test_palette());
-        assert!(out.stylesheet.rules.is_empty());
-
+    fn an_empty_document_is_recoloured_to_nothing() {
         // The trivial cases must not panic either.
         let _ = recolour(&SvgDom::new(), &test_palette());
     }

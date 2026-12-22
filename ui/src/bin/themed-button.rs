@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use icedtea_ui::app::{ThemeSource, run_themed_button, themed_button_allocations};
 
 fn main() {
+    icedtea_ui::icons::helper::enter();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

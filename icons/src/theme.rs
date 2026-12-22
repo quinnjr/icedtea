@@ -4,13 +4,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use skia_rs_safe::codec::Image;
 use skia_rs_safe::svg::SvgDom;
 
 use super::IconFormat;
+use super::drawn::Wanted;
+use super::entry::AppIcon;
 
 /// The theme GTK falls back to when `settings.ini` names none.
 const DEFAULT_THEME: &str = "Adwaita";
@@ -69,6 +71,13 @@ pub(crate) const MAX_RENDER_CACHE: usize = 256;
 /// The most parsed `SvgDom`s remembered at once.
 pub(crate) const MAX_DOM_CACHE: usize = 128;
 
+/// How long a thread that paints waits for a helper. It is only for an icon
+/// that nobody [prepared](IconTheme::prepare), and once for each such file.
+const PAINT_PATIENCE: Duration = Duration::from_millis(250);
+
+/// The output scales that any theme of this program draws for, a bit each.
+static SCALES: AtomicU32 = AtomicU32::new(0);
+
 /// The size at which an icon is tried out: whether a file decodes does not
 /// depend on it.
 pub(crate) const PROBE_SIZE: u32 = 48;
@@ -80,14 +89,13 @@ struct RenderKey {
     mtime: Option<u64>,
     size: u32,
     scale: u32,
-    /// Whether this rasterisation was recoloured.
+    /// The colours this rasterisation was recoloured with, if it was.
     ///
     /// Part of the key, not derivable from the path: `-gtk-recolor(url(a.svg))`
     /// and a `url(a.svg)` arm of `-gtk-scaled()` name the same file at the
     /// same size and palette and want *different* pixels, so without this the
     /// first of the two to render served the other one its own recolouring.
-    symbolic: bool,
-    palette: [u32; 4],
+    palette: Option<[u32; 4]>,
 }
 
 /// A parsed document's cache key: the file, and when it last changed.
@@ -168,6 +176,8 @@ pub struct IconTheme {
     changes: u64,
     renders: HashMap<RenderKey, Rc<Image>>,
     doms: HashMap<DomKey, Rc<SvgDom>>,
+    /// How long to wait for a helper that draws one icon.
+    patience: Duration,
 }
 
 impl IconTheme {
@@ -214,6 +224,7 @@ impl IconTheme {
             changes: CHANGES.load(Ordering::Relaxed),
             renders: HashMap::new(),
             doms: HashMap::new(),
+            patience: PAINT_PATIENCE,
         };
         theme.resolve_chain();
         theme
@@ -250,6 +261,7 @@ impl IconTheme {
     /// rather than producing a zero-pixel or gigapixel surface.
     pub fn set_scale(&mut self, scale: u32) {
         let clamped = scale.clamp(1, MAX_SCALE);
+        SCALES.fetch_or(1 << clamped, Ordering::Relaxed);
         if clamped != self.scale {
             self.scale = clamped;
             self.clear_caches();
@@ -600,18 +612,7 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let format = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(IconFormat::from_extension)?;
-        let file = IconFile {
-            path,
-            format,
-            nominal_size: size,
-            scale: 1,
-            symbolic,
-            kind: DirKind::Fixed { size },
-        };
+        let file = file_at(path, size, symbolic)?;
         self.render_file(&file, size, scale, palette)
     }
 
@@ -623,37 +624,117 @@ impl IconTheme {
         scale: u32,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
+        let symbolic = super::symbolic::is_symbolic(file);
         let key = RenderKey {
             path: file.path.clone(),
             mtime: mtime_of(&file.path),
             size,
             scale,
-            symbolic: file.symbolic,
-            palette: palette.key(),
+            palette: symbolic.then(|| palette.key()),
         };
         if let Some(image) = self.renders.get(&key) {
             return Some(Rc::clone(image));
         }
-        let image = match file.format {
-            IconFormat::Svg => {
-                let dom = self.dom_for(file)?;
-                let symbolic_file = super::symbolic::is_symbolic(file);
-                Rc::new(super::render::render_dom(
-                    &dom,
-                    super::render::pixel_size(size, scale),
-                    symbolic_file,
-                    palette,
-                )?)
+        let px = super::render::pixel_size(size, scale);
+        let image = if let Some(helper) = super::helper::for_file(&file.path) {
+            let wanted = Wanted::new(file, vec![(size, scale)], palette)?;
+            let (side, pixels) = super::drawn::pixels(helper, wanted, self.patience)?;
+            let image = super::render::from_premultiplied(side, &pixels)?;
+            if side != px {
+                // It stands in until there is a better one.
+                return Some(Rc::new(image));
             }
-            IconFormat::Png | IconFormat::Xpm => {
-                Rc::new(super::render::render(file, size, scale, palette)?)
+            image
+        } else {
+            match file.format {
+                IconFormat::Svg => {
+                    let dom = self.dom_for(file)?;
+                    super::render::render_dom(&dom, px, symbolic, palette)?
+                }
+                IconFormat::Png | IconFormat::Xpm => {
+                    super::render::render(file, size, scale, palette)?
+                }
             }
         };
+        let image = Rc::new(image);
         if self.renders.len() >= MAX_RENDER_CACHE {
             self.renders.clear();
         }
         self.renders.insert(key, Rc::clone(&image));
         Some(image)
+    }
+
+    /// The files `icon` is drawn from at each of `sizes` and in the course of a
+    /// [`probe`](Self::probe), if they are for a helper to draw.
+    fn wanted(&mut self, icon: &AppIcon, sizes: &[(u32, u32)]) -> Vec<Wanted> {
+        let palette = Palette::black();
+        let sizes = sizes.iter().copied().chain([(PROBE_SIZE, 1)]);
+        let mut found: Vec<Wanted> = Vec::new();
+        for (size, scale) in sizes {
+            let file = match icon {
+                AppIcon::Named(name) => self.find_live(name, size, scale, false),
+                AppIcon::Path(path) => file_at(path.clone(), size, false).map(|file| (file, None)),
+            };
+            let Some((file, _)) = file else {
+                continue;
+            };
+            if let Some(same) = found.iter_mut().find(|want| want.file.path == file.path) {
+                same.sizes.push((size, scale));
+            } else if super::helper::for_file(&file.path).is_some() {
+                found.extend(Wanted::new(&file, vec![(size, scale)], &palette));
+            }
+        }
+        found
+    }
+
+    /// Have helpers draw each of `icons` at `sizes` (in logical pixels, for
+    /// every output scale in use), all at once and with `patience` for each
+    /// file: whoever [renders](Self::render) them then, on any thread, finds
+    /// them drawn. A symbolic one has its colours from where it is shown, so of
+    /// that it is only found out whether it can be drawn. One that was late a
+    /// short while ago is left alone, unless this is to try it `again`: with
+    /// `patience` for each size then.
+    ///
+    /// Returns those that were late now.
+    pub(crate) fn prepare(
+        &mut self,
+        icons: &[AppIcon],
+        sizes: &[u32],
+        patience: Duration,
+        again: bool,
+    ) -> Vec<AppIcon> {
+        let scales = SCALES.load(Ordering::Relaxed);
+        let scales: Vec<u32> = (1..=MAX_SCALE).filter(|n| scales & (1 << n) != 0).collect();
+        let scales = if scales.is_empty() { vec![1] } else { scales };
+        let sizes: Vec<(u32, u32)> = sizes
+            .iter()
+            .flat_map(|size| scales.iter().map(|scale| (*size, *scale)))
+            .collect();
+        let wanted: Vec<(&AppIcon, Vec<Wanted>)> = icons
+            .iter()
+            .map(|icon| (icon, self.wanted(icon, &sizes)))
+            .collect();
+        let all: Vec<Wanted> = wanted.iter().flat_map(|(_, files)| files.clone()).collect();
+        let Some(helper) = all
+            .first()
+            .and_then(|want| super::helper::for_file(&want.file.path))
+        else {
+            return Vec::new();
+        };
+        // Everyone else has been told by then.
+        let sizes = u32::try_from(sizes.len() + 1).unwrap_or(1);
+        let patience = if again { patience * sizes } else { patience };
+        let late = super::drawn::draw(helper, all, patience, again);
+        wanted
+            .into_iter()
+            .filter(|(_, files)| files.iter().any(|want| late.contains(&want.file)))
+            .map(|(icon, _)| icon.clone())
+            .collect()
+    }
+
+    /// Wait this long for a helper from now on.
+    pub(crate) fn set_patience(&mut self, patience: Duration) {
+        self.patience = patience;
     }
 
     /// How many rasterisations are remembered. Test observability only.
@@ -679,6 +760,22 @@ impl IconTheme {
             .map(|root| Path::new(root).join(theme).join(subdir).join(file))
             .collect()
     }
+}
+
+/// The file at `path`, which no theme has been asked for.
+fn file_at(path: PathBuf, size: u32, symbolic: bool) -> Option<IconFile> {
+    let format = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(IconFormat::from_extension)?;
+    Some(IconFile {
+        path,
+        format,
+        nominal_size: size,
+        scale: 1,
+        symbolic,
+        kind: DirKind::Fixed { size },
+    })
 }
 
 /// `gtk-icon-theme-name` from a GTK `settings.ini`, or `None`.
@@ -1267,6 +1364,19 @@ impl Palette {
             b: 0.0,
             a: 1.0,
         })
+    }
+
+    /// The palette with this [`key`](Self::key).
+    #[must_use]
+    pub(crate) fn from_key(key: [u32; 4]) -> Palette {
+        let [foreground, success, warning, error] =
+            key.map(|slot| Rgba::from_color32(skia_rs_safe::core::Color(slot)));
+        Palette {
+            foreground,
+            success,
+            warning,
+            error,
+        }
     }
 
     /// The four slots packed as `0xAARRGGBB`, for use as a cache key.

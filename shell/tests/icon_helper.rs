@@ -1,0 +1,152 @@
+//! The shell's binary as the process that decodes icons, over files made to
+//! harm it: whatever happens, it is over by its deadline, and no process or
+//! descriptor stays behind.
+
+#[path = "../../icons/tests/support/hostile.rs"]
+mod hostile;
+mod support;
+
+use std::os::fd::AsRawFd as _;
+use std::time::{Duration, Instant};
+
+use hostile::{RED, svg};
+use icedtea_ui::css::value::Rgba;
+use icedtea_ui::icons::Palette;
+use icedtea_ui::icons::helper::{Helper, Job};
+use support::TempDir;
+
+const DEADLINE: Duration = Duration::from_millis(500);
+const SLACK: Duration = Duration::from_millis(1500);
+
+fn shell() -> Helper {
+    Helper::new(env!("CARGO_BIN_EXE_icedtea-shell"))
+}
+
+fn job(icon: &str) -> Job {
+    Job {
+        icon: icon.into(),
+        symbolic: false,
+        palette: Palette::for_color(Rgba {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        }),
+        sizes: vec![(20, 2), (16, 1)],
+    }
+}
+
+/// The colour of every pixel `job` is drawn with, if it is one, however long
+/// that takes a loaded machine.
+fn colour(job: &Job) -> Option<[u8; 4]> {
+    let drawn = shell().draw(job, Instant::now() + Duration::from_secs(20));
+    let drawn = drawn.ok()?.concat();
+    assert_eq!(drawn.len(), (40 * 40 + 16 * 16) * 4);
+    let pixels = drawn.as_chunks::<4>().0;
+    pixels
+        .iter()
+        .all(|px| *px == pixels[0])
+        .then_some(pixels[0])
+}
+
+/// This process's open descriptors, and its children.
+fn left_behind() -> (usize, String) {
+    let fds = std::fs::read_dir("/proc/self/fd").expect("/proc").count();
+    let tasks = std::fs::read_dir("/proc/self/task").expect("/proc");
+    let children = tasks
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+        .collect();
+    (fds, children)
+}
+
+/// Mutation check: leave out the deadline in `read_exactly`, and the limits.
+#[test]
+fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
+    let dir = TempDir::new("helper-hostile");
+    let files = hostile::files(dir.path());
+    let before = left_behind();
+    for file in files {
+        let began = Instant::now();
+        let drawn = shell().draw(&job(&file.to_string_lossy()), began + DEADLINE);
+        let took = began.elapsed();
+        eprintln!("{took:>8.1?} {:<5} {}", drawn.is_ok(), file.display());
+        assert!(took < DEADLINE + SLACK, "{} took {took:?}", file.display());
+        assert_eq!(left_behind(), before, "after {}", file.display());
+    }
+    // And none of it carries over to the next image.
+    let good = dir.path().join("good.svg");
+    std::fs::write(&good, svg(RED)).expect("written");
+    assert_eq!(
+        colour(&job(&good.to_string_lossy())),
+        Some([255, 0, 0, 255])
+    );
+}
+
+/// A document is one whatever it is called, a symbolic one has the colours it
+/// was asked for in, and a name is looked up in the user's theme.
+///
+/// Mutation check: go by the extension alone, or leave the palette or
+/// `symbolic` out of the request.
+#[test]
+fn a_helper_draws_what_it_is_asked_for() {
+    let dir = TempDir::new("helper-good");
+    let write = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, svg(RED)).expect("written");
+        job(&path.to_string_lossy())
+    };
+    let (red, green) = (Some([255, 0, 0, 255]), Some([0, 255, 0, 255]));
+    for name in ["app.svg", "an app.SVG", "app", "app.png"] {
+        assert_eq!(colour(&write(name)), red, "{name}");
+    }
+    assert_eq!(colour(&write("app-symbolic.svg")), green);
+    let symbolic = Job {
+        symbolic: true,
+        ..write("app.svg")
+    };
+    assert_eq!(colour(&symbolic), green);
+    for name in ["/no/such.png", "icedtea-no-such-icon", "../escape", ""] {
+        assert_eq!(colour(&job(name)), None, "{name}");
+    }
+}
+
+/// A descriptor that some library left open for this program's children is not
+/// one the helper has.
+///
+/// Mutation check: leave out `close_inherited`.
+#[test]
+fn a_helper_has_no_descriptor_of_the_shells() {
+    let dir = TempDir::new("helper-fds");
+    let path = dir.path().join("secret.svg");
+    std::fs::write(&path, svg(RED)).expect("written");
+    let file = std::fs::File::open(&path).expect("opened");
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).expect("inherited");
+    let there = format!("/proc/self/fd/{}", file.as_raw_fd());
+    assert_eq!(colour(&job(&there)), None);
+    assert_eq!(
+        colour(&job(&path.to_string_lossy())),
+        Some([255, 0, 0, 255])
+    );
+}
+
+/// From the start of a helper to its pixels. Not a limit, a number to look at:
+/// `--run-ignored only --no-capture`.
+#[test]
+#[ignore = "a measurement"]
+fn what_one_icon_costs() {
+    let dir = TempDir::new("helper-cost");
+    let file = dir.path().join("icon.svg");
+    std::fs::write(&file, svg(RED)).expect("written");
+    for name in [&*file.to_string_lossy(), "dialog-information"] {
+        let mut took: Vec<Duration> = (0..50)
+            .map(|_| {
+                let began = Instant::now();
+                let _ = colour(&job(name));
+                began.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        eprintln!("{name}: median {:?}, worst {:?}", took[25], took[49]);
+    }
+}

@@ -17,6 +17,9 @@ skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "svg",
 ] }
 tracing.workspace = true
+# The processes that decode untrusted icons (`helper.rs`): their limits, and
+# waiting for them with a deadline.
+rustix = { version = "1.1.7", features = ["event", "process", "thread"] }
 
 [dev-dependencies]
 tempfile = "3"

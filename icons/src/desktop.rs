@@ -32,11 +32,17 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::IconFormat;
+use crate::drawn;
 pub use crate::entry::AppIcon;
 use crate::entry::{self, MAX_ENTRIES};
 use crate::theme::{IconListing, IconTheme, PROBE_SIZE, Palette, mtime_of, note_change};
+
+/// How long to wait for the helper that draws one icon, for each size. That is
+/// twice the processor time it has: one that is late waited, for a disk or its turn.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The theme's generic application icon, the last resort.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
@@ -136,6 +142,8 @@ struct App {
 /// Whether an icon could be drawn.
 struct Probe {
     drawn: bool,
+    /// Whether it was not for lack of time.
+    late: bool,
     /// The file it is drawn from, and when that last changed.
     file: PathBuf,
     mtime: Option<u64>,
@@ -144,6 +152,7 @@ struct Probe {
 impl Probe {
     fn is_stale(&self) -> bool {
         mtime_of(&self.file) != self.mtime
+            || (self.late && !drawn::is_waiting(&self.file, self.mtime))
     }
 }
 
@@ -152,7 +161,8 @@ impl AppIcons {
     /// a desktop id wins), and `theme`. Nothing is read until the first
     /// lookup.
     #[must_use]
-    pub fn new(dirs: Vec<PathBuf>, theme: IconTheme) -> AppIcons {
+    pub fn new(dirs: Vec<PathBuf>, mut theme: IconTheme) -> AppIcons {
+        theme.set_patience(PATIENCE);
         AppIcons {
             dirs,
             theme,
@@ -170,7 +180,8 @@ impl AppIcons {
         AppIcons::new(default_app_dirs(), IconTheme::from_env())
     }
 
-    /// Forget what was read if the application or icon dirs changed since.
+    /// Forget what was read if the application or icon dirs changed since, or
+    /// an icon that was late is to be tried again.
     /// Returns whether they did, and so whether an earlier answer may now be
     /// another. Costs a `stat` per desktop entry, per icon dir and per icon
     /// asked for.
@@ -221,9 +232,9 @@ impl AppIcons {
         }
     }
 
-    /// The icon for the window or app `app_id` (see the module doc for the
-    /// order).
-    pub fn icon_for(&mut self, app_id: &str) -> AppIcon {
+    /// The icons that may stand for the window or app `app_id`, best first (see
+    /// the module doc for the order). Whether they can be drawn is not known.
+    fn candidates(&mut self, app_id: &str) -> Vec<AppIcon> {
         self.scan();
         let bare = app_id.strip_suffix(".desktop").unwrap_or(app_id);
         let key = bare.to_ascii_lowercase();
@@ -237,41 +248,72 @@ impl AppIcons {
             Some(app) => (app.id, app.icon),
             None => (bare.to_owned(), None),
         };
-        if let Some(icon) = icon.and_then(|value| self.resolve(&value)) {
-            return icon;
-        }
+        let value = icon.as_deref().map(str::trim).unwrap_or_default();
         let lower = id.to_ascii_lowercase();
-        let name = [id, lower]
+        let (path, names) = if Path::new(value).is_absolute() {
+            (Some(AppIcon::Path(value.into())), vec![&*id, &*lower])
+        } else {
+            // As it is first: `.svg` may be the end of a reverse-DNS name.
+            (None, vec![value, strip_extension(value), &*id, &*lower])
+        };
+        let listed = names
             .into_iter()
-            .find(|name| self.has(name))
-            .unwrap_or_else(|| GENERIC_APP_ICON.to_owned());
-        AppIcon::Named(name)
+            .filter(|name| self.is_listed(name))
+            .map(|name| AppIcon::Named(name.to_owned()));
+        path.into_iter().chain(listed).collect()
     }
 
-    /// What the `Icon=` value `value` names, or `None` when that cannot be
-    /// drawn.
-    pub fn resolve(&mut self, value: &str) -> Option<AppIcon> {
-        let value = value.trim();
-        let path = Path::new(value);
-        if path.is_absolute() {
-            let icon = AppIcon::Path(path.to_path_buf());
-            return self.is_drawable(&icon).then_some(icon);
-        }
-        // As it is first: `.svg` may be the end of a reverse-DNS name.
-        [value, strip_extension(value)]
+    /// The icon for the window or app `app_id`.
+    pub fn icon_for(&mut self, app_id: &str) -> AppIcon {
+        self.candidates(app_id)
             .into_iter()
-            .find(|name| self.has(name))
-            .map(|name| AppIcon::Named(name.to_owned()))
+            .find(|icon| self.is_drawable(icon))
+            .unwrap_or_else(|| AppIcon::Named(GENERIC_APP_ICON.to_owned()))
+    }
+
+    /// Have the icons of `apps` drawn at `sizes`, in logical pixels: all at
+    /// once, where asking for one [after the other](Self::icon_for) would draw
+    /// them one after the other, and for every thread that shows them.
+    ///
+    /// With `patience` for each, it returns the apps whose icon was late: to
+    /// ask for one of those now is to be told of another. Without, they are
+    /// tried again for as long as it takes.
+    pub fn prepare<'a>(
+        &mut self,
+        apps: &'a [String],
+        sizes: &[u32],
+        patience: Option<Duration>,
+    ) -> Vec<&'a String> {
+        let icons: Vec<(&String, AppIcon)> = apps
+            .iter()
+            .filter_map(|app| Some((app, self.candidates(app).into_iter().next()?)))
+            .collect();
+        let asked: Vec<AppIcon> = icons.iter().map(|(_, icon)| icon.clone()).collect();
+        let late = self.theme.prepare(
+            &asked,
+            sizes,
+            patience.unwrap_or(PATIENCE),
+            patience.is_none(),
+        );
+        icons
+            .into_iter()
+            .filter(|(_, icon)| late.contains(icon))
+            .map(|(app, _)| app)
+            .collect()
+    }
+
+    /// Whether the theme has a file for an icon called `name`.
+    fn is_listed(&mut self, name: &str) -> bool {
+        self.icons
+            .get_or_insert_with(|| self.theme.listing())
+            .names
+            .contains(name)
     }
 
     /// Whether the theme has an icon called `name` that can be drawn.
     pub fn has(&mut self, name: &str) -> bool {
         // Most names asked for are of no icon, which this is quicker to tell.
-        self.icons
-            .get_or_insert_with(|| self.theme.listing())
-            .names
-            .contains(name)
-            && self.is_drawable(&AppIcon::Named(name.to_owned()))
+        self.is_listed(name) && self.is_drawable(&AppIcon::Named(name.to_owned()))
     }
 
     /// Whether drawing `icon` gives a picture, found out by drawing it once.
@@ -301,8 +343,13 @@ impl AppIcons {
         if self.probes.len() >= MAX_ENTRIES {
             self.probes.clear();
         }
-        self.probes
-            .insert(icon.clone(), Probe { drawn, file, mtime });
+        let probe = Probe {
+            drawn,
+            late: !drawn && drawn::is_late(&file, mtime),
+            file,
+            mtime,
+        };
+        self.probes.insert(icon.clone(), probe);
         drawn
     }
 

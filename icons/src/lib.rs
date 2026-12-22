@@ -24,6 +24,8 @@
 
 mod color;
 pub mod desktop;
+mod drawn;
+pub mod helper;
 pub mod lookup;
 pub mod render;
 pub mod symbolic;
@@ -52,62 +54,6 @@ pub type Handle = Rc<skia_rs_safe::codec::Image>;
 /// multi-gigabyte allocation.
 pub const MAX_ICON_PX: u32 = 4096;
 
-/// A conservative bound on an SVG *text*'s element nesting and count,
-/// computed without parsing it.
-///
-/// `parse_svg` recurses over the document, so a deeply nested file overflows
-/// the stack *inside the parser* — a tree-walking budget applied to the
-/// result never gets to run. This scan is therefore the guard that matters,
-/// and it is deliberately crude: `<` may not appear unescaped in element
-/// content or in an attribute value, so counting angle brackets is a sound
-/// over-approximation of the nesting the parser is about to recurse into.
-/// Over-approximating costs at worst an `image-missing`, which is what an
-/// unrenderable icon draws anyway.
-///
-/// The bytes go by once, so that this guard is not what a hostile file keeps
-/// busy: looking ahead for the end of each tag would be, when none ends.
-fn within_budget(bytes: impl Iterator<Item = u8>) -> bool {
-    let mut depth = 0usize;
-    let mut elements = 0usize;
-    // The elements opened since the last `>`: whether they nest anything is
-    // known at the next one.
-    let mut open = 0usize;
-    let mut last = 0;
-    for byte in bytes {
-        match (last, byte) {
-            (b'<', b'/') => depth = depth.saturating_sub(1),
-            // Comments, CDATA sections, doctypes and processing instructions
-            // open no element and nest nothing.
-            (b'<', b'!' | b'?') => {}
-            (b'<', _) => {
-                elements += 1;
-                open += 1;
-                if elements > symbolic::MAX_SVG_NODES {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        if byte == b'>' {
-            // `<g/>` opens and closes in one go; `<g>` does not.
-            if last != b'/' {
-                depth += open;
-            }
-            open = 0;
-            if depth > symbolic::MAX_SVG_DEPTH {
-                return false;
-            }
-        }
-        last = byte;
-    }
-    depth + open <= symbolic::MAX_SVG_DEPTH
-}
-
-/// The most that is read of an `rgb(…)`, up to its `)`. A colour with every
-/// digit an `f32` has is shorter, and a file full of `rgb(` without a `)` must
-/// not be read to its end for each.
-const MAX_COLOUR_BYTES: usize = 64;
-
 /// `text` with every `rgb(…)` whose channels are percentages in hex.
 ///
 /// It is how cairo writes a colour, and so every icon that was exported
@@ -117,8 +63,7 @@ fn hex_percent_colours(text: &str) -> std::borrow::Cow<'_, str> {
     let mut copied = 0;
     for (start, open) in text.match_indices("rgb(") {
         let args = &text[start + open.len()..];
-        let mut args_bytes = args.bytes().take(MAX_COLOUR_BYTES);
-        let Some(end) = args_bytes.position(|byte| byte == b')') else {
+        let Some(end) = args.find(')') else {
             continue;
         };
         let channels: Option<Vec<u8>> = args[..end]
@@ -207,24 +152,12 @@ fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<skia_rs_s
 
 /// `parse_svg`, with the failure logged once per path.
 ///
-/// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
-/// is refused here rather than downstream, because both the *parser* and the
-/// *renderer* recurse over the tree — recoloured or not, symbolic or not.
-/// Refusing at the parse makes it a miss, so the caller falls through to
-/// `image-missing` exactly as it does for a corrupt PNG.
+/// Both the parser and the renderer recurse over the document, and `<use>` can
+/// make a few lines of it endless: this is for a file that is trusted, or for a
+/// process that may crash over it ([`helper`]).
 pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_safe::svg::SvgDom> {
-    if !within_budget(text.bytes()) {
-        render::log_once(path, "icon SVG exceeds the depth or node budget");
-        return None;
-    }
     match skia_rs_safe::svg::parse_svg(&hex_percent_colours(text)) {
         Ok(mut dom) => {
-            // The text scan bounds what the parser recursed into; this bounds
-            // what it actually produced, which is what the renderer walks.
-            if symbolic::measure(&dom.root).is_none() {
-                render::log_once(path, "icon SVG exceeds the depth or node budget");
-                return None;
-            }
             dom.view_box = svg_view_box(text, &dom);
             Some(dom)
         }
@@ -428,49 +361,6 @@ mod mod_tests {
         assert_eq!(pixels.expect("pixels")[..4], [255, 128, 0, 255]);
     }
 
-    /// How much is read for one `rgb(` does not depend on the file, also
-    /// where no `)` follows. The ones after it still count.
-    ///
-    /// Mutation check: search for the `)` without a limit, or stop at the
-    /// first `rgb(` that has none.
-    #[test]
-    fn a_colour_is_only_looked_for_nearby() {
-        let padded = |len: usize| format!("rgb({:len$})", "100%,0%,0%");
-        let longest = super::MAX_COLOUR_BYTES - 1;
-        assert_eq!(super::hex_percent_colours(&padded(longest)), "#ff0000");
-        let too_long = padded(longest + 1);
-        assert_eq!(super::hex_percent_colours(&too_long), too_long);
-        assert_eq!(
-            super::hex_percent_colours(&format!("{too_long} rgb(0%,100%,0%) rgb(")),
-            format!("{too_long} #00ff00 rgb(")
-        );
-    }
-
-    /// The budget is that of the parser's nesting, tag by tag. It is counted
-    /// in one pass, as what it is given can only be gone through once.
-    ///
-    /// Mutation check: take every tag for one that nests, forget what a `>`
-    /// closed, or let a file that ends within its tags pass.
-    #[test]
-    fn only_what_nests_counts_as_depth() {
-        use super::symbolic::{MAX_SVG_DEPTH, MAX_SVG_NODES};
-        let fits = |text: &str| super::within_budget(text.bytes());
-        let at = |tag: &str, count: usize| tag.repeat(count);
-        assert!(fits(&at("<g>", MAX_SVG_DEPTH)));
-        assert!(!fits(&at("<g>", MAX_SVG_DEPTH + 1)));
-        assert!(!fits(&at("<g><b/>", MAX_SVG_DEPTH + 1)));
-        for flat in ["<g/>", "<g></g>", "<!g>", "<?g>", "<g a='/'></g>"] {
-            assert!(fits(&at(flat, MAX_SVG_DEPTH * 3)), "{flat}");
-        }
-        assert!(fits(&at("<g/>", MAX_SVG_NODES)));
-        assert!(!fits(&at("<g/>", MAX_SVG_NODES + 1)));
-        // No tag here ends.
-        assert!(!fits(&at("<g ", MAX_SVG_DEPTH + 1)));
-        assert!(!fits(&at("<g ", MAX_SVG_NODES * 2)));
-        assert!(fits(""));
-        assert!(fits("<"));
-    }
-
     /// Mutation check: read the attributes of the first `<` there is, or past
     /// the root's own tag.
     #[test]
@@ -494,42 +384,6 @@ mod mod_tests {
         ] {
             assert_eq!(super::root_size(text), size, "{text}");
         }
-    }
-
-    // Every parsed document is measured, not only the symbolic ones: the
-    // renderer recurses over the tree whichever kind it is, so an
-    // over-budget document must never leave the parse at all.
-    // Mutation check: drop the `measure` call from `svg_parse_logged` and the
-    // deep document parses -- and is then handed to a recursive renderer.
-    #[test]
-    fn an_over_budget_svg_is_refused_at_the_parse() {
-        use super::symbolic::MAX_SVG_DEPTH;
-
-        let depth = MAX_SVG_DEPTH * 4;
-        let mut text = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
-        for _ in 0..depth {
-            text.push_str("<g>");
-        }
-        text.push_str("<rect width=\"1\" height=\"1\"/>");
-        for _ in 0..depth {
-            text.push_str("</g>");
-        }
-        text.push_str("</svg>");
-
-        let path = std::path::Path::new("/t/deep.svg");
-        assert!(
-            super::svg_parse_logged(path, &text).is_none(),
-            "a {depth}-deep document survived the budget"
-        );
-        // A shallow one still parses, so the budget is not simply refusing
-        // everything.
-        assert!(
-            super::svg_parse_logged(
-                path,
-                "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"
-            )
-            .is_some()
-        );
     }
 
     // The PNGs must really decode, and `broken.png` must really not: two

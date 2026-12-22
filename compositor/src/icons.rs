@@ -3,7 +3,9 @@
 //!
 //! Finding and drawing an icon reads the disk, which the compositor's own
 //! thread must not wait for: a worker does it. A title bar asks for what it
-//! needs, shows a stand-in, and is drawn again when the answer is in.
+//! needs, shows a stand-in, and is drawn again when the answer is in. The files
+//! are not even decoded in this process, unless they are a system theme's own:
+//! see [`icedtea_icons::helper`].
 //!
 //! App ids are client strings, and a client may change its own as often as it
 //! likes. Each window has at most one question out at a time, so all that
@@ -367,22 +369,14 @@ fn work(
             loaded = None;
             continue;
         };
-        // The files are anyone's: one that trips the decoder costs its icon,
-        // not every later one.
-        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let icons = loaded.get_or_insert_with(|| source());
-            let due = checked.is_none_or(|at| at.elapsed() >= RECHECK);
-            let changed = matches!(name, Name::App(_)) && due && {
-                let changed = icons.refresh();
-                checked = Some(Instant::now());
-                changed
-            };
-            (draw(icons, &name, fg), changed)
-        }));
-        let (drawn, changed) = answer.unwrap_or_else(|_| {
-            loaded = None;
-            (None, false)
-        });
+        let icons = loaded.get_or_insert_with(|| source());
+        let due = checked.is_none_or(|at| at.elapsed() >= RECHECK);
+        let changed = matches!(name, Name::App(_)) && due && {
+            let changed = icons.refresh();
+            checked = Some(Instant::now());
+            changed
+        };
+        let drawn = draw(icons, &name, fg);
         let answer = Answer {
             asker,
             name,
@@ -407,7 +401,11 @@ fn draw(icons: &mut AppIcons, name: &Name, fg: [u8; 4]) -> Option<Drawn> {
     let palette = Palette::for_color(Rgba { r, g, b, a: 1.0 });
     let px = ICON_PX.unsigned_abs();
     let icon = match name {
-        Name::App(app) => icons.icon_for(app),
+        Name::App(app) => {
+            // One helper draws it at both sizes that this takes.
+            icons.prepare(std::slice::from_ref(app), &[px], None);
+            icons.icon_for(app)
+        }
         Name::Icon(name) => AppIcon::Named((*name).to_owned()),
     };
     let image = match &icon {

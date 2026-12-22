@@ -5,11 +5,14 @@
 //! it can be, which neither surface's thread must wait for: one worker does it
 //! for both. Each asks when its apps change, shows the last answer there was
 //! (or the generic icon), and gets the new one as a message.
+//!
+//! The files are drawn by helper processes ([`icedtea_ui::icons::helper`]), at
+//! the sizes they are shown at. The surfaces find the pixels already there.
 
 use std::collections::{HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use icedtea_ui::icons::desktop::{AppIcon, AppIcons, GENERIC_APP_ICON};
 use icedtea_ui::view::View;
@@ -38,9 +41,17 @@ const MAX_KNOWN: usize = 4096;
 pub struct Resolved {
     icons: Arc<HashMap<String, AppIcon>>,
     logo: bool,
+    /// Whether this is all there was to find: otherwise there is more to come.
+    done: bool,
 }
 
 impl Resolved {
+    /// Whether nothing more comes for this question.
+    #[must_use]
+    pub fn is_last(&self) -> bool {
+        self.done
+    }
+
     /// The icon of `app`, if it was asked for.
     #[must_use]
     pub fn icon(&self, app: &str) -> Option<AppIcon> {
@@ -122,46 +133,51 @@ impl IconClient {
     }
 }
 
-/// The worker: answer each request in turn until nobody can ask any more.
+/// The sizes app icons are shown at: on the bar, in the menu's lists and on its
+/// tiles.
+const SIZES: [u32; 3] = [16, 24, 32];
+
+/// How long the other apps wait for one whose icon is slow. After that they
+/// are answered first.
+const SOFT_PATIENCE: Duration = Duration::from_millis(300);
+
+/// The worker: answer each request in turn until nobody can ask any more. Apps
+/// whose icon takes longer have an answer of their own, after the others'.
 fn work(source: &dyn Fn() -> AppIcons, requests: &Receiver<Request>, known: &Known) {
     let mut loaded: Option<AppIcons> = None;
-    // The files are anyone's: one that trips the decoder costs its icon, not
-    // every later one.
-    let mut guarded = |of: &mut dyn FnMut(&mut AppIcons)| {
-        let run = || of(loaded.get_or_insert_with(source));
-        if catch_unwind(AssertUnwindSafe(run)).is_err() {
-            loaded = None;
-        }
-    };
     let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
     for request in requests {
-        if request.recheck {
-            guarded(&mut |icons| {
-                if icons.refresh() {
-                    known().clear();
+        let icons = loaded.get_or_insert_with(source);
+        if request.recheck && icons.refresh() {
+            known().clear();
+        }
+        let slow = icons.prepare(&request.apps, &SIZES, Some(SOFT_PATIENCE));
+        let slow: Vec<String> = slow.into_iter().cloned().collect();
+        let mut apps = request.apps;
+        apps.retain(|app| !slow.contains(app));
+        let answer = |icons: &mut AppIcons, apps: Vec<String>, done| {
+            let mut found = HashMap::new();
+            for app in apps {
+                let before = known().get(&app).cloned();
+                let icon = before.unwrap_or_else(|| icons.icon_for(&app));
+                let mut known = known();
+                if known.len() >= MAX_KNOWN {
+                    known.clear();
                 }
+                known.insert(app.clone(), icon.clone());
+                found.insert(app, icon);
+            }
+            (request.reply)(Resolved {
+                icons: Arc::new(found),
+                logo: icons.has(START_ICON),
+                done,
             });
+        };
+        answer(icons, apps, slow.is_empty());
+        if !slow.is_empty() {
+            icons.prepare(&slow, &SIZES, None);
+            answer(icons, slow, true);
         }
-        let mut found = HashMap::new();
-        for app in request.apps {
-            let mut icon = known().get(&app).cloned();
-            if icon.is_none() {
-                guarded(&mut |icons| icon = Some(icons.icon_for(&app)));
-            }
-            let icon = icon.unwrap_or_else(|| AppIcon::Named(GENERIC_APP_ICON.to_owned()));
-            let mut known = known();
-            if known.len() >= MAX_KNOWN {
-                known.clear();
-            }
-            known.insert(app.clone(), icon.clone());
-            found.insert(app, icon);
-        }
-        let mut logo = false;
-        guarded(&mut |icons| logo = icons.has(START_ICON));
-        (request.reply)(Resolved {
-            icons: Arc::new(found),
-            logo,
-        });
     }
 }
 
@@ -248,13 +264,16 @@ impl BarIcons {
 
     /// Take in an answer.
     pub fn take(&mut self, found: &Resolved) {
-        self.asked = false;
         self.logo = found.logo;
         for app in &self.apps {
             if let Some(icon) = found.icon(app) {
                 self.resolved.insert(app.clone(), icon);
             }
         }
+        if !found.done {
+            return;
+        }
+        self.asked = false;
         if let Some(recheck) = self.owed.take() {
             self.ask(recheck);
         }
