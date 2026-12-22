@@ -5,6 +5,9 @@
 //! `/desktop/mime/<type>/handlers`, `/desktop/scheme/<scheme>/handlers`,
 //! `/desktop/autostart/<id>`, plus the DE's own `/desktop/daemons/<name>` seed.
 //!
+//! Where several directories have an entry of the same id, the first that says
+//! anything counts, and the others are not looked at: see [`counting`].
+//!
 //! Three properties are load-bearing and pinned by tests:
 //!
 //! * **Idempotent** — a second run over unchanged inputs writes nothing (no
@@ -19,12 +22,10 @@
 //! here, so entity-expansion/XXE surface simply does not exist. Every file is
 //! size-capped and every malformed entry is skipped with a warning.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use icedtea_registry::{
-    Registry, RegistryError, Value, mime_handlers_path, mime_path, mime_removed_path, scheme_path,
-};
+use icedtea_registry::{Registry, RegistryError, Value, mime_path, scheme_path};
 
 /// Largest `.desktop`/`globs2` file read, in bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -112,7 +113,7 @@ fn default_globs_files() -> Vec<PathBuf> {
 /// A `[Desktop Entry]` group, the only group this scanner reads.
 #[derive(Debug, Default, Clone)]
 struct DesktopGroup {
-    entry_type: String,
+    /// `Name`, or without one the first translation of it.
     name: String,
     icon: String,
     exec: String,
@@ -123,11 +124,13 @@ struct DesktopGroup {
     autostart_enabled: Option<bool>,
 }
 
-/// Parse the `[Desktop Entry]` group of a `.desktop` file. Localized keys
-/// (`Name[fr]`) are ignored in favour of the unlocalized form; a malformed line
-/// is skipped rather than failing the whole file.
+/// Parse the `[Desktop Entry]` group of a `.desktop` file. Localized keys are
+/// ignored, but for a `Name[fr]` where there is no `Name`; a malformed line is
+/// skipped rather than failing the whole file.
 fn parse_desktop_entry(text: &str) -> Option<DesktopGroup> {
     let mut group: Option<DesktopGroup> = None;
+    let mut translated_name = String::new();
+    let mut seen = HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -149,12 +152,18 @@ fn parse_desktop_entry(text: &str) -> Option<DesktopGroup> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        // Ignore localized keys like `Name[fr]`.
+        let (key, value) = (key.trim(), value.trim());
         if key.contains('[') {
+            if key.starts_with("Name[") && translated_name.is_empty() {
+                translated_name = value.to_string();
+            }
+            continue;
+        }
+        // The first of two counts.
+        if !seen.insert(key) {
             continue;
         }
         match key {
-            "Type" => g.entry_type = value.to_string(),
             "Name" => g.name = value.to_string(),
             "Icon" => g.icon = value.to_string(),
             "Exec" => g.exec = value.to_string(),
@@ -167,6 +176,9 @@ fn parse_desktop_entry(text: &str) -> Option<DesktopGroup> {
             }
             _ => {}
         }
+    }
+    if let Some(g) = group.as_mut().filter(|g| g.name.is_empty()) {
+        g.name = translated_name;
     }
     group
 }
@@ -245,104 +257,119 @@ fn push_arg(args: &mut Vec<String>, current: &mut String) -> Option<()> {
     Some(())
 }
 
-/// Scan application directories, highest priority first. A later directory
-/// cannot shadow an id already found in an earlier one.
-pub fn scan_applications(dirs: &[PathBuf]) -> Vec<AppEntry> {
-    let mut seen: HashMap<String, ()> = HashMap::new();
-    let mut apps = Vec::new();
+/// The copies of every entry in `dirs` by their id, in the order of `dirs`.
+fn copies(dirs: &[PathBuf]) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut copies: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for path in entries.flatten().map(|entry| entry.path()) {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if seen.contains_key(&id) {
-                continue;
+            if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) {
+                copies.entry(id.to_string()).or_default().push(path);
             }
-            let Some(group) = read_desktop(&path) else {
-                continue;
-            };
-            if group.entry_type != "Application" || group.no_display || group.hidden {
-                continue;
-            }
-            let Some(exec) = parse_exec(&group.exec) else {
-                tracing::debug!(path = %path.display(), "skipping .desktop with an unparsable Exec");
-                continue;
-            };
-            seen.insert(id.clone(), ());
-            apps.push(AppEntry {
-                id,
-                name: if group.name.is_empty() {
-                    group.exec.clone()
-                } else {
-                    group.name
-                },
-                icon: group.icon,
-                exec,
-                categories: group.categories,
-                mime_types: group.mime_types,
-            });
         }
     }
-    apps.sort_by(|a, b| a.id.cmp(&b.id));
+    copies
+}
+
+/// Which of the copies of an entry counts: the first that says all there is to
+/// say (a name and a program), or that `off` finds to turn it off, which needs
+/// neither. So the user's copy has the last word, also when all it does is
+/// hide the app. Where there is no such copy, the first that can be read.
+// SYNC: `counting` in icons/src/entry.rs and `lookup_app_exec` in
+// compositor/src/state.rs have the same rule for apps. This crate cannot use
+// the former without the image decoders the icons crate is there for.
+fn counting(
+    paths: &[PathBuf],
+    off: impl Fn(&DesktopGroup) -> bool,
+    passed_over: impl Fn(&Path) -> bool,
+) -> Option<DesktopGroup> {
+    let mut first = None;
+    for path in paths {
+        let Some(group) = read_desktop(path) else {
+            continue;
+        };
+        let complete = !group.name.is_empty() && !group.exec.is_empty();
+        if !passed_over(path) && (complete || off(&group)) {
+            return Some(group);
+        }
+        first.get_or_insert(group);
+    }
+    first
+}
+
+/// Scan application directories, highest priority first.
+///
+/// An app that is hidden in the copy that counts is not listed. A symlinked
+/// copy counts only if there is no other: the compositor does not launch from
+/// one.
+pub fn scan_applications(dirs: &[PathBuf]) -> Vec<AppEntry> {
+    let off = |group: &DesktopGroup| group.no_display || group.hidden;
+    let mut apps = Vec::new();
+    for (id, paths) in copies(dirs) {
+        let Some(group) = counting(&paths, off, |path| path.is_symlink()) else {
+            continue;
+        };
+        if off(&group) {
+            continue;
+        }
+        let Some(exec) = parse_exec(&group.exec) else {
+            tracing::debug!(%id, "skipping an app with an unparsable Exec");
+            continue;
+        };
+        apps.push(AppEntry {
+            id,
+            name: if group.name.is_empty() {
+                group.exec
+            } else {
+                group.name
+            },
+            icon: group.icon,
+            exec,
+            categories: group.categories,
+            mime_types: group.mime_types,
+        });
+    }
     apps
 }
 
 /// Scan autostart directories, highest priority first.
+///
+/// An entry that is hidden in the copy that counts is not listed.
 pub fn scan_autostart(dirs: &[PathBuf]) -> Vec<AutostartEntry> {
-    let mut seen: HashMap<String, ()> = HashMap::new();
+    let off = |group: &DesktopGroup| group.hidden || group.autostart_enabled == Some(false);
     let mut out = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    for (id, paths) in copies(dirs) {
+        let Some(group) = counting(&paths, off, |_| false) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if seen.contains_key(&id) {
-                continue;
-            }
-            let Some(group) = read_desktop(&path) else {
-                continue;
-            };
-            let Some(exec) = parse_exec(&group.exec) else {
-                continue;
-            };
-            seen.insert(id.clone(), ());
-            out.push(AutostartEntry {
-                id,
-                name: group.name,
-                icon: group.icon,
-                exec,
-                enabled: group.autostart_enabled.unwrap_or(true),
-            });
+        if group.hidden {
+            continue;
         }
+        let Some(exec) = parse_exec(&group.exec) else {
+            continue;
+        };
+        out.push(AutostartEntry {
+            id,
+            name: group.name,
+            icon: group.icon,
+            exec,
+            enabled: group.autostart_enabled.unwrap_or(true),
+        });
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
 fn read_desktop(path: &Path) -> Option<DesktopGroup> {
     let meta = std::fs::metadata(path).ok()?;
+    // Reading a pipe waits for its other end.
+    if !meta.is_file() {
+        return None;
+    }
     if meta.len() > MAX_FILE_BYTES {
         tracing::warn!(path = %path.display(), "skipping oversized .desktop");
         return None;
@@ -419,17 +446,11 @@ fn handler_target(claim: &str) -> Option<HandlerTarget> {
     None
 }
 
-fn handlers_path(target: &HandlerTarget) -> String {
+/// The path a target's `handlers` and `removed` lists are under.
+fn target_path(target: &HandlerTarget) -> String {
     match target {
-        HandlerTarget::Mime(mime) => mime_handlers_path(mime),
-        HandlerTarget::Scheme(scheme) => icedtea_registry::scheme_handlers_path(scheme),
-    }
-}
-
-fn removed_path(target: &HandlerTarget) -> String {
-    match target {
-        HandlerTarget::Mime(mime) => mime_removed_path(mime),
-        HandlerTarget::Scheme(scheme) => format!("{}/removed", scheme_path(scheme)),
+        HandlerTarget::Mime(mime) => mime_path(mime),
+        HandlerTarget::Scheme(scheme) => scheme_path(scheme),
     }
 }
 
@@ -499,7 +520,15 @@ pub fn ingest(
     let apps = scan_applications(app_dirs);
 
     // Upsert each app record, and collect mime/scheme claims per handler list.
-    let mut claims: BTreeMap<HandlerTarget, Vec<String>> = BTreeMap::new();
+    let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Also the lists there are that no app claims a place in any more.
+    for root in ["/desktop/mime", "/desktop/scheme"] {
+        for (path, _) in reg.list(root, true).unwrap_or_default() {
+            if let Some(target) = path.strip_suffix("/handlers") {
+                claims.insert(target.to_string(), Vec::new());
+            }
+        }
+    }
     let mut writes: Vec<(String, Value)> = Vec::new();
     for app in &apps {
         let path = icedtea_registry::app_path(&app.id);
@@ -509,12 +538,15 @@ pub fn ingest(
         }
         for claim in &app.mime_types {
             if let Some(target) = handler_target(claim) {
-                claims.entry(target).or_default().push(app.id.clone());
+                claims
+                    .entry(target_path(&target))
+                    .or_default()
+                    .push(app.id.clone());
             }
         }
     }
     // Remove vendor app records whose `.desktop` is gone.
-    let present: std::collections::HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+    let present: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
     for (path, _) in reg.list("/apps", false).unwrap_or_default() {
         let Some(id) = path.strip_prefix("/apps/") else {
             continue;
@@ -557,8 +589,7 @@ pub fn ingest(
             writes.push((path, desired));
         }
     }
-    let present: std::collections::HashSet<&str> =
-        autostart.iter().map(|a| a.id.as_str()).collect();
+    let present: HashSet<&str> = autostart.iter().map(|a| a.id.as_str()).collect();
     for (path, _) in reg.list("/desktop/autostart", false).unwrap_or_default() {
         let Some(id) = path.strip_prefix("/desktop/autostart/") else {
             continue;
@@ -610,12 +641,12 @@ fn apply_writes(reg: &Registry, writes: Vec<(String, Value)>) -> Result<(), Regi
 /// dropped; newly claimed ids are appended. Returns whether anything changed.
 fn merge_handler_list(
     reg: &Registry,
-    target: &HandlerTarget,
+    target: &str,
     claimed: &[String],
 ) -> Result<bool, RegistryError> {
-    let path = handlers_path(target);
+    let path = format!("{target}/handlers");
     let removed: Vec<String> = reg
-        .get(&removed_path(target))
+        .get(&format!("{target}/removed"))
         .ok()
         .and_then(|(v, _)| match v {
             Value::StrList(list) => Some(list),
@@ -703,6 +734,7 @@ fn seed_daemons(reg: &Registry) -> Result<(), RegistryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use icedtea_registry::{mime_handlers_path, mime_removed_path};
     use std::sync::{Arc, Mutex};
 
     fn registry() -> Registry {
@@ -890,6 +922,148 @@ Exec=firefox --new
         // And a second run still does not add it.
         ingest(&reg, std::slice::from_ref(&apps), &[]).unwrap();
         assert!(firefox_absent(&reg), "still suppressed on a re-scan");
+    }
+
+    const COMPLETE: &str = "Name=System\nExec=system\n";
+
+    /// What is listed of the app or autostart entry `x`, whose copies are
+    /// these, the user's first. `None` is an unreadable one, and one that
+    /// starts with `@` a symlink.
+    fn listed<T>(copies: &[Option<&str>], scan: impl Fn(&[PathBuf]) -> Vec<T>) -> Option<T> {
+        let root = tempfile::tempdir().unwrap();
+        let mut dirs = Vec::new();
+        for (at, copy) in copies.iter().enumerate() {
+            let dir = root.path().join(at.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("x.desktop");
+            match copy {
+                None => std::fs::create_dir(&file).unwrap(),
+                Some(body) => {
+                    let (file, body) = match body.strip_prefix('@') {
+                        Some(body) => {
+                            std::os::unix::fs::symlink(dir.join("target"), &file).unwrap();
+                            (dir.join("target"), body)
+                        }
+                        None => (file, *body),
+                    };
+                    std::fs::write(file, format!("[Desktop Entry]\n{body}")).unwrap();
+                }
+            }
+            dirs.push(dir);
+        }
+        let mut found = scan(&dirs);
+        assert!(found.len() < 2);
+        found.pop()
+    }
+
+    /// The first copy that says anything has the last word, also when it says
+    /// that the app is not to be seen, or cannot be run.
+    // Mutation check: look only at complete copies in `counting` and the
+    // system's copy of an app the user hid is back.
+    #[test]
+    fn the_first_copy_that_says_anything_counts() {
+        for (first, app, autostart) in [
+            (Some("Name=User\nExec=user\n"), Some("User"), Some("User")),
+            (
+                Some("Name[de]=User\nExec = user\n"),
+                Some("User"),
+                Some("User"),
+            ),
+            (Some("Name=User\nExec=\"user\n"), None, None),
+            (Some("Hidden=true\n"), None, None),
+            (Some("Name=User\nExec=user\nHidden=true\n"), None, None),
+            (
+                Some("Name=User\nExec=user\nHidden=true\nHidden=false\n"),
+                None,
+                None,
+            ),
+            (Some("NoDisplay=true\n"), None, Some("System")),
+            (
+                Some("Name=User\nExec=user\nNoDisplay=true\n"),
+                None,
+                Some("User"),
+            ),
+            (
+                Some("X-GNOME-Autostart-enabled=false\n"),
+                Some("System"),
+                None,
+            ),
+            // These say nothing.
+            (None, Some("System"), Some("System")),
+            (Some(""), Some("System"), Some("System")),
+            (Some("Name=User\n"), Some("System"), Some("System")),
+            // The compositor does not launch from a symlink.
+            (
+                Some("@Name=User\nExec=user\n"),
+                Some("System"),
+                Some("User"),
+            ),
+            (Some("@Hidden=true\n"), Some("System"), None),
+        ] {
+            let copies = [first, Some(COMPLETE)];
+            let found = listed(&copies, scan_applications).map(|app| app.name);
+            assert_eq!(found.as_deref(), app, "the app of {first:?}");
+            let found = listed(&copies, scan_autostart).map(|entry| entry.name);
+            assert_eq!(
+                found.as_deref(),
+                autostart,
+                "the autostart entry of {first:?}"
+            );
+        }
+        // For want of a better one.
+        let alone = |copy| listed(&[Some(copy)], scan_applications).map(|app| app.name);
+        assert_eq!(alone("@Name=User\nExec=user\n").as_deref(), Some("User"));
+        assert_eq!(alone("Exec=user\n").as_deref(), Some("user"));
+        assert_eq!(alone("@Name=User\nExec=user\nHidden=true\n"), None);
+    }
+
+    /// Nor is anything read that is not a file: a pipe would never end.
+    // Mutation check: drop the `is_file` test and this hangs.
+    #[test]
+    fn a_pipe_is_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("x.desktop");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert_eq!(scan_applications(&[dir.path().to_path_buf()]), []);
+    }
+
+    /// Hiding an app takes back what it was registered for, also where it was
+    /// the only one, but not what the user registered it for.
+    // Mutation check: merge only the lists some app still claims a place in.
+    #[test]
+    fn a_hidden_app_handles_nothing_any_more() {
+        let root = tempfile::tempdir().unwrap();
+        let (user, system) = (root.path().join("user"), root.path().join("system"));
+        write_desktop(
+            &system,
+            "viewer",
+            "[Desktop Entry]\nName=Viewer\nExec=viewer\nMimeType=image/png;x-scheme-handler/view;\n",
+        );
+        let reg = registry();
+        let gif = mime_handlers_path("image/gif");
+        let Value::Record(own) = handler_record("viewer", "user") else {
+            unreachable!()
+        };
+        let own = Value::RecordList(vec![own]);
+        reg.set(&gif, &own).unwrap();
+        let dirs = [user.clone(), system];
+        ingest(&reg, &dirs, &[]).unwrap();
+        let png = mime_handlers_path("image/png");
+        let view = icedtea_registry::scheme_handlers_path("view");
+        let handlers = |path: &str| match reg.get(path).unwrap().0 {
+            Value::RecordList(rows) => rows.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((handlers(&png), handlers(&view)), (1, 1));
+
+        write_desktop(&user, "viewer", "[Desktop Entry]\nHidden=true\n");
+        let summary = ingest(&reg, &dirs, &[]).unwrap();
+        assert_eq!((summary.apps, summary.handler_lists_changed), (0, 2));
+        assert_eq!((handlers(&png), handlers(&view)), (0, 0));
+        assert_eq!(reg.get_stored("/apps/viewer").unwrap(), None);
+        assert_eq!(reg.get(&gif).unwrap().0, own);
+        assert!(ingest(&reg, &dirs, &[]).unwrap().unchanged);
     }
 
     #[test]
