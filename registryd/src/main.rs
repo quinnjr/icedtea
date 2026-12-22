@@ -74,7 +74,11 @@ fn main() {
             std::process::exit(1);
         }
     } else if is_default_db {
-        migrate(&store, &db_path.with_file_name("config.redb"));
+        let config_db = db_path.with_file_name("config.redb");
+        migrate(&store, &config_db);
+        if let Err(err) = restore_keybindings(&store, &config_db) {
+            tracing::warn!(%err, "could not look for lost keybindings; the next start tries again");
+        }
     }
 
     let store = Arc::new(Mutex::new(store));
@@ -181,6 +185,31 @@ fn migrate(store: &Store, config_db: &Path) {
     }
 }
 
+/// The step that has the old keybindings in the registry.
+const KEYBINDINGS: &str = "imported-keybindings";
+
+/// Take over the old keybindings if an earlier version did not: its import took them all
+/// for the defaults. If any was changed since, they are left alone.
+fn restore_keybindings(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
+    if store.schema_version()?.is_none() || store.is_done(KEYBINDINGS)? {
+        return Ok(());
+    }
+    let mut defaults = keybindings::entries(
+        keybindings::default_bindings()
+            .iter()
+            .map(|(action, combo)| (action, combo)),
+    );
+    defaults.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if store.dump(keybindings::ROOT)? == defaults && config_db.try_exists().unwrap_or(true) {
+        let mut old = icedtea_registry_schema::import::import_config_db(config_db)?;
+        let root = format!("{}/", keybindings::ROOT);
+        old.retain(|(path, value)| path.starts_with(&root) && store.check(path, value).is_ok());
+        store.set_many(&old)?;
+        tracing::info!(count = old.len(), "took over the old keybindings");
+    }
+    store.mark_done(KEYBINDINGS)
+}
+
 /// Write the old settings into the registry, but for those that were changed in
 /// it. What the schema refuses is left at its default.
 fn import(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
@@ -218,6 +247,7 @@ fn import(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
     if !missing.is_empty() {
         store.set_many(&missing)?;
     }
+    store.mark_done(KEYBINDINGS)?;
     store.stamp_schema_version(SCHEMA_VERSION)?;
     let from = config_db.display();
     tracing::info!(%from, imported = missing.len(), kept, "took over the old settings");

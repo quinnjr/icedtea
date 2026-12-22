@@ -13,6 +13,7 @@
 //!   old config used (`2`), never on a live version — so a user who removed a
 //!   power binding does not get it resurrected.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use redb::backends::InMemoryBackend;
@@ -21,7 +22,7 @@ use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition, TableErr
 use icedtea_registry::store::{catch_unwind_silently, panic_message};
 use icedtea_registry::{RegistryError, Value};
 
-use crate::{appearance, behavior, displays, keybindings, launcher, power, workspaces};
+use crate::{appearance, behavior, displays, keybindings, keys, launcher, power, workspaces};
 
 const T_META: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("meta");
 const T_APPEARANCE: TableDefinition<&'static str, &'static [u8]> =
@@ -36,7 +37,6 @@ const T_KEYBINDINGS: TableDefinition<&'static str, &'static [u8]> =
     TableDefinition::new("keybindings");
 
 const K_SCHEMA_VERSION: &str = "schema_version";
-const K_ACTION_COUNT: &str = "action_count";
 const K_ACTION_PREFIX: &str = "action:";
 
 /// The fixed A3 boundary from `icedtea-config`. Gating on this literal (not a
@@ -95,40 +95,46 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
 
     // Keybindings: the stored set replaces the defaults wholesale, exactly as
     // the old read path did; an absent/empty table means the defaults.
-    let stored_bindings = read_keybindings(&read)?;
-    if entries.is_empty() && stored_bindings.is_empty() {
+    let (mut bindings, unreadable) = read_keybindings(&read)?;
+    if entries.is_empty() && bindings.is_empty() {
         return Err(storage_err("it holds no settings"));
     }
-    let mut bindings = if stored_bindings.is_empty() {
-        keybindings::default_bindings()
-    } else {
-        stored_bindings
-    };
-    backfill_power_keys(&read, &mut bindings)?;
-    entries.extend(keybindings::entries(
-        bindings.iter().map(|(action, combo)| (action, combo)),
-    ));
+    if bindings.is_empty() {
+        bindings = keybindings::default_bindings();
+    }
+    bindings.retain(|(action, _)| !unreadable.contains(action));
+    backfill_power_keys(&read, &mut bindings, &unreadable)?;
+    let mut rows: BTreeMap<String, Value> =
+        keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
+            .into_iter()
+            .collect();
+    // Neither its default nor unbound: a row without a key is damaged, of which the
+    // user hears.
+    for action in &unreadable {
+        let damaged = Value::Record(BTreeMap::new());
+        rows.insert(keybindings::path_for(action), damaged);
+    }
+    entries.extend(rows);
 
     Ok(entries)
 }
 
+/// The keybindings, and the actions of those that cannot be read. How many there are is
+/// stored as well, as `action_count`, but they say that themselves.
+#[allow(
+    clippy::type_complexity,
+    reason = "it is taken apart where it is called"
+)]
 fn read_keybindings(
     read: &redb::ReadTransaction,
-) -> Result<Vec<(String, keybindings::KeyCombo)>, RegistryError> {
+) -> Result<(Vec<(String, keybindings::KeyCombo)>, Vec<String>), RegistryError> {
     let table = match read.open_table(T_KEYBINDINGS) {
         Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), Vec::new())),
         Err(err) => return Err(storage_err(err)),
     };
-    let count = table
-        .get(K_ACTION_COUNT)
-        .map_err(storage_err)?
-        .and_then(|v| v.value().try_into().ok().map(u64::from_le_bytes))
-        .unwrap_or(0);
-    if count == 0 {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     let cursor = table.range(K_ACTION_PREFIX..).map_err(storage_err)?;
     for entry in cursor {
         let (key, value) = entry.map_err(storage_err)?;
@@ -137,39 +143,48 @@ fn read_keybindings(
         };
         match serde_json::from_slice::<keybindings::KeyCombo>(value.value()) {
             Ok(combo) => out.push((action.to_string(), combo)),
-            Err(err) => tracing::warn!(%action, %err, "dropping an unreadable old keybinding"),
+            Err(err) => {
+                tracing::error!(%action, %err, "an old keybinding cannot be read");
+                unreadable.push(action.to_string());
+            }
         }
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 /// The A3 migration, carried over verbatim in intent: a pre-A3 config whose
 /// stored keybindings predate the power keys regains them, unless the action is
 /// already bound or its chord is taken by another action.
 ///
-/// The chord guard here compares the *canonical* key string and normalized
-/// modifiers, not resolved keysyms. `icedtea-config` resolved keysyms to catch
-/// aliases like `XF86_PowerOff` vs `KEY_XF86PowerOff`; the settings app has
-/// always written the canonical spelling, so the two agree on every value this
-/// importer can actually encounter.
+/// Keys are compared by keysym, as `icedtea-config` did: the default is
+/// `XF86_PowerOff`, and the settings app wrote `KEY_XF86PowerOff`.
 fn backfill_power_keys(
     read: &redb::ReadTransaction,
     bindings: &mut Vec<(String, keybindings::KeyCombo)>,
+    unreadable: &[String],
 ) -> Result<(), RegistryError> {
-    let version = read
-        .open_table(T_META)
-        .ok()
-        .and_then(|table| table.get(K_SCHEMA_VERSION).ok().flatten())
-        .and_then(|v| serde_json::from_slice::<u64>(v.value()).ok());
+    let version = match read.open_table(T_META) {
+        Ok(table) => table
+            .get(K_SCHEMA_VERSION)
+            .map_err(storage_err)?
+            .map(|v| serde_json::from_slice::<u64>(v.value())),
+        Err(TableError::TableDoesNotExist(_)) => None,
+        Err(err) => return Err(storage_err(err)),
+    };
     let pre_a3 = match version {
         None => true,
-        Some(v) => v < A3_SCHEMA_VERSION,
+        Some(Ok(v)) => v < A3_SCHEMA_VERSION,
+        // One that was removed must not come back.
+        Some(Err(err)) => {
+            tracing::error!(%err, "the version of the old settings cannot be read");
+            false
+        }
     };
     if !pre_a3 {
         return Ok(());
     }
     for (action, key) in keybindings::POWER_KEY_BINDINGS {
-        if bindings.iter().any(|(a, _)| a == action) {
+        if bindings.iter().any(|(a, _)| a == action) || unreadable.iter().any(|a| a == action) {
             continue;
         }
         let candidate = keybindings::KeyCombo {
@@ -177,7 +192,7 @@ fn backfill_power_keys(
             key: key.to_string(),
         };
         let chord_taken = bindings.iter().any(|(_, combo)| {
-            combo.key == candidate.key && normalized(combo) == normalized(&candidate)
+            same_key(&combo.key, &candidate.key) && normalized(combo) == normalized(&candidate)
         });
         if chord_taken {
             continue;
@@ -185,6 +200,13 @@ fn backfill_power_keys(
         bindings.push((action.to_string(), candidate));
     }
     Ok(())
+}
+
+fn same_key(a: &str, b: &str) -> bool {
+    match (keys::key_name_to_keysym(a), keys::key_name_to_keysym(b)) {
+        (0, 0) => a == b,
+        (a, b) => a == b,
+    }
 }
 
 fn normalized(combo: &keybindings::KeyCombo) -> Vec<String> {
@@ -210,7 +232,7 @@ fn read_json<T: serde::de::DeserializeOwned>(
     match serde_json::from_slice(bytes.value()) {
         Ok(section) => Ok(Some(section)),
         Err(err) => {
-            tracing::warn!(section = key, %err, "dropping unreadable old settings");
+            tracing::error!(section = key, %err, "old settings cannot be read; their defaults apply");
             Ok(None)
         }
     }
