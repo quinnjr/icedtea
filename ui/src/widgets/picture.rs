@@ -627,6 +627,21 @@ mod tests {
             let red = pixel(20, 20);
             assert_eq!((red[1], red[3]), (0, 0xFF), "the middle of {side}");
         }
+        // One sized in percent is as large as the box, and a unit in it is a
+        // pixel.
+        // Mutation check: give it a `viewBox` too; one of 1x1 shows nothing
+        // but the grey, blown up.
+        std::fs::write(
+            &svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
+                 <rect width="40" height="40" fill="#c0c0c0"/>
+                 <rect x="10" y="10" width="20" height="20" fill="#ff0000"/>
+               </svg>"##,
+        )
+        .expect("write");
+        let picture = DecodedPicture::from_file(&svg, 40, &no_palette()).expect("an SVG renders");
+        assert_eq!(colour(&picture, 4, 4), [0xC0, 0xC0, 0xC0, 0xFF]);
+        assert_eq!(colour(&picture, 20, 20)[..2], [0xFF, 0]);
         let png_named_svg = dir.join("junk.svg");
         std::fs::write(&png_named_svg, b"not an svg").expect("write");
         assert!(DecodedPicture::from_file(&png_named_svg, 40, &no_palette()).is_none());

@@ -101,6 +101,42 @@ fn text_within_budget(text: &str) -> bool {
     true
 }
 
+/// Whether the root element of the SVG document `text` has a percentage for
+/// its `width` or `height`, which the parsed document no longer tells.
+fn sized_in_percent(text: &str) -> bool {
+    let mut rest = text;
+    // The first tag that is an element's.
+    let mut attributes = loop {
+        let Some((_, tag)) = rest.split_once('<') else {
+            return false;
+        };
+        rest = match tag.strip_prefix("!--") {
+            Some(comment) => comment.split_once("-->").map_or("", |(_, after)| after),
+            None if tag.starts_with(['!', '?']) => tag,
+            None => break tag,
+        };
+    };
+    // Each up to its value's closing quote; the tag ends where no more come.
+    while let Some((name, value)) = attributes.split_once('=') {
+        let value = value.trim_start();
+        let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return false;
+        };
+        let Some((value, after)) = value[1..].split_once(quote) else {
+            return false;
+        };
+        if name.contains('>') {
+            return false;
+        }
+        let name = name.split_whitespace().next_back();
+        if matches!(name, Some("width" | "height")) && value.trim_end().ends_with('%') {
+            return true;
+        }
+        attributes = after;
+    }
+    false
+}
+
 /// `parse_svg`, with the failure logged once per path.
 ///
 /// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
@@ -127,8 +163,14 @@ pub(crate) fn svg_parse_logged(
             // An icon is scaled from its own size to the one asked for. The
             // renderer only scales a `viewBox`, and draws a document without
             // one at its own size, so all but the top left corner of a 128 px
-            // icon would miss a 16 px box.
-            if dom.view_box.is_none() && dom.width > 0.0 && dom.height > 0.0 {
+            // icon would miss a 16 px box. One sized in percent has no size of
+            // its own (the parser gives `100%` as 1): it is as large as the
+            // box, which is what the renderer makes of it without our help.
+            if dom.view_box.is_none()
+                && dom.width > 0.0
+                && dom.height > 0.0
+                && !sized_in_percent(text)
+            {
                 dom.view_box = Some(dom.get_view_box());
             }
             Some(dom)
@@ -247,6 +289,31 @@ mod mod_tests {
         assert_eq!(IconSize::Inherit.pixels(24), 24);
         assert_eq!(IconSize::Normal.pixels(24), 16);
         assert_eq!(IconSize::Large.pixels(24), 32);
+    }
+
+    /// Mutation check: read the attributes of the first `<` there is, or past
+    /// the root's own tag.
+    #[test]
+    fn only_the_roots_own_size_counts_as_one_in_percent() {
+        let percent = super::sized_in_percent;
+        for yes in [
+            "<svg width=\"100%\" height=\"100%\"/>",
+            "<?xml version='1.0'?><!DOCTYPE svg><!-- <svg width='1'> -->\n<svg a='>' height = '50% '>",
+        ] {
+            assert!(percent(yes), "{yes}");
+        }
+        for no in [
+            "<svg width='16' height='16'><rect width='100%'/></svg>",
+            "<svg><rect width='100%'/></svg>",
+            "<!-- <svg width='100%'> --><svg width='16'/>",
+            "<svg stroke-width='5%' width='16'/>",
+            "<svg width=100%>",
+            "<svg width='100%",
+            "<!-- ",
+            "",
+        ] {
+            assert!(!percent(no), "{no}");
+        }
     }
 
     /// Mutation check: look for a tag's end past the next `<`. Each of these
