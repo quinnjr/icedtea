@@ -565,6 +565,8 @@ pub enum Prop {
     /// A sortable column's comparator. `Msg`-free and pointer-compared, the
     /// same trade `Factory` makes for the same reason.
     Sorter(crate::widgets::types::Sorter),
+    /// How the runs of a text look (`GtkLabel:attributes`).
+    Spans(Rc<[crate::text::MarkupSpan]>),
     /// The property is absent — what [`Props::diff`] reports for a removal
     /// and what [`crate::view::controller::Controller::set_prop`] receives
     /// when a prop disappears.
@@ -589,6 +591,7 @@ impl std::fmt::Debug for Prop {
             Prop::Draw(rc) => write!(f, "Draw({:p})", Rc::as_ptr(rc)),
             Prop::Factory(factory) => f.debug_tuple("Factory").field(factory).finish(),
             Prop::Sorter(sorter) => f.debug_tuple("Sorter").field(sorter).finish(),
+            Prop::Spans(spans) => f.debug_tuple("Spans").field(spans).finish(),
             Prop::None => f.write_str("None"),
         }
     }
@@ -605,6 +608,7 @@ impl PartialEq for Prop {
             (Prop::Float(a), Prop::Float(b)) => a.to_bits() == b.to_bits(),
             (Prop::Icon(a), Prop::Icon(b)) => a == b,
             (Prop::Classes(a), Prop::Classes(b)) => a == b,
+            (Prop::Spans(a), Prop::Spans(b)) => a == b,
             (Prop::Edges(a), Prop::Edges(b)) => a == b,
             (Prop::Align(a), Prop::Align(b)) => a == b,
             (Prop::Enum(a), Prop::Enum(b)) => a == b,

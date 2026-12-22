@@ -49,6 +49,9 @@ pub trait LabelExt<Msg>: Sized {
     fn yalign(self, a: f32) -> Self;
     /// `GtkLabel:use-markup`.
     fn markup(self, on: bool) -> Self;
+    /// `GtkLabel:attributes`: how the runs of the text, which is shown as it
+    /// is, look. In place of [`LabelExt::markup`].
+    fn spans(self, spans: Vec<MarkupSpan>) -> Self;
     /// `GtkLabel:selectable`.
     fn selectable(self, on: bool) -> Self;
     /// `GtkLabel:use-underline` (mnemonics; the underscore is stripped).
@@ -82,6 +85,9 @@ impl<Msg: Clone + 'static> LabelExt<Msg> for View<Msg> {
     }
     fn markup(self, on: bool) -> Self {
         self.prop(PropName::Markup, Prop::Bool(on))
+    }
+    fn spans(self, spans: Vec<MarkupSpan>) -> Self {
+        self.prop(PropName::Markup, Prop::Spans(Rc::from(spans)))
     }
     fn selectable(self, on: bool) -> Self {
         self.prop(PropName::Selectable, Prop::Bool(on))
@@ -147,15 +153,34 @@ fn ellipsize_from_u16(raw: u16) -> Ellipsize {
     }
 }
 
+/// Where a label's looks come from.
+enum Markup {
+    None,
+    /// The text is markup.
+    Parse,
+    /// [`LabelExt::spans`].
+    Given(Rc<[MarkupSpan]>),
+}
+
+impl Markup {
+    fn from_prop(value: Option<&Prop>) -> Self {
+        match value {
+            Some(Prop::Bool(true)) => Markup::Parse,
+            Some(Prop::Spans(spans)) => Markup::Given(Rc::clone(spans)),
+            _ => Markup::None,
+        }
+    }
+}
+
 /// `Kind::Label`'s controller.
 pub struct LabelC {
     /// The wrapped, ellipsized paragraph.
     pub layout: TextLayout,
-    /// Attributed runs from `parse_markup`, empty when markup is off.
+    /// The text's attributed runs, empty when it has none.
     pub spans: Vec<MarkupSpan>,
     /// The selected byte range, when the label is selectable and has one.
     pub selection: Option<Range<usize>>,
-    /// `(byte range, uri)` for every `<a href>` the markup carried.
+    /// `(byte range, uri)` for every link in `spans`.
     pub links: Vec<(Range<usize>, Rc<str>)>,
     /// Index into `links` under the pointer.
     pub hovered_link: Option<usize>,
@@ -170,7 +195,7 @@ pub struct LabelC {
     /// `GtkLabel:lines`; `None` for no limit (GTK's -1).
     lines: Option<usize>,
     xalign: f32,
-    markup: bool,
+    markup: Markup,
     selectable: bool,
     pointer: PointerState,
     /// The `GtkWidget`-universal props (`class`, `id`, `sensitive`, …).
@@ -207,16 +232,12 @@ impl LabelC {
 
     /// Re-read the text props and rebuild the paragraph and the subnodes.
     fn rebuild(&mut self, node: &Node, cx: &mut BuildCx<'_>, width: Option<f32>) {
-        let (plain, spans, links) = if self.markup {
-            let (plain, spans) = parse_markup(&self.text);
-            let links = extract_links(&self.text, &plain);
-            (plain, spans, links)
-        } else {
-            (self.text.to_string(), Vec::new(), Vec::new())
+        (self.plain, self.spans) = match &self.markup {
+            Markup::None => (self.text.to_string(), Vec::new()),
+            Markup::Parse => parse_markup(&self.text),
+            Markup::Given(spans) => (self.text.to_string(), fitting(spans, &self.text)),
         };
-        self.plain = plain;
-        self.spans = spans;
-        self.links = links;
+        self.links = links_of(&self.spans);
 
         self.layout = self.lay_out(cx.fonts, width);
         self.built_width = width;
@@ -251,37 +272,33 @@ impl LabelC {
     }
 }
 
-/// `(range in the plain text, uri)` for every `<a href="…">` in `source`.
-///
-/// `parse_markup` only marks where an `<a>` is, not where it leads; that is
-/// read here, from the same plain text.
-fn extract_links(source: &str, plain: &str) -> Vec<(Range<usize>, Rc<str>)> {
-    let mut out = Vec::new();
-    let mut plain_cursor = 0usize;
-    let mut rest = source;
-    while let Some(open) = rest.find("<a ") {
-        // Everything before the tag lands in the plain text verbatim, modulo
-        // the tags `parse_markup` already removed, so the cursor advances by
-        // the plain-text length of that prefix.
-        plain_cursor += parse_markup(&rest[..open]).0.len();
-        let Some(gt) = rest[open..].find('>').map(|o| open + o) else {
-            break;
-        };
-        let uri = rest[open..gt]
-            .split_once("href=")
-            .map(|(_, tail)| tail.trim_start().trim_start_matches(['"', '\'']))
-            .and_then(|tail| tail.split(['"', '\'']).next())
-            .unwrap_or("");
-        let body_start = gt + 1;
-        let end = rest[body_start..]
-            .find("</a>")
-            .map_or(rest.len(), |o| body_start + o);
-        let body_len = parse_markup(&rest[body_start..end]).0.len();
-        if plain_cursor + body_len <= plain.len() {
-            out.push((plain_cursor..plain_cursor + body_len, Rc::from(uri)));
+/// Those of `spans` that lie in `text`, in order: the two are separate props,
+/// and one can change before the other.
+fn fitting(spans: &[MarkupSpan], text: &str) -> Vec<MarkupSpan> {
+    let mut end = 0;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.range.start >= end && text.get(span.range.clone()).is_some() {
+            end = span.range.end;
+            out.push(span.clone());
         }
-        plain_cursor += body_len;
-        rest = &rest[(end + 4).min(rest.len())..];
+    }
+    out
+}
+
+/// `(range, uri)` for every link in `spans`, which may be several runs long.
+fn links_of(spans: &[MarkupSpan]) -> Vec<(Range<usize>, Rc<str>)> {
+    let mut out: Vec<(Range<usize>, Rc<str>)> = Vec::new();
+    for span in spans {
+        let Some(uri) = &span.link else {
+            continue;
+        };
+        match out.last_mut() {
+            Some((range, last)) if range.end == span.range.start && last == uri => {
+                range.end = span.range.end;
+            }
+            _ => out.push((span.range.clone(), Rc::clone(uri))),
+        }
     }
     out
 }
@@ -331,7 +348,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             },
             lines: lines_from(props.get(PropName::Rows)),
             xalign: props.float(PropName::Xalign, 0.5) as f32,
-            markup: props.bool(PropName::Markup, false),
+            markup: Markup::from_prop(props.get(PropName::Markup)),
             selectable: props.bool(PropName::Selectable, false),
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::Label),
@@ -371,7 +388,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 };
             }
             PropName::Rows => self.lines = lines_from(Some(value)),
-            PropName::Markup => self.markup = matches!(value, Prop::Bool(true)),
+            PropName::Markup => self.markup = Markup::from_prop(Some(value)),
             PropName::Selectable => self.selectable = matches!(value, Prop::Bool(true)),
             PropName::Xalign => {
                 if let Prop::Float(a) = value {

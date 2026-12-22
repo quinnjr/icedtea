@@ -2016,10 +2016,10 @@ impl TextLayout {
     }
 }
 
-/// One attributed run produced by [`parse_markup`], indexed into the plain text.
+/// One attributed run of a text, as [`MarkupRuns`] collects them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MarkupSpan {
-    /// Byte range in the returned plain string.
+    /// Byte range in the plain text.
     pub range: std::ops::Range<usize>,
     /// `<b>` (700) or `<span weight="…">`, whichever is the inner one,
     /// 1..=1000.
@@ -2034,18 +2034,153 @@ pub struct MarkupSpan {
     /// size: markup comes from elsewhere, and a line's height is the layout's
     /// to say (a card's bounds how many fit on screen).
     pub size_px: Option<f32>,
+    /// Where the `<a>` over this run leads, empty if it does not say.
+    pub link: Option<Rc<str>>,
 }
 
-/// How deep `parse_markup` will nest before it stops opening spans.
-///
-/// Hostile markup is a string a theme or an app model can supply; an
-/// unbounded stack here is a stack overflow waiting for `"<b>".repeat(n)`.
+impl MarkupSpan {
+    /// Put `inner`'s look on top of this one's.
+    fn add(&mut self, inner: &MarkupSpan) {
+        self.weight = inner.weight.or(self.weight);
+        self.italic |= inner.italic;
+        self.underline |= inner.underline;
+        self.color = inner.color.or(self.color);
+        self.size_px = inner.size_px.or(self.size_px);
+        if inner.link.is_some() {
+            self.link.clone_from(&inner.link);
+        }
+    }
+
+    /// Whether `other` looks the same, wherever it is.
+    fn looks_like(&self, other: &MarkupSpan) -> bool {
+        let at = |span: &MarkupSpan| MarkupSpan {
+            range: 0..0,
+            ..span.clone()
+        };
+        at(self) == at(other)
+    }
+}
+
+/// The tags that change how text looks.
+const STYLE_TAGS: [&str; 5] = ["b", "i", "u", "a", "span"];
+
+/// How deep [`MarkupRuns`] nests before it stops styling: markup is a string
+/// that an application's model or another process supplies.
 const MARKUP_MAX_DEPTH: usize = 64;
 
 static MARKUP_WARNED: Once = Once::new();
 
 /// The weight of `<b>`.
 const BOLD: f32 = 700.0;
+
+/// A text and its looks, built up tag by tag by whoever reads the markup
+/// ([`parse_markup`], or an application with rules of its own for what is
+/// one).
+///
+/// A closing tag ends the innermost open one of its name and no other, so
+/// tags that overlap (`<b>x<i>y</b>z</i>`) each cover what they enclose. The
+/// spans are in order, do not overlap, and are never empty.
+#[derive(Debug, Default)]
+pub struct MarkupRuns {
+    text: String,
+    spans: Vec<MarkupSpan>,
+    /// The open tags, by their place in [`STYLE_TAGS`], and what each adds.
+    open: Vec<(usize, MarkupSpan)>,
+    /// How many tags of each name are open past [`MARKUP_MAX_DEPTH`]. While
+    /// any is, no more are taken, so these are always the innermost.
+    ignored: [usize; STYLE_TAGS.len()],
+    /// All of `open`, added up.
+    look: MarkupSpan,
+    /// Where the run with this look began.
+    start: usize,
+}
+
+impl MarkupRuns {
+    /// The text so far.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn push(&mut self, c: char) {
+        self.text.push(c);
+    }
+
+    /// Start the element `name`. `false` for one that does not change how
+    /// text looks (or is too deep): it does nothing.
+    pub fn open(&mut self, name: &str, attributes: &str) -> bool {
+        let Some(tag) = STYLE_TAGS.iter().position(|known| *known == name) else {
+            return false;
+        };
+        if self.open.len() == MARKUP_MAX_DEPTH || self.ignored.iter().any(|n| *n > 0) {
+            self.ignored[tag] += 1;
+            return false;
+        }
+        let mut adds = MarkupSpan::default();
+        match name {
+            "b" => adds.weight = Some(BOLD),
+            "i" => adds.italic = true,
+            "u" => adds.underline = true,
+            "a" => {
+                let href = markup_attributes(attributes)
+                    .find(|(name, _)| name.eq_ignore_ascii_case("href"))
+                    .map_or("", |(_, value)| value);
+                adds.underline = true;
+                adds.link = Some(Rc::from(href));
+            }
+            _ => apply_span_attrs(attributes, &mut adds),
+        }
+        self.end_run();
+        self.look.add(&adds);
+        self.open.push((tag, adds));
+        true
+    }
+
+    /// End the innermost open element `name`. `false` if there is none.
+    pub fn close(&mut self, name: &str) -> bool {
+        let Some(tag) = STYLE_TAGS.iter().position(|known| *known == name) else {
+            return false;
+        };
+        if self.ignored[tag] > 0 {
+            self.ignored[tag] -= 1;
+            return true;
+        }
+        let Some(at) = self.open.iter().rposition(|(open, _)| *open == tag) else {
+            return false;
+        };
+        self.end_run();
+        self.open.remove(at);
+        self.look = MarkupSpan::default();
+        for (_, adds) in &self.open {
+            self.look.add(adds);
+        }
+        true
+    }
+
+    /// The text and its spans.
+    #[must_use]
+    pub fn finish(mut self) -> (String, Vec<MarkupSpan>) {
+        self.end_run();
+        (self.text, self.spans)
+    }
+
+    fn end_run(&mut self) {
+        let range = self.start..self.text.len();
+        self.start = range.end;
+        if range.is_empty() || self.look == MarkupSpan::default() {
+            return;
+        }
+        match self.spans.last_mut() {
+            Some(last) if last.range.end == range.start && last.looks_like(&self.look) => {
+                last.range.end = range.end;
+            }
+            _ => self.spans.push(MarkupSpan {
+                range,
+                ..self.look.clone()
+            }),
+        }
+    }
+}
 
 /// Parse the `<b>`, `<i>`, `<u>`, `<a>` and `<span foreground|weight|size>`
 /// subset.
@@ -2056,104 +2191,45 @@ const BOLD: f32 = 700.0;
 /// markup reaches here from application models and other processes, which are
 /// untrusted input (contract §9, cross-cutting rules).
 ///
-/// The spans are in order and do not overlap.
+/// The spans are [`MarkupRuns`]'.
 #[must_use]
 pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
-    /// End the run in `look` (its `range` aside) that began at `start`.
-    fn flush(spans: &mut Vec<MarkupSpan>, look: &MarkupSpan, start: usize, end: usize) {
-        if end > start && *look != MarkupSpan::default() {
-            spans.push(MarkupSpan {
-                range: start..end,
-                ..look.clone()
-            });
-        }
-    }
-
-    let mut plain = String::with_capacity(text.len());
-    let mut spans: Vec<MarkupSpan> = Vec::new();
-    let mut stack: Vec<MarkupSpan> = Vec::new();
-    let mut current = MarkupSpan::default();
-    let mut run_start = 0usize;
+    let mut runs = MarkupRuns::default();
     let mut warned = false;
-
-    let bytes = text.as_bytes();
+    // Looked for once: after the last one, every `<` is text.
+    let last_close = text.rfind('>').unwrap_or(0);
     let mut i = 0usize;
-    while i < text.len() {
-        if !text.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'<' => {
-                let Some(close) = text[i..].find('>').map(|o| i + o) else {
-                    // A lone '<' with no '>': copy it through as text.
-                    plain.push('<');
-                    i += 1;
-                    continue;
-                };
+    while let Some(ch) = text[i..].chars().next() {
+        match ch {
+            '<' if i < last_close => {
+                let close = i + text[i..].find('>').unwrap_or(0);
                 let tag = &text[i + 1..close];
-                flush(&mut spans, &current, run_start, plain.len());
-                run_start = plain.len();
-
-                let (closing, name_and_attrs) = match tag.strip_prefix('/') {
-                    Some(rest) => (true, rest),
-                    None => (false, tag),
+                let (closing, tag) = match tag.strip_prefix('/') {
+                    Some(rest) => (true, rest.trim_start()),
+                    None => (false, tag.trim_start()),
                 };
-                // Split once and keep the remainder: recomputing the attribute
-                // slice as `name_and_attrs[name.len()..]` measures a length
-                // taken *after* leading whitespace was skipped against the raw
-                // string, which slices through a char boundary when that
-                // whitespace is multi-byte (U+3000, U+2028, …) and mis-parses
-                // the attributes even when it is ASCII.
-                let name_and_attrs = name_and_attrs.trim_start();
-                let (name, attrs) = match name_and_attrs.split_once(char::is_whitespace) {
-                    Some((name, rest)) => (name, rest.trim_start()),
-                    None => (name_and_attrs, ""),
-                };
+                let (name, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
                 let name = name.to_ascii_lowercase();
-
-                match (closing, name.as_str()) {
-                    (false, "b" | "i" | "u" | "a" | "span") => {
-                        if stack.len() < MARKUP_MAX_DEPTH {
-                            stack.push(current.clone());
-                            match name.as_str() {
-                                "b" => current.weight = Some(BOLD),
-                                "i" => current.italic = true,
-                                "u" | "a" => current.underline = true,
-                                _ => apply_span_attrs(attrs, &mut current),
-                            }
-                        } else {
-                            warned = true;
-                        }
-                    }
-                    (true, "b" | "i" | "u" | "a" | "span") => match stack.pop() {
-                        Some(outer) => current = outer,
-                        None => warned = true,
-                    },
-                    _ => warned = true,
-                }
+                warned |= !if closing {
+                    runs.close(&name)
+                } else {
+                    runs.open(&name, attributes)
+                };
                 i = close + 1;
             }
-            b'&' => {
-                let (decoded, consumed) = decode_entity(&text[i..]);
-                match decoded {
-                    Some(ch) => plain.push(ch),
-                    None => {
-                        warned = true;
-                        plain.push('&');
-                    }
-                }
+            '&' => {
+                let decoded = decode_entity(&text[i..]);
+                warned |= decoded.is_none();
+                let (shown, consumed) = decoded.unwrap_or(('&', 1));
+                runs.push(shown);
                 i += consumed;
             }
             _ => {
-                let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
-                plain.push(ch);
+                runs.push(ch);
                 i += ch.len_utf8();
             }
         }
     }
-
-    flush(&mut spans, &current, run_start, plain.len());
     if warned {
         MARKUP_WARNED.call_once(|| {
             tracing::warn!(
@@ -2161,29 +2237,32 @@ pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
             );
         });
     }
-    (plain, spans)
+    runs.finish()
+}
+
+/// The `name=value` pairs of a tag, up to one whose quote never ends. A
+/// value may have no quotes: it then ends at the next space.
+pub fn markup_attributes(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = attributes;
+    std::iter::from_fn(move || {
+        let (before, after) = rest.split_once('=')?;
+        // What has no value (`<img hidden alt="…">`) is not part of the name.
+        let name = before.split_whitespace().next_back().unwrap_or("");
+        let after = after.trim_start();
+        let (value, more) = match after.chars().next() {
+            Some(quote @ ('"' | '\'')) => after[1..].split_once(quote)?,
+            _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+        };
+        rest = more;
+        Some((name, value))
+    })
 }
 
 /// Read `foreground`, `weight` and `size` off a `<span …>` attribute list.
 /// An attribute that does not parse is dropped, never defaulted to nonsense.
 fn apply_span_attrs(attrs: &str, look: &mut MarkupSpan) {
-    let mut rest = attrs;
-    while let Some(eq) = rest.find('=') {
-        let name = rest[..eq].trim().to_ascii_lowercase();
-        let after = &rest[eq + 1..];
-        let trimmed = after.trim_start();
-        let (value, consumed) = match trimmed.chars().next() {
-            Some(quote @ ('"' | '\'')) => match trimmed[1..].find(quote) {
-                Some(end) => (&trimmed[1..1 + end], 1 + end + 1),
-                None => return,
-            },
-            Some(_) => {
-                let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-                (&trimmed[..end], end)
-            }
-            None => return,
-        };
-        match name.as_str() {
+    for (name, value) in markup_attributes(attrs) {
+        match name.to_ascii_lowercase().as_str() {
             "foreground" | "color" => {
                 if let Some(rgba) = parse_markup_color(value) {
                     look.color = Some(rgba);
@@ -2212,8 +2291,6 @@ fn apply_span_attrs(attrs: &str, look: &mut MarkupSpan) {
             }
             _ => {}
         }
-        let offset = eq + 1 + (after.len() - trimmed.len()) + consumed;
-        rest = &rest[offset.min(rest.len())..];
     }
 }
 
@@ -2274,36 +2351,34 @@ fn parse_markup_color(value: &str) -> Option<Rgba> {
     }
 }
 
-/// Decode one XML entity at the head of `s`, returning `(char, bytes consumed)`.
-/// A malformed entity consumes exactly one byte and decodes to `None`, so the
-/// caller copies the `&` through and continues.
-fn decode_entity(s: &str) -> (Option<char>, usize) {
-    let mut cap = s.len().min(12);
-    while !s.is_char_boundary(cap) {
-        cap -= 1;
-    }
-    let Some(semi) = s[..cap].find(';') else {
-        return (None, 1);
-    };
-    let body = &s[1..semi];
-    let decoded = match body {
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "amp" => Some('&'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => body.strip_prefix('#').and_then(|num| {
-            let code = match num.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => num.parse::<u32>().ok()?,
+/// The character that the XML entity `s` starts with stands for, and the
+/// entity's length. `None` if it starts with none: an `&` alone is text.
+#[must_use]
+pub fn decode_entity(s: &str) -> Option<(char, usize)> {
+    /// `&#x10FFFF;`, and some zeros to spare.
+    const LONGEST: usize = 12;
+    let inside = s.strip_prefix('&')?;
+    let end = inside.bytes().take(LONGEST - 1).position(|b| b == b';')?;
+    let decoded = match &inside[..end] {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        name => {
+            let number = name.strip_prefix('#')?;
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
             };
-            char::from_u32(code)
-        }),
+            // `from_str_radix` would take a sign.
+            if digits.starts_with('+') {
+                return None;
+            }
+            char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+        }
     };
-    match decoded {
-        Some(ch) => (Some(ch), semi + 1),
-        None => (None, 1),
-    }
+    Some((decoded, end + 2))
 }
 
 #[cfg(test)]
@@ -4006,6 +4081,42 @@ mod tests {
                 (5..6, None, false, true),
             ]
         );
+    }
+
+    /// Mutation check: have `MarkupRuns::close` pop the innermost tag, or
+    /// drop its `ignored` arm.
+    #[test]
+    fn a_closing_tag_ends_only_its_own() {
+        let looks = |markup: &str| -> Vec<_> {
+            let (_, spans) = super::parse_markup(markup);
+            let look = |s: &super::MarkupSpan| (s.range.clone(), s.weight.is_some(), s.italic);
+            spans.iter().map(look).collect()
+        };
+        assert_eq!(
+            looks("<b>x<i>y</b>z</i>"),
+            [(0..1, true, false), (1..2, true, true), (2..3, false, true)]
+        );
+        assert_eq!(looks("<b>x</i>y</b>"), [(0..2, true, false)]);
+        // A tag too deep to count does not end one that did.
+        let deep = "<b>".repeat(super::MARKUP_MAX_DEPTH);
+        let mixed = deep.replacen("<b>", "<i>", 1);
+        assert_eq!(looks(&format!("{mixed}<i>x</i>y")), [(0..2, true, true)]);
+        assert_eq!(
+            looks(&format!("{mixed}<b>x</i>y")),
+            [(0..1, true, true), (1..2, true, false)]
+        );
+    }
+
+    /// Mutation check: end `markup_attributes` at a value without quotes.
+    #[test]
+    fn attributes_are_read_with_and_without_quotes() {
+        let read = |s: &'static str| super::markup_attributes(s).collect::<Vec<_>>();
+        assert_eq!(
+            read(r#" a=1 on b = "2 3" c='4"' d="#),
+            [("a", "1"), ("b", "2 3"), ("c", "4\""), ("d", "")]
+        );
+        assert_eq!(read("a='1' b='2"), [("a", "1")]);
+        assert_eq!(read("no values"), []);
     }
 
     fn marked(

@@ -4381,8 +4381,18 @@ mod tests {
     /// button stays `:active`.
     #[test]
     fn a_button_is_not_left_pressed_when_a_link_in_it_takes_the_release() {
-        use crate::view::builders::{button_from, label};
         use crate::widgets::label::LabelExt as _;
+        const LINK: &str = "<a href=\"https://example.org\">WWWWWWWWWWWWWWWWWWWW</a>";
+        link_takes_the_release(|| crate::view::builders::label(LINK).markup(true));
+        // The same from spans that the caller made.
+        link_takes_the_release(|| {
+            let (text, spans) = crate::text::parse_markup(LINK);
+            crate::view::builders::label(&text).spans(spans)
+        });
+    }
+
+    fn link_takes_the_release(link: impl Fn() -> View<&'static str> + 'static) {
+        use crate::view::builders::button_from;
         let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
         let app = App::new(
             Rc::clone(&clicks),
@@ -4390,12 +4400,11 @@ mod tests {
                 m.borrow_mut().push(msg);
                 Cmd::None
             },
-            |_: &Rc<std::cell::RefCell<Vec<&'static str>>>| {
-                button_from(
-                    label("<a href=\"https://example.org\">WWWWWWWWWWWWWWWWWWWW</a>")
-                        .markup(true)
-                        .on_activate_link(|_| "link"),
-                )
+            move |_: &Rc<std::cell::RefCell<Vec<&'static str>>>| {
+                button_from(link().on_activate_link(|uri| {
+                    assert_eq!(uri, "https://example.org");
+                    "link"
+                }))
                 .on_click("button")
             },
         )
