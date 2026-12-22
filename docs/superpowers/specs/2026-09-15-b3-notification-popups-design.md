@@ -86,7 +86,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   node. An updated card moves to the top of the stack; the toolkit's button takes
   a release at the point where it was pressed for one on it, wherever it is now.
   A click dealt with in one go with an update, before there is a view of that,
-  is held to the same rule (`current` in `notif_view.rs`).
+  is held to the same rule (`counts` in `notif_view.rs`), and so is one the
+  daemon gets after an update it had not told of yet.
+- **A card and its versions:** see the section of that name.
 - **Which icon:** the daemon passes on every picture the app gave, in the
   spec's order (`image-data`, `image-path`, `app_icon`, `icon_data`, with 1.1's
   `image_data` and `image_path`). The shell takes the first that turns out to be
@@ -205,11 +207,64 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's
   `Dismiss(key)` (reason 2, user-dismissed — `CloseNotification` reports 3,
-  "closed by a call"), which closes the notification as it is by then if the
-  same app has updated it since `key`; action click = `InvokeAction(key, action)`, after which
-  the daemon itself closes a non-resident card. `default` gets no button.
+  "closed by a call"); action click = `InvokeAction(key, action)`, after which
+  the daemon itself closes a non-resident card. What each does to a card that was
+  updated since `key`, and what it answers, is under "A card and its versions".
+  `default` gets no button.
 - Styling reuses the GTK-CSS vocabulary (`notification`, `.critical`,
   buttons) — no new theme machinery.
+
+## A card and its versions
+
+A `NotificationKey` names one **version**: what one `Notify` sent. The user
+deals with a **card**, which is an unbroken run of versions: the same daemon and
+id, one app, and never closed in between. Only the daemon sees every version, so
+it alone knows where a run begins and ends (`Live::since`). The shell takes a
+version by the same app for the next of its card until the daemon says
+otherwise.
+
+Two functions in the contract crate compare versions, and nothing else does, in
+the daemon or the shell:
+
+- `key.is_version_of(since, now)`: `key` is one of the card that is at `now` and
+  began at `since`;
+- `last.covers(key)`: word of `last` is also word of `key`: the same id of the
+  same daemon, sent no later.
+
+| Event | Goes by | When the card has moved on to a later version |
+|---|---|---|
+| × (`Dismiss`) | the card | the daemon closes it as it is now |
+| An action, a click on the body (`InvokeAction`) | the card, and the action's key and label | carried out if the version there now still has that action; if not, the card comes back as it is now |
+| An update by the same app | the card | a new version pops up, with a new clock; one of a card the user closed, or acted on, stays away until the daemon has answered |
+| Another app's under the id | a new card | what was closed, pressed or drawn before is none of its business |
+| The daemon's word that a card ended (closed, expired; the answer to a click) | every version up to the one it names | an earlier one here goes too; a later one is another card, and shows even if it had been taken for an update of one the user closed |
+| DND hides it | the same | an earlier one here is hidden |
+| DND lifts, or a seed lists it | the version | the same version is one already seen, and stays as it was; a later one is an update |
+| The popup's own time runs out | the version | nothing: the update has a clock of its own |
+| `HoldExpiry` | the version | nothing: the update is announced, and held then if it has to wait |
+| An icon is there, or late | the card, from the first version with the same icon (for a file, the same summary too) | it is this version's as well; a job on its way is not started again |
+
+`Dismiss` answers with the last version of the card there was, `InvokeAction`
+with that if the card is gone and with nothing if it is still there (it is
+resident, or lacks the action). If the card had ended before the call came in,
+the last version is the one before whatever has the id now, or the last number
+given out. The shell takes the answer as it takes word that a card ended. Without
+an answer it asks again after the next seed, by the version the user closed; an
+action is not repeated, its card comes back.
+
+**Where a dismissal ends.** A download closed at 40 % must not come back because
+41 % was already on its way, and one that begins later must show, though it has
+the same app and may have the same id. The line is the end of the run, which is
+when the daemon closes the card. It then tells the app that the user dismissed
+it, so whatever the app sends to that id from there on it chose to send, and is
+news. Neither a time nor the contents could tell the two apart, and the shell
+cannot either, if it reads a snapshot after both: until the daemon answers it
+keeps the card away, and shows it if it turns out to be another. A card shown a
+moment late is better than one that the user closed and that comes back.
+
+`nothing_that_fails_on_the_way_leaves_the_stack_wrong` in `notif_view.rs` checks
+this table against a model of its own, with updates, seeds, reconnects, lost
+answers and icons in any order.
 
 ## Resource budget
 

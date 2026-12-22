@@ -15,7 +15,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{MAX_NOTIFICATIONS, NOTIF_BUS_NAME, Notification, NotificationKey};
+use icedtea_contract::{
+    MAX_NOTIFICATIONS, NOTIF_BUS_NAME, Notification, NotificationAction, NotificationKey,
+};
 use icedtea_notifications::store::Store;
 use icedtea_notifications::{expiry, service};
 use icedtea_shell::bus_link::{Bus, CALL_TIMEOUT};
@@ -41,6 +43,24 @@ fn wait_for(updates: &Receiver<NotifUpdate>, update: &NotifUpdate) {
             Ok(got) if got == *update => return,
             Ok(_) => {}
             Err(err) => panic!("no {update:?}: {err}"),
+        }
+    }
+}
+
+/// The action of [`notify`]'s cards.
+fn open_action() -> NotificationAction {
+    NotificationAction {
+        key: "default".into(),
+        label: "Open".into(),
+    }
+}
+
+/// Wait for each of `these`, in whatever order.
+fn wait_for_all(updates: &Receiver<NotifUpdate>, mut these: Vec<NotifUpdate>) {
+    while !these.is_empty() {
+        match updates.recv_timeout(Duration::from_secs(20)) {
+            Ok(got) => these.retain(|update| *update != got),
+            Err(err) => panic!("no {these:?}: {err}"),
         }
     }
 }
@@ -153,16 +173,34 @@ fn notifier_proxy_commands_reach_the_real_service() {
     assert!(card().expire_at_ms.is_some(), "counting again");
 
     // Actions and dismissal reach the service, and end the card; what is
-    // meant for one it does not have, by the same id, does not.
+    // meant for one it does not have, by the same id, does not. Either way the
+    // answer says what has ended; or that the card is still there, if it has no
+    // such action.
+    //
+    // Mutation check: keep any of the answers in `NotifierProxy` to itself.
     let stranger = NotificationKey {
         instance: !key.instance,
         ..key
     };
-    proxy.invoke_action(stranger, "default");
+    proxy.invoke_action(stranger, &open_action());
     proxy.dismiss(stranger);
+    let last = NotificationKey {
+        seq: u64::MAX,
+        ..stranger
+    };
+    for _ in 0..2 {
+        wait_for(&updates, &NotifUpdate::Ended(last));
+    }
+    let other = NotificationAction {
+        label: "Delete".into(),
+        ..open_action()
+    };
+    proxy.invoke_action(key, &other);
+    wait_for(&updates, &NotifUpdate::ActionLost(key));
     assert_eq!(state().active.len(), 1);
-    proxy.invoke_action(key, "default");
-    wait_for(&updates, &NotifUpdate::Removed(key));
+    let gone = |key| vec![NotifUpdate::Removed(key), NotifUpdate::Ended(key)];
+    proxy.invoke_action(key, &open_action());
+    wait_for_all(&updates, gone(key));
     let second = notify(&conn, "second card");
     let second = state()
         .active
@@ -170,7 +208,7 @@ fn notifier_proxy_commands_reach_the_real_service() {
         .map(|n| n.key)
         .find(|k| k.id == second);
     proxy.dismiss(second.expect("active"));
-    wait_for(&updates, &NotifUpdate::Removed(second.expect("active")));
+    wait_for_all(&updates, gone(second.expect("active")));
     assert!(state().active.is_empty());
     let history = proxy.get_history().expect("GetHistory must succeed");
     let history: Vec<_> = history.iter().map(|n| n.key).collect();
@@ -300,7 +338,7 @@ fn a_daemon_without_our_interface_is_known_for_one() {
             .expect("the daemon connects");
         wait_for(&updates, &NotifUpdate::Up);
         assert_eq!(proxy.get_state(), Err(ReadError::Unsupported), "{path}");
-        proxy.invoke_action(test_key(7), "default");
+        proxy.invoke_action(test_key(7), &open_action());
         wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
         other.close().expect("leaves the bus");
         wait_for(&updates, &NotifUpdate::Down);
@@ -338,7 +376,7 @@ fn a_click_starts_no_daemon() {
     wait_for(&updates, &NotifUpdate::Up);
     daemon.close().expect("leaves the bus");
     wait_for(&updates, &NotifUpdate::Down);
-    proxy.invoke_action(test_key(7), "default");
+    proxy.invoke_action(test_key(7), &open_action());
     wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
     assert_eq!(proxy.get_state(), Err(ReadError::Unreachable));
     std::thread::sleep(Duration::from_millis(500));
@@ -361,10 +399,11 @@ impl Addressed {
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
         _key: NotificationKey,
-        _action: String,
-    ) {
+        _action: NotificationAction,
+    ) -> Vec<NotificationKey> {
         let to = header.destination().map(ToString::to_string);
         let _ = self.0.send(to.unwrap_or_default());
+        Vec::new()
     }
 }
 
@@ -388,7 +427,7 @@ fn a_call_is_for_the_daemon_that_is_there() {
         .expect("connects");
     let (proxy, updates) = connect(Bus::At(bus.address()));
     wait_for(&updates, &NotifUpdate::Up);
-    proxy.invoke_action(test_key(7), "default");
+    proxy.invoke_action(test_key(7), &open_action());
     let to = to.recv_timeout(Duration::from_secs(10)).expect("called");
     assert_eq!(Some(to), daemon.unique_name().map(ToString::to_string));
 }
@@ -406,7 +445,7 @@ fn an_action_there_is_no_room_for_is_lost_at_once() {
     for _ in 0..1000 {
         proxy.hold_expiry(test_key(8), true);
     }
-    proxy.invoke_action(test_key(7), "default");
+    proxy.invoke_action(test_key(7), &open_action());
     wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
     assert!(started.elapsed() < CALL_TIMEOUT, "it waited its turn");
 }

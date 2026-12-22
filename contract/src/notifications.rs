@@ -76,6 +76,27 @@ pub struct NotificationKey {
     pub id: u32,
 }
 
+/// A key names one version of a card, and a card can have many: an app that
+/// notifies again under the same id updates the card it has there. These two
+/// are the only comparisons of versions there are, for the daemon and the shell
+/// alike; which event goes by the card and which by its version is a table in
+/// the B3 popup spec ("A card and its versions").
+impl NotificationKey {
+    /// Whether this is a version of the card that is at `now`, and whose
+    /// unbroken run of versions from one app began with number `since`.
+    #[must_use]
+    pub fn is_version_of(self, since: u64, now: NotificationKey) -> bool {
+        now.covers(self) && since <= self.seq
+    }
+
+    /// Whether word of this version is also word of `other`: that has the same
+    /// id of the same daemon, and was sent no later.
+    #[must_use]
+    pub fn covers(self, other: NotificationKey) -> bool {
+        (self.instance, self.id) == (other.instance, other.id) && other.seq <= self.seq
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum Urgency {
     Low,
@@ -229,6 +250,23 @@ pub fn tag_end(inside: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use zvariant::{LE, serialized::Context, to_bytes};
+
+    /// Mutation check: leave out any part of either comparison, or turn it
+    /// round.
+    #[test]
+    fn a_version_is_of_a_card_from_its_first_to_its_last() {
+        let key = |instance, seq, id| NotificationKey { instance, seq, id };
+        let now = key(1, 7, 3);
+        let run: Vec<u64> = (0..10)
+            .filter(|seq| key(1, *seq, 3).is_version_of(5, now))
+            .collect();
+        assert_eq!(run, [5, 6, 7]);
+        let covered: Vec<u64> = (0..10).filter(|seq| now.covers(key(1, *seq, 3))).collect();
+        assert_eq!(covered, (0..8).collect::<Vec<_>>());
+        for other in [key(2, 6, 3), key(1, 6, 4)] {
+            assert!(!other.is_version_of(5, now) && !now.covers(other));
+        }
+    }
 
     #[test]
     fn notification_wire_signature_is_locked() {

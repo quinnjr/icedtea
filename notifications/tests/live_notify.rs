@@ -371,9 +371,15 @@ fn full_notify_lifecycle_over_the_real_bus() {
 
     // --- InvokeAction tells the app, and ends the notification (2) unless it
     // is resident. ---
+    let invoke = |key: NotificationKey, label: &str| -> Vec<NotificationKey> {
+        let action = ("default", label);
+        call(&conn, ICEDTEA_IFACE, "InvokeAction", &(key, action))
+    };
     for resident in [false, true] {
         let id = notify(&conn, 0, &[("resident", resident.into())], 0);
-        tell(&conn, "InvokeAction", &(key(&conn, id), "default"));
+        let shown = key(&conn, id);
+        let gone = invoke(shown, "Open");
+        assert_eq!(gone, if resident { vec![] } else { vec![shown] });
         let invoked = action_rx.recv_timeout(SIGNAL_TIMEOUT);
         assert_eq!(invoked, Ok((id, "default".into())));
         if resident {
@@ -385,7 +391,8 @@ fn full_notify_lifecycle_over_the_real_bus() {
 
     // --- GetNotification returns one active card; Dismiss closes it as the
     // user's dismissal (2), also by the key it had before its app updated it.
-    // An action meant for that one does nothing. ---
+    // So does an action, if it is there and says the same. Each answers with
+    // the last version of a card that is gone. ---
     let get = |key: NotificationKey| -> Vec<Notification> {
         call(&conn, ICEDTEA_IFACE, "GetNotification", &(key,))
     };
@@ -394,12 +401,23 @@ fn full_notify_lifecycle_over_the_real_bus() {
     notify(&conn, one, &[], 0);
     let new = key(&conn, one);
     assert!(new > old);
-    tell(&conn, "InvokeAction", &(old, "default"));
+    assert_eq!(invoke(old, "Delete"), []);
     assert!(get(old).is_empty());
     assert_eq!(get(new).len(), 1, "still there");
-    tell(&conn, "Dismiss", &(old,));
+    let dismiss = |key: NotificationKey| -> NotificationKey {
+        call(&conn, ICEDTEA_IFACE, "Dismiss", &(key,))
+    };
+    assert_eq!(dismiss(old), new);
     assert_eq!(closed(&closed_rx, one, SIGNAL_TIMEOUT), Some(2));
     assert!(get(new).is_empty());
+    let one = notify(&conn, 0, &[], 0);
+    let old = key(&conn, one);
+    notify(&conn, one, &[], 0);
+    let new = key(&conn, one);
+    assert_eq!(invoke(old, "Open"), [new]);
+    let invoked = action_rx.recv_timeout(SIGNAL_TIMEOUT);
+    assert_eq!(invoked, Ok((one, "default".into())));
+    assert_eq!(closed(&closed_rx, one, SIGNAL_TIMEOUT), Some(2));
 
     // --- HoldExpiry: a client's hold stops the clock, releasing it starts
     // it afresh, and leaving the bus releases it. The app that sent the

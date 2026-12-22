@@ -284,18 +284,26 @@ impl IcedteaInterface {
     /// Close `key` because the user dismissed it — `NotificationClosed`
     /// reason 2, where the standard `CloseNotification` reports 3 ("closed
     /// by a call"), which an app reads as its own doing. One that its app has
-    /// updated since is closed as it is now ([`Store::dismiss`]).
-    fn dismiss(&self, key: NotificationKey) {
-        self.0.change(|store| ((), store.dismiss(key)));
+    /// updated since is closed as it is now. Answers with the last version
+    /// there was of it ([`Store::dismiss`]).
+    fn dismiss(&self, key: NotificationKey) -> NotificationKey {
+        self.0.change(|store| store.dismiss(key))
     }
 
     fn dismiss_all(&self) {
         self.0.change(|store| ((), store.dismiss_all()));
     }
 
-    fn invoke_action(&self, key: NotificationKey, action: String) {
-        self.0
-            .change(|store| ((), store.invoke_action(key, &action)));
+    /// The user chose `action` of `key`, or of what its app has updated that
+    /// to. Answers with the last version there was of a card that is gone; with
+    /// none if it is still there ([`Store::invoke_action`]).
+    fn invoke_action(
+        &self,
+        key: NotificationKey,
+        action: NotificationAction,
+    ) -> Vec<NotificationKey> {
+        let gone = self.0.change(|store| store.invoke_action(key, &action));
+        gone.into_iter().collect()
     }
 
     fn set_do_not_disturb(&self, on: bool) {

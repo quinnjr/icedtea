@@ -58,6 +58,8 @@
 //! | The daemon is                          | an action, or the card with one     | ×, or a card without a default action |
 //! |----------------------------------------|-------------------------------------|---------------------------------------|
 //! | there, and does it                     | the card goes (a resident one stays)| the card goes                         |
+//! | there, and the card no longer has that action | the card comes back, as it is now | (it always can)                  |
+//! | there, and has another card under the id | that one shows                    | the same                              |
 //! | there, and refuses or never answers    | the card comes back                 | gone; told again at the next seed     |
 //! | not known to be gone yet               | the card comes back, as below       | gone; told again at the next seed     |
 //! | known to be gone ([`NotifMsg::Offline`])| nothing: the buttons are insensitive | × puts it away, as above           |
@@ -71,6 +73,14 @@
 //! carried out or the card is there again to choose from
 //! ([`NotifUpdate::ActionLost`]). It never turns into a dismissal, which would
 //! tell the app that the user wanted nothing of it.
+//!
+//! The app may update the card meanwhile. Which of all this goes by the card, and
+//! which by the one version of it, is a table in the B3 popup spec ("A card and
+//! its versions"); the comparisons themselves are
+//! [`NotificationKey::is_version_of`] and [`NotificationKey::covers`]. In short:
+//! a click names the version it was made on, the daemon applies it to the card as
+//! that is by then, and answers with the last version of a card that is gone.
+//! Until then the card stays away, whatever its app sends.
 //!
 //! # Presses
 //!
@@ -101,6 +111,9 @@
 //! one's place. Only cards on screen ask, for the scale of the output they are
 //! on, so what a hidden card names is never opened.
 //! One that was not ready in time is asked for again after a pause, twice.
+//!
+//! An icon belongs to every version in a row that names the same one
+//! ([`Card::icon_key`]): an update neither starts it over nor outruns it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -469,7 +482,7 @@ impl NotifView {
             if card.n.icon.names.is_empty() || self.icons.is_none() {
                 card.draw(scale, from_pixels(card.n.icon.pixels.clone(), scale));
             } else {
-                wanted.push((card.n.key, scale));
+                wanted.push((card.icon_key(), scale));
             }
         }
         if wanted == self.wanted {
@@ -477,10 +490,10 @@ impl NotifView {
         }
         if let Some(icons) = &self.icons {
             let on_screen = self.stack.up().take(shown);
-            let jobs = on_screen.filter(|card| wanted.contains(&(card.n.key, scale)));
+            let jobs = on_screen.filter(|card| wanted.contains(&(card.icon_key(), scale)));
             icons(
                 jobs.map(|card| IconJob {
-                    key: card.n.key,
+                    key: card.icon_key(),
                     scale,
                     app: card.n.app_name.clone(),
                     icon: card.n.icon.clone(),
@@ -524,15 +537,15 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
 }
 
 fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
-    let Some(msg) = current(m, msg) else {
+    if !counts(m, &msg) {
         return Cmd::None;
-    };
+    }
     match msg {
         NotifMsg::Seed(seed) => {
             m.stack.seed(seed.dnd, seed.active.clone(), &seed.hidden);
             m.daemon = Daemon::Here;
-            // Read before the daemon heard of these, or it never did: telling
-            // it again settles both.
+            // Read before the daemon heard of these, or it never did; or one is
+            // another card by now. Asking it again settles them all.
             for key in m.stack.dismissed() {
                 m.cmds.dismiss(key);
             }
@@ -587,7 +600,8 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
         }) => {
             let mut pause = None;
             // One for another output is of no use by now.
-            let card = m.stack.find(key).filter(|card| card.is_up());
+            let card = m.stack.card_mut(key.id);
+            let card = card.filter(|card| card.is_up() && card.has_icon_of(key));
             if let Some(card) = card.filter(|_| scale == m.scale) {
                 if late {
                     pause = card.draw_late(scale, image);
@@ -604,7 +618,8 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             }
         }
         NotifMsg::IconRested(key) => {
-            if let Some(card) = m.stack.find(key) {
+            let card = m.stack.card_mut(key.id);
+            if let Some(card) = card.filter(|card| card.has_icon_of(key)) {
                 card.rested();
             }
             Cmd::None
@@ -686,7 +701,7 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
         }
         NotifMsg::Action(key, action) => {
             let resident = m.stack.find(key).is_some_and(|card| card.n.resident);
-            m.cmds.invoke_action(key, &action.key);
+            m.cmds.invoke_action(key, &action);
             // The daemon closes a non-resident card itself after its action
             // (reason: dismissed); drop it here without waiting for that.
             if !resident {
@@ -702,30 +717,23 @@ fn default_action(n: &Notification) -> Option<&NotificationAction> {
     n.actions.iter().find(|action| action.key == DEFAULT_ACTION)
 }
 
-/// The click `msg` as it applies now, by the rule for a press in the module's
-/// own doc; `None` if what was clicked is no longer there. The card's nodes see
-/// to that rule while the button is down; this is for an update that is dealt
-/// with in one go with the release, so before there is a view of it. Any other
-/// message is as it was.
-fn current(m: &mut NotifView, msg: NotifMsg) -> Option<NotifMsg> {
-    let (NotifMsg::Dismiss(key) | NotifMsg::Activate(key, _) | NotifMsg::Action(key, _)) = msg
-    else {
-        return Some(msg);
+/// Whether `msg` still counts, if it is a click, by the rule for a press in the
+/// module's own doc. The card's nodes see to that rule while the button is down;
+/// this is for an update that is dealt with in one go with the release, so
+/// before there is a view of it.
+fn counts(m: &mut NotifView, msg: &NotifMsg) -> bool {
+    let (NotifMsg::Activate(key, _) | NotifMsg::Action(key, _)) = msg else {
+        return true;
     };
-    let Some(now) = m.stack.now(key).filter(|now| *now != key) else {
-        return Some(msg);
+    let Some(n) = m.stack.find(*key).map(|card| &card.n) else {
+        return true;
     };
-    let n = &m.stack.find(now)?.n;
-    match msg {
-        NotifMsg::Activate(_, action) => {
-            (default_action(n) == action.as_ref()).then_some(NotifMsg::Activate(now, action))
+    n.key == *key
+        || match msg {
+            NotifMsg::Activate(_, action) => default_action(n) == action.as_ref(),
+            NotifMsg::Action(_, action) => n.actions.contains(action),
+            _ => true,
         }
-        NotifMsg::Action(_, action) => n
-            .actions
-            .contains(&action)
-            .then_some(NotifMsg::Action(now, action)),
-        _ => Some(NotifMsg::Dismiss(now)),
-    }
 }
 
 #[must_use]
@@ -1244,7 +1252,7 @@ impl Bridge {
 const MAX_WAITING: usize = 32;
 
 /// What to deliver of `waiting`, which has come in the meantime. Of too many,
-/// only which actions were lost (no snapshot tells), whether there is a daemon,
+/// only what became of clicks (no snapshot tells), whether there is a daemon,
 /// and that something was missed, which an `Up` says as it is.
 fn catch_up(waiting: Vec<NotifUpdate>) -> Vec<NotifUpdate> {
     if waiting.len() <= MAX_WAITING {
@@ -1254,8 +1262,9 @@ fn catch_up(waiting: Vec<NotifUpdate>) -> Vec<NotifUpdate> {
         .iter()
         .rfind(|update| matches!(update, NotifUpdate::Up | NotifUpdate::Down))
         .cloned();
-    let lost = |update: &NotifUpdate| matches!(update, NotifUpdate::ActionLost(_));
-    let mut kept: Vec<_> = waiting.into_iter().filter(lost).collect();
+    let answer =
+        |update: &NotifUpdate| matches!(update, NotifUpdate::ActionLost(_) | NotifUpdate::Ended(_));
+    let mut kept: Vec<_> = waiting.into_iter().filter(answer).collect();
     let seeds = last == Some(NotifUpdate::Up);
     kept.extend(last);
     if !seeds {
@@ -1354,6 +1363,8 @@ impl Forwarder {
         match update {
             // Its card is the surface's own affair, daemon or no daemon.
             NotifUpdate::ActionLost(key) => return tell(NotifMsg::ActionLost(key)),
+            // Surface or snapshot, only this says what became of a click.
+            NotifUpdate::Ended(key) => return tell(NotifMsg::Closed(key)),
             NotifUpdate::Down => tell(NotifMsg::Offline),
             _ => {}
         }
@@ -1410,6 +1421,7 @@ impl Forwarder {
             NotifUpdate::Up
             | NotifUpdate::Down
             | NotifUpdate::Stale
+            | NotifUpdate::Ended(_)
             | NotifUpdate::ActionLost(_) => None,
         })
     }
@@ -1418,7 +1430,7 @@ impl Forwarder {
     /// the newest. (They come in the order their ids were first given out.)
     fn seed(&self) -> Result<Snapshot, ReadError> {
         let mut state = self.cmds.get_state()?;
-        state.active.sort_by_key(|card| card.key.seq);
+        state.active.sort_by_key(|card| card.key);
         let past = state.active.len().saturating_sub(MAX_NOTIFICATIONS);
         state.active = state.active.drain(past..).map(ready).collect();
         Ok(state)
@@ -1995,8 +2007,9 @@ mod tests {
         assert!(rests(update(&mut m, loaded(k(7), 1, 3))).is_none());
         assert_eq!(icon_width(&m, 7), Some(3));
         // An update whose icon is never in time keeps that picture, whatever
-        // else there is of it, until there is no more asking.
-        let key = named(1).key;
+        // else there is of it, until there is no more asking. (It is asked for
+        // by the first version that had it.)
+        let key = k(7);
         reseed(&mut m, &mock, vec![named(1)]);
         for pause in LATE_PAUSES {
             assert_eq!(asked.take(), [[(7, 1)]]);
@@ -2013,7 +2026,7 @@ mod tests {
         // the text Bob's by now.
         reseed(&mut m, &mock, vec![named(2)]);
         for _ in 0..=LATE_PAUSES.len() {
-            if let Some((_, again)) = rests(update(&mut m, late(named(2).key, 1, 0))) {
+            if let Some((_, again)) = rests(update(&mut m, late(key, 1, 0))) {
                 assert_eq!(icon_width(&m, 7), Some(9), "until then");
                 update(&mut m, again);
             }
@@ -2055,8 +2068,6 @@ mod tests {
         reseed(&mut m, &mock, vec![named(1)]);
         assert_eq!(asked.take(), [[(7, 1)]]);
         assert_eq!(icon_width(&m, 7), Some(3), "until then");
-        update(&mut m, loaded(k(7), 1, 9));
-        assert_eq!(icon_width(&m, 7), Some(3), "the last one's");
         let key = named(1).key;
         update(&mut m, loaded(key, 1, 5));
         assert_eq!(icon_width(&m, 7), Some(5));
@@ -2965,7 +2976,7 @@ mod tests {
     }
 
     /// Mutation check: deliver whatever is waiting, or forget the last `Down`,
-    /// or an action that was lost.
+    /// or what became of a click.
     #[test]
     fn a_forwarder_far_behind_skips_to_the_daemons_state() {
         let added = |n: usize| vec![NotifUpdate::Added(k(1)); n];
@@ -2974,11 +2985,13 @@ mod tests {
         let mut waiting = added(MAX_WAITING);
         waiting.extend([NotifUpdate::Up, NotifUpdate::Down]);
         waiting.push(NotifUpdate::ActionLost(k(7)));
+        waiting.push(NotifUpdate::Ended(k(8)));
         waiting.extend(added(2));
         assert_eq!(
             catch_up(waiting),
             [
                 NotifUpdate::ActionLost(k(7)),
+                NotifUpdate::Ended(k(8)),
                 NotifUpdate::Down,
                 NotifUpdate::Stale
             ]
@@ -3023,7 +3036,7 @@ mod tests {
         fn get_history(&self) -> Option<Vec<Notification>> {
             self.inner.get_history()
         }
-        fn invoke_action(&self, key: NotificationKey, action: &str) {
+        fn invoke_action(&self, key: NotificationKey, action: &NotificationAction) {
             self.inner.invoke_action(key, action);
         }
         fn dismiss(&self, key: NotificationKey) {
@@ -3114,6 +3127,8 @@ mod tests {
         f.deliver(NotifUpdate::ActionLost(k(7)));
         let lost = format!("{:?}", NotifMsg::ActionLost(k(7)));
         assert_eq!(received(&inbox), [lost]);
+        f.deliver(NotifUpdate::Ended(k(7)));
+        assert_eq!(received(&inbox), ["closed 7"]);
         // One that comes and goes again has not been back until it is read.
         let long_ago = Instant::now().checked_sub(GONE_AFTER);
         f.lost = long_ago;
@@ -3139,6 +3154,168 @@ mod tests {
     /// Mutation checks: have a second click take the card for closed; have
     /// `apply_suppressed` hide it like any other; in `seed`, forget it when it
     /// is hidden, or never.
+    /// An app that updates its card several times a second, and an icon that
+    /// takes longer than that: one job, and its picture is there for whatever
+    /// the card says by then. A late one counts its tries across them, too.
+    ///
+    /// Mutation check: have `icon_key` be the card's own key, or `has_icon_of`
+    /// ask for that; or start `late` and `resting` over with each update.
+    #[test]
+    fn updates_faster_than_an_icon_neither_restart_nor_lose_it() {
+        let named = |seq: u64, icon: &str, summary: &str| {
+            let mut card = mk("files", 7);
+            card.icon = Icon::named(icon);
+            card.summary = summary.into();
+            card.key.seq = seq;
+            card
+        };
+        let (m, mock) = view_with(Vec::new());
+        let (mut m, asked) = with_asked(m);
+        for seq in 1..=5 {
+            reseed(&mut m, &mock, vec![named(seq, "/a.png", "copying")]);
+        }
+        let first = named(1, "", "").key;
+        assert_eq!(asked.take(), [[(7, 1)]], "once");
+        update(&mut m, loaded(first, 1, 3));
+        assert_eq!(icon_width(&m, 7), Some(3));
+        // Late, and the card is updated while it waits to ask again.
+        reseed(&mut m, &mock, vec![named(6, "/a.png", "copying")]);
+        assert_eq!(asked.take(), [[(7, 1)]], "the file may be another by now");
+        for pause in LATE_PAUSES {
+            let (waits, again) = rests(update(&mut m, late(first, 1, 0))).expect("a pause");
+            assert_eq!(waits, pause);
+            let seq = m.stack.card(7).expect("up").n.key.seq + 1;
+            reseed(&mut m, &mock, vec![named(seq, "/a.png", "copying")]);
+            assert!(asked.take().is_empty(), "it rests");
+            update(&mut m, again);
+            assert_eq!(asked.take(), [[(7, 1)]]);
+        }
+        assert!(rests(update(&mut m, late(first, 1, 0))).is_none());
+        // What was asked for before the picture changed is not this card's.
+        reseed(&mut m, &mock, vec![named(20, "/a.png", "copying")]);
+        reseed(&mut m, &mock, vec![named(21, "/b.png", "copying")]);
+        reseed(&mut m, &mock, vec![named(22, "/b.png", "done")]);
+        reseed(&mut m, &mock, vec![named(23, "/b.png", "done")]);
+        assert_eq!(asked.take().len(), 3);
+        for (seq, width) in [(20, None), (21, None), (24, None), (22, Some(9))] {
+            update(&mut m, loaded(named(seq, "", "").key, 1, 9));
+            assert_eq!(icon_width(&m, 7), width, "{seq}");
+        }
+    }
+
+    /// A card off the stack has let go of its icon, so its next version, even
+    /// one without any, has none in common with it.
+    ///
+    /// Mutation check: drop `has_icon` from `Card::succeed`.
+    #[test]
+    fn an_icon_that_comes_after_its_popup_went_is_no_later_cards() {
+        let mut card = mk("mail", 7);
+        card.icon = Icon::named("/alice.png");
+        let (m, mock) = view_with(Vec::new());
+        let (mut m, _asked) = with_asked(m);
+        reseed(&mut m, &mock, vec![card.clone()]);
+        let generation = m.stack.card(7).and_then(|card| card.timer).expect("armed");
+        update(&mut m, NotifMsg::Expired { id: 7, generation });
+        card.key.seq += 1;
+        card.icon = Icon::default();
+        reseed(&mut m, &mock, vec![card]);
+        assert_eq!(shown_ids(&m), [7]);
+        update(&mut m, loaded(k(7), 1, 9));
+        assert_eq!(icon_width(&m, 7), None);
+    }
+
+    /// The rows of the B3 spec's table for a card the user closed: no update of
+    /// it brings it back, however the shell hears of that, until the daemon
+    /// says that it was another card.
+    ///
+    /// Mutation check: have `Card::succeed` carry a dismissal over to the same
+    /// version only; or `seed` drop one whose version is not listed, or whose
+    /// card was critical; or `dismissed` ask by the card's own key; or have
+    /// `apply_closed` leave a later card closed, or take it for the one that
+    /// ended.
+    #[test]
+    fn a_dismissed_card_stays_away_through_its_apps_updates() {
+        let version = |seq: u64| {
+            let mut card = mk("files", 7);
+            card.key.seq = seq;
+            card
+        };
+        let key = |seq: u64| version(seq).key;
+        let seed = |dnd: bool, active: Vec<Notification>, hidden: Vec<NotificationKey>| {
+            NotifMsg::Seed(Arc::new(Snapshot {
+                dnd,
+                active,
+                hidden,
+                held: Vec::new(),
+            }))
+        };
+        let arrived = |seq| NotifMsg::Arrived(Arc::new(version(seq)));
+        let closed = |urgency| {
+            let (mut m, mock) = view_with(Vec::new());
+            let first = Notification {
+                urgency,
+                ..version(5)
+            };
+            update(&mut m, seed(false, vec![first], vec![]));
+            update(&mut m, NotifMsg::Dismiss(key(5)));
+            (m, mock)
+        };
+        for urgency in [Urgency::Normal, Urgency::Critical] {
+            let (mut m, mock) = closed(urgency);
+            update(&mut m, arrived(6));
+            update(&mut m, seed(false, vec![version(7)], vec![]));
+            assert!(shown_ids(&m).is_empty());
+            assert_eq!(mock.clicked(), [key(5), key(5)], "asked by what was closed");
+            // Hidden, updated, and there again.
+            update(&mut m, NotifMsg::Dnd(true));
+            update(&mut m, seed(true, vec![], vec![key(8)]));
+            update(&mut m, NotifMsg::Dnd(false));
+            update(&mut m, arrived(8));
+            assert!(shown_ids(&m).is_empty() && m.stack.history().is_empty());
+            // Closed, up to there; and then the next one.
+            update(&mut m, NotifMsg::Closed(key(8)));
+            assert!(m.stack.card(7).is_none());
+            update(&mut m, arrived(9));
+            assert_eq!(shown_ids(&m), [7]);
+        }
+        // The card had ended with 6, and no one heard: 7 is news.
+        let (mut m, _) = closed(Urgency::Normal);
+        update(&mut m, seed(false, vec![version(7)], vec![]));
+        let cmd = update(&mut m, NotifMsg::Closed(key(6)));
+        assert_eq!((shown_ids(&m), armed(&cmd).len()), (vec![7], 1));
+        // An earlier answer is not about a later click.
+        update(&mut m, NotifMsg::Dismiss(key(7)));
+        update(&mut m, arrived(8));
+        update(&mut m, NotifMsg::Closed(key(6)));
+        assert!(shown_ids(&m).is_empty());
+        // Nor is a click from before that on the card there is now.
+        let (mut m, mock) = closed(Urgency::Normal);
+        update(&mut m, arrived(7));
+        update(&mut m, NotifMsg::Closed(key(6)));
+        update(&mut m, NotifMsg::Dismiss(key(5)));
+        assert_eq!((shown_ids(&m), mock.clicked().len()), (vec![7], 1));
+    }
+
+    /// An action the daemon did not find on the card comes back with what the
+    /// card says now.
+    ///
+    /// Mutation check: have `action_lost` go by the card's own version, or the
+    /// card of an action pop up with an update.
+    #[test]
+    fn an_action_lost_on_an_updated_card_brings_that_back() {
+        let (mut m, mock) = view_with(Vec::new());
+        let mut card = mk("files", 7);
+        reseed(&mut m, &mock, vec![card.clone()]);
+        update(&mut m, NotifMsg::Activate(k(7), None));
+        card.key.seq += 1;
+        card.actions[0].label = "Delete".into();
+        reseed(&mut m, &mock, vec![card.clone()]);
+        assert!(shown_ids(&m).is_empty(), "not known yet");
+        update(&mut m, NotifMsg::ActionLost(k(7)));
+        assert_eq!(m.shown(), [&card]);
+        assert!(mock.dismissed().is_empty());
+    }
+
     #[test]
     fn a_dismissed_card_stays_away_until_the_daemon_knows() {
         let mock = Arc::new(MockNotifier::default());
@@ -3723,8 +3900,9 @@ mod tests {
                     reseed(&mut m, &mock, vec![card.clone()]);
                 }
                 update(&mut m, click);
+                // By what was pressed: the daemon sees to what that is now.
                 for key in mock.clicked() {
-                    assert_eq!(key, card.key, "as the card is now");
+                    assert_eq!(key, k(7));
                 }
                 (mock.invoked(), mock.dismissed())
             })
@@ -3903,12 +4081,41 @@ mod tests {
     /// The shell's name on the bus of [`Faulty`].
     const SHELL: &str = ":1.shell";
 
-    /// The daemon's own store behind a bus that fails: calls get no answer,
-    /// signals are lost with the connection, the daemon restarts.
+    /// The daemon's own store behind a bus that fails: commands wait, calls get
+    /// no answer, signals are lost with the connection, the daemon restarts.
     struct Faulty(Mutex<World>);
+
+    enum Command {
+        Dismiss(NotificationKey),
+        Invoke(NotificationKey, NotificationAction),
+        Hold(NotificationKey, bool),
+    }
+
+    /// What the table in the B3 spec goes by, kept apart from the code that is
+    /// to follow it: which card each version there ever was is one of, whose it
+    /// is and what icon it has.
+    #[derive(Default)]
+    struct Model {
+        versions: BTreeMap<NotificationKey, Version>,
+        cards: u64,
+        /// The cards the user closed, and those with an action they chose last.
+        closed: std::collections::BTreeSet<u64>,
+        acted: std::collections::BTreeSet<u64>,
+    }
+
+    #[derive(Clone)]
+    struct Version {
+        card: u64,
+        app: String,
+        /// The icon's name, and what says that a file by it is the same one.
+        icon: (String, String),
+        action: NotificationAction,
+    }
 
     struct World {
         store: Store,
+        model: Model,
+        commands: std::collections::VecDeque<Command>,
         /// To the forwarder: what the link would send.
         tx: Sender<NotifUpdate>,
         up: bool,
@@ -3921,10 +4128,11 @@ mod tests {
         toggle: bool,
         now: u64,
         random: u64,
-        /// The cards with an action the user chose last, and those of them
-        /// whose app was told.
-        chosen: std::collections::BTreeSet<NotificationKey>,
-        invoked: std::collections::BTreeSet<NotificationKey>,
+        /// The icon loader: what is being drawn, and whether it is still wanted;
+        /// whose picture is as wide as its place in `drawn`; and which were late.
+        drawing: Vec<(IconJob, bool)>,
+        drawn: Vec<NotificationKey>,
+        late: Vec<NotificationKey>,
     }
 
     impl World {
@@ -3942,25 +4150,6 @@ mod tests {
             }
             self.failing = self.failing.saturating_sub(1);
             false
-        }
-
-        /// Run a command: whether it is carried out.
-        fn obeys(&mut self) -> bool {
-            if self.answers() {
-                return true;
-            }
-            let _ = self.tx.send(NotifUpdate::Stale);
-            self.up && self.half_done
-        }
-
-        /// [`World::obeys`], and the word of an action that got no answer.
-        fn acts(&mut self, key: NotificationKey) -> bool {
-            if self.answers() {
-                return true;
-            }
-            let _ = self.tx.send(NotifUpdate::ActionLost(key));
-            let _ = self.tx.send(NotifUpdate::Stale);
-            self.up && self.half_done
         }
 
         fn signal(&mut self, update: NotifUpdate) {
@@ -4005,30 +4194,173 @@ mod tests {
             self.announce(changes);
         }
 
+        /// An app notifies, in place of `replaces` if that is not 0: mostly the
+        /// app whose that is.
         fn notify(&mut self, replaces: u32) {
             self.now += 1;
+            let was = self.store.key_of(replaces);
+            let was = was.and_then(|key| self.model.versions.get(&key).cloned());
+            let was = was.filter(|_| self.pick(4) > 0);
+            // An app each: the per-app cap is not the matter here.
+            let app = was.as_ref().map(|was| was.app.clone());
+            let app = app.unwrap_or_else(|| format!("app{}", self.now));
+            let summary = ["same", "same", "other"][self.pick(3) as usize];
+            let icon = ["", "/a.png", "/a.png", "mail"][self.pick(4) as usize];
+            let action = NotificationAction {
+                key: DEFAULT_ACTION.into(),
+                label: ["Open", "Open", "Delete"][self.pick(3) as usize].into(),
+            };
             let request = Request {
-                // An app each: the per-app cap is not the matter here.
-                app_name: format!("app{}", self.now),
-                summary: "same".into(),
-                actions: mk("", 0).actions,
+                app_name: app.clone(),
+                summary: summary.into(),
+                icon: match icon {
+                    "" => Icon::default(),
+                    name => Icon::named(name),
+                },
+                actions: vec![action.clone()],
                 urgency: [Urgency::Normal, Urgency::Critical][usize::from(self.pick(4) == 0)],
+                resident: self.pick(4) == 0,
                 ..Request::default()
             };
-            let (_, changes) = self.store.notify(request, replaces, self.now);
+            let (key, changes) = self.store.notify(request, replaces, self.now);
+            self.model.cards += 1;
+            let version = Version {
+                card: was.map_or(self.model.cards, |was| was.card),
+                app,
+                icon: (
+                    icon.into(),
+                    summary.chars().filter(|_| icon.contains('/')).collect(),
+                ),
+                action,
+            };
+            self.model.versions.insert(key, version);
             self.announce(changes);
+        }
+
+        /// The version that `key`'s card is at in the daemon, going by the model.
+        fn live(&self, key: NotificationKey) -> Option<NotificationKey> {
+            let card = self.model.versions[&key].card;
+            let mut live = self.store.live().into_iter();
+            live.find(|key| self.model.versions[key].card == card)
+        }
+
+        /// The link's thread gets to the next command.
+        fn run_command(&mut self) -> bool {
+            let Some(command) = self.commands.pop_front() else {
+                return false;
+            };
+            let answered = self.answers();
+            let done = answered || (self.up && self.half_done);
+            let (mut answer, mut changes) = (None, Vec::new());
+            match command {
+                Command::Hold(key, hold) if done => {
+                    if hold {
+                        self.store.hold(key, SHELL).expect("allowed");
+                    } else {
+                        self.store.release(key, SHELL, self.now);
+                    }
+                }
+                Command::Dismiss(key) if done => {
+                    let acted = self.model.acted.contains(&self.model.versions[&key].card);
+                    assert!(!acted, "{key:?} was acted on");
+                    let live = self.live(key);
+                    let (last, change) = self.store.dismiss(key);
+                    let closed = live.map(|now| Change::Closed(now, CloseReason::Dismissed));
+                    assert_eq!(change, closed, "for {key:?}");
+                    changes.extend(change);
+                    answer = Some(NotifUpdate::Ended(last));
+                }
+                Command::Invoke(key, action) => {
+                    let mut gone = None;
+                    if done {
+                        let live = self.live(key);
+                        let live = live.filter(|now| self.model.versions[now].action == action);
+                        (gone, changes) = self.store.invoke_action(key, &action);
+                        let told = live.map(|now| Change::ActionInvoked(now, action.key.clone()));
+                        assert_eq!(changes.first(), told.as_ref(), "for {key:?}");
+                    }
+                    let gone = gone.filter(|_| answered);
+                    let word = gone.map_or(NotifUpdate::ActionLost(key), NotifUpdate::Ended);
+                    let _ = self.tx.send(word);
+                }
+                Command::Hold(..) | Command::Dismiss(..) => {}
+            }
+            // The answer and the signals come in on threads of their own.
+            let first = self.pick(2) == 0;
+            for part in [first, !first] {
+                if part {
+                    self.announce(std::mem::take(&mut changes));
+                } else if let Some(answer) = answer.take().filter(|_| answered) {
+                    let _ = self.tx.send(answer);
+                }
+            }
+            if !answered {
+                let _ = self.tx.send(NotifUpdate::Stale);
+            }
+            true
+        }
+
+        /// [`IconLoader::want`]: none is drawn twice at a time.
+        fn want(&mut self, jobs: Vec<IconJob>) {
+            for (running, wanted) in &mut self.drawing {
+                let same = |job: &IconJob| (job.key, job.scale) == (running.key, running.scale);
+                *wanted &= jobs.iter().any(same);
+            }
+            for job in jobs {
+                let of = |job: &IconJob| {
+                    let version = &self.model.versions[&job.key];
+                    (version.card, version.icon.clone(), job.scale)
+                };
+                // (One for a card that went in the meantime is nobody's.)
+                let mut running = self.drawing.iter().filter(|(_, wanted)| *wanted);
+                let same = running.find(|(running, _)| of(running) == of(&job));
+                if let Some((running, _)) = same {
+                    assert_eq!(running.key, job.key, "it is being drawn already");
+                    continue;
+                }
+                let running = |(running, _): &(IconJob, bool)| {
+                    (running.key, running.scale) == (job.key, job.scale)
+                };
+                match self.drawing.iter().position(running) {
+                    Some(at) => self.drawing[at].1 = true,
+                    None => self.drawing.push((job, true)),
+                }
+            }
+        }
+
+        /// One of the icons is there, or late.
+        fn draw(&mut self) -> Option<LoadedIcon> {
+            let running = self.drawing.len() as u64;
+            let which = self.pick(running.max(1)) as usize;
+            let late = self.pick(4) == 0;
+            let (job, _) = (which < self.drawing.len()).then(|| self.drawing.remove(which))?;
+            if late {
+                self.late.push(job.key);
+                return Some(icon(job.key, job.scale, 0, true));
+            }
+            self.drawn.push(job.key);
+            Some(icon(job.key, job.scale, self.drawn.len() as u32, false))
         }
     }
 
     impl Faulty {
         fn world(&self) -> std::sync::MutexGuard<'_, World> {
-            self.0.lock().expect("world")
+            // (A failed test drops its stack, which has a last word.)
+            let world = self.0.lock();
+            world.unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// As the link does it: a read waits for the commands before it.
+        fn read(&self) -> std::sync::MutexGuard<'_, World> {
+            let mut world = self.world();
+            while world.run_command() {}
+            world
         }
     }
 
     impl NotifierCommands for Faulty {
         fn get_state(&self) -> Result<Snapshot, ReadError> {
-            let mut world = self.world();
+            let mut world = self.read();
             if !world.answers() {
                 return Err(ReadError::Unreachable);
             }
@@ -4046,39 +4378,21 @@ mod tests {
         fn get_history(&self) -> Option<Vec<Notification>> {
             None
         }
-        fn invoke_action(&self, key: NotificationKey, action: &str) {
-            let mut world = self.world();
-            if world.acts(key) {
-                let changes = world.store.invoke_action(key, action);
-                if !changes.is_empty() {
-                    world.invoked.insert(key);
-                }
-                world.announce(changes);
-            }
+        fn invoke_action(&self, key: NotificationKey, action: &NotificationAction) {
+            let command = Command::Invoke(key, action.clone());
+            self.world().commands.push_back(command);
         }
         fn dismiss(&self, key: NotificationKey) {
-            let mut world = self.world();
-            assert!(!world.chosen.contains(&key), "{key:?} was acted on");
-            if world.obeys() {
-                world.close(key, CloseReason::Dismissed);
-            }
+            self.world().commands.push_back(Command::Dismiss(key));
         }
         fn hold_expiry(&self, key: NotificationKey, hold: bool) {
-            let mut world = self.world();
-            if world.obeys() {
-                let now = world.now;
-                if hold {
-                    world.store.hold(key, SHELL).expect("allowed");
-                } else {
-                    world.store.release(key, SHELL, now);
-                }
-            }
+            self.world().commands.push_back(Command::Hold(key, hold));
         }
         fn get_notification(
             &self,
             key: NotificationKey,
         ) -> Result<Option<Notification>, ReadError> {
-            let mut world = self.world();
+            let mut world = self.read();
             if world.answers() {
                 Ok(world.store.active_one(key))
             } else {
@@ -4088,20 +4402,33 @@ mod tests {
         fn set_dnd(&self, _: bool) {}
     }
 
-    /// Whatever the bus and the daemon do, and whenever, once they work again
-    /// the stack shows every live card the user has not seen, no other, and
-    /// has the daemon hold those that wait: with no signal to help it along.
+    /// The table in the B3 spec ("A card and its versions"), whatever the apps,
+    /// the bus and the daemon do, and whenever:
+    ///
+    /// - At no time is a card up that the user closed, in any version; nor is
+    ///   one with a picture that is not its own.
+    /// - A click reaches the card it was on, as it is by then, and no other; an
+    ///   action only if that still has it. (`World::run_command`)
+    /// - No icon is drawn twice at a time for one card. (`World::want`)
+    /// - Once all works again the stack shows every live card the user has not
+    ///   seen, no other, and has the daemon hold those that wait: with no signal
+    ///   to help it along. So neither a click nor a new card is lost, be it one
+    ///   under the id of a card that was closed.
     ///
     /// Mutation checks: ignore `Stale`, or a failed read, in `deliver`; leave
     /// `seeded` as it is on `Up`; have `holds` go by its own word alone; seed
     /// with DND as it was before; do not dismiss again what a seed still has;
-    /// lose a lost action, or dismiss its card.
+    /// lose a lost action, or dismiss its card; let an update bring back a card
+    /// that was closed, or never let the next one up; go by the exact version
+    /// for a click or an icon.
     #[test]
     fn nothing_that_fails_on_the_way_leaves_the_stack_wrong() {
-        for seed in 1..=400u64 {
+        for seed in 1..=1000u64 {
             let (tx, rx) = std::sync::mpsc::channel();
             let faulty = Arc::new(Faulty(Mutex::new(World {
                 store: Store::with_instance(MAX_NOTIFICATIONS, 2),
+                model: Model::default(),
+                commands: Default::default(),
                 tx: tx.clone(),
                 up: false,
                 failing: 0,
@@ -4109,23 +4436,33 @@ mod tests {
                 toggle: false,
                 now: 1_000,
                 random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                chosen: Default::default(),
-                invoked: Default::default(),
+                drawing: Vec::new(),
+                drawn: Vec::new(),
+                late: Vec::new(),
             })));
             let mut f = Forwarder::new(Bridge::new(faulty.clone(), tx));
             let surface = |f: &Forwarder| {
                 let (number, inbox) = open(f);
-                let view = NotifView::new(Rc::new(faulty.clone())).with_kept(f.bridge.kept());
+                let loader = faulty.clone();
+                let view = NotifView::new(Rc::new(faulty.clone()))
+                    .with_kept(f.bridge.kept())
+                    .with_icons(Rc::new(move |jobs| loader.world().want(jobs)));
                 (number, inbox, view)
             };
+            // The next message, and what is to come after a pause.
+            let take_in = |m: &mut NotifView, msg: NotifMsg, later: &mut Vec<NotifMsg>| {
+                let paused = matches!(msg, NotifMsg::Icon(_));
+                let cmd = update(m, msg);
+                later.extend(rests(cmd).filter(|_| paused).map(|(_, then)| then));
+            };
             let (mut number, mut inbox, mut m) = surface(&f);
-            // The popups the user is done with, and those closed for good.
+            let mut later = Vec::new();
+            // The popups the user is done with.
             let mut seen = std::collections::BTreeSet::new();
-            let mut dismissed = std::collections::BTreeSet::new();
             let mut log = Vec::new();
             let mut instance = 2;
-            for step in 0..80 {
-                let dice = faulty.world().pick(27);
+            for step in 0..100 {
+                let dice = faulty.world().pick(34);
                 let live = faulty.world().store.live();
                 let which = faulty.world().pick(live.len().max(1) as u64) as usize;
                 let one = live.get(which).copied();
@@ -4133,9 +4470,16 @@ mod tests {
                 let popup = shown.get(which % shown.len().max(1)).copied();
                 log.push(format!("{step}: {dice} live {one:?} popup {popup:?}"));
                 match (dice, one, popup) {
-                    (0..5, ..) => faulty.world().notify(0),
-                    (5, Some(key), _) => faulty.world().notify(key.id),
-                    (6, Some(key), _) => faulty.world().close(key, CloseReason::Dismissed),
+                    (0..4, ..) => faulty.world().notify(0),
+                    (4 | 5 | 28 | 29, Some(key), _) => faulty.world().notify(key.id),
+                    (6, Some(key), _) => {
+                        let mut world = faulty.world();
+                        world.close(key, CloseReason::ClosedByRequest);
+                        // And, now and then, the next one under its id.
+                        if world.pick(2) == 0 {
+                            world.notify(key.id);
+                        }
+                    }
                     (7, Some(key), _) => {
                         let mut world = faulty.world();
                         let visible = world.store.active_one(key).is_some();
@@ -4182,21 +4526,42 @@ mod tests {
                             update(&mut m, hover(id, true));
                         }
                     }
-                    (18, _, Some(id)) => {
-                        let key = m.stack.card(id).expect("shown").n.key;
-                        if m.stack.find(key).expect("shown").is_live() {
-                            dismissed.insert(key);
-                            faulty.world().chosen.remove(&key);
+                    (18 | 22 | 23 | 30, _, Some(id)) => {
+                        let card = m.stack.card(id).expect("shown");
+                        let (now, live) = (card.n.key, card.is_live());
+                        // Pressed on this version of it, or on an earlier one.
+                        let (pressed, version, same) = {
+                            let mut world = faulty.world();
+                            let card = world.model.versions[&now].card;
+                            let versions = world.model.versions.iter();
+                            let of_card =
+                                versions.filter(|(key, v)| v.card == card && **key <= now);
+                            let keys: Vec<_> = of_card.map(|(key, _)| *key).collect();
+                            let at = match world.pick(2) {
+                                0 => keys.len() - 1,
+                                _ => world.pick(keys.len() as u64) as usize,
+                            };
+                            let version = world.model.versions[&keys[at]].clone();
+                            let same = version.action == world.model.versions[&now].action;
+                            (keys[at], version, same)
+                        };
+                        log.push(format!("pressed {pressed:?}, now {now:?}"));
+                        // The shell may have missed that the card was gone for a
+                        // while: then a press from before is on nothing.
+                        let counts = m.stack.find(pressed).is_some() && live;
+                        if dice == 18 {
+                            if counts {
+                                let mut world = faulty.world();
+                                world.model.closed.insert(version.card);
+                                world.model.acted.remove(&version.card);
+                            }
+                            update(&mut m, NotifMsg::Dismiss(pressed));
+                        } else {
+                            if counts && same && m.daemon == Daemon::Here {
+                                faulty.world().model.acted.insert(version.card);
+                            }
+                            update(&mut m, NotifMsg::Activate(pressed, Some(version.action)));
                         }
-                        update(&mut m, NotifMsg::Dismiss(key));
-                    }
-                    (22 | 23, _, Some(id)) => {
-                        let key = m.stack.card(id).expect("shown").n.key;
-                        let live = m.stack.find(key).expect("shown").is_live();
-                        if live && m.daemon == Daemon::Here {
-                            faulty.world().chosen.insert(key);
-                        }
-                        update(&mut m, NotifMsg::Activate(key, None));
                     }
                     (24, ..) if f.lost.is_some() => {
                         f.lost = Instant::now().checked_sub(GONE_AFTER);
@@ -4204,9 +4569,12 @@ mod tests {
                     (19, ..) => {
                         f.bridge.detach(number);
                         drop(m);
+                        later.clear();
                         (number, inbox, m) = surface(&f);
                     }
-                    // The forwarder, and then the stack, get to work.
+                    // The link, the forwarder, the icon loader, and then the
+                    // stack, get to work.
+                    (31, ..) => drop(faulty.world().run_command()),
                     (20 | 21, ..) => {
                         if let Ok(next) = rx.try_recv() {
                             f.deliver(next);
@@ -4214,15 +4582,35 @@ mod tests {
                             f.deliver(NotifUpdate::Stale);
                         }
                     }
+                    (25 | 26, ..) => {
+                        let drawn = faulty.world().draw();
+                        if let (Some(icon), Some((_, to))) = (drawn, f.bridge.live()) {
+                            let _ = to.send(NotifMsg::Icon(icon));
+                        }
+                    }
+                    (27, ..) if !later.is_empty() => {
+                        let next = later.remove(0);
+                        update(&mut m, next);
+                    }
                     _ => {
                         while let Some(msg) = inbox.try_recv() {
-                            update(&mut m, msg);
+                            take_in(&mut m, msg, &mut later);
                         }
                     }
                 }
-                for card in m.stack.up() {
-                    let back = dismissed.contains(&card.n.key);
-                    assert!(!back, "{:?} is back; seed {seed}: {log:#?}", card.n.key);
+                {
+                    let world = faulty.world();
+                    let versions = &world.model.versions;
+                    for card in m.stack.up() {
+                        let (key, what) = (card.n.key, format!("seed {seed}: {log:#?}"));
+                        let back = world.model.closed.contains(&versions[&key].card);
+                        assert!(!back, "{key:?} is back; {what}");
+                        if let Some(image) = &card.image {
+                            let of = &versions[&world.drawn[image.width() as usize - 1]];
+                            let own = &versions[&key];
+                            assert_eq!((&of.app, &of.icon), (&own.app, &own.icon), "{what}");
+                        }
+                    }
                 }
                 if step % 20 != 19 {
                     continue;
@@ -4239,17 +4627,20 @@ mod tests {
                     } else if f.retry_after().is_some() {
                         f.deliver(NotifUpdate::Stale);
                     } else if let Some(msg) = inbox.try_recv() {
-                        update(&mut m, msg);
+                        take_in(&mut m, msg, &mut later);
+                    } else if faulty.world().run_command() {
+                    } else if let Some(next) = later.pop() {
+                        update(&mut m, next);
                     } else {
-                        break;
+                        let drawn = faulty.world().draw();
+                        let Some(icon) = drawn else {
+                            break;
+                        };
+                        take_in(&mut m, NotifMsg::Icon(icon), &mut later);
                     }
                 }
                 let world = faulty.world();
                 let what = format!("seed {seed}: {log:#?}");
-                for card in m.stack.up() {
-                    let done = world.invoked.contains(&card.n.key);
-                    assert!(!done, "{:?} was carried out; {what}", card.n.key);
-                }
                 let live = world.store.active();
                 let expected: std::collections::BTreeSet<NotificationKey> = live
                     .iter()
@@ -4260,6 +4651,11 @@ mod tests {
                 let up: std::collections::BTreeSet<NotificationKey> =
                     up.map(|card| card.n.key).collect();
                 assert_eq!(up, expected, "{what}");
+                for card in m.stack.up().take(MAX_SHOWN) {
+                    let drawn = card.image.is_some() || card.n.icon.names.is_empty();
+                    let late = world.late.contains(&card.icon_key());
+                    assert!(drawn || late, "{:?} has no icon; {what}", card.n.key);
+                }
                 let hidden = world.store.suppressed();
                 for card in m.stack.history() {
                     // (One replaced while DND is on may have been hidden before

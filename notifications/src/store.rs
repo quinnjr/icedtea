@@ -140,8 +140,8 @@ struct Live {
     sender: Option<String>,
     /// The bus names holding its expiry ([`Store::hold`]).
     holders: BTreeSet<String>,
-    /// The number of the first of the unbroken run of updates by one app that
-    /// this is the last of ([`Store::dismiss`]).
+    /// The number of the first of the unbroken run of versions by one app that
+    /// this is the last of ([`NotificationKey::is_version_of`]).
     since: u64,
 }
 
@@ -332,6 +332,26 @@ impl Store {
         self.items.iter().find(|live| live.n.key == key)
     }
 
+    /// The card `key` is a version of, as it is now.
+    fn card(&self, key: NotificationKey) -> Option<&Live> {
+        let mut items = self.items.iter();
+        items.find(|live| key.is_version_of(live.since, live.n.key))
+    }
+
+    /// The last version there can have been of the card of `key`, which is not
+    /// there any more. Whatever has its id now, or gets it later, came after
+    /// that.
+    fn last_of(&self, key: NotificationKey) -> NotificationKey {
+        let next = self.items.iter().find(|live| live.n.key.id == key.id);
+        let seq = if key.instance == self.instance {
+            next.map_or(self.last_seq, |live| live.since - 1)
+        } else {
+            // Another daemon's: that one will send no more.
+            u64::MAX
+        };
+        NotificationKey { seq, ..key }
+    }
+
     fn find_mut(&mut self, key: NotificationKey) -> Option<&mut Live> {
         self.items.iter_mut().find(|live| live.n.key == key)
     }
@@ -404,16 +424,18 @@ impl Store {
         Some(Change::Closed(key, reason))
     }
 
-    /// Close `key` for the user, or what its app has made of it since: an app
-    /// may update it faster than a click gets here, and one that did nothing
-    /// would have the card come back. Another app's in its place stays.
-    pub fn dismiss(&mut self, key: NotificationKey) -> Option<Change> {
-        let live = self.items.iter().find(|live| {
-            let now = live.n.key;
-            (now.instance, now.id) == (key.instance, key.id)
-                && (live.since..=now.seq).contains(&key.seq)
-        })?;
-        self.close(live.n.key, CloseReason::Dismissed)
+    /// Close the card of `key` for the user, whatever its app has made of it
+    /// since: an app may update it faster than a click gets here, and one that
+    /// did nothing would have the card come back. Another one in its place
+    /// stays, be it the same app's.
+    ///
+    /// Returns the last version of the card there was: it is gone, by this or
+    /// already, and anything later under its id is another.
+    pub fn dismiss(&mut self, key: NotificationKey) -> (NotificationKey, Option<Change>) {
+        match self.card(key).map(|live| live.n.key) {
+            Some(now) => (now, self.close(now, CloseReason::Dismissed)),
+            None => (self.last_of(key), None),
+        }
     }
 
     /// When the next one expires ([`Now::mono_ms`]), if any does.
@@ -437,22 +459,31 @@ impl Store {
             .collect()
     }
 
-    /// The user chose `action` of a live notification, one it really has: the
-    /// app is told, and unless it said that the notification is `resident`,
-    /// that ends it.
-    pub fn invoke_action(&mut self, key: NotificationKey, action: &str) -> Vec<Change> {
-        let Some(n) = self.find(key).map(|live| &live.n) else {
-            return Vec::new();
+    /// The user chose `action` of the card of `key`. If that still has it, the
+    /// same key under the same label, its app is told; and unless the app said
+    /// that the notification is `resident`, that ends it.
+    ///
+    /// Returns the last version there was of a card that is gone now, as
+    /// [`Store::dismiss`] does; `None` if it is still there, because it is
+    /// resident or no longer has that action.
+    pub fn invoke_action(
+        &mut self,
+        key: NotificationKey,
+        action: &NotificationAction,
+    ) -> (Option<NotificationKey>, Vec<Change>) {
+        let Some(n) = self.card(key).map(|live| &live.n) else {
+            return (Some(self.last_of(key)), Vec::new());
         };
-        if !n.actions.iter().any(|a| a.key == action) {
-            return Vec::new();
+        if !n.actions.contains(action) {
+            return (None, Vec::new());
         }
-        let resident = n.resident;
-        let mut changes = vec![Change::ActionInvoked(key, action.to_owned())];
-        if !resident {
-            changes.extend(self.close(key, CloseReason::Dismissed));
+        let (now, resident) = (n.key, n.resident);
+        let mut changes = vec![Change::ActionInvoked(now, action.key.clone())];
+        if resident {
+            return (None, changes);
         }
-        changes
+        changes.extend(self.close(now, CloseReason::Dismissed));
+        (Some(now), changes)
     }
 
     /// Dismiss every live notification, **DND-suppressed ones included**:
@@ -721,9 +752,8 @@ mod tests {
         assert_eq!(changes, [Change::Added(key)]);
         assert_eq!(active(&s), [key, other]);
         assert_eq!(s.active()[0].summary, "updated");
-        // The one it replaced is gone, whatever is asked of it.
+        // That version is gone, for all that goes by the version.
         assert_eq!(s.close(first, CloseReason::Dismissed), None);
-        assert!(s.invoke_action(first, "key1").is_empty());
         assert_eq!(s.active_one(first), None);
         s.hold(first, SHELL).expect("nothing to hold");
         assert!(s.held_by(SHELL).is_empty());
@@ -846,7 +876,8 @@ mod tests {
     }
 
     /// Mutation check: have `dismiss` go by the key alone, or by the id alone;
-    /// or have `notify` carry `since` over from any app, or from none.
+    /// or have `notify` carry `since` over from any app, or from none; or have
+    /// `last_of` answer with the key it was given, or as if the id were free.
     #[test]
     fn a_dismissal_reaches_an_updated_notification_and_never_another() {
         let by = |app: &str| Request {
@@ -863,20 +894,28 @@ mod tests {
             "no other call"
         );
         let gone = Some(Change::Closed(third, CloseReason::Dismissed));
-        assert_eq!(s.dismiss(second), gone);
+        assert_eq!(s.dismiss(second), (third, gone));
+        // Told twice: nothing that can have been said of that card is newer.
+        let elsewhere = push(&mut s, by("chat"), 0);
+        let last = |last: NotificationKey| NotificationKey {
+            id: first.id,
+            ..last
+        };
+        assert_eq!(s.dismiss(second), (last(elsewhere), None));
         // Closed, and then sent again: news.
-        s.notify(by("mail"), first.id, 0);
-        assert_eq!(s.dismiss(third), None);
+        let (news, _) = s.notify(by("mail"), first.id, 0);
+        assert_eq!(s.dismiss(third), (last(elsewhere), None));
         // Another app's, and its own again after that.
         let (other, _) = s.notify(by("bank"), first.id, 0);
-        assert_eq!(s.dismiss(first), None);
+        assert_eq!(s.dismiss(first), (news, None));
         let (own, _) = s.notify(by("mail"), first.id, 0);
-        assert_eq!(s.dismiss(other), None);
+        assert_eq!(s.dismiss(other), (other, None));
         // Another daemon's.
         let mut theirs = own;
         theirs.instance += 1;
-        assert_eq!(s.dismiss(theirs), None);
-        assert_eq!(active(&s), [own]);
+        let (last, change) = s.dismiss(theirs);
+        assert!(last.covers(theirs) && change.is_none(), "{last:?}");
+        assert_eq!(active(&s), [elsewhere, own]);
     }
 
     #[test]
@@ -937,24 +976,68 @@ mod tests {
 
     // --- actions ---
 
+    fn action(key: &str, label: &str) -> NotificationAction {
+        NotificationAction {
+            key: key.into(),
+            label: label.into(),
+        }
+    }
+
     /// Mutation check: drop the test for the action from `invoke_action`.
     #[test]
     fn an_action_ends_the_notification_unless_resident() {
         let mut s = store();
-        let resident = Request {
-            resident: true,
+        let with = |resident| Request {
+            resident,
+            actions: vec![action("key1", "One")],
             ..timed(-1)
         };
-        let (once, stays) = (normal(&mut s), push(&mut s, resident, 0));
+        let (once, stays) = (push(&mut s, with(false), 0), push(&mut s, with(true), 0));
         for key in [once, stays] {
-            assert!(s.invoke_action(key, "never offered").is_empty());
+            let never_offered = action("never", "One");
+            assert_eq!(s.invoke_action(key, &never_offered), (None, vec![]));
         }
+        let one = action("key1", "One");
         let invoked = |key| Change::ActionInvoked(key, "key1".into());
         let closed = Change::Closed(once, CloseReason::Dismissed);
-        assert_eq!(s.invoke_action(once, "key1"), [invoked(once), closed]);
-        assert_eq!(s.invoke_action(stays, "key1"), [invoked(stays)]);
-        assert!(s.invoke_action(once, "key1").is_empty(), "closed");
+        let done = (Some(once), vec![invoked(once), closed]);
+        assert_eq!(s.invoke_action(once, &one), done);
+        assert_eq!(s.invoke_action(stays, &one), (None, vec![invoked(stays)]));
+        let (last, changes) = s.invoke_action(once, &one);
+        assert!(last.expect("closed").covers(once) && changes.is_empty());
         assert_eq!(active(&s), [stays]);
+    }
+
+    /// An app updates its card faster than a click gets here. What the user
+    /// chose is done if it is still what they would choose.
+    ///
+    /// Mutation check: have `invoke_action` go by the version alone, or by the
+    /// action's key without its label; or tell the app of the old version.
+    #[test]
+    fn an_action_reaches_an_updated_notification_that_still_has_it() {
+        let by = |app: &str, label: &str| Request {
+            app_name: app.into(),
+            actions: vec![action("other", "Other"), action("key1", label)],
+            ..timed(-1)
+        };
+        let mut s = store();
+        let (first, _) = s.notify(by("files", "Cancel"), 0, 0);
+        let (second, _) = s.notify(by("files", "Delete"), first.id, 0);
+        let cancel = action("key1", "Cancel");
+        assert_eq!(s.invoke_action(first, &cancel), (None, vec![]));
+        assert_eq!(active(&s), [second], "that says something else");
+        let (third, _) = s.notify(by("files", "Cancel"), first.id, 0);
+        let changes = vec![
+            Change::ActionInvoked(third, "key1".into()),
+            Change::Closed(third, CloseReason::Dismissed),
+        ];
+        assert_eq!(s.invoke_action(first, &cancel), (Some(third), changes));
+        // Another app's in its place, or its own next one.
+        for app in ["bank", "files"] {
+            let (other, _) = s.notify(by(app, "Cancel"), first.id, 0);
+            let (last, changes) = s.invoke_action(first, &cancel);
+            assert!(!last.expect("gone").covers(other) && changes.is_empty());
+        }
     }
 
     // --- holds ---

@@ -21,7 +21,7 @@ fn mock_records_commands_and_feeds_the_model() {
     assert_eq!(model.visible().len(), 1);
     assert_eq!(model.visible()[0].key.id, 7);
 
-    mock.invoke_action(test_key(7), "default");
+    mock.invoke_action(test_key(7), &model.visible()[0].actions[0]);
     mock.dismiss(test_key(7));
     model.apply_closed(test_key(7));
     assert!(model.visible().is_empty());

@@ -226,7 +226,7 @@ impl Store {
         -> (NotificationKey, Vec<Change>);
     pub fn key_of(&self, id: u32) -> Option<NotificationKey>; // for the standard interface
     pub fn close(&mut self, key: NotificationKey, reason: CloseReason) -> Option<Change>;
-    pub fn invoke_action(&mut self, key: NotificationKey, action: &str) -> Vec<Change>;
+    pub fn invoke_action(&mut self, key: NotificationKey, action: &NotificationAction) -> (Option<NotificationKey>, Vec<Change>);
     pub fn set_dnd(&mut self, on: bool, now: Now) -> Vec<Change>;
     pub fn next_deadline(&self) -> Option<u64>;
     pub fn expire(&mut self, mono_ms: u64) -> Vec<Change>;
@@ -289,10 +289,12 @@ impl NotificationService {
     // and what the caller holds.
     fn get_state(&self, ..) -> (bool, Vec<Notification>, Vec<NotificationKey>, Vec<NotificationKey>) { .. }
     fn get_history(&self) -> Vec<Notification> { .. }
-    fn dismiss(&self, key: NotificationKey) { .. } // Dismissed, where CloseNotification says ClosedByRequest; also what the same app has updated `key` to
+    // Both act on what the same app has updated `key` to by now, and answer with
+    // the last version of a card that is gone (the B3 spec's "A card and its versions").
+    fn dismiss(&self, key: NotificationKey) -> NotificationKey { .. } // Dismissed, where CloseNotification says ClosedByRequest
     async fn hold_expiry(&self, key: NotificationKey, hold: bool, ..) -> fdo::Result<()> { .. }
     fn dismiss_all(&self) { .. } // closes every active entry, Dismissed
-    fn invoke_action(&self, key: NotificationKey, action: String) { .. } // emits ActionInvoked
+    fn invoke_action(&self, key: NotificationKey, action: NotificationAction) -> Vec<NotificationKey> { .. } // emits ActionInvoked; none: the card is still there
     fn set_do_not_disturb(&self, on: bool) { .. }
     fn get_do_not_disturb(&self) -> bool { .. }
 }
