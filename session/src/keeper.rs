@@ -152,6 +152,9 @@ pub struct Keeper {
     attempts: u32,
     /// The locker that the last request started.
     requested: Option<u64>,
+    /// The last locker that unlocked. It may have done so before it is heard that
+    /// it was requested.
+    unlocked: Option<u64>,
     /// What the last look saw.
     seen: Option<LockScreen>,
     /// Since when this is waited out.
@@ -174,6 +177,7 @@ impl Default for Keeper {
             may_be_locked: true,
             attempts: 0,
             requested: None,
+            unlocked: None,
             seen: None,
             since: None,
             foreign: false,
@@ -196,7 +200,8 @@ impl Keeper {
 
     fn hear(&mut self, news: &News, now: Instant) {
         if let Some(locker) = news.lock_requested {
-            self.attempts = LOCK_ATTEMPTS;
+            let is_over = locker.is_some() && locker == self.unlocked;
+            self.attempts = if is_over { 0 } else { LOCK_ATTEMPTS };
             self.requested = locker;
             self.retry();
         }
@@ -204,6 +209,7 @@ impl Keeper {
             self.foreign = false;
             self.exited = true;
             if exit.unlocked {
+                self.unlocked = Some(exit.generation);
                 // If it was started for the lock that is asked for, there was one.
                 if self.requested == Some(exit.generation) {
                     self.attempts = 0;
@@ -413,6 +419,28 @@ mod tests {
         }
         assert_eq!(waits[..3], [500, 1000, 2000].map(Duration::from_millis));
         assert_eq!(waits[11], BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_locker_can_be_over_before_it_is_heard_that_it_was_requested() {
+        let mut keeper = Keeper::default();
+        let now = Instant::now();
+        let exit = News {
+            exited: Some(Exit {
+                generation: 1,
+                lived: Duration::ZERO,
+                unlocked: true,
+            }),
+            ..News::default()
+        };
+        keeper.hear(&exit, now);
+        keeper.hear(&request(Some(1)), now);
+        assert_eq!(
+            keeper.next(LockScreen::Unlocked, false, now),
+            Next::Wait(None)
+        );
+        keeper.hear(&request(Some(2)), now);
+        assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
     }
 
     /// A request that comes while the old locker has unlocked and not yet ended.

@@ -115,6 +115,8 @@ struct FlowState {
     power_key: Option<PowerKeyInhibitor>,
     /// The running locker child, if one is up.
     locker: Option<LockerSlot>,
+    /// The locker that has ended, while it is found out what it left behind.
+    ended: Option<u64>,
     /// Whether a pre-sleep worker currently owns the sleep delay inhibitor
     /// while it waits for the compositor. While set, a second
     /// `PrepareForSleep(true)` must neither take another inhibitor nor start a
@@ -374,6 +376,7 @@ impl LockFlow {
                 sleep: None,
                 power_key: None,
                 locker: None,
+                ended: None,
                 presleep_in_flight: false,
                 active_generation: 0,
                 unlocked_generation: 0,
@@ -843,6 +846,13 @@ impl LockFlow {
         self.clear_adopted(false);
         // Until it is known what to start: setting it rings the bell.
         let policy = self.policy()?;
+        {
+            // The bell rings once it is known how the last one ended.
+            let state = self.state();
+            if state.locker.is_none() && state.ended.is_some() {
+                return None;
+            }
+        }
         let screen = self.wm.lock_screen();
         match keeper.next(screen, self.locker_running(), Instant::now()) {
             Next::Wait(timeout) => timeout,
@@ -1420,6 +1430,12 @@ impl LockerExit {
     fn report(&self, unlocked: bool) {
         let lived = self.started.elapsed();
         self.bell.locker_exited(self.generation, lived, unlocked);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.ended == Some(self.generation) {
+            state.ended = None;
+        }
+        drop(state);
+        self.bell.look();
     }
 }
 
@@ -1454,6 +1470,7 @@ fn locker_waiter(exit: &LockerExit) {
                 Some(slot) if slot.generation == generation => match slot.child.try_wait() {
                     Ok(Some(status)) => {
                         guard.locker = None;
+                        guard.ended = Some(generation);
                         Wait::Exited(status)
                     }
                     Ok(None) => Wait::Running,
@@ -1461,6 +1478,7 @@ fn locker_waiter(exit: &LockerExit) {
                         tracing::warn!(%err, "could not wait on the locker; reaping it");
                         // Take the child so it can be reaped (no zombie), but
                         // its exit status is unknown: not a confirmed cycle.
+                        guard.ended = Some(generation);
                         match guard.locker.take().map(|slot| slot.child) {
                             Some(child) => Wait::Unknown(child),
                             None => Wait::Replaced,

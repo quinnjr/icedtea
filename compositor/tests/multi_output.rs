@@ -56,7 +56,7 @@ fn ensure_headless_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         // Where its clients look for a socket. It asks for one output.
-        icedtea_harness::runtime_dir();
+        let _ = icedtea_harness::runtime_dir();
         // SAFETY (icedtea unsafe exception (c)): `Once::call_once` above
         // guarantees this closure runs on exactly one thread and that every
         // other thread calling `ensure_headless_env` blocks until it
