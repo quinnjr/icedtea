@@ -245,6 +245,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -258,7 +268,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
             .draw(canvas, (content.x, content.y), style.color());
         // A preedit is only ever staged while editing (see `on_event`'s
         // gate), so this is a no-op in label mode.
-        self.edit.paint_preedit(canvas, &content, style.color(), cx);
+        self.edit.paint_preedit(canvas, &content, style, cx);
         true
     }
 }

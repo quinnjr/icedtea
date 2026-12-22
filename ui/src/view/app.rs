@@ -768,7 +768,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.measure(room, &mut cx),
+            Some(instance) => instance.controller.measure_styled(room, style, &mut cx),
             // No instance owns this node: a recycling view's pooled row, which
             // is a bare `Node` by design. Its text lives on the row-binding
             // side table instead (`widgets::measure_row`).
@@ -4111,7 +4111,7 @@ mod tests {
     ///
     /// A popover of thirty such rows once took four seconds to repaint.
     // Mutation check: resolve the style in `measure_row`, build every layout in
-    // `LabelC::fit`, or clip in `paint_layer`, `paint_outset`, `paint_inset` or
+    // `Layouts::fit`, or clip in `paint_layer`, `paint_outset`, `paint_inset` or
     // `paint_borders`.
     #[test]
     fn repainting_a_list_of_rows_repeats_no_work() {
@@ -4513,6 +4513,133 @@ mod tests {
             whole(1),
             "the click never incremented the counter"
         );
+    }
+
+    /// A label is shaped with its node's own font: size and weight from CSS,
+    /// its own or inherited, change its box.
+    ///
+    /// Mutation check: have `ControllerMeasure::measure` call `measure`
+    /// instead of `measure_styled`; every label is the same size. Restore.
+    #[test]
+    fn a_label_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, label};
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let row = |class: &str| {
+                    box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [label("the same words").id(class)],
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Vertical,
+                    ["plain", "small", "big", "bold"].map(row),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(
+            "label { font-size: 16px } #small { font-size: 0.5em } \
+             #big { font-size: 32px } #bold { font-weight: bold }",
+        );
+        let probe = app
+            .probe(
+                (600, 400),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let rows = &probe.instances()[0].children;
+        let size = |row: usize| {
+            let node = &rows[row].children[0].node;
+            let b = probe.allocation(node).expect("laid out").border_box;
+            (b.width, b.height)
+        };
+        let (plain, small, big, bold) = (size(0), size(1), size(2), size(3));
+        assert!(
+            small.0 < plain.0 * 0.7 && small.1 < plain.1,
+            "{small:?} {plain:?}"
+        );
+        assert!(
+            big.0 > plain.0 * 1.6 && big.1 > plain.1 * 1.6,
+            "{big:?} {plain:?}"
+        );
+        assert!(bold.0 > plain.0, "{bold:?} {plain:?}");
+    }
+
+    /// Whatever is typed into is laid out in the font of its node, and once: not
+    /// for every width the layout tries, nor again in the next frame.
+    // Mutation check: build every layout in `Layouts::fit`, or drop one of the
+    // `measure_styled`s.
+    #[test]
+    fn an_edited_text_is_shaped_in_its_css_font_and_only_when_it_changes() {
+        use crate::view::builders::{
+            editable_label, entry, password_entry, search_entry, spin_button, text_view,
+        };
+        type Widget = fn() -> View<()>;
+        let widgets: [(&str, Widget); 6] = [
+            ("entry", || entry("some text")),
+            ("search", || search_entry("some text")),
+            ("password", || password_entry("some text")),
+            ("spin", || spin_button(1234.0, 0.0, 9999.0)),
+            ("editable", || editable_label("some text")),
+            ("text", || {
+                text_view("some text that is long enough to wrap")
+                    .prop(PropName::Wrap, crate::view::Prop::Enum(1))
+            }),
+        ];
+        for (name, widget) in widgets {
+            let app = || {
+                App::new(
+                    (),
+                    |(): &mut (), (): ()| Cmd::None,
+                    move |(): &()| {
+                        crate::view::builders::box_(
+                            crate::widgets::Orientation::Vertical,
+                            vec![crate::view::builders::box_(
+                                crate::widgets::Orientation::Horizontal,
+                                vec![widget().id("it")],
+                            )],
+                        )
+                    },
+                )
+            };
+            let icons = || IconTheme::with_name_and_roots("hicolor", Vec::new());
+            let height = |size: u32| {
+                let sheet = CompiledSheet::compile(&format!("window {{ font-size: {size}px; }}"));
+                let clock = Rc::new(ManualClock::new());
+                let probe = app()
+                    .probe((200, 400), sheet, FontDatabase::new(), icons(), clock)
+                    .expect("probe lays out");
+                let it = probe
+                    .root()
+                    .descendants()
+                    .find(|node| node.id().is_some_and(|id| id.as_str() == "it"))
+                    .expect("the widget");
+                probe.allocation(&it).expect("laid out").border_box.height
+            };
+            assert!(height(40) > height(20) * 1.5, "{name} ignores its font");
+
+            let built = |frames: usize| {
+                let before = crate::text::LAYOUTS_BUILT.get();
+                app()
+                    .with_sheet(CompiledSheet::compile("window { font-size: 20px; }"))
+                    .with_fonts(FontDatabase::new())
+                    .with_icons(icons())
+                    .run_offscreen(
+                        (200, 400),
+                        Rc::new(ManualClock::new()),
+                        (0..frames).map(|_| ScriptStep::Capture).collect(),
+                    )
+                    .expect("the offscreen loop runs");
+                crate::text::LAYOUTS_BUILT.get() - before
+            };
+            assert_eq!(built(3), built(1), "{name} is shaped again every frame");
+        }
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,

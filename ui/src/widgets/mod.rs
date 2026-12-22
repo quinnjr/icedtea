@@ -71,6 +71,7 @@ pub mod headless;
 pub mod image;
 pub mod info_bar;
 pub mod label;
+pub mod layouts;
 pub mod level_bar;
 pub mod link_button;
 pub mod list_box;

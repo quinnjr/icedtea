@@ -266,6 +266,19 @@ pub trait Controller<Msg>: std::any::Any {
         None
     }
 
+    /// [`Controller::measure`], given the node's computed style. A widget
+    /// whose size follows its font (a label) overrides this one; for the rest
+    /// the style changes nothing.
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        let _ = style;
+        self.measure(available, cx)
+    }
+
     /// The `text/plain` payload this node offers when a press here arms a
     /// drag, or `None` when this node is not a drag source. The default is
     /// `None`: existing widgets are never sources until they opt in.

@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::layout::{LayoutTree, Rect};
-use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
+use crate::text::{Ellipsize, TextLayout, WrapMode};
 use crate::text_input::{
     ContentHint, ContentPurpose, Preedit, Snapshot, apply_commit_string, apply_delete_surrounding,
     caret_surface_rect,
@@ -29,6 +29,7 @@ use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{UndoStack, clamp_to_boundary};
+use crate::widgets::layouts::Layouts;
 use crate::widgets::{PointerState, local_rect, shift_event};
 use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
@@ -113,6 +114,8 @@ pub struct TextViewC {
     pub buffer: String,
     /// The wrapped paragraph over `buffer`.
     pub layout: TextLayout,
+    /// Its font, and the paragraph at other widths.
+    pub layouts: Layouts,
     /// Cursor byte offset.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -137,15 +140,17 @@ pub struct TextViewC {
 
 impl TextViewC {
     fn reshape(&mut self, cx: &mut BuildCx<'_>, width: Option<f32>) {
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-        self.layout = TextLayout::build(
-            &self.buffer,
-            &style,
-            cx.fonts,
-            width,
-            self.wrap,
-            Ellipsize::None,
-        );
+        self.layouts
+            .fit(&mut self.layout, &self.buffer, width, |style| {
+                TextLayout::build(
+                    &self.buffer,
+                    style,
+                    cx.fonts,
+                    width,
+                    self.wrap,
+                    Ellipsize::None,
+                )
+            });
     }
 
     /// Keep the `selection` subnode in sync with `anchor`.
@@ -380,16 +385,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             let border = Node::with_classes("border", &[side]);
             node.append_child(&border);
         }
+        let layouts = Layouts::new(cx.env);
         let mut this = TextViewC {
             buffer: props.str(PropName::Text).unwrap_or("").to_owned(),
             layout: TextLayout::build(
                 "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
+                layouts.style(),
                 cx.fonts,
                 None,
                 WrapMode::None,
                 Ellipsize::None,
             ),
+            layouts,
             cursor: 0,
             anchor: None,
             scroll: (0.0, 0.0),
@@ -548,6 +555,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -577,7 +594,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             crate::widgets::edit::paint_preedit_run(
                 canvas,
                 &content,
-                style.color(),
+                style,
                 &caret,
                 self.scroll,
                 &preedit.text,

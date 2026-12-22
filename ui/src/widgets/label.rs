@@ -20,9 +20,10 @@ use skia_rs_safe::canvas::Canvas;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Allocation, Rect};
-use crate::text::{Ellipsize, MarkupSpan, TextLayout, TextStyle, WrapMode, parse_markup};
+use crate::text::{Ellipsize, MarkupSpan, TextLayout, WrapMode, parse_markup};
 use crate::view::controller::{Controller, DndState, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
+use crate::widgets::layouts::Layouts;
 use crate::widgets::{PointerState, Universal};
 
 /// A `GtkLabel` showing `text`.
@@ -162,45 +163,26 @@ pub struct LabelC {
     pointer: PointerState,
     /// The `GtkWidget`-universal props (`class`, `id`, `sensitive`, …).
     universal: Universal,
-    /// The width the layout was last built at, so `measure` can reuse it.
-    built_width: Option<f32>,
-    /// The layouts for other widths this text was last measured at, the most
-    /// recent last. One layout pass asks for several in turn, and the next
-    /// pass for the same ones again.
-    others: Vec<(Option<f32>, TextLayout)>,
+    /// The label's font, and its paragraph at other widths.
+    layouts: Layouts,
     /// M6 drag-and-drop: a `Label` is a source/target when the view opts in.
     dnd: DndState,
 }
 
-/// How many of a label's layouts are kept besides the current one.
-const OTHER_WIDTHS: usize = 7;
-
 impl LabelC {
-    /// Make `layout` the one for `width`.
+    /// Lay the paragraph out in at most `width`.
     fn fit(&mut self, width: Option<f32>, cx: &mut BuildCx<'_>) {
-        if width == self.built_width {
-            return;
-        }
-        let known = self.others.iter().position(|(at, _)| *at == width);
-        let layout = if let Some(index) = known {
-            self.others.remove(index).1
-        } else {
-            let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-            TextLayout::build(
-                &self.plain,
-                &style,
-                cx.fonts,
-                width,
-                self.wrap,
-                self.ellipsize,
-            )
-        };
-        if self.others.len() >= OTHER_WIDTHS {
-            self.others.remove(0);
-        }
-        let last = std::mem::replace(&mut self.layout, layout);
-        self.others.push((self.built_width, last));
-        self.built_width = width;
+        self.layouts
+            .fit(&mut self.layout, &self.plain, width, |style| {
+                TextLayout::build(
+                    &self.plain,
+                    style,
+                    cx.fonts,
+                    width,
+                    self.wrap,
+                    self.ellipsize,
+                )
+            });
     }
 
     /// Re-read the text props and rebuild the paragraph and the subnodes.
@@ -216,17 +198,8 @@ impl LabelC {
         self.spans = spans;
         self.links = links;
 
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
-        self.layout = TextLayout::build(
-            &self.plain,
-            &style,
-            cx.fonts,
-            width,
-            self.wrap,
-            self.ellipsize,
-        );
-        self.built_width = width;
-        self.others.clear();
+        self.layouts.forget();
+        self.fit(width, cx);
 
         // Subnodes: one `selection` when selectable, one `link` per link, and
         // the `.link` class on the label itself when any link exists.
@@ -307,10 +280,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
     }
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
+        let layouts = Layouts::new(cx.env);
         let mut this = LabelC {
             layout: TextLayout::build(
                 "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
+                layouts.style(),
                 cx.fonts,
                 None,
                 WrapMode::None,
@@ -340,8 +314,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             selectable: props.bool(PropName::Selectable, false),
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::Label),
-            built_width: None,
-            others: Vec::new(),
+            layouts,
             dnd: DndState::default(),
         };
         this.rebuild(node, cx, None);
@@ -384,7 +357,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             }
             _ => return,
         }
-        let width = self.built_width;
+        let width = self.layouts.width();
         self.rebuild(node, cx, width);
     }
 
@@ -428,6 +401,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         let width = available.0.filter(|w| w.is_finite() && *w > 0.0);
         self.fit(width, cx);
         Some(self.layout.size())
+    }
+
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
     }
 
     fn paint(

@@ -234,6 +234,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         Some((150.0, 2.0))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        match self.label.as_mut() {
+            Some(label) => Controller::<Msg>::measure_styled(label, available, style, cx),
+            None => Controller::<Msg>::measure(self, available, cx),
+        }
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
