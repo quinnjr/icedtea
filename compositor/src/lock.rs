@@ -288,9 +288,10 @@ const UNLIT: [&str; 2] = [
     "The lock screen waits for a display that is connected and cannot be switched on.",
     "Unplug that display to unlock this session, or press Ctrl+Alt+Delete.",
 ];
-const ASKED: [&str; 3] = [
+const ASKED: [&str; 4] = [
     "This session is locked. Press Esc to go back to the lock screen.",
     "If the lock screen does not work, press Ctrl+Alt+Delete again to have it replaced.",
+    "If that changes nothing, another program started it: only to end that, or to log out, helps then.",
     "To log out, press Ctrl+Alt+Backspace. That closes all apps, and unsaved work is lost.",
 ];
 const NOTICE_COLOR: [u8; 4] = [0xe0, 0xe0, 0xe0, 0xff];
@@ -457,7 +458,11 @@ impl LockScreen {
         let Some((timer, _)) = &self.timer else {
             return;
         };
-        let due = [self.missing_at, self.asked_until].into_iter().flatten();
+        // The lock is reported by then at the latest, also if nothing else happens.
+        let report_at = self.showing.until.filter(|_| self.unreported);
+        let due = [self.missing_at, self.asked_until, report_at]
+            .into_iter()
+            .flatten();
         // Zero would disarm it.
         let delay = due.min().map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
@@ -848,6 +853,7 @@ impl State {
 
     /// Something was to have happened by now.
     pub(crate) fn lock_timer_fired(&mut self) {
+        self.report_lock();
         let now = Instant::now();
         let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if is_due(self.lock_screen.asked_until) {
@@ -1029,6 +1035,48 @@ mod tests {
         state.settle_lock_screen();
         assert!(state.lock_screen.works());
         assert_eq!(state.standing_notice(), Notice::None);
+    }
+
+    #[test]
+    fn an_output_that_is_plugged_in_while_locked_shows_the_notice() {
+        let lock = |state: &mut State| {
+            state.session_locked = true;
+            state.enter_lock();
+            state.set_notice(Notice::Missing);
+            assert!(state.lock_screen.notice_backs.is_empty(), "control");
+        };
+        crate::state::with_headless_outputs(2, lock, |state, _| {
+            assert_eq!(state.lock_screen.notice_backs.len(), 2);
+        });
+    }
+
+    /// With nothing else going on, nobody would look again.
+    #[test]
+    fn the_lock_is_reported_in_time_with_an_output_that_presents_nothing() {
+        crate::state::with_headless_outputs(
+            1,
+            |_| {},
+            |state, runtime| {
+                state.attach_lock_record(runtime, LockRecord::default());
+                state.session_locked = true;
+                state.enter_lock();
+                assert!(state.lock_screen.unreported, "control");
+                // As with a lock screen that works.
+                state.lock_screen.missing_at = None;
+                state.lock_screen.set_timer();
+                let fires_in = |state: &State| {
+                    let (timer, _) = state.lock_screen.timer.as_ref().expect("a timer");
+                    let left = rustix::time::timerfd_gettime(timer).expect("gettime");
+                    Duration::new(left.it_value.tv_sec as u64, left.it_value.tv_nsec as u32)
+                };
+                assert!(!fires_in(state).is_zero(), "it is not set");
+                assert!(fires_in(state) <= PRESENT_BUDGET);
+                state.lock_screen.showing.until = Some(Instant::now());
+                state.lock_timer_fired();
+                assert!(!state.lock_screen.unreported);
+                assert!(fires_in(state).is_zero(), "it goes on");
+            },
+        );
     }
 
     /// As one whose window is hidden, or whose commits are refused.
