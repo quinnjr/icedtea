@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
 use zbus::zvariant::Value;
 
 /// Why the session is not locked.
@@ -71,6 +71,9 @@ pub type Tell = dyn Fn(Trouble) + Send + Sync;
 /// How long to wait for a notification daemon that was not there.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// How long the notification daemon has for an answer.
+const ANSWER: Duration = Duration::from_secs(5);
+
 /// One that shows a notification. It does not wait for that: the notification
 /// daemon may hang, or not be there yet.
 pub fn notifier() -> std::io::Result<Box<Tell>> {
@@ -120,6 +123,9 @@ fn deliver(
 }
 
 /// Replaces the one before. It stays until it is dismissed.
+///
+/// Only a daemon that answers is told of it. One that hangs would get it with each
+/// try, and show them all if it ever went on.
 fn show(trouble: Trouble, replaces: u32) -> zbus::Result<u32> {
     let critical = HashMap::from([("urgency", Value::U8(2))]);
     let actions: [&str; 0] = [];
@@ -135,8 +141,13 @@ fn show(trouble: Trouble, replaces: u32) -> zbus::Result<u32> {
     );
     let name = "org.freedesktop.Notifications";
     let path = "/org/freedesktop/Notifications";
-    Connection::session()?
-        .call_method(Some(name), path, Some(name), "Notify", &content)?
+    let bus = Builder::session()?.method_timeout(ANSWER).build()?;
+    match bus.call_method(Some(name), path, Some(name), "GetServerInformation", &()) {
+        // That it does not know the question is an answer.
+        Ok(_) | Err(zbus::Error::MethodError(..)) => {}
+        Err(err) => return Err(err),
+    }
+    bus.call_method(Some(name), path, Some(name), "Notify", &content)?
         .body()
         .deserialize()
 }

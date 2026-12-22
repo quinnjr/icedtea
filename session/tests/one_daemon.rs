@@ -212,6 +212,48 @@ fn a_lock_that_is_asked_for_while_the_daemon_starts_is_not_lost() {
     }
 }
 
+/// A notification daemon that hangs does not keep the user from hearing of it from the
+/// next one, and is not left with a pile of warnings to show.
+// Mutation check: leave out the timeout, or the question before the warning.
+#[test]
+fn a_notification_daemon_that_hangs_is_not_waited_for() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let hung = zbus::blocking::connection::Builder::address(login.bus.address.as_str())
+        .and_then(|builder| builder.name("org.freedesktop.Notifications"))
+        .and_then(|builder| builder.build())
+        .expect("one that takes calls and answers none");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (heard, taken) = (
+        zbus::blocking::MessageIterator::from(&hung),
+        Arc::clone(&calls),
+    );
+    std::thread::spawn(move || {
+        for message in heard.map_while(Result::ok) {
+            let header = message.header();
+            let is_call = header.message_type() == zbus::message::Type::MethodCall;
+            if let Some(member) = header.member().filter(|_| is_call) {
+                taken.lock().expect("lock").push(member.to_string());
+            }
+        }
+    });
+    login.inhibited.1.store(true, Ordering::Relaxed);
+    let _daemon = login.start();
+    // Also a second time, so the first one is over.
+    wait_for("questions", || calls.lock().expect("lock").len() > 1);
+    hung.release_name("org.freedesktop.Notifications")
+        .expect("release");
+    let told = login.notifications();
+    wait_for("warning", || !told.0.lock().expect("lock").is_empty());
+    let calls = calls.lock().expect("lock");
+    assert!(
+        calls.iter().all(|call| call == "GetServerInformation"),
+        "{calls:?}"
+    );
+}
+
 /// The daemon keeps the locker that is set, whatever else in the registry is
 /// damaged: without one the session never locks.
 // Mutation check: fail the load on a row that does not decode.
