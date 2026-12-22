@@ -22,7 +22,9 @@ use icedtea_ui::view::builders::{
 use icedtea_ui::view::{App, Cmd, View};
 use icedtea_ui::widgets::{Orientation, Policy};
 use icedtea_ui::window::InputEvent;
+use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::{BTN_LEFT, Scroll, ScrollSource};
+use xkbcommon::xkb::keysyms;
 
 const SIZE: (u32, u32) = (200, 200);
 const ROWS: usize = 20;
@@ -534,6 +536,58 @@ fn a_focused_spin_button_steps_once_for_each_notch() {
         let expected: Vec<Msg> = expected.iter().map(|v| Msg::Clicked(*v)).collect();
         assert_eq!(seen, expected, "{what}");
     }
+}
+
+/// What was turned of a notch counts no more once the page was scrolled in between, with
+/// the pointer still on the button.
+// Mutation check: keep it over that.
+#[test]
+fn a_notch_begun_in_a_spin_button_is_over_without_the_focus() {
+    let shape = |_: &Model| {
+        let spin = icedtea_ui::widgets::spin_button::spin_button(50.0, 0.0, 100.0)
+            .halign(Align::Fill)
+            .height_request(100)
+            .on_value_changed(|value| Msg::Clicked(value as usize));
+        framed(
+            scrolled_window(box_(Orientation::Vertical, [spin, rows(ROWS)]))
+                .on_scrolled(Msg::Scrolled),
+        )
+    };
+    let tab = |mods| {
+        ScriptStep::Event(InputEvent::Key(KeyEvent {
+            keycode: 0,
+            keysym: keysyms::KEY_Tab.into(),
+            base: keysyms::KEY_Tab.into(),
+            utf8: None,
+            mods,
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        }))
+    };
+    let steps = steps(vec![
+        settle(),
+        vec![
+            ScriptStep::Event(InputEvent::pointer_enter(20.0, 60.0, 1)),
+            press(true),
+            press(false),
+            wheel(30.0),
+            tab(Mods::empty()),
+            wheel(1.0),
+            tab(Mods::SHIFT),
+            wheel(40.0),
+        ],
+        settle(),
+        vec![wheel(80.0)],
+        settle(),
+    ]);
+    let (_, seen, _) = run(shape, steps);
+    // The page moved, so the button had no focus then. It has it again, which moves the
+    // page back, and takes 120 px in two parts for two steps, not 150.
+    let expected = [Msg::Scrolled(1.0), Msg::Scrolled(0.0), Msg::Clicked(48)];
+    assert_eq!(seen, expected);
 }
 
 /// New content in a scroller starts at its top, not where the old one was.

@@ -430,6 +430,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             // Only while it is being edited: otherwise scrolling a page past a
             // spin button would change its value instead.
             if !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
+                // What was turned before it lost the focus is no part of the next notch.
+                self.scrolled = 0.0;
                 return Vec::new();
             }
             let steps = self.steps_scrolled(scroll);
