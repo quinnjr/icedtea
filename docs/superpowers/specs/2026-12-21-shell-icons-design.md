@@ -101,9 +101,11 @@ Not read are:
 - anything but a regular file, or a link to one;
 - a link to a file that somebody else could have written. A link is followed
   when its target belongs to whoever made the link or to root, and nobody
-  outside them and their own groups may write it. That keeps the links of
-  dotfile managers and Flatpak working, while no link hands the session to
-  another user.
+  else may write it. A group may, if it is root's, or if `/etc/passwd` and
+  `/etc/group` say that it is the primary group of the link's owner and has
+  nobody else in it. A group they do not know does not count as such. That
+  keeps the links of dotfile managers and Flatpak working, while no link hands
+  the session to another user.
 
 The name is the `Name[xx]` of the user's locale, else the plain `Name`, and
 only without one the first translation there is. The registry stores
@@ -120,9 +122,7 @@ For an `Icon=` value:
 - An SVG is scaled by its `viewBox`, or without one by its `width` and
   `height` if both are there in absolute units. Any other (one missing, in
   percent or in `em`) is as large as the box it is drawn in.
-- What is done with an SVG's text before it is parsed takes one pass over it,
-  whatever is in it: its depth is counted tag by tag, and a colour written in
-  percentages is only looked for in the 64 bytes after `rgb(`.
+- An SVG is told by what is in the file, not by its name.
 - "Can be drawn" means it was: the file is decoded once and the answer kept. An
   icon with one broken size is drawn from another.
 
@@ -131,6 +131,51 @@ one in the compositor (section 5) and one in the shell, which the panel and the
 Start menu share. Both show the last answer there was, or the generic icon,
 until the new one arrives as a message. The panel has one question out at a
 time.
+
+#### The helper process
+
+An app's icon is a file from anywhere: an SVG that nests or refers to itself
+until the stack or the memory is gone, a PNG of a few bytes that is gigabytes
+decoded. No check made beforehand is complete, so no such file is read in the
+compositor, the shell or the settings program. `icedtea_icons::helper` has it
+drawn in another process.
+
+- **Which files.** All but those of a theme directly in `/usr/share/icons`,
+  which the system's administrator installed as an icon theme. `hicolor` is not
+  one of these, as every package puts its app's icon there. Where a link goes
+  counts, not where it is. An `Icon=` path, a file in the user's home, Flatpak's
+  exports and `/usr/share/pixmaps` all go to the helper.
+- **Which program.** The running one, started again with `--decode-icon`.
+  `icons::helper::enter()` is the first line of `main`: in the helper it draws
+  and exits, before anything opens a display, a seat, a GPU or D-Bus. The
+  helper has no descriptors but its three, an empty environment but for where
+  icons are, no way to gain privileges, and it goes when its parent does. A
+  program that does not call `enter` draws in its own process, as tests do.
+- **One file for each process.** It is given one path, one palette and the
+  sizes that are wanted, so nothing of one app's file can be in another's
+  result. Starting one takes about 2 ms, and up to eight run at a time.
+- **Limits**, set before it is told what to read: one second of CPU for each
+  size, 512 MiB of address space, 16 descriptors, no file may be written and no
+  core dumped. What it writes has to be exactly the pixels asked for.
+- **Time.** One that is not done by its deadline is killed and waited for. If
+  even that does not end it (a file on a dead network mount), it is left, and at
+  eight of those no more are started until one has ended.
+- **What is kept.** The pixels, by path, time of change, size and, if the icon
+  is symbolic, palette. A file that failed is not tried again until it changes.
+  One that was late is, after ten seconds, then twice that and so on up to an
+  hour.
+
+The service units have neither a sandbox nor a seccomp filter or limits of
+their own that a second process would run into. The helpers are in the unit's
+cgroup and count towards what it uses.
+
+Icons are drawn in every size they are shown in while they are found, off the
+main thread, so painting finds them ready. With 77 SVG apps on a release build
+the Start menu had all icons after 1.8 s before and has the first answer after
+0.4 s and all after 1.5 s now; painting them took 630 ms at each opening and
+takes 0.5 ms. An app whose icon takes longer than 300 ms is answered for after
+the others. An icon that nobody prepared is drawn when it is painted, and that
+waits for 250 ms at most, once.
 
 `AppIcons::refresh` notices apps and icons installed, updated or removed, from
 the times of their files and directories. Each user asks for it when it has a
@@ -209,6 +254,11 @@ Layout and behaviour follow the Win10 spec; the look changes:
   recoloured to the title text colour (focused and unfocused).
 - A 16 px app icon (section 2) sits 8 px from the left of the title bar, the
   title text shifted to follow it.
+- The close button's symbol has at least 3:1 contrast with the button
+  (WCAG 2.2, 1.4.11), whatever the palette is and whether the window has the
+  focus or the button is hovered or pressed. It is in the text's colour where
+  that is enough, or else in the text's of a focused window, or else black or
+  white.
 - Icons are found and drawn on a worker thread: the compositor's own never
   reads an icon or a directory. Until the answer is in, a title bar shows the
   generic icon, or the last colour's pixels, and font glyphs for buttons.
@@ -218,8 +268,9 @@ Layout and behaviour follow the Win10 spec; the look changes:
   It configures no client, moves no focus and restacks nothing: an X11 window's
   title bar, whose nodes lie among the windows, keeps its place there. While
   the session is locked nothing is drawn; unlocking redraws every window.
-- An unfocused window's symbols are as dim as its title, drawn from the icon
-  theme or from the font.
+- An unfocused window's symbols are as dim as its title, but for the close
+  button's where that would not show, drawn from the icon theme or from the
+  font.
 - Rasters are memoised like `title_rasters`, keyed additionally by the icon
   shown and the text colour; a theme change (palette reload) invalidates them.
 
@@ -239,6 +290,10 @@ order reversed. The B3 review loop is not interrupted for it.
   `StartupWMClass` match.
 - `AppIcons`: the table above; a desktop id match, a WM class match, an `app_id` that is
   itself an icon name, and the generic fallback (fixture XDG dirs).
+- The helper: files that take all the time, stack or memory there is, and
+  helpers that hang, crash, take too much memory or write something else, in
+  the shell and in a running compositor, which has to go on drawing frames. A
+  bad file costs its own icon, and nothing is left behind.
 - Launcher: view tests assert the rail has four icon buttons with accessible
   names, the power flyout lists five actions and dispatches each, tiles carry
   icons, and the shadow inset is excluded from the input region. The gallery
