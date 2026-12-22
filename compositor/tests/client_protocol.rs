@@ -2024,6 +2024,15 @@ fn session_lock_locks_isolates_input_and_unlocks() {
         "app received a keyboard key while the session was locked -- \
          input isolation broken"
     );
+    // Nor do the compositor's own bindings act on the desktop: this one closes
+    // the window that has the focus.
+    vk.key_down(125); // KEY_LEFTMETA
+    vk.key_press(16); // KEY_Q
+    vk.key_up(125);
+    vk.pump();
+    comp.settle();
+    app.pump();
+    assert!(!app.closed(), "a binding closed a window behind the lock");
 
     locker.unlock();
     // A3: the unlock transition reaches the in-process `SeqEvent` channel as

@@ -230,3 +230,18 @@ fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
         "a compositor that crashed must have its new socket published"
     );
 }
+
+/// Where the compositor records that the session is locked: kept while it is
+/// restarted, gone with the session, and nobody else's to change.
+#[test]
+fn the_lock_record_outlives_a_compositor_and_not_a_session() {
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("read the compositor's unit");
+    for line in [
+        "RuntimeDirectory=icedtea-compositor",
+        "RuntimeDirectoryMode=0700",
+        "RuntimeDirectoryPreserve=restart",
+    ] {
+        assert!(unit.lines().any(|l| l == line), "{line}");
+    }
+}

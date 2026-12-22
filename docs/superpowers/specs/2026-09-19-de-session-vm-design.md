@@ -105,7 +105,7 @@ systemd user unit files, and a small wait helper.
 
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
-| `icedtea-compositor.service` | seat + DRM | `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
+| `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
 | `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon opens `registry.redb` itself and locks out the rest |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
@@ -139,6 +139,45 @@ session) down.
 
 The apps the compositor starts live in its cgroup, so its crash still takes them
 along; a scope of their own would let native clients at least outlive it.
+
+**Locking.** Once the session is locked, no crash, restart or replacement of any
+process shows the desktop, or leaves the user without a way on.
+
+- *The compositor* writes `locked` to its `RuntimeDirectory=` before the lock is
+  announced, and `unlocked` only for a real unlock. systemd keeps that directory
+  over a restart and removes it with the session. A record that cannot be read
+  counts as locked. A compositor that finds the session locked takes the lock
+  itself, through a private socket, before it opens the one for clients.
+- While locked it draws no part of the desktop, on any output, rather than cover
+  it. Its shortcuts are off.
+- *The session daemon* starts a locker whenever the session is locked and has
+  none, at once and then with a backoff of up to 30 s, on the socket of the
+  compositor that runs now. It takes the compositor's word for whether a locker
+  unlocked, not the exit code.
+- If there is no working lock screen after 4 s, the compositor says so on every
+  output, and Ctrl+Alt+Delete logs out.
+
+| Event | Outcome |
+|---|---|
+| The locker crashes, exits 1, exits 0 without unlocking, or is killed | black, then a new locker |
+| It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
+| It fails before it has locked | tried again, five times in all; the desktop is still open |
+| The compositor crashes while locked or while locking | it comes back locked, black, and gets a locker |
+| It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
+| It keeps crashing | the session ends |
+| The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
+| Suspend during any of these | the same after the resume, which does not wait for the backoff |
+| `loginctl unlock-session` | nothing: only the lock screen can unlock |
+| An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
+| An output was off when the session was locked | lit until the locker is told that it is locked, a few seconds at most, then off as before; no window or saved layout moves |
+| An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
+
+`wlr` 0.20.39 has no way to start out locked, hence the private client. It tells
+a locker that the session is locked only when every output is covered, those that
+are off included, hence the lighting; that goes once `wlr` leaves them out. It
+also draws every lock surface at the origin of the layout and in physical pixels,
+which only `wlr` can change: with several outputs, or a scale, the lock screen
+works but is misplaced.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why

@@ -4,6 +4,7 @@
 
 pub mod flow;
 pub mod idle;
+pub mod keeper;
 pub mod logind;
 pub mod policy;
 pub mod service;

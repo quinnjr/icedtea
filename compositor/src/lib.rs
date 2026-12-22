@@ -12,6 +12,7 @@ pub mod ime_overlay;
 pub mod input;
 pub mod input_method;
 pub mod layout;
+pub mod lock;
 pub mod render;
 pub mod state;
 pub mod text;
@@ -29,6 +30,13 @@ use state::State;
 /// `session/assets/default-wallpaper.png` here; tests and unusual installs
 /// override it with `ICEDTEA_DEFAULT_WALLPAPER`.
 pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.png";
+
+const CANNOT_LOCK: &str = "locking the session again after a crash";
+
+fn cannot_lock(err: std::io::Error) -> wlr::Error {
+    tracing::error!(%err, "{CANNOT_LOCK}");
+    wlr::Error::Operation(CANNOT_LOCK)
+}
 
 /// Resolve which wallpaper to show: the configured path if set, else the
 /// `ICEDTEA_DEFAULT_WALLPAPER` override, else the installed default when it
@@ -89,6 +97,15 @@ pub(crate) fn resolve_wallpaper(
 pub fn run() -> wlr::Result<()> {
     let choice = backend::BackendChoice::from_args(std::env::args());
     backend::apply_backend_choice(choice);
+
+    let lock_dir = std::env::var_os("RUNTIME_DIRECTORY").map(std::path::PathBuf::from);
+    // SAFETY (icedtea unsafe exception (c)): single-threaded, see `run`'s doc.
+    // A compositor that is started in the session's terminal is not the one
+    // that the directory is for.
+    unsafe {
+        std::env::remove_var("RUNTIME_DIRECTORY");
+    }
+    let (lock_record, was_locked) = lock::LockRecord::open(lock_dir.as_deref());
 
     // The registry when reachable, a direct store otherwise; an unreachable
     // registry degrades to schema defaults so the compositor always boots.
@@ -155,6 +172,11 @@ pub fn run() -> wlr::Result<()> {
     if let Err(err) = runtime.create_session_lock_manager(&display) {
         tracing::error!(%err, "session locking is unavailable");
     }
+    // A failure here is one of the compositor: better none than an unlocked one.
+    let boot_lock = match lock_dir.filter(|_| was_locked) {
+        Some(dir) => Some(lock::BootLock::prepare(&display, &dir).map_err(cannot_lock)?),
+        None => None,
+    };
     if let Err(err) = runtime.create_idle_notifier(&display) {
         tracing::error!(%err, "idle notification is unavailable");
     }
@@ -241,7 +263,12 @@ pub fn run() -> wlr::Result<()> {
     // Sized to nothing until an output arrives with a mode; `new_output`
     // resizes it. Lowered now so nothing later has to remember to.
     let background = runtime
-        .add_rect(1, 1, render::wallpaper_color(&state.config.appearance))
+        .add_rect_in_band(
+            wlr::Band::Background,
+            1,
+            1,
+            render::wallpaper_color(&state.config.appearance),
+        )
         .expect("failed to create the background rect");
     runtime.lower_rect_to_bottom(background);
     state.set_background(background);
@@ -281,6 +308,13 @@ pub fn run() -> wlr::Result<()> {
     // pattern `config_reload_wake`/`spawn_config_reload` already use.
     state.set_wallpaper_wake(wallpaper_wake_write);
 
+    state.attach_lock_record(&runtime, lock_record);
+    if let Some(boot_lock) = boot_lock {
+        // Before anyone else can connect.
+        boot_lock.engage().map_err(cannot_lock)?;
+        state.start_locked(boot_lock);
+    }
+
     let socket = display
         .add_socket_auto()
         .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");
@@ -299,6 +333,7 @@ pub fn run() -> wlr::Result<()> {
     // before the D-Bus and wallpaper threads spawn, where it cannot race a
     // concurrent getenv.
     State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
+    state.socket = Some(socket.clone());
     tracing::info!(%socket, "listening on wayland socket");
 
     let dbus_quit_signal = Arc::new(AtomicBool::new(false));
@@ -316,7 +351,12 @@ pub fn run() -> wlr::Result<()> {
     );
     state.spawn_wallpaper(wallpaper_path);
 
-    let ended = backend.run_all(&display, &mut state, &runtime, wlr::Until::Stop);
+    let ended = backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Stop)
+        .and_then(|()| match state.lock_is_missing() {
+            true => Err(wlr::Error::Operation(CANNOT_LOCK)),
+            false => Ok(()),
+        });
     if let Err(err) = &ended {
         tracing::error!(?err, "event loop ended with an error");
     }

@@ -53,7 +53,7 @@ signal-hook = "0.3"
 # Borrowed-fd reads for the shutdown source's handler. `FdHandler::fd_ready`
 # hands out a BorrowedFd that must not be closed, which rules out wrapping it
 # in a File.
-rustix = { version = "1", features = ["std"] }
+rustix = { version = "1", features = ["std", "time"] }
 
 # X11 client used ONLY to publish the HiDPI hint (`Xft.dpi` in the root
 # `RESOURCE_MANAGER`) to the compositor's own Xwayland once it is `ready`
@@ -65,6 +65,11 @@ rustix = { version = "1", features = ["std"] }
 # fires). Same crate the X11 end-to-end tests already use.
 x11rb = "0.13"
 
+# The lock a compositor takes on its own display when it is restarted in a
+# locked session (`lock.rs`): `wlr` only locks for a client.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [dev-dependencies]
 tempfile = "3"
 wlr = "0.20.38"
@@ -75,6 +80,8 @@ signal-hook = "0.3"
 # tests/support). `client_protocol.rs` drives it; the clipboard/shell crates
 # reuse the same harness in their own tests.
 icedtea-harness = { path = "../harness" }
+# For the replies the tests read off the bus.
+serde.workspace = true
 # Test-only, for `tests/launcher_parity.rs`'s cross-crate drift pin: the
 # compositor keeps its own `.desktop` parse copy (see `state.rs`'s
 # `parse_desktop_exec`), and the parity test feeds both sides the same
@@ -82,9 +89,7 @@ icedtea-harness = { path = "../harness" }
 icedtea-shell = { path = "../shell" }
 
 # The client half of `tests/support`: a real wayland client that speaks
-# xdg-shell to the compositor under test over a real socket. Dev-only --
-# nothing in `src/` is a wayland *client*.
-wayland-client = "0.31"
+# xdg-shell to the compositor under test over a real socket.
 # `unstable` for `xdg::decoration::zv1` (zxdg_decoration_manager_v1), which
 # the SSD negotiation test binds like any other global.
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
