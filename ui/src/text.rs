@@ -1761,41 +1761,32 @@ impl TextLayout {
                 last_fit = Some(candidate);
                 continue;
             }
-            match last_fit.take() {
-                // A break that fits: take it and retry this candidate.
-                Some(fit) => {
-                    out.push(para.start + start..para.start + source[..fit].trim_end().len());
-                    start = fit;
-                    // Re-measure this candidate against the new line.
-                    if width_of(fonts, start, candidate) <= limit {
-                        last_fit = Some(candidate);
-                    } else if wrap == WrapMode::WordChar {
-                        start = Self::break_overlong(
-                            styled,
-                            para.start + start..para.start + candidate,
-                            fonts,
-                            limit,
-                            out,
-                        ) - para.start;
-                    } else {
-                        out.push(para.start + start..para.start + candidate);
-                        start = candidate;
-                    }
+            // A break that fits: take it, and measure this candidate against the
+            // new line.
+            if let Some(fit) = last_fit.take() {
+                out.push(para.start + start..para.start + source[..fit].trim_end().len());
+                start = fit;
+                if width_of(fonts, start, candidate) <= limit {
+                    last_fit = Some(candidate);
+                    continue;
                 }
-                // No break fits: the run from `start` is wider than a whole line.
-                None if wrap == WrapMode::WordChar => {
-                    start = Self::break_overlong(
-                        styled,
-                        para.start + start..para.start + candidate,
-                        fonts,
-                        limit,
-                        out,
-                    ) - para.start;
-                }
-                None => {
-                    out.push(para.start + start..para.start + candidate);
-                    start = candidate;
-                }
+            }
+            // No break fits: the run from `start` is wider than a whole line.
+            if wrap != WrapMode::WordChar {
+                out.push(para.start + start..para.start + candidate);
+                start = candidate;
+                continue;
+            }
+            let end = start + source[start..candidate].trim_end().len();
+            let word = para.start + start..para.start + end;
+            let rest = Self::break_overlong(styled, word, fonts, limit, out) - para.start;
+            // What is left of it is on a line that has room for more, and that
+            // can break here.
+            if rest < end {
+                start = rest;
+                last_fit = Some(candidate);
+            } else {
+                start = candidate;
             }
         }
         if start < source.len() || out.is_empty() {
@@ -3649,6 +3640,44 @@ mod tests {
             super::Ellipsize::None,
         );
         assert!(ch.line_count() > 1, "Char always breaks between clusters");
+    }
+
+    /// What follows a word too long for a line begins on the line that word
+    /// ends on, and still breaks between words.
+    ///
+    /// Mutation check: have `break_paragraph` forget, after `break_overlong`,
+    /// that the text can break behind the word; or hand that the space as well.
+    #[test]
+    fn text_after_an_overlong_word_breaks_between_words() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let long = "Donaudampfschifffahrtsgesellschaftskapitaen";
+        for before in ["", "the "] {
+            let source = format!("{before}{long} and its documentation in full length");
+            for limit in 110..200 {
+                let layout = super::TextLayout::build(
+                    &source,
+                    &style,
+                    &mut db,
+                    Some(limit as f32),
+                    super::WrapMode::WordChar,
+                    super::Ellipsize::None,
+                );
+                let lines: Vec<&str> = layout
+                    .lines
+                    .iter()
+                    .map(|line| &source[line.range.clone()])
+                    .collect();
+                let word = before.len()..before.len() + long.len();
+                for pair in layout.lines.windows(2) {
+                    let (end, next) = (pair[0].range.end, pair[1].range.start);
+                    let inside = end > word.start && end < word.end;
+                    assert!(inside || next == end + 1, "{limit}: {lines:?}");
+                }
+                let words = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(words(&lines.concat()), words(&source), "nothing is lost");
+            }
+        }
     }
 
     #[test]
