@@ -22,8 +22,10 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, shift_event};
-use crate::window::focus::FocusCause;
+use crate::widgets::{
+    Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, focus_on_press, is_for_child,
+    left_press, shift_event,
+};
 
 /// Delay before a held stepper starts repeating, and the initial interval.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -106,11 +108,15 @@ pub struct SpinButtonC {
     pub up: Node,
     /// The `button.down` subnode.
     pub down: Node,
-    climb: f64,
+    pub(super) climb: f64,
     /// `+1` while the up stepper is held, `-1` for down.
     direction: i32,
     pointer: PointerState,
     orientation: Orientation,
+    /// The text is as the user typed it, and not written out yet.
+    typed: bool,
+    /// A number was among what was typed, and is the value.
+    entered: bool,
 }
 
 /// The pixel width (horizontal form) or height (vertical form) reserved for
@@ -168,9 +174,52 @@ impl SpinButtonC {
         self.adj.value
     }
 
+    /// Say what the value is now, unless it is what it was.
+    fn tell<Msg: Clone + 'static>(&self, before: f64, cx: &EventCx<'_, Msg>) -> Vec<Msg> {
+        if self.adj.value == before {
+            return Vec::new();
+        }
+        let value = self.adj.value;
+        let said = cx.handlers.fire_float(EventKind::ValueChanged, value);
+        said.into_iter().collect()
+    }
+
+    /// Put the parts in the order the orientation has them.
+    fn arrange(&self, node: &Node) {
+        for other in Orientation::all() {
+            node.remove_class(other.css_class());
+        }
+        node.add_class(self.orientation.css_class());
+        let text = &self.edit.text_node;
+        let order = match self.orientation {
+            Orientation::Horizontal => [text, &self.down, &self.up],
+            Orientation::Vertical => [&self.up, text, &self.down],
+        };
+        for part in order {
+            node.append_child(part);
+        }
+    }
+
     fn sync_text(&mut self, cx: &mut BuildCx<'_>) {
         let text = Self::format(self.adj.value, self.digits);
         self.edit.set_text(&text, cx);
+        self.typed = false;
+        self.entered = false;
+    }
+
+    /// Write the value out in place of what the user typed, and have it be what
+    /// is written: typed digits past `digits` are not kept unseen. The text is
+    /// laid out with the next `measure`, like what is typed.
+    fn end_typing(&mut self) {
+        let entered = std::mem::take(&mut self.entered);
+        if std::mem::take(&mut self.typed) {
+            self.edit.buffer = Self::format(self.adj.value, self.digits);
+            if entered && let Ok(written) = self.edit.buffer.parse() {
+                self.adj.set_value(written);
+            }
+            self.edit.cursor = self.edit.buffer.len();
+            self.edit.anchor = None;
+        }
     }
 
     /// The `up`/`down` stepper hit boxes, in the root node's own border-box
@@ -213,7 +262,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let orientation =
             Orientation::from_prop(props.get(PropName::Orientation), Orientation::Horizontal);
-        node.add_class(orientation.css_class());
         let adj = Adjustment {
             value: props.float(PropName::Value, 0.0),
             lower: props.float(PropName::Lower, 0.0),
@@ -228,22 +276,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             .min(20);
         let up = Node::with_classes("button", &["up"]);
         let down = Node::with_classes("button", &["down"]);
-        // Horizontal: text, button.down, button.up. Vertical: up, text, down.
-        let edit = match orientation {
-            Orientation::Horizontal => {
-                let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
-                node.append_child(&down);
-                node.append_child(&up);
-                edit
-            }
-            Orientation::Vertical => {
-                node.append_child(&up);
-                let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
-                node.append_child(&down);
-                edit
-            }
-        };
-        SpinButtonC {
+        let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
+        let this = SpinButtonC {
             edit,
             adj,
             digits,
@@ -255,21 +289,56 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             direction: 0,
             pointer: PointerState::default(),
             orientation,
-        }
+            typed: false,
+            entered: false,
+        };
+        this.arrange(node);
+        this
     }
 
-    fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Value, Prop::Float(v)) => {
+                let before = self.adj.value;
                 self.adj.set_value(*v);
+                // The model repeats what is being typed, which is not done yet.
+                if self.typed && self.adj.value == before {
+                    return;
+                }
             }
             (PropName::Lower, Prop::Float(v)) => self.adj.lower = *v,
             (PropName::Upper, Prop::Float(v)) => self.adj.upper = *v,
-            (PropName::StepIncrement, Prop::Float(v)) => self.adj.step_increment = *v,
             (PropName::Digits, Prop::Int(n)) => {
                 self.digits = u32::try_from(*n).unwrap_or(0).min(20);
             }
-            (PropName::Wrap, Prop::Bool(on)) => self.wrap = *on,
+            // The rest is not about the text, and what the user is typing there
+            // stays.
+            (PropName::StepIncrement, Prop::Float(v)) => {
+                self.adj.step_increment = *v;
+                self.adj = self.adj.sanitized();
+                return;
+            }
+            (PropName::PageIncrement, Prop::Float(v)) => {
+                self.adj.page_increment = *v;
+                self.adj = self.adj.sanitized();
+                return;
+            }
+            (PropName::Wrap, Prop::Bool(on)) => {
+                self.wrap = *on;
+                return;
+            }
+            (PropName::Ratio, Prop::Float(v)) => {
+                self.climb = *v;
+                return;
+            }
+            (PropName::Orientation, _) => {
+                let next = Orientation::from_prop(Some(value), Orientation::Horizontal);
+                if next != self.orientation {
+                    self.orientation = next;
+                    self.arrange(node);
+                }
+                return;
+            }
             _ => return,
         }
         self.adj = self.adj.sanitized();
@@ -277,13 +346,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Plan reconciliation: the plan's `on_event` never granted keyboard
         // focus on click, the same gap `Entry`/`TextView` had — without this
         // a `SpinButton`'s text half could never receive `Key` events by any
         // means (contract §11 E — `FocusRing` only moves from a click,
         // `Cmd::Focus`, or a keyboard binding).
-        if matches!(ev, Event::PointerDown { .. }) {
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+        focus_on_press(ev, cx);
+        if matches!(ev, Event::FocusOut) {
+            let before = self.adj.value;
+            self.end_typing();
+            return self.tell(before, cx);
         }
         let stepper_rects = cx
             .tree
@@ -296,11 +371,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             ] {
                 let shifted = shift_event(ev, rect);
                 let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
-                if let Event::PointerDown {
-                    button: crate::window::layer::BTN_LEFT,
-                    local,
-                    ..
-                } = shifted
+                if let Some(local) = left_press(&shifted)
                     && local.0 >= 0.0
                     && local.1 >= 0.0
                     && local.0 <= bounds.width
@@ -313,12 +384,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                         REPEAT_INTERVAL,
                         self.climb,
                     ));
-                    let value = self.step_by(direction, false);
+                    let before = self.adj.value;
+                    self.end_typing();
+                    self.step_by(direction, false);
                     cx.handled = true;
-                    return cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, value)
-                        .map_or_else(Vec::new, |m| vec![m]);
+                    return self.tell(before, cx);
                 }
                 self.pointer.observe(&node, &shifted, Some(bounds));
             }
@@ -340,12 +410,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 return Vec::new();
             }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
-            let value = self.step_by(steps, false);
+            let before = self.adj.value;
+            self.end_typing();
+            self.step_by(steps, false);
             cx.handled = true;
-            return cx
-                .handlers
-                .fire_float(EventKind::ValueChanged, value)
-                .map_or_else(Vec::new, |m| vec![m]);
+            return self.tell(before, cx);
         }
         let Event::Key(key) = ev else {
             return Vec::new();
@@ -359,26 +428,31 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             _ => None,
         };
         if let Some((steps, page)) = steps {
-            let value = self.step_by(steps, page);
+            let before = self.adj.value;
+            self.end_typing();
+            self.step_by(steps, page);
             cx.handled = true;
-            return cx
-                .handlers
-                .fire_float(EventKind::ValueChanged, value)
-                .map_or_else(Vec::new, |m| vec![m]);
+            return self.tell(before, cx);
         }
         // Typing edits the text; the model re-parses it on `Change`.
         match self.edit.key(key, cx) {
-            EditOutcome::Changed | EditOutcome::Activated => {
+            EditOutcome::Changed => {
                 cx.handled = true;
+                self.typed = true;
+                let before = self.adj.value;
                 let parsed = self.edit.buffer.trim().parse::<f64>().ok();
                 if let Some(value) = parsed.filter(|v| v.is_finite()) {
                     self.adj.set_value(value);
-                    return cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, self.adj.value)
-                        .map_or_else(Vec::new, |m| vec![m]);
+                    self.entered = true;
                 }
-                Vec::new()
+                self.tell(before, cx)
+            }
+            // The value is what was typed already. Of no more use here, the key
+            // is for the default button.
+            EditOutcome::Activated => {
+                let before = self.adj.value;
+                self.end_typing();
+                self.tell(before, cx)
             }
             EditOutcome::Moved => {
                 cx.handled = true;
@@ -398,15 +472,20 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // Exactly one increment per repeat, however late this tick is: see
         // [`RepeatTimer::fire`] for why the missed intervals are dropped
         // rather than settled in one jump to the adjustment's bound.
-        let value = self.step_by(self.direction, false);
-        cx.handlers
-            .fire_float(EventKind::ValueChanged, value)
-            .map_or_else(Vec::new, |m| vec![m])
+        let before = self.adj.value;
+        self.step_by(self.direction, false);
+        self.tell(before, cx)
     }
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {
         let repeat = self.repeat.as_ref()?;
         Some(repeat.deadline().saturating_sub(now))
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        // A horizontal one has its ring from the theme; of a vertical one that
+        // is on the text, which has no box here.
+        (self.orientation == Orientation::Vertical).then_some(alloc.border_box)
     }
 
     fn measure(
@@ -444,7 +523,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let content = self.edit.line_rect(alloc.content_box);
         self.edit
             .layout
             .draw(canvas, (content.x, content.y), style.color());

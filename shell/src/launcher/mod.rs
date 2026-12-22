@@ -3,12 +3,12 @@
 //! No Wayland imports here by design — the view renders what this module
 //! returns, and every behavior is unit-testable without a compositor.
 
-pub mod entry;
 pub mod provider;
 pub mod recent;
 
-pub use entry::{
-    DesktopEntry, Locale, parse_entry, parse_entry_with_id, parse_entry_with_id_and_locale,
+pub use icedtea_ui::icons::entry::{
+    DesktopEntry, Locale, SHOW_IN_ENV, app_dirs as default_dirs, parse_entry, parse_entry_with_id,
+    parse_entry_with_id_and_locale,
 };
 pub use provider::{
     AppsProvider, FileEntry, FilesProvider, ProviderKind, SearchProvider, SearchResult,
@@ -20,24 +20,10 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use icedtea_ui::icons::desktop::AppIcon;
+use icedtea_ui::icons::entry::{find, scan};
+
 use icedtea_registry_schema::{TileGroup, default_tile_size};
-
-/// Desktop name this launcher shows up as for `OnlyShowIn`/`NotShowIn`.
-// SYNC: mirrored in compositor/src/state.rs; launcher_parity test is the sync gate.
-pub const SHOW_IN_ENV: &str = "icedtea";
-
-/// Default XDG application directories scanned for `.desktop` files, in
-/// precedence order: the user dir first, then the system dir.
-/// [`DesktopIndex::scan`] keeps the first dir's copy of a duplicated app id,
-/// so a user override shadows the system entry (same order as the
-/// compositor's lookup).
-pub fn default_dirs() -> Vec<PathBuf> {
-    let user = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local/share/applications");
-    vec![user, PathBuf::from("/usr/share/applications")]
-}
 
 /// Cap on distinct apps tracked by [`RecencyStore`]; oldest prune first.
 pub const MAX_RECENCY_ENTRIES: usize = 200;
@@ -46,37 +32,6 @@ pub const MAX_RECENCY_ENTRIES: usize = 200;
 /// `DECAY_WINDOW` launches old scores about half of a fresh one of the same
 /// launch count. Fixed and integer-only so the ordering is deterministic.
 pub const DECAY_WINDOW: u64 = 32;
-
-/// Every `*.desktop` path under `dirs`, in dir order. Unreadable dirs are
-/// skipped, never fatal; `read_dir` errors on individual entries are
-/// flattened away and only the `.desktop` extension is kept.
-///
-/// Split out (not inlined in [`DesktopIndex::scan`]) so the fingerprint
-/// half of the contract can hash exactly the file set a scan would read.
-pub(crate) fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in dirs {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
-                out.push(path);
-            }
-        }
-    }
-    out
-}
-
-/// Read and parse one `.desktop` file.
-fn read_entry(id: &str, path: &Path) -> Option<DesktopEntry> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut entry = parse_entry_with_id(id, &text)?;
-    entry.symlink = path.is_symlink();
-    Some(entry)
-}
 
 /// Index of visible desktop entries.
 #[derive(Debug, Default)]
@@ -95,33 +50,22 @@ impl DesktopIndex {
         }
     }
 
-    /// Scan `dirs` for `*.desktop` files and return the visible entries,
-    /// sorted by app id for a deterministic order. Unreadable files and
-    /// unparseable content are skipped, never fatal. An app id appearing in
-    /// more than one dir is kept once — the first dir in `dirs` order wins
-    /// (the user dir precedes the system dir in [`default_dirs`], so the
-    /// user entry shadows the system's), matching the first-hit-wins
-    /// compositor lookup.
+    /// The apps under `dirs` that show here, sorted by id for a deterministic
+    /// order. [`scan`] says which copy counts of an app that several dirs have.
     pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-        use std::collections::HashSet;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut apps = Vec::new();
-        for path in desktop_paths(dirs) {
-            let id = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("");
-            if id.is_empty() || seen.contains(id) {
-                continue;
-            }
-            let visible = read_entry(id, &path).filter(|entry| entry.visible_in(SHOW_IN_ENV));
-            if let Some(entry) = visible {
-                seen.insert(id.to_string());
-                apps.push(entry);
-            }
-        }
+        let mut apps = scan(dirs);
+        apps.retain(DesktopEntry::shown);
         apps.sort_by(|a, b| a.id.cmp(&b.id));
         apps
+    }
+
+    /// Give each app the icon `icon` has for its id, keeping the others'.
+    pub fn set_icons(&mut self, icon: impl Fn(&str) -> Option<AppIcon>) {
+        for app in &mut self.apps {
+            if let Some(image) = icon(&app.id) {
+                app.image = Some(image);
+            }
+        }
     }
 
     /// Visible entries in index order.
@@ -386,14 +330,10 @@ impl From<&str> for TaskbarPin {
 /// left out: its button could not do anything. The saved list keeps it, so the
 /// pin is back when the app is.
 pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
-    let paths = desktop_paths(dirs);
     ids.iter()
         .filter_map(|id| {
-            let entry = paths
-                .iter()
-                .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
-                .filter_map(|path| read_entry(id, path))
-                .find(|entry| entry.visible_in(SHOW_IN_ENV) && entry.launchable())?;
+            let (_, entry) =
+                find(id, dirs).filter(|(_, entry)| entry.shown() && entry.launchable())?;
             Some(TaskbarPin {
                 id: id.clone(),
                 wm_class: entry.wm_class,
@@ -649,12 +589,16 @@ mod tests {
             categories: Vec::new(),
             keywords: Vec::new(),
             nodisplay: false,
+            hidden: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             wm_class: None,
             terminal: false,
             try_exec: None,
-            symlink: false,
+            application: true,
+            mime_types: Vec::new(),
+            autostart: None,
+            image: None,
         }
     }
 
@@ -706,9 +650,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_locale_name_wins_over_plain_name() {
-        let e = parse_entry("[Desktop Entry]\nName=Files\nName[de]=Dateien\nExec=files\n").unwrap();
-        assert_eq!(e.name, "Dateien");
+    fn parse_takes_a_name_from_either_key() {
+        let e = parse_entry("[Desktop Entry]\nName[de]=Dateien\nExec=files\n").unwrap();
+        assert_eq!(e.name, "Dateien", "for want of a plain one");
         let e = parse_entry("[Desktop Entry]\nName=Files\nExec=files\n").unwrap();
         assert_eq!(e.name, "Files");
     }
@@ -770,9 +714,10 @@ mod tests {
 
     #[test]
     fn locale_selection_follows_the_documented_precedence_table() {
-        // Rule (entry.rs): exact `$LANG` (full value, then without the
-        // codeset/modifier, then the bare language) → each `$LANGUAGE`
-        // entry in order → first `Name[xx]` in file order → plain `Name`.
+        // Rule (desktop-entry): each `$LANGUAGE` entry in order, then the
+        // locale of messages (each as its full value, then without the
+        // codeset/modifier, then the bare language) → plain `Name` → first
+        // `Name[xx]` in file order.
         let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
         let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
         let locale = |lang: Option<&str>, language: &[&str]| Locale {
@@ -799,15 +744,22 @@ mod tests {
                 "Dateien",
             ),
             (
-                "no exact match anywhere falls back to the first variant",
-                Some(locale(Some("es"), &[])),
+                "LANGUAGE is before LANG, and of a country is its language",
+                Some(locale(Some("de_DE.UTF-8"), &["fr_CH"])),
                 text,
                 "Fichiers",
             ),
             (
-                "no locale falls back to the first variant",
-                None,
+                "no exact match anywhere falls back to plain Name",
+                Some(locale(Some("es"), &[])),
                 text,
+                "Files",
+            ),
+            ("no locale falls back to plain Name", None, text, "Files"),
+            (
+                "an empty plain Name is none: the first variant that says one",
+                Some(locale(Some("es"), &[])),
+                "[Desktop Entry]\nName[it]=\nName=\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n",
                 "Fichiers",
             ),
             (
@@ -821,22 +773,6 @@ mod tests {
             let e = parse_entry_with_id_and_locale("files", input, loc.as_ref()).unwrap();
             assert_eq!(e.name, *expected, "{desc}");
         }
-    }
-
-    #[test]
-    fn locale_falls_back_to_first_variant_then_plain_name() {
-        let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
-        let es = Locale {
-            lang: Some("es".into()),
-            language: vec![],
-        };
-        let e = parse_entry_with_id_and_locale("files", text, Some(&es)).unwrap();
-        assert_eq!(e.name, "Fichiers", "no exact match: first variant wins");
-        let e = parse_entry_with_id_and_locale("files", text, None).unwrap();
-        assert_eq!(e.name, "Fichiers", "no locale: first variant wins");
-        let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
-        let e = parse_entry_with_id_and_locale("files", plain, Some(&es)).unwrap();
-        assert_eq!(e.name, "Files");
     }
 
     #[test]
@@ -1290,14 +1226,6 @@ mod tests {
     }
 
     #[test]
-    fn default_dirs_lists_the_two_xdg_locations_user_first() {
-        let dirs = default_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs[0].ends_with(".local/share/applications"));
-        assert!(dirs[1].ends_with("usr/share/applications"));
-    }
-
-    #[test]
     fn a_taskbar_pin_owns_windows_by_id_or_startup_wm_class() {
         let dir = tmpdir();
         std::fs::write(
@@ -1331,8 +1259,22 @@ mod tests {
         write("terminal", "Terminal=true\n");
         write("missing", "TryExec=icedtea-no-such-binary\n");
         write("odd name", "");
+        write("odd\nname", "");
         std::os::unix::fs::symlink(dir.join("plain.desktop"), dir.join("link.desktop")).unwrap();
-        let ids = ["plain", "terminal", "missing", "odd name", "link"].map(String::from);
+        write("other", "");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+        std::fs::set_permissions(dir.join("other.desktop"), mode).unwrap();
+        std::os::unix::fs::symlink(dir.join("other.desktop"), dir.join("bad.desktop")).unwrap();
+        let ids = [
+            "plain",
+            "terminal",
+            "missing",
+            "odd name",
+            "odd\nname",
+            "link",
+            "bad",
+        ]
+        .map(String::from);
         let pins = resolve_taskbar_pins(&ids, std::slice::from_ref(&dir));
         let index = DesktopIndex::from_entries(DesktopIndex::scan(std::slice::from_ref(&dir)));
         let launchable = ids
@@ -1341,7 +1283,11 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&dir).unwrap();
         let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
-        assert_eq!(pinned, ["plain"]);
-        assert_eq!(launchable, ["plain"], "the index agrees");
+        assert_eq!(pinned, ["plain", "terminal", "odd name", "link"]);
+        assert_eq!(
+            launchable,
+            ["plain", "terminal", "odd name", "link"],
+            "the index agrees"
+        );
     }
 }

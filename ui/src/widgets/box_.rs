@@ -92,6 +92,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for BoxC {
         self.apply(node);
     }
 
+    /// `on_key` hears of a key before what is in the box: a settings page waits
+    /// for a shortcut to be pressed with one of its buttons focused.
+    fn captures(&self, ev: &Event) -> bool {
+        matches!(ev, Event::Key(_))
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // Reconciliation (Task 8 fix-round, recorded as P3-D9): matches
         // `GenericC::on_event`'s own `Event::Key` arm. `Kind::Box` (this

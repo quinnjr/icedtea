@@ -117,7 +117,7 @@ per widget class — one driven interaction. The name is what
 | `column_view` | `columnview` | multi-column recycled list |
 | `column_view_column` | `button` | one `column_view` header (sub-kind) |
 | `popover_menu` | `popover.background.menu` | menu-model-backed popover |
-| `popover_menu_bar` | `menubar` | horizontal menu bar opening `popover_menu`s |
+| `popover_menu_bar` | `menubar` | horizontal menu bar opening `popover_menu`s; an item is told by its number over all menus |
 | `popover_menu_item` | `button.model` | one `popover_menu` row (sub-kind) |
 | `window` | `window.background` | toplevel surface, title, decoration |
 | `shortcuts_window` | `window.shortcuts` | grouped accelerator reference (kept, ruling R1) |
@@ -517,13 +517,7 @@ cargo test -p icedtea-ui --test ingress            # M5 external-event ingress
   and high-contrast Adwaita — except the entries listed in that file's
   `KNOWN_BLANK_AT_REST`, which are measured, not asserted on:
 <!-- known-blank:begin -->
-  `popover_menu` is a popup, correctly unmapped and blank until its button is
-  clicked, so it has no rest-state paint to assert — the sole exemption. (The
-  menu *bar* was here until M6-FUP1: it paints its titles, but the full-page
-  walk couldn't locate them because App::probe stopped settling after one tick
-  and reported every widget below a column_view above where the running app
-  paints it. Making the probe settle to the live layout fixed that, and the bar
-  now passes the full-page walk like every other widget.)
+  none at present.
 <!-- known-blank:end -->
   The list was fifteen until the M3 close-out's first fix wave (P8-D75 and the
   pooled-row measure), nine until M5-D8 gave `color_dialog`, `check_button` and
@@ -532,10 +526,10 @@ cargo test -p icedtea-ui --test ingress            # M5 external-event ingress
   exempt or not, must
   still appear whole in some slice. It further asserts that every `Kind` appears in `--list`, on the
   page and (for sub-kinds) inside its parent's node tree; that at least one
-  probe point per widget differs between light and dark, except the four in
+  probe point per widget differs between light and dark, except the five in
   that file's `THEME_BLIND_BY_DESIGN` (`drawing_area`, `image`, `picture` and,
-  per M5 contract §6 P0-D9, `color_dialog`, whose sampled points all land on
-  fixed palette fill); that every widget's
+  per M5 contract §6 P0-D9, `color_dialog` and `color_dialog_button`, whose
+  sampled points all land on a colour that is not the theme's); that every widget's
   node tree matches its vendored GTK 4.22 fixture; and that this README's
   table lists every `Kind`.
 - `tests/interaction_gate.rs` drives interactions with a virtual pointer and
@@ -805,10 +799,8 @@ files with its own 32 kinds; P8's gallery gate wires the whole set together.
 | `EditableLabel` | `editablelabel` | `editable_label(text)` | `editable_label.txt` |
 
 `ColorDialogButton` carries a **64x32** minimum size, not Adwaita's bare
-`button.color` minimum of 48x32: the controller fills the node's box with the
-colour and the `button` subnode's own gradient chrome paints over the centre of
-that fill afterwards, so the extra 16px of width is the margin that stays
-visible. One constant (`SWATCH_BUTTON_MIN`) is read by both the layout floor
+`button.color` minimum of 48x32, for the button's padding and border around the
+colour. One constant (`SWATCH_BUTTON_MIN`) is read by both the layout floor
 `build` sets and `Controller::measure`, so a caller measuring a detached
 instance is told the number layout actually honours (M5 contract §6 P0-D10).
 

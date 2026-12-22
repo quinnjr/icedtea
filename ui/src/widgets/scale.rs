@@ -34,8 +34,10 @@ use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::layouts::Caption;
 use crate::widgets::{
-    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, shift_event,
+    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, focus_on_press,
+    is_for_child, shift_event,
 };
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 use crate::window::keyboard::Mods;
 
 /// A `GtkScale` over `lower..=upper`.
@@ -474,6 +476,36 @@ impl ScaleC {
         self.adj.value_at_fraction(fraction)
     }
 
+    /// The value a key goes to, as in GTK: up and right are more, but on a
+    /// vertical scale, where the highest value is at the bottom, up is less;
+    /// and an inverted one has its own direction the other way round.
+    fn key_value(&self, key: &crate::window::keyboard::KeyEvent) -> Option<f64> {
+        use xkbcommon::xkb::keysyms;
+        if !key.pressed {
+            return None;
+        }
+        let horizontal = self.orientation == Orientation::Horizontal;
+        let along = if self.inverted { -1.0 } else { 1.0 };
+        let right = if horizontal { along } else { 1.0 };
+        let up = if horizontal { 1.0 } else { -along };
+        let step = self.adj.step_increment;
+        let page = self.adj.page_increment;
+        let by = match window_binding(key) {
+            Some(Binding::Move(FocusDirection::Right)) => right * step,
+            Some(Binding::Move(FocusDirection::Left)) => -right * step,
+            Some(Binding::Move(FocusDirection::Up)) => up * step,
+            Some(Binding::Move(FocusDirection::Down)) => -up * step,
+            _ => match u32::from(key.keysym) {
+                keysyms::KEY_Prior | keysyms::KEY_KP_Prior => up * page,
+                keysyms::KEY_Next | keysyms::KEY_KP_Next => -up * page,
+                keysyms::KEY_Home | keysyms::KEY_KP_Home => return Some(self.adj.lower),
+                keysyms::KEY_End | keysyms::KEY_KP_End => return Some(self.adj.upper),
+                _ => return None,
+            },
+        };
+        Some(self.value + by)
+    }
+
     fn apply(&self, node: &Node) {
         node.remove_class("fine-tune");
         if self.fine_tune {
@@ -567,9 +599,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             }
             (PropName::Lower, Prop::Float(v)) => self.adj.lower = *v,
             (PropName::Upper, Prop::Float(v)) => self.adj.upper = *v,
-            (PropName::Inverted, Prop::Bool(on)) => self.inverted = *on,
             (PropName::StepIncrement, Prop::Float(v)) => self.adj.step_increment = *v,
             (PropName::PageIncrement, Prop::Float(v)) => self.adj.page_increment = *v,
+            (PropName::Inverted, Prop::Bool(on)) => self.inverted = *on,
             (PropName::Digits, _) => self.digits = digits_of(Some(value)),
             (PropName::Ratio, _) => {
                 self.fill_level = match value {
@@ -617,6 +649,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // `trough`/`slider`/`highlight` are subnodes this controller owns
         // directly rather than `View` children (see `ProgressBarC::measure`'s
         // note on the identical gap): they never get a taffy box of their
@@ -640,7 +675,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
         let bounds = Rect::new(0.0, 0.0, offset.width, offset.height);
         self.pointer.observe(&self.slider, &local_ev, Some(bounds));
 
+        focus_on_press(ev, cx);
         let mut emitted = None;
+        if let Event::Key(key) = ev
+            && let Some(value) = self.key_value(key)
+        {
+            cx.handled = true;
+            if self.adj.set_value(value) {
+                self.value = self.adj.value;
+                emitted = cx.handlers.fire_float(EventKind::ValueChanged, self.value);
+            }
+        }
         let mut commit = |this: &mut Self, local: (f32, f32), cx: &mut EventCx<'_, Msg>| {
             let value = this.value_for(local, bounds);
             if this.adj.set_value(value) {
@@ -673,6 +718,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             _ => {}
         }
         emitted.map_or_else(Vec::new, |msg| vec![msg])
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        Some(alloc.border_box)
     }
 
     fn measure(

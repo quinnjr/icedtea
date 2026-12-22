@@ -196,7 +196,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "slab",
  "windows-sys 0.61.2",
 ]
@@ -227,7 +227,7 @@ dependencies = [
  "cfg-if",
  "event-listener",
  "futures-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -253,7 +253,7 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "futures-io",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "signal-hook-registry",
  "slab",
  "windows-sys 0.61.2",
@@ -782,7 +782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51a91c9b32ac4e8105dec255e849e0d66e27d7c34d184364fb93e469db08f690"
 dependencies = [
  "drm-sys",
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -1181,7 +1181,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-link",
 ]
 
@@ -1383,7 +1383,7 @@ dependencies = [
  "crossbeam-channel",
  "icedtea-contract",
  "icedtea-harness",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "tracing",
  "wayland-client",
  "wayland-protocols-wlr",
@@ -1399,11 +1399,12 @@ dependencies = [
  "crossbeam-channel",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "icedtea-registry",
  "icedtea-registry-schema",
  "icedtea-shell",
  "image",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "signal-hook",
  "tempfile",
@@ -1429,6 +1430,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "icedtea-desktop-entry"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "icedtea-harness"
 version = "0.1.0"
 dependencies = [
@@ -1437,13 +1446,25 @@ dependencies = [
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-registry-schema",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wlr",
  "xkbcommon 0.8.0",
+]
+
+[[package]]
+name = "icedtea-icons"
+version = "0.1.0"
+dependencies = [
+ "icedtea-desktop-entry",
+ "libc",
+ "rustix 1.1.7",
+ "skia-rs-safe",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1485,6 +1506,7 @@ name = "icedtea-registry-schema"
 version = "0.1.0"
 dependencies = [
  "icedtea-contract",
+ "icedtea-desktop-entry",
  "icedtea-registry",
  "redb",
  "serde",
@@ -1519,7 +1541,7 @@ dependencies = [
  "icedtea-harness",
  "icedtea-registry",
  "icedtea-registry-schema",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1541,7 +1563,7 @@ dependencies = [
  "icedtea-registry-schema",
  "icedtea-ui",
  "redb",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "skia-rs-safe",
  "tempfile",
  "tracing",
@@ -1562,13 +1584,16 @@ dependencies = [
  "icedtea-clipboard",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "icedtea-notifications",
  "icedtea-registry",
  "icedtea-registry-schema",
  "icedtea-settings",
  "icedtea-ui",
  "jiff",
+ "rustix 1.1.7",
  "serde",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "unicode-width 0.2.3",
@@ -1590,8 +1615,9 @@ dependencies = [
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "precomputed-hash",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "selectors",
  "skia-rs-safe",
  "taffy",
@@ -1824,9 +1850,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -2330,7 +2356,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -2752,9 +2778,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.1",
  "errno",
@@ -3273,7 +3299,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -3711,7 +3737,7 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "scoped-tls",
  "smallvec",
  "wayland-sys",
@@ -3724,7 +3750,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
  "bitflags 2.13.1",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -3786,7 +3812,7 @@ checksum = "0dde9c29be0f723a573977de51ee455bf3dfa03652730a74f9dd3b337e374d75"
 dependencies = [
  "bitflags 2.13.1",
  "downcast-rs",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -3976,7 +4002,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
 dependencies = [
  "gethostname",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "x11rb-protocol",
 ]
 
@@ -4076,7 +4102,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_repr",
  "tracing",

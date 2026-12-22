@@ -14,6 +14,11 @@ for bin in icedtea-registryd icedtea-compositor icedtea-clipboard icedtea-notifi
   sudo ln -sf ~/icedtea-wm/target/release/$bin /usr/local/bin/$bin
 done
 
+# The shell's own icons (the Start logo), where XDG_DATA_DIRS' default finds
+# them without touching the packaged hicolor theme.
+sudo mkdir -p /usr/local/share/icons
+sudo cp -r ~/icedtea-wm/shell/data/icons/hicolor /usr/local/share/icons/
+
 # rsync excludes .git/, so the guest cannot ask git what it is running. The
 # Vagrantfile computes the host revision at provision time and passes it here
 # in the provisioner environment; `vagrant/verify.sh` prints this, so "the VM

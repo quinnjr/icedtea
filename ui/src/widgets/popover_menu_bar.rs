@@ -10,21 +10,14 @@
 //!     ╰── popover
 //! ```
 //!
-//! Reconciliation: `Props` (contract §4) is one flat scalar map per widget --
-//! there is no `Prop` variant that carries a *list of item lists* (one per
-//! menu), and `crate::widgets::props_of`'s `RECORDED_PROP_NAMES` whitelist
-//! (the only channel a container controller has for reading a real child's
-//! own props back) does not carry `PropName::Menus`/`Section`/`DisplayHint`
-//! either -- only slot-identifying props like `PageName` are recorded there.
-//! So, exactly as [`crate::widgets::popover_menu`]'s own module doc
-//! establishes for its per-item children ("this build is driven entirely by
-//! ... flat props ... there is no per-item child in the retained tree"),
-//! this controller is driven by one flat `PropName::Menus` list of *menu
-//! names* on the bar's own `Props`, and each embedded [`PopoverMenuC`] is
-//! built with an empty item list -- a menu's own content is out of scope for
-//! this task's tests (none of them inspect a submenu's items) and is the
-//! same kind of discard [`crate::view::cmd::Cmd::OpenPopup`]'s own payload
-//! already takes (controller note P5-D34).
+//! A menu bar has no view children: its menus are two lists on its own
+//! `Props`, the menus' names (`PropName::Menus`) and the items of all of them
+//! in order (`PropName::Model`), each with the number of its menu as its `id`.
+//! What is activated is the number of the item in that second list.
+//!
+//! An item has a label. The accelerator, the icon and the section that a
+//! [`popover_menu_item`](crate::widgets::popover_menu::popover_menu_item) can
+//! have are not shown, as they are not in a `PopoverMenu` either.
 //!
 //! Reconciliation: the task's "Step 1" test builds every scenario from
 //! `Props::default()`, yet its own fixture requires exactly two `item`
@@ -70,44 +63,71 @@
 use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::{BoxDirection, Container, LayoutTree};
+use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree};
 use crate::view::controller::{Controller, Event, EventCx};
-use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::local_rect;
+use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props, View};
 use crate::widgets::popover_menu::PopoverMenuC;
-use crate::widgets::set_container;
+use crate::widgets::{centred_child_layout, is_for_child, set_child_layout, set_container};
+use crate::widgets::{focus_on_press, local_rect};
 use crate::window::layer::BTN_LEFT;
 use crate::window::popup::PopupAnchorPoint;
 
-/// A `GtkPopoverMenuBar` over `menus`, each a name-tagged view (see
-/// [`PopoverMenuBarExt::menu`]). Only each view's own [`PropName::PageName`]
-/// is read -- see the module doc's reconciliation note.
+/// What `view` puts in a menu: the items of a `popover_menu`, or one item.
+fn labels<Msg>(view: &View<Msg>) -> Vec<Rc<str>> {
+    match (view.kind, view.props.get(PropName::Menus)) {
+        (Kind::PopoverMenu, Some(Prop::Classes(labels))) => labels.to_vec(),
+        (Kind::PopoverMenuItem, _) => {
+            let label = view.props.str(PropName::Label);
+            label.map(Rc::from).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A `GtkPopoverMenuBar` over `menus`, each a view that has a name
+/// ([`PropName::PageName`]) and what [`PopoverMenuBarExt::menu`] takes.
+///
+/// `on_item_activated` gets the number of an item, counted over all menus.
 #[must_use]
 pub fn popover_menu_bar<Msg: Clone + 'static>(
     menus: impl IntoIterator<Item = View<Msg>>,
 ) -> View<Msg> {
-    let names: Vec<Rc<str>> = menus
-        .into_iter()
-        .filter_map(|v| v.props.str(PropName::PageName).map(Rc::from))
-        .collect();
-    View::new(Kind::PopoverMenuBar).prop(PropName::Menus, Prop::Classes(Rc::from(names)))
+    let bar = View::new(Kind::PopoverMenuBar).prop(PropName::Menus, Prop::Classes(Rc::from([])));
+    menus.into_iter().fold(bar, |bar, menu| {
+        match menu.props.str(PropName::PageName).map(str::to_owned) {
+            Some(name) => bar.menu(&name, menu),
+            None => bar,
+        }
+    })
 }
 
 /// [`popover_menu_bar`]'s own setters.
 pub trait PopoverMenuBarExt<Msg>: Sized {
-    /// Appends one more menu named `name`. `view`'s own content is not
-    /// read -- see the module doc's reconciliation note.
+    /// Appends one more menu named `name`, with the items of `view`: a
+    /// [`popover_menu`](crate::widgets::popover_menu::popover_menu), or a
+    /// `popover_menu_item` for a single one.
     fn menu(self, name: &str, view: View<Msg>) -> Self;
 }
 
 impl<Msg: Clone + 'static> PopoverMenuBarExt<Msg> for View<Msg> {
-    fn menu(self, name: &str, _view: View<Msg>) -> Self {
+    fn menu(self, name: &str, view: View<Msg>) -> Self {
         let mut names: Vec<Rc<str>> = match self.props.get(PropName::Menus) {
             Some(Prop::Classes(list)) => list.to_vec(),
             _ => Vec::new(),
         };
+        let mut items = match self.props.get(PropName::Model) {
+            Some(Prop::Items(items)) => items.to_vec(),
+            _ => Vec::new(),
+        };
+        items.extend(labels(&view).into_iter().map(|text| ListItem {
+            id: names.len() as u64,
+            text,
+            subtitle: None,
+            icon: None,
+        }));
         names.push(Rc::from(name));
         self.prop(PropName::Menus, Prop::Classes(Rc::from(names)))
+            .prop(PropName::Model, Prop::Items(Rc::from(items)))
     }
 }
 
@@ -120,6 +140,8 @@ pub struct PopoverMenuBarC {
     /// One embedded [`PopoverMenuC`] per menu, in the same order as `items`.
     pub menus: Vec<PopoverMenuC>,
     names: Vec<Rc<str>>,
+    /// What is in the menus, by the number of the menu.
+    model: Rc<[ListItem]>,
 }
 
 impl PopoverMenuBarC {
@@ -138,14 +160,21 @@ impl PopoverMenuBarC {
             item.detach();
         }
         self.menus.clear();
-        for name in &self.names {
+        for (number, name) in self.names.iter().enumerate() {
             let item = Node::new("item");
+            // An open menu is under its title.
             set_container(
                 &item,
                 Container::Box {
-                    direction: BoxDirection::Row,
+                    direction: BoxDirection::Column,
                 },
             );
+            // The titles stay in a line while a menu is open.
+            let layout = ChildLayout {
+                valign: Align::Start,
+                ..centred_child_layout()
+            };
+            set_child_layout(&item, layout);
             node.append_child(&item);
             // The menu title. Without an in-flow child an `item`'s only child
             // is the out-of-flow `popover` below, so it (and the whole
@@ -162,8 +191,13 @@ impl PopoverMenuBarC {
                 Kind::PopoverMenu.base_classes(),
             );
             item.append_child(&popover_node);
-            let mut menu =
-                <PopoverMenuC as Controller<Msg>>::build(&popover_node, &Props::default(), cx);
+            let mut props = Props::default();
+            let own = self.model.iter().filter(|i| i.id == number as u64);
+            let labels: Vec<_> = own.map(|item| Rc::clone(&item.text)).collect();
+            props.set(PropName::Menus, Prop::Classes(Rc::from(labels)));
+            // GTK's menus of a bar have none.
+            props.set(PropName::ShowArrow, Prop::Bool(false));
+            let mut menu = <PopoverMenuC as Controller<Msg>>::build(&popover_node, &props, cx);
             // The popover is a child of `item` in the retained tree (the
             // fixture lists it), but a *closed* one must take no layout space
             // or it, not the `label`, sizes the item — leaving the bar 200x0.
@@ -199,6 +233,7 @@ impl PopoverMenuBarC {
         }
         if let Some(prev) = self.open.take() {
             self.items[prev].set_state(PseudoStates::ACTIVE, false);
+            self.menus[prev].go_to(None);
             self.menus[prev].popover.close(cx);
         }
         self.open = Some(index);
@@ -217,8 +252,53 @@ impl PopoverMenuBarC {
     fn close<Msg: Clone + 'static>(&mut self, cx: &mut EventCx<'_, Msg>) {
         if let Some(prev) = self.open.take() {
             self.items[prev].set_state(PseudoStates::ACTIVE, false);
+            self.menus[prev].go_to(None);
             self.menus[prev].popover.close(cx);
         }
+    }
+
+    /// The pointer is at `point`: the item there is the one to use.
+    fn point_at<Msg>(&mut self, point: (f32, f32), cx: &EventCx<'_, Msg>) {
+        if let Some(menu) = self.open.map(|open| &mut self.menus[open])
+            && let item @ Some(_) = menu.item_at(cx.tree, cx.node, point)
+            && menu.cursor != item
+        {
+            menu.go_to(item);
+        }
+    }
+
+    /// Take the keyboard one item down or up in the open menu, from none to the
+    /// first.
+    fn step<Msg>(&mut self, down: bool, cx: &mut EventCx<'_, Msg>) {
+        let Some(menu) = self.open.map(|open| &mut self.menus[open]) else {
+            return;
+        };
+        cx.focus.note_moved_within();
+        let last = menu.items.len().checked_sub(1);
+        let next = |at: usize| if down { at + 1 } else { at.saturating_sub(1) };
+        let to = menu.cursor.map_or(0, next);
+        menu.go_to(last.map(|last| to.min(last)));
+    }
+
+    /// Close the open menu and tell of its `item`.
+    fn activate<Msg: Clone + 'static>(
+        &mut self,
+        item: usize,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Vec<Msg> {
+        let menus = &self.menus[..self.open.unwrap_or(0)];
+        let before: usize = menus.iter().map(|menu| menu.items.len()).sum();
+        self.close(cx);
+        cx.handled = true;
+        let msg = cx.handlers.fire_index(EventKind::Activate, before + item);
+        msg.into_iter().collect()
+    }
+}
+
+fn items_of(value: Option<&Prop>) -> Rc<[ListItem]> {
+    match value {
+        Some(Prop::Items(items)) => Rc::clone(items),
+        _ => Rc::from([]),
     }
 }
 
@@ -237,6 +317,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
             open: None,
             menus: Vec::new(),
             names,
+            model: items_of(props.get(PropName::Model)),
         };
         set_container(
             node,
@@ -249,10 +330,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
-        if let (PropName::Menus, Prop::Classes(list)) = (name, value) {
-            self.names = list.to_vec();
-            self.rebuild::<Msg>(node, cx);
+        match (name, value) {
+            (PropName::Menus, Prop::Classes(list)) => self.names = list.to_vec(),
+            (PropName::Model, _) => self.model = items_of(Some(value)),
+            _ => return,
         }
+        self.rebuild::<Msg>(node, cx);
     }
 
     /// The `item` nodes are this controller's own children, built from
@@ -270,10 +353,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
         match ev {
-            Event::PopupDone => {
+            Event::PopupDone | Event::FocusOut => {
                 self.close(cx);
                 Vec::new()
             }
@@ -281,29 +368,63 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
                 if let Some(index) = self.item_at(cx.tree, cx.node, *local) {
                     cx.handled = true;
                     self.open(index, cx.tree, cx.node, cx);
+                    self.point_at(*local, cx);
                 }
                 Vec::new()
             }
             Event::PointerMotion { local } => {
-                if self.open.is_some()
+                if let Some(open) = self.open
                     && let Some(index) = self.item_at(cx.tree, cx.node, *local)
-                    && self.open != Some(index)
                 {
-                    cx.handled = true;
-                    self.open(index, cx.tree, cx.node, cx);
+                    if open != index {
+                        cx.handled = true;
+                        self.open(index, cx.tree, cx.node, cx);
+                    }
+                    self.point_at(*local, cx);
                 }
                 Vec::new()
             }
+            Event::PointerUp { button, local, .. } if *button == BTN_LEFT => {
+                // Not one that a menu which has just opened put there.
+                let menu = self.open.map(|open| &self.menus[open]);
+                let item = menu.and_then(|menu| {
+                    let item = menu.item_at(cx.tree, cx.node, *local);
+                    item.filter(|_| item == menu.cursor)
+                });
+                item.map_or_else(Vec::new, |item| self.activate(item, cx))
+            }
             Event::Key(key) if key.pressed => {
                 let count = self.items.len();
+                if let Some(open) = self.open
+                    && let Some(item) = self.menus[open].mnemonic_item(key)
+                {
+                    return self.activate(item, cx);
+                }
                 match u32::from(key.keysym) {
+                    keysyms::KEY_Down
+                    | keysyms::KEY_Return
+                    | keysyms::KEY_KP_Enter
+                    | keysyms::KEY_space
+                        if self.open.is_none() && count > 0 =>
+                    {
+                        cx.handled = true;
+                        self.open(0, cx.tree, cx.node, cx);
+                        self.step(true, cx);
+                    }
+                    sym @ (keysyms::KEY_Down | keysyms::KEY_Up) if self.open.is_some() => {
+                        cx.handled = true;
+                        self.step(sym == keysyms::KEY_Down, cx);
+                    }
                     keysyms::KEY_Right
                         if let Some(open) = self.open
                             && count > 0 =>
                     {
                         let next = (open + 1) % count;
                         cx.handled = true;
-                        self.open(next, cx.tree, cx.node, cx);
+                        if next != open {
+                            self.open(next, cx.tree, cx.node, cx);
+                            self.step(true, cx);
+                        }
                     }
                     keysyms::KEY_Left
                         if let Some(open) = self.open
@@ -311,17 +432,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
                     {
                         let prev = (open + count - 1) % count;
                         cx.handled = true;
-                        self.open(prev, cx.tree, cx.node, cx);
+                        if prev != open {
+                            self.open(prev, cx.tree, cx.node, cx);
+                            self.step(true, cx);
+                        }
                     }
                     keysyms::KEY_Escape if self.open.is_some() => {
                         cx.handled = true;
                         self.close(cx);
                     }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
-                        if let Some(index) = self.open {
-                            cx.handled = true;
-                            let msg = cx.handlers.fire_index(EventKind::Activate, index);
-                            return msg.into_iter().collect();
+                        cx.handled = true;
+                        if let Some(item) = self.open.and_then(|open| self.menus[open].cursor) {
+                            return self.activate(item, cx);
                         }
                     }
                     _ => {}
@@ -330,6 +453,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        // An open menu has its own, on the item.
+        self.open.is_none().then_some(alloc.border_box)
     }
 }
 

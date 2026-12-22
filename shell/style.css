@@ -65,108 +65,219 @@
 }
 
 /* contrast: unverified — rest gates assert layout only */
-/* B1 Task 5: the launcher menu. A floating `Layer::Top` surface with no
-   exclusive zone (`launcher_view::spec`), so unlike `#bar` it needs no
-   width floor and no zero-padding discipline: its 640x600 committed size
-   (`LAUNCHER_SIZE`) is all its own. Colours follow the bar's own dark
-   chrome; the per-theme Adwaita stack underneath still owns every widget's
-   own paint (buttons, entries, `.suggested-action`'s accent). */
-#launcher {
-    background-color: rgba(20, 20, 24, 0.96);
-    color: #e6e6e6;
-    padding: 8px;
+/* The launcher (Start menu, spec 2026-12-21 §3, mockup Option A). A floating
+   `Layer::Top` surface with no exclusive zone (`launcher_view::spec`): the
+   `#launcher` panel is `LAUNCHER_SIZE`, and `#launcher_surface` pads it by
+   `SHADOW_INSET` on the right and on the side away from the bar, which is
+   the box-shadow's room. Only the panel takes input
+   (`launcher_view::input_region`).
+
+   Every launcher control is styled here, flat: no Adwaita bevel or
+   gradient, a transparent background, `#26262e` on hover and the accent
+   outline for focus and the keyboard selection. Spacing comes from box
+   `spacing` and padding, never from margins on box children. */
+window.launcher-surface {
+    background-color: transparent;
+    background-image: none;
 }
 
+#launcher_surface {
+    padding: 24px 24px 0 0;
+    background-color: transparent;
+}
+
+#launcher_surface.bar-top {
+    padding: 0 24px 24px 0;
+}
+
+#launcher {
+    background-color: #18181d;
+    color: #e6e6ea;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.55);
+    padding: 0;
+}
+
+#launcher_column {
+    padding: 20px 20px 16px 20px;
+}
+
+#launcher button,
+#launcher_menu button {
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    box-shadow: none;
+    color: #e6e6ea;
+    outline: none;
+}
+
+#launcher button:hover,
+#launcher_menu button:hover {
+    background-color: #26262e;
+}
+
+#launcher button:focus-visible,
+#launcher_menu button:focus-visible {
+    outline: 2px solid #6b9bd8;
+    outline-offset: -2px;
+}
+
+/* The rail: 48 px of icon buttons at its foot (`launcher_view::left_rail`). */
+#launcher_rail {
+    background-color: #121216;
+    padding: 0 0 4px 0;
+}
+
+#launcher_rail button.rail {
+    min-height: 44px;
+    padding: 0;
+    border-radius: 0;
+    color: #c9c9d1;
+}
+
+/* The avatar: the user's initial on a 26 px disc. */
+#launcher_rail .user-initial {
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 50%;
+    background-color: #3a5a8a;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0;
+}
+
+/* The search field: 38 px, the glyph leading, an accent underline while the
+   box has the focus (`.focused`, from the model's `search_focused`). */
 #launcher_top {
-    margin-bottom: 8px;
+    min-height: 36px;
+    padding: 0 12px;
+    background-color: #24242c;
+    border: 1px solid #3a3a46;
+    border-bottom: 2px solid #3a3a46;
+    border-radius: 4px;
+    color: #8e8e98;
+}
+
+#launcher_top.focused {
+    border-bottom-color: #6b9bd8;
+}
+
+#launcher_top entry {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: #e6e6ea;
+    font-size: 14px;
+    min-height: 0;
+    padding: 0;
+}
+
+#launcher_content_title {
+    font-size: 14px;
+    font-weight: 600;
+    color: #e6e6ea;
 }
 
 #launcher_pinned_header,
 #launcher_allapps_header {
-    margin-bottom: 6px;
+    padding: 0 0 6px 0;
 }
 
-#launcher_section_Recently\ added,
-#launcher_section_Most\ used {
-    color: #9a9aa2;
-    margin-top: 6px;
-}
-
-#launcher_user {
-    margin-left: 8px;
-    padding: 4px 8px;
-    color: #b8b8be;
-}
-
-/* Spec §1: the user chip's initial is a fixed-size circular badge, not a
-   bare label. `min-width`/`min-height` keep it square (so the 50% radius is
-   a circle) around the single glyph. */
-#launcher_user .user-initial {
-    min-width: 24px;
+/* `All apps ›` and `‹ Back`: small flat buttons with a hairline. */
+#launcher button#launcher_all_toggle,
+#launcher button#launcher_back {
     min-height: 24px;
-    border-radius: 50%;
-    background-color: #3a3a44;
-    color: #e6e6e6;
-    padding: 0;
+    padding: 0 10px;
+    background-color: #26262e;
+    border-color: rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+    color: #d0d0d8;
+    font-size: 12px;
 }
 
-#launcher_rail {
-    padding-right: 8px;
-    margin-right: 8px;
+#launcher button#launcher_all_toggle:hover,
+#launcher button#launcher_back:hover {
+    background-color: #30303a;
 }
 
-/* The rail's entries (Files / Settings): the `.rail` class `rail_action`
-   sets, kept tight so the icon column reads as a column. */
-#launcher_rail .rail {
-    padding: 4px 6px;
+/* Section and A–Z letter headers: small secondary text. */
+#launcher .section-title {
+    color: #a0a0aa;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 0 4px 0;
 }
 
-#launcher_power {
-    margin-top: 8px;
-}
-
-#launcher_power button {
-    padding: 2px 10px;
-    margin: 0 2px;
-}
-
-/* B1 Task 5: row/tile buttons carry their content as view children
-   (`button_from` + `entry_icon`), not `Label`/`Icon` props, so `ButtonC`
-   adds neither `.text-button` nor `.image-button`. The Adwaita content
-   rules that a plain labelled button gets — `button.text-button`'s 16px
-   inset and `button.text-button.image-button label`'s 8px icon/label gap —
-   therefore stop matching. This scoped rule restores both; the class is set
-   by `launcher_view::row_button`, so removing it silently drops the row
-   back to `button { padding: 4px 9px }` and abuts the icon to the name. */
+/* List rows (Most used, Recently added, All apps, results): 40 px with a
+   24 px icon. The row's content is a view child (`entry_button`), so
+   `ButtonC` sets no `.text-button`; `.launcher-entry` is the hook. */
 #launcher button.launcher-entry {
-    padding-left: 16px;
-    padding-right: 16px;
+    min-height: 38px;
+    padding: 0 10px;
 }
 
-#launcher button.launcher-entry label:last-child {
-    padding: 0 8px;
+#launcher .secondary {
+    color: #a0a0aa;
+    font-size: 12px;
 }
 
-/* The keyboard selection: the same `active` vocabulary `#workspaces
-   button.active` uses for the same "this is the one" meaning. Tiles are
-   plain buttons too (carrying DnD), so this rule covers them and the tiles
-   pane needs no bespoke class. */
+/* Tiles: 96 px, `#24242c`, the icon top-left and the name bottom-left. */
+#launcher button.launcher-tile {
+    background-color: #24242c;
+    border-color: rgba(255, 255, 255, 0.04);
+    padding: 12px;
+    font-size: 12px;
+}
+
+#launcher button.launcher-tile:hover {
+    background-color: #2e2e38;
+    border-color: rgba(255, 255, 255, 0.12);
+}
+
+/* The top hit and the keyboard selection: the accent outline, not a fill,
+   so the selection reads on a tile and a row alike. */
+#launcher button.suggested-action {
+    background-color: rgba(107, 155, 216, 0.14);
+    color: #e6e6ea;
+}
+
 #launcher button.active {
-    font-weight: bold;
-    background-color: #3a5a8a;
-    background-image: none;
+    outline: 2px solid #6b9bd8;
+    outline-offset: -2px;
 }
 
-/* B1 Task 6: the right-click context menu, a popup surface
-   (`launcher_view::context_menu_view`). It paints its own dark column over
-   whatever it covers, matching the launcher chrome above. */
+#launcher_status {
+    color: #f0b8b8;
+    font-size: 12px;
+}
+
+/* The context menu and the power flyout: a popup surface
+   (`launcher_view::menu_body`) painting its own column. */
 #launcher_menu {
-    background-color: rgba(28, 28, 34, 0.98);
-    color: #e6e6e6;
+    background-color: #24242c;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #e6e6ea;
     padding: 4px;
 }
 
 #launcher_menu button {
-    padding: 4px 12px;
-    margin: 1px 0;
+    min-height: 34px;
+    padding: 0 14px;
+    border-radius: 3px;
+    font-size: 13px;
+}
+
+#launcher_menu button:hover {
+    background-color: #30303a;
+}
+
+/* Log out, once pressed: the next press does it. */
+#launcher_menu button.confirm {
+    background-color: #7a2e35;
+    color: #ffffff;
 }

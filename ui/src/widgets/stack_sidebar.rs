@@ -35,20 +35,21 @@
 
 use std::rc::Rc;
 
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::list_box::ListBoxC;
 use crate::widgets::stack_switcher::needs_attention_bit;
-use crate::widgets::{Universal, local_rect, prop_i64, shift_event};
+use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, prop_i64, shift_event};
 
 /// A fresh sidebar `row`. Navigation-sidebar rows are activatable; the rows
 /// present at [`StackSidebarC::build`] pick that class up from
 /// [`ListBoxC::build`], so a row a later reconcile adds must carry it too or
 /// an added page would render differently from a page that was there at
 /// build.
-fn new_row() -> Node {
+fn new_row(title: &str) -> Node {
     let row = Node::new("row");
     row.add_class("activatable");
+    crate::widgets::set_text(&row, title);
     row
 }
 
@@ -61,8 +62,8 @@ fn build_rows(list_node: &Node, titles: &[Rc<str>], needs_attention: i64) {
         old.detach();
     }
     let total = titles.len();
-    for i in 0..total {
-        let row = new_row();
+    for (i, title) in titles.iter().enumerate() {
+        let row = new_row(title);
         if needs_attention_bit(needs_attention, i, total) {
             row.add_class("needs-attention");
         }
@@ -95,6 +96,7 @@ impl StackSidebarC {
     fn apply_selected(&mut self) {
         self.list.selection.select(self.selected);
         self.list.apply_selection();
+        self.list.cursor = Some(self.selected);
     }
 
     /// Reconcile the `list`'s rows against `new_titles` IN PLACE. Every title
@@ -115,6 +117,9 @@ impl StackSidebarC {
     /// is read as the *old* order and overwritten here.
     fn reconcile_pages(&mut self, new_titles: Vec<Rc<str>>) {
         let old_rows = self.list_node.children();
+        // The first pages there are have the one selected that would be if the
+        // sidebar had been built with them.
+        let first = self.titles.is_empty().then_some(self.selected);
         // `self.selected` doubles `0` as both a real index and its "nothing
         // selected" value, so only trust it while the selection is non-empty;
         // otherwise a later reconcile would read `old_rows.get(0)` back and
@@ -139,7 +144,7 @@ impl StackSidebarC {
                     used[i] = true;
                     new_rows.push(pool[i].1.clone());
                 }
-                None => new_rows.push(new_row()),
+                None => new_rows.push(new_row(title)),
             }
         }
         // Detach the rows of pages that went away.
@@ -177,8 +182,14 @@ impl StackSidebarC {
                 self.list.selection.clear();
             }
         }
+        if let Some(selected) = first {
+            self.selected = selected;
+            self.list.selection.select(selected);
+        }
         self.list.selection.retain_below(self.list.rows.len());
         self.list.apply_selection();
+        // The arrows go on from the selected page, wherever it is now.
+        self.list.cursor = self.list.selection.first();
     }
 }
 
@@ -196,7 +207,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSidebarC {
         let titles = Self::titles_from(props);
         let needs_attention = props.int(PropName::NeedsAttention, 0);
         build_rows(&list_node, &titles, needs_attention);
-        let list = <ListBoxC as Controller<Msg>>::build(&list_node, &Props::default(), cx);
+        let mut list = <ListBoxC as Controller<Msg>>::build(&list_node, &Props::default(), cx);
+        if titles.is_empty() {
+            // The placeholder an empty `ListBoxC` makes is no page.
+            for row in list.rows.drain(..) {
+                row.detach();
+            }
+        }
         let selected = usize::try_from(props.int(PropName::Selected, 0).max(0)).unwrap_or(0);
 
         let mut me = Self {
@@ -253,13 +270,25 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSidebarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         let Some(rect) = local_rect(cx.tree, &self.node, &self.list_node) else {
             return Vec::new();
         };
+        focus_on_press(ev, cx);
         let shifted = shift_event(ev, rect);
         let out = <ListBoxC as Controller<Msg>>::on_event(&mut self.list, &shifted, cx);
         if let Some(index) = self.list.selection.first() {
             self.selected = index;
+        }
+        if cx.handled && matches!(ev, Event::Key(_)) {
+            cx.focus.note_moved_within();
+        }
+        // The theme has the ring on the row.
+        let focused = self.node.states().contains(PseudoStates::FOCUS);
+        for (index, row) in self.list.rows.iter().enumerate() {
+            row.set_state(PseudoStates::FOCUS, focused && index == self.selected);
         }
         out
     }
@@ -493,5 +522,30 @@ mod tests {
             3,
             "all three page rows survived the reconcile"
         );
+    }
+
+    /// Mutation check: leave the cursor where it was in `reconcile_pages`.
+    #[test]
+    fn the_arrows_go_on_from_the_selected_page_wherever_it_is() {
+        let build = || {
+            let mut props = Props::default();
+            props.set(PropName::Pages, pages(&["a", "b", "c", "d"]));
+            props.set(PropName::Selected, Prop::Int(1));
+            build_widget::<()>(Kind::StackSidebar, &props)
+        };
+        let after = |titles: &[&str]| {
+            let mut built = build();
+            let mut hx = Headless::new();
+            let mut cx = hx.cx();
+            let pages = pages(titles);
+            built
+                .controller
+                .set_prop(&built.node, PropName::Pages, &pages, &mut cx);
+            let any: &dyn std::any::Any = built.controller.as_ref();
+            let sidebar = any.downcast_ref::<super::StackSidebarC>();
+            sidebar.expect("a sidebar").list.cursor
+        };
+        assert_eq!(after(&["c", "a", "d", "b"]), Some(3), "it moved");
+        assert_eq!(after(&["a", "c", "d"]), None, "it is gone");
     }
 }

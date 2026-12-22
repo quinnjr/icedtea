@@ -20,8 +20,10 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState, UndoStack};
-use crate::widgets::{PointerState, content_rect_local, local_rect, shift_event};
-use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
+use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::popup::PopupKey;
 
@@ -124,6 +126,9 @@ pub struct EntryC {
     pub edit: TextEditState,
     /// `[left, right]` `image` subnodes.
     pub icons: [Option<Node>; 2],
+    /// What they show. It is drawn here, in the entry's own content box, as
+    /// the text is.
+    shown: [Option<IconRef>; 2],
     /// The `progress` subnode, when a fraction is set.
     pub progress: Option<Node>,
     /// The context menu's popup, while open.
@@ -135,7 +140,40 @@ pub struct EntryC {
     dnd: DndState,
 }
 
+/// The side of an icon, and the theme's margin between it and the text.
+const ICON_PX: f32 = 16.0;
+const ICON_GAP: f32 = 6.0;
+
 impl EntryC {
+    /// The space the icon on `side` takes from the text.
+    fn icon_space(&self, side: usize) -> f32 {
+        if self.shown[side].is_some() {
+            ICON_PX + ICON_GAP
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the line of text is in the content box.
+    fn text_rect(&self, content: Rect) -> Rect {
+        let [left, right] = [0, 1].map(|side| self.icon_space(side));
+        let width = (content.width - left - right).max(0.0);
+        let beside = Rect::new(content.x + left, content.y, width, content.height);
+        self.edit.line_rect(beside)
+    }
+
+    /// Where the icon on `side` is in the content box, if there is one.
+    fn icon_rect(&self, side: usize, content: Rect) -> Option<Rect> {
+        self.shown[side].as_ref()?;
+        let x = if side == 0 {
+            content.x
+        } else {
+            content.right() - ICON_PX
+        };
+        let y = content.y + (content.height - ICON_PX) / 2.0;
+        Some(Rect::new(x, y, ICON_PX, ICON_PX))
+    }
+
     fn apply(&self, _node: &Node) {
         if self.editable {
             self.edit.text_node.remove_class("read-only");
@@ -164,6 +202,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // Tab stop.
         node.add_class(FOCUSABLE_CLASS);
         let mut edit = TextEditState::build(node, props.str(PropName::Text).unwrap_or(""), cx);
+        edit.placeholder = props.str(PropName::Placeholder).unwrap_or("").to_owned();
         edit.visibility = props.bool(PropName::Visibility, true);
         edit.max_length = match props.int(PropName::MaxLength, 0) {
             0 => None,
@@ -195,6 +234,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         let this = EntryC {
             edit,
             icons: [left, right],
+            shown: [None, None],
             progress,
             menu: None,
             editable: props.bool(PropName::Editable, true),
@@ -211,7 +251,29 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         }
         match (name, value) {
             (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
+            (PropName::Placeholder, Prop::Str(text)) => {
+                self.edit.placeholder = text.to_string();
+            }
             (PropName::Editable, Prop::Bool(on)) => self.editable = *on,
+            (PropName::EnableUndo, _) => {
+                self.edit
+                    .undo
+                    .set_enabled(!matches!(value, Prop::Bool(false)));
+            }
+            (PropName::Fraction, _) => {
+                let wanted = !matches!(value, Prop::None);
+                let end = node.child_count();
+                crate::widgets::keep_node(&mut self.progress, wanted, node, end, || {
+                    Node::new("progress")
+                });
+            }
+            (PropName::Icon | PropName::Paintable, _) => {
+                self.shown[usize::from(name == PropName::Paintable)] = match value {
+                    Prop::Icon(icon) => Some(icon.clone()),
+                    _ => None,
+                };
+                self.edit.inset = self.icon_space(0);
+            }
             (PropName::Visibility, Prop::Bool(on)) => {
                 self.edit.visibility = *on;
                 self.edit.reshape(cx);
@@ -229,38 +291,31 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
-        // An icon press reports its index and consumes the event.
-        for (index, icon) in self.icons.iter().enumerate() {
-            let Some(icon) = icon.as_ref() else {
-                continue;
-            };
-            let Some(rect) = local_rect(cx.tree, cx.node, icon) else {
-                continue;
-            };
-            let shifted = shift_event(ev, rect);
-            let mut probe = PointerState::default();
-            if probe.observe(
-                icon,
-                &shifted,
-                Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
-            ) {
-                cx.handled = true;
-                return cx
-                    .handlers
-                    .fire_index(EventKind::Selected, index)
-                    .map_or_else(Vec::new, |m| vec![m]);
-            }
+        // An icon press reports its index and consumes the event. One that
+        // nobody listens to is a press on the entry.
+        if let Some(local) = left_press(ev)
+            && let Some(content) = content_rect_local(cx.tree, cx.node)
+            && let Some(index) = (0..2).find(|&side| {
+                self.icon_rect(side, content).is_some_and(|r| {
+                    (r.x..r.right()).contains(&local.0) && (r.y..r.bottom()).contains(&local.1)
+                })
+            })
+            && let Some(msg) = cx.handlers.fire_index(EventKind::Selected, index)
+        {
+            cx.handled = true;
+            return vec![msg];
         }
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, matching the same gap `TextView` had (see that
-            // controller's own note) — without this an `Entry` could never
-            // receive keyboard focus by any means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, matching the same gap `TextView` had (see that
+        // controller's own note) — without this an `Entry` could never
+        // receive keyboard focus by any means.
+        focus_on_press(ev, cx);
         // The caret follows the click.
         //
         // This hit-tested `local_rect(cx.tree, cx.node, &self.edit.text_node)`,
@@ -284,14 +339,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // shorter buffer, or inside one of its codepoints, which
         // `TextEditState::insert`'s own `String::replace_range` then panics
         // on.
-        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
+        if let Some(content) = content_rect_local(cx.tree, cx.node) {
+            let rect = self.text_rect(content);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 self.edit.cursor = self.edit.buffer_offset_at(local);
                 self.edit.anchor = None;
                 cx.handled = true;
@@ -313,18 +369,23 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // engine.
         if key.pressed
             && key.effective_mods().contains(Mods::CTRL)
-            && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_v
+            && key.shortcut_letter() == (xkbcommon::xkb::keysyms::KEY_v, false)
         {
             cx.handled = true;
             return Vec::new();
         }
-        if !self.editable
-            && !matches!(
-                u32::from(key.keysym),
-                xkbcommon::xkb::keysyms::KEY_Left | xkbcommon::xkb::keysyms::KEY_Right
-            )
-        {
-            return Vec::new();
+        if !self.editable {
+            use xkbcommon::xkb::keysyms;
+            let sym = u32::from(key.keysym);
+            // Neither changes the text.
+            let moves = matches!(sym, keysyms::KEY_Left | keysyms::KEY_Right);
+            let ends = matches!(
+                sym,
+                keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter
+            );
+            if !moves && !ends {
+                return Vec::new();
+            }
         }
         match self.edit.key(key, cx) {
             EditOutcome::Ignored => Vec::new(),
@@ -342,10 +403,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                     .map_or_else(Vec::new, |m| vec![m])
             }
             EditOutcome::Activated => {
-                cx.handled = true;
-                cx.handlers
-                    .fire_unit(EventKind::Activate)
-                    .map_or_else(Vec::new, |m| vec![m])
+                // With no use for it here it is for the default button.
+                let msg = cx.handlers.fire_unit(EventKind::Activate);
+                cx.handled = msg.is_some();
+                msg.into_iter().collect()
             }
         }
     }
@@ -357,7 +418,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
     ) -> Option<(f32, f32)> {
         self.edit.reshape(cx);
         let (w, h) = self.edit.layout.size();
-        Some((w.max(CARET_WIDTH_PX), h))
+        let icons = self.icon_space(0) + self.icon_space(1);
+        let h = if icons > 0.0 { h.max(ICON_PX) } else { h };
+        Some((w.max(CARET_WIDTH_PX) + icons, h))
     }
 
     fn measure_styled(
@@ -377,7 +440,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        for (side, icon) in self.shown.iter().enumerate() {
+            if let (Some(icon), Some(rect)) = (icon, self.icon_rect(side, alloc.content_box)) {
+                crate::paint::icon::paint_icon(canvas, icon, rect, style, cx);
+            }
+        }
+        let content = self.text_rect(alloc.content_box);
         for rect in self.edit.layout.selection_rects(self.edit.selection()) {
             let placed = Rect::new(
                 content.x + rect.x,
@@ -385,7 +453,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.edit.layout.draw(
             canvas,
@@ -393,6 +464,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             style.color(),
         );
         // An in-flight composition paints at the caret, ahead of it.
+        self.edit.paint_placeholder(canvas, &content, style, cx);
         self.edit.paint_preedit(canvas, &content, style, cx);
         // The caret.
         let caret = self.edit.layout.caret_rect(self.edit.cursor);
@@ -489,6 +561,47 @@ mod tests {
             c.on_event(&end, &mut cx);
             assert_eq!(preedit(c.as_ref()), None, "after {end:?}");
         }
+    }
+
+    /// Mutation check: do not look at `Shift`.
+    #[test]
+    fn ctrl_shift_v_is_left_to_the_application() {
+        use crate::window::keyboard::Mods;
+        for (mods, handled) in [(Mods::CTRL, true), (Mods::CTRL | Mods::SHIFT, false)] {
+            let (mut hx, built) = entry_hi();
+            let mut c = built.controller;
+            let mut cx = hx.event_cx::<String>(&built.node);
+            let mut key = Headless::key(if handled { "v" } else { "V" });
+            key.mods = mods;
+            key.consumed = Mods::SHIFT;
+            assert!(c.on_event(&Event::Key(key), &mut cx).is_empty());
+            assert_eq!(cx.handled, handled, "{mods:?}");
+        }
+    }
+
+    /// Mutation check: leave the inset out of `ime_sync_cmd`.
+    #[test]
+    fn the_input_method_is_told_where_the_text_is_beside_an_icon() {
+        let caret = |icon: bool| {
+            let mut props = Props::default();
+            props.set(PropName::Text, Prop::Str("hi".into()));
+            if icon {
+                let name = Rc::from("edit-find-symbolic");
+                props.set(PropName::Icon, Prop::Icon(super::IconRef::Theme { name }));
+            }
+            let built = build_widget::<String>(Kind::Entry, &props);
+            let mut controller = built.controller;
+            let mut hx = Headless::new();
+            hx.place_row(&built.node, 40.0);
+            let mut cx = hx.event_cx::<String>(&built.node);
+            controller.on_event(&Event::TextInputEnter, &mut cx);
+            let sent = cx.cmds.iter().find_map(|cmd| match cmd {
+                Cmd::ImeSync(snapshot) => Some(snapshot.cursor_rect.0),
+                _ => None,
+            });
+            sent.expect("a snapshot")
+        };
+        assert_eq!(caret(true) - caret(false), 22);
     }
 
     #[test]

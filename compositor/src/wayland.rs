@@ -487,13 +487,17 @@ impl SsdFactory for AnyWindowBackend {
 ///
 /// One struct rather than three maps because they share a lifetime exactly:
 /// they are created together the first time a window needs decorations and
-/// destroyed together when it stops (`sync_ssd`) or dies (`remove_ssd`).
+/// destroyed together when it stops (`sync_ssd`) or dies (`remove_ssd`). An
+/// X11 window's live in the toplevel band, beside the windows, and are only
+/// disabled when it stops: their place in the stacking order is the window's.
 /// The two `Option`s inside are the pieces that can legitimately be absent
 /// while the band itself exists: a title that rasterized to nothing (an
 /// empty title, or no font on the machine with the glyphs for it), and a
 /// button rect wlroots refused to create. Neither is a reason to drop the
 /// band -- a decoration degrades, it never fails the window.
 struct SsdVisual {
+    /// Whether its nodes are enabled. They always are but for an X11 window's.
+    shown: bool,
     /// The title-bar band, the full width of the frame.
     band: wlr::RectId,
     /// The rasterized title, sitting over the band's left-hand span.
@@ -516,15 +520,9 @@ struct SsdVisual {
     /// reasons `title` can be `None`: the glyph rasterized to nothing, or
     /// wlroots refused the buffer node.
     button_glyphs: [Option<wlr::BufferId>; 3],
-    /// Which `(width, height, fg)` each `button_glyphs` slot currently holds
-    /// pixels for -- the glyph analogue of `title_generation`. A button
-    /// rect's size never changes without a full frame geometry change (it is
-    /// always `BUTTON_WIDTH x TITLE_BAR_HEIGHT`), and a glyph's `fg` only
-    /// changes with the palette, so this key changes far less often than
-    /// `sync_ssd` runs -- comparing it, like the title generation, turns a
-    /// drag's per-motion re-sync back into a cheap position-only update
-    /// instead of a re-upload of byte-identical pixels every frame.
-    button_glyph_keys: [Option<(i32, i32, [u8; 4])>; 3],
+    /// The generation of the pixels each `button_glyphs` slot holds: the
+    /// glyph analogue of `title_generation`.
+    button_glyph_generations: [Option<u64>; 3],
 }
 
 /// A rasterized title, borrowed from the caller's own memo.
@@ -540,16 +538,12 @@ pub struct TitleRaster<'a> {
     pub pixels: &'a [u8],
 }
 
-/// A rasterized button glyph, borrowed from the caller's own memo -- the
-/// glyph analogue of [`TitleRaster`]. `width`/`height`/`fg` double as the
-/// cache key `sync_ssd` compares against `SsdVisual::button_glyph_keys`;
-/// there is no separate generation counter because, unlike a title, a
-/// glyph's pixels are a pure function of that triple, so the triple itself
-/// is all the "has this changed" check needs.
+/// A rasterized button symbol, borrowed from the caller's own memo -- the
+/// glyph analogue of [`TitleRaster`], `generation` included.
 pub struct GlyphRaster<'a> {
     pub width: i32,
     pub height: i32,
-    pub fg: [u8; 4],
+    pub generation: u64,
     pub pixels: &'a [u8],
 }
 
@@ -570,7 +564,7 @@ pub enum ButtonState {
 /// uniformly, which keeps the result premultiplied (still `rgb <= a`) without
 /// needing to unpremultiply first -- scaling all four channels by the same
 /// factor preserves that invariant exactly.
-fn shift_button_color(base: [f32; 4], state: ButtonState) -> [f32; 4] {
+pub(crate) fn shift_button_color(base: [f32; 4], state: ButtonState) -> [f32; 4] {
     let factor: f32 = match state {
         ButtonState::Hover => 1.35,
         ButtonState::Pressed => 0.6,
@@ -1123,9 +1117,8 @@ impl Wayland {
     /// `button_glyph_px`, same order as `button_colors`: each slot's
     /// rasterized icon (or `None`, degrading that one button to a bare
     /// color chip -- the same per-node degrade rule `title_px` follows).
-    /// Uploaded only when the `(width, height, fg)` it carries differs from
-    /// what that button's node already holds
-    /// (`SsdVisual::button_glyph_keys`).
+    /// Uploaded only when its `generation` differs from what that button's
+    /// node already holds.
     ///
     /// `active_button` names the one button, if any, currently hovered or
     /// pressed (`decoration`'s own hit-test order: 0 minimize, 1 maximize, 2
@@ -1134,7 +1127,7 @@ impl Wayland {
     /// itself untouched, since color is a rect property and the glyph
     /// buffer just rides on top of it.
     ///
-    /// Removes (rather than merely hides) every node when `ssd` is `false`
+    /// Removes (rather than merely hides) an xdg window's nodes when `ssd` is `false`
     /// or the window isn't currently visible: a hidden decoration is cheaper
     /// to recreate than to keep, and unlike the old root-rect scheme there is
     /// no stacking-order reason to keep it around invisible.
@@ -1159,8 +1152,17 @@ impl Wayland {
         active_button: Option<(usize, ButtonState)>,
     ) {
         if !ssd || !visible {
-            self.remove_ssd(id);
-            return;
+            // An X11 window's nodes have a place among the windows, which new
+            // ones would not get back. It is given them now if it has none,
+            // while it is on top.
+            if !matches!(self.backend(id), Some(AnyWindowBackend::X11(_))) {
+                self.remove_ssd(id);
+                return;
+            }
+            if self.ssd.contains_key(&id) {
+                self.show_ssd(id, false);
+                return;
+            }
         }
         let Some(runtime) = self.runtime.clone() else {
             return;
@@ -1207,17 +1209,25 @@ impl Wayland {
             self.ssd.insert(
                 id,
                 SsdVisual {
+                    shown: true,
                     band,
                     title: None,
                     title_generation: None,
                     buttons: [None; 3],
                     button_glyphs: [None; 3],
-                    button_glyph_keys: [None; 3],
+                    button_glyph_generations: [None; 3],
                 },
             );
         }
         let Some(visual) = self.ssd.get_mut(&id) else {
             return;
+        };
+        // A node that is made later goes on top of its siblings, which for an
+        // X11 window are other windows too: it belongs right above `on`.
+        let place = |node: Option<wlr::NodeId>, on: wlr::RectId| {
+            if let (Some(node), Some(on)) = (node, runtime.rect_node(on)) {
+                runtime.place_node_above(node, on);
+            }
         };
 
         runtime.set_rect_size(visual.band, width, height);
@@ -1238,6 +1248,9 @@ impl Wayland {
             let slot = &mut visual.buttons[i];
             if slot.is_none() {
                 *slot = make_ssd_rect(r.width.max(1), r.height.max(1), color);
+                if let Some(rect) = *slot {
+                    place(runtime.rect_node(rect), visual.band);
+                }
             }
             let Some(rect) = *slot else { continue };
             runtime.set_rect_size(rect, r.width.max(1), r.height.max(1));
@@ -1246,9 +1259,8 @@ impl Wayland {
 
             match &button_glyph_px[i] {
                 Some(raster) => {
-                    let raster_key = (raster.width, raster.height, raster.fg);
                     if visual.button_glyphs[i].is_none()
-                        || visual.button_glyph_keys[i] != Some(raster_key)
+                        || visual.button_glyph_generations[i] != Some(raster.generation)
                     {
                         let updated = visual.button_glyphs[i].and_then(|buffer| {
                             runtime.update_buffer(
@@ -1264,12 +1276,12 @@ impl Wayland {
                             }
                             visual.button_glyphs[i] =
                                 make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                            if let Some(buffer) = visual.button_glyphs[i] {
+                                place(runtime.buffer_node(buffer), rect);
+                            }
                         }
-                        visual.button_glyph_keys[i] = if visual.button_glyphs[i].is_some() {
-                            Some(raster_key)
-                        } else {
-                            None
-                        };
+                        visual.button_glyph_generations[i] =
+                            visual.button_glyphs[i].map(|_| raster.generation);
                     }
                     if let Some(buffer) = visual.button_glyphs[i] {
                         runtime.set_buffer_position(buffer, r.x - ox, r.y - oy);
@@ -1279,7 +1291,7 @@ impl Wayland {
                     if let Some(buffer) = visual.button_glyphs[i].take() {
                         runtime.remove_buffer(buffer);
                     }
-                    visual.button_glyph_keys[i] = None;
+                    visual.button_glyph_generations[i] = None;
                 }
             }
         }
@@ -1305,6 +1317,9 @@ impl Wayland {
                             runtime.remove_buffer(stale);
                         }
                         visual.title = make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                        if let Some(buffer) = visual.title {
+                            place(runtime.buffer_node(buffer), visual.band);
+                        }
                     }
                     // Only claim the generation if a node actually holds it:
                     // a refused `add_buffer_in_toplevel` must be retried on
@@ -1321,6 +1336,32 @@ impl Wayland {
                 }
                 visual.title_generation = None;
             }
+        }
+        // Last, for the nodes just made too.
+        self.show_ssd(id, ssd && visible);
+    }
+
+    /// Enable or disable `id`'s SSD nodes, where they are.
+    fn show_ssd(&mut self, id: WindowId, shown: bool) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let Some(visual) = self.ssd.get_mut(&id).filter(|ssd| ssd.shown != shown) else {
+            return;
+        };
+        visual.shown = shown;
+        let rects = [Some(visual.band)].into_iter().chain(visual.buttons);
+        let buffers = [visual.title].into_iter().chain(visual.button_glyphs);
+        let nodes = rects
+            .flatten()
+            .filter_map(|rect| runtime.rect_node(rect))
+            .chain(
+                buffers
+                    .flatten()
+                    .filter_map(|buffer| runtime.buffer_node(buffer)),
+            );
+        for node in nodes {
+            runtime.set_node_enabled(node, shown);
         }
     }
 
@@ -1351,11 +1392,11 @@ impl Wayland {
         }
     }
 
-    /// How many SSD title bars are currently tracked -- one per decorated
+    /// How many SSD title bars are currently shown -- one per decorated
     /// window, whatever it is made of. Introspection for tests; nothing in a
     /// real boot needs to count these itself.
     pub fn ssd_rect_count(&self) -> usize {
-        self.ssd.len()
+        self.ssd.values().filter(|ssd| ssd.shown).count()
     }
 }
 

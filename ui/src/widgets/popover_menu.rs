@@ -58,15 +58,16 @@
 
 use std::rc::Rc;
 
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
-use crate::layout::LayoutTree;
+use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::cmd::Cmd;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::local_rect;
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
+use crate::widgets::{focus_on_press, local_rect, set_container};
+use crate::window::keyboard::{KeyEvent, Mods};
 use crate::window::popup::PopupKey;
 
 /// A `GtkPopoverMenu` over `items` (each a [`popover_menu_item`]).
@@ -168,6 +169,16 @@ pub struct PopoverMenuC {
     hint: DisplayHint,
 }
 
+/// `label` as it is shown: the `_` before a mnemonic is not, and `__` is one.
+fn without_mnemonic(label: &str) -> String {
+    let mut shown = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        shown.extend(if c == '_' { chars.next() } else { Some(c) });
+    }
+    shown
+}
+
 impl PopoverMenuC {
     /// The item a mnemonic character selects: the first item whose label
     /// carries `_<ch>`, ASCII-case-insensitively.
@@ -179,10 +190,12 @@ impl PopoverMenuC {
     pub fn mnemonic_target(&self, ch: char) -> Option<usize> {
         let want = ch.to_ascii_lowercase();
         self.labels.iter().position(|label| {
-            let mut chars = label.chars().peekable();
+            let mut chars = label.chars();
             while let Some(c) = chars.next() {
+                // `__` is a `_` that is shown.
                 if c == '_'
-                    && let Some(next) = chars.peek()
+                    && let Some(next) = chars.next()
+                    && next != '_'
                     && next.to_ascii_lowercase() == want
                 {
                     return true;
@@ -190,6 +203,17 @@ impl PopoverMenuC {
             }
             false
         })
+    }
+
+    /// The item that `key` is the mnemonic of. With Ctrl, Alt or Super held it
+    /// is a shortcut, and none of the menu's.
+    pub(crate) fn mnemonic_item(&self, key: &KeyEvent) -> Option<usize> {
+        let held = key.effective_mods();
+        if held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) {
+            return None;
+        }
+        let typed = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym));
+        self.mnemonic_target(typed.filter(|c| !c.is_control())?)
     }
 
     /// Test hook: [`PopoverMenuC::mnemonic_target`] through a `&dyn
@@ -225,6 +249,7 @@ impl PopoverMenuC {
         }
         self.items.clear();
         if self.labels.is_empty() {
+            self.cursor = None;
             return;
         }
         let orientation = if self.hint == DisplayHint::Normal {
@@ -237,19 +262,43 @@ impl PopoverMenuC {
             classes.push(extra);
         }
         let section_box = Node::with_classes("box", &classes);
+        let direction = if self.hint == DisplayHint::Normal {
+            BoxDirection::Column
+        } else {
+            BoxDirection::Row
+        };
+        set_container(&section_box, Container::Box { direction });
         self.popover.contents.append_child(&section_box);
-        for _ in &self.labels {
+        for text in &self.labels {
             let item = Node::with_classes("button", &["model"]);
-            item.append_child(&Node::new("label"));
+            let label = Node::new("label");
+            crate::widgets::set_text(&label, &without_mnemonic(text));
+            item.append_child(&label);
             section_box.append_child(&item);
             self.items.push(item);
         }
         self.sections
             .push((Rc::clone(&self.section_name), section_box));
+        let last = self.items.len() - 1;
+        self.go_to(self.cursor.map(|at| at.min(last)));
     }
 
-    /// The item a point (in this controller's own root-node space) lands in.
-    fn item_at(&self, tree: &LayoutTree, root: &Node, point: (f32, f32)) -> Option<usize> {
+    /// Take the keyboard to `item`.
+    pub(crate) fn go_to(&mut self, item: Option<usize>) {
+        self.cursor = item;
+        for (at, node) in self.items.iter().enumerate() {
+            node.set_state(PseudoStates::FOCUS, item == Some(at));
+        }
+    }
+
+    /// The item a point (in the space of `root`, the controller's own node or
+    /// one it is in) lands in.
+    pub(crate) fn item_at(
+        &self,
+        tree: &LayoutTree,
+        root: &Node,
+        point: (f32, f32),
+    ) -> Option<usize> {
         self.items.iter().position(|item| {
             local_rect(tree, root, item).is_some_and(|r| {
                 point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()
@@ -311,7 +360,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
+        // Not while something in the menu has the focus.
+        let own = cx.phase == Phase::Target;
         match ev {
+            Event::FocusIn { .. } if own => {
+                self.go_to(self.cursor.or((!self.items.is_empty()).then_some(0)));
+                Vec::new()
+            }
+            Event::FocusOut if own => {
+                self.go_to(None);
+                Vec::new()
+            }
             Event::PopupDone => {
                 self.popover.open = false;
                 self.popover.popup = None;
@@ -319,26 +379,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                 Vec::new()
             }
             Event::Key(key) if key.pressed => {
-                let mnemonic = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym))
-                    .filter(|c| !c.is_control());
-                if let Some(index) = mnemonic.and_then(|ch| self.mnemonic_target(ch)) {
+                if let Some(index) = self.mnemonic_item(key) {
                     cx.handled = true;
                     let msg = cx.handlers.fire_index(EventKind::Activate, index);
                     self.popover.close(cx);
                     return msg.into_iter().collect();
                 }
+                if !own {
+                    return Vec::new();
+                }
                 let count = self.items.len();
                 match u32::from(key.keysym) {
+                    keysyms::KEY_Down | keysyms::KEY_Up if count == 0 => {}
                     keysyms::KEY_Down => {
-                        self.cursor = Some(
-                            self.cursor
-                                .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        );
+                        self.go_to(Some(self.cursor.map_or(0, |c| (c + 1).min(count - 1))));
                         cx.handled = true;
+                        cx.focus.note_moved_within();
                     }
                     keysyms::KEY_Up => {
-                        self.cursor = Some(self.cursor.map_or(0, |c| c.saturating_sub(1)));
+                        self.go_to(Some(self.cursor.map_or(0, |c| c.saturating_sub(1))));
                         cx.handled = true;
+                        cx.focus.note_moved_within();
                     }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
                         if let Some(cursor) = self.cursor {
@@ -372,6 +433,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The arrow and the contents are this controller's own, ahead of any view
+    /// child; without this the reconciler takes the items away.
+    fn child_index(&self, view_index: usize) -> usize {
+        view_index + 1 + usize::from(self.popover.arrow.parent().is_some())
+    }
+
+    fn reserved_total(&self, view_count: usize) -> usize {
+        view_count + 1 + usize::from(self.popover.arrow.parent().is_some())
     }
 }
 
@@ -455,6 +526,70 @@ mod tests {
             );
             let built = build_widget::<()>(Kind::PopoverMenu, &p);
             let _ = PopoverMenuC::mnemonic_of(built.controller.as_ref(), '_');
+        }
+    }
+
+    /// Mutation check: look at the second `_` of a `__` as well, or do not ask
+    /// what is held.
+    #[test]
+    fn a_shown_underscore_and_a_shortcut_are_no_mnemonics() {
+        use crate::window::keyboard::{KeyEvent, Mods};
+        let mut props = Props::default();
+        let labels = ["snake__case", "a___b", "_Copy"];
+        let labels = labels.map(std::rc::Rc::from).to_vec();
+        props.set(PropName::Menus, Prop::Classes(labels.into()));
+        let built = build_widget::<u32>(Kind::PopoverMenu, &props);
+        let of = |c| PopoverMenuC::mnemonic_of(built.controller.as_ref(), c);
+        assert_eq!([of('c'), of('b'), of('_')], [Some(2), Some(1), None]);
+
+        let any: &dyn std::any::Any = built.controller.as_ref();
+        let menu = any.downcast_ref::<PopoverMenuC>().expect("a menu");
+        let item = |mods, consumed| {
+            menu.mnemonic_item(&KeyEvent {
+                mods,
+                consumed,
+                ..Headless::key("c")
+            })
+        };
+        for held in [Mods::CTRL, Mods::ALT, Mods::LOGO, Mods::CTRL | Mods::SHIFT] {
+            assert_eq!(item(held, Mods::empty()), None, "{held:?}");
+        }
+        for held in [Mods::empty(), Mods::SHIFT, Mods::CAPS] {
+            assert_eq!(item(held, Mods::empty()), Some(2), "{held:?}");
+        }
+        assert_eq!(item(Mods::ALT, Mods::ALT), Some(2), "it made the letter");
+    }
+
+    /// Mutation check: leave the cursor as it was, or do not show where it is.
+    #[test]
+    fn the_keyboard_stays_in_a_menu_that_gets_shorter() {
+        use crate::css::node::PseudoStates;
+        let menus = |labels: &[&str]| Prop::Classes(labels.iter().map(|s| (*s).into()).collect());
+        let built = build_widget::<usize>(Kind::PopoverMenu, &Props::default());
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        for (labels, then) in [
+            (&["a", "b", "c", "d", "e"][..], None),
+            (&["a", "b"], Some(1)),
+            (&[], None),
+            (&["a", "b", "c"], None),
+        ] {
+            c.set_prop(&built.node, PropName::Menus, &menus(labels), &mut hx.cx());
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                h.set(EventKind::Activate, Handler::Index(std::rc::Rc::new(|i| i)));
+            });
+            let any: &dyn std::any::Any = c.as_ref();
+            let menu = any.downcast_ref::<PopoverMenuC>().expect("the menu");
+            let focused =
+                |item: &crate::css::node::Node| item.states().contains(PseudoStates::FOCUS);
+            assert_eq!(menu.items.iter().position(focused), then, "{labels:?}");
+            let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
+            assert_eq!(said, Vec::from_iter(then), "{labels:?}");
+            // In an empty one there is nothing to go to.
+            for _ in 0..labels.len().max(1) {
+                c.on_event(&Event::Key(Headless::key("Down")), &mut cx);
+            }
+            let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
+            assert_eq!(said.is_empty(), labels.is_empty(), "{labels:?}, and down");
         }
     }
 }

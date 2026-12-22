@@ -5,6 +5,7 @@ dropdown
 ╰── popover.background.menu
     ╰── contents
         ├── [entry.search]
-        ╰── listview
-            ╰── [row.activatable]
-            ┊
+        ╰── scrolledwindow
+            ╰── listview
+                ╰── [row.activatable]
+                ┊

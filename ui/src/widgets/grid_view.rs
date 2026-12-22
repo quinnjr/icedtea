@@ -29,10 +29,12 @@ use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Container, LayoutTree, Rect};
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props};
 use crate::widgets::types::{ItemFactory, Selection, SelectionMode};
-use crate::widgets::{Universal, local_rect, prop_bool, prop_u16, set_container};
+use crate::widgets::{
+    Universal, focus_on_press, is_for_child, local_rect, prop_bool, prop_u16, set_container,
+};
 use crate::window::pointer::{Kinetic, Scroll, ScrollSource};
 
 /// Cells kept beyond the viewport, above and below (in whole rows), so a
@@ -58,6 +60,9 @@ pub struct GridViewC {
     /// `(width, height)` of one cell, px. `<= 0.0` height (its `build`-time
     /// default) means real metrics are not known yet.
     pub cell: (f32, f32),
+    /// Whether `cell` is of other items than there are now, which may be
+    /// smaller.
+    remeasure: bool,
     /// How many cells fit per row, derived from the last-known viewport
     /// width, `min_columns` and `max_columns`.
     pub columns: usize,
@@ -95,6 +100,8 @@ pub struct GridViewC {
     /// Whether a flick is still coasting, mirrored out of `kinetic` (which
     /// keeps that flag private).
     kinetic_active: bool,
+    /// Whether this has the focus.
+    focused: bool,
     universal: Universal,
 }
 
@@ -105,7 +112,9 @@ impl GridViewC {
     #[must_use]
     fn columns_for(&self, width: f32) -> usize {
         let fit = if self.cell.0 > 0.0 && width.is_finite() && self.cell.0.is_finite() {
-            (width / self.cell.0).floor().max(1.0) as usize
+            // Layout rounds to whole pixels, which must not cost a column where
+            // the cells just fit.
+            ((width + 0.5) / self.cell.0).floor().max(1.0) as usize
         } else {
             self.min_columns as usize
         };
@@ -132,12 +141,31 @@ impl GridViewC {
         start..end.max(start)
     }
 
+    /// Before anything is known of the layout, have one cell if there is an
+    /// item: it is what the height of all of them is taken from.
+    fn seed(&mut self) {
+        for cell in self.pool.drain(..) {
+            cell.detach();
+        }
+        if let Some(item) = self.model.first() {
+            let cell = Node::with_classes("child", &["activatable"]);
+            self.node.append_child(&cell);
+            let content = self.factory.bind(0, item);
+            crate::widgets::set_text(&cell, &content.label);
+            crate::widgets::set_row_classes(&cell, &content.classes);
+            crate::widgets::set_row_index(&cell, 0);
+            self.pool.push(cell);
+        }
+    }
+
     /// Grow or shrink the pool to the visible range and rebind every cell --
     /// `list_view::ListViewC::rebind`'s own logic and the same recycling
     /// guarantee: a rebind is `set_text`/`set_row_classes`/a `:selected` flip
     /// on a node already in the tree, never an insert or a remove.
     pub fn rebind(&mut self, viewport: (f32, f32)) {
         if self.cell.1 <= 0.0 || !self.cell.1.is_finite() {
+            self.seed();
+            self.dirty = true;
             return;
         }
         // The pool is about to grow, shrink or rebind: one more frame is owed.
@@ -167,6 +195,7 @@ impl GridViewC {
             cell.set_state(PseudoStates::SELECTED, self.selection.contains(index));
             crate::widgets::set_row_index(cell, index);
         }
+        self.mark_cursor();
     }
 
     /// Re-derive the node's `Container::Grid` from `columns` -- `FlowBoxC::
@@ -174,11 +203,19 @@ impl GridViewC {
     /// layout-aware in this crate, but it does track the last-known
     /// viewport width `rebind` was called with.
     fn rewrite_grid(&self) {
+        // As many rows as the viewport has room for, so that they are all
+        // equally high, and a short list is at the top.
+        let room = (self.viewport.1 / self.cell.1).floor();
+        let rows = if room.is_finite() {
+            room.clamp(1.0, 1024.0) as u16
+        } else {
+            1
+        };
         set_container(
             &self.node,
             Container::Grid {
                 columns: u16::try_from(self.columns.clamp(1, 1024)).unwrap_or(1),
-                rows: 1,
+                rows,
                 column_spacing: 0.0,
                 row_spacing: 0.0,
                 column_homogeneous: true,
@@ -209,6 +246,17 @@ impl GridViewC {
             }
         }
         changed
+    }
+
+    /// The keyboard's place in the list, on the pooled node that shows it: the
+    /// theme has its ring there.
+    fn mark_cursor(&self) {
+        for node in &self.pool {
+            let here = self.focused
+                && self.cursor.is_some()
+                && crate::widgets::row_index_of(node) == self.cursor;
+            node.set_state(PseudoStates::FOCUS, here);
+        }
     }
 
     /// Push the selection onto the pooled cells' `:selected` state.
@@ -249,6 +297,73 @@ impl GridViewC {
 
     // -- Test/headless hooks, one-line accessors over a type-erased
     // controller (`list_view::ListViewC`'s own pattern). --
+
+    /// Take the geometry of the last layout: `ListViewC::adopt_metrics`, with a
+    /// width as well. A cell is as big as the largest of those there are.
+    fn adopt_metrics<Msg>(&mut self, cx: &mut EventCx<'_, Msg>) {
+        let Some(alloc) = cx.tree.allocation(&self.node) else {
+            return;
+        };
+        let asked = crate::widgets::size_request_of(&self.node);
+        let least = cx
+            .styles
+            .get(&crate::view::node_addr(&self.node))
+            .map_or((0.0, 0.0), |style| style.min_size((0.0, 0.0)));
+        let extent = |asked: f32, least: f32, own: f32| match (asked > 0.0, least > 0.0) {
+            (true, _) => asked,
+            (_, true) => least,
+            _ => own,
+        };
+        let viewport = (
+            extent(asked.0, least.0, alloc.content_box.width),
+            extent(asked.1, least.1, alloc.content_box.height),
+        );
+        let least = if self.remeasure {
+            (0.0, 0.0)
+        } else {
+            self.cell
+        };
+        let cell = self
+            .pool
+            .iter()
+            .filter_map(|cell| crate::widgets::pooled_extent(cell, cx.styles, cx.fonts))
+            .fold(least, |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let usable = |(w, h): (f32, f32)| w.is_finite() && h.is_finite() && h > 0.0;
+        if !usable(viewport) || !usable(cell) {
+            return;
+        }
+        self.remeasure = false;
+        if (viewport, cell) == (self.viewport, self.cell) {
+            return;
+        }
+        self.viewport = viewport;
+        self.cell = cell;
+        self.columns = self.columns_for(viewport.0).max(1);
+        self.offset = self.offset.clamp(0.0, self.max_offset(viewport.1));
+        self.rebind(viewport);
+    }
+
+    /// Scroll as little as brings the cell the keyboard is at into view.
+    fn reveal(&mut self) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let height = self.cell.1;
+        if !height.is_finite() || height <= 0.0 || !self.viewport.1.is_finite() {
+            return;
+        }
+        let row = (cursor / self.columns.max(1)) as f32;
+        let whole = (self.viewport.1 / height).floor().max(1.0);
+        let first = (row + 1.0 - whole).max(0.0) * height;
+        let offset = self.offset.clamp(first, (row * height).max(first));
+        if offset != self.offset {
+            // At the end this may be a part of a row past `max_offset`, for the
+            // last row to be whole.
+            self.offset = offset;
+            self.kinetic.cancel();
+            self.rebind(self.viewport);
+        }
+    }
 
     /// Establish real cell-size/viewport metrics and rebind the pool to them.
     pub fn set_metrics<Msg: 'static>(
@@ -347,6 +462,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
             first_visible: 0,
             offset: 0.0,
             cell: (0.0, 0.0),
+            remeasure: false,
             columns: min_columns.max(1) as usize,
             selection: Selection::new(mode),
             cursor: None,
@@ -361,25 +477,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
             press_origin: None,
             press_hit: None,
             dirty: true,
+            focused: false,
             kinetic_active: false,
             universal: Universal::new(node, Kind::GridView),
         };
         me.rewrite_grid();
-        // `rebind` is a no-op before real metrics exist (see `ListViewC`'s
-        // own module doc for why), so the fixture's one required `child`
-        // line, over `build_widget`'s bare controller, can only come from a
-        // placeholder built here directly. Dead code for every real widget
-        // instance, which gets real metrics from its first layout pass long
-        // before an application can observe the pool.
-        if let Some(item) = me.model.first() {
-            let cell = Node::with_classes("child", &["activatable"]);
-            me.node.append_child(&cell);
-            let content = me.factory.bind(0, item);
-            crate::widgets::set_text(&cell, &content.label);
-            crate::widgets::set_row_classes(&cell, &content.classes);
-            crate::widgets::set_row_index(&cell, 0);
-            me.pool.push(cell);
-        }
+        me.seed();
         me
     }
 
@@ -390,7 +493,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     Prop::Items(items) => Rc::clone(items),
                     _ => Rc::from(&[][..]),
                 };
-                self.selection.retain_below(self.model.len());
+                self.remeasure = true;
+                let count = self.model.len();
+                self.selection.retain_below(count);
+                crate::widgets::list_view::within_model(
+                    count,
+                    (
+                        count.div_ceil(self.columns.max(1)),
+                        self.cell.1,
+                        self.viewport.1,
+                    ),
+                    &mut self.offset,
+                    &mut self.cursor,
+                );
                 self.rebind(self.viewport);
             }
             PropName::ItemFactory => {
@@ -398,6 +513,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     Prop::Factory(factory) => factory.clone(),
                     _ => ItemFactory::label_only(),
                 };
+                self.remeasure = true;
                 self.rebind(self.viewport);
             }
             PropName::SelectionMode => {
@@ -428,14 +544,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
         }
     }
 
+    /// The pooled cells, and the rubberband: `ListViewC::reserved_total`.
+    /// Without it the first reconcile takes the cells away.
+    fn reserved_total(&self, view_count: usize) -> usize {
+        view_count + self.pool.len() + usize::from(self.rubberband.is_some())
+    }
+
     fn is_dragging(&self) -> bool {
         self.rubberband_enabled && self.press_origin.is_some()
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
+        if cx.phase == Phase::Target && matches!(ev, Event::FocusIn { .. } | Event::FocusOut) {
+            self.focused = matches!(ev, Event::FocusIn { .. });
+        }
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
@@ -467,11 +596,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
                 } else if let Some(slot) = self.press_hit
+                    && self.slot_at(cx.tree, *local) == Some(slot)
                     && let Some(cell) = self.pool.get(slot)
                     && let Some(index) = crate::widgets::row_index_of(cell)
                 {
@@ -497,9 +627,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 }
                 cx.handled = true;
             }
-            Event::Key(key) if key.pressed => {
+            Event::Key(key) if key.pressed && !self.model.is_empty() => {
+                let before = self.cursor;
                 let count = self.model.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let columns = self.columns.max(1);
                 match sym {
@@ -537,13 +668,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                         }
                         cx.handled = true;
                     }
+                    keysyms::KEY_Home | keysyms::KEY_End if count > 0 => {
+                        let to = if sym == keysyms::KEY_Home {
+                            0
+                        } else {
+                            count - 1
+                        };
+                        self.cursor = Some(to);
+                        if self.selection.mode() != SelectionMode::Multiple {
+                            changed = self.selection.select(to);
+                        }
+                        cx.handled = true;
+                    }
                     keysyms::KEY_space if self.selection.mode() == SelectionMode::Multiple => {
                         if let Some(cursor) = self.cursor {
                             changed = self.selection.toggle(cursor);
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.selection.mode() == SelectionMode::Multiple => {
+                    keysyms::KEY_a
+                        if ctrl && !shifted && self.selection.mode() == SelectionMode::Multiple =>
+                    {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }
@@ -557,6 +702,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     }
                     _ => {}
                 }
+                if cx.handled {
+                    self.reveal();
+                    if self.cursor != before {
+                        cx.focus.note_moved_within();
+                    }
+                }
             }
             _ => {}
         }
@@ -568,14 +719,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 out.insert(0, msg);
             }
         }
+        self.mark_cursor();
         out
     }
 
-    fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        // As `ListViewC`'s.
+        self.cursor.is_none().then_some(alloc.border_box)
+    }
+
+    fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         // Cleared *before* the work, as `ListViewC::tick` does: this frame is
         // the one that pays off whatever the last owed, and a coasting flick
         // (through `rebind`) sets it again when it really changes something.
         self.dirty = false;
+        self.adopt_metrics(cx);
         if let Some(delta) = self.kinetic.sample(now) {
             let viewport = self.viewport;
             self.offset = (self.offset + delta.1).clamp(0.0, self.max_offset(viewport.1));
@@ -645,6 +803,19 @@ mod tests {
         );
     }
 
+    /// Mutation check: drop the half pixel from `columns_for`.
+    #[test]
+    fn cells_that_just_fit_are_all_in_a_row() {
+        let built = build_widget::<()>(Kind::GridView, &crate::widgets::list_view::tests::props(9));
+        let mut c = built.controller;
+        for (width, columns) in [(100.0, 3), (99.0, 2), (133.6, 4)] {
+            GridViewC::set_metrics(c.as_mut(), (33.4, 20.0), (width, 20.0));
+            let any: &dyn std::any::Any = c.as_ref();
+            let grid = any.downcast_ref::<GridViewC>().expect("a grid view");
+            assert_eq!(grid.columns, columns, "{width}");
+        }
+    }
+
     /// A settled grid view owes no frame, so it cannot pin `App::run`'s wait
     /// at zero and starve the input the loop is there to deliver.
     ///
@@ -673,5 +844,122 @@ mod tests {
             None,
             "and nothing after it, with no flick coasting"
         );
+    }
+
+    mod run {
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        use crate::anim::clock::ManualClock;
+        use crate::css::cascade::CompiledSheet;
+        use crate::text::FontDatabase;
+        use crate::view::app::{App, Frames, ScriptStep};
+        use crate::view::{Kind, ListItem, Prop, PropName, View};
+        use crate::widgets::types::{ItemFactory, RowContent, SelectionMode};
+        use crate::window::InputEvent;
+
+        fn items(label: &str) -> Prop {
+            let item = |id| ListItem::new(id, label);
+            Prop::Items((0..12).map(item).collect())
+        }
+
+        /// 200 x 200 of a grid whose items are the model, or whose factory makes
+        /// them so, as `by_factory` says. Selected cells are red.
+        fn frames(by_factory: bool, script: Vec<ScriptStep<&'static str>>) -> Frames {
+            let sheet = "* { color: #000; background: none; border: none; padding: 0; } \
+                         window { background: #fff; } child { background: #0f0; } \
+                         child:selected { background: #f00; }";
+            App::new(
+                "a long label",
+                |m, to| {
+                    *m = to;
+                    crate::view::Cmd::None
+                },
+                move |label: &&'static str| {
+                    let label = *label;
+                    let grid = View::new(Kind::GridView)
+                        .prop(PropName::MaxColumns, Prop::Int(9))
+                        .prop(
+                            PropName::SelectionMode,
+                            Prop::Enum(SelectionMode::Single.to_u16()),
+                        )
+                        .width_request(200)
+                        .height_request(200);
+                    if by_factory {
+                        let factory = ItemFactory::new(move |_, _| RowContent {
+                            label: label.into(),
+                            ..RowContent::default()
+                        });
+                        grid.prop(PropName::Model, items("x"))
+                            .prop(PropName::ItemFactory, Prop::Factory(factory))
+                    } else {
+                        grid.prop(PropName::Model, items(label))
+                    }
+                },
+            )
+            .with_sheet(CompiledSheet::compile(sheet))
+            .with_fonts(FontDatabase::new())
+            .run_offscreen((200, 200), Rc::new(ManualClock::new()), script)
+            .expect("frames")
+        }
+
+        fn settle() -> ScriptStep<&'static str> {
+            ScriptStep::Advance(Duration::from_millis(16))
+        }
+
+        /// Smaller items in a grid make smaller cells, whichever way they came.
+        ///
+        /// Mutation check: leave out `remeasure` in either place.
+        #[test]
+        fn cells_shrink_with_their_items() {
+            for by_factory in [false, true] {
+                let mut script = vec![settle(), settle(), settle(), ScriptStep::Capture];
+                script.push(ScriptStep::Message("i"));
+                script.extend([settle(), settle(), settle(), ScriptStep::Capture]);
+                let out = frames(by_factory, script);
+                let fresh = {
+                    let mut script = vec![ScriptStep::Message("i")];
+                    script.extend([settle(), settle(), settle(), ScriptStep::Capture]);
+                    frames(by_factory, script)
+                };
+                for y in 0..200 {
+                    for x in 0..200 {
+                        assert_eq!(out.pixel(1, x, y), fresh.pixel(0, x, y), "{x},{y}");
+                    }
+                }
+            }
+        }
+
+        /// A cell is selected by a press and a release on it.
+        ///
+        /// Mutation check: leave the release out of `GridViewC::on_event`.
+        #[test]
+        fn a_press_let_go_on_another_cell_selects_none() {
+            let point = |y: f64| {
+                ScriptStep::Event(InputEvent::PointerMotion {
+                    x: 20.0,
+                    y,
+                    time_ms: 0,
+                })
+            };
+            let button = |pressed| {
+                ScriptStep::Event(InputEvent::PointerButton {
+                    button: crate::window::layer::BTN_LEFT,
+                    pressed,
+                    serial: 1,
+                    time_ms: 0,
+                })
+            };
+            let red = |release: f64| {
+                let mut script = vec![settle(), settle(), settle()];
+                script.extend([point(4.0), button(true), point(release), button(false)]);
+                script.extend([settle(), ScriptStep::Capture]);
+                let out = frames(false, script);
+                let red = |x| out.pixel(0, x, 1) == Some((255, 0, 0, 255));
+                (0..200).any(red)
+            };
+            assert!(red(5.0));
+            assert!(!red(60.0));
+        }
     }
 }

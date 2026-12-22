@@ -65,6 +65,7 @@ const BEHAVIOR_REST_IDS: &[&str] = &[
     "behavior_hide_bar_on_fullscreen",
     "behavior_snap_enabled",
     "behavior_snap_gap",
+    "behavior_terminal",
 ];
 
 /// Every id in `ids` has a non-empty allocation and paints something that is

@@ -40,15 +40,23 @@ use crate::layout::{Align, BoxDirection, ChildLayout, Container};
 use crate::view::{BuildCx, Cmd, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::window_controls::WindowControlsC;
 use crate::widgets::{
-    Side, Universal, WidgetEnum as _, local_rect, prop_bool, prop_str, props_of, set_child_layout,
-    set_container,
+    Side, Universal, WidgetEnum as _, local_rect, pressed_inside, prop_bool, prop_str, props_of,
+    set_child_layout, set_container,
 };
 
 /// `gtk-titlebar-double-click`'s default action window.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
+/// The layout without a [`PropName::Decoration`].
+pub(crate) const DEFAULT_LAYOUT: &str = "icon:minimize,maximize,close";
+
 /// `GtkHeaderBar`.
 pub struct HeaderBarC {
+    /// The `label` that shows the title.
+    caption: Node,
+    /// The box with the caption and the `label` for the subtitle, when there
+    /// is one: GTK 3's, which its theme still has rules for.
+    titles: Option<(Node, Node)>,
     /// `box.start`.
     pub start: Node,
     /// `box.end`.
@@ -147,6 +155,49 @@ impl HeaderBarC {
         self.build_controls::<Msg>(cx);
     }
 
+    /// Show `text` under the title. A widget that has the title's place has
+    /// all of it.
+    fn set_subtitle(&mut self, text: &str) {
+        if !text.is_empty()
+            && let Some((_, label)) = &self.titles
+        {
+            crate::widgets::set_text(label, text);
+            return;
+        }
+        let now = match self.titles.take() {
+            Some((titles, _)) => {
+                self.caption.detach();
+                titles
+            }
+            None => self.caption.clone(),
+        };
+        let next = if text.is_empty() {
+            self.caption.clone()
+        } else {
+            let titles = Node::with_classes("box", &["vertical"]);
+            let direction = BoxDirection::Column;
+            set_container(&titles, Container::Box { direction });
+            let label = Node::with_classes("label", &["subtitle"]);
+            crate::widgets::set_text(&label, text);
+            self.titles = Some((titles.clone(), label));
+            titles
+        };
+        let mut title = self.title.borrow_mut();
+        if title.ptr_eq(&now) {
+            let index = now.index_in_parent().unwrap_or(1);
+            now.detach();
+            self.row.insert_child(index, &next);
+            set_child_layout(&next, title_layout(true));
+            *title = next;
+        }
+        if let Some((titles, label)) = &self.titles {
+            for part in [&self.caption, label] {
+                titles.append_child(part);
+                set_child_layout(part, title_layout(false));
+            }
+        }
+    }
+
     /// Move every real child the reconciler just attached flat to `node`
     /// (this controller's own root, alongside `handle`) into its recorded
     /// [`PropName::Section`] -- `"start"` (the default), `"end"` or
@@ -155,6 +206,9 @@ impl HeaderBarC {
         let Some(root) = self.handle.parent() else {
             return;
         };
+        // The caption has the title's place, unless a child is to have it.
+        let own = self.titles.as_ref().map_or(&self.caption, |(both, _)| both);
+        let mut title_child = None;
         for child in root.children() {
             if child.ptr_eq(&self.handle) {
                 continue;
@@ -168,19 +222,38 @@ impl HeaderBarC {
                         .unwrap_or_else(|| self.end.child_count());
                     self.end.insert_child(idx, &child);
                 }
-                "title" => {
-                    let mut title = self.title.borrow_mut();
-                    if title.ptr_eq(&child) {
-                        continue;
-                    }
-                    let idx = title.index_in_parent().unwrap_or(0);
-                    title.detach();
-                    self.row.insert_child(idx, &child);
-                    *title = child;
-                }
+                // It is back in the root after every reconcile, the one that
+                // has the title's place already, too.
+                "title" => title_child = Some(child),
                 _ => self.start.append_child(&child),
             }
         }
+        let wanted = title_child.unwrap_or_else(|| own.clone());
+        let mut title = self.title.borrow_mut();
+        let there = wanted
+            .parent()
+            .is_some_and(|parent| parent.ptr_eq(&self.row));
+        if !there {
+            // Not one that has another section now, and is there already.
+            if title.parent().is_some_and(|at| at.ptr_eq(&self.row)) {
+                title.detach();
+            }
+            let index = self.start.index_in_parent().map_or(0, |at| at + 1);
+            self.row.insert_child(index, &wanted);
+            if wanted.ptr_eq(own) {
+                set_child_layout(&wanted, title_layout(true));
+            }
+            *title = wanted;
+        }
+    }
+}
+
+/// In the middle, and of all the space there is if it is to be `wide`.
+fn title_layout(wide: bool) -> ChildLayout {
+    ChildLayout {
+        halign: Align::Center,
+        hexpand: wide,
+        ..ChildLayout::default()
     }
 }
 
@@ -236,26 +309,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
         row.append_child(&start);
         row.append_child(&title);
         row.append_child(&end);
-        set_child_layout(
-            &title,
-            ChildLayout {
-                halign: Align::Center,
-                hexpand: true,
-                ..ChildLayout::default()
-            },
-        );
-        // Chrome subnodes don't carry real text content anywhere in this
-        // codebase yet (`Frame`'s `label`, `Expander`'s `label`, ...); the
-        // `label` node exists purely for the fixture/CSS shape, so `Title`
-        // and `Subtitle` are recorded on nothing further than that shape.
-        let layout: Rc<str> = Rc::from(
-            props
-                .str(PropName::Decoration)
-                .unwrap_or("icon:minimize,maximize,close"),
-        );
+        set_child_layout(&title, title_layout(true));
+        let layout: Rc<str> = Rc::from(props.str(PropName::Decoration).unwrap_or(DEFAULT_LAYOUT));
         let mut me = Self {
             start,
             end,
+            caption: title.clone(),
+            titles: None,
             title: RefCell::new(title),
             controls: [None, None],
             layout,
@@ -273,8 +333,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match name {
-            // See the "Chrome subnodes" note in `build`.
-            PropName::Title | PropName::Subtitle => {}
+            // Shown until a widget takes its place.
+            PropName::Title => crate::widgets::set_text(&self.caption, prop_str(value)),
+            PropName::Subtitle => self.set_subtitle(prop_str(value)),
             PropName::Decoration => {
                 self.layout = Rc::from(prop_str(value));
                 if self.controls[0].is_some() || self.controls[1].is_some() {
@@ -309,7 +370,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
                 button: 0x110,
                 local,
                 ..
-            } if on_handle(cx.tree, cx.node, &self.handle, *local) => {
+            } if on_handle(cx.tree, cx.node, &self.handle, *local)
+                && !pressed_inside(cx.tree, cx.node, &self.handle, *local) =>
+            {
                 let now = cx.clock.now();
                 let double = self
                     .last_press
@@ -464,6 +527,50 @@ mod tests {
             "\u{feff}minimize:close",
         ] {
             let _ = build_widget::<()>(Kind::HeaderBar, &props(layout, true));
+        }
+    }
+
+    /// Mutation check: leave the caption out when no child has its place, or
+    /// put back the caption alone where there is a subtitle.
+    #[test]
+    fn the_caption_is_back_when_the_title_widget_is_gone() {
+        use crate::css::node::Node;
+        for subtitle in ["", "below"] {
+            let mut props = props(":", false);
+            props.set(PropName::Subtitle, Prop::Str(subtitle.into()));
+            let mut built = build_widget::<()>(Kind::HeaderBar, &props);
+            let mut hx = Headless::new();
+            for name in [PropName::Title, PropName::Subtitle] {
+                let value = props.get(name).expect("set").clone();
+                let mut cx = hx.cx();
+                built
+                    .controller
+                    .set_prop(&built.node, name, &value, &mut cx);
+            }
+            let row = built.node.child(0).and_then(|h| h.child(0)).expect("a row");
+            let shown = || row.children();
+            let before = shown();
+            assert_eq!(before.len(), 3);
+
+            let mut section = Props::default();
+            section.set(PropName::Section, Prop::Str("title".into()));
+            let widget = Node::new("entry");
+            crate::widgets::record_props(&widget, &section);
+            for _ in 0..2 {
+                // What a reconcile does, whether or not it was there before.
+                built.node.append_child(&widget);
+                built.controller.reserved_total(1);
+                assert!(shown()[1].ptr_eq(&widget));
+                assert_eq!(shown().len(), 3);
+            }
+            widget.detach();
+            built.controller.reserved_total(0);
+            let after = shown();
+            assert_eq!(after.len(), 3, "{subtitle:?}");
+            assert!(after.iter().zip(&before).all(|(a, b)| a.ptr_eq(b)));
+            // And it stays there.
+            built.controller.reserved_total(0);
+            assert_eq!(shown().len(), 3);
         }
     }
 }

@@ -99,6 +99,14 @@ impl UndoStack {
         }
     }
 
+    /// Turn it on or off. What it held is dropped, as GTK does: the text goes
+    /// on changing while it is off, and those steps would bring back an old one.
+    pub fn set_enabled(&mut self, on: bool) {
+        if self.enabled != on {
+            *self = UndoStack::new(on);
+        }
+    }
+
     /// Record the transition from `before` to `after`.
     pub fn record(&mut self, before: &str, after: &str, cursor: usize, now: Duration) {
         if !self.enabled || before == after {
@@ -179,6 +187,8 @@ pub struct TextEditState {
     pub anchor: Option<usize>,
     /// Horizontal scroll of the text inside the entry, in px.
     pub scroll_offset: f32,
+    /// How far into the content box the text begins: an entry's icon is there.
+    pub inset: f32,
     /// The undo stack.
     pub undo: UndoStack,
     /// `GtkText:overwrite-mode`.
@@ -191,6 +201,8 @@ pub struct TextEditState {
     pub text_node: Node,
     /// The `placeholder` subnode.
     pub placeholder_node: Node,
+    /// `placeholder-text`: painted while there is nothing else to show.
+    pub placeholder: String,
     /// The in-flight IME preedit: display-only text that never touches
     /// [`TextEditState::buffer`] until a `commit_string` arrives. Painted by
     /// the embedding controller after the buffer's own text.
@@ -226,12 +238,14 @@ impl TextEditState {
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
+            inset: 0.0,
             undo: UndoStack::new(true),
             overwrite: false,
             visibility: true,
             max_length: None,
             text_node,
             placeholder_node,
+            placeholder: String::new(),
             preedit: None,
             selection_node: None,
         };
@@ -290,6 +304,20 @@ impl TextEditState {
                 .to_string()
                 .repeat(self.buffer.chars().count())
         }
+    }
+
+    /// Where the line is in `content`: in the middle, if that is taller.
+    #[must_use]
+    pub fn line_rect(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        // Whole pixels, or the text is blurred.
+        let above = ((content.height - self.layout.size().1) / 2.0).floor();
+        let above = above.max(0.0);
+        crate::layout::Rect::new(
+            content.x,
+            content.y + above,
+            content.width,
+            content.height - above,
+        )
     }
 
     /// The buffer byte offset a point inside the shaped line names.
@@ -402,13 +430,21 @@ impl TextEditState {
         node: &Node,
     ) -> Cmd<Msg> {
         let caret = self.layout.caret_rect(self.cursor);
+        let above = tree.allocation(node).map_or(0.0, |at| {
+            self.line_rect(at.content_box).y - at.content_box.y
+        });
         Cmd::ImeSync(Snapshot::new(
             &self.buffer,
             self.cursor,
             self.anchor,
             hint,
             purpose,
-            caret_surface_rect(tree, node, &caret, (self.scroll_offset, 0.0)),
+            caret_surface_rect(
+                tree,
+                node,
+                &caret,
+                (self.scroll_offset - self.inset, -above),
+            ),
         ))
     }
 
@@ -547,6 +583,38 @@ impl TextEditState {
         );
     }
 
+    /// Paint the placeholder at the content origin, at the half strength
+    /// GTK gives `text > placeholder`, while the buffer and any composition
+    /// are empty.
+    pub fn paint_placeholder(
+        &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
+        style: &ComputedStyle,
+        cx: &mut crate::paint::PaintCx<'_>,
+    ) {
+        if self.placeholder.is_empty() || !self.buffer.is_empty() || self.preedit.is_some() {
+            return;
+        }
+        let color = style.color();
+        TextLayout::build(
+            &self.placeholder,
+            &TextStyle::from_computed(style),
+            cx.fonts,
+            Some(content.width),
+            WrapMode::None,
+            Ellipsize::End,
+        )
+        .draw(
+            canvas,
+            (content.x, content.y),
+            crate::css::value::Rgba {
+                a: color.a * 0.5,
+                ..color
+            },
+        );
+    }
+
     /// Apply an IME `commit_string`: splice `text` over the selection, record
     /// one undo step, and consume any pending preedit. Returns whether the
     /// buffer changed (an empty commit over no selection is a no-op, so the
@@ -600,7 +668,9 @@ impl TextEditState {
         let mods = key.effective_mods();
         let ctrl = mods.contains(Mods::CTRL);
         let shift = mods.contains(Mods::SHIFT);
-        let sym = u32::from(key.keysym);
+        // Then it is a shortcut: a notebook's, a menu's or the desktop's.
+        let shortcut = mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
+        let (sym, shifted) = key.shortcut_letter();
 
         let move_to = |this: &mut Self, to: usize| {
             if shift {
@@ -639,16 +709,20 @@ impl TextEditState {
                 move_to(self, end);
                 EditOutcome::Moved
             }
-            keysyms::KEY_a | keysyms::KEY_slash if ctrl && !shift => {
+            keysyms::KEY_a if ctrl && shifted => {
+                self.anchor = None;
+                EditOutcome::Moved
+            }
+            keysyms::KEY_backslash if ctrl => {
+                self.anchor = None;
+                EditOutcome::Moved
+            }
+            keysyms::KEY_a | keysyms::KEY_slash if ctrl => {
                 self.anchor = Some(0);
                 self.cursor = self.buffer.len();
                 EditOutcome::Moved
             }
-            keysyms::KEY_A | keysyms::KEY_backslash if ctrl => {
-                self.anchor = None;
-                EditOutcome::Moved
-            }
-            keysyms::KEY_z if ctrl && !shift => match self.undo.undo() {
+            keysyms::KEY_z if ctrl && !shifted => match self.undo.undo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -657,7 +731,7 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_y | keysyms::KEY_Z if ctrl => match self.undo.redo() {
+            keysyms::KEY_y | keysyms::KEY_z if ctrl => match self.undo.redo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -666,14 +740,14 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_c if ctrl => {
+            keysyms::KEY_c if ctrl && !shifted => {
                 let range = self.selection();
                 if !range.is_empty() {
                     cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
                 }
                 EditOutcome::Ignored
             }
-            keysyms::KEY_x if ctrl => {
+            keysyms::KEY_x if ctrl && !shifted => {
                 let range = self.selection();
                 if range.is_empty() {
                     EditOutcome::Ignored
@@ -739,7 +813,7 @@ impl TextEditState {
                 EditOutcome::Moved
             }
             _ => {
-                let Some(text) = key.utf8.as_deref().filter(|_| !ctrl) else {
+                let Some(text) = key.utf8.as_deref().filter(|_| !shortcut) else {
                     return EditOutcome::Ignored;
                 };
                 if text.chars().all(char::is_control) {
@@ -757,6 +831,18 @@ impl TextEditState {
         // embedding controller can build, so Ctrl+V is handled there.
         outcome
     }
+}
+
+/// What the selection is filled with, below the text: the theme's selection
+/// colour, thin enough to read the text's own colour on. (In the text's colour
+/// the selected text could not be seen.)
+#[must_use]
+pub fn selection_paint(
+    style: &ComputedStyle,
+    cx: &crate::paint::PaintCx<'_>,
+) -> skia_rs_safe::paint::Paint {
+    let color = crate::paint::outline::selection_color(style, cx);
+    crate::paint::fill_paint(crate::css::value::Rgba { a: 0.4, ..color })
 }
 
 /// Paint one preedit run at `caret` (line-local), scrolled by `scroll`.
@@ -805,6 +891,54 @@ mod tests {
         let parent = Node::new("entry");
         let state = TextEditState::build(&parent, text, &mut hx.cx());
         (hx, state)
+    }
+
+    /// The placeholder shows in an empty entry, goes with the first
+    /// character, and is absent without the prop.
+    // Mutation check: drop the `buffer.is_empty()` test and the typed frame
+    // still carries it; drop the draw and the first pair is equal.
+    #[test]
+    fn an_empty_entry_paints_its_placeholder_until_text_arrives() {
+        use crate::view::builders::{EntryExt, PasswordEntryExt, SearchEntryExt};
+        use crate::view::{Cmd, View, app::App, app::ScriptStep};
+        use crate::widgets::{
+            entry::entry, password_entry::password_entry, search_entry::search_entry,
+        };
+        let ink = |view: fn(&'static str, &'static str) -> View<()>,
+                   text: &'static str,
+                   hint: &'static str| {
+            let frames = App::new(
+                (),
+                |(): &mut (), ()| Cmd::None,
+                move |(): &()| view(text, hint),
+            )
+            .with_fonts(crate::text::FontDatabase::new())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 40),
+                std::rc::Rc::new(crate::anim::ManualClock::new()),
+                vec![ScriptStep::Capture],
+            )
+            .expect("the offscreen loop runs");
+            (0..40)
+                .flat_map(|y| (0..200).map(move |x| (x, y)))
+                .map(|(x, y)| frames.pixel(0, x, y))
+                .collect::<Vec<_>>()
+        };
+        let kinds: [fn(&'static str, &'static str) -> View<()>; 3] = [
+            |text, hint| EntryExt::placeholder(entry(text), hint).width_request(180),
+            |text, hint| SearchEntryExt::placeholder(search_entry(text), hint).width_request(180),
+            |text, hint| {
+                PasswordEntryExt::placeholder(password_entry(text), hint).width_request(180)
+            },
+        ];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            assert_ne!(ink(kind, "", "Hint"), ink(kind, "", ""), "kind {i}: shown");
+            assert_eq!(ink(kind, "a", "Hint"), ink(kind, "a", ""), "kind {i}: gone");
+        }
     }
 
     #[test]
@@ -958,5 +1092,23 @@ mod tests {
         }));
         edit.set_text("bye", &mut hx.cx());
         assert_eq!(edit.preedit, None);
+    }
+
+    /// Mutation check: start at the top.
+    #[test]
+    fn a_line_is_in_the_middle_of_a_taller_box() {
+        use crate::layout::Rect;
+        let mut hx = crate::widgets::Headless::new();
+        let node = Node::new("entry");
+        let edit = TextEditState::build(&node, "hi", &mut hx.cx());
+        let high = edit.layout.size().1;
+        let top = |height: f32| edit.line_rect(Rect::new(3.0, 5.0, 50.0, height)).y;
+        assert_eq!(top(high), 5.0);
+        assert_eq!(top(high + 20.0), 15.0);
+        assert_eq!(
+            top(high - 4.0),
+            5.0,
+            "one that is too high starts at the top"
+        );
     }
 }

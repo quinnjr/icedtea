@@ -10,7 +10,7 @@ use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ResolveEnv;
 use crate::css::node::Node;
 use crate::dnd::{DragOutcome, DragPayload, DragSession, DragTransition, SeatDragRequest};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::{Container, LayoutError, LayoutTree, Measure};
 use crate::paint::{ImageCache, PaintCx};
 use crate::text::FontDatabase;
@@ -28,6 +28,8 @@ use crate::window::pointer::{ImplicitGrab, hit_chain};
 use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use crate::window::selection::Clipboard;
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
+
+mod tooltip;
 
 /// The borrows one dispatch pass needs, minus the per-node ones.
 pub struct Dispatch<'a, Msg> {
@@ -191,7 +193,7 @@ fn fire_focus_handlers<Msg: Clone + 'static>(
 
 /// The point `event` carries, in the node's own border-box space, if it
 /// carries one at all.
-fn event_local(event: &Event) -> Option<(f32, f32)> {
+pub(crate) fn event_local(event: &Event) -> Option<(f32, f32)> {
     match event {
         Event::PointerEnter { local } | Event::PointerMotion { local } => Some(*local),
         Event::PointerDown { local, .. } | Event::PointerUp { local, .. } => Some(*local),
@@ -286,6 +288,9 @@ fn deliver_reporting<Msg: Clone + 'static>(
                 node: own,
                 ..
             } = instance;
+            if phase == Phase::Capture && !controller.captures(event) {
+                continue;
+            }
             let mut ecx = EventCx {
                 node: own,
                 handlers,
@@ -597,6 +602,8 @@ pub struct App<M, Msg> {
     /// launcher surface boot sets this (via
     /// [`App::with_autofocus_first`]).
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
@@ -673,6 +680,8 @@ struct Runtime<Msg> {
     /// where that payload is built and kept: without it the command opened a
     /// surface and dropped the view (contract §10 P5-D34).
     popups: Vec<PopupSurface<Msg>>,
+    /// The hover tooltip.
+    tip: tooltip::Tip<Msg>,
     /// The next offscreen [`PopupKey`] to mint. A windowed run takes its keys
     /// from `Window::open_popup` instead.
     next_popup_key: u64,
@@ -687,6 +696,8 @@ struct Runtime<Msg> {
     /// C4 opt-in, copied from [`App::with_autofocus_first`]: whether the
     /// `KeyboardEnter`-when-empty arm below may focus the first widget.
     autofocus_first: bool,
+    /// The node autofocus prefers, from [`App::with_autofocus_id`].
+    autofocus_id: Option<Rc<str>>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
 }
@@ -806,7 +817,22 @@ impl<Msg: Clone + 'static> NodePainter for ControllerPainter<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.paint(canvas, alloc, style, cx),
+            Some(instance) => {
+                let drew = instance.controller.paint(canvas, alloc, style, cx);
+                let shown = node
+                    .states()
+                    .contains(crate::css::node::PseudoStates::FOCUS)
+                    && node.tree_focus_visible();
+                let ring = if shown {
+                    instance.controller.focus_ring(alloc)
+                } else {
+                    None
+                };
+                if let Some(ring) = ring {
+                    crate::paint::outline::paint_focus_ring(canvas, ring, style, cx);
+                }
+                drew || ring.is_some()
+            }
             // A pooled row, for `ControllerMeasure::measure`'s reason.
             None => crate::widgets::paint_row(node, canvas, alloc, style, cx),
         }
@@ -834,6 +860,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             autofocus_first: false,
+            autofocus_id: None,
             press_dismisses_popups: false,
             drag_seat: None,
         }
@@ -940,6 +967,17 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_autofocus_first(mut self, on: bool) -> Self {
         self.autofocus_first = on;
+        self
+    }
+
+    /// [`App::with_autofocus_first`], landing on the focusable node named
+    /// `id` rather than the first one: for a surface whose main widget is
+    /// not first in reading order (the launcher's search box, after its
+    /// rail). While no such node is laid out, the first one takes it.
+    #[must_use]
+    pub fn with_autofocus_id(mut self, id: &str) -> Self {
+        self.autofocus_first = true;
+        self.autofocus_id = Some(Rc::from(id));
         self
     }
 
@@ -1161,7 +1199,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .take()
             .unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT));
         let mut fonts = self.fonts.take().unwrap_or_default();
-        let mut icons = self.icons.take().unwrap_or_else(IconTheme::from_env);
+        // No frame comes after the last one: icons are drawn on the spot.
+        let mut icons = self
+            .icons
+            .take()
+            .unwrap_or_else(|| IconTheme::from_icon_env(&IconEnv::from_env()));
         let mut clipboard = Clipboard::offscreen();
         let dyn_clock: Rc<dyn Clock> = clock.clone();
 
@@ -1193,8 +1235,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -1237,6 +1281,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 ScriptStep::Capture => capture = true,
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
+                    rt.tip.on_input(&ev);
                     if let InputEvent::PopupDone(key) = &ev {
                         close_popup(&mut rt, *key);
                         if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(*key)) {
@@ -1308,6 +1353,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         positioner,
                         view,
                     } => {
+                        rt.tip.hide();
                         let key = PopupKey(rt.next_popup_key);
                         rt.next_popup_key += 1;
                         let root = Node::with_classes("popup", &["background"]);
@@ -1375,6 +1421,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &dyn_clock,
                 &mut surface,
             )?;
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &dyn_clock,
+            };
+            tooltip::update_offscreen(&mut rt, &mut surface, size, theme)?;
 
             if capture {
                 frames.frames.push(read_rgba(&surface, size));
@@ -1598,6 +1651,35 @@ fn open_popup<Msg: Clone + 'static>(
             .allocation(node)
             .map_or(positioner.anchor_rect, |a| a.border_box),
     };
+    // The compositor places the real surface from the positioner's gravity;
+    // offscreen there is no compositor, so this is the one placement a menu
+    // positioner always means -- under the anchor's bottom-left corner.
+    let origin = (anchor_rect.x, anchor_rect.y + anchor_rect.height);
+    let size = positioner.size;
+    let env = &rt.env;
+    let surface = popup_surface(
+        key, root, origin, size, view, env, sheet, fonts, icons, clock,
+    );
+    rt.popups.push(surface);
+}
+
+/// The retained tree of one popup surface, `view` built into it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the build's five borrows, and what `open_popup` was given"
+)]
+fn popup_surface<Msg: Clone + 'static>(
+    key: PopupKey,
+    root: Node,
+    origin: (f32, f32),
+    size: (u32, u32),
+    view: &Rc<dyn Fn() -> View<Msg>>,
+    env: &ResolveEnv,
+    sheet: &CompiledSheet,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clock: &Rc<dyn Clock>,
+) -> PopupSurface<Msg> {
     let mut surface = PopupSurface {
         key,
         root,
@@ -1606,12 +1688,8 @@ fn open_popup<Msg: Clone + 'static>(
         anims: Animations::new(),
         containers: HashMap::new(),
         layout: LayoutTree::new(),
-        // The compositor places the real surface from the positioner's
-        // gravity; offscreen there is no compositor, so this is the one
-        // placement a menu positioner always means -- under the anchor's
-        // bottom-left corner.
-        origin: (anchor_rect.x, anchor_rect.y + anchor_rect.height),
-        size: positioner.size,
+        origin,
+        size,
         view: Rc::clone(view),
     };
     let described = view();
@@ -1620,7 +1698,7 @@ fn open_popup<Msg: Clone + 'static>(
         fonts,
         icons,
         clock,
-        env: &rt.env,
+        env,
     };
     reconcile(
         &surface.root,
@@ -1635,7 +1713,7 @@ fn open_popup<Msg: Clone + 'static>(
         },
     );
     containers_of(&surface.instances, &mut surface.containers);
-    rt.popups.push(surface);
+    surface
 }
 
 /// The longest input that arrived together puts off a paint.
@@ -1919,6 +1997,22 @@ fn focus_in_tree<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
     rt.focus.focus().filter(inside).or_else(below)
 }
 
+/// Where an autofocusing app's focus lands: the node it named, else the
+/// first focusable one.
+fn autofocus_target<Msg>(rt: &Runtime<Msg>) -> Option<Node> {
+    rt.autofocus_id
+        .as_deref()
+        .and_then(|id| {
+            rt.root.descendants().find(|node| {
+                node.id().is_some_and(|got| got.as_str() == id)
+                    && crate::window::focus::is_focusable(node, &rt.layout)
+                    && !is_insensitive(node)
+                    && !is_hidden(&rt.layout, node)
+            })
+        })
+        .or_else(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
+}
+
 /// Move the focus off a node that is gone: the row an action removed, or the
 /// menu item that closed its own popup. Left there it would swallow every key,
 /// and count as a focus for `KeyboardEnter` to leave alone.
@@ -1938,13 +2032,15 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
             .window_focus
             .take()
             .filter(|node| rt.root.is_ancestor_of(node))
-            .or_else(|| {
-                rt.autofocus_first
-                    .then(|| navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward))
-                    .flatten()
-            });
+            .or_else(|| rt.autofocus_first.then(|| autofocus_target(rt)).flatten());
         rt.focus.set_focus(next.as_ref(), FocusCause::Programmatic);
     }
+}
+
+/// Whether `key` presses what has the focus.
+fn presses(key: &crate::window::keyboard::KeyEvent) -> bool {
+    let binding = window_binding(key);
+    matches!(binding, Some(Binding::Activate | Binding::ActivateDefault))
 }
 
 /// Whether `node` is insensitive, itself or through a container.
@@ -2105,12 +2201,12 @@ fn route<Msg: Clone + 'static>(
             // `App::with_autofocus_first(true)` — the B1 launcher — lands
             // focus here. Every other window keeps the neutral behavior
             // (no focus stolen on enter).
-            if rt.autofocus_first && *target == SurfaceTarget::Window && rt.focus.focus().is_none()
+            if rt.autofocus_first
+                && *target == SurfaceTarget::Window
+                && rt.focus.focus().is_none()
+                && let Some(node) = autofocus_target(rt)
             {
-                let next = navigate(&rt.root, &rt.layout, None, FocusDirection::TabForward);
-                if let Some(node) = next {
-                    rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
-                }
+                rt.focus.set_focus(Some(&node), FocusCause::Programmatic);
             }
             *target
         }
@@ -2177,9 +2273,56 @@ fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node,
         .map(|hit| (hit.node.clone(), hit.local))
 }
 
+/// End the press on a widget that was disabled under it: the release is no
+/// click, and nothing it was dragging or repeating goes on. Returns whether
+/// there was one, which no longer looks pressed.
+fn cancel_disabled_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) -> bool {
+    let Some(node) = rt.grab.target().filter(is_insensitive) else {
+        return false;
+    };
+    rt.grab = ImplicitGrab::default();
+    // One that has begun is over with the release, which it still gets.
+    if rt
+        .dnd
+        .as_ref()
+        .is_some_and(|drag| !drag.session.is_dragging())
+    {
+        rt.dnd = None;
+    }
+    let popup = rt.popups.iter().position(|p| p.root.is_ancestor_of(&node));
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    let path = path_to(&rt.instances, &node);
+    let mut cx = Dispatch {
+        styles: &rt.styles,
+        tree: &rt.layout,
+        focus: &mut rt.focus,
+        clipboard,
+        icons,
+        fonts,
+        clock,
+        env: &rt.env,
+        cmds: &mut rt.cmds,
+    };
+    let produced = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
+    rt.queue.extend(produced);
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    true
+}
+
 /// Bring the hover up to date with a new layout under a pointer that did not
-/// move: content scrolled, or a row was added or removed. Returns whether the
-/// hovered node changed, in which case the styles need another pass.
+/// move: content scrolled, or a row was added, removed or disabled. Returns
+/// whether what is hovered or pressed changed, in which case the styles need
+/// another pass.
 fn rehover<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     fonts: &mut FontDatabase,
@@ -2187,17 +2330,18 @@ fn rehover<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> bool {
+    let cancelled = cancel_disabled_press(rt, fonts, icons, clipboard, clock);
     let Some(old) = rt.hovered.clone() else {
-        return false;
+        return cancelled;
     };
     // A popup's nodes live in its own tree, and a press keeps its target.
     if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
-        return false;
+        return cancelled;
     }
     let (x, y) = rt.last_pointer;
     let target = aim(rt, x, y);
     let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
-        return false;
+        return cancelled;
     };
     rt.hovered = Some(new.clone());
     for (node, ev) in [
@@ -2511,7 +2655,14 @@ fn route_surface<Msg: Clone + 'static>(
                     rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
                 }
             } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
-                pending.push((node, Event::Key(key.clone())));
+                // One that was disabled while it had the focus is not to act on
+                // a key. What it is in may: a window's shortcuts still work.
+                let on = std::iter::once(node.clone())
+                    .chain(node.ancestors())
+                    .find(|node| !is_insensitive(node))
+                    // Nor is what it is in to be pressed in its place.
+                    .filter(|on| on.ptr_eq(&node) || !presses(key));
+                pending.extend(on.map(|node| (node, Event::Key(key.clone()))));
             } else if unfocused_popup && let Some(root) = rt.instances.first() {
                 pending.push((root.node.clone(), Event::Key(key.clone())));
             }
@@ -2561,12 +2712,12 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::ImeCommit(text) => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((node, Event::ImeCommit(text.clone())));
             }
         }
         InputEvent::ImeDelete { before, after } => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((
                     node,
                     Event::ImeDelete {
@@ -2604,18 +2755,21 @@ fn route_surface<Msg: Clone + 'static>(
             && !unfocused_popup
             && !key.repeat
             // A button that its own action greyed out still has the focus.
-            && !is_insensitive(&node)
-            && matches!(
-                window_binding(key),
-                Some(Binding::Activate | Binding::ActivateDefault)
-            )
+            && !cx.focus.focus().is_some_and(|node| is_insensitive(&node))
+            && presses(key)
         {
-            out.extend(deliver(
+            let (msgs, used) = deliver_reporting(
                 &mut rt.instances,
                 std::slice::from_ref(&node),
                 &Event::Activate,
                 &mut cx,
-            ));
+            );
+            let idle = !used && msgs.is_empty();
+            out.extend(msgs);
+            if idle && window_binding(key) == Some(Binding::ActivateDefault) {
+                let event = Event::ActivateDefault;
+                out.extend(deliver(&mut rt.instances, &path, &event, &mut cx));
+            }
         }
         // Up and Down go through a popup's rows the same way, as in a menu.
         if let Event::Key(key) = &ev
@@ -3002,10 +3156,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .unwrap_or_else(|| std::mem::take(window.fonts()));
         // The window already selected a theme from the environment; take it
         // rather than building a second one, so the two never disagree.
-        let mut icons = self
-            .icons
-            .take()
-            .unwrap_or_else(|| window.take_icon_theme());
+        // It wakes the window when an icon comes.
+        if let Some(icons) = self.icons.take() {
+            window.set_icon_theme(icons);
+        }
+        let mut icons = window.take_icon_theme();
         let clock: Rc<dyn Clock> = Rc::clone(window.clock());
 
         let mut rt = Runtime {
@@ -3035,8 +3190,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
+            autofocus_id: self.autofocus_id.clone(),
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -3099,6 +3256,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     std::iter::once(&rt.anims).chain(rt.popups.iter().map(|popup| &popup.anims)),
                     shown_at,
                 ),
+                rt.tip.deadline(now).map(|wait| now.saturating_add(wait)),
             ]
             .into_iter()
             .flatten()
@@ -3149,6 +3307,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // HiDPI: the output scale is what icons rasterise at.
                 if let InputEvent::ScaleChanged(factor) = event {
                     icons.set_scale(u32::try_from(*factor).unwrap_or(1));
+                }
+                if let Some(key) = rt.tip.on_input(event) {
+                    window.close_popup(key);
+                }
+                if let InputEvent::PopupDone(key) = event
+                    && rt.tip.is(*key)
+                {
+                    rt.tip.hide();
+                    window.close_popup(*key);
+                    continue;
                 }
                 if let InputEvent::PopupDone(key) = event {
                     // The compositor has already destroyed the surface; drop
@@ -3244,36 +3412,42 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         anchor,
                         positioner,
                         view,
-                    } => match window.open_popup(anchor.clone(), positioner) {
-                        Ok(key) => {
-                            // The payload builds into the popup surface's own
-                            // root, which `Window` created and owns.
-                            if let Some(root) = window.popup_root(key) {
-                                open_popup(
-                                    &mut rt,
-                                    key,
-                                    root,
-                                    &anchor,
-                                    &positioner,
-                                    &view,
-                                    &sheet,
-                                    &mut fonts,
-                                    &mut icons,
-                                    &clock,
-                                );
-                                window.popup_mark_dirty(key);
+                    } => {
+                        // It would be the new popup's parent.
+                        if let Some(key) = rt.tip.hide() {
+                            window.close_popup(key);
+                        }
+                        match window.open_popup(anchor.clone(), positioner) {
+                            Ok(key) => {
+                                // The payload builds into the popup surface's own
+                                // root, which `Window` created and owns.
+                                if let Some(root) = window.popup_root(key) {
+                                    open_popup(
+                                        &mut rt,
+                                        key,
+                                        root,
+                                        &anchor,
+                                        &positioner,
+                                        &view,
+                                        &sheet,
+                                        &mut fonts,
+                                        &mut icons,
+                                        &clock,
+                                    );
+                                    window.popup_mark_dirty(key);
+                                }
+                                if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
-                            if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
-                                rt.queue.push_back(msg);
+                            Err(error) => {
+                                tracing::warn!(?error, "opening a popup failed");
+                                if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
                         }
-                        Err(error) => {
-                            tracing::warn!(?error, "opening a popup failed");
-                            if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
-                                rt.queue.push_back(msg);
-                            }
-                        }
-                    },
+                    }
                     Cmd::ClosePopup(key) => {
                         close_popup(&mut rt, key);
                         window.close_popup(key);
@@ -3451,6 +3625,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     );
                 })?;
             }
+
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+            };
+            tooltip::update(&mut rt, &mut window, theme)?;
 
             last_paint = clock.now();
             pump.painted(committed, moving_surface(&rt, now), now);
@@ -3796,6 +3978,91 @@ mod tests {
         );
     }
 
+    /// A press counts once, and one on a button in the bar is the button's.
+    ///
+    /// Mutation check: have `deliver` ask no `captures`, or `HeaderBarC` not
+    /// look for what is under the press.
+    #[test]
+    fn a_header_bar_is_maximized_by_two_presses_on_itself() {
+        let sheet = CompiledSheet::compile("* { padding: 4px; }");
+        let mut fonts = crate::text::FontDatabase::probe_only();
+        let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+        let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+        let env = ResolveEnv::default();
+        for (on, presses, want) in [
+            (0, 1, false),
+            (0, 2, true),
+            (1, 1, false),
+            (1, 2, false),
+            (2, 1, false),
+            (2, 2, true),
+        ] {
+            let root = Node::new("window");
+            let mut instances: Vec<Instance<Msg>> = Vec::new();
+            let mut cx = BuildCx {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+                env: &env,
+            };
+            let children = [Kind::Button, Kind::Label].map(widget);
+            let bar = children
+                .into_iter()
+                .fold(widget(Kind::HeaderBar), View::child);
+            reconcile(&root, &mut instances, vec![bar], &mut cx);
+            let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
+            let zero = Duration::ZERO;
+            crate::view::render::restyle_tree(&root, &sheet, &env, &mut styles, &mut anims, zero);
+            let direction = crate::layout::BoxDirection::Column;
+            let column =
+                |addr: &crate::view::NodeAddr| (*addr, crate::layout::Container::Box { direction });
+            let containers: HashMap<_, _> = styles.keys().map(column).collect();
+            let mut layout = LayoutTree::new();
+            let mut measure = crate::layout::FixedMeasure(taffy::Size {
+                width: 60.0,
+                height: 32.0,
+            });
+            crate::view::render::layout_tree(
+                &root,
+                &styles,
+                &containers,
+                &mut layout,
+                &env,
+                (Some(200.0), Some(200.0)),
+                &mut measure,
+            )
+            .expect("the tree lays out");
+            let bar = &instances[0];
+            let target = [&bar.node, &bar.children[0].node, &bar.children[1].node][on].clone();
+            let mut cmds: Vec<Cmd<Msg>> = Vec::new();
+            let mut focus = <FocusRing as Default>::default();
+            let mut clipboard = crate::window::selection::Clipboard::offscreen();
+            let mut cx = Dispatch {
+                styles: &styles,
+                tree: &layout,
+                focus: &mut focus,
+                clipboard: &mut clipboard,
+                icons: &mut icons,
+                fonts: &mut fonts,
+                clock: &clock,
+                env: &env,
+                cmds: &mut cmds,
+            };
+            let path = path_to(&instances, &target);
+            let press = Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                local: (6.0, 6.0),
+                serial: 1,
+            };
+            for _ in 0..presses {
+                deliver(&mut instances, &path, &press, &mut cx);
+            }
+            let maximized = matches!(cmds[..], [Cmd::ToggleMaximized]);
+            assert_eq!(maximized, want, "{presses} on child {on}: {cmds:?}");
+        }
+    }
+
     /// A `Runtime` over `root`/`instances` with everything else empty.
     fn runtime<Msg>(root: Node, instances: Vec<Instance<Msg>>) -> Runtime<Msg> {
         Runtime {
@@ -3825,8 +4092,10 @@ mod tests {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: false,
+            autofocus_id: None,
             press_dismisses_popups: false,
         }
     }
@@ -4229,6 +4498,57 @@ mod tests {
         let a: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(0, x, 20)).collect();
         let b: Vec<Option<(u8, u8, u8, u8)>> = (0..80).map(|x| frames.pixel(1, x, 20)).collect();
         assert_ne!(a, b, "the label did not repaint after the model changed");
+    }
+
+    /// `with_autofocus_id` lands on the named widget past an earlier
+    /// focusable one, and on the first one when the name is not there.
+    // Mutation check: ignore the id in `autofocus_target` and the first run
+    // focuses "first".
+    #[test]
+    fn autofocus_by_id_skips_earlier_widgets() {
+        use crate::layout::Align;
+        use crate::view::builders::{box_, button};
+        use crate::widgets::Orientation;
+        let focused = |id: &str| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            App::new(
+                (),
+                move |(): &mut (), msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                |(): &()| {
+                    box_(
+                        Orientation::Vertical,
+                        [
+                            button("a").id("first").on_focus_in("first"),
+                            button("b").id("second").on_focus_in("second"),
+                        ],
+                    )
+                    .halign(Align::Fill)
+                },
+            )
+            .with_autofocus_id(id)
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 120),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the offscreen loop runs");
+            log.borrow().clone()
+        };
+        assert_eq!(focused("second"), ["second"]);
+        assert_eq!(focused("absent"), ["first"]);
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind

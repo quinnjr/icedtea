@@ -33,11 +33,9 @@
 //!   (the crate's props are not layout-aware -- `ScrolledWindowC`'s own
 //!   `ContentBounds` doc makes the same point), so there is nothing for
 //!   `visible_range` to compute yet. `build` seeds exactly one bound
-//!   placeholder row when the model is non-empty, the same accommodation
-//!   `ListBoxC`/`FlowBoxC::build` make for `build_widget`'s bare-controller
-//!   fixture test (dead code once a real `set_metrics` call establishes real
-//!   geometry, which every interaction test below does before touching the
-//!   pool).
+//!   row when the model is non-empty, and so does `rebind` for a list that got
+//!   its first item later (`seed`): the first layout pass measures it, and
+//!   `adopt_metrics` takes the row height from there.
 //! * `ListItem` has no `classes` field (only `id`/`text`/`subtitle`/`icon`)
 //!   and its label field is named `text`, not `label` -- the task's own test
 //!   snippet's `ListItem { id, label, icon, classes }` literal does not
@@ -55,10 +53,12 @@ use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, LayoutTree, Rect};
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props};
 use crate::widgets::types::{ItemFactory, Selection, SelectionMode};
-use crate::widgets::{Universal, local_rect, prop_bool, prop_u16, set_container};
+use crate::widgets::{
+    Universal, focus_on_press, is_for_child, local_rect, prop_bool, prop_u16, set_container,
+};
 use crate::window::pointer::{Kinetic, Scroll, ScrollSource};
 
 /// Rows kept beyond the viewport, above and below, so a one-pixel scroll
@@ -119,10 +119,27 @@ pub struct ListViewC {
     /// does, so `next_deadline` can ask for frames while it decelerates and
     /// stop when it is done.
     kinetic_active: bool,
+    /// Whether this, or the widget it is in, has the focus.
+    focused: bool,
     universal: Universal,
 }
 
 impl ListViewC {
+    /// Show `model`, from where the old one was scrolled to if it goes on that
+    /// far.
+    pub(crate) fn set_model(&mut self, model: Rc<[ListItem]>) {
+        self.model = model;
+        let count = self.model.len();
+        self.selection.retain_below(count);
+        within_model(
+            count,
+            (count, self.row_height, self.viewport),
+            &mut self.offset,
+            &mut self.cursor,
+        );
+        self.rebind(self.viewport);
+    }
+
     /// Which model indices the viewport covers, given the current offset.
     #[must_use]
     pub fn visible_range(&self, viewport: f32) -> std::ops::Range<usize> {
@@ -146,6 +163,23 @@ impl ListViewC {
         first..end.max(first)
     }
 
+    /// Before anything is known of the layout, have one row if there is an
+    /// item: it is what the height of all of them is taken from.
+    fn seed(&mut self) {
+        for row in self.pool.drain(..) {
+            row.detach();
+        }
+        if let Some(item) = self.model.first() {
+            let row = Node::with_classes("row", &["activatable"]);
+            self.node.append_child(&row);
+            let content = self.factory.bind(0, item);
+            crate::widgets::set_text(&row, &content.label);
+            crate::widgets::set_row_classes(&row, &content.classes);
+            crate::widgets::set_row_index(&row, 0);
+            self.pool.push(row);
+        }
+    }
+
     /// Grow or shrink the pool to the visible range and rebind every row.
     ///
     /// A rebind is `set_text`/`set_row_classes`/a `:selected` flip on a node
@@ -154,7 +188,11 @@ impl ListViewC {
     /// survive scrolling. A no-op while real metrics are not yet known (see
     /// the module doc); use [`ListViewC::set_metrics`] to establish them.
     pub fn rebind(&mut self, viewport: f32) {
-        if self.row_height <= 0.0 || !self.row_height.is_finite() {
+        // No items, no rows, whatever their height would be.
+        let measured = self.row_height > 0.0 && self.row_height.is_finite();
+        if !measured && !self.model.is_empty() {
+            self.seed();
+            self.dirty = true;
             return;
         }
         let range = self.visible_range(viewport);
@@ -180,6 +218,7 @@ impl ListViewC {
             row.set_state(PseudoStates::SELECTED, self.selection.contains(index));
             crate::widgets::set_row_index(row, index);
         }
+        self.mark_cursor();
     }
 
     /// The pool slot a point (in this controller's own root-node space)
@@ -204,6 +243,17 @@ impl ListViewC {
             }
         }
         changed
+    }
+
+    /// The keyboard's place in the list, on the pooled node that shows it: the
+    /// theme has its ring there.
+    fn mark_cursor(&self) {
+        for node in &self.pool {
+            let here = self.focused
+                && self.cursor.is_some()
+                && crate::widgets::row_index_of(node) == self.cursor;
+            node.set_state(PseudoStates::FOCUS, here);
+        }
     }
 
     /// Push the selection onto the pooled rows' `:selected` state.
@@ -248,14 +298,7 @@ impl ListViewC {
         styles: &crate::view::StyleMap,
         fonts: &mut crate::text::FontDatabase,
     ) -> Option<f32> {
-        let row = self.pool.first()?;
-        let style = styles.get(&crate::view::node_addr(row))?;
-        let (_, min_h) = style.min_size((0.0, 0.0));
-        let text = crate::widgets::row_text_height(row, style, fonts).unwrap_or(0.0);
-        let [pad_top, _, pad_bottom, _] = style.padding(0.0);
-        let [top, _, bottom, _] = style.border_widths();
-        let height = min_h.max(text) + pad_top + pad_bottom + top + bottom;
-        (height.is_finite() && height > 0.0).then_some(height)
+        crate::widgets::pooled_extent(self.pool.first()?, styles, fonts).map(|(_, height)| height)
     }
 
     /// **The viewport is the extent this view was *asked* to be, never what
@@ -340,6 +383,29 @@ impl ListViewC {
         }
     }
 
+    /// Scroll as little as brings the row the keyboard is at into view.
+    fn reveal(&mut self) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let measured = self.row_height.is_finite() && self.row_height > 0.0;
+        if !measured || !self.viewport.is_finite() {
+            return;
+        }
+        let whole = (self.viewport / self.row_height).floor().max(1.0);
+        let last = cursor as f32 * self.row_height;
+        let first = (cursor as f32 + 1.0 - whole).max(0.0) * self.row_height;
+        let offset = self.offset.clamp(first, last.max(first));
+        if offset != self.offset {
+            // At the end this may be a part of a row past `max_offset`, for the
+            // last row to be whole.
+            self.offset = offset;
+            self.kinetic.cancel();
+            self.rebind(self.viewport);
+            self.dirty = true;
+        }
+    }
+
     // -- Test/headless hooks, one-line accessors over a type-erased
     // controller (`ScrolledWindowC::set_extent`'s own pattern). --
 
@@ -416,6 +482,27 @@ impl ListViewC {
     }
 }
 
+/// Bring the scroll offset and the keyboard's place in a list back into a model
+/// of `count` items, which are `(lines, height of one, height to show them in)`.
+///
+/// The end is where `reveal` scrolls to: the last line is whole there.
+pub(crate) fn within_model(
+    count: usize,
+    (lines, height, viewport): (usize, f32, f32),
+    offset: &mut f32,
+    cursor: &mut Option<usize>,
+) {
+    let measured = height.is_finite() && height > 0.0 && viewport.is_finite();
+    let end = if measured {
+        let whole = (viewport / height).floor().max(1.0);
+        (lines as f32 - whole).max(0.0) * height
+    } else {
+        0.0
+    };
+    *offset = offset.clamp(0.0, end);
+    *cursor = cursor.and_then(|at| Some(at.min(count.checked_sub(1)?)));
+}
+
 /// The rect spanning two points, normalised so width/height are never
 /// negative -- `FlowBoxC`'s own `band_of`.
 fn band_of(a: (f32, f32), b: (f32, f32)) -> Rect {
@@ -468,36 +555,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
             press_origin: None,
             press_hit: None,
             dirty: true,
+            focused: false,
             kinetic_active: false,
             universal: Universal::new(node, Kind::ListView),
         };
-        // `rebind` is a no-op before real metrics exist (module doc), so the
-        // fixture's one required `row` line, over `build_widget`'s bare
-        // controller, can only come from a placeholder built here directly.
-        // Dead code for every real widget instance, which gets real metrics
-        // from its first layout pass long before an application can observe
-        // the pool.
-        if let Some(item) = me.model.first() {
-            let row = Node::with_classes("row", &["activatable"]);
-            me.node.append_child(&row);
-            let content = me.factory.bind(0, item);
-            crate::widgets::set_text(&row, &content.label);
-            crate::widgets::set_row_classes(&row, &content.classes);
-            crate::widgets::set_row_index(&row, 0);
-            me.pool.push(row);
-        }
+        me.seed();
         me
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match name {
             PropName::Model => {
-                self.model = match value {
+                self.set_model(match value {
                     Prop::Items(items) => Rc::clone(items),
                     _ => Rc::from(&[][..]),
-                };
-                self.selection.retain_below(self.model.len());
-                self.rebind(self.viewport);
+                });
             }
             PropName::ItemFactory => {
                 self.factory = match value {
@@ -562,9 +634,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
+        if cx.phase == Phase::Target && matches!(ev, Event::FocusIn { .. } | Event::FocusOut) {
+            self.focused = matches!(ev, Event::FocusIn { .. });
+        }
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
@@ -599,11 +678,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
                 } else if let Some(slot) = self.press_hit
+                    && self.slot_at(cx.tree, *local) == Some(slot)
                     && let Some(row) = self.pool.get(slot)
                     && let Some(index) = crate::widgets::row_index_of(row)
                 {
@@ -629,9 +709,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 }
                 cx.handled = true;
             }
-            Event::Key(key) if key.pressed => {
+            Event::Key(key) if key.pressed && !self.model.is_empty() => {
+                let before = self.cursor;
                 let count = self.model.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 match sym {
                     keysyms::KEY_Down => {
@@ -651,13 +732,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                         }
                         cx.handled = true;
                     }
+                    keysyms::KEY_Home | keysyms::KEY_End if count > 0 => {
+                        let to = if sym == keysyms::KEY_Home {
+                            0
+                        } else {
+                            count - 1
+                        };
+                        self.cursor = Some(to);
+                        if self.selection.mode() != SelectionMode::Multiple {
+                            changed = self.selection.select(to);
+                        }
+                        cx.handled = true;
+                    }
                     keysyms::KEY_space if self.selection.mode() == SelectionMode::Multiple => {
                         if let Some(cursor) = self.cursor {
                             changed = self.selection.toggle(cursor);
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.selection.mode() == SelectionMode::Multiple => {
+                    keysyms::KEY_a
+                        if ctrl && !shifted && self.selection.mode() == SelectionMode::Multiple =>
+                    {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }
@@ -671,6 +766,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                     }
                     _ => {}
                 }
+                if cx.handled {
+                    self.reveal();
+                    if self.cursor != before {
+                        cx.focus.note_moved_within();
+                    }
+                }
             }
             _ => {}
         }
@@ -682,7 +783,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 out.insert(0, msg);
             }
         }
+        self.mark_cursor();
         out
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        // From the first arrow key on the selected row shows where it is.
+        self.cursor.is_none().then_some(alloc.border_box)
     }
 
     fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

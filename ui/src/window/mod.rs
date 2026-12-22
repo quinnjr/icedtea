@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{
     ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
@@ -990,6 +990,23 @@ impl Watches {
     }
 }
 
+fn is_from(event: &InputEvent, watch: WatchId) -> bool {
+    matches!(event, InputEvent::FdReady(id) if *id == watch)
+}
+
+/// Have `icons` tell `news` when there is another icon than was painted.
+fn tell_of_icons(
+    icons: &mut crate::icons::IconTheme,
+    news: Option<&(crate::view::Inbox<()>, WatchId)>,
+) {
+    if let Some((inbox, _)) = news {
+        let news = inbox.sender();
+        icons.on_change(move || {
+            let _ = news.send(());
+        });
+    }
+}
+
 /// Block until `ready`, the surface closes, or `timeout` expires.
 ///
 /// wayland-client 0.31's bounded-wait shape: dispatch what is queued,
@@ -1255,6 +1272,9 @@ pub struct Window {
     /// `Window` directly gets the user's real icons; replaceable through
     /// [`Window::set_icon_theme`] for a client that wants a hermetic one.
     icons: crate::icons::IconTheme,
+    /// Where the icon theme says that an icon came: it is painted anew then.
+    /// `None` if there could be no pipe.
+    icon_news: Option<(crate::view::Inbox<()>, WatchId)>,
     clock: Rc<dyn Clock>,
     /// `Window::render` gates its first attach on this.
     phase: MapPhase,
@@ -1449,6 +1469,18 @@ impl Window {
         // `wl_surface.preferred_buffer_scale` already reported.
         let mut icons = crate::icons::IconTheme::from_env();
         icons.set_scale(u32::try_from(state.scale).unwrap_or(1));
+        let mut watches = Watches::default();
+        let icon_news = match crate::view::Inbox::new() {
+            Ok((inbox, _)) => inbox.watch_fd().ok().map(|fd| {
+                let id = watches.add(fd, Interest::Read);
+                (inbox, id)
+            }),
+            Err(err) => {
+                tracing::warn!(%err, "no pipe: icons show up with the next repaint");
+                None
+            }
+        };
+        tell_of_icons(&mut icons, icon_news.as_ref());
         Ok(Self {
             conn,
             queue,
@@ -1467,6 +1499,7 @@ impl Window {
             sheet,
             fonts,
             icons,
+            icon_news,
             clock: Rc::new(MonotonicClock::new()),
             phase: MapPhase::Configured,
             dirty: true,
@@ -1476,7 +1509,7 @@ impl Window {
             next_popup_key: 1,
             clipboard: None,
             texts: std::collections::HashMap::new(),
-            watches: Watches::default(),
+            watches,
         })
     }
 
@@ -1513,6 +1546,20 @@ impl Window {
             self.state.events.push(InputEvent::Key(event));
         }
         let mut batch = std::mem::take(&mut self.state.events);
+        if let Some((inbox, watch)) = &self.icon_news
+            && batch.iter().any(|event| is_from(event, *watch))
+        {
+            // Nobody else's business. The pipe first: what comes after that
+            // wakes again.
+            batch.retain(|event| !is_from(event, *watch));
+            inbox.drain_pipe();
+            inbox.drain_into(&mut std::collections::VecDeque::new());
+            self.dirty = true;
+            self.repaint_due = true;
+            for popup in &mut self.popups {
+                popup.dirty = true;
+            }
+        }
         // A `wl_callback.done` carries a compositor timestamp in an unrelated
         // clock domain, so the dispatch pushes `Frame { now: Duration::ZERO }`
         // and the reading of *our* clock -- the one `AnimationState` and the
@@ -1562,6 +1609,27 @@ impl Window {
     #[must_use]
     pub fn root(&self) -> &Node {
         &self.root
+    }
+
+    /// Limit where this surface takes pointer input to `rect`, in
+    /// surface-local pixels; `None` restores the whole surface.
+    ///
+    /// For a surface that draws outside its hit area (the launcher's drop
+    /// shadow): a click on the shadow reaches whatever is beneath it.
+    /// Double-buffered: it applies with the next frame's commit.
+    pub fn set_input_region(&self, rect: Option<(i32, i32, i32, i32)>) {
+        let surface = self.surface.wl_surface();
+        match (rect, self.state.compositor.as_ref()) {
+            (Some((x, y, width, height)), Some(compositor)) => {
+                let region = compositor.create_region(&self.qh, ());
+                region.add(x, y, width, height);
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            _ => {
+                surface.set_input_region(None);
+            }
+        }
     }
 
     /// Every laid-out node of this window's tree, labelled and centred.
@@ -1623,7 +1691,9 @@ impl Window {
     /// Every live watch, in registration order.
     #[must_use]
     pub fn watches(&self) -> Vec<WatchId> {
-        self.watches.ids()
+        let mut ids = self.watches.ids();
+        ids.retain(|id| self.icon_news.as_ref().is_none_or(|(_, own)| own != id));
+        ids
     }
 
     /// The icon theme this window's own paints resolve through.
@@ -1657,6 +1727,7 @@ impl Window {
     /// reactive loop resolve icons through the same theme.
     pub fn set_icon_theme(&mut self, mut icons: crate::icons::IconTheme) {
         icons.set_scale(u32::try_from(self.state.scale).unwrap_or(1));
+        tell_of_icons(&mut icons, self.icon_news.as_ref());
         self.icons = icons;
         self.dirty = true;
     }
@@ -2147,14 +2218,39 @@ impl Window {
     pub fn open_popup(
         &mut self,
         parent: PopupAnchorPoint,
-        mut positioner: Positioner,
+        positioner: Positioner,
     ) -> Result<PopupKey, SurfaceError> {
-        if let PopupAnchorPoint::Node(node) = &parent {
+        self.open_popup_surface(&parent, positioner, None)
+    }
+
+    /// Open a popup for `root` that only shows something: it takes no grab,
+    /// and no pointer input, which goes to what is beneath it.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_popup`](Self::open_popup).
+    pub(crate) fn open_tooltip(
+        &mut self,
+        positioner: Positioner,
+        root: Node,
+    ) -> Result<PopupKey, SurfaceError> {
+        let anchor = PopupAnchorPoint::Rect(positioner.anchor_rect);
+        self.open_popup_surface(&anchor, positioner, Some(root))
+    }
+
+    /// `tooltip` is the root of one, `None` for a menu.
+    fn open_popup_surface(
+        &mut self,
+        parent: &PopupAnchorPoint,
+        mut positioner: Positioner,
+        tooltip: Option<Node>,
+    ) -> Result<PopupKey, SurfaceError> {
+        if let PopupAnchorPoint::Node(node) = parent {
             let alloc = self.layout.allocation(node).ok_or(SurfaceError::Protocol(
                 "the popup's anchor node is not laid out",
             ))?;
             positioner.anchor_rect = alloc.border_box;
-        } else if let PopupAnchorPoint::Rect(rect) = &parent {
+        } else if let PopupAnchorPoint::Rect(rect) = parent {
             positioner.anchor_rect = *rect;
         }
         positioner.validate()?;
@@ -2214,7 +2310,13 @@ impl Window {
                 Surface::Popup(p) => p.cursor.clone(),
             },
         };
-        if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
+        if tooltip.is_some() {
+            if let Some(compositor) = &self.state.compositor {
+                let nothing = compositor.create_region(&self.qh, ());
+                wl_surface.set_input_region(Some(&nothing));
+                nothing.destroy();
+            }
+        } else if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
             // A menu takes the seat: a click outside dismisses the whole chain
             // and keyboard focus returns to the parent, which is the
             // compositor's job once the grab exists.
@@ -2234,7 +2336,7 @@ impl Window {
         self.popups.push(PopupWindow {
             key,
             surface: Surface::Popup(popup),
-            root: Node::with_classes("popup", &["background"]),
+            root: tooltip.unwrap_or_else(|| Node::with_classes("popup", &["background"])),
             layout: crate::layout::LayoutTree::new(),
             styles: StyleMap::new(),
             anim: AnimationState::new(),
@@ -3096,6 +3198,7 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
 }
 
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);

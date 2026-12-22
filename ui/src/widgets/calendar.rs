@@ -38,7 +38,8 @@ use crate::paint::fill_paint;
 use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
+use crate::widgets::{PointerState, content_rect_local, focus_on_press, is_for_child, shift_event};
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// A `GtkCalendar` showing `year`/`month` with `day` selected.
 #[must_use]
@@ -135,6 +136,10 @@ pub struct CalendarC {
     pub grid: Node,
     /// One `label` per day cell, ascending.
     pub day_nodes: Vec<Node>,
+    /// The day the keyboard is at.
+    cursor: u32,
+    /// The year and month those are of.
+    laid_out: Option<(i32, u32)>,
     /// One press/hover latch per day cell, parallel to `day_nodes`.
     ///
     /// One shared [`PointerState`] cannot work here: `on_event` walks every
@@ -227,26 +232,88 @@ impl CalendarC {
         ))
     }
 
-    /// Rebuild the day grid for `shown`.
-    fn rebuild(&mut self) {
-        for node in self.day_nodes.drain(..) {
-            node.detach();
+    /// Show the month `by` months from this one.
+    fn turn(&mut self, by: i32) {
+        let month = self.shown.1 as i32 - 1 + by;
+        self.shown.0 = self.shown.0.saturating_add(month.div_euclid(12));
+        self.shown.1 = month.rem_euclid(12) as u32 + 1;
+        self.cursor = self
+            .cursor
+            .min(Self::days_in_month(self.shown.0, self.shown.1));
+        self.rebuild();
+    }
+
+    /// Go `by` days on, into another month if need be.
+    fn go(&mut self, by: i32) {
+        let days = Self::days_in_month(self.shown.0, self.shown.1) as i32;
+        let day = self.cursor as i32 + by;
+        if day < 1 {
+            self.turn(-1);
+            let days = Self::days_in_month(self.shown.0, self.shown.1) as i32;
+            self.cursor = (day + days) as u32;
+        } else if day > days {
+            self.turn(1);
+            self.cursor = (day - days) as u32;
+        } else {
+            self.cursor = day as u32;
         }
-        self.pointers.clear();
+    }
+
+    /// What a key does. `false` for one that is not the calendar's.
+    fn key(&mut self, key: &crate::window::keyboard::KeyEvent) -> bool {
+        use xkbcommon::xkb::keysyms;
+        match window_binding(key) {
+            Some(Binding::Move(FocusDirection::Left)) => self.go(-1),
+            Some(Binding::Move(FocusDirection::Right)) => self.go(1),
+            Some(Binding::Move(FocusDirection::Up)) => self.go(-7),
+            Some(Binding::Move(FocusDirection::Down)) => self.go(7),
+            _ => match u32::from(key.keysym) {
+                keysyms::KEY_Prior | keysyms::KEY_KP_Prior if key.pressed => self.turn(-1),
+                keysyms::KEY_Next | keysyms::KEY_KP_Next if key.pressed => self.turn(1),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    /// Tell the application that the day the keyboard is at was chosen.
+    fn choose<Msg: Clone + 'static>(&self, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        cx.handled = true;
+        let (year, month) = self.shown;
+        let iso = format!("{year:04}-{month:02}-{:02}", self.cursor);
+        cx.handlers
+            .fire_text(EventKind::DateSelected, &iso)
+            .into_iter()
+            .collect()
+    }
+
+    /// Bring the day grid up to date: new days only for another month.
+    fn rebuild(&mut self) {
         let days = Self::days_in_month(self.shown.0, self.shown.1);
-        for day in 1..=days {
-            let mut classes: Vec<&str> = vec!["day-number"];
-            if (self.marks >> day) & 1 == 1 {
-                classes.push("today");
+        if self.laid_out != Some(self.shown) {
+            self.laid_out = Some(self.shown);
+            for node in self.day_nodes.drain(..) {
+                node.detach();
             }
-            let node = Node::with_classes("label", &classes);
+            self.pointers.clear();
+            for _ in 1..=days {
+                let node = Node::new("label");
+                self.grid.append_child(&node);
+                self.day_nodes.push(node);
+                self.pointers.push(PointerState::default());
+            }
+        }
+        for (day, node) in (1..=days).zip(&self.day_nodes) {
+            let marked = (self.marks >> day) & 1 == 1;
+            node.set_classes(if marked {
+                &["day-number", "today"]
+            } else {
+                &["day-number"]
+            });
             node.set_state(
                 PseudoStates::SELECTED,
                 self.selected == (self.shown.0, self.shown.1, day),
             );
-            self.grid.append_child(&node);
-            self.day_nodes.push(node);
-            self.pointers.push(PointerState::default());
         }
     }
 }
@@ -283,6 +350,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
             header,
             grid,
             day_nodes: Vec::new(),
+            cursor: day.min(Self::days_in_month(year, month)),
+            laid_out: None,
             pointers: Vec::new(),
             texts: None,
         };
@@ -302,13 +371,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
             }
             (PropName::Value, Prop::Float(d)) => {
                 self.selected.2 = d.clamp(1.0, 31.0) as u32;
+                self.cursor = self.selected.2;
             }
             (PropName::Detail, Prop::Int(mask)) => {
                 self.marks = u32::try_from(*mask).unwrap_or(0);
             }
             _ => return,
         }
+        self.cursor = self
+            .cursor
+            .min(Self::days_in_month(self.shown.0, self.shown.1));
         self.rebuild();
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        self.day_cell(alloc.content_box, self.cursor)
     }
 
     fn measure(
@@ -408,6 +485,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // `local_rect(cx.tree, cx.node, day_node)` is `None` on every event --
         // the day labels are subnodes this controller appends itself, which
         // the reconciler never gives a taffy node -- so this whole body used
@@ -416,6 +496,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
         let Some(content) = content_rect_local(cx.tree, cx.node) else {
             return Vec::new();
         };
+        focus_on_press(ev, cx);
+        if matches!(ev, Event::Activate) {
+            return self.choose(cx);
+        }
+        if let Event::Key(key) = ev {
+            cx.handled = self.key(key);
+            if cx.handled {
+                cx.focus.note_moved_within();
+            }
+            return Vec::new();
+        }
         for index in 0..self.day_nodes.len() {
             #[allow(
                 clippy::cast_possible_truncation,
@@ -438,13 +529,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             ) {
-                cx.handled = true;
-                let day = index as u32 + 1;
-                let iso = format!("{:04}-{:02}-{:02}", self.shown.0, self.shown.1, day);
-                if let Some(msg) = cx.handlers.fire_text(EventKind::DateSelected, &iso) {
-                    return vec![msg];
-                }
-                return Vec::new();
+                self.cursor = index as u32 + 1;
+                return self.choose(cx);
             }
         }
         Vec::new()

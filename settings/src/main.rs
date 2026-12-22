@@ -61,6 +61,7 @@ fn sheet() -> CompiledSheet {
 }
 
 fn main() {
+    icedtea_ui::icons::helper::enter();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

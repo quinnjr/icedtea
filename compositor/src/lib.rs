@@ -8,6 +8,7 @@ pub mod backend;
 pub mod config_combo;
 pub mod dbus;
 pub mod decoration;
+pub mod icons;
 pub mod ime_overlay;
 pub mod input;
 pub mod input_method;
@@ -343,6 +344,10 @@ pub fn run() -> wlr::Result<()> {
     // `spawn_wallpaper` hand the worker a `try_clone`d copy is the same
     // pattern `config_reload_wake`/`spawn_config_reload` already use.
     state.set_wallpaper_wake(wallpaper_wake_write);
+
+    let (icon_wake_write, icon_wake_id) =
+        backend::wake_source(&runtime).expect("failed to register the title-icon wake pipe");
+    state.set_icon_wake(icon_wake_write, icon_wake_id);
 
     state.attach_lock_record(&runtime, lock_record);
     if let Some(boot_lock) = boot_lock {

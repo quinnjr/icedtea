@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{
+    CapturedFrame, Compositor, ScreencopyClient, VirtualKeyboardClient, VirtualPointerClient,
+};
 
 /// `settings/src/main.rs`'s own `APP_ID`, duplicated here rather than shared
 /// (this module is self-contained by design, see the module docs above).
@@ -164,6 +166,8 @@ pub struct SettingsDriver {
     report: PathBuf,
     screencopy: ScreencopyClient,
     pointer: VirtualPointerClient,
+    /// There before the window is, which would bind no keyboard otherwise.
+    pub keyboard: VirtualKeyboardClient,
     output: (u32, u32),
     /// The desktop's own colour, sampled *before* the window ever opened —
     /// used only to detect the settings process's first paint
@@ -230,6 +234,7 @@ impl SettingsDriver {
         let boot_background = pixel_at(&empty, w as u32 - 3, h as u32 / 2)
             .expect("the background probe is inside the frame");
 
+        let keyboard = VirtualKeyboardClient::spawn(&socket);
         let home = tempfile::tempdir().expect("temp XDG_CONFIG_HOME");
         let report = home.path().join("probe.txt");
         let theme_path = home.path().join("theme.css");
@@ -256,6 +261,7 @@ impl SettingsDriver {
             report,
             screencopy,
             pointer,
+            keyboard,
             output: (w as u32, h as u32),
             boot_background,
             page_root: page.to_string(),

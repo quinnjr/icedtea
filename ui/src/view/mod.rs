@@ -279,6 +279,9 @@ pub enum PropName {
     /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
     /// same id scrolled out of view since.
     ScrollRequest,
+    /// `Prop::Str`: what an assistive technology calls the widget, when that is
+    /// not the text it shows.
+    AccessibleName,
 }
 
 impl PropName {
@@ -1042,6 +1045,10 @@ impl Kind {
     ///
     /// A `View` may override it with [`View::focusable`]; this is only the
     /// starting value the controller writes when the node is built.
+    ///
+    /// The last seven are not focusable in GTK; what they are made of is. Here
+    /// those parts are subnodes without a controller, so the whole takes the
+    /// focus for them, and the arrow keys go between them.
     #[must_use]
     pub fn is_focusable_by_default(self) -> bool {
         matches!(
@@ -1066,13 +1073,19 @@ impl Kind {
                 | Kind::Expander
                 | Kind::Paned
                 | Kind::Notebook
-                | Kind::NotebookTab
                 | Kind::ListBoxRow
                 | Kind::FlowBoxChild
                 | Kind::ListView
                 | Kind::GridView
                 | Kind::ColumnView
                 | Kind::PopoverMenuItem
+                | Kind::PopoverMenu
+                | Kind::PopoverMenuBar
+                | Kind::StackSwitcher
+                | Kind::StackSidebar
+                | Kind::ColorDialog
+                | Kind::FontDialog
+                | Kind::AlertDialog
         )
     }
 
@@ -1626,6 +1639,13 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.prop(PropName::Focusable, on)
     }
 
+    /// The widget's name for assistive technologies, for one whose text says
+    /// less: a cut title, an initial.
+    #[must_use]
+    pub fn accessible_name(self, name: &str) -> Self {
+        self.prop(PropName::AccessibleName, name)
+    }
+
     /// Tooltip text.
     #[must_use]
     pub fn tooltip(self, text: &str) -> Self {
@@ -2123,7 +2143,10 @@ mod tests {
                 .iter()
                 .filter(|k| k.is_focusable_by_default())
                 .count(),
-            27
+            33
         );
+        // Their pages, buttons and items are not nodes that can have it.
+        assert!(Kind::StackSwitcher.is_focusable_by_default());
+        assert!(!Kind::NotebookTab.is_focusable_by_default());
     }
 }

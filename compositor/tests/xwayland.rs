@@ -776,6 +776,203 @@ fn raising_a_managed_x11_window_restacks_it_above_the_other() {
     conn.flush().expect("flush destroy");
 }
 
+/// An icon that arrives for a covered window, and one that leaves fullscreen,
+/// change nothing about what covers it, with `raise_on_focus` off as well: an
+/// X11 window's title bar is made of nodes beside the windows', not in them.
+///
+/// Mutation check: drop `place` from the title's node in `Wayland::sync_ssd`,
+/// or let it remove the nodes of an X11 window that is not decorated, and the
+/// covered icon shows.
+#[test]
+fn a_covered_x11_title_bar_stays_covered() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host; the X11 stacking test cannot run");
+        return;
+    }
+    // No theme but this one, which has one icon.
+    let data = tempfile::tempdir().expect("tempdir");
+    let theme = data.path().join("icons/hicolor");
+    std::fs::create_dir_all(theme.join("apps")).expect("a theme");
+    std::fs::write(
+        theme.join("index.theme"),
+        "[Icon Theme]\nDirectories=apps\n[apps]\nSize=16\nMinSize=1\nMaxSize=512\nType=Scalable\n",
+    )
+    .expect("its index");
+    std::fs::write(
+        theme.join("apps/x-red.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+    )
+    .expect("its icon");
+    // SAFETY: serialized by `X11_TEST_LOCK`, and no compositor thread runs yet.
+    let saved = unsafe {
+        ["XDG_DATA_HOME", "XDG_DATA_DIRS"].map(|key| {
+            let was = std::env::var_os(key);
+            std::env::set_var(key, data.path());
+            (key, was)
+        })
+    };
+    icedtea_icons::helper::install(icedtea_icons::helper::Helper::new(env!(
+        "CARGO_BIN_EXE_icedtea-compositor"
+    )));
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let map = |width: u16, count: usize| {
+        let win = map_managed_x11(&conn, &screen, width, 200);
+        // No text: the icon is all there is on the title bar.
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"",
+        )
+        .expect("clear WM_NAME");
+        conn.flush().expect("flush");
+        let untitled = |s: &icedtea_contract::Snapshot| {
+            s.windows.len() == count && s.windows.iter().all(|w| w.title.is_empty())
+        };
+        assert!(poll_until(&comp, map_timeout(), untitled), "no window");
+        let windows = comp.snapshot().windows;
+        let last = windows.iter().max_by_key(|w| w.id.0).expect("a window");
+        (win, last.id, last.geometry)
+    };
+    // Windows are placed by how many there are, so the second and the third
+    // are in one place.
+    let (first, ..) = map(300, 1);
+    let (below, below_id, at) = map(400, 2);
+    conn.destroy_window(first).expect("destroy the first");
+    conn.flush().expect("flush");
+    assert!(poll_until(&comp, map_timeout(), |s| s.windows.len() == 1));
+    let (above, _, above_at) = map(300, 2);
+    assert_eq!((above_at.x, above_at.y), (at.x, at.y));
+    let (apart, _, apart_at) = map(300, 3);
+
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut red_icon = |of: icedtea_contract::Rectangle| {
+        let (x, y) = (of.x + 16, of.y + i32::from(TITLE_BAR_HEIGHT) / 2);
+        let frame = screen.capture();
+        frame.rgb(x as usize, y as usize) == [255, 0, 0]
+    };
+    let mut wait_for_icon = |of: icedtea_contract::Rectangle| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !red_icon(of) {
+            assert!(Instant::now() < deadline, "the icon at {of:?} never showed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // Icons are looked up in turn: once the second is there, so is the first.
+    for win in [below, apart] {
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"x-red\0x-red\0",
+        )
+        .expect("set WM_CLASS");
+        conn.flush().expect("flush");
+        comp.settle();
+    }
+    wait_for_icon(apart_at);
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut covered = |when: &str| {
+        let (x, y) = (at.x + 16, at.y + i32::from(TITLE_BAR_HEIGHT) / 2);
+        let got = screen.capture().rgb(x as usize, y as usize);
+        assert_ne!(got, [255, 0, 0], "{when}: the covered icon shows");
+    };
+    covered("the icon came");
+    for on in [true, false] {
+        comp.send(DbCommand::Fullscreen(below_id, on));
+        assert!(
+            poll_snapshot_window(&comp, below_id, Duration::from_secs(10), |w| {
+                w.fullscreen == on
+            })
+            .is_some()
+        );
+        comp.settle();
+    }
+    covered("after fullscreen");
+    // It is there all the same.
+    conn.destroy_window(above).expect("destroy the one above");
+    conn.flush().expect("flush");
+    wait_for_icon(at);
+    // SAFETY: as above, but for the compositor, which is done with them.
+    unsafe {
+        for (key, was) in saved {
+            match was {
+                Some(was) => std::env::set_var(key, was),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// An X11 window that draws its own title bar shows nothing of ours.
+///
+/// Mutation check: disable the nodes before all of them are made in
+/// `Wayland::sync_ssd` and the close button is on the window.
+#[test]
+fn an_undecorated_x11_window_has_no_buttons_on_it() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!(
+            "SKIP: Xwayland is not installed on this host; the X11 title bar test cannot run"
+        );
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("a window id");
+    let white = CreateWindowAux::new().background_pixel(screen.white_pixel);
+    let (root, visual) = (screen.root, screen.root_visual);
+    let class = WindowClass::INPUT_OUTPUT;
+    let depth = COPY_DEPTH_FROM_PARENT;
+    conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
+        .expect("create it");
+    // What GTK's own windows are called: they are taken to draw their own.
+    let name = b"org.gtk.test\0org.gtk.test\0";
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        name,
+    )
+    .expect("set WM_CLASS");
+    conn.map_window(win).expect("map it");
+    conn.flush().expect("flush");
+    let at = poll_for_window(&comp, map_timeout()).expect("a window");
+    let at = at.geometry;
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let frame = screen.capture();
+        let px = |x: i32, y: i32| frame.rgb(x as usize, y as usize);
+        // The middle, once it is painted; then the top edge, all along.
+        if px(at.x + at.width / 2, at.y + at.height / 2) == [255; 3] {
+            for x in at.x + 1..at.x + at.width - 1 {
+                assert_eq!(px(x, at.y + 6), [255; 3], "at {x} of {at:?}");
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "it was never painted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// M2 arm — WM-INITIATED close. `CloseWindow(id)` on a managed X11 window makes
 /// the WM ask the client to close through `close_xwayland_surface`; a client
 /// advertising `WM_DELETE_WINDOW` receives that message (the client-observable

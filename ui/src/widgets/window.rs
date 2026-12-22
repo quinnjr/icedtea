@@ -30,7 +30,7 @@ use crate::widgets::types::Decoration;
 use crate::widgets::{Universal, props_of, set_container};
 use crate::window::SurfaceStates;
 use crate::window::focus::FocusRing;
-use crate::window::keyboard::Mods;
+use crate::window::keyboard::{KeyEvent, Mods};
 
 /// `Kind::Window`'s controller.
 pub struct WindowC {
@@ -195,6 +195,20 @@ impl<Msg: Clone + 'static> crate::view::View<Msg> {
     }
 }
 
+/// What `key` does to a window.
+fn shortcut<Msg>(key: &KeyEvent) -> Option<Cmd<Msg>> {
+    use xkbcommon::xkb::keysyms;
+    // Caps Lock and Num Lock are not held for it.
+    let mods = key.effective_mods().difference(Mods::CAPS | Mods::NUM);
+    let (sym, shifted) = key.shortcut_letter();
+    match (sym, mods) {
+        (keysyms::KEY_F4, Mods::ALT) => Some(Cmd::CloseWindow),
+        (keysyms::KEY_F10, Mods::LOGO) => Some(Cmd::ToggleMaximized),
+        (keysyms::KEY_h, Mods::ALT) if !shifted => Some(Cmd::Minimize),
+        _ => None,
+    }
+}
+
 impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
     fn kind(&self) -> Kind {
         Kind::Window
@@ -254,6 +268,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
         }
     }
 
+    /// A shortcut is the window's whatever has the focus: an entry would write
+    /// the letter of one.
+    fn captures(&self, ev: &Event) -> bool {
+        matches!(ev, Event::Key(key) if key.pressed && shortcut::<Msg>(key).is_some())
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         match ev {
             Event::Configure { states, .. } => {
@@ -261,33 +281,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
                 self.apply_states(cx.node);
             }
             Event::Key(key) if key.pressed => {
-                use xkbcommon::xkb::keysyms;
-                let sym = u32::from(key.keysym);
-                let mods = key.effective_mods();
-                let cmd = if sym == keysyms::KEY_F4 && mods == Mods::ALT {
-                    Some(Cmd::CloseWindow)
-                } else if sym == keysyms::KEY_F10 && mods == Mods::LOGO {
-                    Some(Cmd::ToggleMaximized)
-                } else if sym == keysyms::KEY_h && mods == Mods::ALT {
-                    Some(Cmd::Minimize)
-                } else {
-                    None
-                };
-                if let Some(cmd) = cmd {
+                if let Some(cmd) = shortcut(key) {
                     // The compositor owns window state; the toolkit only
                     // asks. Hiding the surface here would desynchronise it.
                     cx.cmds.push(cmd);
                     cx.handled = true;
-                } else if matches!(
-                    sym,
-                    s if s == keysyms::KEY_Return
-                        || s == keysyms::KEY_KP_Enter
-                        || s == keysyms::KEY_ISO_Enter
-                ) && let Some(default) = self.default_widget.borrow().clone()
-                {
-                    cx.cmds.push(Cmd::Focus(default));
-                    cx.handled = true;
                 }
+            }
+            // One in a window of its own is not for the window around that.
+            Event::ActivateDefault => {
+                if let Some(default) = self.default_widget.borrow().clone() {
+                    cx.cmds.push(Cmd::Focus(default));
+                }
+                cx.handled = true;
             }
             _ => {}
         }
@@ -389,5 +395,24 @@ mod tests {
             &mut cx,
         );
         assert!(cx.cmds.iter().any(|c| matches!(c, Cmd::ToggleMaximized)));
+    }
+
+    /// Mutation check: compare with the locks, or leave out `shifted`.
+    #[test]
+    fn a_lock_that_is_on_changes_no_shortcut() {
+        let of = |name, mods: &[&str]| super::shortcut::<()>(&Headless::key_with_mods(name, mods));
+        for lock in ["Lock", "NumLock"] {
+            assert!(matches!(of("F4", &["Alt", lock]), Some(Cmd::CloseWindow)));
+            let maximize = of("F10", &["Logo", lock]);
+            assert!(matches!(maximize, Some(Cmd::ToggleMaximized)));
+        }
+        assert!(matches!(of("h", &["Alt", "NumLock"]), Some(Cmd::Minimize)));
+        assert!(matches!(of("H", &["Alt", "Lock"]), Some(Cmd::Minimize)));
+        let mut shifted = Headless::key_with_mods("H", &["Alt", "Shift"]);
+        assert!(super::shortcut::<()>(&shifted).is_none());
+        shifted.consumed = crate::window::keyboard::Mods::SHIFT;
+        assert!(super::shortcut::<()>(&shifted).is_none());
+        assert!(of("F4", &["Alt", "Control"]).is_none());
+        assert!(of("F4", &["Lock"]).is_none());
     }
 }

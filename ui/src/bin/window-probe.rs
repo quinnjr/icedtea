@@ -38,6 +38,7 @@ fn report(line: &str) {
 }
 
 fn main() {
+    icedtea_ui::icons::helper::enter();
     tracing_subscriber::fmt().with_env_filter("warn").init();
     let theme = std::env::var("ICEDTEA_UI_THEME").map_or(ThemeSource::Bundled, |v| {
         ThemeSource::File(PathBuf::from(v))

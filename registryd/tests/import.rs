@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use icedtea_registry::{Store, Value};
+use icedtea_registry::{RegistryError, Store, Value};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
@@ -266,6 +266,37 @@ fn removed_shortcuts_and_displays_do_not_come_back() {
     assert_eq!(
         desk.stored(BAR_HEIGHT),
         Some(Value::Uint(50)),
+        "the rest is taken over"
+    );
+}
+
+/// What is stored but cannot be read is not lost to an import, nor does it stop
+/// one. A row of a list stands for the whole list, readable or not.
+// Mutation check: have `Store::was_changed` or `Store::list` pass over such a value.
+#[test]
+fn an_import_leaves_what_it_cannot_read() {
+    let Some(desk) = Desk::new() else { return };
+    let shortcuts = r#"{"close":{"modifiers":["SUPER"],"key":"KEY_q"}}"#;
+    old_config(
+        &desk.path("config.redb"),
+        &[("keybindings", shortcuts), ("appearance", &appearance())],
+    );
+    let root = icedtea_registry_schema::keybindings::ROOT;
+    let close = icedtea_registry_schema::keybindings::path_for("close");
+    let newer = icedtea_registry_schema::keybindings::path_for("newer");
+    for path in [BAR_HEIGHT, newer.as_str()] {
+        desk.store().set_raw(path, &[250, 1]).expect("set");
+    }
+    drop(desk.serve(&[]));
+    let store = desk.store();
+    for path in [BAR_HEIGHT, newer.as_str()] {
+        let err = store.get(path).expect_err("left as it was");
+        assert!(matches!(err, RegistryError::Corrupt { .. }), "{err}");
+    }
+    assert_eq!(store.get(&close).unwrap(), None);
+    assert_eq!(store.list(root, true).unwrap().len(), 1);
+    assert!(
+        store.get(CORNER_RADIUS).unwrap().is_some(),
         "the rest is taken over"
     );
 }

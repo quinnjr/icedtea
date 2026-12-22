@@ -1865,9 +1865,10 @@ dropdown
 ╰── popover.menu
     ╰── contents
         ├── [entry.search]
-        ╰── listview
-            ╰── row[.activatable]
-            ┊
+        ╰── scrolledwindow
+            ╰── listview
+                ╰── row[.activatable]
+                ┊
 ```
 GTK's own block says only "a single node `dropdown`, with the button and popover
 nodes as children"; the expansion above is the tree it actually renders and is

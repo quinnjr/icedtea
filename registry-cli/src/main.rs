@@ -15,6 +15,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("registry: {err}");
+            if let RegistryError::Corrupt { path, .. } = &err {
+                eprintln!("registry: `registry unset {path}` clears it");
+            }
             ExitCode::FAILURE
         }
     }
@@ -100,9 +103,12 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
         "scan" => {
             let summary = icedtea_registry_schema::scan::ingest(
                 &registry,
-                &icedtea_registry_schema::scan::default_app_dirs(),
+                &icedtea_registry_schema::scan::app_dirs(),
                 &icedtea_registry_schema::scan::default_autostart_dirs(),
             )?;
+            for skipped in &summary.skipped {
+                eprintln!("registry: left out {skipped}");
+            }
             println!(
                 "apps: {}\thandler lists changed: {}\tautostart: {}\tunchanged: {}",
                 summary.apps, summary.handler_lists_changed, summary.autostart, summary.unchanged

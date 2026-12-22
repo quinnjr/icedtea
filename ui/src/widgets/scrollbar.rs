@@ -19,7 +19,8 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    Adjustment, Orientation, PointerState, WidgetEnum, content_rect_local, shift_event,
+    Adjustment, Orientation, PointerState, WidgetEnum, content_rect_local, is_for_child,
+    shift_event,
 };
 use crate::window::keyboard::Mods;
 
@@ -349,6 +350,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrollbarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // The trough is a subnode this controller appends itself, so
         // `local_rect(cx.tree, cx.node, &self.trough)` is `None` on every
         // event and the whole body below used to be dead code. `ScaleC` has

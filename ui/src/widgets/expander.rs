@@ -26,7 +26,7 @@ use crate::layout::{BoxDirection, Container};
 use crate::view::{
     BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props, View,
 };
-use crate::widgets::{Universal, prop_bool, set_container};
+use crate::widgets::{Universal, focus_on_press, prop_bool, prop_str, set_container};
 
 /// How long the disclosure animation runs; GTK's own expander transition.
 const DURATION: Duration = Duration::from_millis(200);
@@ -73,11 +73,15 @@ pub struct ExpanderC {
     pub title: Node,
     /// The arrow node, named `expander`.
     pub arrow: Node,
+    /// The title's caption.
+    label: Node,
     /// The dedicated `content` subnode; the view's own child goes under it
     /// ([`crate::widgets::child_slot`]).
     pub content: Node,
     /// When the running animation started; `None` when at rest.
     started: Option<Duration>,
+    /// Whether the primary button went down on the title.
+    pressed: bool,
     universal: Universal,
 }
 
@@ -193,6 +197,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
         // `child_slot` -- lands in the same node across every reconcile,
         // and so `build_widget`'s own unit tests (no reconciler at all) can
         // still find a `content` node to animate.
+        crate::widgets::set_text(&label, props.str(PropName::Label).unwrap_or_default());
+
         let content = Node::new("content");
         outer.append_child(&content);
 
@@ -205,8 +211,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
             progress: if expanded { 1.0 } else { 0.0 },
             title,
             arrow,
+            label,
             content,
             started: None,
+            pressed: false,
             universal: Universal::new(node, Kind::Expander),
         };
         this.sync_disclosure();
@@ -219,7 +227,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
             // Chrome subnodes don't carry real text content anywhere in this
             // codebase yet (`Frame`'s `label`, `Button`'s `label`, ...); the
             // `label` node exists purely for the fixture/CSS shape.
-            PropName::Label | PropName::UseUnderline | PropName::ResizeToplevel => {}
+            PropName::Label => crate::widgets::set_text(&self.label, prop_str(value)),
+            PropName::UseUnderline | PropName::ResizeToplevel => {}
             other => {
                 self.universal.apply(node, Kind::Expander, other, value);
             }
@@ -227,10 +236,25 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if let Event::PointerDown { local, .. } = ev
+            && self.hit_title(cx, *local)
+        {
+            focus_on_press(ev, cx);
+        }
         let toggle = match ev {
             Event::Activate => true,
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
+                self.pressed = self.hit_title(cx, *local);
+                false
+            }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
-                self.hit_title(cx, *local)
+                std::mem::take(&mut self.pressed) && self.hit_title(cx, *local)
+            }
+            Event::PointerCancel => {
+                self.pressed = false;
+                false
             }
             _ => false,
         };

@@ -131,9 +131,7 @@ impl Store {
             Err(_) => return Ok(None),
         };
         match table.get(path).map_err(storage_err)? {
-            Some(bytes) => Value::decode(bytes.value()).map(Some).map_err(|e| {
-                RegistryError::Storage(format!("stored value at {path} is corrupt: {e}"))
-            }),
+            Some(bytes) => decode(path, bytes.value()).map(Some),
             None => Ok(None),
         }
     }
@@ -158,6 +156,7 @@ impl Store {
 
     /// Set many keys in one transaction. Every path and value is validated
     /// **before** the transaction opens, so a rejected batch writes nothing.
+    /// So is one for a path whose value cannot be read: it is not replaced.
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<Commit, RegistryError> {
         self.replace(&[], changes).map(|(commit, _)| commit)
     }
@@ -174,8 +173,8 @@ impl Store {
     /// transaction: nobody ever sees a kept key missing, not even after a
     /// crash. The removed paths are returned, for the caller to signal.
     ///
-    /// Rows are found by key alone, so one that no longer decodes is replaced
-    /// or removed like any other.
+    /// A value that cannot be read is neither removed nor replaced: a change to
+    /// one is refused, as [`RegistryError::Corrupt`], and all others with it.
     pub fn replace(
         &self,
         roots: &[String],
@@ -186,13 +185,24 @@ impl Store {
         }
         for (path, value) in changes {
             self.check(path, value)?;
+            self.get(path)?;
         }
         let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
         let mut removed = BTreeSet::new();
         for root in roots {
-            removed.extend(self.matching(root)?);
+            for path in self.matching(root)? {
+                if kept.contains(path.as_str()) {
+                    continue;
+                }
+                match self.get(&path) {
+                    Ok(_) => {
+                        removed.insert(path);
+                    }
+                    Err(RegistryError::Corrupt { .. }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
         }
-        removed.retain(|path| !kept.contains(path.as_str()));
 
         let write = self.db.begin_write().map_err(storage_err)?;
         {
@@ -270,6 +280,9 @@ impl Store {
 
     /// Paths under `prefix` (including `prefix` itself) as `(path, tag)`.
     /// `recurse == false` yields only the immediate children.
+    ///
+    /// What is there but has no tag we know is listed as null, so that it can be
+    /// found; reading it says what is wrong.
     pub fn list(&self, prefix: &str, recurse: bool) -> Result<Vec<(String, Tag)>, RegistryError> {
         validate_path(prefix)?;
         let read = self.db.begin_read().map_err(storage_err)?;
@@ -284,19 +297,15 @@ impl Store {
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
-            // One row from a newer build, or a damaged one, does not hide the
-            // rest. `Store::replace` and `Store::reset` still remove it.
-            let Some(tag) = bytes.value().first().copied().and_then(Tag::from_u8) else {
-                tracing::warn!(path, "skipping a registry row of an unknown type");
-                continue;
-            };
+            let tag = bytes.value().first().and_then(|tag| Tag::from_u8(*tag));
+            let tag = tag.unwrap_or(Tag::Null);
             out.push((path.to_string(), tag));
         }
         Ok(out)
     }
 
     /// Like [`Store::list`] but decodes values too — the daemon's `Dump`. Skips
-    /// the rows it cannot, as that does.
+    /// the rows it cannot.
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
         validate_path(prefix)?;
         let read = self.db.begin_read().map_err(storage_err)?;
@@ -330,6 +339,17 @@ impl Store {
             out.push(path.to_string());
         }
         Ok(out)
+    }
+
+    /// Store `bytes` as they are, for tests of what is done with a value that
+    /// cannot be read.
+    pub fn set_raw(&self, path: &str, bytes: &[u8]) -> Result<(), RegistryError> {
+        let write = self.db.begin_write().map_err(storage_err)?;
+        {
+            let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
+            table.insert(path, bytes).map_err(storage_err)?;
+        }
+        write.commit().map_err(storage_err)
     }
 
     /// Whether someone chose what `path` is: it is set, or was put back to its
@@ -455,6 +475,13 @@ fn is_immediate_child(prefix: &str, path: &str) -> bool {
     };
     let rest = rest.strip_prefix('/').unwrap_or(rest);
     !rest.is_empty() && !rest.contains('/')
+}
+
+fn decode(path: &str, bytes: &[u8]) -> Result<Value, RegistryError> {
+    Value::decode(bytes).map_err(|e| RegistryError::Corrupt {
+        path: path.into(),
+        reason: e.to_string(),
+    })
 }
 
 /// redb surfaces its failures through several distinct error types
@@ -604,32 +631,28 @@ mod tests {
         assert!(!is_default);
     }
 
-    /// Put bytes no `Value` encodes to at `path`.
-    fn damage(store: &Store, path: &str, bytes: &[u8]) {
-        let write = store.db.begin_write().unwrap();
-        write
-            .open_table(DB_KEYS)
-            .unwrap()
-            .insert(path, bytes)
-            .unwrap();
-        write.commit().unwrap();
-    }
-
+    // Mutation check: remove by path alone, or before the changes are checked.
     #[test]
     fn replace_sets_and_removes_in_one_commit() {
         let (_dir, store) = store();
         for path in ["/apps/x/a", "/apps/x/b/c", "/apps/xy", "/apps/z"] {
             store.set(path, &Value::Uint(1)).unwrap();
         }
+        store.set_raw("/apps/x/newer", &[250, 1, 2]).unwrap();
         let before = store.seq().unwrap();
+        let roots = ["/apps/x".to_string()];
+        let new = ("/apps/new".to_string(), Value::Uint(3));
+        for refused in [
+            ("/apps/x/newer".to_string(), Value::Uint(2)),
+            ("/apps/x/a b".to_string(), Value::Uint(2)),
+        ] {
+            store.replace(&roots, &[new.clone(), refused]).unwrap_err();
+            assert_eq!(store.seq().unwrap(), before);
+            assert_eq!(store.key_count().unwrap(), 5, "nothing is removed");
+        }
+
         let (commit, removed) = store
-            .replace(
-                &["/apps/x".into()],
-                &[
-                    ("/apps/x/a".into(), Value::Uint(2)),
-                    ("/apps/new".into(), Value::Uint(3)),
-                ],
-            )
+            .replace(&roots, &[("/apps/x/a".into(), Value::Uint(2)), new])
             .unwrap();
         assert_eq!(commit.seq, before + 1, "one commit");
         assert_eq!(removed, ["/apps/x/b/c"]);
@@ -637,6 +660,7 @@ mod tests {
         assert_eq!(store.get("/apps/new").unwrap(), Some(Value::Uint(3)));
         assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
         assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
+        store.get("/apps/x/newer").expect_err("still there");
     }
 
     #[test]
@@ -674,22 +698,31 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_does_not_decode_is_listed_past_and_replaced() {
+    fn a_row_that_does_not_decode_is_listed_and_kept() {
         let (_dir, store) = store();
         store.set("/apps/x/good", &Value::Uint(1)).unwrap();
-        damage(&store, "/apps/x/empty", &[]);
-        damage(&store, "/apps/x/newer", &[250, 1, 2]);
+        store.set_raw("/apps/x/empty", &[]).unwrap();
+        store.set_raw("/apps/x/newer", &[250, 1, 2]).unwrap();
         let listed = store.list("/apps/x", true).unwrap();
-        assert_eq!(listed, [("/apps/x/good".to_string(), Tag::Uint)]);
+        assert_eq!(
+            listed,
+            [
+                ("/apps/x/empty".to_string(), Tag::Null),
+                ("/apps/x/good".to_string(), Tag::Uint),
+                ("/apps/x/newer".to_string(), Tag::Null),
+            ]
+        );
 
-        store
-            .replace(
-                &["/apps/x".into()],
-                &[("/apps/x/newer".into(), Value::Uint(2))],
-            )
-            .unwrap();
-        assert_eq!(store.key_count().unwrap(), 1, "the empty one is gone");
-        assert_eq!(store.get("/apps/x/newer").unwrap(), Some(Value::Uint(2)));
+        let roots = ["/apps/x".to_string()];
+        let over = [("/apps/x/newer".to_string(), Value::Uint(2))];
+        store.replace(&roots, &over).unwrap_err();
+        assert_eq!(store.get("/apps/x/good").unwrap(), Some(Value::Uint(1)));
+        let (_, removed) = store.replace(&roots, &[]).unwrap();
+        assert_eq!(removed, ["/apps/x/good"]);
+        for path in ["/apps/x/empty", "/apps/x/newer"] {
+            let err = store.get(path).unwrap_err();
+            assert!(matches!(err, RegistryError::Corrupt { .. }), "{err}");
+        }
     }
 
     #[test]
@@ -847,13 +880,8 @@ mod tests {
         let (_dir, store) = store();
         store.set("/apps/a", &Value::Uint(1)).unwrap();
         store.set("/apps/z", &Value::Uint(2)).unwrap();
-        let write = store.db.begin_write().unwrap();
-        {
-            let mut table = write.open_table(DB_KEYS).unwrap();
-            table.insert("/apps/m", [250u8, 1].as_slice()).unwrap();
-            table.insert("/apps/n", [].as_slice()).unwrap();
-        }
-        write.commit().unwrap();
+        store.set_raw("/apps/m", &[250, 1]).unwrap();
+        store.set_raw("/apps/n", &[]).unwrap();
         assert_eq!(
             store.dump("/").unwrap(),
             [

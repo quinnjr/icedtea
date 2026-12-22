@@ -59,6 +59,40 @@ fn spawn_app_known_id_spawns_entry_exec() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Flatpak's dir has only links, each to what an app comes with. One that
+/// anybody can write is not launched from there either.
+///
+/// Mutation check: launch what no link leads to only.
+#[test]
+fn spawn_app_launches_what_flatpak_exports() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = tmpdir("flatpak");
+    let sentinel = dir.join("launched.ok");
+    let real = dir.join("app/org.x.App/stable/export/share/applications");
+    let exports = dir.join("exports/share/applications");
+    for dir in [&real, &exports] {
+        std::fs::create_dir_all(dir).expect("seed a dir");
+    }
+    seed_touch_entry(&real, "org.x.App", &sentinel);
+    symlink("stable", dir.join("app/org.x.App/current")).expect("seed a link");
+    let to = "../../../app/org.x.App/current/export/share/applications/org.x.App.desktop";
+    symlink(to, exports.join("org.x.App.desktop")).expect("seed a link");
+    let may_write = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(real.join("org.x.App.desktop"), mode).expect("a mode");
+    };
+    let mut state = state_with_app_dir(&exports);
+
+    may_write(0o666);
+    assert!(!spawn_app(&mut state, "org.x.App"), "anybody's");
+    may_write(0o644);
+    assert!(spawn_app(&mut state, "org.x.App"), "flatpak's");
+
+    wait_for(&sentinel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Task 6: one `State` serves the launcher's back-to-back commands, so a
 /// failed lookup must leave later launches working — the e2e's launch half
 /// runs on exactly this shared-state path.
@@ -152,5 +186,49 @@ fn spawn_app_rejects_traversal_and_non_stem_ids_without_spawning() {
         vec!["evil.desktop".to_string(), "sub".to_string()],
         "traversal ids must create no new files"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app that needs a terminal starts in the configured one, which gets the
+/// program and each argument as they are.
+// Mutation check: spawn the entry's own program and the log is never written.
+#[test]
+fn spawn_app_opens_a_terminal_app_in_the_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmpdir("terminal");
+    let log = dir.join("argv");
+    let term = dir.join("term");
+    std::fs::write(
+        &term,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.new\" && mv \"{0}.new\" \"{0}\"\n",
+            log.display()
+        ),
+    )
+    .expect("a terminal");
+    std::fs::set_permissions(&term, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    std::fs::write(
+        dir.join("vim.desktop"),
+        "[Desktop Entry]\nName=Vim\nExec=vim \"a  b;\" %F\nTerminal=true\n",
+    )
+    .expect("seed vim.desktop");
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut config = default_config();
+    config.behavior.terminal = format!("\"{}\" -e", term.display());
+    let mut state = State::new(config, tx);
+    state.set_app_dirs(vec![dir.to_path_buf()]);
+    assert!(spawn_app(&mut state, "vim"));
+    wait_for(&log);
+    assert_eq!(
+        std::fs::read_to_string(&log).expect("the argv"),
+        "-e\nvim\na  b;\n"
+    );
+
+    let mut config = default_config();
+    config.behavior.terminal = "icedtea-no-such-terminal".into();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(config, tx);
+    state.set_app_dirs(vec![dir.to_path_buf()]);
+    assert!(!spawn_app(&mut state, "vim"), "no terminal, no launch");
     let _ = std::fs::remove_dir_all(&dir);
 }

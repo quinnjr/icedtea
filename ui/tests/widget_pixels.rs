@@ -1270,8 +1270,8 @@ fn an_image_paints_its_resolved_icon() {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::view::builders::image_named;
     use icedtea_ui::widgets::image::ImageExt;
-    let fixture =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-icon-theme");
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../icons/tests/fixtures/mini-icon-theme");
     let clock = Rc::new(ManualClock::new());
     let frames = App::new(
         (),
@@ -2496,18 +2496,11 @@ fn build_controller_for_test<C: icedtea_ui::view::controller::Controller<usize>>
 
 #[test]
 fn a_color_dialog_button_paints_its_swatch_at_rest() {
-    // `ColorDialogButtonC::paint` has always filled `alloc.content_box` with
-    // its colour; what it lacked was an intrinsic size, so the whole button
-    // collapsed to 0x0 (unlaid-out, not even hit-testable) — the
-    // `ScrollbarC::measure` / `ScaleC::measure` case in shape, though here
-    // `button` stays a real synced taffy child (`on_event`'s hit-testing
-    // needs it), so `node` is never a taffy leaf and `Controller::measure`
-    // is unreachable from this render loop; `build`'s `set_size_request`
-    // side-table floor is the mechanism that actually reaches layout. Its
-    // width also has to clear the margin `button`'s own real Adwaita
-    // gradient chrome paints over the fill afterwards — see `build`'s
-    // comment. mutation: delete the `set_size_request` call in `build`; the
-    // box collapses again and no red pixel appears.
+    // The swatch lies on the button and leaves its edge to the theme.
+    //
+    // mutation: delete the `set_size_request` call in `build` and nothing has
+    // a size; delete `set_fill` and there is no red; take the layout of the
+    // button away and the swatch is a point.
     use icedtea_ui::css::value::Rgba;
     use icedtea_ui::view::builders::color_dialog_button;
 
@@ -2536,6 +2529,15 @@ fn a_color_dialog_button_paints_its_swatch_at_rest() {
         reds >= 48 * 32 / 2,
         "the swatch did not fill its button: {reds} red pixels"
     );
+    let corner = frames.pixel(0, 79, 59);
+    let edge = (0..80)
+        .flat_map(|x| (0..60).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let here = frames.pixel(0, x, y);
+            here != corner && here.map(|p| (p.0, p.1, p.2)) != Some((255, 0, 0))
+        })
+        .count();
+    assert!(edge > 2 * (48 + 32), "the button has no edge: {edge}");
 }
 
 #[test]

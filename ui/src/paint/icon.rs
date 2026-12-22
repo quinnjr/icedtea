@@ -22,7 +22,7 @@ use crate::css::value::{
     ColorCtx, ColorValue, FilterFn, IconRef, Image as CssImage, Keyword, Rgba, Shadow, TransformFn,
     Value,
 };
-use crate::icons::{Builtin, Handle, MAX_ICON_PX, Palette};
+use crate::icons::{Builtin, Handle, MAX_ICON_PX, Palette, PaletteFromStyle};
 use crate::layout::Rect;
 
 use super::PaintCx;
@@ -106,9 +106,8 @@ fn palette_with_overrides(
 
 /// Resolve an `IconRef` to a rasterised handle at `size`.
 ///
-/// This is the half a widget controller calls to keep a handle between
-/// frames (`ImageC { resolved: Option<icons::Handle>, .. }`); `paint_icon`
-/// is resolve-and-draw.
+/// `None` also while a [helper](crate::icons::helper) is still drawing it;
+/// `paint_icon` is resolve-and-draw.
 #[must_use]
 pub fn resolve_icon(
     icon: &IconRef,
@@ -139,6 +138,10 @@ fn resolve_inner(
         IconRef::Theme { name } => {
             let symbolic = wants_symbolic(style, name);
             cx.icons.render(name, size, scale, symbolic, palette)
+        }
+        IconRef::File { path } => {
+            cx.icons
+                .render_path(path.to_path_buf(), size, scale, false, palette)
         }
         IconRef::Recolor {
             url,
@@ -225,11 +228,14 @@ pub fn paint_icon_image(
         return;
     };
     let size = dst.width().max(1.0) as u32;
-    let symbolic = matches!(icon, IconRef::Recolor { .. })
-        || matches!(icon, IconRef::Theme { name } if name.ends_with("-symbolic"));
+    let symbolic = matches!(icon, IconRef::Theme { name } if name.ends_with("-symbolic"));
     let scale = cx.icons.scale();
     let image = match icon {
         IconRef::Theme { name } => cx.icons.render(name, size, scale, symbolic, palette),
+        IconRef::File { path } => {
+            cx.icons
+                .render_path(path.to_path_buf(), size, scale, false, palette)
+        }
         IconRef::Recolor {
             url,
             palette: overrides,

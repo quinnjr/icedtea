@@ -1,15 +1,21 @@
 //! The icon theme handle: which theme, where its roots are, and what it
 //! inherits from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use skia_rs_safe::codec::Image;
-use skia_rs_safe::svg::SvgDom;
 
 use super::IconFormat;
+use super::drawn::{self, Icon, Listener, Look, Size};
+use super::entry::AppIcon;
+use super::helper::Piece;
+use super::picture::Picture;
+use super::render::Source;
 
 /// The theme GTK falls back to when `settings.ini` names none.
 const DEFAULT_THEME: &str = "Adwaita";
@@ -65,49 +71,57 @@ fn is_safe_theme_name(name: &str) -> bool {
 /// are 16–48 px; 256 of those is a few megabytes.
 pub(crate) const MAX_RENDER_CACHE: usize = 256;
 
-/// The most parsed `SvgDom`s remembered at once.
-pub(crate) const MAX_DOM_CACHE: usize = 128;
+/// The output scales that any theme of this program draws for, a bit each.
+static SCALES: AtomicU32 = AtomicU32::new(0);
 
-/// A rasterisation's cache key.
+/// The size at which an icon is looked for that cannot be drawn at another.
+const PROBE_SIZE: u32 = 48;
+
+/// The largest an icon of the user's theme is drawn, in pixels a side. A
+/// larger one is scaled up when it is painted.
+const MAX_DRAWN_PX: u32 = 1024;
+
+/// A drawing's cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RenderKey {
+struct PictureKey {
     path: PathBuf,
-    mtime: Option<u64>,
-    size: u32,
-    scale: u32,
-    /// Whether this rasterisation was recoloured.
+    /// Which file it was then.
+    stamp: Option<u64>,
+    side: i32,
+    /// Whether it is drawn as a symbolic icon.
     ///
     /// Part of the key, not derivable from the path: `-gtk-recolor(url(a.svg))`
     /// and a `url(a.svg)` arm of `-gtk-scaled()` name the same file at the
-    /// same size and palette and want *different* pixels, so without this the
-    /// first of the two to render served the other one its own recolouring.
+    /// same size and want *different* pixels.
     symbolic: bool,
-    palette: [u32; 4],
 }
 
-/// A parsed document's cache key: the file, and when it last changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct DomKey {
-    path: PathBuf,
-    mtime: Option<u64>,
+/// A picture, and the image it makes in one palette.
+type Coloured = (Picture, Rc<Image>);
+
+/// What an [`IconTheme`] had on disk when it was asked.
+pub struct IconListing {
+    /// The name of every icon there is a file for.
+    pub names: HashSet<Box<str>>,
+    /// Every dir an icon could be added to or removed from, and the file that
+    /// has the theme's name, each as it was.
+    watched: Vec<(PathBuf, Option<u64>)>,
 }
 
-/// The file's mtime in whole nanoseconds since the epoch, or `None` when it
-/// cannot be read.
-///
-/// `None` is not "never changed": it makes the key differ from a keyed entry
-/// only if the mtime later becomes readable, which is the conservative
-/// direction — a re-render, never a stale one.
-fn mtime_of(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_nanos()).ok()
+impl IconListing {
+    /// Whether icons were added or removed since, or another theme chosen.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.watched.iter().any(|(path, was)| stamp(path) != *was)
+    }
 }
 
 /// One icon theme, its inheritance chain, its search roots and its caches.
 ///
-/// Construct once per application and keep it: the caches are what make an
-/// icon lookup cost a hash probe rather than a directory walk on every frame.
+/// The user's ([`from_env`](Self::from_env)) reads no file, and never waits: it
+/// has what helper processes have drawn, and tells who [asks](Self::on_change)
+/// when there is more. Any other reads and draws on the spot, on the thread
+/// that asks. The helper is made of one of those, and so are tests.
 pub struct IconTheme {
     name: Rc<str>,
     roots: Vec<PathBuf>,
@@ -117,9 +131,16 @@ pub struct IconTheme {
     chain_hash: u64,
     indexes: HashMap<Rc<str>, ThemeIndex>,
     scale: u32,
-    lookups: HashMap<LookupKey, Option<IconFile>>,
-    renders: HashMap<RenderKey, Rc<Image>>,
-    doms: HashMap<DomKey, Rc<SvgDom>>,
+    lookups: HashMap<LookupKey, IconFile>,
+    /// What was drawn from the files, and the last of those as it was read.
+    pictures: HashMap<PictureKey, Picture>,
+    source: Option<(PathBuf, Option<u64>, Source)>,
+    /// Pictures in the palettes they were asked for in, by where the
+    /// picture's pixels are. It is kept with them, so no other is there.
+    renders: HashMap<(usize, Option<[u32; 4]>), Coloured>,
+    /// Whether this is the user's theme, which helpers draw ([`drawn`]).
+    helped: bool,
+    listener: Option<Arc<Listener>>,
 }
 
 impl IconTheme {
@@ -163,8 +184,11 @@ impl IconTheme {
             indexes: HashMap::new(),
             scale: 1,
             lookups: HashMap::new(),
+            pictures: HashMap::new(),
+            source: None,
             renders: HashMap::new(),
-            doms: HashMap::new(),
+            helped: false,
+            listener: None,
         };
         theme.resolve_chain();
         theme
@@ -201,10 +225,8 @@ impl IconTheme {
     /// rather than producing a zero-pixel or gigapixel surface.
     pub fn set_scale(&mut self, scale: u32) {
         let clamped = scale.clamp(1, MAX_SCALE);
-        if clamped != self.scale {
-            self.scale = clamped;
-            self.clear_caches();
-        }
+        SCALES.fetch_or(1 << clamped, Ordering::Relaxed);
+        self.scale = clamped;
     }
 
     /// The themed roots, in search order.
@@ -245,6 +267,7 @@ impl IconTheme {
     /// Walk `Inherits=` breadth-first into [`chain`](Self::chain), stopping
     /// at [`MAX_CHAIN`], never revisiting a theme, and appending `hicolor`.
     fn resolve_chain(&mut self) {
+        self.indexes.clear();
         let mut chain: Vec<Rc<str>> = Vec::new();
         let mut queue: Vec<Rc<str>> = vec![Rc::clone(&self.name)];
         while let Some(theme) = queue.first().cloned() {
@@ -285,19 +308,16 @@ impl IconTheme {
     }
 
     /// The spec's `FindIcon`: per theme in the chain, try each `Directories`
-    /// (+ `ScaledDirectories`) subdir for `name.{png,svg,xpm}` where
+    /// (+ `ScaledDirectories`) subdir for `name.{png,svg}` where
     /// `DirectoryMatchesSize(subdir, size, scale)`; if none matched, take that
     /// theme's minimum `DirectorySizeDistance` candidate **before** moving to
     /// the next theme; finally `/usr/share/pixmaps`.
     /// `symbolic` prefers `<name>-symbolic` and falls back to `<name>`;
     /// a total miss falls back to `image-missing`, and only then to `None`.
     ///
-    /// Memoised on `(chain, name, size, scale, symbolic)`, misses included:
-    /// an application that asks for an icon it does not have every frame must
-    /// not walk every directory of every theme every frame. The table is
-    /// capped at `MAX_LOOKUP_CACHE` and emptied by
-    /// [`clear_caches`](Self::clear_caches) — which is also how a theme
-    /// edited on disk is picked up.
+    /// A find is memoised on `(chain, name, size, scale, symbolic)`; a miss is
+    /// not, as the icon may be installed later. The table is capped at
+    /// `MAX_LOOKUP_CACHE` and emptied by [`clear_caches`](Self::clear_caches).
     pub fn lookup(
         &mut self,
         name: &str,
@@ -305,6 +325,12 @@ impl IconTheme {
         scale: u32,
         symbolic: bool,
     ) -> Option<IconFile> {
+        self.find(name, size, scale, symbolic)
+            .or_else(|| self.find(super::lookup::MISSING_ICON, size, scale, symbolic))
+    }
+
+    /// [`lookup`](Self::lookup) without the fallback.
+    fn find(&mut self, name: &str, size: u32, scale: u32, symbolic: bool) -> Option<IconFile> {
         let key = LookupKey {
             chain: self.chain_hash,
             name: Rc::from(name),
@@ -312,10 +338,10 @@ impl IconTheme {
             scale,
             symbolic,
         };
-        if let Some(found) = self.lookups.get(&key) {
-            return found.clone();
+        if let Some(file) = self.lookups.get(&key) {
+            return Some(file.clone());
         }
-        let found = super::lookup::lookup_uncached(self, name, size, scale, symbolic);
+        let found = super::lookup::find(self, name, size, scale, symbolic)?;
         if self.lookups.len() >= MAX_LOOKUP_CACHE {
             // Whole-table eviction rather than an LRU: an icon set that
             // overflows this is one that changed wholesale (a file manager
@@ -324,40 +350,76 @@ impl IconTheme {
             self.lookups.clear();
         }
         self.lookups.insert(key, found.clone());
-        found
+        Some(found)
     }
 
-    /// The name of every icon this theme chain has and can draw, which
-    /// leaves out the ones that are only an `.xpm`.
+    /// The name of every icon this theme chain has a file for, not counting
+    /// `.xpm` ones, which nothing here can draw. Whether the file is any good
+    /// is not known until it is drawn ([`render_named`](Self::render_named)).
     ///
-    /// For a caller with many names and its own answer to a missing one:
+    /// For a caller with many names, or its own answer to a missing one:
     /// [`lookup`](Self::lookup) never says that it fell back to
     /// `image-missing`, and probes every directory to find out. This lists
     /// each directory once.
     #[must_use]
-    pub fn installed_names(&self) -> std::collections::HashSet<String> {
-        let themed = self.chain.iter().flat_map(|theme| {
-            let dirs = self.index(theme).map_or(&[][..], |index| &index.dirs);
-            dirs.iter().flat_map(move |dir| {
-                self.roots
-                    .iter()
-                    .map(move |root| root.join(&**theme).join(&*dir.path))
+    pub fn listing(&mut self) -> IconListing {
+        if self.helped {
+            // As it is now: the user may have chosen another.
+            return IconEnv::from_env().listing();
+        }
+        let mut watched = self.roots.clone();
+        let mut holders = Vec::new();
+        for root in &self.roots {
+            for theme in &self.chain {
+                let home = root.join(&**theme);
+                // A theme that arrives in this root changes the root.
+                if !home.is_dir() {
+                    continue;
+                }
+                watched.push(home.join("index.theme"));
+                let index = self.index(theme).map_or(&[][..], |index| &index.dirs);
+                for dir in index {
+                    // The dirs it is in too: one that is not there yet
+                    // appears in the last of them that is.
+                    let mut above = Path::new(&*dir.path).ancestors().skip(1);
+                    watched.extend(above.by_ref().map(|dir| home.join(dir)));
+                    holders.push(home.join(&*dir.path));
+                }
+            }
+        }
+        holders.extend(self.pixmaps.iter().cloned());
+        holders.sort();
+        holders.dedup();
+        watched.extend(holders.iter().cloned());
+        watched.sort();
+        watched.dedup();
+        // The stamps before the names: a change in between then shows.
+        let watched: Vec<_> = watched
+            .into_iter()
+            .map(|dir| {
+                let was = stamp(&dir);
+                (dir, was)
             })
-        });
-        themed
-            .chain(self.pixmaps.iter().cloned())
+            .filter(|(dir, was)| {
+                was.is_some() || self.roots.contains(dir) || self.pixmaps.contains(dir)
+            })
+            .collect();
+        let names = holders
+            .iter()
             .filter_map(|dir| std::fs::read_dir(dir).ok())
             .flatten()
             .filter_map(Result::ok)
             .filter_map(|file| {
                 let path = file.path();
-                let format = IconFormat::from_extension(path.extension()?.to_str()?)?;
-                if format == IconFormat::Xpm {
-                    return None;
-                }
-                Some(path.file_stem()?.to_str()?.to_owned())
+                // As `lookup` spells them.
+                let ext = path.extension()?.to_str()?;
+                super::SEARCH_EXTENSIONS
+                    .iter()
+                    .find(|format| format.extension() == ext && **format != IconFormat::Xpm)?;
+                Some(path.file_stem()?.to_str()?.into())
             })
-            .collect()
+            .collect();
+        IconListing { names, watched }
     }
 
     /// Empty every memo table.
@@ -367,8 +429,21 @@ impl IconTheme {
     /// `IconTheme`.
     pub fn clear_caches(&mut self) {
         self.lookups.clear();
+        self.pictures.clear();
+        self.source = None;
         self.renders.clear();
-        self.doms.clear();
+    }
+
+    /// Read the themes themselves again, and forget everything found in them.
+    /// Of the user's theme, every icon is looked at again when it is next used,
+    /// whoever uses it.
+    pub fn reload(&mut self) {
+        if self.helped {
+            drawn::expire();
+            return;
+        }
+        self.resolve_chain();
+        self.clear_caches();
     }
 
     /// How many lookups are remembered. Test observability only; nothing
@@ -378,37 +453,16 @@ impl IconTheme {
         self.lookups.len()
     }
 
-    /// The parsed document for an SVG icon file, parsed once per
-    /// `(path, mtime)`.
+    /// The icon to draw for `name`, in the colours of `palette` if it is
+    /// symbolic: `image-missing` for one that there is not. `None` if there is
+    /// not that either, or if it is not known yet; then whoever wants to know
+    /// [is told](Self::on_change).
     ///
-    /// Callers **clone** the result before recolouring it: one document is
-    /// shared by every node that draws the icon, whatever their palettes.
-    pub(crate) fn dom_for(&mut self, file: &IconFile) -> Option<Rc<SvgDom>> {
-        let key = DomKey {
-            path: file.path.clone(),
-            mtime: mtime_of(&file.path),
-        };
-        if let Some(dom) = self.doms.get(&key) {
-            return Some(Rc::clone(dom));
-        }
-        let bytes = super::render::read_icon_bytes(&file.path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let dom = Rc::new(super::svg_parse_logged(&file.path, &text)?);
-        if self.doms.len() >= MAX_DOM_CACHE {
-            self.doms.clear();
-        }
-        self.doms.insert(key, Rc::clone(&dom));
-        Some(dom)
-    }
-
-    /// `lookup` + decode + recolour + rasterize, memoized. This is what paint
-    /// calls; `lookup` alone is for tests and diagnostics.
-    ///
-    /// Memoised on `(path, mtime, size, scale, palette)`, so a palette change
-    /// therefore costs a re-render and never a re-parse, while a repeated
-    /// frame costs a hash probe. A file that will not render falls through
-    /// to `image-missing`, exactly as a miss does — one corrupt PNG in a
-    /// theme must not paint a hole.
+    /// A picture of another size may come, if that is what there is: whoever
+    /// paints it scales it. A palette change costs no drawing, and a repeated
+    /// frame a hash probe or two. A file that will not render falls through
+    /// to another size of the same icon, and then to `image-missing`, exactly
+    /// as a miss does — one corrupt PNG in a theme must not paint a hole.
     pub fn render(
         &mut self,
         name: &str,
@@ -417,15 +471,12 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let file = self.lookup(name, size, scale, symbolic)?;
-        if let Some(image) = self.render_file(&file, size, scale, palette) {
-            return Some(image);
+        let look = self.look_named(name, size, scale, symbolic);
+        if look != Look::Nothing {
+            return self.coloured(look, palette);
         }
-        if file.path.file_stem().and_then(|s| s.to_str()) == Some(super::lookup::MISSING_ICON) {
-            return None;
-        }
-        let fallback = self.lookup(super::lookup::MISSING_ICON, size, scale, false)?;
-        self.render_file(&fallback, size, scale, palette)
+        let look = self.look_named(super::lookup::MISSING_ICON, size, scale, symbolic);
+        self.coloured(look, palette)
     }
 
     /// Rasterise the file at `path` directly, bypassing theme lookup.
@@ -433,7 +484,7 @@ impl IconTheme {
     /// `-gtk-recolor(url(...))` names a file, not an icon: there is no theme
     /// to search, but the same caches, the same recolouring and the same
     /// bounds apply.
-    pub(crate) fn render_path(
+    pub fn render_path(
         &mut self,
         path: PathBuf,
         size: u32,
@@ -441,72 +492,171 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let format = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(IconFormat::from_extension)?;
-        let file = IconFile {
-            path,
-            format,
-            nominal_size: size,
-            scale: 1,
-            symbolic,
-            kind: DirKind::Fixed { size },
-        };
-        self.render_file(&file, size, scale, palette)
+        // The helper has another current dir.
+        let path = std::path::absolute(path).ok()?;
+        let look = self.look_at(path.as_os_str(), size, scale, symbolic);
+        self.coloured(look, palette)
     }
 
-    /// One located file, rasterised and memoised.
-    fn render_file(
-        &mut self,
-        file: &IconFile,
-        size: u32,
-        scale: u32,
-        palette: &Palette,
-    ) -> Option<Rc<Image>> {
-        let key = RenderKey {
-            path: file.path.clone(),
-            mtime: mtime_of(&file.path),
-            size,
-            scale,
-            symbolic: file.symbolic,
-            palette: palette.key(),
+    /// `look`, as an image in `palette`.
+    fn coloured(&mut self, look: Look, palette: &Palette) -> Option<Rc<Image>> {
+        let Look::Picture(picture) = look else {
+            return None;
         };
-        if let Some(image) = self.renders.get(&key) {
+        let key = (
+            picture.bytes().as_ptr().addr(),
+            picture.is_symbolic().then(|| palette.key()),
+        );
+        if let Some((_, image)) = self.renders.get(&key) {
             return Some(Rc::clone(image));
         }
-        let image = match file.format {
-            IconFormat::Svg => {
-                let dom = self.dom_for(file)?;
-                let symbolic_file = super::symbolic::is_symbolic(file);
-                Rc::new(super::render::render_dom(
-                    &dom,
-                    super::render::pixel_size(size, scale),
-                    symbolic_file,
-                    palette,
-                )?)
-            }
-            IconFormat::Png | IconFormat::Xpm => {
-                Rc::new(super::render::render(file, size, scale, palette)?)
-            }
-        };
+        let image = Rc::new(picture.image(palette)?);
         if self.renders.len() >= MAX_RENDER_CACHE {
             self.renders.clear();
         }
-        self.renders.insert(key, Rc::clone(&image));
+        self.renders.insert(key, (picture, Rc::clone(&image)));
         Some(image)
+    }
+
+    /// What there is of `icon` at `size`, before it has any colours.
+    pub fn look(&mut self, icon: &AppIcon, size: u32, scale: u32) -> Look {
+        match icon {
+            AppIcon::Named(name) => self.look_named(name, size, scale, false),
+            AppIcon::Path(path) => self.look_at(path.as_os_str(), size, scale, false),
+        }
+    }
+
+    fn look_named(&mut self, name: &str, size: u32, scale: u32, symbolic: bool) -> Look {
+        // It would be taken for a file.
+        if !super::lookup::is_safe_icon_name(name) {
+            return Look::Nothing;
+        }
+        self.look_at(name.as_ref(), size, scale, symbolic)
+    }
+
+    /// `icon` is an absolute path or a name.
+    fn look_at(&mut self, icon: &OsStr, size: u32, scale: u32, symbolic: bool) -> Look {
+        if !self.helped {
+            return match self.piece(icon, symbolic, size, scale, 0) {
+                Piece::Picture { picture, .. } => Look::Picture(picture),
+                Piece::Same | Piece::Nothing { .. } => Look::Nothing,
+            };
+        }
+        if super::helper::installed().is_none() {
+            return Look::Nothing;
+        }
+        let scale = scale.clamp(1, MAX_SCALE);
+        let size = size.clamp(1, MAX_DRAWN_PX / scale);
+        drawn::look(
+            &asked(icon, symbolic),
+            (size, scale),
+            self.listener.as_ref(),
+        )
+    }
+
+    /// Whether `icon` can be drawn: `Err` is [`Look::Soon`] or [`Look::Late`]
+    /// while that is not known. If it can, it is drawn at each of `sizes`,
+    /// logical pixels, for all the output scales in use.
+    pub(crate) fn can_draw(&mut self, icon: &AppIcon, sizes: &[u32]) -> Result<bool, Look> {
+        if !self.helped {
+            return Ok(self.look(icon, PROBE_SIZE, 1) != Look::Nothing);
+        }
+        if super::helper::installed().is_none() {
+            return Ok(false);
+        }
+        let used = SCALES.load(Ordering::Relaxed).max(1 << 1);
+        let scales = (1..=MAX_SCALE).filter(|scale| used & (1 << scale) != 0);
+        let sizes: Vec<Size> = scales
+            .flat_map(|scale| sizes.iter().map(move |size| (*size, scale)))
+            .collect();
+        let icon = match icon {
+            AppIcon::Named(name) => name.as_ref(),
+            AppIcon::Path(path) => path.as_os_str(),
+        };
+        drawn::can_be_drawn(&asked(icon, false), &sizes, self.listener.as_ref())
+    }
+
+    /// Have `wake` called whenever an icon that was asked for here is another
+    /// than it was, from whatever thread found out. It is for the one user of
+    /// this theme, and must not block.
+    pub fn on_change(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.listener = Some(Arc::new(Listener(Box::new(wake))));
+    }
+
+    /// Draw `icon`, an absolute path or a name, from the disk. `known` is the
+    /// version of it there is already.
+    pub(crate) fn piece(
+        &mut self,
+        icon: &OsStr,
+        symbolic: bool,
+        size: u32,
+        scale: u32,
+        known: u64,
+    ) -> Piece {
+        let mut files = Vec::new();
+        if drawn::is_path(icon) {
+            files.push(file_at(icon.into(), size, symbolic));
+        } else if let Some(name) = icon.to_str() {
+            files.extend(self.find_live(name, size, scale, symbolic));
+            let other = self.find(name, PROBE_SIZE, 1, symbolic);
+            files.extend(other.filter(|other| files.iter().all(|file| file.path != other.path)));
+        }
+        let version = version_of(&files);
+        if known != 0 && version == known {
+            return Piece::Same;
+        }
+        let side = super::render::pixel_size(size, scale);
+        let drawn = files.iter().find_map(|file| self.picture(file, side));
+        match drawn {
+            Some(picture) => Piece::Picture { version, picture },
+            None => Piece::Nothing { version },
+        }
+    }
+
+    /// [`find`](Self::find), of a file that is still there.
+    fn find_live(&mut self, name: &str, size: u32, scale: u32, symbolic: bool) -> Option<IconFile> {
+        let file = self.find(name, size, scale, symbolic)?;
+        if file.path.exists() {
+            return Some(file);
+        }
+        // Gone since it was found: an update may have put another in its
+        // place.
+        self.lookups.clear();
+        self.find(name, size, scale, symbolic)
+    }
+
+    /// One located file, drawn and memoised.
+    fn picture(&mut self, file: &IconFile, side: i32) -> Option<Picture> {
+        let stamp = stamp(&file.path);
+        let key = PictureKey {
+            path: file.path.clone(),
+            stamp,
+            side,
+            symbolic: super::symbolic::is_symbolic(file),
+        };
+        if let Some(picture) = self.pictures.get(&key) {
+            return Some(picture.clone());
+        }
+        // Read once for all sizes, which are asked for one after the other.
+        let read =
+            |source: &(PathBuf, Option<u64>, Source)| source.0 == file.path && source.1 == stamp;
+        if !self.source.as_ref().is_some_and(read) {
+            let source = super::render::read(&file.path, file.format)?;
+            self.source = Some((file.path.clone(), stamp, source));
+        }
+        let (_, _, source) = self.source.as_ref()?;
+        let picture = super::render::draw(source, side, key.symbolic)?;
+        if self.pictures.len() >= MAX_RENDER_CACHE {
+            self.pictures.clear();
+        }
+        self.pictures.insert(key, picture.clone());
+        Some(picture)
     }
 
     /// How many rasterisations are remembered. Test observability only.
     #[cfg(test)]
     pub(crate) fn render_cache_len(&self) -> usize {
         self.renders.len()
-    }
-
-    /// How many parsed documents are remembered. Test observability only.
-    #[cfg(test)]
-    pub(crate) fn dom_cache_len(&self) -> usize {
-        self.doms.len()
     }
 
     /// `<root>/<theme>/<subdir>/<name>.<ext>` for every root, in order.
@@ -520,6 +670,46 @@ impl IconTheme {
             .map(|root| Path::new(root).join(theme).join(subdir).join(file))
             .collect()
     }
+}
+
+/// What helpers are asked for `icon` by. What its name says of it need not be
+/// said twice.
+fn asked(icon: &OsStr, symbolic: bool) -> Icon {
+    Icon {
+        icon: icon.to_owned(),
+        symbolic: symbolic && !icon.as_encoded_bytes().ends_with(b"-symbolic"),
+    }
+}
+
+/// The file at `path`, which no theme has been asked for.
+fn file_at(path: PathBuf, size: u32, symbolic: bool) -> IconFile {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    IconFile {
+        // It is told by what is in it.
+        format: ext
+            .and_then(IconFormat::from_extension)
+            .unwrap_or(IconFormat::Png),
+        path,
+        nominal_size: size,
+        scale: 1,
+        symbolic,
+        kind: DirKind::Fixed { size },
+    }
+}
+
+/// Tells these files, as they are now, from others and from themselves at
+/// another time; 0 if none is there. The same in every process of a program.
+fn version_of(files: &[IconFile]) -> u64 {
+    let stamps: Vec<(&Path, Option<u64>)> = files
+        .iter()
+        .map(|file| (&*file.path, stamp(&file.path)))
+        .collect();
+    if stamps.iter().all(|(_, stamp)| stamp.is_none()) {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&stamps, &mut hasher);
+    std::hash::Hasher::finish(&hasher).max(1)
 }
 
 /// `gtk-icon-theme-name` from a GTK `settings.ini`, or `None`.
@@ -674,11 +864,11 @@ impl DirKind {
 
 /// The most subdirectories one theme may declare.
 ///
-/// Adwaita, the largest theme in common use, declares 33. The cap exists
-/// because `index.theme` is untrusted: a file that names a million
-/// directories must cost a bounded amount of work, not a bounded amount of
-/// patience.
-pub(crate) const MAX_SUBDIRS: usize = 512;
+/// The stock hicolor index declares 649, with `scalable/apps`, where most
+/// apps put their icon, near the end. The cap exists because `index.theme`
+/// is untrusted: a file that names a million directories must cost a bounded
+/// amount of work, not a bounded amount of patience.
+pub(crate) const MAX_SUBDIRS: usize = 2048;
 
 /// The most parent themes one `Inherits=` line may name.
 pub(crate) const MAX_INHERITS: usize = 32;
@@ -899,7 +1089,7 @@ impl ThemeIndex {
 /// A struct rather than direct `std::env::var` calls so the resolution rules
 /// are testable without mutating process-global state — `std::env::set_var`
 /// is `unsafe` in edition 2024 and racy across the test harness's threads.
-/// Same shape [`crate::app::ThemeEnv`] uses for the same reason.
+/// Same shape the toolkit's `ThemeEnv` uses for the same reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconEnv {
     /// `$XDG_DATA_HOME`.
@@ -943,6 +1133,24 @@ impl IconEnv {
             })
     }
 
+    /// GTK's settings, which name the theme.
+    fn settings(&self) -> Option<PathBuf> {
+        Some(self.config_dir()?.join("gtk-4.0/settings.ini"))
+    }
+
+    /// [`IconTheme::listing`] of the theme that is chosen now, which is stale
+    /// once another is.
+    fn listing(&self) -> IconListing {
+        // Before it is read: a change in between then shows.
+        let settings = self.settings().map(|file| {
+            let was = stamp(&file);
+            (file, was)
+        });
+        let mut listing = IconTheme::from_icon_env(self).listing();
+        listing.watched.extend(settings);
+        listing
+    }
+
     /// The themed roots, in the spec's search order:
     /// `$XDG_DATA_HOME/icons` (default `~/.local/share/icons`),
     /// `$HOME/.icons`, then each `$XDG_DATA_DIRS` entry + `/icons`
@@ -983,10 +1191,9 @@ impl IconEnv {
     /// the setting rather than about the theme.
     #[must_use]
     pub fn theme_name(&self) -> String {
-        let Some(config) = self.config_dir() else {
+        let Some(path) = self.settings() else {
             return DEFAULT_THEME.to_string();
         };
-        let path = config.join("gtk-4.0").join("settings.ini");
         let Ok(bytes) = std::fs::read(&path) else {
             return DEFAULT_THEME.to_string();
         };
@@ -1013,13 +1220,20 @@ impl IconTheme {
         Self::with_name_roots_and_pixmaps(&env.theme_name(), env.roots(), env.pixmaps())
     }
 
-    /// `gtk-icon-theme-name` from `$XDG_CONFIG_HOME/gtk-4.0/settings.ini`
+    /// The user's theme, drawn by [helpers](super::helper).
+    ///
+    /// That is `gtk-icon-theme-name` from
+    /// `$XDG_CONFIG_HOME/gtk-4.0/settings.ini`
     /// (`[Settings]`), default `Adwaita`. Roots, in order:
     /// `$XDG_DATA_HOME/icons`, `$HOME/.icons`, each `$XDG_DATA_DIRS/icons`,
     /// then `/usr/share/pixmaps` (flat, non-themed, last resort only).
     #[must_use]
     pub fn from_env() -> IconTheme {
-        Self::from_icon_env(&IconEnv::from_env())
+        IconTheme {
+            helped: true,
+            // The helper finds out what it is.
+            ..Self::with_name_and_roots("", Vec::new())
+        }
     }
 }
 
@@ -1046,9 +1260,8 @@ pub struct IconFile {
     pub kind: DirKind,
 }
 
-use crate::css::computed::ComputedStyle;
-use crate::css::registry::Prop;
-use crate::css::value::{ColorCtx, ColorTable, ColorValue, Rgba, Value};
+use crate::Rgba;
+use crate::entry::stamp;
 
 /// The vendored Adwaita `@success_color` (`themes/adwaita-light.css:1920`).
 const DEFAULT_SUCCESS: Rgba = Rgba {
@@ -1102,54 +1315,13 @@ impl Palette {
         }
     }
 
-    /// `foreground` = the painting node's computed `color`; the other three
-    /// come from `-gtk-icon-palette` on that node, falling back to the
-    /// theme's `@success_color`/`@warning_color`/`@error_color`.
-    ///
-    /// `-gtk-icon-palette`'s entries may still carry `@name`s and
-    /// `currentColor` here: `computed`'s resolution of the whole value fails
-    /// as a unit if *any* entry's `@name` is unknown (`computed.rs:901-907`),
-    /// so a sheet with two of the three colours defined leaves the property
-    /// unresolved. Resolving per entry here is what makes the two that *are*
-    /// defined still count.
-    ///
-    /// A slot name GTK does not know (anything but `success`, `warning`,
-    /// `error`) is ignored: the property is a list of overrides, not a
-    /// replacement.
-    #[must_use]
-    pub fn from_style(style: &ComputedStyle, colors: &ColorTable) -> Palette {
-        let foreground = style.color();
-        let mut palette = Palette::for_color(foreground);
-        let Value::IconPalette(entries) = style.raw(Prop::GtkIconPalette) else {
-            return palette;
-        };
-        let ctx = ColorCtx {
-            table: colors,
-            current: foreground,
-            depth: 0,
-        };
-        for (name, value) in entries.iter() {
-            let Some(resolved) = ColorValue::resolve(value, &ctx) else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("success") {
-                palette.success = resolved;
-            } else if name.eq_ignore_ascii_case("warning") {
-                palette.warning = resolved;
-            } else if name.eq_ignore_ascii_case("error") {
-                palette.error = resolved;
-            }
-        }
-        palette
-    }
-
     /// The four slots packed as `0xAARRGGBB`, for use as a cache key.
     ///
     /// `Palette` holds `f32`s and so is neither `Eq` nor `Hash`; the packed
     /// form is exactly what a rasterisation depends on, since that is what
     /// reaches the SVG's `fill`.
     #[must_use]
-    pub(crate) fn key(self) -> [u32; 4] {
+    pub fn key(self) -> [u32; 4] {
         [
             self.foreground.to_color32().0,
             self.success.to_color32().0,
@@ -1407,6 +1579,19 @@ Size=16
         assert_eq!(index.dirs.len(), 1);
     }
 
+    // Mutation check: put the cap back to 512 and `scalable/apps` is gone.
+    #[test]
+    fn an_index_as_long_as_the_stock_hicolor_is_read_to_its_end() {
+        let dirs: String = (0..648).map(|i| format!("d{i},")).collect();
+        let groups: String = (0..648).map(|i| format!("[d{i}]\nSize=16\n")).collect();
+        let text = format!(
+            "[Icon Theme]\nName=Hicolor\nDirectories={dirs}scalable/apps\n\
+             {groups}[scalable/apps]\nSize=128\nType=Scalable\n"
+        );
+        let index = ThemeIndex::parse("hicolor", &text);
+        assert!(index.dirs.iter().any(|dir| &*dir.path == "scalable/apps"));
+    }
+
     // Untrusted input: nothing below may panic, and every bound holds.
     // Mutation check: remove the MAX_SUBDIRS truncation and the
     // `dirs.len() <= MAX_SUBDIRS` assertion fails on the flood input.
@@ -1469,7 +1654,7 @@ Size=16
     }
 
     use super::{HICOLOR, IconTheme};
-    use crate::icons::test_support::{pixmaps, roots};
+    use crate::test_support::{pixmaps, roots};
 
     // The spec's chain: the base theme, then everything it Inherits
     // transitively, then hicolor -- which is appended implicitly because a
@@ -1682,6 +1867,50 @@ Size=16
         assert_eq!(env.theme_name(), "Adwaita");
     }
 
+    // Mutation check: do not watch the file, or only one that is there.
+    #[test]
+    fn another_theme_makes_a_listing_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gtk4 = dir.path().join("gtk-4.0");
+        std::fs::create_dir_all(&gtk4).expect("mkdir");
+        let env = IconEnv {
+            xdg_config_home: Some(dir.path().display().to_string()),
+            xdg_data_dirs: Some(dir.path().display().to_string()),
+            ..IconEnv::default()
+        };
+        let mut listing = env.listing();
+        for theme in ["One", "Other"] {
+            assert!(!listing.is_stale(), "before {theme}");
+            let text = format!("[Settings]\ngtk-icon-theme-name={theme}\n");
+            std::fs::write(gtk4.join("settings.ini"), text).expect("write");
+            assert!(listing.is_stale(), "{theme}");
+            listing = env.listing();
+        }
+    }
+
+    // Mutation check: tell the files by their paths and times.
+    #[test]
+    fn a_file_in_the_place_of_another_has_another_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.svg");
+        let version = || version_of(&[file_at(path.clone(), 16, false)]);
+        let write = |text: &str| {
+            let new = dir.path().join("new");
+            std::fs::write(&new, text).expect("write");
+            let file = std::fs::File::options().write(true).open(&new);
+            let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.and_then(|file| file.set_modified(then))
+                .expect("a time");
+            std::fs::rename(&new, &path).expect("moved");
+        };
+        assert_eq!(version(), 0);
+        write("one");
+        let one = version();
+        assert_eq!(version(), one);
+        write("two");
+        assert!(![0, one].contains(&version()));
+    }
+
     // settings.ini is untrusted, and so is the value in it.
     // Mutation check: stop validating the name and the traversal case comes
     // back as "../../etc" instead of Adwaita.
@@ -1763,19 +1992,6 @@ Size=16
         assert!(theme.lookup("a", 16, 1, false).is_none());
     }
 
-    // Misses are cached too: an application that asks for a missing icon
-    // every frame must not walk every directory of every theme every frame.
-    // Mutation check: cache only the `Some` results and `lookup_cache_len`
-    // stays 0 across the two calls.
-    #[test]
-    fn a_miss_is_cached_as_a_miss() {
-        let mut theme = IconTheme::with_name_and_roots("MiniTheme", Vec::new());
-        assert!(theme.lookup("nothing-here", 16, 1, false).is_none());
-        assert_eq!(theme.lookup_cache_len(), 1);
-        assert!(theme.lookup("nothing-here", 16, 1, false).is_none());
-        assert_eq!(theme.lookup_cache_len(), 1);
-    }
-
     // Every part of the key separates entries -- a size, a scale and the
     // symbolic flag all produce different files.
     // Mutation check: drop `symbolic` from the key and the fourth
@@ -1797,113 +2013,13 @@ Size=16
     // Mutation check: remove the eviction and the assertion fails.
     #[test]
     fn the_lookup_cache_is_bounded() {
-        let mut theme = IconTheme::with_name_and_roots("MiniTheme", Vec::new());
-        for i in 0..super::MAX_LOOKUP_CACHE * 2 {
-            let _ = theme.lookup(&format!("icon-{i}"), 16, 1, false);
+        let mut theme = IconTheme::with_name_and_roots("MiniTheme", roots());
+        for size in 0..super::MAX_LOOKUP_CACHE * 2 {
+            let _ = theme.lookup("document-open", size as u32, 1, false);
         }
         assert!(theme.lookup_cache_len() <= super::MAX_LOOKUP_CACHE);
     }
 
-    // Changing the output scale invalidates every rasterisation decision
-    // made under the old one.
-    // Mutation check: drop the `clear_caches()` from `set_scale` and the
-    // final assertion sees the stale entry count.
-    #[test]
-    fn setting_the_scale_clears_the_caches() {
-        let mut theme = IconTheme::with_name_and_roots("MiniTheme", roots());
-        let _ = theme.lookup("document-open", 16, 1, false);
-        assert_eq!(theme.lookup_cache_len(), 1);
-        theme.set_scale(2);
-        assert_eq!(theme.lookup_cache_len(), 0);
-    }
-
-    use super::Palette;
-    use crate::css::cascade::CompiledSheet;
-    use crate::css::computed::{ComputedStyle, ResolveEnv};
-    use crate::css::node::Node;
-    use crate::css::select::MatchCx;
-    use crate::css::value::Rgba;
-
-    fn palette_for(css: &str) -> Palette {
-        let sheet = CompiledSheet::compile(css);
-        let node = Node::new("image");
-        let env = ResolveEnv::default();
-        let mut cx = MatchCx::new();
-        let style = ComputedStyle::resolve_chain(&sheet, &node, &env, &mut cx);
-        Palette::from_style(&style, &sheet.colors)
-    }
-
-    fn hex(color: Rgba) -> u32 {
-        color.to_color32().0
-    }
-
-    // The foreground slot is the node's own `color`, which is what GTK
-    // passes as `colors[0]` to `snapshot_symbolic`.
-    // Mutation check: read `Prop::BackgroundColor` instead of `color()` and
-    // the first assertion fails.
-    #[test]
-    fn the_foreground_slot_is_the_nodes_color() {
-        let palette = palette_for("image { color: #3584e4 }");
-        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
-    }
-
-    // With no `@define-color`s in the sheet, the registry's initial
-    // `-gtk-icon-palette` (`success @success_color, ...`) cannot resolve, so
-    // the slots take the vendored Adwaita values.
-    // Mutation check: return `Rgba::TRANSPARENT` for an unresolvable slot and
-    // every symbolic status icon paints as nothing.
-    #[test]
-    fn unresolvable_slots_take_the_vendored_adwaita_defaults() {
-        let palette = palette_for("image { color: #000000 }");
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.warning), 0xFFF5_7900);
-        assert_eq!(hex(palette.error), 0xFFCC_0000);
-    }
-
-    // With them, the sheet's own colours win -- which is how a theme
-    // restyles every status icon at once.
-    // Mutation check: ignore the ColorTable and the assertions see the
-    // defaults instead.
-    #[test]
-    fn defined_colors_feed_the_three_status_slots() {
-        let palette = palette_for(
-            "@define-color success_color #26a269; \
-             @define-color warning_color #cd9309; \
-             @define-color error_color #e01b24; \
-             image { color: #000000 }",
-        );
-        assert_eq!(hex(palette.success), 0xFF26_A269);
-        assert_eq!(hex(palette.warning), 0xFFCD_9309);
-        assert_eq!(hex(palette.error), 0xFFE0_1B24);
-    }
-
-    // An explicit `-gtk-icon-palette` overrides slot by slot and leaves the
-    // rest alone; `currentColor` in it means the node's own colour.
-    // Mutation check: replace the whole palette from the declaration instead
-    // of overriding named slots and `success` comes back transparent.
-    #[test]
-    fn gtk_icon_palette_overrides_named_slots_only() {
-        let palette = palette_for(
-            "image { color: #3584e4; -gtk-icon-palette: warning #ff0000, error currentColor }",
-        );
-        assert_eq!(hex(palette.warning), 0xFFFF_0000);
-        assert_eq!(hex(palette.error), 0xFF35_84E4);
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.foreground), 0xFF35_84E4);
-    }
-
-    // A slot name GTK does not know is ignored, not fatal.
-    // Mutation check: panic or clear the palette on an unknown name and this
-    // fails.
-    #[test]
-    fn an_unknown_palette_slot_is_ignored() {
-        let palette = palette_for("image { color: #000000; -gtk-icon-palette: bogus #ff0000 }");
-        assert_eq!(hex(palette.success), 0xFF33_D17A);
-        assert_eq!(hex(palette.foreground), 0xFF00_0000);
-    }
-
-    // The cache key is the four slots, packed -- `Palette` holds `f32`s and
-    // so is not `Hash`/`Eq`.
     // Mutation check: key on the foreground alone and the last assertion
     // fails, so a palette change would serve a stale rasterisation.
     #[test]
@@ -1970,12 +2086,10 @@ Size=16
         assert_eq!(theme.render_cache_len(), 1);
     }
 
-    // A palette change re-renders but must not re-parse: the SvgDom cache is
-    // keyed on the file, the image cache on the file *and* the palette.
-    // Mutation check: put the palette in the SvgDom key and dom_cache_len
-    // becomes 2.
+    // A palette change makes another image, but of the same drawing.
+    // Mutation check: put the palette in the picture's key.
     #[test]
-    fn a_palette_change_re_renders_without_re_parsing() {
+    fn a_palette_change_draws_nothing_again() {
         let mut theme = IconTheme::with_name_and_roots("MiniTheme", roots());
         let blue = Palette::for_color(Rgba {
             r: 0.0,
@@ -1997,7 +2111,7 @@ Size=16
             .expect("rendered");
         assert!(!Rc::ptr_eq(&a, &b));
         assert_eq!(theme.render_cache_len(), 2);
-        assert_eq!(theme.dom_cache_len(), 1);
+        assert_eq!(theme.pictures.len(), 1);
     }
 
     // The same file at the same size and palette, asked for once recoloured
@@ -2005,7 +2119,7 @@ Size=16
     // `-gtk-recolor(url(a.svg))` and a `url(a.svg)` arm of `-gtk-scaled()`
     // produce (`paint/icon.rs`'s `render_path` call sites pass `true` and
     // `false` for the same path).
-    // Mutation check: drop `symbolic` from `RenderKey` and the cache length
+    // Mutation check: drop `symbolic` from `PictureKey` and the cache length
     // is 1 and the two handles are the same allocation.
     #[test]
     fn a_recoloured_render_and_a_verbatim_one_are_not_the_same_cache_entry() {
@@ -2044,9 +2158,8 @@ Size=16
         assert_eq!(image.width(), 16);
     }
 
-    // Both caches are bounded and both are emptied together.
-    // Mutation check: leave the dom cache out of `clear_caches` and the last
-    // assertion fails.
+    // The caches are bounded and are emptied together.
+    // Mutation check: leave one out of `clear_caches`.
     #[test]
     fn the_render_caches_are_bounded_and_cleared_together() {
         let mut theme = IconTheme::with_name_and_roots("MiniTheme", roots());
@@ -2060,10 +2173,10 @@ Size=16
             let _ = theme.render("document-open", 16, 1, true, &palette);
         }
         assert!(theme.render_cache_len() <= super::MAX_RENDER_CACHE);
-        assert!(theme.dom_cache_len() <= super::MAX_DOM_CACHE);
         theme.clear_caches();
         assert_eq!(theme.render_cache_len(), 0);
-        assert_eq!(theme.dom_cache_len(), 0);
+        assert!(theme.pictures.is_empty());
+        assert!(theme.source.is_none());
         assert_eq!(theme.lookup_cache_len(), 0);
     }
 }

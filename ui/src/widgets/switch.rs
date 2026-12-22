@@ -137,6 +137,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             .tree
             .allocation(cx.node)
             .map(|a| Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
+        crate::widgets::focus_on_press(ev, cx);
         // A drag past the midpoint toggles; a plain click toggles too.
         if let (Event::PointerMotion { local }, Some(rect), Some(press)) = (ev, bounds, self.press)
         {

@@ -1,0 +1,27 @@
+[package]
+name = "icedtea-icons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# The freedesktop icon-theme engine: lookup, SVG/PNG rasterisation and GTK's
+# symbolic recolouring. Its own crate so the compositor can draw themed
+# title-bar icons without depending on the whole `icedtea-ui` toolkit.
+
+[dependencies]
+icedtea-desktop-entry = { path = "../desktop-entry" }
+skia-rs-safe = { version = "0.4.0", default-features = false, features = [
+    "std",
+    "codec",
+    "codec-png",
+    "svg",
+] }
+tracing.workspace = true
+# The processes that decode untrusted icons (`helper.rs`): their limits, and
+# waiting for them with a deadline.
+rustix = { version = "1.1.7", features = ["event", "process", "thread"] }
+# `close_range`, which rustix does not have.
+libc = "0.2.192"
+
+[dev-dependencies]
+tempfile = "3"

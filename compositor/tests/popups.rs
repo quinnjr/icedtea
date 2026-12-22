@@ -14,11 +14,11 @@
 
 use std::time::Duration;
 
-use icedtea_contract::Rectangle;
+use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
     Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
-    PopupGravity, PopupSpec, SessionLockClient, TestClient, TextInputClient, TouchClient,
-    VirtualKeyboardClient, VirtualPointerClient,
+    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, TestClient, TextInputClient,
+    TouchClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1557,6 +1557,89 @@ fn the_focused_window_has_the_keyboard_after_a_menu_whose_window_goes() {
         );
         b.detach();
     }
+}
+
+/// What changed about an unfocused window behind the lock screen shows when
+/// it comes off.
+///
+/// Mutation check: sync only the focused window in `session_lock_changed` and
+/// the title bar keeps its old title.
+#[test]
+fn an_unlock_redraws_every_title_bar() {
+    let comp = Compositor::spawn();
+    let mut a = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "");
+    let at = comp.snapshot().windows[0].geometry;
+    let _b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut screen = ScreencopyClient::spawn(&comp.socket);
+    // Where the title starts, right of any icon, which `b` leaves clear.
+    let mut title = || {
+        let frame = screen.capture();
+        let rows = at.y + 2..at.y + 22;
+        rows.flat_map(|y| (at.x + 28..at.x + 68).map(move |x| (x, y)))
+            .map(|(x, y)| frame.rgb(x as usize, y as usize))
+            .collect::<Vec<_>>()
+    };
+    comp.settle();
+    let before = title();
+    assert!(before.iter().all(|px| *px == before[0]), "nothing there");
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session is not locked");
+    a.set_title("MMMM");
+    comp.wait_event(|e| {
+        matches!(e, Event::WindowUpdated { update, .. }
+            if update.title.as_deref() == Some("MMMM"))
+    });
+    locker.unlock();
+    comp.settle();
+    assert!(!comp.session_locked());
+    assert_ne!(title(), before, "the title came while locked");
+}
+
+/// A window that unmapped is not to be configured until its client commits to
+/// it again (wlroots aborts on it), whatever happens to it or around it: here
+/// its own state, every window's (a workspace switch, a reload) and an unlock.
+///
+/// Mutation check: drop the `mapped` test from `State::sync_window_to_scene`
+/// and the compositor is gone at the first step.
+#[test]
+fn nothing_configures_an_unmapped_window() {
+    use icedtea_compositor::dbus::DbCommand;
+    let comp = Compositor::spawn();
+    let mut a = TestClient::map_toplevel(&comp.socket, "a.app", "a");
+    let id = comp.snapshot().windows[0].id;
+    a.open_popup(
+        PopupSpec::new(64, 48)
+            .anchor_rect(10, 10, 20, 20)
+            .reactive(true),
+    );
+    a.unmap();
+    comp.wait_event(
+        |e| matches!(e, Event::WindowUpdated { update, .. } if update.mapped == Some(false)),
+    );
+    for command in [
+        DbCommand::Maximize(id, true),
+        DbCommand::Fullscreen(id, true),
+        DbCommand::Fullscreen(id, false),
+        DbCommand::Minimize(id, true),
+        DbCommand::Focus(id),
+        DbCommand::MoveToWorkspace(id, 1),
+        DbCommand::SetWorkspace(1),
+        DbCommand::ReloadConfig,
+    ] {
+        let what = format!("{command:?}");
+        comp.send(command);
+        comp.settle();
+        assert_eq!(comp.snapshot().windows.len(), 1, "after {what}");
+    }
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session is not locked");
+    locker.unlock();
+    comp.settle();
+    assert_eq!(comp.snapshot().windows.len(), 1, "after an unlock");
+    a.detach();
 }
 
 /// A client that nobody did anything in cannot take the keyboard from the one

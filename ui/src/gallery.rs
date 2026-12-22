@@ -19,7 +19,7 @@ use crate::css::node::Node;
 use crate::css::parse::parse_stylesheet_with_base;
 use crate::css::parse::{ColorScheme, Contrast, MediaEnv};
 use crate::css::value::{IconRef, Rgba};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::Allocation;
 use crate::layout::Rect;
 use crate::text::FontDatabase;
@@ -851,7 +851,7 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::HeaderBar => Sample::Own(
             w::PackExt::pack_start(
-                w::HeaderBarExt::subtitle(w::HeaderBarExt::title(w::header_bar(), "Header"), "bar"),
+                w::HeaderBarExt::title(w::header_bar(), "Header"),
                 w::button("Back").on_click(GalleryMsg::Clicked(Kind::HeaderBar)),
             )
             .width_request(280),
@@ -1019,9 +1019,9 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::PopoverMenuBar => Sample::Own(
             w::PopoverMenuBarExt::menu(
-                w::popover_menu_bar([w::popover_menu_item("File").key("file")]),
+                w::popover_menu_bar([]),
                 "File",
-                w::label("File menu"),
+                w::popover_menu([w::popover_menu_item("_Open"), w::popover_menu_item("_Quit")]),
             )
             .on_item_activated(|i| GalleryMsg::Selected(Kind::PopoverMenuBar, i))
             .width_request(200),
@@ -1289,7 +1289,7 @@ pub fn build(opts: &Options) -> Result<Probe<GalleryMsg>, AppError> {
         opts.size,
         compile_sheet(opts),
         FontDatabase::new(),
-        IconTheme::from_env(),
+        IconTheme::from_icon_env(&IconEnv::from_env()),
         Rc::new(MonotonicClock::new()) as Rc<dyn Clock>,
     )
 }

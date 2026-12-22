@@ -157,7 +157,9 @@ pub enum Msg {
     /// used to be marked saved without ever reaching disk.
     Applied {
         shipped: std::sync::Arc<icedtea_registry_schema::Config>,
-        result: Result<ReloadOutcome, String>,
+        /// With the paths of what was not written: what is stored there cannot be
+        /// read.
+        result: Result<(ReloadOutcome, Vec<String>), String>,
     },
     /// The filesystem worker's answer to a Revert read of the config store:
     /// `Ok` with the loaded config (or defaults, for a genuinely absent store),
@@ -188,6 +190,7 @@ pub enum Msg {
     RaiseOnFocusToggled(bool),
     HideBarOnFullscreenToggled(bool),
     SnapEnabledToggled(bool),
+    TerminalEdited(String),
 
     /// One protocol message from the outputs connection, via `App::on_fd`.
     /// `Arc`, not `Rc`: `Msg` is `Send` (M5-D2).
@@ -395,13 +398,22 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 // `saved` is re-baselined from the snapshot the worker really
                 // wrote, not from the current working copy: an edit folded
                 // while the write was in flight stays dirty, because it is.
-                Ok(ReloadOutcome::Reloaded) => {
+                Ok((outcome, left)) => {
                     m.model.saved = (*shipped).clone();
-                    m.status = "Applied".to_string();
-                }
-                Ok(ReloadOutcome::CompositorAbsent) => {
-                    m.model.saved = (*shipped).clone();
-                    m.status = "Saved; will apply when the compositor starts".to_string();
+                    m.status = match outcome {
+                        ReloadOutcome::Reloaded => "Applied",
+                        ReloadOutcome::CompositorAbsent => {
+                            "Saved; will apply when the compositor starts"
+                        }
+                    }
+                    .to_string();
+                    if !left.is_empty() {
+                        m.status += &format!(
+                            ". Not saved, as the stored value is damaged: {} \
+                             (`registry unset` clears it)",
+                            left.join(", ")
+                        );
+                    }
                 }
                 // The write failed: the working copy stays dirty on purpose.
                 Err(err) => m.status = format!("Failed to save: {err}"),
@@ -466,6 +478,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::SnapEnabledToggled(on) => {
             m.model.working.behavior.snap_enabled = on;
+            Cmd::None
+        }
+        Msg::TerminalEdited(command) => {
+            m.model.working.behavior.terminal = command;
             Cmd::None
         }
         Msg::Outputs(update) => {
@@ -667,6 +683,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::RaiseOnFocusToggled(_)
         | Msg::HideBarOnFullscreenToggled(_)
         | Msg::SnapEnabledToggled(_)
+        | Msg::TerminalEdited(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
         | Msg::WorkspaceRenamed(..)
@@ -721,10 +738,12 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
         .displays
         .selected
         .map_or_else(|| "none".to_string(), |i| i.to_string());
+    let scale = crate::pages::displays::controls::scale_value(&m.displays);
     vec![
         format!("state displays.position {position}"),
         format!("state displays.selected {selected}"),
         format!("state displays.dirty {}", m.displays.dirty),
+        format!("state displays.scale {scale}"),
         format!("state displays.in_flight {}", m.displays_in_flight),
     ]
 }
@@ -1107,7 +1126,7 @@ pub(crate) mod tests {
             &mut m,
             Msg::Applied {
                 shipped: snapshot,
-                result: Ok(ReloadOutcome::Reloaded),
+                result: Ok((ReloadOutcome::Reloaded, Vec::new())),
             },
         );
         assert!(
@@ -1122,7 +1141,7 @@ pub(crate) mod tests {
             &mut m,
             Msg::Applied {
                 shipped: snapshot,
-                result: Ok(ReloadOutcome::CompositorAbsent),
+                result: Ok((ReloadOutcome::CompositorAbsent, Vec::new())),
             },
         );
         assert!(!m.is_dirty());
@@ -1144,6 +1163,51 @@ pub(crate) mod tests {
             "Failed to save: disk on fire",
             "a failure the model stays dirty for must still be readable"
         );
+    }
+
+    /// Apply saves all but what is damaged, which stays and is named, and leaves
+    /// alone what is not its own.
+    // Mutation check: say "Applied" and no more, or save the displays too.
+    #[test]
+    fn an_apply_over_a_damaged_value_saves_the_rest_and_says_so() {
+        use icedtea_registry_schema::{Config, behavior, displays, keybindings, launcher};
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema())
+            .expect("in-memory store");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = icedtea_registry::Registry::direct(store.clone());
+        let damaged = [
+            behavior::TERMINAL.to_string(),
+            keybindings::path_for("newer"),
+            format!("{}/DP-1", displays::ROOT),
+            launcher::recency_path("foot"),
+        ];
+        for path in &damaged {
+            let store = store.lock().expect("the store");
+            store.set_raw(path, &[250, 1]).expect("a damaged value");
+        }
+        let (workers, _reload, _portal, _fs) = crate::ipc::handles_for_test();
+        let mut m = SettingsModel::new(registry.clone(), workers);
+        m.model.working.appearance.palette.accent = "#ff00aa".to_string();
+        m.model.working.keybindings.remove("close").expect("bound");
+
+        let shipped = std::sync::Arc::new(m.model.working.clone());
+        let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus");
+        let client = crate::compositor_reload::ReloadClient::on_bus(nowhere);
+        let result = crate::compositor_reload::apply_and_reload(&shipped, &registry, &client);
+        update(&mut m, Msg::Applied { shipped, result });
+
+        assert!(!m.is_dirty(), "there is nothing left to save");
+        let status = footer_text(&m);
+        assert!(status.starts_with("Saved; will apply"), "{status}");
+        assert!(status.contains(&damaged[0]), "{status}");
+        assert!(!status.contains(&damaged[1]), "it had nothing to write");
+        let stored = Config::load(&registry).expect("it loads");
+        assert_eq!(stored, m.model.working);
+        assert_eq!(stored.appearance.palette.accent, "#ff00aa");
+        assert!(!stored.keybindings.contains_key("close"));
+        for path in &damaged {
+            registry.get_stored(path).expect_err("left as it was");
+        }
     }
 
     /// An edit made while an Apply is in flight is still unsaved when the
@@ -1173,7 +1237,7 @@ pub(crate) mod tests {
             &mut m,
             Msg::Applied {
                 shipped,
-                result: Ok(ReloadOutcome::Reloaded),
+                result: Ok((ReloadOutcome::Reloaded, Vec::new())),
             },
         );
         assert_eq!(

@@ -154,22 +154,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
+            (PropName::Label, _) => {
+                let text = match value {
+                    Prop::Str(text) => Some(text),
+                    _ => None,
+                };
+                self.caption.set(text.map_or("", |text| text));
+                let wanted = text.is_some();
+                crate::widgets::keep_node(&mut self.label, wanted, node, 1, || Node::new("label"));
+            }
             (PropName::Indeterminate, Prop::Bool(on)) => self.inconsistent = *on,
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
-            (PropName::Label, Prop::Str(text)) => {
-                self.caption.set(text);
-                if self.label.is_none() {
-                    let label = Node::new("label");
-                    node.append_child(&label);
-                    self.label = Some(label);
-                }
-            }
-            (PropName::Label, _) => {
-                self.caption.set("");
-                if let Some(label) = self.label.take() {
-                    label.detach();
-                }
-            }
+            (PropName::Group, _) => self.group = None,
             _ => return,
         }
         self.apply(node);
@@ -198,6 +194,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
             .tree
             .allocation(cx.node)
             .map(|a| crate::layout::Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
+        crate::widgets::focus_on_press(ev, cx);
         let clicked = self.pointer.observe(cx.node, ev, bounds);
         if !clicked && !matches!(ev, Event::Activate) {
             return Vec::new();

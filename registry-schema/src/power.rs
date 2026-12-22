@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
-use crate::{as_bool, as_opt_str, as_opt_u64, spec, spec_nullable};
+use crate::{as_bool, as_opt_str, as_opt_u64, fixed, spec, spec_nullable};
 
 pub const LOCKER_COMMAND: &str = "/org/icedtea/power/locker_command";
 pub const LOCK_IDLE_TIMEOUT_MS: &str = "/org/icedtea/power/lock_idle_timeout_ms";
@@ -130,13 +130,10 @@ impl Default for Power {
 
 impl Power {
     pub fn load(reg: &Registry) -> Result<Power, RegistryError> {
-        let (locker_command, _) = reg.get(LOCKER_COMMAND)?;
-        let (lock_idle_timeout_ms, _) = reg.get(LOCK_IDLE_TIMEOUT_MS)?;
-        let (lock_before_sleep, _) = reg.get(LOCK_BEFORE_SLEEP)?;
         Ok(Power {
-            locker_command: as_opt_str(locker_command, LOCKER_COMMAND)?,
-            lock_idle_timeout_ms: as_opt_u64(lock_idle_timeout_ms, LOCK_IDLE_TIMEOUT_MS)?,
-            lock_before_sleep: as_bool(lock_before_sleep, LOCK_BEFORE_SLEEP)?,
+            locker_command: fixed(reg, LOCKER_COMMAND, as_opt_str)?,
+            lock_idle_timeout_ms: fixed(reg, LOCK_IDLE_TIMEOUT_MS, as_opt_u64)?,
+            lock_before_sleep: fixed(reg, LOCK_BEFORE_SLEEP, as_bool)?,
         })
     }
 
@@ -163,8 +160,8 @@ impl Power {
         ]
     }
 
-    pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        reg.set_many(&self.entries())
+    pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
+        crate::write(reg, &[], self.entries())
     }
 }
 

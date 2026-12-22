@@ -150,9 +150,12 @@ impl DisplayConfig {
 
     /// Persist these displays. Others that are saved stay: one that is not connected
     /// now may be again.
-    pub fn save_all(reg: &Registry, displays: &[DisplayConfig]) -> Result<u64, RegistryError> {
+    pub fn save_all(
+        reg: &Registry,
+        displays: &[DisplayConfig],
+    ) -> Result<Vec<String>, RegistryError> {
         let entries: Vec<(String, Value)> = displays.iter().flat_map(|d| d.entries()).collect();
-        reg.set_many(&entries)
+        crate::write(reg, &[], entries)
     }
 }
 

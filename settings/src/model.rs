@@ -71,7 +71,10 @@ impl Model {
 /// layout on any unrelated Apply (an accent-color change, say).
 /// `cfg.launcher` is the same: the launcher writes its pins, tiles and recency
 /// while Settings is open, and no page here edits them.
-pub fn apply(cfg: &Config, registry: &Registry) -> Result<(), String> {
+///
+/// Returns the paths of what was not written, as what is stored there cannot be
+/// read.
+pub fn apply(cfg: &Config, registry: &Registry) -> Result<Vec<String>, String> {
     cfg.save_user_settings(registry)
 }
 
@@ -287,6 +290,7 @@ mod tests {
             raise_on_focus: !cfg.behavior.raise_on_focus,
             hide_bar_on_fullscreen: !cfg.behavior.hide_bar_on_fullscreen,
             snap_enabled: !cfg.behavior.snap_enabled,
+            terminal: "alacritty -e".into(),
         };
         cfg.workspace_names = vec!["alpha".to_string(), "beta".to_string()];
         cfg.keybindings.insert(

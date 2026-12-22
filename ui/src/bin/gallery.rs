@@ -19,6 +19,7 @@
 use icedtea_ui::gallery::{Options, print_list};
 
 fn main() {
+    icedtea_ui::icons::helper::enter();
     // stdout is the data the print modes are asked for.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

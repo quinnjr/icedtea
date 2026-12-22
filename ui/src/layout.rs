@@ -883,6 +883,18 @@ impl LayoutTree {
         self.write_taffy_style(id);
     }
 
+    /// Undo [`set_child_layout`](Self::set_child_layout): the container places
+    /// `node` again.
+    pub fn clear_child_layout(&mut self, node: &Node) {
+        let Some(&id) = self.ids.get(&node.opaque()) else {
+            return;
+        };
+        if let Some(ctx) = self.tree.get_node_context_mut(id) {
+            ctx.child = None;
+        }
+        self.write_taffy_style(id);
+    }
+
     /// Raise the floor on `node`'s container gap, on one axis, to `px`.
     ///
     /// A widget's own gap property (`GtkBox:spacing`, `GtkGrid`'s row/column

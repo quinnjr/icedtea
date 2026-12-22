@@ -103,6 +103,10 @@ pub struct ScrolledWindowC {
     drag: Option<(bool, f32)>,
     /// The `scroll_to` id not yet brought into view.
     reveal: Option<std::rc::Rc<str>>,
+    /// The number of the last [`FocusRing::part_to_show`] seen to.
+    ///
+    /// [`FocusRing::part_to_show`]: crate::window::focus::FocusRing::part_to_show
+    part_shown: usize,
     /// The `scroll_to` id itself, for `scroll_request` to ask for again.
     scroll_to: Option<std::rc::Rc<str>>,
     /// A frame is owed: the offset or extent moved after the last layout.
@@ -319,6 +323,23 @@ impl ScrolledWindowC {
             self.dirty = true;
         }
         true
+    }
+
+    /// Bring `node`, somewhere in the content, into view. `false` while the
+    /// layout does not have it yet.
+    ///
+    /// For a widget with one of these inside it. What takes the focus in a
+    /// scrolled window of the application's comes into view by itself.
+    pub(crate) fn show<Msg: Clone + 'static>(
+        &mut self,
+        node: &Node,
+        cx: &EventCx<'_, Msg>,
+    ) -> bool {
+        self.adopt_extent(cx.tree);
+        let before = self.offset;
+        let shown = self.shown_extent(cx.tree).is_some() && self.reveal_node(cx.tree, node);
+        self.settle(before, cx);
+        shown
     }
 
     /// The bar under `local`, with its trough in this node's own space.
@@ -774,6 +795,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 Some(Prop::Str(id)) => Some(std::rc::Rc::from(&**id)),
                 _ => None,
             },
+            part_shown: 0,
             dirty: true,
             root: node.clone(),
             hbar_node: None,
@@ -854,11 +876,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        // Capture visits the outermost container first: acting there would
-        // take the wheel away from a scroller nested inside this one.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
         self.adopt_extent(cx.tree);
         let scroll = match ev {
             Event::Scroll(scroll) => scroll,
@@ -956,6 +973,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
                 self.reveal = Some(id);
                 self.dirty = true;
             }
+        }
+        if let Some((number, part)) = cx.focus.part_to_show()
+            && number != self.part_shown
+            && self.root.is_ancestor_of(&part)
+            && self.shown_extent(cx.tree).is_some()
+        {
+            self.part_shown = number;
+            self.reveal_node(cx.tree, &part);
         }
         if let Some(delta) = self.kinetic.sample(now) {
             self.scroll_by(delta, now);

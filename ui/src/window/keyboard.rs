@@ -78,6 +78,25 @@ impl KeyEvent {
         self.mods.difference(self.consumed)
     }
 
+    /// The keysym a shortcut with a letter in it goes by, and whether `Shift` is
+    /// held with it. A letter is the small one, also with Caps Lock on, which
+    /// makes an `a` an `A`. Where the layout in use has another script, it is the
+    /// letter the key has in the first one, if that is Latin.
+    #[must_use]
+    pub fn shortcut_letter(&self) -> (u32, bool) {
+        let mut sym = u32::from(self.keysym);
+        let base = u8::try_from(u32::from(self.base)).ok();
+        // Past the Latin blocks: an `é` that `AltGr` made of the E key is none.
+        let foreign = |c: char| c >= '\u{370}' && c.is_alphabetic();
+        if self.keysym.key_char().is_some_and(foreign)
+            && let Some(base) = base.filter(u8::is_ascii_alphabetic)
+        {
+            sym = u32::from(base);
+        }
+        let small = u8::try_from(sym).map_or(sym, |c| u32::from(c.to_ascii_lowercase()));
+        (small, self.mods.contains(Mods::SHIFT))
+    }
+
     /// Whether this event is `keysym` with exactly `mods` held.
     #[must_use]
     pub fn matches(&self, keysym: xkb::Keysym, mods: Mods) -> bool {
@@ -896,6 +915,50 @@ mod tests {
         assert_eq!(ctrl_a.effective_mods(), Mods::CTRL);
         assert!(ctrl_a.matches(xkb::Keysym::a, Mods::CTRL));
         assert!(!ctrl_a.matches(xkb::Keysym::a, Mods::empty()));
+    }
+
+    /// Mutation check: take the keysym as it is, or `Shift` from what is left of
+    /// the modifiers.
+    #[test]
+    fn a_shortcuts_letter_is_the_same_with_the_locks_on() {
+        for (caps, num) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut keymap = us();
+            for (on, code) in [(caps, KEY_CAPSLOCK), (num, 69)] {
+                if on {
+                    keymap.update_key(code, true);
+                    keymap.update_key(code, false);
+                }
+            }
+            for shift in [false, true] {
+                keymap.update_key(KEY_LEFTSHIFT, shift);
+                let key = keymap.translate(KEY_A, true, 1, 0);
+                assert_eq!(key.mods.contains(Mods::CAPS), caps);
+                assert_eq!(key.mods.contains(Mods::NUM), num);
+                let small = u32::from(xkb::Keysym::a);
+                assert_eq!(key.shortcut_letter(), (small, shift), "{key:?}");
+            }
+        }
+    }
+
+    /// Mutation check: take the base whatever the key gives, or never.
+    #[test]
+    fn a_shortcuts_letter_is_that_of_the_key_in_another_script() {
+        let letter = |typed: char, base: char| {
+            let mut key = us().translate(KEY_A, true, 1, 0);
+            key.keysym = xkb::utf32_to_keysym(typed.into());
+            key.base = xkb::utf32_to_keysym(base.into());
+            char::from_u32(key.shortcut_letter().0)
+        };
+        assert_eq!(letter('ф', 'a'), Some('a'));
+        assert_eq!(letter('Ф', 'a'), Some('a'), "also with Caps Lock");
+        assert_eq!(letter('α', 'a'), Some('a'));
+        assert_eq!(letter('z', 'y'), Some('z'), "a Latin layout is as it is");
+        assert_ne!(letter('ą', 'a'), Some('a'), "`AltGr` types another letter");
+        assert_ne!(letter('ф', 'ф'), Some('a'), "nothing to go by");
+        assert_ne!(letter('ж', ';'), Some(';'), "no letter");
+        let mut key = us().translate(KEY_A, true, 1, 0);
+        key.keysym = xkb::Keysym::Left;
+        assert_eq!(key.shortcut_letter().0, u32::from(xkb::Keysym::Left));
     }
 
     use std::time::Duration;

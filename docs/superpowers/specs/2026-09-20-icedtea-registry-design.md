@@ -158,6 +158,13 @@ reverts to its **schema default**; it never means "set to null". `Reset(prefix)`
 is recursive unset. A registered key resolves `stored → default → absent`; an
 unregistered key has no default and simply is or is not there.
 
+A client that loads the settings asks for each fixed key on its own. One the
+daemon does not know (it still runs from before an update added the key), or
+whose stored value is damaged or of another type, counts as that key's own
+default, with a warning. The load fails only when the registry does not answer:
+a client that fell back to defaults for everything could then save them over
+what is stored.
+
 ### Per-field keys
 
 `Appearance` becomes `/org/icedtea/appearance/{bar_position,bar_height,
@@ -180,6 +187,13 @@ is a map of tuples, which a one-level `Record` cannot hold.
 with a monotonic `seq`. Watch subscriptions can resume from a `seq`, so a watcher
 that reconnects never silently misses a change.
 
+`Replace` also removes, in the same transaction, what else is under the given
+roots. All settings are saved with it (`icedtea_registry_schema::write`), so that
+nothing is gone before what takes its place is accepted. What does not decode, as
+a newer build or a damaged file leaves it, costs only itself: a load skips it, a
+save neither removes nor overwrites it but writes the rest, and Settings names it.
+Only `registry unset` or `reset` clears it.
+
 ## Wire protocol
 
 One interface, `org.icedtea.Registry`, at `/org/icedtea/Registry` on the
@@ -200,9 +214,8 @@ D-Bus client can read a value it has no schema for.
   subtree.
 - `SetMany(changes: a(syv))` / `UnsetMany(paths: as)` — one transaction, one
   `seq`, one signal.
-- `Replace(roots: as, changes: a(syay))` — `SetMany` that also removes every
-  other key under `roots`, in the same transaction. Rows are found by key, so
-  one that no longer decodes is replaced or removed too.
+- `Replace(roots: as, changes: a(syv))` — `SetMany` that also removes everything
+  else under `roots`, but for what does not decode; one transaction, one signal.
 - `List(prefix, recurse) -> a(sy)` — paths and tags, cheap.
 - `Dump(prefix) -> a(syv)` — paths, tags and values.
 - `Spec(path) -> a{sv}` — description, type, default, and allowed range/enum for
@@ -281,6 +294,9 @@ Same store, same bus, `/desktop/…` and `/apps/…` roots.
 - `/apps/<app-id>` — `Record{name, icon, exec, categories, mime_types}`: what a
   `.desktop` file normalized to.
 
+In `<app-id>` and `<id>` of a path, any character a path cannot have is
+percent-encoded, as in `<type>`: files are called `My App.desktop` as well.
+
 ### Ingestion
 
 A first-party scanner reads `.desktop` files from `/usr/share/applications`,
@@ -290,6 +306,19 @@ normalized entries with `source=vendor`, merging claims into `handlers` while
 default. It is idempotent: running it twice changes nothing. Exec lines are
 parsed, never shell-evaluated, and desktop-entry escaping is validated on the way
 in — this is the one genuinely hostile input in the design.
+
+A scan reads all it needs before it writes, so one that loses the daemon while
+reading has changed nothing. It writes in two commits, first what is new and then
+what is gone; the next scan makes up for a second one that was lost. If anything
+else was written since it began to read, it reads again. An entry the registry
+cannot hold, and a stored value that cannot be read or is of another type, are left
+out by themselves: the value stays as it is, the rest is scanned, and
+`registry scan` names each with the reason and what to do about it.
+
+The entries are read by `icedtea-desktop-entry`, as for the Start menu and the
+compositor, so the three agree on what an app is and on which of its entries
+counts (the shell icons spec has the rules). Registered is what they show and
+launch, with its untranslated name, if its `Exec` parses.
 
 ### List mutation
 
@@ -307,8 +336,8 @@ yet, which the schema version in the registry records. `config.redb` is only eve
 read. An import that fails is tried again at every start. `icedtea-registryd
 --import <config.redb>` does the same by hand, at any time, and fails if it did
 not import: when a daemon is already serving, or when the file is missing,
-corrupt or without settings. Neither overwrites a key that is set by then, nor
-one that was reset before the first import. The mapping is
+corrupt or without settings. Neither overwrites a key that is set by then, if
+only to what cannot be read, nor one that was reset before the first import. The mapping is
 mechanical:
 
 | Today | Registry |
@@ -467,6 +496,7 @@ Recorded so the design and the code agree:
 7. **`Registry::direct` and `Store::in_memory` exist for hermetic tests.** A
    `Registry` is either a daemon proxy or an in-process store, so consumer unit
    tests need no bus and no file. Production still goes through the daemon.
+   `Registry::direct_failing` is the same with calls that fail on demand.
 8. **`$ICEDTEA_REGISTRY_DB` is the spawned-binary isolation seam.** It forces
    `icedtea_registry_schema::connect()` to a direct store at that path. Without
    it a test that spawns a real binary with a temp `XDG_CONFIG_HOME` would talk
@@ -490,4 +520,3 @@ Recorded so the design and the code agree:
 11. **The daemon's unit is `session/launch/units/icedtea-registryd.service`**,
     ordered `Before=` the consumers so the direct-store fallback is
     only ever the genuine "daemon is not running" case.
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        

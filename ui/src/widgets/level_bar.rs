@@ -66,6 +66,20 @@ impl<Msg: Clone + 'static> LevelBarExt<Msg> for View<Msg> {
     }
 }
 
+/// Decode the `Detail` prop into named offsets.
+fn decode_offsets(prop: Option<&Prop>) -> Vec<(Rc<str>, f64)> {
+    let Some(Prop::Classes(list)) = prop else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|encoded| {
+            let (name, value) = encoded.split_once('=')?;
+            let value = value.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((Rc::from(name), value))
+        })
+        .collect()
+}
+
 /// `Kind::LevelBar`'s controller.
 pub struct LevelBarC {
     /// Current value.
@@ -150,17 +164,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for LevelBarC {
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let trough = Node::new("trough");
         node.append_child(&trough);
-        let mut offsets: Vec<(Rc<str>, f64)> = Vec::new();
-        if let Some(Prop::Classes(list)) = props.get(PropName::Detail) {
-            for encoded in list.iter() {
-                if let Some((name, value)) = encoded.split_once('=')
-                    && let Ok(value) = value.parse::<f64>()
-                    && value.is_finite()
-                {
-                    offsets.push((Rc::from(name), value));
-                }
-            }
-        }
         let mut this = LevelBarC {
             value: props.float(PropName::Value, 0.0),
             min: props.float(PropName::Lower, 0.0),
@@ -169,7 +172,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LevelBarC {
                 LevelBarMode::from_prop(props.get(PropName::Model), LevelBarMode::Continuous),
                 LevelBarMode::Discrete
             ),
-            offsets,
+            offsets: decode_offsets(props.get(PropName::Detail)),
             trough,
             blocks: Vec::new(),
         };
@@ -190,6 +193,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LevelBarC {
             (PropName::Value, Prop::Float(v)) => self.value = *v,
             (PropName::Lower, Prop::Float(v)) => self.min = *v,
             (PropName::Upper, Prop::Float(v)) => self.max = *v,
+            (PropName::Detail, _) => self.offsets = decode_offsets(Some(value)),
             (PropName::Model, Prop::Enum(_)) => {
                 self.discrete = matches!(
                     LevelBarMode::from_prop(Some(value), LevelBarMode::Continuous),

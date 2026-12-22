@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Align, Rect};
-use crate::view::controller::{Controller, Event};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
-use crate::window::focus::FOCUSABLE_CLASS;
+use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
 
 #[doc(inline)]
 pub use crate::view::ListItem;
@@ -87,6 +87,7 @@ pub mod popover;
 pub mod popover_menu;
 pub mod popover_menu_bar;
 pub mod progress_bar;
+pub(crate) mod removed;
 pub mod scale;
 pub mod scrollbar;
 pub mod scrolled_window;
@@ -752,14 +753,14 @@ impl Universal {
                 } else {
                     cl.vexpand = on;
                 }
-                set_child_layout(node, cl);
+                set_aligned(node, name, matches!(value, Prop::Bool(_)), cl);
                 true
             }
             PropName::Halign | PropName::Valign => {
                 // Absent or wrongly typed restores the *unaligned* centring,
-                // not `Align::Fill`: a node that never had the prop is
-                // centred, so setting then clearing it returns to that same
-                // state.
+                // not `Align::Fill`, beside whichever of the four props is
+                // left. With none left `set_aligned` drops the layout, and the
+                // container places the node as one that never had any.
                 let align = match value {
                     Prop::Align(a) => *a,
                     _ => Align::Center,
@@ -770,7 +771,7 @@ impl Universal {
                 } else {
                     cl.valign = align;
                 }
-                set_child_layout(node, cl);
+                set_aligned(node, name, matches!(value, Prop::Align(_)), cl);
                 true
             }
             PropName::WidthRequest | PropName::HeightRequest => {
@@ -871,11 +872,12 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 #[doc(inline)]
 pub use state::flush_layout;
 pub(crate) use state::{
-    apply_universal, child_layout_of, child_layout_or_centred, container_of, forget_subtree,
-    mark_grid_children, mark_overlay_children, measure_row, paint_row, props_of, record_props,
-    row_index_of, row_text_height, set_child_layout, set_container, set_displayed, set_gap,
-    set_homogeneous, set_icon, set_row_classes, set_row_index, set_size_request, set_text,
-    set_transition_progress, set_viewport, size_request_of, text_of,
+    apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred, container_of,
+    forget_subtree, mark_grid_children, mark_overlay_children, measure_row, paint_row,
+    pooled_extent, props_of, record_props, restore_own_layout, row_index_of, set_aligned,
+    set_child_layout, set_container, set_displayed, set_fill, set_gap, set_homogeneous, set_icon,
+    set_row_classes, set_row_index, set_size_request, set_tail, set_text, set_transition_progress,
+    set_viewport, size_request_of, text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.
@@ -944,6 +946,168 @@ impl PointerState {
         }
         false
     }
+}
+
+/// Where `ev` presses the button that widgets act on, the left one. Any other
+/// is for whoever asked for it by its number.
+pub(crate) fn left_press(ev: &Event) -> Option<(f32, f32)> {
+    match ev {
+        Event::PointerDown { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Some(*local)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ev` went to something in this widget that has a use for it itself.
+/// For the widgets whose keys and presses are all about themselves, unlike a
+/// list's or a dialog's.
+///
+/// What is in a widget is not always within it: a notebook shows a tab's page
+/// elsewhere.
+pub(crate) fn is_for_child<Msg>(ev: &Event, cx: &EventCx<'_, Msg>) -> bool {
+    let own = cx.tree.allocation(cx.node).map(|at| at.border_box);
+    let pressed = |at: (f32, f32)| {
+        let within =
+            |own: Rect| (0.0..own.width).contains(&at.0) && (0.0..own.height).contains(&at.1);
+        !own.is_none_or(within) || pressed_inside(cx.tree, cx.node, cx.node, at)
+    };
+    cx.phase == Phase::Bubble
+        && (matches!(ev, Event::Key(_)) || left_press(ev).is_some_and(pressed))
+}
+
+/// Give a widget the focus when it is pressed, as GTK does for one that can
+/// take it; [`View::focusable`](crate::view::View::focusable) says otherwise.
+///
+/// A press on something in it that takes the focus itself leaves it there.
+pub(crate) fn focus_on_press<Msg>(ev: &Event, cx: &mut EventCx<'_, Msg>) {
+    if left_press(ev).is_some() && !is_for_child(ev, cx) && can_focus(cx.node) {
+        cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+    }
+}
+
+/// Whether `node` takes the focus.
+pub(crate) fn can_focus(node: &Node) -> bool {
+    node.classes()
+        .iter()
+        .any(|class| class.as_str() == FOCUSABLE_CLASS)
+}
+
+/// Show the focus of a widget on `part`, one of its own subnodes.
+///
+/// The focus is always on the widget itself, the only node events can be sent
+/// to. But the theme has the ring of a `menubutton` or a `dropdown` on the
+/// button in it.
+pub(crate) fn mirror_focus<Msg>(ev: &Event, cx: &EventCx<'_, Msg>, part: &Node) {
+    if cx.phase == Phase::Target {
+        match ev {
+            Event::FocusIn { .. } => part.set_state(PseudoStates::FOCUS, true),
+            Event::FocusOut => part.set_state(PseudoStates::FOCUS, false),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `point`, in the space of `root`, is on something in `child` that
+/// has a use for a press itself: a button, an entry, unless it is insensitive. GTK's lists leave such a
+/// press alone.
+pub(crate) fn pressed_inside(
+    tree: &crate::layout::LayoutTree,
+    root: &Node,
+    child: &Node,
+    point: (f32, f32),
+) -> bool {
+    child.children().iter().any(|part| {
+        let here = local_rect(tree, root, part).is_some_and(|r| {
+            point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()
+        });
+        let usable = can_focus(part) && !part.states().contains(PseudoStates::DISABLED);
+        here && usable || pressed_inside(tree, root, part, point)
+    })
+}
+
+/// Which of `children` the focus is in, and whether it is on the child itself
+/// rather than on something inside.
+pub(crate) fn focused_child(
+    children: &[Node],
+    focus: &crate::window::focus::FocusRing,
+) -> Option<(usize, bool)> {
+    let focus = focus.focus()?;
+    children.iter().enumerate().find_map(|(index, child)| {
+        let own = child.ptr_eq(&focus);
+        (own || child.is_ancestor_of(&focus)).then_some((index, own))
+    })
+}
+
+/// The sensitive one of `children` that the keyboard goes to from `from`: the
+/// first one from nowhere, and `from` again at the end.
+pub(crate) fn beside(children: &[Node], from: Option<usize>, forward: bool) -> Option<usize> {
+    let usable = |at: &usize| {
+        !children[*at]
+            .states()
+            .contains(crate::css::node::PseudoStates::DISABLED)
+    };
+    let next = match from {
+        Some(at) if forward => (at + 1..children.len()).find(usable),
+        Some(at) => (0..at.min(children.len())).rev().find(usable),
+        None => (0..children.len()).find(usable),
+    };
+    next.or(from.filter(|at| *at < children.len()))
+}
+
+/// Have `slot` hold a subnode of `parent` exactly when `wanted`: `make` makes
+/// it, to go at `index`. One that is there already is left alone.
+pub(crate) fn keep_node(
+    slot: &mut Option<Node>,
+    wanted: bool,
+    parent: &Node,
+    index: usize,
+    make: impl FnOnce() -> Node,
+) {
+    if !wanted {
+        if let Some(node) = slot.take() {
+            node.detach();
+        }
+    } else if slot.is_none() {
+        let node = make();
+        parent.insert_child(index, &node);
+        *slot = Some(node);
+    }
+}
+
+/// Take the property `name` of a built widget to `value`, or away for `None`.
+///
+/// It must end up as one built that way does, so a controller's `set_prop`
+/// handles whatever its `build` reads. Nothing is ever rebuilt for it: the
+/// text, caret, pressed state and drags of a widget are in its controller.
+pub(crate) fn change_prop<Msg: Clone + 'static>(
+    kind: Kind,
+    node: &Node,
+    controller: &mut dyn Controller<Msg>,
+    name: PropName,
+    value: Option<&Prop>,
+    cx: &mut BuildCx<'_>,
+) {
+    let default = removed::default_prop(kind, name);
+    let value = match (value, &default) {
+        // A whole number does for any (`Props::float`).
+        #[allow(clippy::cast_precision_loss, reason = "widget props never reach 2^53")]
+        (Some(Prop::Int(n)), like) if name == PropName::Value || matches!(like, Prop::Float(_)) => {
+            Prop::Float(*n as f64)
+        }
+        (Some(value), _) => value.clone(),
+        (None, _) if name == PropName::Focusable => default.clone(),
+        (None, _) => Prop::None,
+    };
+    // The universal half first, for every kind alike: a controller that owns
+    // no `Universal` of its own would otherwise drop `Classes`/`Id`/
+    // `Sensitive`/`Focusable` and both size requests on the floor.
+    apply_universal(node, kind, name, &value);
+    let own = match value {
+        Prop::None => default,
+        set => set,
+    };
+    controller.set_prop(node, name, &own, cx);
 }
 
 /// Build the controller for `kind`, and apply `props` to it.
@@ -1117,6 +1281,11 @@ pub fn build_controller<Msg: Clone + 'static>(
         )),
         _ => crate::view::controller::generic_controller(kind, node, props, cx),
     };
+    // Here for every kind alike: not all controllers have a [`Universal`].
+    // Before the properties, `Focusable` among them.
+    if kind.is_focusable_by_default() {
+        node.add_class(FOCUSABLE_CLASS);
+    }
     for (name, value) in props.iter() {
         apply_universal(node, kind, name, value);
         boxed.set_prop(node, name, value, cx);

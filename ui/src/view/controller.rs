@@ -125,6 +125,9 @@ pub enum Event {
     /// Space/Enter, or a click that completed inside — the "activate" GTK
     /// means.
     Activate,
+    /// Return, which nothing from the focused widget up had a use for: a
+    /// window's default widget is next.
+    ActivateDefault,
     /// A press-move past the drag threshold began a drag on this node.
     /// The controller must disarm its click latch: the completing release
     /// is a drop/cancel, never a click.
@@ -229,11 +232,31 @@ pub trait Controller<Msg>: std::any::Any {
     /// retained tree outside [`Controller::on_event`] and
     /// [`Controller::tick`].
     ///
-    /// `value` is [`Prop::None`] when the property was removed.
+    /// When the property was removed, `value` is what
+    /// `widgets::removed::default_prop` has for it, if not [`Prop::None`]: a
+    /// controller that ignores `None` for something a view can stop setting
+    /// needs an entry there.
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>);
+
+    /// Whether this controller is to see `ev`, which is for a widget inside
+    /// it, before that widget does ([`Phase::Capture`]).
+    ///
+    /// A key, a press or the focus belongs to the widget it went to, and a
+    /// container gets what that one leaves. So the default is `false`, and an
+    /// event it says `false` to never comes in that phase. Say `true` only for
+    /// what is the container's own wherever in it the event went: a window's
+    /// shortcut, a divider's edge.
+    fn captures(&self, ev: &Event) -> bool {
+        let _ = ev;
+        false
+    }
 
     /// The whole behaviour. Returns the messages this event produced, in
     /// order.
+    ///
+    /// In [`Phase::Bubble`] the event went to a widget inside, which had no
+    /// use for it. What moves something this widget shows for having the focus
+    /// itself is for [`Phase::Target`] only.
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg>;
 
     /// Clock-driven behaviour: spin repeat, kinetic scroll, expander
@@ -327,6 +350,17 @@ pub trait Controller<Msg>: std::any::Any {
     /// chrome.
     fn child_index(&self, view_index: usize) -> usize {
         view_index
+    }
+
+    /// Where to draw the focus ring, in the space of `alloc`, for a widget
+    /// whose ring no rule of the theme reaches: Adwaita has it on a part that
+    /// this widget paints itself and that has no box, or has none at all.
+    ///
+    /// Asked only while the widget has the focus and shows it. The default is
+    /// `None`: the theme's rules draw it.
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        let _ = alloc;
+        None
     }
 
     /// The total number of node children expected once `view_count` view
@@ -553,6 +587,9 @@ impl DndState {
 pub struct GenericC {
     kind: Kind,
     text: Option<String>,
+    /// The props of [`SAID`]: `text` is the first there is, a column's title
+    /// before them.
+    says: [Option<String>; 3],
     style: Option<crate::text::TextStyle>,
     shaped: Option<Rc<crate::text::ShapedText>>,
     pressed: bool,
@@ -577,6 +614,9 @@ impl std::fmt::Debug for GenericC {
             .finish_non_exhaustive()
     }
 }
+
+/// The properties a [`GenericC`] takes its text from.
+const SAID: [PropName; 3] = [PropName::Label, PropName::Text, PropName::Title];
 
 impl GenericC {
     /// The label or text this controller renders, if any.
@@ -603,7 +643,24 @@ impl GenericC {
         self.hovered
     }
 
-    /// Reshape after the text changed.
+    /// Whether this is in a list that selects and activates it. The list has to
+    /// hear of the press as well, so it is not over when the row has seen it.
+    fn is_list_item(&self) -> bool {
+        matches!(self.kind, Kind::ListBoxRow | Kind::FlowBoxChild)
+    }
+
+    /// Take the text from the props, and reshape it.
+    fn say(&mut self, node: &Node, cx: &mut BuildCx<'_>) {
+        let [label, text, title] = &self.says;
+        // What a column is called is what its header shows.
+        let title = title
+            .as_ref()
+            .filter(|_| self.kind == Kind::ColumnViewColumn);
+        self.text = title.or(label.as_ref()).or(text.as_ref()).cloned();
+        self.reshape(node, cx);
+    }
+
+    /// Reshape after the text or the style changed.
     fn reshape(&mut self, node: &Node, cx: &mut BuildCx<'_>) {
         if self.text.as_deref().is_none_or(str::is_empty) {
             self.shaped = None;
@@ -725,10 +782,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
         // `Kind::Box` is the neutral placeholder for the two lines between.
         let mut me = GenericC {
             kind: Kind::Box,
-            text: props
-                .str(PropName::Label)
-                .or_else(|| props.str(PropName::Text))
-                .map(str::to_owned),
+            text: None,
+            says: SAID.map(|name| props.str(name).map(str::to_owned)),
             style: None,
             shaped: None,
             pressed: false,
@@ -738,7 +793,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             extra_classes: Vec::new(),
             dnd: DndState::default(),
         };
-        me.reshape(node, cx);
+        me.say(node, cx);
         me
     }
 
@@ -750,23 +805,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             self.sync_classes(node);
             return;
         }
-        if matches!(name, PropName::Label | PropName::Text) {
-            self.text = match value {
+        if let Some(at) = SAID.iter().position(|said| *said == name) {
+            self.says[at] = match value {
                 Prop::Str(s) => Some((**s).to_owned()),
                 _ => None,
             };
-            self.reshape(node, cx);
+            self.say(node, cx);
         }
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::css::node::PseudoStates;
-
-        // Capture never acts here: a generic controller has no reason to
-        // intercept an event on its way down (deviation D5).
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
 
         // M6: the six drag arms live in the shared `DndState` (deviation
         // M6-D2's follow-up; the same helper a dedicated controller holds).
@@ -795,6 +844,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 }
                 Vec::new()
             }
+            Event::PointerDown { .. } if crate::widgets::is_for_child(ev, cx) => Vec::new(),
             Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT => {
                 // A second press while this node's drag is in flight is not
                 // a new press: it must not arm a click the drag's release
@@ -806,7 +856,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 self.hovered = true;
                 cx.node.set_state(PseudoStates::ACTIVE, true);
                 cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-                cx.handled = true;
+                cx.handled = !self.is_list_item();
                 Vec::new()
             }
             Event::PointerCancel => {
@@ -820,7 +870,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 if !was_pressed || !self.hovered {
                     return Vec::new();
                 }
-                cx.handled = true;
+                cx.handled = !self.is_list_item();
                 let mut out = Vec::new();
                 out.extend(cx.handlers.fire_unit(EventKind::Click));
                 out.extend(cx.handlers.fire_unit(EventKind::Activate));

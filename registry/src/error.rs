@@ -22,6 +22,9 @@ pub enum RegistryError {
     /// Two specs declared one path, or a spec was internally inconsistent —
     /// always a build defect, never a runtime input error.
     Schema(String),
+    /// What is stored at a path is no value. It is there, so it is not for a
+    /// writer to replace unasked; unsetting it clears it.
+    Corrupt { path: String, reason: String },
     /// The backing store failed (open, read, write).
     Storage(String),
     /// The daemon is not reachable.
@@ -48,6 +51,7 @@ impl std::fmt::Display for RegistryError {
             }
             RegistryError::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
             RegistryError::Schema(msg) => write!(f, "schema error: {msg}"),
+            RegistryError::Corrupt { path, reason } => write!(f, "{CORRUPT}{path}: {reason}"),
             RegistryError::Storage(msg) => write!(f, "storage error: {msg}"),
             RegistryError::Unavailable(msg) => write!(f, "registry unavailable: {msg}"),
         }
@@ -55,6 +59,20 @@ impl std::fmt::Display for RegistryError {
 }
 
 impl std::error::Error for RegistryError {}
+
+/// What the message of [`RegistryError::Corrupt`] starts with.
+const CORRUPT: &str = "unreadable value at ";
+
+impl RegistryError {
+    /// The [`RegistryError::Corrupt`] that says `msg`, which is all the bus has of it.
+    pub(crate) fn corrupt_from(msg: &str) -> Option<Self> {
+        let (path, reason) = msg.strip_prefix(CORRUPT)?.split_once(": ")?;
+        Some(RegistryError::Corrupt {
+            path: path.into(),
+            reason: reason.into(),
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -75,5 +93,18 @@ mod tests {
             .to_string(),
             "type mismatch at /a: expected uint, got str"
         );
+    }
+
+    /// Mutation check: change what the message starts with in one of the two.
+    #[test]
+    fn a_corrupt_value_is_told_from_other_failures_by_its_message() {
+        let corrupt = RegistryError::Corrupt {
+            path: "/apps/a".into(),
+            reason: "bad: worse".into(),
+        };
+        let back = RegistryError::corrupt_from(&corrupt.to_string());
+        assert_eq!(back, Some(corrupt));
+        let other = RegistryError::Storage("disk".into()).to_string();
+        assert_eq!(RegistryError::corrupt_from(&other), None);
     }
 }

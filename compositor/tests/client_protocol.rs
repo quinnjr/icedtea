@@ -12,7 +12,7 @@
 use icedtea_contract::{Event, Rectangle};
 
 use icedtea_harness::{
-    Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
+    Ask, Compositor, DataControlClient, GestureClient, IdleInhibitClient, IdleNotifyClient,
     InputMethodClient, PointerClient, PointerConstraintsClient, SessionLockClient,
     ShortcutsInhibitClient, TestClient, TextInputClient, TouchClient, VirtualKeyboardClient,
     VirtualPointerClient,
@@ -795,9 +795,6 @@ fn a_title_change_from_the_client_reaches_the_model() {
 /// and every runtime call is skipped).
 #[test]
 fn a_model_side_maximize_reaches_the_client_as_a_configure_state() {
-    /// `xdg_toplevel.state.maximized`.
-    const MAXIMIZED: u32 = 1;
-
     let comp = Compositor::spawn();
     let mut client = TestClient::map_toplevel(&comp.socket, "harness.max", "maximize me");
     let opened =
@@ -898,6 +895,198 @@ fn a_client_maximize_request_round_trips_through_the_compositor() {
     );
     let snap = comp.snapshot();
     assert!(snap.windows.iter().any(|w| w.maximized), "model must agree");
+    client.detach();
+}
+
+/// `xdg_toplevel.state` values.
+const MAXIMIZED: u32 = 1;
+const FULLSCREEN: u32 = 2;
+
+/// How the one window there is stands: its frame, and whether it is maximized
+/// and fullscreen.
+fn stands(comp: &Compositor) -> (Rectangle, bool, bool) {
+    let snapshot = comp.snapshot();
+    let [window] = &snapshot.windows[..] else {
+        panic!("one window, not {:?}", snapshot.windows);
+    };
+    (window.geometry, window.maximized, window.fullscreen)
+}
+
+/// The 1280x720 output less a 30 px panel, the 8 px gap and the 28 px title
+/// bar: see `a_layer_panel_gets_configured_and_carves_the_workspace`.
+const MAXIMIZED_CONTENT: (i32, i32) = (1264, 646);
+/// The 640x400 frame a window opens with less the title bar.
+const NORMAL_CONTENT: (i32, i32) = (640, 372);
+
+/// A client that asks before it maps opens as it asked, from its first frame,
+/// and goes back to the size and place it would have opened with.
+///
+/// Mutation check: stage the placeholder size in `initial_commit` again and
+/// the first configure is a small one; drop what `mapped` does with
+/// `toplevel.requested()` and the window is not what its client was told;
+/// apply fullscreen before maximized there and the last case fails.
+#[test]
+fn a_client_that_asks_before_it_maps_opens_as_it_asked() {
+    use icedtea_compositor::dbus::DbCommand;
+    let (maximize, fullscreen) = (Ask::Maximize(true), Ask::Fullscreen(true));
+    let output = (1280, 720);
+    for (first, then, size, states) in [
+        (
+            &[maximize][..],
+            &[][..],
+            MAXIMIZED_CONTENT,
+            &[MAXIMIZED][..],
+        ),
+        (&[], &[maximize], MAXIMIZED_CONTENT, &[MAXIMIZED]),
+        (&[fullscreen], &[], output, &[FULLSCREEN]),
+        (&[], &[fullscreen], output, &[FULLSCREEN]),
+        (
+            &[fullscreen, maximize],
+            &[],
+            output,
+            &[MAXIMIZED, FULLSCREEN],
+        ),
+    ] {
+        let what = format!("{first:?}, then {then:?}");
+        let comp = Compositor::spawn();
+        let mut panel = TestClient::map_layer_panel(&comp.socket, 30);
+        assert!(panel.wait_until(|c| c.layer_configure().is_some()));
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "early.app", first, then);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{what}: the first frame");
+        let small = usize::from(!then.is_empty());
+        assert!(
+            client.sizes()[small..].iter().all(|s| *s == size),
+            "{what}: resized after opening, {:?}",
+            client.sizes()
+        );
+        for state in [MAXIMIZED, FULLSCREEN] {
+            let is = client.states().contains(&state);
+            assert_eq!(is, states.contains(&state), "{what}: state {state}");
+        }
+        let (_, maximized, fullscreen) = stands(&comp);
+        assert_eq!(maximized, states.contains(&MAXIMIZED), "{what}");
+        assert_eq!(fullscreen, states.contains(&FULLSCREEN), "{what}");
+
+        // And back, one after the other.
+        let id = comp.snapshot().windows[0].id;
+        if fullscreen {
+            comp.send(DbCommand::Fullscreen(id, false));
+        }
+        if maximized {
+            if fullscreen {
+                assert!(
+                    client.wait_until(|c| c.last_configure() == Some(MAXIMIZED_CONTENT)),
+                    "{what}: not maximized after fullscreen, {:?}",
+                    client.sizes()
+                );
+            }
+            comp.send(DbCommand::Maximize(id, false));
+        }
+        assert!(
+            client.wait_until(|c| c.last_configure() == Some(NORMAL_CONTENT)),
+            "{what}: does not go back, {:?}",
+            client.sizes()
+        );
+        client.detach();
+    }
+}
+
+/// A client that takes its request back before it maps opens as any other.
+///
+/// Mutation check: do not stage anew in `request_maximize` and
+/// `request_fullscreen` and it still draws its first frame large.
+#[test]
+fn a_client_that_takes_its_request_back_before_it_maps_opens_as_any_other() {
+    for (on, off) in [
+        (Ask::Maximize(true), Ask::Maximize(false)),
+        (Ask::Fullscreen(true), Ask::Fullscreen(false)),
+    ] {
+        for (first, then) in [
+            (&[on, off][..], &[][..]),
+            (&[on], &[off]),
+            (&[], &[on, off]),
+        ] {
+            let what = format!("{first:?}, then {then:?}");
+            let comp = Compositor::spawn();
+            let mut client = TestClient::map_toplevel_asking(&comp.socket, "fickle", first, then);
+            comp.settle();
+            client.pump();
+            assert_eq!(client.mapped_size(), NORMAL_CONTENT, "{what}");
+            assert_eq!(client.last_configure(), Some(NORMAL_CONTENT), "{what}");
+            let (frame, maximized, fullscreen) = stands(&comp);
+            assert_eq!((frame.width, frame.height), (640, 400), "{what}");
+            assert!(!maximized && !fullscreen, "{what}");
+            client.detach();
+        }
+    }
+}
+
+/// A client that changes who draws its title bar once it is configured has the
+/// size for that from its first frame, and is told the same mode as it gets.
+///
+/// Mutation check: do not stage the size anew in `request_decoration_mode`, or
+/// answer with the mode for a fullscreen window there.
+#[test]
+fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() {
+    let whole = (640, 400);
+    let output = (1280, 720);
+    let (bar, none) = (Ask::TitleBar(Some(true)), Ask::TitleBar(Some(false)));
+    let either = Ask::TitleBar(None);
+    let (large, normal) = (Ask::Fullscreen(true), Ask::Fullscreen(false));
+    for (first, then, size, mode) in [
+        (&[][..], &[none][..], whole, 1),
+        (&[bar], &[none], whole, 1),
+        (&[none], &[bar], NORMAL_CONTENT, 2),
+        (&[none], &[bar, none], whole, 1),
+        // Which is no title bar for an app of this name.
+        (&[bar], &[either], whole, 1),
+        // No title bar over what fills the screen, whoever would draw it.
+        (&[none, large], &[bar], output, 2),
+        (&[none, large], &[bar, normal], NORMAL_CONTENT, 2),
+        (&[bar, large], &[none, normal], whole, 1),
+    ] {
+        let what = format!("{first:?}, then {then:?}");
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "org.gtk.App", first, then);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{what}");
+        assert_eq!(client.last_configure(), Some(size), "{what}");
+        assert_eq!(client.decoration_mode(), Some(mode), "{what}");
+        client.detach();
+    }
+}
+
+/// A window that was unmapped comes back as it stands by then, whether that
+/// was decided before or after it went, from its first frame.
+///
+/// Mutation check: stage the placeholder for these too in `stage_opening`.
+#[test]
+fn a_window_that_maps_again_is_configured_as_it_stands() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_toplevel(&comp.socket, "again.app", "again");
+    client.request_maximize(true);
+    let output = (1264, 676);
+    assert!(client.wait_until(|c| c.last_configure() == Some(output)));
+    for fullscreen in [false, true] {
+        client.unmap();
+        client.request_fullscreen(fullscreen);
+        comp.settle();
+        let before = client.sizes().len();
+        client.remap();
+        comp.settle();
+        client.pump();
+        let size = if fullscreen { (1280, 720) } else { output };
+        let since = &client.sizes()[before..];
+        assert!(
+            !since.is_empty() && since.iter().all(|s| *s == size),
+            "{since:?}"
+        );
+        assert!(client.states().contains(&MAXIMIZED));
+        assert_eq!(stands(&comp).2, fullscreen);
+    }
     client.detach();
 }
 

@@ -48,7 +48,8 @@ use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
-use crate::widgets::{Universal, local_rect, prop_i64};
+use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, mirror_focus, prop_i64};
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// Is page `index` (of `total`) flagged in `mask`? See the module doc for
 /// the bit orientation. Shared with [`crate::widgets::stack_sidebar`], whose
@@ -78,6 +79,8 @@ pub struct StackSwitcherC {
     pub buttons: Vec<Node>,
     titles: Vec<Rc<str>>,
     needs_attention: i64,
+    /// The button a left press is on, until its release.
+    pressed: Option<usize>,
     universal: Universal,
 }
 
@@ -116,13 +119,24 @@ impl StackSwitcherC {
             // controller has no `Measure` and no `paint` (contract §11's
             // standing note, and `ExpanderC`'s own `label`).
             button.add_class("text-button");
-            button.set_state(PseudoStates::CHECKED, i == self.selected);
-            button.append_child(&Node::new("label"));
+            let label = Node::new("label");
+            crate::widgets::set_text(&label, &self.titles[i]);
+            button.append_child(&label);
             self.node.append_child(&button);
             self.buttons.push(button);
         }
         if total > 0 {
             self.selected = self.selected.min(total - 1);
+        }
+        self.mark();
+    }
+
+    /// Show which page is the current one, and the focus on its button.
+    fn mark(&self) {
+        let focused = self.node.states().contains(PseudoStates::FOCUS);
+        for (i, button) in self.buttons.iter().enumerate() {
+            button.set_state(PseudoStates::CHECKED, i == self.selected);
+            button.set_state(PseudoStates::FOCUS, focused && i == self.selected);
         }
     }
 }
@@ -150,6 +164,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
             buttons: Vec::new(),
             titles,
             needs_attention: props.int(PropName::NeedsAttention, 0),
+            pressed: None,
             universal: Universal::new(node, Kind::StackSwitcher),
         };
         me.rebuild();
@@ -199,27 +214,58 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        let Event::PointerDown { button, local, .. } = ev else {
-            return Vec::new();
-        };
-        if *button != crate::window::layer::BTN_LEFT {
+        if is_for_child(ev, cx) {
             return Vec::new();
         }
-        let Some(index) = self.buttons.iter().position(|b| {
-            local_rect(cx.tree, &self.node, b).is_some_and(|r| {
-                local.0 >= r.x && local.0 < r.right() && local.1 >= r.y && local.1 < r.bottom()
+        focus_on_press(ev, cx);
+        if let Some(button) = self.buttons.get(self.selected) {
+            mirror_focus(ev, cx, button);
+        }
+        let under = |(x, y): (f32, f32)| {
+            self.buttons.iter().position(|b| {
+                local_rect(cx.tree, &self.node, b)
+                    .is_some_and(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
             })
-        }) else {
+        };
+        let index = match ev {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
+                self.pressed = under(*local);
+                cx.handled = self.pressed.is_some();
+                None
+            }
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
+                let pressed = self.pressed.take();
+                pressed.filter(|_| under(*local) == pressed)
+            }
+            Event::PointerCancel => {
+                self.pressed = None;
+                None
+            }
+            // The page itself is switched, not only the focus moved: there is
+            // no other way to see what a button of it leads to.
+            Event::Key(key) if !self.buttons.is_empty() => match window_binding(key) {
+                Some(Binding::Move(FocusDirection::Left)) => Some(self.selected.saturating_sub(1)),
+                Some(Binding::Move(FocusDirection::Right)) => {
+                    Some((self.selected + 1).min(self.buttons.len() - 1))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(index) = index else {
             return Vec::new();
         };
         cx.handled = true;
+        if matches!(ev, Event::Key(_)) {
+            cx.focus.note_moved_within();
+        }
         if index == self.selected {
             return Vec::new();
         }
         self.selected = index;
-        for (i, button) in self.buttons.iter().enumerate() {
-            button.set_state(PseudoStates::CHECKED, i == index);
-        }
+        self.mark();
         cx.handlers
             .fire_index(EventKind::Selected, index)
             .into_iter()
@@ -274,17 +320,19 @@ mod tests {
         let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
             h.set(EventKind::Selected, Handler::Index(std::rc::Rc::new(|i| i)));
         });
-        assert_eq!(
-            c.on_event(
-                &Event::PointerDown {
-                    button: 0x110,
-                    local: (5.0, 100.0),
-                    serial: 1,
-                },
-                &mut cx,
-            ),
-            vec![2]
-        );
+        let (button, local, serial) = (0x110, (5.0, 100.0), 1);
+        let down = Event::PointerDown {
+            button,
+            local,
+            serial,
+        };
+        assert!(c.on_event(&down, &mut cx).is_empty(), "not a click yet");
+        let up = Event::PointerUp {
+            button,
+            local,
+            serial,
+        };
+        assert_eq!(c.on_event(&up, &mut cx), vec![2]);
         assert!(
             built
                 .node

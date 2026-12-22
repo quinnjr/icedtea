@@ -314,8 +314,20 @@ impl Compositor {
         Self::spawn_with(|_| {})
     }
 
+    /// [`Self::spawn`], with `config` instead of the defaults.
+    pub fn spawn_configured(config: icedtea_registry_schema::Config) -> Compositor {
+        Self::boot(config, |_| {})
+    }
+
     /// [`Self::spawn`], with a state that `prepare` changed before the run.
     pub fn spawn_with(
+        prepare: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static,
+    ) -> Compositor {
+        Self::boot(icedtea_registry_schema::default_config(), prepare)
+    }
+
+    fn boot(
+        config: icedtea_registry_schema::Config,
         prepare: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static,
     ) -> Compositor {
         ensure_headless_env();
@@ -466,10 +478,7 @@ impl Compositor {
             // `state` is declared after `display`/`runtime`/`backend` so that
             // ordinary end-of-scope drop order drops it first: `attach` hands
             // it a `Runtime` clone, which must not outlive the `Display`.
-            let mut state = icedtea_compositor::state::State::new(
-                icedtea_registry_schema::default_config(),
-                event_tx,
-            );
+            let mut state = icedtea_compositor::state::State::new(config, event_tx);
             state.wayland.attach(runtime.clone());
             prepare(&mut state);
 
@@ -1355,6 +1364,12 @@ struct ClientState {
     /// by *client*, not by per-object entered state. `None` for every other
     /// [`TestClient`], which never creates this object at all.
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    /// The size of every toplevel configure.
+    sizes: Vec<(i32, i32)>,
+    /// What to ask for before the initial commit, and between the first
+    /// configure and mapping: see [`TestClient::map_toplevel_asking`].
+    asks: Vec<Ask>,
+    second_thoughts: Vec<Ask>,
     /// How many `zwp_text_input_v3.enter` events this client has received.
     text_input_enters: u32,
     /// How many `zwp_text_input_v3.leave` events this client has received.
@@ -1727,6 +1742,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
                     .iter()
                     .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
+                state.sizes.push((width, height));
             }
             xdg_toplevel::Event::Close => state.closed = true,
             _ => {}
@@ -2800,6 +2816,40 @@ impl PopupHandles {
     }
 }
 
+/// A state a client asks its toplevel to be given, or to be relieved of.
+#[derive(Debug, Clone, Copy)]
+pub enum Ask {
+    Maximize(bool),
+    Fullscreen(bool),
+    /// A title bar drawn by the compositor, by the client itself, or by
+    /// whichever of them the compositor likes.
+    TitleBar(Option<bool>),
+}
+
+impl Ask {
+    fn send(
+        self,
+        toplevel: &xdg_toplevel::XdgToplevel,
+        decoration: Option<&zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    ) {
+        use zxdg_toplevel_decoration_v1::Mode;
+        match self {
+            Ask::Maximize(true) => toplevel.set_maximized(),
+            Ask::Maximize(false) => toplevel.unset_maximized(),
+            Ask::Fullscreen(true) => toplevel.set_fullscreen(None),
+            Ask::Fullscreen(false) => toplevel.unset_fullscreen(),
+            Ask::TitleBar(on) => {
+                let decoration = decoration.expect("a decorated client");
+                match on {
+                    Some(true) => decoration.set_mode(Mode::ServerSide),
+                    Some(false) => decoration.set_mode(Mode::ClientSide),
+                    None => decoration.unset_mode(),
+                }
+            }
+        }
+    }
+}
+
 /// A real wayland client with exactly one mapped xdg toplevel.
 pub struct TestClient {
     // Field order is drop order: the wayland objects go before the queue and
@@ -2950,6 +3000,9 @@ fn map_empty_toplevel(
         // leaves the decision entirely to the compositor.
         manager.get_toplevel_decoration(&toplevel, qh, ())
     });
+    for &ask in &state.asks {
+        ask.send(&toplevel, decoration.as_ref());
+    }
     // The initial-commit handshake: an empty commit, then wait for the
     // compositor's first configure (acked inside the `Dispatch` impl).
     surface.commit();
@@ -2971,6 +3024,14 @@ fn map_empty_toplevel(
             timeout()
         );
         queue.roundtrip(state).expect("configure roundtrip");
+    }
+    for ask in std::mem::take(&mut state.second_thoughts) {
+        let before = state.configures;
+        ask.send(&toplevel, decoration.as_ref());
+        while state.configures == before {
+            assert!(Instant::now() < deadline, "no answer to {ask:?}");
+            queue.roundtrip(state).expect("ask roundtrip");
+        }
     }
 
     (surface, xdg_surface, toplevel, decoration)
@@ -3212,6 +3273,25 @@ pub struct ScreencopyClient {
     state: ClientState,
 }
 
+impl CapturedFrame {
+    /// The red, green and blue of the pixel at `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// In a format the headless renderer does not hand out.
+    #[must_use]
+    pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        // `Bgr888` is R, G, B in memory, and the 32-bit formats B, G, R.
+        let (bpp, order) = match self.format {
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => (4, [2, 1, 0]),
+            wl_shm::Format::Bgr888 => (3, [0, 1, 2]),
+            other => panic!("unexpected screencopy format {other:?}"),
+        };
+        let at = y * self.stride as usize + x * bpp;
+        order.map(|channel| self.bytes[at + channel])
+    }
+}
+
 impl ScreencopyClient {
     /// Connect and bind. Panics if the compositor advertised neither the
     /// screencopy manager nor a `wl_output`.
@@ -3373,6 +3453,26 @@ impl TestClient {
         })
     }
 
+    /// As [`TestClient::map_toplevel`], but the client sends `asks` before its
+    /// initial commit, as one that starts maximized does, and `second_thoughts`
+    /// once it is configured, each answered before the next and all of them
+    /// before it maps.
+    pub fn map_toplevel_asking(
+        socket: &str,
+        app_id: &str,
+        asks: &[Ask],
+        second_thoughts: &[Ask],
+    ) -> TestClient {
+        let decorated = asks
+            .iter()
+            .chain(second_thoughts)
+            .any(|ask| matches!(ask, Ask::TitleBar(_)));
+        Self::map_with(socket, app_id, app_id, decorated, (0, 0), |state, _| {
+            state.asks = asks.to_vec();
+            state.second_thoughts = second_thoughts.to_vec();
+        })
+    }
+
     fn map(socket: &str, app_id: &str, title: &str, decorated: bool) -> TestClient {
         Self::map_with(socket, app_id, title, decorated, (0, 0), |_, _| {})
     }
@@ -3483,6 +3583,11 @@ impl TestClient {
     /// Most recent `xdg_toplevel.configure` size.
     pub fn last_configure(&self) -> Option<(i32, i32)> {
         self.state.configured
+    }
+
+    /// The size of every `xdg_toplevel.configure` so far, in order.
+    pub fn sizes(&self) -> &[(i32, i32)] {
+        &self.state.sizes
     }
 
     /// The size of the buffer actually attached at map time -- the
@@ -3599,6 +3704,20 @@ impl TestClient {
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         self.conn.flush().expect("flush");
+    }
+
+    /// Map again after [`TestClient::unmap`], with the same buffer: the
+    /// initial commit, its configure, and the buffer.
+    pub fn remap(&mut self) {
+        let before = self.state.configures;
+        self.surface.commit();
+        assert!(
+            self.wait_until(|c| c.state.configures > before),
+            "no configure to map again with"
+        );
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("remap");
     }
 
     /// Destroy the toplevel cleanly, in the order xdg-shell requires

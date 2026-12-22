@@ -129,14 +129,15 @@ fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
 
 /// Persist `cfg` to the registry (via [`crate::model::apply`]) then ask the
 /// compositor to reload. The write is unconditional; the reload is
-/// best-effort and never turns a successful write into an `Err`.
+/// best-effort and never turns a successful write into an `Err`. With the
+/// outcome come the paths that [`crate::model::apply`] did not write.
 pub fn apply_and_reload(
     cfg: &Config,
     registry: &Registry,
     client: &ReloadClient,
-) -> Result<ReloadOutcome, String> {
-    crate::model::apply(cfg, registry)?;
-    Ok(client.reload())
+) -> Result<(ReloadOutcome, Vec<String>), String> {
+    let left = crate::model::apply(cfg, registry)?;
+    Ok((client.reload(), left))
 }
 
 #[cfg(test)]
