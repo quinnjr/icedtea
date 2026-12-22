@@ -546,10 +546,11 @@ enum Popup {
 pub(crate) struct Card {
     pub(crate) n: Notification,
     popup: Popup,
-    /// The daemon expired it while the pointer was on it: no longer live (nor
-    /// in [`NotifModel::history`]), only kept on screen until the pointer
-    /// leaves. A hold ([`NotifModel::holds`]) normally prevents that, but the
-    /// expiry may be on its way already when the pointer arrives.
+    /// The daemon expired it, or a snapshot lacks it, while the pointer was on
+    /// it: no longer live (nor in [`NotifModel::history`]), only kept on screen
+    /// until the pointer leaves. A hold ([`NotifModel::holds`]) normally keeps
+    /// it from expiring, but the expiry may be on its way already when the
+    /// pointer arrives.
     closed: bool,
     /// The user closed it, and DND hides a later version of it that has not been
     /// read: it cannot come back as it is here.
@@ -1079,15 +1080,17 @@ impl NotifModel {
         let Some(card) = self.card(id).filter(|card| card.is_up()) else {
             return false;
         };
+        let newer = self.up().take_while(|newer| newer.n.key.id != id);
         card.n.urgency != Urgency::Critical
-            && self
-                .up()
-                .take_while(|newer| newer.n.key.id != id)
-                .filter(|newer| {
-                    newer.n.urgency != Urgency::Critical && newer.n.app_name == card.n.app_name
-                })
-                .count()
-                >= MAX_VISIBLE_PER_APP
+            && Self::places(newer.filter(|newer| {
+                newer.n.urgency != Urgency::Critical && newer.n.app_name == card.n.app_name
+            })) >= MAX_VISIBLE_PER_APP
+    }
+
+    /// How many places `cards` take up of a limit: a closed one, which only
+    /// the pointer keeps on screen, takes none.
+    fn places<'a>(cards: impl Iterator<Item = &'a Card>) -> usize {
+        cards.filter(|card| !card.closed).count()
     }
 
     /// Mirror the daemon's DND flag (driven by [`Snapshot`] and `DndChanged`).
@@ -1216,22 +1219,19 @@ impl NotifModel {
     /// under the pointer is being read and stays past its cap; it goes soon
     /// after the pointer does ([`NotifModel::past_cap`]).
     fn bound(&mut self) {
-        let over = self.cards.len().saturating_sub(MAX_NOTIFICATIONS);
-        self.cards.drain(..over);
-        let mut counts = std::collections::HashMap::<&str, usize>::new();
-        let mut pushed_off = Vec::new();
-        for (at, card) in self.cards.iter().enumerate().rev() {
-            if !card.is_up() || card.n.urgency == Urgency::Critical {
-                continue;
-            }
-            let count = counts.entry(&card.n.app_name).or_default();
-            *count += 1;
-            if *count > MAX_VISIBLE_PER_APP && !card.hovered {
-                pushed_off.push(at);
-            }
-        }
-        for at in pushed_off {
-            self.cards[at].go(Popup::Away);
+        let mut over = Self::places(self.cards.iter()).saturating_sub(MAX_NOTIFICATIONS);
+        self.cards.retain(|card| {
+            let dropped = over > 0 && !card.closed;
+            over -= usize::from(dropped);
+            !dropped
+        });
+        let pushed_off: Vec<u32> = self
+            .up()
+            .filter(|card| !card.hovered && self.past_cap(card.n.key.id))
+            .map(|card| card.n.key.id)
+            .collect();
+        for id in pushed_off {
+            self.put_away(id);
         }
         self.drop_closed();
     }
@@ -1698,6 +1698,31 @@ mod tests {
             m.pointer_left(2);
             assert!(m.visible().is_empty() && m.card(2).is_none());
         }
+    }
+
+    /// Mutation check: have `places` count every card.
+    #[test]
+    fn a_closed_card_under_the_pointer_takes_no_place() {
+        let up = |m: &NotifModel| -> Vec<u32> { m.visible().iter().map(|n| n.key.id).collect() };
+        let mut m = NotifModel::default();
+        m.apply_snapshot((1..=3).map(|id| mk("chat", id)).collect());
+        for id in [1, 3] {
+            m.card_mut(id).expect("up").hovered = true;
+        }
+        m.apply_snapshot([1, 2, 4].map(|id| mk("chat", id)).to_vec());
+        assert_eq!(up(&m), [4, 3, 2, 1]);
+        m.pointer_left(1);
+        assert_eq!(up(&m), [4, 3, 2, 1], "nor once the pointer has left");
+        m.pointer_left(3);
+        assert_eq!(up(&m), [4, 2, 1]);
+
+        let last = MAX_NOTIFICATIONS as u32;
+        let mut m = NotifModel::default();
+        m.apply_snapshot(vec![mk("mail", last + 1)]);
+        m.card_mut(last + 1).expect("up").hovered = true;
+        m.apply_snapshot((1..=last).map(|id| mk("chat", id)).collect());
+        assert!(m.card(last + 1).expect("lingers").is_closed());
+        assert_eq!(m.history().len(), MAX_NOTIFICATIONS);
     }
 
     #[test]

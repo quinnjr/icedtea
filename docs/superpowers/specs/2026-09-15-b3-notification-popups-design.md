@@ -177,8 +177,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   The newest is there whatever its height, with its × at the top.
 - The cards of a daemon that is gone, kept for the pointer, are older than all
   that the one there now has sent.
-- A card that expires as the pointer arrives, before the hold does, stays on
-  screen until the pointer leaves, with its action buttons insensitive, and a click only puts it away: the
+- A card that expires as the pointer arrives, before the hold does, or that a
+  snapshot lacks while the pointer is on it, stays on screen until the pointer
+  leaves, with its action buttons insensitive, and a click only puts it away: the
   notification is closed, and an action would reach no one.
 - The per-app cap passes over a card under the pointer, and puts it away
   shortly after the pointer leaves.
