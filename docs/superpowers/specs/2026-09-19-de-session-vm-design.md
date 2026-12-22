@@ -190,23 +190,40 @@ that but the person in front of it. So what the user can do does not depend on i
 - *The session daemon* has a locker started whenever the session is locked and
   its lock screen is absent, on the socket of the compositor that runs now. One
   that somebody else started gets a second to show. It takes the compositor's word
-  for whether a locker unlocked, not the exit code. Lockers that put themselves in
+  for whether a locker unlocked, not the exit code: an unlocked session after a
+  locker ended means that it unlocked only if the compositor locked in the meantime,
+  which it counts (`LockCount()`). A locker that ended in good order without that may
+  have left a process in the background that is yet to lock, and has the same 60 s
+  for it. Lockers that put themselves in
   the background stay its children, so that it can end them too. One that it did
   not start it cannot end: there the ways out are that program and logging out.
+- *One daemon per session.* A daemon locks nothing, adopts nothing and holds no
+  inhibitor before it knows who has the bus name. If the owner runs the very same
+  executable, it is another session daemon and does all this, so this one exits
+  cleanly, and systemd starts it again to look. Any other owner is a program that
+  took the name. That must not switch locking off, so the daemon goes on without the
+  name, tells the user, and takes the name once it is free. If the bus does not
+  answer, it goes on as well.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s. If nothing has locked
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
-  after the resume. That bounds a pre-sleep lock. An idle lock is bounded by the
+  after the resume. Once its 3 s are over the daemon lets go of its inhibitor
+  before it asks anything more. That bounds a pre-sleep lock. An idle lock is bounded by the
   60 s above, five times over, after which the user is told.
 - *The policy* (`locker_command` and the rest) is read by both, again whenever it
   changes, and until it could be read. Not to know it is not to know of no
-  locker: a locked session goes on waiting for it. But nothing is locked while no
-  locker is known, as nothing could unlock it.
+  locker: a locked session goes on waiting for it, and before sleep the compositor
+  locks. A user with neither a locker nor readable settings has to log out then, by
+  the notice, and may lose unsaved work. The other choice is to leave the desktop of
+  everyone whose registry is down open to whoever opens the lid. Known to have no
+  locker, the session is not locked, as nothing could unlock it.
 - *If locking is not available*, the user gets a notification that stays: when a
   lock was asked for and there is no locker, when the policy cannot be read, when
-  a locker does not lock, and when the machine slept unlocked.
+  a locker does not lock, when another program has the daemon's name, and when the
+  machine slept unlocked. One that no notification daemon took is tried again until
+  one does; of several, the last.
   It is on the screen once the shell draws notifications (B3); until then only
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
@@ -216,6 +233,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | Event | Outcome |
 |---|---|
 | The locker crashes, exits 1, exits 0 without unlocking, or is killed | black, then a new locker |
+| It exits 0 and never locked | a failure to lock, after the 60 s that one in the background has |
 | It asked for the lock and shows nothing for 5 s, longer each time | ended, then a new one |
 | It hangs with its lock screen up | Ctrl+Alt+Delete twice: a new one |
 | It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
@@ -224,27 +242,39 @@ that but the person in front of it. So what the user can do does not depend on i
 | It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
+| A second session daemon is started | it exits, and the first goes on |
+| Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
+| Suspend before the settings could be read | locked, with the notice if no locker comes |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
 | The output whose lock screen has the keyboard is unplugged or powered off | the locker is replaced |
 | An output was off when the session was locked | lit until the locker is told that it is locked, a few seconds at most, then off as before; no window or saved layout moves |
-| One of those cannot be lit | the lock screen is broken: the notice, and new attempts |
+| One of those cannot be lit | the lock screen stays, as another would do no better. It is not told that it is locked, so it may not unlock: the notice says to unplug that display, which helps at once. Ctrl+Alt+Delete works as ever |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
 the user disabled it in the settings, it was powered off, or it could not be
 switched on. A power request lights the last two only. There is one way to switch
 one on: the preferred mode, or else any other that it has; then the saved mode,
-scale, transform and position, each of which may fail by itself.
+scale, transform and position, each of which may fail by itself. Whatever switches
+one on or off is told to the clients that arrange outputs.
+
+- One that is disabled in the settings is not lit at login either.
+- Disabling one that is powered off is saved like any other. A client that changes
+  one output has to repeat the state of all of them, so an output that is only
+  repeated as off, along with a change to another, stays powered off.
+- One disabled output stands in while there is no other, and goes off again when
+  there is. That is not saved. The last output that is on cannot be disabled.
 
 *For `wlr` to take over.* 0.20.39 has no way to start out locked, hence the
 private client. Each of these goes once `wlr` does it:
 
 - It tells a locker that the session is locked only when every output is covered,
-  those that are off included, hence the lighting. It never tells one that asked
+  those that are off included, hence the lighting, and what happens if one cannot be
+  lit. With the next `wlr` only those that are on count. It never tells one that asked
   while there was no output, as when another console is in front, which hence
   hangs.
 - It does not pass on when a frame is presented: the compositor takes that from an
