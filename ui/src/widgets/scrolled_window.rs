@@ -29,6 +29,7 @@ use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::scrollbar::ScrollbarC;
 use crate::widgets::types::Policy;
 use crate::widgets::{Orientation, Universal, local_rect, prop_bool, prop_u16};
+use crate::window::StyleMap;
 use crate::window::focus::FocusCause;
 use crate::window::pointer::{BTN_LEFT, Kinetic, Scroll, ScrollSource};
 
@@ -429,7 +430,7 @@ impl ScrolledWindowC {
     ///
     /// The bars' `range > trough > slider` are real nodes, so the theme paints
     /// them; only the slider's length and position come from here.
-    fn place_sliders(&self, tree: &LayoutTree) {
+    fn place_sliders(&self, tree: &LayoutTree, styles: &StyleMap) {
         for (vertical, bar, node) in [
             (true, &self.vbar, &self.vbar_node),
             (false, &self.hbar, &self.hbar_node),
@@ -452,9 +453,19 @@ impl ScrolledWindowC {
                 Rect::new(0.0, 0.0, trough.width, trough.height),
                 orientation,
             );
-            // A size request floors the content box; take the chrome off.
+            // A size request floors the content box; take the chrome off. The
+            // theme's own margin counts too: `rect` is where the slider's
+            // margin box goes, as GTK places it, and the layout adds that
+            // margin to the one set here.
+            let theme_margin = styles
+                .get(&crate::view::node_addr(&bar.slider))
+                .map_or([None; 4], |style| style.margin(trough.width))
+                .map(|side| side.unwrap_or(0.0));
             let chrome = |a: usize, b: usize| {
-                slider.border[a] + slider.border[b] + slider.padding[a] + slider.padding[b]
+                [slider.border, slider.padding, theme_margin]
+                    .iter()
+                    .map(|side| side[a] + side[b])
+                    .sum::<f32>()
             };
             let (margin, request) = if vertical {
                 (
@@ -1002,7 +1013,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
             self.hovering_until = None;
         }
         let out = self.settle(before, cx);
-        self.place_sliders(cx.tree);
+        self.place_sliders(cx.tree, cx.styles);
         out
     }
 
@@ -1140,6 +1151,63 @@ mod tests {
         c.on_event(&Event::Scroll(Headless::scroll(0.0, 50.0)), &mut cx);
         assert_eq!(ScrolledWindowC::offset_of(c.as_ref()).1, 50.0);
         assert_eq!(ScrolledWindowC::visible_bars_of(c.as_ref()), (false, false));
+    }
+
+    /// The slider's margin box, not its border box, is what fills its share
+    /// of the trough: a theme's margin keeps it off the ends, and a page
+    /// scrolled right down still shows all of it.
+    ///
+    /// Mutation check: leave `theme_margin` out of `chrome` and the slider is
+    /// 20px longer, its end cut off by the trough's.
+    #[test]
+    fn a_themed_slider_margin_comes_out_of_its_length() {
+        use crate::view::builders::{box_, widget};
+        use crate::view::{App, Cmd, ScriptStep};
+        let red = |margin: &str| {
+            let app = App::new(
+                (),
+                |_: &mut (), _: ()| Cmd::None,
+                |_: &()| {
+                    widget::<()>(Kind::ScrolledWindow)
+                        .prop(PropName::VscrollbarPolicy, Prop::Enum(0))
+                        .prop(PropName::OverlayScrolling, Prop::Bool(false))
+                        .vexpand(true)
+                        .child(
+                            box_(
+                                crate::widgets::Orientation::Vertical,
+                                Vec::<crate::view::View<()>>::new(),
+                            )
+                            .id("tall"),
+                        )
+                },
+            )
+            .with_sheet(crate::css::cascade::CompiledSheet::compile(&format!(
+                "#tall {{ min-height: 400px; min-width: 20px; }}
+             slider {{ background-color: #ff0000; min-width: 8px; margin: {margin}; }}",
+            )));
+            let frames = app
+                .run_offscreen(
+                    (100, 200),
+                    std::rc::Rc::new(crate::anim::ManualClock::new()),
+                    vec![
+                        ScriptStep::Capture,
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Advance(Duration::from_millis(16)),
+                        ScriptStep::Capture,
+                    ],
+                )
+                .expect("runs");
+            let rows: Vec<u32> = (0..200)
+                .filter(|&y| (0..100).any(|x| frames.pixel(1, x, y) == Some((255, 0, 0, 255))))
+                .collect();
+            (
+                *rows.first().expect("a slider"),
+                *rows.last().expect("a slider"),
+            )
+        };
+        let (top, bottom) = red("0");
+        assert_eq!(red("10px 0"), (top + 10, bottom - 10));
+        assert_eq!(top, 0);
     }
 
     #[test]

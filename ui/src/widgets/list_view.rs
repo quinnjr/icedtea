@@ -276,8 +276,8 @@ impl ListViewC {
 
     /// A pooled row's own height, from the sheet and the font rather than
     /// from the last layout pass: the taller of `min-height` and the row
-    /// text's own line box, plus the vertical padding and border a
-    /// `listview > row` declares.
+    /// text's own line box, plus the vertical padding, border and margin a
+    /// `listview > row` declares: how far apart the rows are.
     ///
     /// Not the row's *allocated* height, deliberately. The pool's size is a
     /// function of the row height and the rows share the viewport between
@@ -945,7 +945,8 @@ pub(crate) mod tests {
     ///
     /// Mutation check: drop the `self.adopt_metrics(cx)` line from
     /// `ListViewC::tick` and the pool stays at `build`'s single placeholder
-    /// row, which is what every real `ListView` did before this.
+    /// row, which is what every real `ListView` did before this. Or leave a
+    /// term out of `css_row_height`.
     #[test]
     fn a_laid_out_list_view_learns_its_own_metrics_and_grows_its_pool() {
         use std::collections::HashMap;
@@ -967,7 +968,8 @@ pub(crate) mod tests {
         // of the model's thousand and well past `build`'s one placeholder.
         let sheet = CompiledSheet::compile(
             "listview { min-height: 120px; min-width: 200px } \
-             listview > row { min-height: 30px }",
+             listview > row { min-height: 20px; padding: 1px 0; border: 1px solid red; \
+                              margin: 1px 0 5px }",
         );
         let mut fonts = crate::text::FontDatabase::probe_only();
         let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
@@ -1155,12 +1157,15 @@ pub(crate) mod tests {
         }
 
         /// Inside the second pooled row, in surface coordinates: the view is
-        /// 208 px of nine ~23 px rows centred in a 260 px surface, so the
-        /// rows start at y=26 and the second spans 49..72. Derived, not
+        /// 180 px of nine [`ROW`]s centred in a 260 px surface, so the
+        /// rows start at y=39 and the second spans 59..79. Derived, not
         /// guessed -- `a_laid_out_list_view_learns_its_own_metrics_and_grows_its_pool`
         /// pins the geometry this follows from, and the click assertion
         /// below fails loudly if it ever stops landing on a row.
-        const ROW1_Y: f64 = 60.0;
+        const ROW1_Y: f64 = 68.0;
+
+        /// How high a row is.
+        const ROW: f64 = 20.0;
 
         /// A left press or release at the pointer's current position.
         fn button(pressed: bool) -> ScriptStep<Msg> {
@@ -1246,6 +1251,38 @@ pub(crate) mod tests {
                 .filter(|p| *p != background)
                 .count();
             assert!(ink > 0, "no pooled row painted anything");
+        }
+
+        /// A row is selected by a press and a release on it.
+        ///
+        /// Mutation check: leave the release out of `ListViewC::on_event`.
+        #[test]
+        fn a_press_let_go_on_another_row_selects_none() {
+            let settle = || ScriptStep::Advance(Duration::from_millis(16));
+            let selected = |release: f64| {
+                // The selection looks another way once the list has the focus, so
+                // the row that is selected is clicked first.
+                let script = vec![
+                    settle(),
+                    settle(),
+                    point(ROW1_Y - ROW),
+                    button(true),
+                    button(false),
+                    point(ROW1_Y),
+                    settle(),
+                    ScriptStep::Capture,
+                    button(true),
+                    point(release),
+                    button(false),
+                    point(ROW1_Y),
+                    settle(),
+                    ScriptStep::Capture,
+                ];
+                let out = frames(0usize, update, view, (200, 260), script);
+                whole(&out, 0) != whole(&out, 1)
+            };
+            assert!(selected(ROW1_Y));
+            assert!(!selected(ROW1_Y + ROW));
         }
 
         /// A scroll rebinds the pool, and the selection made before the

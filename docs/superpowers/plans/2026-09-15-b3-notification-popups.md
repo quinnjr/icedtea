@@ -14,7 +14,7 @@
 
 - Worktree `.worktrees/b3-notify`, branch `feature/b3-notification-popups` (already created off `develop` tip `8aab7a1`).
 - Never `unwrap`/`expect` on Wayland callback or D-Bus dispatch threads — record state, assert after the run.
-- The daemon is the single source of truth: no client-side expiry model, no second timeout heap; shell timers only drive dismissal *requests* (`CloseNotification`).
+- The daemon is the single source of truth: no client-side expiry model, no second timeout heap; shell popup timers only retire the popup locally (amended in Task 2: closing on popup timeout deleted persistent notifications; see the spec's Interaction section).
 - TDD, bite-sized commits, scoped review per task; whole-branch review before merge.
 - Gates per task: `cargo test --workspace -- --test-threads=1`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check`.
 - Known pre-existing failures (not yours): 3 `icedtea-ui` `gallery_gate` render tests are green since #40 — verify current state first; any unrelated red is reported, not fixed.
@@ -23,7 +23,7 @@
 
 ## File structure
 
-- `shell/src/notif_client.rs` — `NotifierCommands` trait (`get_active`, `get_history`, `invoke_action`, `close_notification`, `get_dnd`, `set_dnd`) + `NotifierProxy` (zbus blocking, `NOTIF_BUS_NAME`/`NOTIF_PATH` from `icedtea-contract`) + recording mock; signal subscription for `Added`/`Closed`/`ActionInvoked`/`DndChanged` (follow `compositor_client.rs` signal-worker shape).
+- `shell/src/notif_client.rs` — `NotifierCommands` trait (`get_state`, `get_notification`, `get_history`, `invoke_action`, `dismiss`, `hold_expiry`, `set_dnd`) + `NotifierProxy` (zbus blocking, `NOTIF_BUS_NAME`/`NOTIF_PATH` from `icedtea-contract`) + recording mock; signal subscription for `Added`/`Closed`/`ActionInvoked`/`DndChanged` (follow `compositor_client.rs` signal-worker shape).
 - `shell/src/notif_view.rs` — `NotifModel` (stack + center/history mode + DND mirror), `NotifMsg`, `view()` (popup rows, action buttons, close ×, history list, clear-all, DND toggle), `spec()` (Right+Top anchor, `Layer::Top`, exclusive-zone 0, keyboard `None`), `run_surface` boot (follow `launcher_view.rs`).
 - `shell/src/panel.rs` — bell button at the bar's right end (badge = active count), toggling center mode.
 - `shell/tests/notif.rs` (new) — render + model tests; harness e2e lives in `compositor/tests/` per repo layout if a compositor round-trip is needed (prefer shell-level + real daemon if spawnable headless, else documented mock).
@@ -37,10 +37,10 @@
 - Test: inline `#[cfg(test)]` + `shell/tests/notif.rs` (new)
 
 **Interfaces:**
-- Consumes: `contract::Notification { id: u32, app_name: String, icon: IconSource, summary: String, body: String, actions: Vec<NotificationAction { key: String, label: String }>, urgency: Urgency, .. }`; daemon methods `get_active() -> Vec<Notification>`, `get_history()`, `invoke_action(id: u32, key: String)`, `close_notification(id: u32)`, `get_do_not_disturb() -> bool`, DND setter; signals `Added`/`Closed`/`ActionInvoked`/`DndChanged`.
+- Consumes: `contract::Notification { key: NotificationKey, app_name: String, icon: Icon, summary: String, body: String, actions: Vec<NotificationAction { key: String, label: String }>, urgency: Urgency, .. }`; daemon methods `GetState`, `GetNotification`, `GetHistory`, `InvokeAction`, `Dismiss`, `HoldExpiry`, `SetDoNotDisturb`; signals `NotificationAdded`/`NotificationRemoved`/`DoNotDisturbChanged`.
 - Produces: `NotifierCommands` trait + `NotifierProxy` + `MockNotifier` (recording); `NotifModel::apply_added/applied_closed` pure stack ops (newest-first, per-app rate cap: max 3 visible per app, overflow to center only).
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 ```rust
 #[test]
 fn added_stacks_newest_first_and_caps_per_app() {
@@ -60,27 +60,30 @@ fn closed_removes_and_dnd_suppresses_popups_but_not_center() {
     assert!(m.visible().is_empty() && m.history().len() == 1);
 }
 ```
-- [ ] **Step 2: Run** `cargo test -p icedtea-shell notif` — FAIL (no such module)
-- [ ] **Step 3: Implement** the trait + proxy (blocking zbus, calls mirror `CompositorProxy::call_method` shape with members `GetActive`/`GetHistory`/`InvokeAction`/`CloseNotification`/`GetDoNotDisturb`/DND setter — verify exact member names against `notifications/src/service.rs` first, do not guess) + mock + pure model (stack, cap, DND gate).
-- [ ] **Step 4: Run** — PASS, `cargo test -p icedtea-shell` green
-- [ ] **Step 5: Commit** `feat(shell): notifier client + pure popup stack model`
+- [x] **Step 2: Run** `cargo test -p icedtea-shell notif` — FAIL (no such module)
+- [x] **Step 3: Implement** the trait + proxy (blocking zbus, calls mirror `CompositorProxy::call_method` shape with the members above — verify exact member names against `notifications/src/service.rs` first, do not guess) + mock + pure model (stack, cap, DND gate).
+- [x] **Step 4: Run** — PASS, `cargo test -p icedtea-shell` green
+- [x] **Step 5: Commit** `feat(shell): notifier client + pure popup stack model`
 
 ### Task 2: Notification surface + popup view
 
 **Files:**
 - Create: `shell/src/notif_view.rs`
 - Modify: `shell/src/main.rs` or `lib.rs` (surface boot — follow panel/launcher boot)
-- Test: `shell/tests/notif.rs` (extend)
+- Test: `shell/tests/notif_popups.rs` (new: the surface against a compositor; `notif.rs` keeps Task 1's contract tests)
 
 **Interfaces:**
 - Consumes: Task 1 model + client.
-- Produces: `spec()` (anchor Right+Top, `Layer::Top`, exclusive-zone 0, keyboard `None`, size ~(360, auto)), `view()` popup rows (icon, app name, summary, body, action buttons from `actions: Vec<NotificationAction>`, close ×), urgency styling (`.critical` accent border), per-urgency dismiss timers (low 5s, normal 8s, critical 20s, paused on hover — timers request `CloseNotification`, never local-expire), own rest gates.
+- Surface decision (made in implementation): one persistent `Layer::Top` surface of fixed size (380×640), transparent outside the cards, whose **input region** follows the stack (set from the frame hook only when the stack's box changes; empty when there are no cards) so the empty part passes clicks through. Chosen over resizing the surface per card count: a resize is a configure round trip per change and a visible jump; the region is one request. Needs toolkit `Window::set_input_region` and `on_hover` (hover pause) — both added for this task.
+- Popup state (reworked after review): `NotifModel` holds one record per live card (content, popup state `Up`/`Away`/`Hidden { seen }`, hover, timer, decoded image); `visible()` and `history()` are read off the records, and the model itself is handed from one surface to the next through the bridge (`Kept`). It replaces separate visible, history, retired, hover and timer collections kept in step by hand.
+- Icons: the first of the card's `Icon` sources (themed names, file paths/`file://` URIs, raw pixels) that is an image, decoded in a process of its own (`icons/src/helper.rs`, asked by `shell/src/notif_icons.rs`) into a toolkit `DecodedPicture` at icon size and drawn by `picture_sized`; failing all, the app's initial.
+- Produces: `spec()` (anchor Right+Top, `Layer::Top`, exclusive-zone 0, keyboard `None`, size ~(360, auto)), `view()` popup rows (icon, app name, summary, body, action buttons from `actions: Vec<NotificationAction>`, close ×), urgency styling (`.critical` accent border), per-urgency popup timers (low 5s, normal 8s, critical none, paused on hover — a timeout retires the popup only; the daemon owns expiry), own rest gates. Daemon additions: `Dismiss(id)` (reason 2) and `GetNotification(id)` (one card on `NotificationAdded`, not the whole active set), `HoldExpiry(id, hold)` (no expiry while a card is unseen or hovered) and `GetState()` (everything the stack is seeded from, as of one moment).
 
-- [ ] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
-- [ ] **Step 2: Run** — FAIL
-- [ ] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` then dismiss; body click / × → `close_notification(id)`; timeout → same.
-- [ ] **Step 4: Run** — PASS
-- [ ] **Step 5: Commit** `feat(shell): notification popup surface + view`
+- [x] **Step 1: Write failing render tests** rest state per theme (Adwaita light/dark pattern from settings page gates) + one popup + one critical + one with actions.
+- [x] **Step 2: Run** — FAIL
+- [x] **Step 3: Implement** model/msgs/view/surface boot; action click → `invoke_action(id, key)` (the daemon closes a non-resident card itself); body click → the `default` action when the card has one, else `dismiss(id)`; × → `dismiss(id)` (reason 2); popup timeout → retire the popup only (the notification stays live; critical cards have none); a reseed never re-pops a retired popup. Bus reads run on one thread (`notif_view::Forwarder`), never the stack's; its commands are sent without waiting for a reply.
+- [x] **Step 4: Run** — PASS
+- [x] **Step 5: Commit** `feat(shell): notification popup surface + view`
 
 ### Task 3: Bell + center mode + DND toggle
 
@@ -117,5 +120,5 @@ fn closed_removes_and_dnd_suppresses_popups_but_not_center() {
 ## Self-Review
 
 - Spec §Architecture → Tasks 2+3 (surface/process); §Data flow → Task 1 (client + signals) with daemon as source of truth (no client expiry heap anywhere); §Center+DND → Task 3; §Interaction/timeouts/theming → Task 2 (urgency durations, pause-on-hover, `.critical`); §Testing → Tasks 1/2/4 (unit, render, e2e+deletion); §Out of scope respected (no policy page, no sounds, no inline replies, no extra persistence).
-- No placeholders; every step names files, exact names (`GetActive`, `InvokeAction`, `CloseNotification`, `SearchEntry`-analogous patterns where reused), and expected outputs.
+- No placeholders; every step names files, exact names (`GetState`, `InvokeAction`, `SearchEntry`-analogous patterns where reused), and expected outputs.
 - Type consistency: `Notification`/`NotificationAction{key,label}` field names threaded verbatim from `contract`; `NotifierCommands`/`NotifierProxy`/`MockNotifier` naming mirrors `CompositorCommands`/`CompositorProxy`; `spec()`/`run_surface` mirror `launcher_view.rs`.

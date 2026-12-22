@@ -25,6 +25,7 @@
 //! name and no client-side cursor theme is ever loaded.
 
 mod color;
+pub mod decode;
 pub mod desktop;
 mod drawn;
 pub mod helper;
@@ -36,6 +37,12 @@ pub mod theme;
 
 use std::rc::Rc;
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
+use skia_rs_safe::core::Rect;
+use skia_rs_safe::svg::{SvgNode, SvgNodeKind};
+
+use decode::{Bounds, codec_may_decode};
 pub use icedtea_desktop_entry as entry;
 
 pub use color::{GRAPHIC_CONTRAST, Rgba};
@@ -137,22 +144,63 @@ fn root_size(text: &str) -> [Option<&str>; 2] {
 /// scales a `viewBox`, and draws a document without one at its own size, so
 /// all but the top left corner of a 128 px icon would miss a 16 px box.
 ///
-/// Only a `width` and a `height` that are both there, in absolute units, are a
-/// size. Without them the document is as large as the box, which is what the
-/// renderer makes of one without a view box.
-fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<skia_rs_safe::core::Rect> {
-    let absolute = |length: Option<&str>| {
+/// Only a `width` and a `height` that are both there, and neither relative to
+/// what it is drawn into, are a size.
+///
+/// | `viewBox`                          | `width` and `height`  | drawn                      |
+/// |------------------------------------|-----------------------|----------------------------|
+/// | four numbers, neither size below 0 | any                   | the `viewBox`, fitted      |
+/// | none, or not that                  | both lengths, above 0 | that size, fitted          |
+/// | none, or not that                  | any other             | as large as the box, 1:1   |
+///
+/// (A `viewBox` with a size of 0 is one, and by the SVG specification draws
+/// nothing.)
+fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<Rect> {
+    let own = |length: Option<&str>| {
         length.is_some_and(|length| {
             let length = length.trim();
-            let units = ["px", "pt", "pc", "cm", "mm", "in"];
+            let units = ["px", "pt", "pc", "cm", "mm", "in", "em", "ex"];
             let number = units.iter().find_map(|unit| length.strip_suffix(unit));
             number.unwrap_or(length).parse().is_ok_and(f32::is_finite)
         })
     };
-    dom.view_box.or_else(|| {
-        let sized = root_size(text).into_iter().all(absolute);
-        (sized && dom.width > 0.0 && dom.height > 0.0).then(|| dom.get_view_box())
+    let given = |given: &Rect| given.width() >= 0.0 && given.height() >= 0.0;
+    dom.view_box.filter(given).or_else(|| {
+        let sized = root_size(text).into_iter().all(own);
+        (sized && dom.width > 0.0 && dom.height > 0.0)
+            .then(|| Rect::from_xywh(0.0, 0.0, dom.width, dom.height))
     })
+}
+
+/// Empty every `<image>` whose data [`codec_may_decode`] has something
+/// against: the renderer hands it to the codec as it is, whatever size it
+/// declares. The rest of the document is drawn without it.
+fn drop_oversized_images(root: &mut SvgNode) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let SvgNodeKind::Image(image) = &mut node.kind {
+            let fine = image_data(&image.href)
+                .is_some_and(|bytes| codec_may_decode(&bytes, Bounds::CHOSEN));
+            if !fine {
+                image.href.clear();
+            }
+        }
+        stack.extend(&mut node.children);
+    }
+}
+
+/// What the renderer makes of an `<image>`'s `href`: the data in a `data:`
+/// URI, and nothing for any other.
+fn image_data(href: &str) -> Option<Vec<u8>> {
+    let (kind, data) = href.strip_prefix("data:")?.split_once(',')?;
+    if !kind.contains(";base64") {
+        return Some(data.into());
+    }
+    let digits: Vec<u8> = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    BASE64_STANDARD.decode(digits).ok()
 }
 
 /// `parse_svg`, with the failure logged once per path.
@@ -164,6 +212,7 @@ pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_sa
     match skia_rs_safe::svg::parse_svg(&hex_percent_colours(text)) {
         Ok(mut dom) => {
             dom.view_box = svg_view_box(text, &dom);
+            drop_oversized_images(&mut dom.root);
             Some(dom)
         }
         Err(_) => {
@@ -315,6 +364,7 @@ mod mod_tests {
             "MiniTheme/16x16/actions/broken.png",
             "MiniTheme/scalable/actions/document-open.svg",
             "MiniTheme/symbolic/actions/document-open-symbolic.svg",
+            "MiniTheme/symbolic/actions/only-in-symbolic-symbolic.svg",
             "MiniParent/index.theme",
             "MiniParent/24x24/actions/parent-only.png",
             "MiniParent/24x24/actions/dual.png",
@@ -360,6 +410,71 @@ mod mod_tests {
         assert_eq!(drawn.bytes()[..4], [255, 128, 0, 255]);
     }
 
+    /// What every combination of `viewBox`, `width` and `height` scales from,
+    /// `None` for nothing (1:1).
+    ///
+    /// Mutation check: have `svg_view_box` ask for either of the two, take
+    /// either missing one for a length, or leave out a unit; keep a `viewBox`
+    /// below 0, or drop one of 0.
+    #[test]
+    fn an_svg_is_scaled_from_its_view_box_or_else_its_own_size() {
+        let view_box = |attributes: &str| {
+            let text = format!("<svg xmlns='http://www.w3.org/2000/svg' {attributes}/>");
+            let dom = super::svg_parse_logged(std::path::Path::new("/t/size.svg"), &text);
+            let view_box = dom.unwrap_or_else(|| panic!("{attributes}")).view_box;
+            view_box.map(|v| (v.left, v.top, v.width(), v.height()))
+        };
+        // Neither, one, the other: none of these is a size, whatever the
+        // other one says.
+        let relative = [
+            "", "100%", " 50% ", "0", "-16", "auto", "junk", "100vw", "10vh", "1vmin", "1vmax",
+        ];
+        let absolute = [
+            ("24", 24.0),
+            ("24px", 24.0),
+            ("18pt", 24.0),
+            ("1.5pc", 24.0),
+            ("0.25in", 24.0),
+            ("2.54cm", 96.0),
+            ("25.4mm", 96.0),
+            ("2em", 32.0),
+            ("2ex", 16.0),
+        ];
+        let attribute = |name: &str, value: &str| match value {
+            "" => String::new(),
+            _ => format!("{name}='{value}' "),
+        };
+        let sized = |w: &str, h: &str| attribute("width", w) + &attribute("height", h);
+        for (w, width) in absolute {
+            for (h, height) in absolute {
+                let (_, _, vw, vh) = view_box(&sized(w, h)).expect("its own size");
+                assert!((vw - width).abs() < 0.01 && (vh - height).abs() < 0.01);
+            }
+            for other in relative {
+                assert_eq!(view_box(&sized(w, other)), None, "{w} x {other:?}");
+                assert_eq!(view_box(&sized(other, w)), None, "{other:?} x {w}");
+            }
+        }
+        for w in relative {
+            for h in relative {
+                assert_eq!(view_box(&sized(w, h)), None, "{w:?} x {h:?}");
+            }
+        }
+        // A `viewBox` stands, whatever the size.
+        for size in ["", "width='16'", "width='100%' height='auto'"] {
+            let given = |v: &str| view_box(&format!("{size} viewBox='{v}'"));
+            assert_eq!(given("1 2 32 48"), Some((1.0, 2.0, 32.0, 48.0)));
+            assert_eq!(given("0,0,8,8"), Some((0.0, 0.0, 8.0, 8.0)));
+            assert_eq!(given("0 0 0 8"), Some((0.0, 0.0, 0.0, 8.0)));
+        }
+        // One that is none is as good as missing.
+        for invalid in ["", "0 0 16", "0 0 -16 16", "none"] {
+            let given = |size: &str| view_box(&format!("{size} viewBox='{invalid}'"));
+            assert_eq!(given("width='4' height='6'"), Some((0.0, 0.0, 4.0, 6.0)));
+            assert_eq!(given("width='4'"), None, "{invalid:?}");
+        }
+    }
+
     /// Mutation check: read the attributes of the first `<` there is, or past
     /// the root's own tag.
     #[test]
@@ -383,6 +498,38 @@ mod mod_tests {
         ] {
             assert_eq!(super::root_size(text), size, "{text}");
         }
+    }
+
+    // The renderer decodes an embedded image whatever size it declares.
+    // Mutation check: drop `drop_oversized_images`, or have it drop them all.
+    #[test]
+    fn an_svgs_embedded_images_are_kept_unless_they_declare_too_much() {
+        use base64::Engine as _;
+        use skia_rs_safe::svg::SvgNodeKind;
+
+        let png = |side: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+            png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            let data = base64::prelude::BASE64_STANDARD.encode(png);
+            // With a line break in it, as editors write them.
+            format!("data:image/png;base64,\n{}\n{}", &data[..8], &data[8..])
+        };
+        // A WBMP, a format that has no bounds here: 2 Gi pixels wide.
+        let wbmp = "data:image/vnd.wap.wbmp;base64,AACH////fwEAAAAA".to_owned();
+        let hrefs = [png(256), png(60_000), wbmp, "file:///x.png".into()];
+        let images: String = hrefs
+            .iter()
+            .map(|href| format!("<g><image width='8' height='8' href='{href}'/></g>"))
+            .collect();
+        let text = format!("<svg xmlns='http://www.w3.org/2000/svg'>{images}</svg>");
+        let path = std::path::Path::new("/t/embedded.svg");
+        let dom = super::svg_parse_logged(path, &text).expect("parses");
+        let kept = dom.root.children.iter().map(|g| match &g.children[0].kind {
+            SvgNodeKind::Image(image) => !image.href.is_empty(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), [true, false, false, false]);
     }
 
     // The PNGs must really decode, and `broken.png` must really not: two

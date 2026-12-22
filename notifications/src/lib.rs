@@ -3,5 +3,6 @@
 //! binary (`main.rs`) is a thin wiring layer over these.
 
 pub mod expiry;
+mod hints;
 pub mod service;
 pub mod store;

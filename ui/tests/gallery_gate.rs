@@ -80,6 +80,19 @@ fn visible_in_slice(
         .collect()
 }
 
+/// Samples whose entry clips its own content: a scrolling viewport. A probe
+/// point of theirs outside the entry is scrolled out of view, so it is not on
+/// screen at rest wherever the page puts the entry, and is not checked. Only
+/// these: other samples (an expander's label beside its arrow, a popover's
+/// zero-size anchor) have probe points outside the entry that *are* drawn.
+///
+/// That the skipped points really are clipped rows, not content the page's
+/// margins shifted, is pinned by `icedtea_ui::gallery`'s
+/// `the_scrolled_sample_shows_its_first_rows_and_clips_the_rest_below`: the
+/// rows inside the viewport are the first ones from its top, and the rest
+/// lie below it.
+const CLIPPING_SAMPLES: &[&str] = &["scrolled_window"];
+
 /// Widgets whose entry is entirely the page background at rest, tracked as
 /// Part 8 deviation #12
 /// (`docs/superpowers/plans/2026-08-27-m3-part8-gallery-gate-docs.md`) pending
@@ -239,6 +252,11 @@ fn every_widget_renders_at_rest(theme: &str) {
             }
             for point in points.iter().filter(|p| p.widget == widget) {
                 let y = point.y - scroll;
+                let (rx, ry, rw, rh) = rect;
+                let in_entry = (rx..rx + rw).contains(&point.x) && (ry..ry + rh).contains(&y);
+                if !in_entry && CLIPPING_SAMPLES.contains(&widget.as_str()) {
+                    continue;
+                }
                 if pixel_at(&frame, point.x as u32, y as u32).is_none() {
                     diagnostics.push(format!(
                         "{widget}/{} is outside the captured frame at ({}, {y})",

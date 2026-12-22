@@ -22,7 +22,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{NOTIF_BUS_NAME, NOTIF_PATH};
+use icedtea_contract::{NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationKey};
+use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
 const ICEDTEA_IFACE: &str = "org.icedtea.Notifications";
@@ -76,7 +77,7 @@ fn daemon_binary() -> PathBuf {
 
 /// Poll `org.freedesktop.DBus`'s `NameHasOwner` until `name` is owned or
 /// `timeout` elapses.
-fn wait_for_name_owner(conn: &zbus::blocking::Connection, name: &str, timeout: Duration) -> bool {
+fn wait_for_name_owner(conn: &Connection, name: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         let owned = conn
@@ -108,7 +109,7 @@ fn subscribe<T>(iface: &str, member: &'static str) -> mpsc::Receiver<T>
 where
     T: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type + Send + 'static,
 {
-    let conn = zbus::blocking::Connection::session().expect("session bus for signal subscription");
+    let conn = Connection::session().expect("session bus for signal subscription");
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(iface)
@@ -131,60 +132,61 @@ where
     rx
 }
 
-fn call_std<A, R>(conn: &zbus::blocking::Connection, member: &str, args: &A) -> R
+/// Call `member` of the standard interface, or of the icedtea one.
+fn try_call<A>(
+    conn: &Connection,
+    iface: &str,
+    member: &str,
+    args: &A,
+) -> zbus::Result<zbus::Message>
+where
+    A: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    conn.call_method(Some(NOTIF_BUS_NAME), NOTIF_PATH, Some(iface), member, args)
+}
+
+fn call<A, R>(conn: &Connection, iface: &str, member: &str, args: &A) -> R
 where
     A: serde::Serialize + zbus::zvariant::DynamicType,
     R: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
 {
-    conn.call_method(
-        Some(NOTIF_BUS_NAME),
-        NOTIF_PATH,
-        Some(NOTIF_BUS_NAME),
-        member,
-        args,
-    )
-    .unwrap_or_else(|err| panic!("{member} call failed: {err}"))
-    .body()
-    .deserialize()
-    .unwrap_or_else(|err| panic!("{member} reply body did not deserialize: {err}"))
+    try_call(conn, iface, member, args)
+        .unwrap_or_else(|err| panic!("{member} call failed: {err}"))
+        .body()
+        .deserialize()
+        .unwrap_or_else(|err| panic!("{member} reply body did not deserialize: {err}"))
 }
 
-fn call_icedtea<A, R>(conn: &zbus::blocking::Connection, member: &str, args: &A) -> R
+/// A call of the icedtea interface that answers nothing.
+fn tell<A>(conn: &Connection, member: &str, args: &A)
 where
     A: serde::Serialize + zbus::zvariant::DynamicType,
-    R: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
 {
-    conn.call_method(
-        Some(NOTIF_BUS_NAME),
-        NOTIF_PATH,
-        Some(ICEDTEA_IFACE),
-        member,
-        args,
-    )
-    .unwrap_or_else(|err| panic!("{member} call failed: {err}"))
-    .body()
-    .deserialize()
-    .unwrap_or_else(|err| panic!("{member} reply body did not deserialize: {err}"))
+    try_call(conn, ICEDTEA_IFACE, member, args)
+        .unwrap_or_else(|err| panic!("{member} call failed: {err}"));
 }
 
-#[allow(clippy::too_many_arguments)]
+fn close(conn: &Connection, id: u32) -> zbus::Result<zbus::Message> {
+    try_call(conn, NOTIF_BUS_NAME, "CloseNotification", &(id,))
+}
+
+/// Notify with a default action.
 fn notify(
-    conn: &zbus::blocking::Connection,
-    app_name: &str,
+    conn: &Connection,
     replaces_id: u32,
-    actions: Vec<String>,
-    urgency: u8,
+    hints: &[(&str, Value<'_>)],
     expire_timeout: i32,
 ) -> u32 {
-    let mut hints: HashMap<String, Value> = HashMap::new();
-    hints.insert("urgency".into(), Value::U8(urgency));
-    call_std(
+    let hints: HashMap<&str, &Value<'_>> = hints.iter().map(|(k, v)| (*k, v)).collect();
+    let actions = ["default", "Open"].as_slice();
+    call(
         conn,
+        NOTIF_BUS_NAME,
         "Notify",
         &(
-            app_name,
+            "app",
             replaces_id,
-            "",
+            "app-icon",
             "summary",
             "body",
             actions,
@@ -194,27 +196,44 @@ fn notify(
     )
 }
 
-/// `Notify` with an explicit `resident` hint (and a never-expire timeout, so
-/// only an action or DND — not a timer — can affect it).
-fn notify_resident(
-    conn: &zbus::blocking::Connection,
-    app_name: &str,
-    actions: Vec<String>,
-    resident: bool,
-) -> u32 {
-    let mut hints: HashMap<String, Value> = HashMap::new();
-    hints.insert("urgency".into(), Value::U8(1));
-    hints.insert("resident".into(), Value::Bool(resident));
-    call_std(
-        conn,
-        "Notify",
-        &(app_name, 0u32, "", "summary", "body", actions, hints, 0i32),
-    )
+/// The notification with this id, if it is active.
+fn active(conn: &Connection, id: u32) -> Option<Notification> {
+    let listed: Vec<Notification> = call(conn, ICEDTEA_IFACE, "GetActive", &());
+    listed.into_iter().find(|n| n.key.id == id)
 }
+
+fn key(conn: &Connection, id: u32) -> NotificationKey {
+    active(conn, id).expect("active").key
+}
+
+/// The first of the signals that `wanted` picks something from, within
+/// `timeout`.
+fn wait_for<T, R>(
+    signals: &mpsc::Receiver<T>,
+    timeout: Duration,
+    mut wanted: impl FnMut(T) -> Option<R>,
+) -> Option<R> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(found) = wanted(signals.recv_timeout(left).ok()?) {
+            return Some(found);
+        }
+    }
+}
+
+/// The reason code `id` is closed with, if it is within `timeout`.
+fn closed(signals: &mpsc::Receiver<(u32, u32)>, id: u32, timeout: Duration) -> Option<u32> {
+    wait_for(signals, timeout, |(closed, reason)| {
+        (closed == id).then_some(reason)
+    })
+}
+
+const CRITICAL: (&str, Value<'static>) = ("urgency", Value::U8(2));
 
 #[test]
 fn full_notify_lifecycle_over_the_real_bus() {
-    let probe = match zbus::blocking::Connection::session() {
+    let probe = match Connection::session() {
         Ok(c) => c,
         Err(err) => {
             eprintln!("SKIP: no session bus available ({err})");
@@ -246,334 +265,203 @@ fn full_notify_lifecycle_over_the_real_bus() {
     let closed_rx: mpsc::Receiver<(u32, u32)> = subscribe(NOTIF_BUS_NAME, "NotificationClosed");
     let action_rx: mpsc::Receiver<(u32, String)> = subscribe(NOTIF_BUS_NAME, "ActionInvoked");
     let dnd_rx: mpsc::Receiver<(bool,)> = subscribe(ICEDTEA_IFACE, "DoNotDisturbChanged");
-
-    let conn = zbus::blocking::Connection::session().expect("session bus");
+    let added_rx: mpsc::Receiver<(NotificationKey,)> =
+        subscribe(ICEDTEA_IFACE, "NotificationAdded");
+    let removed_rx: mpsc::Receiver<(NotificationKey, u32)> =
+        subscribe(ICEDTEA_IFACE, "NotificationRemoved");
+    let added =
+        |id: u32, timeout| wait_for(&added_rx, timeout, |(key,)| (key.id == id).then_some(key));
+    let conn = Connection::session().expect("session bus");
+    let set_dnd = |on: bool| {
+        tell(&conn, "SetDoNotDisturb", &(on,));
+        assert_eq!(dnd_rx.recv_timeout(SIGNAL_TIMEOUT), Ok((on,)));
+        let now: bool = call(&conn, ICEDTEA_IFACE, "GetDoNotDisturb", &());
+        assert_eq!(now, on);
+    };
 
     // --- GetCapabilities / GetServerInformation literals ---
-    let caps: Vec<String> = call_std(&conn, "GetCapabilities", &());
-    for expected in [
-        "actions",
-        "body",
-        "body-markup",
-        "icon-static",
-        "persistence",
-    ] {
-        assert!(
-            caps.contains(&expected.to_string()),
-            "GetCapabilities missing {expected:?}: {caps:?}"
-        );
-    }
-    let info: (String, String, String, String) = call_std(&conn, "GetServerInformation", &());
-    assert_eq!(info.0, "icedtea-notifications");
-    assert_eq!(info.1, "icedtea");
-    assert_eq!(info.3, "1.2");
+    let caps: Vec<String> = call(&conn, NOTIF_BUS_NAME, "GetCapabilities", &());
+    assert_eq!(
+        caps,
+        [
+            "actions",
+            "body",
+            "body-markup",
+            "icon-static",
+            "persistence"
+        ]
+    );
+    let info: (String, String, String, String) =
+        call(&conn, NOTIF_BUS_NAME, "GetServerInformation", &());
+    assert_eq!(
+        (&*info.0, &*info.1, &*info.3),
+        ("icedtea-notifications", "icedtea", "1.2")
+    );
 
-    // --- Notify -> nonzero id present in GetActive ---
-    let id = notify(&conn, "app-one", 0, vec![], 1, -1);
+    // --- Notify: a nonzero id, announced and listed under one key; closing it
+    // says so (3), and only once. ---
+    let id = notify(&conn, 0, &[], -1);
     assert_ne!(id, 0, "Notify must return a nonzero id");
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
+    assert_eq!(added(id, SIGNAL_TIMEOUT), Some(key(&conn, id)));
+    close(&conn, id).expect("CloseNotification call failed");
+    assert_eq!(closed(&closed_rx, id, SIGNAL_TIMEOUT), Some(3));
+    assert_eq!(active(&conn, id), None);
+    assert!(close(&conn, id).is_err(), "the spec wants an error");
+
+    // --- Every hint, as apps send them: the names of 1.1, numbers for
+    // booleans, one no one knows, and a screenshot. ---
+    let screenshot = (1200i32, 1000i32, 3600i32, false, 8i32, 3i32);
+    let (w, h, stride, alpha, bits, channels) = screenshot;
+    let pixels = vec![0x40u8; 3600 * 1000];
+    let hints = [
+        ("transient", Value::I32(1)),
+        ("category", "im".into()),
+        ("x-unknown", Value::from(vec![("a", 1u64)])),
+        ("image_path", "/some/file.png".into()),
+        (
+            "icon_data",
+            Value::from((w, h, stride, alpha, bits, channels, pixels)),
+        ),
+    ];
+    let id = notify(&conn, 0, &hints, -1);
+    let n = active(&conn, id).expect("active");
+    assert!(n.transient);
+    assert_eq!(n.category.as_deref(), Some("im"));
+    assert_eq!(n.icon.names, ["/some/file.png", "app-icon"]);
+    let pixels = n.icon.pixels.expect("the image");
+    assert_eq!((pixels.width(), pixels.height()), (128, 107));
     assert!(
-        active.iter().any(|n| n.id == id),
-        "fresh notification must appear in GetActive: {active:?}"
+        pixels
+            .rgba()
+            .chunks(4)
+            .all(|px| px == [0x40, 0x40, 0x40, 255])
     );
 
-    // --- CloseNotification -> NotificationClosed(id, 3) + leaves GetActive ---
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(NOTIF_BUS_NAME),
-            "CloseNotification",
-            &(id,),
-        )
-        .expect("CloseNotification call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let (closed_id, reason) = closed_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("NotificationClosed never fired for CloseNotification");
-    assert_eq!(closed_id, id);
-    assert_eq!(
-        reason, 3,
-        "CloseNotification's reason code must be 3 (ClosedByRequest)"
-    );
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        !active.iter().any(|n| n.id == id),
-        "closed notification must leave GetActive"
-    );
+    // --- An expire_timeout expires it (1). ---
+    let expiring = notify(&conn, 0, &[], 50);
+    assert_eq!(closed(&closed_rx, expiring, SIGNAL_TIMEOUT), Some(1));
 
-    // --- Notify expire_timeout=50 -> NotificationClosed(id, 1) within a short deadline ---
-    let expiring_id = notify(&conn, "app-two", 0, vec![], 1, 50);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut found = None;
-    while Instant::now() < deadline {
-        if let Ok((closed_id, reason)) = closed_rx.recv_timeout(Duration::from_millis(200))
-            && closed_id == expiring_id
-        {
-            found = Some(reason);
-            break;
+    // --- DND hides a normal one, unannounced and without letting it expire;
+    // a critical one shows. Lifted, the hidden one shows and counts down. ---
+    set_dnd(true);
+    let hidden = notify(&conn, 0, &[], 150);
+    let critical = notify(&conn, 0, &[CRITICAL], 0);
+    assert!(added(critical, SIGNAL_TIMEOUT).is_some());
+    assert!(added(hidden, Duration::from_millis(400)).is_none());
+    assert!(active(&conn, critical).is_some());
+    assert_eq!(active(&conn, hidden), None);
+    set_dnd(false);
+    assert!(added(hidden, SIGNAL_TIMEOUT).is_some());
+    assert_eq!(closed(&closed_rx, hidden, SIGNAL_TIMEOUT), Some(1));
+
+    // --- A replace under DND that turns a shown critical card into a
+    // suppressed normal one takes the shown one from the active view. ---
+    set_dnd(true);
+    let shown = key(&conn, critical);
+    assert_eq!(notify(&conn, critical, &[], 0), critical);
+    let removed = wait_for(&removed_rx, SIGNAL_TIMEOUT, |(key, _)| {
+        (key == shown).then_some(())
+    });
+    assert!(removed.is_some(), "its removal is announced");
+    assert_eq!(active(&conn, critical), None);
+    // --- DismissAll clears hidden ones too. ---
+    tell(&conn, "DismissAll", &());
+    assert_eq!(closed(&closed_rx, critical, SIGNAL_TIMEOUT), Some(2));
+    set_dnd(false);
+
+    // --- InvokeAction tells the app, and ends the notification (2) unless it
+    // is resident. ---
+    let invoke = |key: NotificationKey, label: &str| -> Vec<NotificationKey> {
+        let action = ("default", label);
+        call(&conn, ICEDTEA_IFACE, "InvokeAction", &(key, action))
+    };
+    for resident in [false, true] {
+        let id = notify(&conn, 0, &[("resident", resident.into())], 0);
+        let shown = key(&conn, id);
+        let gone = invoke(shown, "Open");
+        assert_eq!(gone, if resident { vec![] } else { vec![shown] });
+        let invoked = action_rx.recv_timeout(SIGNAL_TIMEOUT);
+        assert_eq!(invoked, Ok((id, "default".into())));
+        if resident {
+            assert!(active(&conn, id).is_some());
+        } else {
+            assert_eq!(closed(&closed_rx, id, SIGNAL_TIMEOUT), Some(2));
         }
     }
+
+    // --- GetNotification returns one active card; Dismiss closes it as the
+    // user's dismissal (2), also by the key it had before its app updated it.
+    // So does an action, if it is there and says the same. Each answers with
+    // the last version of a card that is gone. ---
+    let get = |key: NotificationKey| -> Vec<Notification> {
+        call(&conn, ICEDTEA_IFACE, "GetNotification", &(key,))
+    };
+    let one = notify(&conn, 0, &[], 0);
+    let old = key(&conn, one);
+    notify(&conn, one, &[], 0);
+    let new = key(&conn, one);
+    assert!(new > old);
+    assert_eq!(invoke(old, "Delete"), []);
+    assert!(get(old).is_empty());
+    assert_eq!(get(new).len(), 1, "still there");
+    let dismiss = |key: NotificationKey| -> NotificationKey {
+        call(&conn, ICEDTEA_IFACE, "Dismiss", &(key,))
+    };
+    assert_eq!(dismiss(old), new);
+    assert_eq!(closed(&closed_rx, one, SIGNAL_TIMEOUT), Some(2));
+    assert!(get(new).is_empty());
+    let one = notify(&conn, 0, &[], 0);
+    let old = key(&conn, one);
+    notify(&conn, one, &[], 0);
+    let new = key(&conn, one);
+    assert_eq!(invoke(old, "Open"), [new]);
+    let invoked = action_rx.recv_timeout(SIGNAL_TIMEOUT);
+    assert_eq!(invoked, Ok((one, "default".into())));
+    assert_eq!(closed(&closed_rx, one, SIGNAL_TIMEOUT), Some(2));
+
+    // --- HoldExpiry: a client's hold stops the clock, releasing it starts
+    // it afresh, and leaving the bus releases it. The app that sent the
+    // notification may not hold it. ---
+    let hold = |by: &Connection, key: NotificationKey, on: bool| {
+        try_call(by, ICEDTEA_IFACE, "HoldExpiry", &(key, on))
+    };
+    let shell = Connection::session().expect("session bus");
+    let released = key(&conn, notify(&conn, 0, &[], 600));
+    let orphaned = key(&conn, notify(&conn, 0, &[], 600));
+    hold(&shell, released, true).expect("held");
+    hold(&shell, orphaned, true).expect("held");
+    // GetState: every part of the picture at once, the caller's own holds in
+    // it and no one else's.
+    type State = (
+        bool,
+        Vec<Notification>,
+        Vec<NotificationKey>,
+        Vec<NotificationKey>,
+    );
+    let (dnd, listed, hidden, held): State = call(&shell, ICEDTEA_IFACE, "GetState", &());
+    assert!(!dnd && hidden.is_empty());
+    for key in [released, orphaned] {
+        assert!(listed.iter().any(|n| n.key == key));
+    }
+    assert_eq!(held, [released, orphaned]);
+    let (.., held): State = call(&conn, ICEDTEA_IFACE, "GetState", &());
+    assert!(held.is_empty(), "another client's holds are not its own");
     assert_eq!(
-        found,
+        closed(&closed_rx, released.id, Duration::from_millis(1200)),
+        None,
+        "held past its deadline"
+    );
+    hold(&shell, released, false).expect("released");
+    assert_eq!(closed(&closed_rx, released.id, SIGNAL_TIMEOUT), Some(1));
+    assert!(active(&conn, orphaned.id).is_some(), "still held");
+    // Mutation check: drop `watch_holders` and it is kept for good.
+    shell.close().expect("leaves the bus");
+    assert_eq!(
+        closed(&closed_rx, orphaned.id, SIGNAL_TIMEOUT),
         Some(1),
-        "expire_timeout=50 must self-close with reason 1 (Expired) promptly"
+        "a holder that left the bus holds nothing"
     );
-
-    // --- SetDoNotDisturb(true): Normal absent, Critical present ---
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "SetDoNotDisturb",
-            &(true,),
-        )
-        .expect("SetDoNotDisturb(true) call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let (on,) = dnd_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("DoNotDisturbChanged never fired for SetDoNotDisturb(true)");
-    assert!(on, "DoNotDisturbChanged must report true");
-    assert!(
-        call_icedtea::<_, bool>(&conn, "GetDoNotDisturb", &()),
-        "GetDoNotDisturb must report true"
-    );
-
-    let normal_id = notify(&conn, "app-three", 0, vec![], 1, 0);
-    let critical_id = notify(&conn, "app-four", 0, vec![], 2, 0);
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        !active.iter().any(|n| n.id == normal_id),
-        "Normal urgency must be DND-suppressed from GetActive"
-    );
-    assert!(
-        active.iter().any(|n| n.id == critical_id),
-        "Critical urgency must still surface under DND"
-    );
-
-    // --- toggle DND off -> Normal reappears ---
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "SetDoNotDisturb",
-            &(false,),
-        )
-        .expect("SetDoNotDisturb(false) call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let (on,) = dnd_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("DoNotDisturbChanged never fired for SetDoNotDisturb(false)");
-    assert!(!on, "DoNotDisturbChanged must report false");
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        active.iter().any(|n| n.id == normal_id),
-        "Normal urgency must reappear once DND is off, same id"
-    );
-
-    // --- register an action + InvokeAction -> ActionInvoked(id, key) ---
-    let action_id = notify(
-        &conn,
-        "app-five",
-        0,
-        vec!["default".into(), "Open".into()],
-        1,
-        0,
-    );
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "InvokeAction",
-            &(action_id, "default"),
-        )
-        .expect("InvokeAction call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let (invoked_id, key) = action_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("ActionInvoked never fired");
-    assert_eq!(invoked_id, action_id);
-    assert_eq!(key, "default");
-
-    // --- #3 resident hint: a non-resident notification is removed once an
-    // action is invoked; a resident one stays. ---
-    let non_resident = notify_resident(
-        &conn,
-        "app-nonres",
-        vec!["default".into(), "Open".into()],
-        false,
-    );
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "InvokeAction",
-            &(non_resident, "default"),
-        )
-        .expect("InvokeAction call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    // The action fires, then the non-resident notification auto-closes as Dismissed (2).
-    let (_, _) = action_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("ActionInvoked (non-resident) never fired");
-    let closed = wait_for_closed(&closed_rx, non_resident, SIGNAL_TIMEOUT);
-    assert_eq!(
-        closed,
-        Some(2),
-        "non-resident notification must auto-close (Dismissed=2) after its action"
-    );
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        !active.iter().any(|n| n.id == non_resident),
-        "non-resident must leave GetActive after its action"
-    );
-
-    let resident = notify_resident(
-        &conn,
-        "app-res",
-        vec!["default".into(), "Open".into()],
-        true,
-    );
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "InvokeAction",
-            &(resident, "default"),
-        )
-        .expect("InvokeAction call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let (_, _) = action_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .expect("ActionInvoked (resident) never fired");
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        active.iter().any(|n| n.id == resident),
-        "resident notification must remain in GetActive after its action"
-    );
-
-    // --- #4 DND<->expiry: a Normal notification with a short timeout posted
-    // under DND must not silently expire while hidden; it reappears (fresh
-    // countdown) when DND lifts. ---
-    let added_rx: mpsc::Receiver<(u32,)> = subscribe(ICEDTEA_IFACE, "NotificationAdded");
-    set_dnd(&conn, true);
-    let short = notify(&conn, "app-dnd-short", 0, vec![], 1, 150);
-    // #6: a suppressed notification is NOT announced as Added.
-    assert!(
-        !drain_added(&added_rx, short, Duration::from_millis(400)),
-        "a DND-suppressed notification must not emit NotificationAdded"
-    );
-    // Well past its 150ms timeout: it must still be alive (not expired while hidden).
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        !active.iter().any(|n| n.id == short),
-        "short notification stays suppressed under DND"
-    );
-    set_dnd(&conn, false);
-    // #6: becoming visible emits NotificationAdded.
-    assert!(
-        drain_added(&added_rx, short, SIGNAL_TIMEOUT),
-        "un-suppressing must emit NotificationAdded"
-    );
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        active.iter().any(|n| n.id == short),
-        "notification posted under DND with a short timeout must reappear (fresh countdown) once DND lifts, not be silently gone"
-    );
-    // And with its fresh countdown it eventually expires on its own.
-    let closed = wait_for_closed(&closed_rx, short, Duration::from_secs(3));
-    assert_eq!(
-        closed,
-        Some(1),
-        "after DND lifts, the fresh countdown eventually expires it (Expired=1)"
-    );
-
-    // --- #2 DismissAll clears DND-suppressed notifications too. ---
-    set_dnd(&conn, true);
-    let hidden = notify(&conn, "app-dnd-hidden", 0, vec![], 1, 0);
-    let active: Vec<icedtea_contract::Notification> = call_icedtea(&conn, "GetActive", &());
-    assert!(
-        !active.iter().any(|n| n.id == hidden),
-        "hidden under DND, absent from GetActive"
-    );
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "DismissAll",
-            &(),
-        )
-        .expect("DismissAll call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-    let closed = wait_for_closed(&closed_rx, hidden, SIGNAL_TIMEOUT);
-    assert_eq!(
-        closed,
-        Some(2),
-        "DismissAll must dismiss (2) even a DND-suppressed notification"
-    );
-    set_dnd(&conn, false);
-}
-
-/// Call `SetDoNotDisturb(on)` and block until it returns.
-fn set_dnd(conn: &zbus::blocking::Connection, on: bool) {
-    let () = conn
-        .call_method(
-            Some(NOTIF_BUS_NAME),
-            NOTIF_PATH,
-            Some(ICEDTEA_IFACE),
-            "SetDoNotDisturb",
-            &(on,),
-        )
-        .expect("SetDoNotDisturb call failed")
-        .body()
-        .deserialize()
-        .unwrap_or(());
-}
-
-/// Drain `NotificationClosed` signals up to `timeout`, returning the reason
-/// code for `id` if it closes within the window (ignoring unrelated ids).
-fn wait_for_closed(rx: &mpsc::Receiver<(u32, u32)>, id: u32, timeout: Duration) -> Option<u32> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok((closed_id, reason)) = rx.recv_timeout(Duration::from_millis(100))
-            && closed_id == id
-        {
-            return Some(reason);
-        }
-    }
-    None
-}
-
-/// Watch `NotificationAdded` for `window`, returning whether `id` was
-/// announced (ignoring unrelated ids).
-fn drain_added(rx: &mpsc::Receiver<(u32,)>, id: u32, window: Duration) -> bool {
-    let deadline = Instant::now() + window;
-    while Instant::now() < deadline {
-        if let Ok((added_id,)) = rx.recv_timeout(Duration::from_millis(100))
-            && added_id == id
-        {
-            return true;
-        }
-    }
-    false
+    let own = key(&conn, notify(&conn, 0, &[], 300));
+    assert!(hold(&conn, own, true).is_err(), "not its own");
+    assert_eq!(closed(&closed_rx, own.id, SIGNAL_TIMEOUT), Some(1));
 }

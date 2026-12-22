@@ -63,23 +63,17 @@ pub const SURFACE_SIZE: (u32, u32) = (
     LAUNCHER_SIZE.1 + SHADOW_INSET,
 );
 
-/// Where the surface takes pointer input, `(x, y, width, height)` in
-/// surface pixels: the panel alone, so a click on the shadow reaches the
+/// Where the surface takes pointer input, in surface pixels: the panel alone, so a click on the shadow reaches the
 /// window beneath it. The panel hugs the bar, so the inset is above it for
 /// a bottom bar and below it for a top one.
 #[must_use]
-pub fn input_region(bar_position: &str) -> (i32, i32, i32, i32) {
+pub fn input_region(bar_position: &str) -> Rect {
     let inset = if bar_position == "top" {
-        0
+        0.0
     } else {
-        SHADOW_INSET.cast_signed()
+        SHADOW_INSET as f32
     };
-    (
-        0,
-        inset,
-        LAUNCHER_SIZE.0.cast_signed(),
-        LAUNCHER_SIZE.1.cast_signed(),
-    )
+    Rect::new(0.0, inset, LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32)
 }
 
 /// Where the keyboard focus lands on open: the search box, not the rail's
@@ -3126,7 +3120,7 @@ fn run_surface(
             // Only the panel takes input, and the shadow's room around it is
             // see-through: the root's `.launcher-surface` drops the theme's
             // window background (`style.css`).
-            window.set_input_region(Some(input_region(bar_position)));
+            window.set_input_region(Some(&[input_region(bar_position)]));
             window.root().add_class("launcher-surface");
             window
         }
@@ -3405,15 +3399,20 @@ mod tests {
     // and an assertion below fails.
     #[test]
     fn the_shadow_inset_is_outside_the_input_region() {
-        let inset = SHADOW_INSET.cast_signed();
-        let (w, h) = (SURFACE_SIZE.0.cast_signed(), SURFACE_SIZE.1.cast_signed());
+        let inset = SHADOW_INSET as f32;
+        let (w, h) = (SURFACE_SIZE.0 as f32, SURFACE_SIZE.1 as f32);
         assert_eq!(spec("bottom").size, SURFACE_SIZE);
-        for (position, panel_y) in [("bottom", inset), ("top", 0)] {
-            let (x, y, width, height) = input_region(position);
-            assert_eq!((x, y), (0, panel_y), "{position}: the panel's corner");
+        for (position, panel_y) in [("bottom", inset), ("top", 0.0)] {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = input_region(position);
+            assert_eq!((x, y), (0.0, panel_y), "{position}: the panel's corner");
             assert_eq!(
                 (width, height),
-                (LAUNCHER_SIZE.0.cast_signed(), LAUNCHER_SIZE.1.cast_signed()),
+                (LAUNCHER_SIZE.0 as f32, LAUNCHER_SIZE.1 as f32),
                 "{position}: the panel's size"
             );
             assert!(x + width <= w - inset, "{position}: the right inset is out");

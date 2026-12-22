@@ -683,8 +683,10 @@ pub(crate) fn pooled_extent(
     });
     let [pad_top, pad_right, pad_bottom, pad_left] = style.padding(0.0);
     let [top, right, bottom, left] = style.border_widths();
-    let width = min.0.max(text.0) + pad_left + pad_right + left + right;
-    let height = min.1.max(text.1) + pad_top + pad_bottom + top + bottom;
+    // An `auto` margin takes what is left over, which here is nothing.
+    let [m_top, m_right, m_bottom, m_left] = style.margin(0.0).map(|side| side.unwrap_or(0.0));
+    let width = min.0.max(text.0) + pad_left + pad_right + left + right + m_left + m_right;
+    let height = min.1.max(text.1) + pad_top + pad_bottom + top + bottom + m_top + m_bottom;
     (width.is_finite() && height.is_finite() && height > 0.0).then_some((width, height))
 }
 

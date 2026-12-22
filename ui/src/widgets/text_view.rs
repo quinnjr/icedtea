@@ -31,7 +31,7 @@ use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{UndoStack, clamp_to_boundary};
 use crate::widgets::layouts::Layouts;
 use crate::widgets::{
-    PointerState, focus_on_press, is_for_child, left_press, local_rect, shift_event,
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
 };
 use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
@@ -489,7 +489,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         // (plan reconciliation: the plan's `on_event` omitted this, and
         // without it `TextView` could never receive keyboard focus).
         focus_on_press(ev, cx);
-        if let Some(rect) = local_rect(cx.tree, cx.node, &self.text_node) {
+        // Not `local_rect` of `text_node`: that has no place in the layout, and
+        // the caret never went where the click was (see `EntryC::on_event`).
+        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.text_node,

@@ -52,9 +52,22 @@ pub fn run<M: 'static, Msg: Clone + 'static>(
     size: (u32, u32),
     script: Vec<ScriptStep<Msg>>,
 ) -> Frames {
+    run_styled("", model, update, view, size, script)
+}
+
+/// [`run`], with `css` besides.
+fn run_styled<M: 'static, Msg: Clone + 'static>(
+    css: &str,
+    model: M,
+    update: fn(&mut M, Msg) -> Cmd<Msg>,
+    view: fn(&M) -> View<Msg>,
+    size: (u32, u32),
+    script: Vec<ScriptStep<Msg>>,
+) -> Frames {
     let clock = Rc::new(ManualClock::new());
+    let sheet = format!("{BUNDLED_ADWAITA_LIGHT}\n{css}");
     App::new(model, update, view)
-        .with_sheet(CompiledSheet::compile(BUNDLED_ADWAITA_LIGHT))
+        .with_sheet(CompiledSheet::compile(&sheet))
         .with_icons(icedtea_ui::icons::IconTheme::with_name_and_roots(
             "hicolor",
             Vec::new(),
@@ -177,6 +190,46 @@ fn a_label_inks_its_glyphs_at_rest_in_adwaita_light() {
 }
 
 #[test]
+fn a_label_draws_its_markup_and_makes_room_for_it() {
+    // mutation: lay the label out without its spans, or keep the old spans
+    // when `markup` changes.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    let shown = |text: &'static str| {
+        run(
+            text,
+            |_m: &mut &'static str, _msg: ()| Cmd::None,
+            |text: &&'static str| label(text).markup(true).xalign(0.0),
+            (240, 40),
+            vec![ScriptStep::Capture],
+        )
+    };
+    let every = || (0..240).flat_map(|x| (0..40).map(move |y| (x, y)));
+    let plain = shown("minimum mumming");
+    let background = plain.pixel(0, 0, 0);
+    let columns = |frames: &icedtea_ui::view::Frames| {
+        (0..240)
+            .filter(|&x| (0..40).any(|y| frames.pixel(0, x, y) != background))
+            .count()
+    };
+    assert!(
+        columns(&shown("<b>minimum mumming</b>")) > columns(&plain),
+        "bold is wider"
+    );
+    let red = shown("minimum <span foreground='#ff0000'>mumming</span>");
+    let reds = |frames: &icedtea_ui::view::Frames| {
+        every()
+            .filter(|&(x, y)| {
+                let (r, g, ..) = frames.pixel(0, x, y).expect("inside");
+                r > 200 && g < 100
+            })
+            .count()
+    };
+    assert_eq!(reds(&plain), 0);
+    assert!(reds(&red) > 10, "the span's own colour");
+}
+
+#[test]
 fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
     // mutation: drop the hit-test against `links` in LabelC::on_event and no
     // message arrives, so `opened` stays empty and the URI assertion fails.
@@ -241,6 +294,130 @@ fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
         ["https://gtk.org"],
         "clicking the anchor must fire activate-link once with the href"
     );
+}
+
+#[test]
+fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
+    // mutation: hit-test by `byte_at`, whose nearest caret for the right half
+    // of the last letter is the one after the link; or leave the indent that
+    // `xalign` gives the text out of `text_rect`; or hand `link_at` a content
+    // box without its place in the label.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    use std::cell::RefCell;
+
+    type Model = (f32, Rc<RefCell<u32>>);
+    let click = |x: u32| {
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let enter = InputEvent::pointer_enter(f64::from(x) + 0.5, 20.0, 1);
+        [ScriptStep::Event(enter), button(true), button(false)]
+    };
+    let padded = "label { padding: 0 0 0 30px; border-left: 7px solid black; }";
+    for (xalign, css) in [
+        (0.0, ""),
+        (0.5, ""),
+        (1.0, ""),
+        (0.0, padded),
+        (0.5, padded),
+    ] {
+        let opened = Rc::new(RefCell::new(0));
+        let run = |script| {
+            run_styled(
+                css,
+                (xalign, Rc::clone(&opened)),
+                |model: &mut Model, ()| {
+                    *model.1.borrow_mut() += 1;
+                    Cmd::None
+                },
+                |model: &Model| {
+                    label("go <a href='x'><span foreground='#ff0000'>WWW</span></a> now")
+                        .markup(true)
+                        .xalign(model.0)
+                        .hexpand(true)
+                        .halign(icedtea_ui::layout::Align::Fill)
+                        .on_activate_link(|_| ())
+                },
+                (240, 40),
+                script,
+            )
+        };
+        let frame = run(vec![ScriptStep::Capture]);
+        let red = |x: &u32| {
+            (0..40).any(|y| {
+                let (r, g, ..) = frame.pixel(0, *x, y).expect("inside");
+                r > 200 && g < 150
+            })
+        };
+        let inked: Vec<u32> = (0..240).filter(red).collect();
+        let (first, last) = (inked[0], inked[inked.len() - 1]);
+        assert!(last - first > 20, "three wide letters");
+        let hit: Vec<u32> = (0..240)
+            .filter(|&x| {
+                let before = *opened.borrow();
+                run(click(x).into());
+                *opened.borrow() > before
+            })
+            .collect();
+        let ends = (hit[0], hit[hit.len() - 1]);
+        assert!(
+            ends.0.abs_diff(first) <= 2 && ends.1.abs_diff(last) <= 2,
+            "at {xalign}, {css:?}: drawn {first}..{last}, clicked {ends:?}"
+        );
+    }
+}
+
+#[test]
+fn a_click_in_a_text_view_puts_the_caret_where_the_letter_is_drawn() {
+    // mutation: hit-test `local_rect` of the `text` node again, which has none,
+    // and every letter lands at the start; or leave the padding in the point.
+    use icedtea_ui::view::builders::text_view;
+    use std::cell::RefCell;
+
+    type Model = Rc<RefCell<String>>;
+    let click = |x: f64| {
+        let typed = Model::default();
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        run_styled(
+            "textview { padding: 0 0 0 50px; }",
+            Rc::clone(&typed),
+            |model: &mut Model, text: String| {
+                *model.borrow_mut() = text;
+                Cmd::None
+            },
+            |_: &Model| {
+                text_view("WWWW")
+                    .hexpand(true)
+                    .halign(icedtea_ui::layout::Align::Fill)
+                    .on_change(str::to_owned)
+            },
+            (240, 40),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(x, 20.0, 1)),
+                button(true),
+                button(false),
+                ScriptStep::Event(InputEvent::Key(key_char('z', 52))),
+            ],
+        );
+        let text = typed.borrow().clone();
+        text.find('z').expect("typed")
+    };
+    assert_eq!([51.0, 230.0].map(click), [0, 4]);
+    let inside = click(70.0);
+    assert!((1..=2).contains(&inside), "20 px into the text: {inside}");
 }
 
 #[test]
@@ -1357,7 +1534,6 @@ fn a_drawing_area_can_shape_text_through_its_paint_cx() {
                     weight: 400.0,
                     style: FontStyle::Normal,
                     stretch: 100.0,
-                    size_px: 24.0,
                 };
                 let Some(face) = cx.fonts.match_face(&query) else {
                     return;
@@ -2401,9 +2577,10 @@ fn event_kind_all_lists_twenty_one_kinds() {
     // iterates ALL.
     //
     // M6 appends six drag-and-drop kinds after `PointerUp` (same ratchet):
-    // 21 → 27, earlier indices unmoved.
+    // 21 → 27, earlier indices unmoved. B3 appends `Hover` (27 → 28).
     use icedtea_ui::view::EventKind;
-    assert_eq!(EventKind::ALL.len(), 27);
+    assert_eq!(EventKind::ALL.len(), 28);
+    assert_eq!(EventKind::ALL[27], EventKind::Hover);
     for kind in [
         EventKind::PointerDown,
         EventKind::PointerMotion,

@@ -61,8 +61,8 @@ concurrency shape is simpler than clipboard's, not a copy of it.
      defined its own clipboard-history surface.
 2. **Model lives in `contract`, not the daemon crate.** New
    `contract/src/notifications.rs` (parallel to `contract/src/clipboard.rs`)
-   defines `Notification`, `NotificationAction`, `Urgency`, `IconSource`,
-   `CloseReason`, plus `NOTIF_BUS_NAME`/`NOTIF_PATH` consts — the wire types
+   defines `Notification`, `NotificationKey`, `NotificationAction`, `Urgency`,
+   `Icon`, `CloseReason`, plus `NOTIF_BUS_NAME`/`NOTIF_PATH` consts — the wire types
    the future shell popup will consume, exactly as `ClipEntry` does today.
    Only the **icedtea** interface's types go in `contract`; the standard
    `org.freedesktop.Notifications` method signatures use plain D-Bus scalar
@@ -70,7 +70,10 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    spec itself, not custom structs, so third-party clients need no icedtea
    type to talk to it.
 3. **No disk persistence.** Like clipboard history, the notification store is
-   pure in-memory (`Vec`/`VecDeque` behind an `Arc<Mutex<_>>>`), bounded, and
+   pure in-memory (`Vec`/`VecDeque` behind an `Arc<Mutex<_>>>`), bounded (at most
+   200 live and 200 closed, each cut to a fixed size as it comes in, so that
+   every reply fits a D-Bus message by construction: see the budget in the B3
+   popup spec), and
    reset on daemon restart. "Persistence" in the freedesktop capability sense
    means *within-session* history survival past a notification's own
    auto-dismiss (so a user can review what they missed), not cross-reboot
@@ -90,15 +93,31 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    matching the near-universal DND convention every reference implementation
    (GNOME Shell, KDE Plasma, dunst) follows.
 5. **Expiration is a single dedicated timer thread**, not per-notification
-   timers. It holds a min-heap of `(deadline: Instant, id: u32)`, blocks on
-   `channel.recv_timeout(next_deadline)`, and on wake either (a) accepts a
-   freshly-`Notify()`'d deadline pushed onto the heap, or (b) pops and closes
-   every entry whose deadline has passed, publishing `Change::Closed(id,
-   Expired)` per entry. `expire_timeout` semantics per spec: `-1` = server
-   default (a configurable constant, defaulting to 5000ms, matching dunst's
-   default), `0` = never expire, `>0` = that many ms. **Critical urgency
+   timers. The store knows every deadline; the thread sleeps until the next
+   one, or until it is woken because the store changed, and then closes what is
+   due (`Closed(key, Expired)`). With at most 200 live notifications, asking the
+   store beats keeping a second list of deadlines in step with it. Deadlines
+   are kept on the monotonic clock; `expire_at_ms`, in wall-clock time, is for
+   clients to read. (Checked against the wall clock, a notification whose timer
+   ran out just after that clock was set back was not due yet, and never
+   expired.) `expire_timeout` semantics per spec: `-1` = server
+   default (a constant, 8000ms: the time the shell keeps a normal popup up,
+   see the B3 popup spec; originally 5000ms, dunst's default, which closed
+   cards from under their own popups), `0` = never expire, `>0` = that many ms. **Critical urgency
    notifications ignore all three and never auto-expire** (the universal
    convention — they wait for the user or an explicit `CloseNotification`).
+
+   A popup UI can **hold** a notification's expiry (`HoldExpiry(key, true)`)
+   while its card has not been on screen yet or has the pointer on it, and
+   let it go again (`HoldExpiry(key, false)`). A held notification has no
+   deadline; when its last hold goes, its timeout starts afresh. A hold only
+   stops the clock: every way of closing a notification still works, and one
+   that replaces it starts with none. At most 8 clients can hold one. Holds belong to the caller's unique bus
+   name and end when the bus says that name has left it, so a crashed shell
+   keeps nothing alive (a bus that cannot be asked has not said so). The connection that sent a notification may not hold it
+   (`AccessDenied`): how long it lives is `expire_timeout`'s to say. (An app
+   that opens a second connection to get around this gains only what
+   `expire_timeout = 0` already gives it.)
 6. **Bus-name conflict is fatal, loud, and unreplaced** — same posture as
    `icedtea-clipboard` (`service::spawn`'s doc: "another daemon running" is
    fatal). `request_name` is called with default (non-replacing) zbus
@@ -135,34 +154,32 @@ pub enum Urgency { Low, Normal, Critical }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum CloseReason { Expired, Dismissed, ClosedByRequest, Undefined }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
-pub enum IconSource {
-    None,
-    /// A themed icon name or an absolute/`file://` path — the spec's
-    /// `app_icon` argument and the deprecated `image-path` hint collapse to
-    /// this; the popup UI resolves it through the icon theme or the
-    /// filesystem, the daemon never interprets it.
-    Named(String),
-    /// The spec's raw `image-data`/`icon_data` hint: width, height,
-    /// rowstride, has-alpha, bits-per-sample, channels, and the raw
-    /// row-major pixel bytes, passed through unmodified.
-    Pixels { width: i32, height: i32, rowstride: i32, has_alpha: bool,
-              bits_per_sample: i32, channels: i32, data: Vec<u8> },
+/// What to show, in the order to try it: each name (a path, a `file://` URI or
+/// an icon theme's), then the pixels. The daemon cannot tell whether a name is
+/// any good, so it passes all of them on.
+pub struct Icon { pub names: Vec<String>, pub pixels: Option<Pixels> }
+
+/// Rows of 8-bit RGBA, at most 128 px a side: what `image-data` is turned into
+/// as it is read.
+pub struct Pixels { width: u32, height: u32, rgba: Vec<u8> }
+
+/// Which notification. An id alone does not say: an app may notify again under
+/// it, and a restarted daemon may give it to another app.
+pub struct NotificationKey {
+    pub instance: u64, // the daemon process, at random
+    pub seq: u64,      // counts its `Notify` calls: higher is newer
+    pub id: u32,       // the standard interface's
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct NotificationAction { pub key: String, pub label: String }
 
-/// A stored notification as it crosses `org.icedtea.Notifications`. `id` is
-/// the same id returned by the standard `Notify` call and used in
-/// `NotificationClosed`/`ActionInvoked`/`CloseNotification` — one id space,
-/// shared across both interfaces, so the popup UI's `id` always matches the
-/// sender's.
+/// A stored notification as it crosses `org.icedtea.Notifications`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Notification {
-    pub id: u32,
+    pub key: NotificationKey,
     pub app_name: String,
-    pub icon: IconSource,
+    pub icon: Icon,
     pub summary: String,
     pub body: String,
     pub actions: Vec<NotificationAction>,
@@ -170,7 +187,7 @@ pub struct Notification {
     pub category: Option<String>,
     pub resident: bool,   // hint: don't auto-remove after an action is invoked
     pub transient: bool,  // hint: skip history, popup-only
-    pub created_at_ms: u64,   // unix epoch ms, for popup ordering/relative time
+    pub created_at_ms: u64,   // unix epoch ms, to read; `key.seq` is the order
     pub expire_at_ms: Option<u64>, // None => never (0) or critical
     pub suppressed: bool, // true while DND-hidden from the active list
 }
@@ -183,40 +200,38 @@ make).
 
 ### Component 2 — the store (`notifications/src/store.rs`)
 
-Pure, no I/O — the `history.rs` analogue. Owns `Vec<Notification>` (insertion
-order; the popup UI sorts/groups as it likes) plus `next_id: u32` (spec
-requires nonzero, monotonically-issued-per-session ids; wraps past `u32::MAX`
-back to 1, skipping 0, which is astronomically unlikely to collide with a
-still-live notification but is handled by skipping any id still present) and
-`dnd: bool`.
+Pure, no I/O — the `history.rs` analogue. Owns the live notifications
+(insertion order), the closed ones, the last `seq` given out, `next_id: u32`
+(nonzero; wraps past `u32::MAX` back to 1, skipping any id still in use; its
+start depends on the daemon's instance, so an app that goes on using an id from
+before a restart is unlikely to hit another app's notification) and
+`dnd: bool`. Ids can repeat in the history: `replaces_id` may name a closed one,
+which is then used again. Only the key is one notification's own.
 
 ```rust
 pub enum Change {
-    Added(u32),
-    Closed(u32, CloseReason),
-    ActionInvoked(u32, String),
+    Added(NotificationKey),
+    Closed(NotificationKey, CloseReason),
+    ActionInvoked(NotificationKey, String),
     DndChanged(bool),
+    Suppressed(NotificationKey), // hidden by DND, still live
 }
 
 impl Store {
-    /// `replaces_id != 0` updates that entry in place (same id, spec
-    /// semantics) and reports `Change::Added(id)` again (the standard
-    /// re-notify path — e.g. a download-progress notification updating its
-    /// percentage) rather than removing+re-adding, so identity is stable for
-    /// the popup UI's animation state.
-    pub fn notify(&mut self, app_name: String, replaces_id: u32, icon: IconSource,
-                   summary: String, body: String, actions: Vec<NotificationAction>,
-                   urgency: Urgency, category: Option<String>, resident: bool,
-                   transient: bool, expire_timeout_ms: Option<u64>, now_ms: u64) -> (u32, Change);
-    pub fn close(&mut self, id: u32, reason: CloseReason) -> Option<Change>;
-    pub fn invoke_action(&mut self, id: u32, key: &str) -> Option<Change>;
-    pub fn set_dnd(&mut self, on: bool) -> Option<Change>; // recomputes every `suppressed`
-    pub fn active(&self) -> Vec<Notification>;  // !suppressed, still open
-    pub fn history(&self) -> Vec<Notification>; // everything not yet closed... 
-    // ...plus a bounded closed-history ring (HISTORY_MAX = 200, oldest evicted
-    // first) for "what did I miss" — closed entries move here, mirroring
-    // clipboard's `evict()` bound but on *closed* entries, not live ones (a
-    // live/open notification is never evicted, only closed ones age out).
+    /// `replaces_id != 0` takes the place of that entry (same id, spec
+    /// semantics), under a new key, and is announced again: the standard
+    /// re-notify path, e.g. a download's progress. Nothing live under it: a new
+    /// notification with that id.
+    pub fn notify(&mut self, request: Request, replaces_id: u32, now: Now)
+        -> (NotificationKey, Vec<Change>);
+    pub fn key_of(&self, id: u32) -> Option<NotificationKey>; // for the standard interface
+    pub fn close(&mut self, key: NotificationKey, reason: CloseReason) -> Option<Change>;
+    pub fn invoke_action(&mut self, key: NotificationKey, action: &NotificationAction) -> (Option<NotificationKey>, Vec<Change>);
+    pub fn set_dnd(&mut self, on: bool, now: Now) -> Vec<Change>;
+    pub fn next_deadline(&self) -> Option<u64>;
+    pub fn expire(&mut self, mono_ms: u64) -> Vec<Change>;
+    pub fn active(&self) -> Vec<Notification>;  // live, not hidden
+    pub fn history(&self) -> Vec<Notification>; // the closed ring, then the live
 }
 ```
 
@@ -229,35 +244,15 @@ same shape as clipboard's `make_preview`/`kind_of`/`pick_mime` free functions.
 ### Component 3 — expiry worker (`notifications/src/expiry.rs`)
 
 ```rust
-pub enum Tick { Deadline(u32, Instant), Cancel(u32) }
-
-pub fn run(store: Arc<Mutex<Store>>, ticks: Receiver<Tick>, changes: Sender<Change>) {
-    let mut heap: BinaryHeap<Reverse<(Instant, u32)>> = BinaryHeap::new();
+pub fn run(store: Arc<Mutex<Store>>, woken: Receiver<()>, changes: Sender<Change>) {
     loop {
-        let timeout = heap.peek().map(|Reverse((deadline, _))| deadline.saturating_duration_since(Instant::now()));
-        match ticks.recv_timeout(timeout.unwrap_or(Duration::from_secs(3600))) {
-            Ok(Tick::Deadline(id, at)) => heap.push(Reverse((at, id))),
-            Ok(Tick::Cancel(id)) => heap.retain(|Reverse((_, i))| *i != id),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        let now = Instant::now();
-        while let Some(&Reverse((deadline, id))) = heap.peek() {
-            if deadline > now { break; }
-            heap.pop();
-            if let Some(change) = store.lock().unwrap().close(id, CloseReason::Expired) {
-                let _ = changes.send(change);
-            }
-        }
+        // Close what is due, then sleep until the next deadline or a wake-up.
     }
 }
 ```
 
-`Tick::Cancel` fires from `CloseNotification`/`close_by_action` so a
-manually-dismissed notification's stale heap entry becomes a no-op instead of
-double-closing (the `store.close` on the later pop simply finds nothing at
-that id and returns `None`, but cancelling keeps the heap from growing
-unboundedly across a long-running session).
+`woken` holds one message: every call that changes the store leaves one there,
+and one waiting to be heard stands for any number.
 
 ### Component 4 — the D-Bus service (`notifications/src/service.rs`)
 
@@ -266,15 +261,16 @@ interface methods (no command-channel indirection is needed here, unlike
 clipboard's manager thread, because there is no non-`Send` Wayland connection
 to protect — the store is plain data any thread can lock). The service struct
 holds the `Arc<Mutex<Store>>`, a `Sender<Change>` (to the emitter), and a
-`Sender<Tick>` (to the expiry worker).
+`Sender<()>` (to wake the expiry worker).
 
 ```rust
 #[interface(name = "org.freedesktop.Notifications")]
 impl NotificationService {
     fn notify(&self, app_name: String, replaces_id: u32, app_icon: String,
               summary: String, body: String, actions: Vec<String>,
-              hints: HashMap<String, OwnedValue>, expire_timeout: i32) -> u32 { .. }
-    fn close_notification(&self, id: u32) { .. } // -> CloseReason::ClosedByRequest
+              hints: Hints, expire_timeout: i32) -> u32 { .. } // `Hints` reads `a{sv}` in place
+    // ClosedByRequest; an id that is not there is an empty error, as the spec has it
+    fn close_notification(&self, id: u32) -> fdo::Result<()> { .. }
     fn get_capabilities(&self) -> Vec<String> {
         vec!["actions".into(), "body".into(), "body-markup".into(),
              "icon-static".into(), "persistence".into()]
@@ -288,13 +284,31 @@ impl NotificationService {
 #[interface(name = "org.icedtea.Notifications")]
 impl NotificationService {
     fn get_active(&self) -> Vec<Notification> { .. }
+    fn get_notification(&self, key: NotificationKey) -> Vec<Notification> { .. } // zero or one
+    // As of one moment: DND, what GetActive lists, what DND hides,
+    // and what the caller holds.
+    fn get_state(&self, ..) -> (bool, Vec<Notification>, Vec<NotificationKey>, Vec<NotificationKey>) { .. }
     fn get_history(&self) -> Vec<Notification> { .. }
+    // Both act on what the same app has updated `key` to by now, and answer with
+    // the last version of a card that is gone (the B3 spec's "A card and its versions").
+    fn dismiss(&self, key: NotificationKey) -> NotificationKey { .. } // Dismissed, where CloseNotification says ClosedByRequest
+    async fn hold_expiry(&self, key: NotificationKey, hold: bool, ..) -> fdo::Result<()> { .. }
     fn dismiss_all(&self) { .. } // closes every active entry, Dismissed
-    fn invoke_action(&self, id: u32, key: String) { .. } // emits ActionInvoked
+    fn invoke_action(&self, key: NotificationKey, action: NotificationAction) -> Vec<NotificationKey> { .. } // emits ActionInvoked; none: the card is still there
     fn set_do_not_disturb(&self, on: bool) { .. }
     fn get_do_not_disturb(&self) -> bool { .. }
 }
 ```
+
+A key belongs to one `Notify` call. DND lifting restarts the countdown but
+leaves the key alone, so a client can tell a re-announced notification from one
+sent again. `GetActive` keeps the order ids were first given out in: a client
+that wants the newest sorts by `key.seq`.
+
+What the freedesktop spec leaves open, or asks for only of a server that
+advertises it: sounds, action icons, images and hyperlinks in a body are not
+advertised, and `ActivationToken` (optional) is not sent. Every spelling of an
+image hint in versions 1.0 to 1.3 is read.
 
 `actions: Vec<String>` from the standard `Notify` call is the spec's flat
 `[key1, label1, key2, label2, ...]` encoding; `notify()` pairs it into
@@ -305,15 +319,17 @@ strictly safer than panicking on a malformed sender).
 The emitter thread (parallel to clipboard's `service::spawn` emitter) drains
 the `Receiver<Change>` and turns each into the right signal:
 
-- `Change::Added(id)` → `org.icedtea.Notifications` `NotificationAdded(id)`
+- `Change::Added(key)` → `org.icedtea.Notifications` `NotificationAdded(key)`
   only (no standard-spec signal exists for "a notification arrived" — every
   sender already knows, since `Notify()`'s return value told it).
-- `Change::Closed(id, reason)` → `org.freedesktop.Notifications`
+- `Change::Closed(key, reason)` → `org.freedesktop.Notifications`
   `NotificationClosed(id, reason as u32)` **and** `org.icedtea.Notifications`
-  `NotificationRemoved(id, reason)` — the standard signal is spec-mandated
+  `NotificationRemoved(key, reason)` — the standard signal is spec-mandated
   (senders may listen for their own notification closing); the icedtea one is
   for the popup UI to remove the card without re-deriving the reason.
-- `Change::ActionInvoked(id, key)` → standard `ActionInvoked(id, key)`.
+- `Change::ActionInvoked(key, action)` → standard `ActionInvoked(id, action)`.
+- `Change::Suppressed(key)` → `org.icedtea.Notifications`
+  `NotificationRemoved(key, Undefined)` only: hidden, not closed.
 - `Change::DndChanged(on)` → `org.icedtea.Notifications`
   `DoNotDisturbChanged(on)`.
 
@@ -321,13 +337,13 @@ the `Receiver<Change>` and turns each into the right signal:
 
 ```rust
 fn main() {
-    let store = Arc::new(Mutex::new(Store::new(HISTORY_MAX)));
+    let store = Arc::new(Mutex::new(Store::new(MAX_NOTIFICATIONS)));
     let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
-    let (tick_tx, tick_rx) = crossbeam_channel::unbounded();
+    let (wake, woken) = crossbeam_channel::bounded(1);
 
-    std::thread::spawn({ let store = store.clone(); move || expiry::run(store, tick_rx, chg_tx.clone()) });
+    std::thread::spawn({ let store = store.clone(); move || expiry::run(store, woken, chg_tx.clone()) });
 
-    let conn = service::spawn(store, chg_rx, tick_tx)
+    let conn = service::spawn(store, chg_tx, chg_rx, wake)
         .expect("failed to register org.freedesktop.Notifications (another daemon running?)");
 
     // No Wayland loop to drive; park the main thread — the zbus executor
@@ -375,12 +391,12 @@ object, so `main` just wires channels and parks.
   regardless of `expire_timeout` argument; `-1`/`0`/`>0` timeout semantics;
   DND suppresses Normal/Low but never Critical, and toggling DND off
   un-suppresses without re-adding; `close()` on an already-closed id is a
-  no-op (`None`); closed-history eviction keeps exactly `HISTORY_MAX`,
-  oldest-first, and never evicts a still-open notification.
-- **Unit (expiry worker):** given a store and a synthetic clock/`Tick`
-  sequence, a pushed deadline fires exactly one `Change::Closed(_, Expired)`
-  at its time and not before; `Cancel` removes a pending deadline so it never
-  fires; multiple deadlines fire in time order.
+  no-op (`None`); closed-history eviction keeps exactly 200,
+  oldest-first; the 201st live notification makes the oldest that is not
+  critical expire.
+- **Unit (expiry worker):** a deadline closes its notification at its time and
+  not before; one that comes sooner than the one slept for is met; several
+  close in time order.
 - **Integration (`zbus`, live session bus — the `settings/tests/live_apply.rs`
   pattern):** spawn the real `icedtea-notifications` binary as a subprocess
   against a scratch environment, skip visibly if the session bus is
@@ -454,4 +470,5 @@ object, so `main` just wires channels and parks.
   noted under Risks; not built here.
 - **Markup sanitization/rendering** of `body-markup`'s subset of Pango markup
   — the daemon passes `body` through verbatim; sanitizing/rendering it is a
-  popup-UI (Track B) concern, not a backend one.
+  popup-UI (Track B) concern, not a backend one. (B3 renders it: see the
+  popup spec.)

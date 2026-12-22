@@ -14,8 +14,18 @@ skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "std",
     "codec",
     "codec-png",
+    # An app may name a file of any common format for its icon: GIF decodes as
+    # well as PNG (JPEG comes with the codec's defaults). WebP goes through
+    # `image-webp` below rather than the codec's libwebp binding.
+    "codec-gif",
     "svg",
 ] }
+# WebP pictures (`decode.rs`): pure Rust, where the codec's alternative is a
+# bundled C libwebp.
+image-webp = "0.2.5"
+# The images embedded in an SVG icon, looked at before the renderer decodes
+# them.
+base64 = "0.23.1"
 tracing.workspace = true
 # The processes that decode untrusted icons (`helper.rs`): their limits, and
 # waiting for them with a deadline.

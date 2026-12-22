@@ -32,6 +32,7 @@ use crate::css::value::{
     LineHeight, Rgba, Value, VariationSetting,
 };
 use crate::layout::Rect;
+use icedtea_contract::notifications::tag_end;
 
 /// Well-known UI sans-serif faces, in preference order.
 pub const FONT_CANDIDATES: &[&str] = &[
@@ -69,7 +70,8 @@ pub struct FontFace {
     pub family: String,
 }
 
-/// What the cascade asks the database for.
+/// What the cascade asks the database for: a face, which is the same at any
+/// size, so the size is no part of it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FontQuery<'a> {
     /// `font-family`, in priority order.
@@ -80,8 +82,6 @@ pub struct FontQuery<'a> {
     pub style: FontStyle,
     /// CSS `font-stretch` as a percentage; 100.0 is normal.
     pub stretch: f32,
-    /// Used `font-size` in px.
-    pub size_px: f32,
 }
 
 /// Everything that changes a shaped run.
@@ -538,11 +538,10 @@ fn match_cache_key(query: &FontQuery<'_>) -> String {
     }
     let _ = write!(
         key,
-        "\u{2}{}\u{2}{}\u{2}{}\u{2}{}",
+        "\u{2}{}\u{2}{}\u{2}{}",
         query.weight.to_bits(),
         css_style_to_fc_slant(query.style),
-        query.stretch.to_bits(),
-        query.size_px.to_bits()
+        query.stretch.to_bits()
     );
     key
 }
@@ -563,8 +562,7 @@ fn family_names(family: &FontFamily) -> Vec<&str> {
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
-/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`/`FC_PIXEL_SIZE`, then `FcFontMatch` — the
-/// same path `fc-match` takes, so aliases, generic families and user rules in
+/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`, then `FcFontMatch` — the same path `fc-match` takes, so aliases, generic families and user rules in
 /// `~/.config/fontconfig` are honoured without any special-casing here.
 #[cfg(feature = "fontconfig")]
 fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
@@ -586,12 +584,6 @@ fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFa
     let _ = pattern.add_integer(fontconfig::FC_WEIGHT, css_weight_to_fc(query.weight));
     let _ = pattern.add_integer(fontconfig::FC_SLANT, css_style_to_fc_slant(query.style));
     let _ = pattern.add_integer(fontconfig::FC_WIDTH, css_stretch_to_fc(query.stretch));
-    if query.size_px.is_finite() && query.size_px > 0.0 {
-        let _ = pattern.add_integer(
-            fontconfig::FC_PIXEL_SIZE,
-            query.size_px.round().clamp(1.0, 4096.0) as i32,
-        );
-    }
 
     // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
     // the pattern it returns borrows this one -- copy everything out here.
@@ -725,11 +717,6 @@ pub fn apply_text_transform(text: &str, transform: Keyword) -> Cow<'_, str> {
 /// so one at a word start does not consume the word-start slot. `'tis`
 /// capitalises to `'Tis`, not to `'tis`.
 fn capitalize(text: &str) -> String {
-    /// Whether `ch` continues the word it is in rather than ending it.
-    fn continues_word(ch: char) -> bool {
-        ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}'
-    }
-
     let mut out = String::with_capacity(text.len());
     let mut at_word_start = true;
     for ch in text.chars() {
@@ -744,6 +731,20 @@ fn capitalize(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `ch` continues the word it is in rather than ending it.
+fn continues_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}'
+}
+
+/// Whether what follows `text` is in a word whose first letter `text` has, so
+/// that [`capitalize`] has nothing to do there until the word is over.
+fn ends_in_a_word(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .take_while(|ch| continues_word(*ch))
+        .any(char::is_alphanumeric)
 }
 
 /// ASCII → the Halfwidth and Fullwidth Forms block; space → ideographic space.
@@ -958,7 +959,6 @@ impl TextStyle {
             weight: self.weight,
             style: self.style,
             stretch: self.stretch,
-            size_px: self.size_px,
         }
     }
 
@@ -1077,12 +1077,236 @@ pub enum WrapMode {
     WordChar,
 }
 
+/// How a stretch of a paragraph looks: the paragraph's own style, or that with
+/// one [`MarkupSpan`] applied.
+#[derive(Clone)]
+struct Look {
+    style: TextStyle,
+    /// `None` when no face loaded.
+    face: Option<FontFace>,
+    /// `None`: whatever colour the layout is drawn in.
+    color: Option<Rgba>,
+    underline: bool,
+    /// The font has no face of its own for this weight or slope (the match
+    /// is the regular or upright one again), so that one is drawn heavier or
+    /// slanted, as Pango does.
+    embolden: bool,
+    slant: bool,
+}
+
+/// A text and how each part of it looks: every measurement and every run of a
+/// [`TextLayout`] goes through here, so that they agree.
+struct Styled<'a> {
+    text: &'a str,
+    /// Each look, with the byte it ends at; the first starts at 0, the others
+    /// where the one before ends, and the last ends with the text. At least
+    /// one, however short the text.
+    looks: Vec<(usize, Look)>,
+    /// Under `text-transform: capitalize`, each look without it: for the rest
+    /// of a word that starts in the piece or on the line before. Empty under
+    /// any other.
+    mid_word: Vec<Look>,
+}
+
+impl<'a> Styled<'a> {
+    /// `spans` in order; one that overlaps the last, or is not on the text's
+    /// char boundaries, is passed over.
+    fn new(
+        text: &'a str,
+        spans: &[MarkupSpan],
+        style: &TextStyle,
+        fonts: &mut FontDatabase,
+    ) -> Self {
+        let own = Look::new(style.clone(), fonts);
+        let mut looks = Vec::new();
+        let mut at = 0;
+        for span in spans {
+            let std::ops::Range { start, end } = span.range;
+            if start < at || end <= start || text.get(start..end).is_none() {
+                continue;
+            }
+            if start > at {
+                looks.push((start, own.clone()));
+            }
+            looks.push((end, Look::marked(span, style, fonts)));
+            at = end;
+        }
+        if at < text.len() || looks.is_empty() {
+            looks.push((text.len(), own));
+        }
+        let mid_word = match style.transform {
+            Keyword::Capitalize => looks.iter().map(|(_, look)| look.uncapitalized()).collect(),
+            _ => Vec::new(),
+        };
+        Styled {
+            text,
+            looks,
+            mid_word,
+        }
+    }
+
+    /// The look of the character at `byte`; past the end, of the last one.
+    fn look(&self, byte: usize) -> &Look {
+        let index = self.looks.partition_point(|(end, _)| *end <= byte);
+        &self.looks[index.min(self.looks.len() - 1)].1
+    }
+
+    /// `range` cut where the look changes. Never empty: an empty range is one
+    /// piece of no text, whose look still says how tall a line it makes.
+    fn pieces(&self, range: std::ops::Range<usize>) -> Vec<(&'a str, &Look)> {
+        let first = self.looks.partition_point(|(end, _)| *end <= range.start);
+        let first = first.min(self.looks.len() - 1);
+        let mut out = Vec::new();
+        let mut at = range.start;
+        for (index, (end, look)) in self.looks.iter().enumerate().skip(first) {
+            let end = (*end).min(range.end);
+            if end > at
+                && let Some(plain) = self.mid_word.get(index)
+                && ends_in_a_word(&self.text[..at])
+            {
+                let rest = &self.text[at..end];
+                let word = rest.find(|ch| !continues_word(ch)).unwrap_or(rest.len());
+                if word > 0 {
+                    out.push((&rest[..word], plain));
+                    at += word;
+                }
+            }
+            if end > at {
+                out.push((&self.text[at..end], look));
+                at = end;
+            }
+            if at >= range.end {
+                break;
+            }
+        }
+        if out.is_empty() {
+            out.push(("", self.look(range.start)));
+        }
+        out
+    }
+
+    /// The width of `range` on one line.
+    fn width(&self, range: std::ops::Range<usize>, fonts: &mut FontDatabase) -> f32 {
+        self.pieces(range)
+            .into_iter()
+            .map(|(piece, look)| look.width(piece, fonts))
+            .sum()
+    }
+}
+
+impl Look {
+    /// `style` and nothing else.
+    fn new(style: TextStyle, fonts: &mut FontDatabase) -> Self {
+        let face = fonts.match_face(&style.query());
+        // The same file is the same glyphs: the index of a variable font's
+        // instance is not something the renderer can act on (`load_typeface`).
+        let mut same_as = |other: TextStyle| {
+            let other = fonts.match_face(&other.query());
+            face.as_ref().map(|face| &face.path) == other.as_ref().map(|face| &face.path)
+        };
+        let embolden = style.weight >= 600.0
+            && same_as(TextStyle {
+                weight: 400.0,
+                ..style.clone()
+            });
+        let slant = css_style_to_fc_slant(style.style) != 0
+            && same_as(TextStyle {
+                style: FontStyle::Normal,
+                ..style.clone()
+            });
+        Look {
+            style,
+            face,
+            color: None,
+            underline: false,
+            embolden,
+            slant,
+        }
+    }
+
+    /// The paragraph's `style` with `span` applied.
+    fn marked(span: &MarkupSpan, style: &TextStyle, fonts: &mut FontDatabase) -> Self {
+        let mut style = style.clone();
+        if let Some(weight) = span.weight {
+            // To the hundred, the steps fonts come in: each weight and slope
+            // is a font match (a tenth of a millisecond) and an entry of a
+            // small cache, and the markup, which may be anyone's, picks them.
+            style.weight = (weight / 100.0).round().clamp(1.0, 10.0) * 100.0;
+        }
+        if span.italic {
+            style.style = FontStyle::Italic;
+        }
+        if let Some(size) = span.size_px {
+            style.size_px = size.min(style.size_px);
+        }
+        Look {
+            color: span.color,
+            underline: span.underline,
+            ..Look::new(style, fonts)
+        }
+    }
+
+    /// This look with the letters as they are.
+    fn uncapitalized(&self) -> Self {
+        let mut look = self.clone();
+        look.style.transform = Keyword::None;
+        look
+    }
+
+    /// Shape `text`, or an empty run if no face loaded.
+    fn shape(&self, text: &str, fonts: &mut FontDatabase) -> Rc<ShapedText> {
+        match self.face.as_ref() {
+            Some(face) => fonts.shape(&self.style.shape_key(text, face)),
+            None => Rc::new(ShapedText {
+                blob: None,
+                metrics: TextMetrics {
+                    width: 0.0,
+                    ascent: self.style.size_px * 0.8,
+                    descent: self.style.size_px * 0.2,
+                    line_height: self.style.size_px * 1.2,
+                },
+                face: FontFace {
+                    path: PathBuf::new(),
+                    index: 0,
+                    family: String::new(),
+                },
+                size_px: self.style.size_px,
+            }),
+        }
+    }
+
+    fn width(&self, text: &str, fonts: &mut FontDatabase) -> f32 {
+        self.shape(text, fonts).metrics.width.max(0.0)
+    }
+}
+
+/// What a line shows of its range: all of it, or its two ends with an ellipsis
+/// between them (either may be empty).
+struct Shown {
+    head: std::ops::Range<usize>,
+    /// `None` when nothing was cut.
+    tail: Option<std::ops::Range<usize>>,
+}
+
+/// A stretch of a line in one look.
+struct ShapedRun {
+    shaped: Rc<ShapedText>,
+    /// Its left edge, from the line's.
+    x: f32,
+    width: f32,
+    color: Option<Rgba>,
+    underline: bool,
+    embolden: bool,
+    slant: bool,
+}
+
 /// One laid-out line of a [`TextLayout`].
 struct ShapedLine {
     /// Byte range of this line within the layout's own `text`.
     range: std::ops::Range<usize>,
-    /// The shaped run for `text[range]` (already ellipsized, if it was).
-    shaped: Rc<ShapedText>,
+    /// The shaped runs for `text[range]` (already ellipsized, if it was), left
+    /// to right.
+    runs: Vec<ShapedRun>,
     /// One entry per grapheme boundary in `range`, as
     /// `(byte offset in the layout's text, x advance from the line's left edge)`.
     /// The first entry is `(range.start, 0.0)` and the last
@@ -1098,6 +1322,11 @@ struct ShapedLine {
     width: f32,
 }
 
+/// How far a face without an italic of its own leans, and how much heavier one
+/// without a bold is drawn, in ems.
+const SLANT: f32 = 0.2;
+const EMBOLDEN: f32 = 1.0 / 24.0;
+
 /// A wrapped, ellipsized, cursor-aware paragraph over [`FontDatabase::shape`].
 ///
 /// M2's [`ShapedText`] is one run of one line. `TextLayout` is the multi-line,
@@ -1111,8 +1340,6 @@ pub struct TextLayout {
     lines: Vec<ShapedLine>,
     width: f32,
     height: f32,
-    /// The face every line was shaped with; `None` when no face loaded.
-    face: Option<FontFace>,
     /// The string each line actually shaped — the source text for a line that
     /// was not ellipsized, and the shortened form for one that was. Diagnostics
     /// and tests only; painting goes through the shaped blob.
@@ -1125,13 +1352,35 @@ thread_local! {
     pub(crate) static LAYOUTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How a [`TextLayout`] fits the room it has.
+#[derive(Clone, Copy, Debug)]
+pub struct Fit {
+    /// The available inline size; `None`, or one that is not finite and
+    /// positive, means unbounded.
+    pub width: Option<f32>,
+    pub wrap: WrapMode,
+    pub ellipsize: Ellipsize,
+    /// The most lines (`GtkLabel:lines`): when the text breaks into more, the
+    /// last allowed line takes the rest of its paragraph and is ellipsized, at
+    /// its end whatever `ellipsize` says, as that is where the text goes on.
+    /// `None` or `Some(0)`: no limit.
+    pub max_lines: Option<usize>,
+}
+
+/// How one line of a [`TextLayout`] ends: its ellipsize mode, and whether
+/// the ellipsis shows even though the line fits (a line limit dropped the
+/// text after it).
+#[derive(Clone, Copy)]
+struct LineEnd {
+    ellipsize: Ellipsize,
+    force: bool,
+}
+
 impl TextLayout {
-    /// Lay `text` out.
+    /// Lay `text` out, all of it in `style`, in at most `width`.
     ///
-    /// `width` is the available inline size; `None` means unbounded, which is
-    /// also what a non-finite or negative width is treated as. A face that will
-    /// not load yields empty runs rather than a panic — a missing font must not
-    /// take the widget tree down.
+    /// A face that will not load yields empty runs rather than a panic — a
+    /// missing font must not take the widget tree down.
     pub fn build(
         text: &str,
         style: &TextStyle,
@@ -1140,16 +1389,36 @@ impl TextLayout {
         wrap: WrapMode,
         ellipsize: Ellipsize,
     ) -> Self {
+        let fit = Fit {
+            width,
+            wrap,
+            ellipsize,
+            max_lines: None,
+        };
+        Self::build_marked(text, &[], style, fonts, fit)
+    }
+
+    /// [`TextLayout::build`], with `spans` of it styled as [`parse_markup`]
+    /// found them, and with a line limit.
+    pub fn build_marked(
+        text: &str,
+        spans: &[MarkupSpan],
+        style: &TextStyle,
+        fonts: &mut FontDatabase,
+        fit: Fit,
+    ) -> Self {
         #[cfg(test)]
         LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
-        let limit = width.filter(|w| w.is_finite() && *w > 0.0);
-        let face = fonts.match_face(&style.query());
+        let Fit {
+            wrap, ellipsize, ..
+        } = fit;
+        let limit = fit.width.filter(|w| w.is_finite() && *w > 0.0);
+        let styled = Styled::new(text, spans, style, fonts);
         let mut layout = TextLayout {
             text: text.to_owned(),
             lines: Vec::new(),
             width: 0.0,
             height: 0.0,
-            face: face.clone(),
             line_display: Vec::new(),
         };
 
@@ -1166,13 +1435,39 @@ impl TextLayout {
 
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         for para in pieces {
-            layout.break_paragraph(para, style, fonts, limit, wrap, &mut ranges);
+            Self::break_paragraph(&styled, para, fonts, limit, wrap, &mut ranges);
         }
 
+        let mut last_ellipsize = ellipsize;
+        // Whether a line limit dropped text: the last line then ends in an
+        // ellipsis even when it fits (the dropped text may be whole later
+        // paragraphs, which no amount of width would have shown). Dropped
+        // blank lines (a trailing newline, empty paragraphs) are no text: a
+        // line that shows everything there is to read is not marked.
+        let mut truncated = false;
+        if let Some(max) = fit.max_lines.filter(|&m| m > 0)
+            && ranges.len() > max
+        {
+            let start = ranges[max - 1].start;
+            let para_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            truncated = !text[para_end..].trim().is_empty();
+            ranges.truncate(max - 1);
+            ranges.push(start..para_end);
+            // The dropped text comes after this line, so its ellipsis goes
+            // at its end whatever the label's own mode: eliding its start or
+            // middle would hide shown text and mark nothing that was cut.
+            last_ellipsize = Ellipsize::End;
+        }
+
+        let count = ranges.len();
         let mut top = 0.0f32;
-        for range in ranges {
-            let (display, line) =
-                layout.shape_line_with_display(range, style, fonts, limit, ellipsize, top);
+        for (index, range) in ranges.into_iter().enumerate() {
+            let last = index + 1 == count;
+            let end = LineEnd {
+                ellipsize: if last { last_ellipsize } else { ellipsize },
+                force: last && truncated,
+            };
+            let (display, line) = Self::shape_line(&styled, range, fonts, limit, end, top);
             top += line.height;
             layout.width = layout.width.max(line.width);
             layout.line_display.push(display);
@@ -1184,56 +1479,82 @@ impl TextLayout {
 
     /// Shape one already-broken line and precompute its caret table, also
     /// returning the display string it was actually shaped from.
-    fn shape_line_with_display(
-        &self,
+    fn shape_line(
+        styled: &Styled<'_>,
         range: std::ops::Range<usize>,
-        style: &TextStyle,
         fonts: &mut FontDatabase,
         limit: Option<f32>,
-        ellipsize: Ellipsize,
+        end: LineEnd,
         top: f32,
     ) -> (String, ShapedLine) {
-        let source = &self.text[range.clone()];
-        let (display, carets) =
-            Self::ellipsize_line(source, range.start, style, fonts, limit, ellipsize);
-        let shaped = self.shape_str(&display, style, fonts);
-        let line_height = style.line_height_px(&shaped.metrics);
-        let leading =
-            ((line_height - shaped.metrics.ascent.max(0.0) - shaped.metrics.descent.max(0.0))
-                / 2.0)
-                .max(0.0);
-        let line = ShapedLine {
+        let shown = Self::ellipsize_line(styled, range.clone(), fonts, limit, end);
+        let pieces = Self::pieces_shown(styled, &shown);
+        let carets = Self::caret_table(&shown, &pieces, range.start, fonts);
+        let mut line = ShapedLine {
             range,
-            width: shaped.metrics.width.max(0.0),
-            baseline: leading + shaped.metrics.ascent.max(0.0),
-            height: line_height.max(0.0),
-            top,
+            runs: Vec::with_capacity(pieces.len()),
             carets,
-            shaped,
+            top,
+            height: 0.0,
+            baseline: 0.0,
+            width: 0.0,
         };
+        for (piece, look) in &pieces {
+            let shaped = look.shape(piece, fonts);
+            let ascent = shaped.metrics.ascent.max(0.0);
+            let descent = shaped.metrics.descent.max(0.0);
+            let height = look.style.line_height_px(&shaped.metrics).max(0.0);
+            let baseline = ((height - ascent - descent) / 2.0).max(0.0) + ascent;
+            // The runs share a baseline, and the line has room for the most
+            // any of them takes above and below it.
+            if line.runs.is_empty() {
+                (line.height, line.baseline) = (height, baseline);
+            } else {
+                let below = (line.height - line.baseline).max(height - baseline);
+                line.baseline = line.baseline.max(baseline);
+                line.height = line.baseline + below;
+            }
+            let width = shaped.metrics.width.max(0.0);
+            line.runs.push(ShapedRun {
+                shaped,
+                x: line.width,
+                width,
+                color: look.color,
+                underline: look.underline,
+                embolden: look.embolden,
+                slant: look.slant,
+            });
+            line.width += width;
+        }
+        let display = pieces.into_iter().map(|(piece, _)| piece).collect();
         (display, line)
     }
 
-    /// Shape one string with this layout's face, or an empty run if none loaded.
-    fn shape_str(&self, s: &str, style: &TextStyle, fonts: &mut FontDatabase) -> Rc<ShapedText> {
-        match self.face.as_ref() {
-            Some(face) => fonts.shape(&style.shape_key(s, face)),
-            None => Rc::new(ShapedText {
-                blob: None,
-                metrics: TextMetrics {
-                    width: 0.0,
-                    ascent: style.size_px * 0.8,
-                    descent: style.size_px * 0.2,
-                    line_height: style.size_px * 1.2,
-                },
-                face: FontFace {
-                    path: PathBuf::new(),
-                    index: 0,
-                    family: String::new(),
-                },
-                size_px: style.size_px,
-            }),
+    /// The text of a line as it is shown, the ellipsis included, cut where the
+    /// look changes. The ellipsis looks like what it follows, or at the start
+    /// of a line like what it stands for.
+    fn pieces_shown<'s>(styled: &'s Styled<'_>, shown: &Shown) -> Vec<(String, &'s Look)> {
+        let owned = |range: &std::ops::Range<usize>| {
+            styled
+                .pieces(range.clone())
+                .into_iter()
+                .map(|(piece, look)| (piece.to_owned(), look))
+        };
+        let mut pieces: Vec<(String, &Look)> = owned(&shown.head).collect();
+        let Some(tail) = &shown.tail else {
+            return pieces;
+        };
+        if let Some((last, _)) = pieces.last_mut() {
+            last.push_str(Self::ELLIPSIS);
         }
+        for (piece, look) in owned(tail) {
+            match pieces.last_mut() {
+                Some((last, same)) if std::ptr::eq(*same, look) => last.push_str(&piece),
+                _ if piece.is_empty() => {}
+                _ => pieces.push((piece, look)),
+            }
+        }
+        pieces
     }
 
     /// Total inked width and total height, in px.
@@ -1268,23 +1589,44 @@ impl TextLayout {
             if origin.0.is_finite() { origin.0 } else { 0.0 },
             if origin.1.is_finite() { origin.1 } else { 0.0 },
         );
-        let paint = crate::paint::fill_paint(color);
         for line in &self.lines {
-            if let Some(blob) = line.shaped.blob.as_ref() {
-                canvas.draw_text_blob(blob, ox, oy + line.top + line.baseline, &paint);
+            let baseline = oy + line.top + line.baseline;
+            for run in &line.runs {
+                let paint = crate::paint::fill_paint(run.color.unwrap_or(color));
+                let (x, size) = (ox + run.x, run.shaped.size_px);
+                if let Some(blob) = run.shaped.blob.as_ref() {
+                    if run.slant {
+                        canvas.save();
+                        // Lean around the baseline, which stays where it is.
+                        canvas.translate(0.0, baseline);
+                        canvas.skew(-SLANT, 0.0);
+                        canvas.translate(0.0, -baseline);
+                    }
+                    canvas.draw_text_blob(blob, x, baseline, &paint);
+                    if run.embolden {
+                        canvas.draw_text_blob(blob, x + size * EMBOLDEN, baseline, &paint);
+                    }
+                    if run.slant {
+                        canvas.restore();
+                    }
+                }
+                if run.underline && run.width > 0.0 {
+                    let thick = (size / 14.0).round().max(1.0);
+                    let y = (baseline + size * 0.1).round();
+                    canvas.draw_rect(&Rect::new(x, y, run.width, thick).to_skia(), &paint);
+                }
             }
         }
     }
 
-    /// Which line `byte` sits on. Clamped to the last line.
+    /// Which line a caret at `byte` sits on. The end of a line, and a space or
+    /// newline a break swallowed, belong to that line; where a break swallowed
+    /// nothing, the byte is the next line's start. Clamped to the last line.
     #[must_use]
     pub fn line_of(&self, byte: usize) -> usize {
-        for (index, line) in self.lines.iter().enumerate() {
-            if byte < line.range.end {
-                return index;
-            }
-        }
-        self.lines.len().saturating_sub(1)
+        self.lines
+            .partition_point(|line| line.range.start <= byte)
+            .saturating_sub(1)
     }
 
     /// The caret rectangle for `byte`: a zero-width, line-box-tall sliver at
@@ -1391,9 +1733,8 @@ impl TextLayout {
     /// from the line's inked range, as Pango does, so a wrapped line's width is
     /// measured without it.
     fn break_paragraph(
-        &self,
+        styled: &Styled<'_>,
         para: std::ops::Range<usize>,
-        style: &TextStyle,
         fonts: &mut FontDatabase,
         limit: Option<f32>,
         wrap: WrapMode,
@@ -1403,7 +1744,12 @@ impl TextLayout {
             out.push(para);
             return;
         };
-        let source = &self.text[para.clone()];
+        let source = &styled.text[para.clone()];
+        // The width of a part of `source` on a line of its own.
+        let width_of = |fonts: &mut FontDatabase, start: usize, end: usize| {
+            let end = start + source[start..end].trim_end().len();
+            styled.width(para.start + start..para.start + end, fonts)
+        };
         if source.is_empty() {
             out.push(para);
             return;
@@ -1425,41 +1771,36 @@ impl TextLayout {
             if candidate <= start {
                 continue;
             }
-            let piece = source[start..candidate].trim_end();
-            let width = self.shape_str(piece, style, fonts).metrics.width.max(0.0);
-            if width <= limit {
+            if width_of(fonts, start, candidate) <= limit {
                 last_fit = Some(candidate);
                 continue;
             }
-            match last_fit.take() {
-                // A break that fits: take it and retry this candidate.
-                Some(fit) => {
-                    out.push(para.start + start..para.start + source[..fit].trim_end().len());
-                    start = fit;
-                    // Re-measure this candidate against the new line.
-                    let piece = source[start..candidate].trim_end();
-                    let width = self.shape_str(piece, style, fonts).metrics.width.max(0.0);
-                    if width <= limit {
-                        last_fit = Some(candidate);
-                    } else if wrap == WrapMode::WordChar {
-                        start = self.break_overlong(
-                            source, start, candidate, para.start, style, fonts, limit, out,
-                        );
-                    } else {
-                        out.push(para.start + start..para.start + candidate);
-                        start = candidate;
-                    }
+            // A break that fits: take it, and measure this candidate against the
+            // new line.
+            if let Some(fit) = last_fit.take() {
+                out.push(para.start + start..para.start + source[..fit].trim_end().len());
+                start = fit;
+                if width_of(fonts, start, candidate) <= limit {
+                    last_fit = Some(candidate);
+                    continue;
                 }
-                // No break fits: the run from `start` is wider than a whole line.
-                None if wrap == WrapMode::WordChar => {
-                    start = self.break_overlong(
-                        source, start, candidate, para.start, style, fonts, limit, out,
-                    );
-                }
-                None => {
-                    out.push(para.start + start..para.start + candidate);
-                    start = candidate;
-                }
+            }
+            // No break fits: the run from `start` is wider than a whole line.
+            if wrap != WrapMode::WordChar {
+                out.push(para.start + start..para.start + candidate);
+                start = candidate;
+                continue;
+            }
+            let end = start + source[start..candidate].trim_end().len();
+            let word = para.start + start..para.start + end;
+            let rest = Self::break_overlong(styled, word, fonts, limit, out) - para.start;
+            // What is left of it is on a line that has room for more, and that
+            // can break here.
+            if rest < end {
+                start = rest;
+                last_fit = Some(candidate);
+            } else {
+                start = candidate;
             }
         }
         if start < source.len() || out.is_empty() {
@@ -1467,31 +1808,21 @@ impl TextLayout {
         }
     }
 
-    /// Emit cluster-broken lines for `source[start..end]`, which does not fit
-    /// `limit` at any word boundary. Returns the new `start`.
-    #[allow(clippy::too_many_arguments)]
+    /// Emit cluster-broken lines for `piece`, which does not fit `limit` at
+    /// any word boundary. Returns where the last line, not yet emitted,
+    /// starts.
     fn break_overlong(
-        &self,
-        source: &str,
-        start: usize,
-        end: usize,
-        base: usize,
-        style: &TextStyle,
+        styled: &Styled<'_>,
+        piece: std::ops::Range<usize>,
         fonts: &mut FontDatabase,
         limit: f32,
         out: &mut Vec<std::ops::Range<usize>>,
     ) -> usize {
-        let mut cursor = start;
-        let clusters = Self::cluster_breaks(&source[start..end]);
+        let mut cursor = piece.start;
         let mut last_fit = cursor;
-        for offset in clusters {
-            let candidate = start + offset;
-            let width = self
-                .shape_str(&source[cursor..candidate], style, fonts)
-                .metrics
-                .width
-                .max(0.0);
-            if width <= limit {
+        for offset in Self::cluster_breaks(&styled.text[piece.clone()]) {
+            let candidate = piece.start + offset;
+            if styled.width(cursor..candidate, fonts) <= limit {
                 last_fit = candidate;
                 continue;
             }
@@ -1501,7 +1832,7 @@ impl TextLayout {
             } else {
                 candidate
             };
-            out.push(base + cursor..base + take);
+            out.push(cursor..take);
             cursor = take;
             last_fit = cursor;
         }
@@ -1526,165 +1857,137 @@ impl TextLayout {
     /// The character Pango and GTK use for every ellipsis.
     const ELLIPSIS: &'static str = "\u{2026}";
 
-    /// Shorten `source` to `limit` at the end named by `ellipsize`.
-    ///
-    /// Returns the string that is actually shaped plus the caret table, whose
-    /// byte offsets always point back into the *source* text: a caret query on
-    /// an ellipsized label must land on a real byte offset, never inside the
-    /// ellipsis. Clusters swallowed by the ellipsis collapse onto the offset of
-    /// the first cluster the ellipsis replaced.
+    /// Shorten `range` to `limit` at the end named by `end.ellipsize`.
     fn ellipsize_line(
-        source: &str,
-        base: usize,
-        style: &TextStyle,
+        styled: &Styled<'_>,
+        range: std::ops::Range<usize>,
         fonts: &mut FontDatabase,
         limit: Option<f32>,
-        ellipsize: Ellipsize,
-    ) -> (String, Vec<(usize, f32)>) {
-        let plain = |fonts: &mut FontDatabase| {
-            (
-                source.to_owned(),
-                Self::caret_table(source, base, source, style, fonts),
-            )
+        end: LineEnd,
+    ) -> Shown {
+        let whole = Shown {
+            head: range.clone(),
+            tail: None,
         };
-        let Some(limit) = limit.filter(|_| ellipsize != Ellipsize::None) else {
-            return plain(fonts);
+        // `force`: the text goes on past this line (a line limit dropped
+        // some), so the ellipsis shows even when the line fits, and even
+        // with no width limit at all.
+        let limit = limit.or(end.force.then_some(f32::INFINITY));
+        let Some(limit) = limit.filter(|_| end.ellipsize != Ellipsize::None) else {
+            return whole;
         };
-        let face = fonts.match_face(&style.query());
-        let Some(face) = face else {
-            return plain(fonts);
-        };
-        let measure = |fonts: &mut FontDatabase, s: &str| {
-            fonts
-                .shape(&style.shape_key(s, &face))
-                .metrics
-                .width
-                .max(0.0)
-        };
-        if measure(fonts, source) <= limit {
-            return plain(fonts);
+        if !end.force {
+            if styled.width(range.clone(), fonts) <= limit {
+                return whole;
+            }
+            // Wrapping leaves the white space at the end of a paragraph out of
+            // its width too.
+            let seen = range.start..range.start + styled.text[range.clone()].trim_end().len();
+            if styled.width(seen.clone(), fonts) <= limit {
+                return Shown {
+                    head: seen,
+                    tail: None,
+                };
+            }
         }
 
-        let clusters = Self::cluster_breaks(source);
-        let ellipsis_w = measure(fonts, Self::ELLIPSIS);
-        if ellipsis_w > limit {
-            // Even the ellipsis does not fit; show it anyway rather than
-            // nothing, which is what GTK renders.
-            let display = Self::ELLIPSIS.to_owned();
-            return (
-                display,
-                vec![(base, 0.0), (base + source.len(), ellipsis_w)],
-            );
-        }
-        let budget = limit - ellipsis_w;
+        let (first, last) = (range.start, range.end);
+        let clusters: Vec<usize> = Self::cluster_breaks(&styled.text[range])
+            .into_iter()
+            .map(|offset| first + offset)
+            .collect();
+        // Room for the widest ellipsis any look on the line makes: which one
+        // it takes depends on where the cut falls.
+        let ellipsis = styled
+            .pieces(first..last)
+            .into_iter()
+            .map(|(_, look)| look.width(Self::ELLIPSIS, fonts))
+            .fold(0.0, f32::max);
+        // Even the ellipsis may not fit; it shows alone rather than nothing,
+        // which is what GTK renders.
+        let budget = limit - ellipsis;
+        let mut width = |range: std::ops::Range<usize>| styled.width(range, fonts);
 
-        // Each arm knows exactly where it inserted the ellipsis; searching the
-        // display string for it would find a literal '…' the source already
-        // carried and skew every remapped offset past that point.
-        let (display, ellipsis_at) = match ellipsize {
+        let (mut head, mut tail) = (first, last);
+        match end.ellipsize {
             Ellipsize::None => unreachable!("guarded above"),
             Ellipsize::End => {
-                let mut keep = 0usize;
                 for &offset in &clusters {
-                    if measure(fonts, &source[..offset]) <= budget {
-                        keep = offset;
-                    } else {
+                    if width(first..offset) > budget {
                         break;
                     }
+                    head = offset;
                 }
-                (format!("{}{}", &source[..keep], Self::ELLIPSIS), keep)
             }
             Ellipsize::Start => {
-                let mut keep = source.len();
                 for &offset in clusters.iter().rev() {
-                    if measure(fonts, &source[offset..]) <= budget {
-                        keep = offset;
-                    } else {
+                    if width(offset..last) > budget {
                         break;
                     }
+                    tail = offset;
                 }
-                (format!("{}{}", Self::ELLIPSIS, &source[keep..]), 0)
             }
-            Ellipsize::Middle => {
-                let (mut head, mut tail) = (0usize, source.len());
-                loop {
-                    let next_head = clusters.iter().copied().find(|&o| o > head);
-                    let next_tail = clusters.iter().rev().copied().find(|&o| o < tail);
-                    let grown = match (next_head, next_tail) {
-                        (Some(h), Some(t)) if h <= t => (h, t),
-                        _ => break,
-                    };
-                    let candidate = format!("{}{}", &source[..grown.0], &source[grown.1..]);
-                    if measure(fonts, &candidate) > budget {
-                        break;
-                    }
-                    head = grown.0;
-                    tail = grown.1;
-                    // Shrink the tail on the next pass, not the head, so both
-                    // ends grow evenly.
-                    if let Some(t) = clusters.iter().rev().copied().find(|&o| o < tail) {
-                        let candidate = format!("{}{}", &source[..head], &source[t..]);
-                        if measure(fonts, &candidate) <= budget {
-                            tail = t;
-                        }
-                    }
-                }
-                (
-                    format!("{}{}{}", &source[..head], Self::ELLIPSIS, &source[tail..]),
-                    head,
-                )
-            }
-        };
-
-        // Rebuild the caret table over the *display* string, then remap every
-        // offset that fell inside the ellipsis onto the source byte the
-        // ellipsis stands for.
-        let mut table = Self::caret_table(&display, 0, &display, style, fonts);
-        for entry in &mut table {
-            let byte = entry.0;
-            entry.0 = base
-                + if byte <= ellipsis_at {
-                    match ellipsize {
-                        Ellipsize::Start => 0,
-                        _ => byte,
-                    }
-                } else if byte >= ellipsis_at + Self::ELLIPSIS.len() {
-                    let after = byte - (ellipsis_at + Self::ELLIPSIS.len());
-                    source.len() - (display.len() - ellipsis_at - Self::ELLIPSIS.len()) + after
-                } else {
-                    ellipsis_at
+            Ellipsize::Middle => loop {
+                let next_head = clusters.iter().copied().find(|&o| o > head);
+                let next_tail = clusters.iter().rev().copied().find(|&o| o < tail);
+                let (Some(h), Some(t)) = (next_head, next_tail) else {
+                    break;
                 };
+                if h > t || width(first..h) + width(t..last) > budget {
+                    break;
+                }
+                (head, tail) = (h, t);
+                // Grow the tail once more before the next head, so both ends
+                // grow evenly.
+                if let Some(t) = clusters.iter().rev().copied().find(|&o| o < tail)
+                    && t >= head
+                    && width(first..head) + width(t..last) <= budget
+                {
+                    tail = t;
+                }
+            },
         }
-        (display, table)
+        Shown {
+            head: first..head,
+            tail: Some(tail..last),
+        }
     }
 
-    /// One `(byte, x)` pair per grapheme boundary of `display`, with byte
-    /// offsets taken from `source` (they differ once an ellipsis is inserted).
+    /// One `(byte, x)` pair per grapheme boundary of a line as `shown`, in the
+    /// `pieces` it is drawn in.
+    ///
+    /// The bytes always point back into the *source* text, the line starting
+    /// at `base`: a caret query on an ellipsized label must land on a real
+    /// byte offset, never inside the ellipsis. Clusters swallowed by the
+    /// ellipsis collapse onto where it was put.
     ///
     /// Prefix widths come from re-shaping each prefix; `FontDatabase::shape`
     /// memoizes, so a caret table costs one cache miss per cluster once.
     fn caret_table(
-        source: &str,
+        shown: &Shown,
+        pieces: &[(String, &Look)],
         base: usize,
-        display: &str,
-        style: &TextStyle,
         fonts: &mut FontDatabase,
     ) -> Vec<(usize, f32)> {
         use unicode_segmentation::UnicodeSegmentation;
-        let face = fonts.match_face(&style.query());
+        let head = shown.head.len();
+        let source = |byte: usize| match &shown.tail {
+            Some(tail) if byte >= head + Self::ELLIPSIS.len() => {
+                tail.start + (byte - head - Self::ELLIPSIS.len())
+            }
+            _ => shown.head.start + byte.min(head),
+        };
         let mut out = vec![(base, 0.0f32)];
-        let mut byte = 0usize;
-        for cluster in display.graphemes(true) {
-            byte += cluster.len();
-            let width = match face.as_ref() {
-                Some(face) => fonts
-                    .shape(&style.shape_key(&display[..byte], face))
-                    .metrics
-                    .width
-                    .max(0.0),
-                None => 0.0,
-            };
-            out.push((base + byte.min(source.len()), width));
+        // Where the piece starts, in the text shown and on the line.
+        let (mut start, mut x) = (0usize, 0.0f32);
+        for (piece, look) in pieces {
+            let mut end = 0;
+            for cluster in piece.graphemes(true) {
+                end += cluster.len();
+                out.push((source(start + end), x + look.width(&piece[..end], fonts)));
+            }
+            start += piece.len();
+            x += look.width(piece, fonts);
         }
         out
     }
@@ -1767,236 +2070,348 @@ impl TextLayout {
     }
 }
 
-/// One attributed run produced by [`parse_markup`], indexed into the plain text.
-#[derive(Debug, Clone, PartialEq)]
+/// One attributed run of a text, as [`MarkupRuns`] collects them.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MarkupSpan {
-    /// Byte range in the returned plain string.
+    /// Byte range in the plain text.
     pub range: std::ops::Range<usize>,
-    /// `<b>` was open over this run.
-    pub bold: bool,
+    /// `<b>` (700) or `<span weight="…">`, whichever is the inner one,
+    /// 1..=1000.
+    pub weight: Option<f32>,
     /// `<i>` was open over this run.
     pub italic: bool,
+    /// `<u>` or `<a>` was open over this run.
+    pub underline: bool,
     /// `<span foreground="…">`.
     pub color: Option<Rgba>,
-    /// `<span weight="…">`, 1..=1000.
-    pub weight: Option<f32>,
-    /// `<span size="…">`, in px.
+    /// `<span size="…">`, in px. Drawn no larger than the paragraph's own
+    /// size: markup comes from elsewhere, and a line's height is the layout's
+    /// to say (a card's bounds how many fit on screen).
     pub size_px: Option<f32>,
+    /// Where the `<a>` over this run leads, as its `href` reads with the
+    /// entities decoded; empty if it does not say.
+    pub link: Option<Rc<str>>,
 }
 
-/// How deep `parse_markup` will nest before it stops opening spans.
-///
-/// Hostile markup is a string a theme or an app model can supply; an
-/// unbounded stack here is a stack overflow waiting for `"<b>".repeat(n)`.
+impl MarkupSpan {
+    /// Put `inner`'s look on top of this one's.
+    fn add(&mut self, inner: &MarkupSpan) {
+        self.weight = inner.weight.or(self.weight);
+        self.italic |= inner.italic;
+        self.underline |= inner.underline;
+        self.color = inner.color.or(self.color);
+        self.size_px = inner.size_px.or(self.size_px);
+        if inner.link.is_some() {
+            self.link.clone_from(&inner.link);
+        }
+    }
+
+    /// Whether `other` looks the same, wherever it is.
+    fn looks_like(&self, other: &MarkupSpan) -> bool {
+        let at = |span: &MarkupSpan| MarkupSpan {
+            range: 0..0,
+            ..span.clone()
+        };
+        at(self) == at(other)
+    }
+}
+
+/// The tags that change how text looks.
+const STYLE_TAGS: [&str; 5] = ["b", "i", "u", "a", "span"];
+
+/// How deep [`MarkupRuns`] nests before it stops styling: markup is a string
+/// that an application's model or another process supplies.
 const MARKUP_MAX_DEPTH: usize = 64;
 
 static MARKUP_WARNED: Once = Once::new();
 
-/// Parse the `<b>`, `<i>` and `<span foreground|weight|size>` subset.
+/// The weight of `<b>`.
+const BOLD: f32 = 700.0;
+
+/// A text and its looks, built up tag by tag by whoever reads the markup
+/// ([`parse_markup`], or an application with rules of its own for what is
+/// one).
 ///
-/// Everything else — any other tag, any other attribute, a malformed entity, a
-/// stray angle bracket — is dropped and logged once. This never panics and
-/// never returns a span that is not on a char boundary of the returned string:
-/// markup reaches here from application models and stylesheets, which are
+/// A closing tag ends the innermost open one of its name and no other, so
+/// tags that overlap (`<b>x<i>y</b>z</i>`) each cover what they enclose. The
+/// spans are in order, do not overlap, and are never empty.
+#[derive(Debug, Default)]
+pub struct MarkupRuns {
+    text: String,
+    spans: Vec<MarkupSpan>,
+    /// The open tags, by their place in [`STYLE_TAGS`], and what each adds.
+    open: Vec<(usize, MarkupSpan)>,
+    /// How many tags of each name are open past [`MARKUP_MAX_DEPTH`]. While
+    /// any is, no more are taken, so these are always the innermost.
+    ignored: [usize; STYLE_TAGS.len()],
+    /// All of `open`, added up.
+    look: MarkupSpan,
+    /// Where the run with this look began.
+    start: usize,
+}
+
+impl MarkupRuns {
+    /// The text so far.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn push(&mut self, c: char) {
+        self.text.push(c);
+    }
+
+    /// Start the element `name`. `false` for one that does not change how
+    /// text looks (or is too deep): it does nothing.
+    pub fn open(&mut self, name: &str, attributes: &str) -> bool {
+        let Some(tag) = STYLE_TAGS.iter().position(|known| *known == name) else {
+            return false;
+        };
+        if self.open.len() == MARKUP_MAX_DEPTH || self.ignored.iter().any(|n| *n > 0) {
+            self.ignored[tag] += 1;
+            return false;
+        }
+        let mut adds = MarkupSpan::default();
+        match name {
+            "b" => adds.weight = Some(BOLD),
+            "i" => adds.italic = true,
+            "u" => adds.underline = true,
+            "a" => {
+                let href = markup_attributes(attributes)
+                    .find(|(name, _)| name.eq_ignore_ascii_case("href"))
+                    .map_or("", |(_, value)| value);
+                adds.underline = true;
+                adds.link = Some(Rc::from(decode_entities(href)));
+            }
+            _ => apply_span_attrs(attributes, &mut adds),
+        }
+        self.end_run();
+        self.look.add(&adds);
+        self.open.push((tag, adds));
+        true
+    }
+
+    /// End the innermost open element `name`. `false` if there is none.
+    pub fn close(&mut self, name: &str) -> bool {
+        let Some(tag) = STYLE_TAGS.iter().position(|known| *known == name) else {
+            return false;
+        };
+        if self.ignored[tag] > 0 {
+            self.ignored[tag] -= 1;
+            return true;
+        }
+        let Some(at) = self.open.iter().rposition(|(open, _)| *open == tag) else {
+            return false;
+        };
+        self.end_run();
+        self.open.remove(at);
+        self.look = MarkupSpan::default();
+        for (_, adds) in &self.open {
+            self.look.add(adds);
+        }
+        true
+    }
+
+    /// The text and its spans.
+    #[must_use]
+    pub fn finish(mut self) -> (String, Vec<MarkupSpan>) {
+        self.end_run();
+        (self.text, self.spans)
+    }
+
+    fn end_run(&mut self) {
+        let range = self.start..self.text.len();
+        self.start = range.end;
+        if range.is_empty() || self.look == MarkupSpan::default() {
+            return;
+        }
+        match self.spans.last_mut() {
+            Some(last) if last.range.end == range.start && last.looks_like(&self.look) => {
+                last.range.end = range.end;
+            }
+            _ => self.spans.push(MarkupSpan {
+                range,
+                ..self.look.clone()
+            }),
+        }
+    }
+}
+
+/// A tag as it is written, whatever its name: see [`read_tag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag<'a> {
+    /// As written: names are matched whatever their case.
+    pub name: &'a str,
+    /// All between the name and the `>`, for [`markup_attributes`].
+    pub attributes: &'a str,
+    /// `</b>`.
+    pub closing: bool,
+    /// `<b/>`: it ends where it starts, so nothing is inside it.
+    pub empty: bool,
+}
+
+/// The tag that `s` starts with, and its length. `None` if it starts with
+/// none, and then its `<` is a character like any other.
+///
+/// The one place that says what a tag is, for [`parse_markup`] as for
+/// whoever reads markup by rules of its own. It has a name right behind the
+/// `<` (or `</`), of letters and digits, and of `-`, `:` and `_` between them,
+/// and ends where [`tag_end`] says. So `x < 5 and y > 3` has none, nor has
+/// `<ann@example.org>` or `<https://example.org>`.
+#[must_use]
+pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
+    let inside = s.strip_prefix('<')?;
+    let closing = inside.starts_with('/');
+    let named = &inside[usize::from(closing)..];
+    if !named.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let end = tag_end(inside)?;
+    let tag = &inside[usize::from(closing)..end];
+    let bytes = tag.as_bytes();
+    let in_name = |at: usize| {
+        let alphanumeric = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
+        alphanumeric(at) || (matches!(bytes[at], b'-' | b':' | b'_') && alphanumeric(at + 1))
+    };
+    let name = (0..bytes.len()).take_while(|&at| in_name(at)).count();
+    let (name, attributes) = tag.split_at(name);
+    if !(attributes.is_empty() || attributes.starts_with(|c: char| c == '/' || c.is_whitespace())) {
+        return None;
+    }
+    // In `<a href=x/>` the slash is the value's, which has no quotes to end
+    // before it.
+    let empty = !closing
+        && attributes.strip_suffix('/').is_some_and(|before| {
+            before.is_empty()
+                || before.ends_with(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\''))
+        });
+    let tag = Tag {
+        name,
+        attributes,
+        closing,
+        empty,
+    };
+    Some((tag, end + 2))
+}
+
+/// Parse the `<b>`, `<i>`, `<u>`, `<a>` and `<span foreground|weight|size>`
+/// subset.
+///
+/// Any other tag ([`read_tag`]) and any other attribute is dropped and logged
+/// once; a comment (`<!-- … -->`) is dropped; what is no tag or no entity is
+/// text. This never panics and never returns a span that is not on a char
+/// boundary of the returned string:
+/// markup reaches here from application models and other processes, which are
 /// untrusted input (contract §9, cross-cutting rules).
+///
+/// The spans are [`MarkupRuns`]'.
 #[must_use]
 pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
-    #[derive(Clone, Copy, Default)]
-    struct Frame {
-        bold: bool,
-        italic: bool,
-        color: Option<Rgba>,
-        weight: Option<f32>,
-        size_px: Option<f32>,
-    }
-
-    let mut plain = String::with_capacity(text.len());
-    let mut spans: Vec<MarkupSpan> = Vec::new();
-    let mut stack: Vec<(Frame, usize)> = Vec::new();
-    let mut current = Frame::default();
-    let mut run_start = 0usize;
+    let mut runs = MarkupRuns::default();
     let mut warned = false;
-
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < text.len() {
-        if !text.is_char_boundary(i) {
-            i += 1;
+    let mut comments = true;
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if comments && let Some(inside) = rest.strip_prefix("<!--") {
+            if let Some(end) = inside.find("-->") {
+                rest = &inside[end + 3..];
+                continue;
+            }
+            // Nor does any after it end, so there is no need to look again.
+            comments = false;
+        }
+        if let Some((tag, len)) = read_tag(rest) {
+            let name = tag.name.to_ascii_lowercase();
+            warned |= !(tag.empty
+                || if tag.closing {
+                    runs.close(&name)
+                } else {
+                    runs.open(&name, tag.attributes)
+                });
+            rest = &rest[len..];
             continue;
         }
-        match bytes[i] {
-            b'<' => {
-                let Some(close) = text[i..].find('>').map(|o| i + o) else {
-                    // A lone '<' with no '>': copy it through as text.
-                    plain.push('<');
-                    i += 1;
-                    continue;
-                };
-                let tag = &text[i + 1..close];
-                // Flush the run that ends here.
-                if plain.len() > run_start
-                    && (current.bold
-                        || current.italic
-                        || current.color.is_some()
-                        || current.weight.is_some()
-                        || current.size_px.is_some())
-                {
-                    spans.push(MarkupSpan {
-                        range: run_start..plain.len(),
-                        bold: current.bold,
-                        italic: current.italic,
-                        color: current.color,
-                        weight: current.weight,
-                        size_px: current.size_px,
-                    });
-                }
-                run_start = plain.len();
-
-                let (closing, name_and_attrs) = match tag.strip_prefix('/') {
-                    Some(rest) => (true, rest),
-                    None => (false, tag),
-                };
-                // Split once and keep the remainder: recomputing the attribute
-                // slice as `name_and_attrs[name.len()..]` measures a length
-                // taken *after* leading whitespace was skipped against the raw
-                // string, which slices through a char boundary when that
-                // whitespace is multi-byte (U+3000, U+2028, …) and mis-parses
-                // the attributes even when it is ASCII.
-                let name_and_attrs = name_and_attrs.trim_start();
-                let (name, attrs) = match name_and_attrs.split_once(char::is_whitespace) {
-                    Some((name, rest)) => (name, rest.trim_start()),
-                    None => (name_and_attrs, ""),
-                };
-                let name = name.to_ascii_lowercase();
-
-                match (closing, name.as_str()) {
-                    (false, "b" | "i" | "span") => {
-                        if stack.len() < MARKUP_MAX_DEPTH {
-                            stack.push((current, plain.len()));
-                            let mut next = current;
-                            match name.as_str() {
-                                "b" => next.bold = true,
-                                "i" => next.italic = true,
-                                _ => apply_span_attrs(
-                                    attrs,
-                                    &mut next.color,
-                                    &mut next.weight,
-                                    &mut next.size_px,
-                                ),
-                            }
-                            current = next;
-                        } else {
-                            warned = true;
-                        }
-                    }
-                    (true, "b" | "i" | "span") => match stack.pop() {
-                        Some((frame, _)) => current = frame,
-                        None => warned = true,
-                    },
-                    _ => warned = true,
-                }
-                i = close + 1;
-            }
-            b'&' => {
-                let (decoded, consumed) = decode_entity(&text[i..]);
-                match decoded {
-                    Some(ch) => plain.push(ch),
-                    None => {
-                        warned = true;
-                        plain.push('&');
-                    }
-                }
-                i += consumed;
-            }
-            _ => {
-                let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
-                plain.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-
-    if plain.len() > run_start
-        && (current.bold
-            || current.italic
-            || current.color.is_some()
-            || current.weight.is_some()
-            || current.size_px.is_some())
-    {
-        spans.push(MarkupSpan {
-            range: run_start..plain.len(),
-            bold: current.bold,
-            italic: current.italic,
-            color: current.color,
-            weight: current.weight,
-            size_px: current.size_px,
-        });
+        let decoded = decode_entity(rest);
+        warned |= ch == '&' && decoded.is_none();
+        let (shown, len) = decoded.unwrap_or((ch, ch.len_utf8()));
+        runs.push(shown);
+        rest = &rest[len..];
     }
     if warned {
         MARKUP_WARNED.call_once(|| {
             tracing::warn!(
-                "markup outside the <b>/<i>/<span foreground|weight|size> subset was dropped"
+                "markup outside the <b>/<i>/<u>/<a>/<span foreground|weight|size> subset was dropped"
             );
         });
     }
-    (plain, spans)
+    runs.finish()
+}
+
+/// What an attribute's value, or any text, says once its entities are read.
+fn decode_entities(mut value: &str) -> String {
+    let mut decoded = String::with_capacity(value.len());
+    while let Some(first) = value.chars().next() {
+        let (shown, len) = decode_entity(value).unwrap_or((first, first.len_utf8()));
+        decoded.push(shown);
+        value = &value[len..];
+    }
+    decoded
+}
+
+/// The `name=value` pairs of a tag, up to one whose quote never ends. A
+/// value may have no quotes: it then ends at the next space. It is as
+/// written, entities and all.
+pub fn markup_attributes(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = attributes;
+    std::iter::from_fn(move || {
+        let (before, after) = rest.split_once('=')?;
+        // What has no value (`<img hidden alt="…">`) is not part of the name.
+        let name = before.split_whitespace().next_back().unwrap_or("");
+        let after = after.trim_start();
+        let (value, more) = match after.chars().next() {
+            Some(quote @ ('"' | '\'')) => after[1..].split_once(quote)?,
+            _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+        };
+        rest = more;
+        Some((name, value))
+    })
 }
 
 /// Read `foreground`, `weight` and `size` off a `<span …>` attribute list.
 /// An attribute that does not parse is dropped, never defaulted to nonsense.
-fn apply_span_attrs(
-    attrs: &str,
-    color: &mut Option<Rgba>,
-    weight: &mut Option<f32>,
-    size_px: &mut Option<f32>,
-) {
-    let mut rest = attrs;
-    while let Some(eq) = rest.find('=') {
-        let name = rest[..eq].trim().to_ascii_lowercase();
-        let after = &rest[eq + 1..];
-        let trimmed = after.trim_start();
-        let (value, consumed) = match trimmed.chars().next() {
-            Some(quote @ ('"' | '\'')) => match trimmed[1..].find(quote) {
-                Some(end) => (&trimmed[1..1 + end], 1 + end + 1),
-                None => return,
-            },
-            Some(_) => {
-                let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-                (&trimmed[..end], end)
-            }
-            None => return,
-        };
-        match name.as_str() {
+fn apply_span_attrs(attrs: &str, look: &mut MarkupSpan) {
+    for (name, value) in markup_attributes(attrs) {
+        let value = decode_entities(value);
+        let value = value.as_str();
+        match name.to_ascii_lowercase().as_str() {
             "foreground" | "color" => {
                 if let Some(rgba) = parse_markup_color(value) {
-                    *color = Some(rgba);
+                    look.color = Some(rgba);
                 }
             }
             "weight" => {
                 if let Ok(w) = value.parse::<f32>() {
                     if w.is_finite() && (1.0..=1000.0).contains(&w) {
-                        *weight = Some(w);
+                        look.weight = Some(w);
                     }
                 } else {
-                    *weight = match value.to_ascii_lowercase().as_str() {
-                        "bold" => Some(700.0),
+                    look.weight = match value.to_ascii_lowercase().as_str() {
+                        "bold" => Some(BOLD),
                         "normal" => Some(400.0),
-                        _ => *weight,
+                        _ => look.weight,
                     };
                 }
             }
             "size" => {
-                if let Ok(s) = value.parse::<f32>()
-                    && s.is_finite()
-                    && s > 0.0
+                if let Ok(size) = value.parse::<f32>()
+                    && size.is_finite()
+                    && size > 0.0
                 {
-                    *size_px = Some(s);
+                    look.size_px = Some(size);
                 }
             }
             _ => {}
         }
-        let offset = eq + 1 + (after.len() - trimmed.len()) + consumed;
-        rest = &rest[offset.min(rest.len())..];
     }
 }
 
@@ -2004,6 +2419,11 @@ fn apply_span_attrs(
 fn parse_markup_color(value: &str) -> Option<Rgba> {
     let value = value.trim();
     if let Some(hex) = value.strip_prefix('#') {
+        // Digits only: the slices below are by byte, and the number parser
+        // takes a sign.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let expand = |c: u8| -> f32 { f32::from(c) / 255.0 };
         let byte = |s: &str| u8::from_str_radix(s, 16).ok();
         return match hex.len() {
@@ -2052,36 +2472,34 @@ fn parse_markup_color(value: &str) -> Option<Rgba> {
     }
 }
 
-/// Decode one XML entity at the head of `s`, returning `(char, bytes consumed)`.
-/// A malformed entity consumes exactly one byte and decodes to `None`, so the
-/// caller copies the `&` through and continues.
-fn decode_entity(s: &str) -> (Option<char>, usize) {
-    let mut cap = s.len().min(12);
-    while !s.is_char_boundary(cap) {
-        cap -= 1;
-    }
-    let Some(semi) = s[..cap].find(';') else {
-        return (None, 1);
-    };
-    let body = &s[1..semi];
-    let decoded = match body {
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "amp" => Some('&'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => body.strip_prefix('#').and_then(|num| {
-            let code = match num.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => num.parse::<u32>().ok()?,
+/// The character that the XML entity `s` starts with stands for, and the
+/// entity's length. `None` if it starts with none: an `&` alone is text.
+#[must_use]
+pub fn decode_entity(s: &str) -> Option<(char, usize)> {
+    /// `&#x10FFFF;`, and some zeros to spare.
+    const LONGEST: usize = 12;
+    let inside = s.strip_prefix('&')?;
+    let end = inside.bytes().take(LONGEST - 1).position(|b| b == b';')?;
+    let decoded = match &inside[..end] {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        name => {
+            let number = name.strip_prefix('#')?;
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
             };
-            char::from_u32(code)
-        }),
+            // `from_str_radix` would take a sign.
+            if digits.starts_with('+') {
+                return None;
+            }
+            char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+        }
     };
-    match decoded {
-        Some(ch) => (Some(ch), semi + 1),
-        None => (None, 1),
-    }
+    Some((decoded, end + 2))
 }
 
 #[cfg(test)]
@@ -2299,7 +2717,6 @@ mod tests {
             weight: 400.0,
             style: FontStyle::Normal,
             stretch: 100.0,
-            size_px: 14.0,
         }
     }
 
@@ -2315,7 +2732,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("no system font found; install dejavu/liberation/noto sans");
         assert!(face.path.exists(), "the matched face must be a real file");
@@ -2638,7 +3054,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect(
                 "no font found among FONT_CANDIDATES; install adwaita-fonts/dejavu/liberation/noto",
@@ -2667,7 +3082,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("system font");
         let first = db.typeface(&face).expect("typeface");
@@ -2700,7 +3114,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("system font");
         let font = db.font(&face, 28.0).expect("font");
@@ -2869,8 +3282,7 @@ mod tests {
             eprintln!("fontconfig unavailable; parity check skipped");
             return;
         }
-        let Some(expected) = fc_match_file("sans-serif:weight=200:slant=0:width=100:pixelsize=14")
-        else {
+        let Some(expected) = fc_match_file("sans-serif:weight=200:slant=0:width=100") else {
             eprintln!("fc-match unavailable; parity check skipped");
             return;
         };
@@ -2880,7 +3292,6 @@ mod tests {
             weight: 700.0,
             style: FontStyle::Normal,
             stretch: 100.0,
-            size_px: 14.0,
         };
         let face = db.match_face(&bold).expect("bold sans-serif");
         assert_eq!(
@@ -2932,6 +3343,22 @@ mod tests {
             2,
             "the weight is not part of the cache key"
         );
+    }
+
+    /// What a body asks of fontconfig is bounded by the weights and slopes
+    /// there are, however many of its runs differ.
+    ///
+    /// Mutation check: put the size back in the query, or take a span's
+    /// weight as it is.
+    #[test]
+    fn the_looks_of_a_body_are_few_font_matches() {
+        let mut db = FontDatabase::new();
+        let markup: String = (0..64)
+            .map(|i| format!("<span size='{}.5' weight='{}'>a</span>b", 6 + i, 1 + i * 15))
+            .collect();
+        let _ = marked(&markup, &mut db, None, super::Ellipsize::None);
+        let weights = 10;
+        assert!(db.match_cache_len() <= weights, "{}", db.match_cache_len());
     }
 
     use super::apply_text_transform;
@@ -3240,6 +3667,190 @@ mod tests {
         assert!(ch.line_count() > 1, "Char always breaks between clusters");
     }
 
+    /// What follows a word too long for a line begins on the line that word
+    /// ends on, and still breaks between words.
+    ///
+    /// Mutation check: have `break_paragraph` forget, after `break_overlong`,
+    /// that the text can break behind the word; or hand that the space as well.
+    #[test]
+    fn text_after_an_overlong_word_breaks_between_words() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let long = "Donaudampfschifffahrtsgesellschaftskapitaen";
+        for before in ["", "the "] {
+            let source = format!("{before}{long} and its documentation in full length");
+            for limit in 110..200 {
+                let layout = super::TextLayout::build(
+                    &source,
+                    &style,
+                    &mut db,
+                    Some(limit as f32),
+                    super::WrapMode::WordChar,
+                    super::Ellipsize::None,
+                );
+                let lines: Vec<&str> = layout
+                    .lines
+                    .iter()
+                    .map(|line| &source[line.range.clone()])
+                    .collect();
+                let word = before.len()..before.len() + long.len();
+                for pair in layout.lines.windows(2) {
+                    let (end, next) = (pair[0].range.end, pair[1].range.start);
+                    let inside = end > word.start && end < word.end;
+                    assert!(inside || next == end + 1, "{limit}: {lines:?}");
+                }
+                let words = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(words(&lines.concat()), words(&source), "nothing is lost");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_limit_ends_the_last_allowed_line_in_an_ellipsis() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let source = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        let one = super::TextLayout::build(
+            "alpha bravo",
+            &style,
+            &mut db,
+            None,
+            super::WrapMode::None,
+            super::Ellipsize::None,
+        );
+        let limit = one.size().0 * 1.2;
+        let free = super::TextLayout::build(
+            source,
+            &style,
+            &mut db,
+            Some(limit),
+            super::WrapMode::Word,
+            super::Ellipsize::End,
+        );
+        assert!(free.line_count() > 2, "the fixture wraps past the limit");
+
+        let capped = super::TextLayout::build_marked(
+            source,
+            &[],
+            &style,
+            &mut db,
+            super::Fit {
+                width: Some(limit),
+                wrap: super::WrapMode::Word,
+                ellipsize: super::Ellipsize::End,
+                max_lines: Some(2),
+            },
+        );
+        assert_eq!(capped.line_count(), 2);
+        assert!(capped.size().0 <= limit + 0.01);
+        assert!(
+            capped.display_line(1).ends_with('\u{2026}'),
+            "the last line says the text goes on: {:?}",
+            capped.display_line(1)
+        );
+        assert!(capped.size().1 < free.size().1);
+
+        // A limit the text already fits within changes nothing.
+        let roomy = super::TextLayout::build_marked(
+            source,
+            &[],
+            &style,
+            &mut db,
+            super::Fit {
+                width: Some(limit),
+                wrap: super::WrapMode::Word,
+                ellipsize: super::Ellipsize::End,
+                max_lines: Some(free.line_count()),
+            },
+        );
+        assert_eq!(roomy.line_count(), free.line_count());
+        assert!(
+            !roomy
+                .display_line(roomy.line_count() - 1)
+                .ends_with('\u{2026}')
+        );
+
+        // Short paragraphs: the limit drops whole later ones, and the last
+        // line shown still says the text goes on, though it fits.
+        let paragraphs = super::TextLayout::build_marked(
+            "one\ntwo\nthree\nfour\nfive",
+            &[],
+            &style,
+            &mut db,
+            super::Fit {
+                width: Some(limit),
+                wrap: super::WrapMode::Word,
+                ellipsize: super::Ellipsize::End,
+                max_lines: Some(4),
+            },
+        );
+        assert_eq!(paragraphs.line_count(), 4);
+        assert_eq!(paragraphs.display_line(3), "four\u{2026}");
+        assert_eq!(paragraphs.display_line(2), "three");
+
+        // A start-ellipsizing label still marks the cut at the end of its
+        // last line, and keeps that line's start.
+        let start_mode = super::TextLayout::build_marked(
+            "one\ntwo\nthree",
+            &[],
+            &style,
+            &mut db,
+            super::Fit {
+                width: Some(limit),
+                wrap: super::WrapMode::Word,
+                ellipsize: super::Ellipsize::Start,
+                max_lines: Some(2),
+            },
+        );
+        assert_eq!(start_mode.display_line(1), "two\u{2026}");
+
+        // Only blank lines dropped (a trailing newline, an empty last
+        // paragraph): nothing to read was cut, so nothing is marked.
+        for source in ["one\ntwo\n", "one\ntwo\n\n \n"] {
+            let blank_tail = super::TextLayout::build_marked(
+                source,
+                &[],
+                &style,
+                &mut db,
+                super::Fit {
+                    width: Some(limit),
+                    wrap: super::WrapMode::Word,
+                    ellipsize: super::Ellipsize::End,
+                    max_lines: Some(2),
+                },
+            );
+            assert_eq!(blank_tail.line_count(), 2, "{source:?}");
+            assert_eq!(blank_tail.display_line(1), "two", "{source:?}");
+        }
+    }
+
+    /// Nor does it count for the width, which would push a right-to-left text
+    /// past the edge: its end is on the left.
+    ///
+    /// Mutation check: have `ellipsize_line` measure the whole range, or return
+    /// it.
+    #[test]
+    fn white_space_behind_a_line_that_fits_cuts_nothing() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let mut line = |source: &str, width, wrap| {
+            super::TextLayout::build(source, &style, &mut db, width, wrap, super::Ellipsize::End)
+        };
+        for text in [
+            "alpha bravo",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+        ] {
+            let limit = line(text, None, super::WrapMode::None).size().0 + 1.0;
+            for wrap in [super::WrapMode::None, super::WrapMode::WordChar] {
+                for behind in ["     ", "     \ntwo"] {
+                    let shown = line(&format!("{text}{behind}"), Some(limit), wrap);
+                    assert_eq!(shown.display_line(0), text, "{behind:?}");
+                    assert!(shown.size().0 <= limit, "{text:?}, {behind:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn ellipsizing_fits_the_limit_and_keeps_the_named_end() {
         let style = ui_style("label { font-size: 14px; }");
@@ -3431,6 +4042,35 @@ mod tests {
         assert_eq!(layout.line_of(4), 1, "byte 4 is on the second line");
     }
 
+    /// The caret is drawn on the line that was clicked, past its end too.
+    ///
+    /// Mutation check: have `line_of` ask for `line.range.end > byte`.
+    #[test]
+    fn a_caret_at_the_end_of_a_line_is_on_that_line() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let mut build = |text: &str, width, wrap| {
+            super::TextLayout::build(text, &style, &mut db, width, wrap, super::Ellipsize::None)
+        };
+        let layout = build("a\n\nb\n", None, super::WrapMode::None);
+        let lines: Vec<usize> = (0..=5).map(|byte| layout.line_of(byte)).collect();
+        assert_eq!(lines, [0, 0, 1, 2, 2, 3]);
+        let layout = build("mum mum mum\nmum", Some(40.0), super::WrapMode::Word);
+        assert!(layout.line_count() > 2, "it wraps");
+        for index in 0..layout.line_count() {
+            let line = &layout.lines[index];
+            let byte = layout.byte_at((10_000.0, line.top + 1.0));
+            assert_eq!(byte, line.range.end);
+            let caret = layout.caret_rect(byte);
+            assert_eq!((caret.y, caret.x), (line.top, line.width), "line {index}");
+        }
+        // Nothing between the lines: one byte, two places; it is the start.
+        let layout = build("mmmmmmmmmmmm", Some(40.0), super::WrapMode::Char);
+        let second = layout.lines[1].range.start;
+        assert_eq!(layout.lines[0].range.end, second);
+        assert_eq!(layout.line_of(second), 1);
+    }
+
     #[test]
     fn a_selection_yields_one_rect_per_covered_line() {
         let style = ui_style("label { font-size: 14px; }");
@@ -3525,7 +4165,10 @@ mod tests {
         );
         assert_eq!(plain, "aboldcitred", "tags are removed from the text");
 
-        let bold = spans.iter().find(|s| s.bold).expect("a bold span");
+        let bold = spans
+            .iter()
+            .find(|s| s.weight == Some(700.0))
+            .expect("a bold span");
         assert_eq!(bold.range, 1..5, "'bold' at bytes 1..5");
         assert!(!bold.italic);
 
@@ -3545,41 +4188,76 @@ mod tests {
         assert_eq!(coloured.size_px, Some(20.0));
     }
 
+    /// Mutation check: have `read_tag` skip spaces before the name, take a
+    /// name that goes on past it, or end a tag at any `>`; or have
+    /// `parse_markup` open an empty tag.
     #[test]
-    fn markup_tolerates_whitespace_before_the_tag_name() {
-        // Both ASCII and multi-byte leading whitespace: the name is recognised
-        // and the attributes still parse (the old raw-offset slice either
-        // panicked on a char boundary or fed garbage to the attribute parser).
-        for input in [
-            "<  span foreground=\"#ff0000\">x</span>",
-            "<\u{3000}\u{3000}span foreground=\"#ff0000\">x</span>",
-            "<\u{2028}span foreground=\"#ff0000\">x</span>",
+    fn only_what_is_a_tag_is_read_as_one() {
+        for (markup, text) in [
+            ("5 < 6 and 7 > 3", "5 < 6 and 7 > 3"),
+            ("<  b>x</b>", "<  b>x"),
+            (
+                "<\u{3000}span foreground='red'>x",
+                "<\u{3000}span foreground='red'>x",
+            ),
+            ("<ann@example.org> <>", "<ann@example.org> <>"),
+            ("a <<b>b</b>>", "a <b>"),
+            ("<a href='x>y'>z</a>", "z"),
+            ("<a href='x>y</a>", "<a href='x>y"),
+            ("<b/>x<a href='y'/>z<span size='90' />w", "xzw"),
+            ("<B>x</B\n>", "x"),
+            ("<my-tag>a</my-tag><x:y z='1'>b</x:y><a_b/>c", "abc"),
+            (
+                "<https://example.org> <a-> <a:> <a--b>",
+                "<https://example.org> <a-> <a:> <a--b>",
+            ),
+            ("a<!-- <b>no</b> > -->b<!---->c", "abc"),
+            ("a <!-- b <i>c</i>", "a <!-- b c"),
+            ("a <!- b --> <!b>", "a <!- b --> <!b>"),
         ] {
-            let (plain, spans) = super::parse_markup(input);
-            assert_eq!(plain, "x", "tags removed for {input:?}");
-            let coloured = spans
-                .iter()
-                .find(|s| s.color.is_some())
-                .unwrap_or_else(|| panic!("a coloured span for {input:?}"));
-            assert_eq!(coloured.range, 0..1);
-            assert_eq!(
-                coloured.color.map(|c| (c.r, c.g, c.b)),
-                Some((1.0, 0.0, 0.0)),
-                "attributes parse for {input:?}"
-            );
+            assert_eq!(super::parse_markup(markup).0, text, "{markup}");
         }
+        let (_, spans) = super::parse_markup("<b/>x<a href='y'/>z<span size='90' />w");
+        assert_eq!(spans, []);
+    }
+
+    /// Mutation check: look for the end of every comment anew.
+    #[test]
+    fn comments_that_never_end_take_no_time() {
+        let started = std::time::Instant::now();
+        let markup = "<!--".repeat(1 << 18);
+        assert_eq!(super::parse_markup(&markup).0, markup);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// Mutation check: store the `href` as it is written, or read a `<span>`'s
+    /// values so.
+    #[test]
+    fn an_attribute_is_what_its_entities_stand_for() {
+        let link = |markup: &str| {
+            let (_, spans) = super::parse_markup(markup);
+            spans[0].link.as_deref().map(str::to_owned)
+        };
+        for (href, address) in [
+            ("https://x.org/?a=1&amp;b=2", "https://x.org/?a=1&b=2"),
+            ("https://x.org/?a=1&b=2", "https://x.org/?a=1&b=2"),
+            ("https://x.org/?q=a>b", "https://x.org/?q=a>b"),
+            ("&quot;&#xe9;&lt;", "\"\u{e9}<"),
+            ("", ""),
+        ] {
+            let markup = format!("<a href=\"{href}\">link</a>");
+            assert_eq!(link(&markup).as_deref(), Some(address), "{href}");
+        }
+        assert_eq!(link("<a>link</a>").as_deref(), Some(""));
+        let (_, spans) = super::parse_markup("<span foreground='&#35;ff0000'>x</span>");
+        assert!(spans[0].color.is_some());
     }
 
     #[test]
     fn markup_entities_are_decoded_and_unknown_tags_are_dropped() {
-        let (plain, spans) = super::parse_markup("5 &lt; 6 &amp; <u>x</u>&gt;");
+        let (plain, spans) = super::parse_markup("5 &lt; 6 &amp; <tt>x</tt>&gt;");
         assert_eq!(plain, "5 < 6 & x>", "entities decode, unknown tags vanish");
-        assert!(
-            spans
-                .iter()
-                .all(|s| !s.bold && !s.italic && s.color.is_none()),
-            "an unknown tag contributes no span"
-        );
+        assert_eq!(spans, [], "an unknown tag contributes no span");
     }
 
     #[test]
@@ -3607,6 +4285,9 @@ mod tests {
             "<b><i></b></i>",
             "<span foreground=\"not-a-colour\" size=\"NaN\" weight=\"-3\">x</span>",
             "<span foreground=>x",
+            // Six bytes, not six digits.
+            "<span foreground='#\u{00e9}\u{20ac}a'>x</span>",
+            "<span foreground='#a\u{00e9}\u{00e9}b'>x</span>",
             "a < b > c",
             "&notanentity; &#; &#xZZ;",
             "<b>\u{00e9}\u{0301}\u{1F1EF}\u{1F1F5}</b>",
@@ -3635,5 +4316,420 @@ mod tests {
                 assert!(plain.is_char_boundary(span.range.end));
             }
         }
+    }
+
+    /// Mutation check: drop the digits check in `parse_markup_color`.
+    #[test]
+    fn a_colour_is_hex_digits_only() {
+        for value in ["#+5+5+5", "#-1-1-1", "#ff 0 0"] {
+            let (_, spans) = super::parse_markup(&format!("<span foreground='{value}'>x</span>"));
+            assert_eq!(spans, [], "{value}");
+        }
+    }
+
+    #[test]
+    fn nested_markup_adds_up_and_comes_back() {
+        let (plain, spans) = super::parse_markup("a<b>b<u>c<i>d</i></u>e</b><a href='x'>f</a>g");
+        assert_eq!(plain, "abcdefg");
+        let looks: Vec<_> = spans
+            .iter()
+            .map(|s| (s.range.clone(), s.weight, s.italic, s.underline))
+            .collect();
+        assert_eq!(
+            looks,
+            [
+                (1..2, Some(700.0), false, false),
+                (2..3, Some(700.0), false, true),
+                (3..4, Some(700.0), true, true),
+                (4..5, Some(700.0), false, false),
+                (5..6, None, false, true),
+            ]
+        );
+    }
+
+    /// Mutation check: have `MarkupRuns::close` pop the innermost tag, or
+    /// drop its `ignored` arm.
+    #[test]
+    fn a_closing_tag_ends_only_its_own() {
+        let looks = |markup: &str| -> Vec<_> {
+            let (_, spans) = super::parse_markup(markup);
+            let look = |s: &super::MarkupSpan| (s.range.clone(), s.weight.is_some(), s.italic);
+            spans.iter().map(look).collect()
+        };
+        assert_eq!(
+            looks("<b>x<i>y</b>z</i>"),
+            [(0..1, true, false), (1..2, true, true), (2..3, false, true)]
+        );
+        assert_eq!(looks("<b>x</i>y</b>"), [(0..2, true, false)]);
+        // A tag too deep to count does not end one that did.
+        let deep = "<b>".repeat(super::MARKUP_MAX_DEPTH);
+        let mixed = deep.replacen("<b>", "<i>", 1);
+        assert_eq!(looks(&format!("{mixed}<i>x</i>y")), [(0..2, true, true)]);
+        assert_eq!(
+            looks(&format!("{mixed}<b>x</i>y")),
+            [(0..1, true, true), (1..2, true, false)]
+        );
+    }
+
+    /// Mutation check: end `markup_attributes` at a value without quotes.
+    #[test]
+    fn attributes_are_read_with_and_without_quotes() {
+        let read = |s: &'static str| super::markup_attributes(s).collect::<Vec<_>>();
+        assert_eq!(
+            read(r#" a=1 on b = "2 3" c='4"' d="#),
+            [("a", "1"), ("b", "2 3"), ("c", "4\""), ("d", "")]
+        );
+        assert_eq!(read("a='1' b='2"), [("a", "1")]);
+        assert_eq!(read("no values"), []);
+    }
+
+    fn marked(
+        markup: &str,
+        fonts: &mut FontDatabase,
+        width: Option<f32>,
+        ellipsize: super::Ellipsize,
+    ) -> super::TextLayout {
+        let (plain, spans) = super::parse_markup(markup);
+        let fit = super::Fit {
+            width,
+            wrap: if ellipsize == super::Ellipsize::None {
+                super::WrapMode::Word
+            } else {
+                super::WrapMode::None
+            },
+            ellipsize,
+            max_lines: None,
+        };
+        super::TextLayout::build_marked(&plain, &spans, &ui_style(""), fonts, fit)
+    }
+
+    /// The pixels of `layout`, drawn in black on white with its top left at
+    /// (4, 4).
+    fn painted(layout: &super::TextLayout) -> Vec<Vec<[u8; 3]>> {
+        const SIDE: i32 = 200;
+        let mut surface =
+            skia_rs_safe::canvas::Surface::new_raster_n32_premul(SIDE, SIDE).expect("a surface");
+        {
+            let mut canvas = surface.canvas();
+            canvas.clear(skia_rs_safe::core::Color::WHITE);
+            layout.draw(
+                &mut canvas,
+                (4.0, 4.0),
+                super::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            );
+        }
+        (0..SIDE)
+            .map(|y| {
+                (0..SIDE)
+                    .map(|x| {
+                        let c = surface.pixel_buffer().get_pixel(x, y).expect("inside");
+                        [c.red(), c.green(), c.blue()]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn ink(rows: &[Vec<[u8; 3]>]) -> u32 {
+        rows.iter().flatten().map(|p| u32::from(255 - p[1])).sum()
+    }
+
+    /// Mutation check: draw every run in the layout's colour; skip the
+    /// underline; shape every run with the paragraph's own face.
+    #[test]
+    fn marked_text_is_drawn_as_marked() {
+        let mut fonts = FontDatabase::new();
+        let none = super::Ellipsize::None;
+        let mut paint = |markup: &str| painted(&marked(markup, &mut fonts, None, none));
+        let plain = paint("Hill mill");
+        assert!(ink(&plain) > 0, "a font is installed");
+
+        let red = paint("Hill <span foreground='#ff0000'>mill</span>");
+        let reds = |x: usize| red.iter().any(|row| row[x][0] == 255 && row[x][1] < 100);
+        let first_red = (0..200).find(|&x| reds(x)).expect("some of it is red");
+        for (y, row) in red.iter().enumerate() {
+            assert_eq!(row[..first_red - 1], plain[y][..first_red - 1], "row {y}");
+        }
+
+        let bold = paint("<b>Hill mill</b>");
+        assert!(ink(&bold) > ink(&plain) * 11 / 10, "bold is heavier");
+        assert_ne!(paint("<i>Hill mill</i>"), plain, "italic is not upright");
+
+        let under = paint("<u>Hill mill</u>");
+        let whole = |rows: &[Vec<[u8; 3]>]| {
+            rows.iter()
+                .filter(|row| row[5..25].iter().all(|p| p[1] < 100))
+                .count()
+        };
+        assert_eq!(whole(&plain), 0);
+        assert!(
+            whole(&under) >= 1,
+            "a line runs under the words and the gap"
+        );
+    }
+
+    /// A font with one face only is still told apart.
+    ///
+    /// Mutation check: leave out `embolden` or `slant` in `Look::new`.
+    #[test]
+    fn a_font_without_a_bold_or_an_italic_has_them_made_up() {
+        let mut fonts = FontDatabase::new();
+        fonts.fontconfig = None;
+        let none = super::Ellipsize::None;
+        let mut paint = |markup: &str| painted(&marked(markup, &mut fonts, None, none));
+        let plain = paint("Hill mill");
+        if ink(&plain) == 0 {
+            eprintln!("no font on the probe list; skipped");
+            return;
+        }
+        assert!(ink(&paint("<b>Hill mill</b>")) > ink(&plain) * 11 / 10);
+        assert_ne!(paint("<i>Hill mill</i>"), plain);
+    }
+
+    /// A variable font's bold is another index into the same file, which is as
+    /// good as the same face: only the default instance is ever loaded. It is
+    /// made up for a paragraph that is bold itself as for a span, and once.
+    ///
+    /// Mutation check: compare the whole face in `Look::new`; compare with the
+    /// paragraph's face; leave either out for the paragraph's own look.
+    #[test]
+    fn a_bold_or_italic_from_the_same_file_is_made_up_once() {
+        use super::{Look, MarkupSpan, Styled};
+        let mut fonts = FontDatabase::new();
+        let base = ui_style("");
+        let styled = |weight, style| TextStyle {
+            weight,
+            style,
+            ..base.clone()
+        };
+        let (upright, italic) = (FontStyle::Normal, FontStyle::Italic);
+        // One file for the upright weights, one for the italic ones.
+        for (index, (weight, slope, path)) in [
+            (400.0, upright, "/upright.ttf"),
+            (700.0, upright, "/upright.ttf"),
+            (400.0, italic, "/italic.ttf"),
+            (700.0, italic, "/italic.ttf"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let face = FontFace {
+                path: path.into(),
+                index: index as i32,
+                family: String::new(),
+            };
+            let key = super::match_cache_key(&styled(weight, slope).query());
+            fonts.faces.insert(key, Some(face));
+        }
+        let made_up = |look: &Look| (look.embolden, look.slant);
+        let bold = MarkupSpan {
+            range: 0..1,
+            weight: Some(700.0),
+            ..MarkupSpan::default()
+        };
+        let lean = MarkupSpan {
+            range: 0..1,
+            italic: true,
+            ..MarkupSpan::default()
+        };
+        for (weight, slope, own, with_bold, with_lean) in [
+            (400.0, upright, false, true, false),
+            (700.0, upright, true, true, true),
+            (400.0, italic, false, true, false),
+            (700.0, italic, true, true, true),
+        ] {
+            let style = styled(weight, slope);
+            for (span, embolden) in [(&bold, with_bold), (&lean, with_lean)] {
+                let styled = Styled::new("ab", std::slice::from_ref(span), &style, &mut fonts);
+                assert_eq!(made_up(styled.look(0)), (embolden, false), "{span:?}");
+                assert_eq!(made_up(styled.look(1)), (own, false), "{weight} {slope:?}");
+            }
+        }
+        // A bold of its own, and no italic.
+        for (weight, path) in [(400.0, "/upright.ttf"), (700.0, "/bold.ttf")] {
+            for slope in [upright, italic] {
+                let face = FontFace {
+                    path: path.into(),
+                    index: 0,
+                    family: String::new(),
+                };
+                let key = super::match_cache_key(&styled(weight, slope).query());
+                fonts.faces.insert(key, Some(face));
+            }
+        }
+        let own = Look::new(styled(700.0, upright), &mut fonts);
+        assert_eq!(made_up(&own), (false, false));
+        let own = Look::new(styled(700.0, italic), &mut fonts);
+        assert_eq!(made_up(&own), (false, true));
+    }
+
+    /// Wrapping, ellipsizing, carets and drawing measure what is drawn: the
+    /// bold text, not the same text in the regular face.
+    ///
+    /// Mutation check: measure with the first look in `Styled::width`, or
+    /// leave `x` out of `caret_table`.
+    #[test]
+    fn marked_text_is_measured_as_it_is_drawn() {
+        let mut fonts = FontDatabase::new();
+        let none = super::Ellipsize::None;
+        let words = "minimum mumming minimum mumming";
+        let mixed = format!("ii <b>{words}</b> <i>{words}</i> ii");
+        let one_line = marked(&mixed, &mut fonts, None, none);
+        let bold = marked(&format!("<b>{words}</b>"), &mut fonts, None, none);
+        let plain = marked(words, &mut fonts, None, none);
+        assert!(bold.size().0 > plain.size().0, "bold is wider here");
+
+        for width in (20..700).step_by(7) {
+            let width = width as f32;
+            let wrapped = marked(&mixed, &mut fonts, Some(width), none);
+            for line in &wrapped.lines {
+                let text = wrapped.text[line.range.clone()].trim_end();
+                if text.contains(' ') {
+                    assert!(line.width <= width + 0.01, "{text:?} in {width}");
+                }
+            }
+            for mode in [
+                super::Ellipsize::Start,
+                super::Ellipsize::Middle,
+                super::Ellipsize::End,
+            ] {
+                let cut = marked(&mixed, &mut fonts, Some(width), mode);
+                assert!(cut.size().0 <= width + 0.01, "{mode:?} in {width}");
+            }
+        }
+
+        for layout in [
+            &one_line,
+            &marked(&mixed, &mut fonts, Some(120.0), none),
+            &marked(&mixed, &mut fonts, Some(120.0), super::Ellipsize::Middle),
+        ] {
+            for line in &layout.lines {
+                let mut x = 0.0;
+                for run in &line.runs {
+                    assert!((run.x - x).abs() < 0.01, "runs follow each other");
+                    x += run.width;
+                }
+                assert!((x - line.width).abs() < 0.01);
+                assert_eq!(line.carets.first(), Some(&(line.range.start, 0.0)));
+                let last = line.carets.last().expect("a caret");
+                assert_eq!(last.0, line.range.end);
+                assert!((last.1 - line.width).abs() < 0.01, "the last caret ends it");
+                assert!(
+                    line.carets.windows(2).all(|w| w[0].0 <= w[1].0),
+                    "carets keep the text's order"
+                );
+            }
+        }
+    }
+
+    /// Mutation check: match an italic's face with the upright style.
+    #[test]
+    fn an_italic_is_the_fonts_own_where_it_has_one() {
+        let mut fonts = FontDatabase::new();
+        let style = ui_style("");
+        let italic = TextStyle {
+            style: FontStyle::Italic,
+            ..style.clone()
+        };
+        let upright = fonts.match_face(&style.query());
+        let own = fonts.match_face(&italic.query());
+        let layout = marked("<i>x</i>", &mut fonts, None, super::Ellipsize::None);
+        let run = &layout.lines[0].runs[0];
+        assert_eq!(Some(&run.shaped.face), own.as_ref());
+        assert_eq!(run.slant, own == upright, "leant only if there is none");
+    }
+
+    /// Two sizes on a line share a baseline, and a size from elsewhere never
+    /// makes a line taller.
+    ///
+    /// Mutation check: keep the first run's height for the line; take a
+    /// span's size as it is.
+    #[test]
+    fn a_line_has_room_for_its_largest_run() {
+        let mut fonts = FontDatabase::new();
+        let none = super::Ellipsize::None;
+        let mut size = |markup: &str| marked(markup, &mut fonts, None, none);
+        let plain = size("Hill");
+        let mixed = size("<span size='6'>Hill</span> mill");
+        assert!((mixed.size().1 - plain.size().1).abs() < 0.5);
+        let line = &mixed.lines[0];
+        assert!(line.runs[0].shaped.size_px < line.runs[1].shaped.size_px);
+        for run in &line.runs {
+            let metrics = &run.shaped.metrics;
+            assert!(line.baseline - metrics.ascent >= -0.01, "cut off above");
+            assert!(line.baseline + metrics.descent <= line.height + 0.01);
+        }
+        assert_eq!(size("<span size='4000'>Hill</span>").size(), plain.size());
+    }
+
+    #[test]
+    fn spans_that_do_not_fit_the_text_are_passed_over() {
+        let mut fonts = FontDatabase::new();
+        let span = |range| super::MarkupSpan {
+            range,
+            underline: true,
+            ..Default::default()
+        };
+        // Inside a char, backwards, past the end, over the one before.
+        #[allow(clippy::reversed_empty_ranges)]
+        let spans = [span(1..3), span(3..2), span(2..4), span(3..5), span(4..99)];
+        let fit = super::Fit {
+            width: None,
+            wrap: super::WrapMode::None,
+            ellipsize: super::Ellipsize::None,
+            max_lines: None,
+        };
+        let text = "\u{00e9}bcdef";
+        let layout = super::TextLayout::build_marked(text, &spans, &ui_style(""), &mut fonts, fit);
+        let under: Vec<bool> = layout.lines[0].runs.iter().map(|r| r.underline).collect();
+        assert_eq!(under, [false, true, false]);
+        assert_eq!(layout.line_display, [text]);
+    }
+
+    /// Mutation check: drop `mid_word`, or leave the rest of the piece behind
+    /// the word uncapitalized with it.
+    #[test]
+    fn capitalize_takes_no_letter_inside_a_word_for_its_first() {
+        let mut fonts = FontDatabase::new();
+        let mut width = |markup: &str, css: &str, max: Option<f32>| {
+            let (text, spans) = super::parse_markup(markup);
+            let fit = super::Fit {
+                width: max,
+                wrap: super::WrapMode::Char,
+                ellipsize: super::Ellipsize::None,
+                max_lines: None,
+            };
+            let style = ui_style(css);
+            let layout = super::TextLayout::build_marked(&text, &spans, &style, &mut fonts, fit);
+            let widths: Vec<f32> = layout.lines.iter().map(|line| line.width).collect();
+            let ends = layout
+                .lines
+                .iter()
+                .map(|line| line.carets.last().map(|c| c.1));
+            assert!(ends.eq(widths.iter().map(|w| Some(*w))), "carets agree");
+            widths
+        };
+        let capitalize = "label { text-transform: capitalize; }";
+        for (markup, shown) in [
+            ("m<u>mmm mm</u> m'<u>m</u>", "M<u>mmm Mm</u> M'<u>m</u>"),
+            ("'<u>mm</u>", "'<u>Mm</u>"),
+            ("mm-<u>mm</u>", "Mm-<u>Mm</u>"),
+        ] {
+            let (got, want) = (width(markup, capitalize, None), width(shown, "", None));
+            assert!(
+                (got[0] - want[0]).abs() < 0.01,
+                "{markup}: {got:?} {want:?}"
+            );
+        }
+        // Nor on the next line of a word that has more than one.
+        let lines = width("wwwwwwww", capitalize, Some(40.0));
+        let plain = width("wwwwwwww", "", Some(40.0));
+        assert!(lines.len() > 1 && lines[0] != plain[0]);
+        assert_eq!(lines[1], plain[1]);
     }
 }

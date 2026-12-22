@@ -3,7 +3,7 @@
 //! SVG goes through `render_svg_in_container`, which maps the document's
 //! `viewBox` into the target box via `preserveAspectRatio` without
 //! distorting it — GTK's icon-scaling contract exactly. PNG goes through
-//! `decode_image` and `resample`.
+//! [`decode`] and `resample`.
 //!
 //! Every failure is `None`, logged once per path: an icon file is untrusted
 //! input, and a theme with one corrupt PNG in it must draw `image-missing`
@@ -14,10 +14,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use skia_rs_safe::canvas::Surface;
-use skia_rs_safe::codec::{Image, decode_image};
+use skia_rs_safe::codec::Image;
 use skia_rs_safe::core::Color;
 use skia_rs_safe::svg::{SvgDom, render_svg_in_container};
 
+use super::decode::{Bounds, decode};
 use super::picture::Picture;
 use super::theme::Palette;
 use super::{IconFormat, MAX_ICON_PX, Rgba, symbolic};
@@ -44,17 +45,39 @@ pub(crate) fn log_once(path: &Path, message: &'static str) {
     });
 }
 
+/// The largest icon file that is read, in bytes: more than a photo of 24
+/// megapixels takes, at the best quality a camera has.
+const MAX_FILE: u64 = 32 * 1024 * 1024;
+
 /// Read one icon file, logging a failure once per path. Only a regular file:
-/// to open a pipe is to wait for its other end.
+/// to open a pipe is to wait for its other end, and opening a device can act
+/// (power a camera, toggle a serial line). And only up to [`MAX_FILE`].
 pub(crate) fn read_icon_bytes(path: &Path) -> Option<Vec<u8>> {
-    let bytes = std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file())
-        .then(|| std::fs::read(path).ok())
-        .flatten();
+    let bytes = read_bounded(path);
     if bytes.is_none() {
         log_once(path, "icon file could not be read");
     }
     bytes
+}
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    // Another may have taken its place in between.
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE).then_some(bytes)
 }
 
 /// The device pixel size an icon is rasterised at: `size * scale`, clamped
@@ -71,7 +94,8 @@ pub fn pixel_size(size: u32, scale: u32) -> i32 {
 /// An icon file that was read, to be drawn at any size.
 pub(crate) enum Source {
     Document(Box<SvgDom>),
-    Image(Image),
+    /// And the way up that it is to be shown ([`exif_orientation`]).
+    Image(Image, u16),
 }
 
 /// Rasterise an already-parsed document.
@@ -85,10 +109,11 @@ fn render_dom(dom: &SvgDom, px: i32) -> Option<Vec<u8>> {
     Some(surface.pixels().to_vec())
 }
 
-/// Whether the file that `bytes` are is an SVG document, whatever it is called.
+/// Whether `bytes`, of a file whose name does not say, are an SVG document:
+/// XML with an `<svg>` in it. (No format of [`crate::decode`]'s starts with a `<`.)
 fn is_svg(bytes: &[u8]) -> bool {
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    text.trim_ascii_start().starts_with(b"<")
+    text.trim_ascii_start().starts_with(b"<") && text.windows(4).any(|tag| tag == b"<svg")
 }
 
 /// The icon file at `path`: an SVG document if `format` or its beginning says
@@ -105,15 +130,18 @@ pub(crate) fn read(path: &Path, format: IconFormat) -> Option<Source> {
         let dom = super::svg_parse_logged(path, &String::from_utf8_lossy(&bytes))?;
         return Some(Source::Document(Box::new(dom)));
     }
-    let image = decode_image(&bytes)
-        .map_err(|_| log_once(path, "icon image could not be decoded"))
-        .ok()?;
-    Some(Source::Image(image))
+    let Some(image) = decode(&bytes, Bounds::CHOSEN) else {
+        log_once(path, "icon image could not be decoded, or is too large");
+        return None;
+    };
+    let orientation = exif_orientation(&bytes).unwrap_or(1);
+    Some(Source::Image(image, orientation))
 }
 
 /// `source` as a square of `side` pixels: a document through
 /// `render_svg_in_container` (which honours `preserveAspectRatio`, i.e. GTK's
-/// icon-scaling contract), an image through [`resample`]. Only a document has
+/// icon-scaling contract), an image through [`resample`], and a photo the way up
+/// that its camera noted. Only a document has
 /// colours to replace if it is `symbolic`.
 pub(crate) fn draw(source: &Source, side: i32, symbolic: bool) -> Option<Picture> {
     match source {
@@ -140,10 +168,15 @@ pub(crate) fn draw(source: &Source, side: i32, symbolic: bool) -> Option<Picture
             Picture::from_drawings(side, &draw(&none)?, &draw(&three)?, &draw(&last)?)
         }
         Source::Document(dom) => Picture::new(side, false, render_dom(dom, side)?),
-        Source::Image(image) if (image.width(), image.height()) == (side, side) => {
-            Picture::new(side, false, premultiplied_rgba(image)?)
+        Source::Image(image, orientation) => {
+            let own_size = (image.width(), image.height()) == (side, side);
+            let pixels = if own_size {
+                premultiplied_rgba(image)?
+            } else {
+                resample(image, side)?
+            };
+            Picture::new(side, false, upright(pixels, side, *orientation)?)
         }
-        Source::Image(image) => Picture::new(side, false, resample(image, side)?),
     }
 }
 
@@ -199,6 +232,84 @@ fn resample(image: &Image, px: i32) -> Option<Vec<u8>> {
     Some(pixels)
 }
 
+/// The orientation in a JPEG's EXIF data, 1 to 8: how the picture has to be
+/// turned or mirrored to be the right way up. `None` if it says nothing.
+fn exif_orientation(jpeg: &[u8]) -> Option<u16> {
+    let mut rest = jpeg.strip_prefix(b"\xff\xd8")?;
+    let tiff = loop {
+        // A marker, and the length of what follows, itself included. The data
+        // of the picture is no such segment, and no EXIF comes after it.
+        let (&[0xff, marker, high, low], _) = rest.split_first_chunk()? else {
+            return None;
+        };
+        let end = 2 + usize::from(u16::from_be_bytes([high, low]));
+        if marker == 0xda {
+            return None;
+        }
+        let segment = rest.get(4..end)?;
+        rest = &rest[end..];
+        if marker == 0xe1
+            && let Some(tiff) = segment.strip_prefix(b"Exif\0\0")
+        {
+            break tiff;
+        }
+    };
+    let little = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let short = |at: usize| {
+        let two = *tiff.get(at..)?.first_chunk()?;
+        Some(if little {
+            u16::from_le_bytes(two)
+        } else {
+            u16::from_be_bytes(two)
+        })
+    };
+    let four = *tiff.get(4..)?.first_chunk()?;
+    let directory = usize::try_from(if little {
+        u32::from_le_bytes(four)
+    } else {
+        u32::from_be_bytes(four)
+    })
+    .ok()?;
+    // Entries of twelve bytes: a tag, a type, a count, and here the value.
+    (0..usize::from(short(directory)?))
+        .map(|entry| directory + 2 + 12 * entry)
+        .find(|&at| short(at) == Some(0x0112))
+        .and_then(|at| short(at + 8))
+        .filter(|orientation| (1..=8).contains(orientation))
+}
+
+/// The square that `pixels` are, `side` a side, turned and mirrored as
+/// `orientation` says. Done to the finished icon, not to the photo, which has a
+/// thousand times the pixels.
+fn upright(pixels: Vec<u8>, side: i32, orientation: u16) -> Option<Vec<u8>> {
+    if orientation == 1 {
+        return Some(pixels);
+    }
+    let side = usize::try_from(side).ok()?;
+    let last = side.checked_sub(1)?;
+    let from = pixels.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity(pixels.len());
+    for y in 0..side {
+        for x in 0..side {
+            let (x, y) = match orientation {
+                2 => (last - x, y),
+                3 => (last - x, last - y),
+                4 => (x, last - y),
+                5 => (y, x),
+                6 => (y, last - x),
+                7 => (last - y, last - x),
+                _ => (last - y, x),
+            };
+            out.extend(from.get(y * side + x)?);
+        }
+    }
+    Some(out)
+}
+
 /// For each of `to` pixels, the first of the `from` pixels it is made of and
 /// the weight of that one and the ones after it, which add up to one.
 fn tents(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
@@ -237,6 +348,7 @@ pub fn premultiplied_rgba(image: &Image) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{draw, pixel_size, read};
+    use crate::Picture;
     use crate::Rgba;
     use crate::test_support::roots;
     use crate::{DirKind, IconFile, IconFormat, MAX_ICON_PX, Palette};
@@ -580,7 +692,7 @@ mod tests {
             (None, false),
             (Some("100%"), false),
             (Some("50%"), false),
-            (Some("2em"), false),
+            (Some("1.25em"), true),
             (Some("10vw"), false),
             (Some("wide"), false),
             (Some("20"), true),
@@ -696,5 +808,246 @@ mod tests {
                 assert_eq!(across(along, 7), Color::WHITE, "{width}x{height}");
             }
         }
+    }
+
+    /// The file `name` holding `bytes`, drawn at 40x40.
+    fn drawn(name: &str, bytes: &[u8]) -> Option<Picture> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        drawn_at(&path)
+    }
+
+    fn drawn_at(path: &std::path::Path) -> Option<Picture> {
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        let format = ext.and_then(IconFormat::from_extension);
+        draw(&read(path, format.unwrap_or(IconFormat::Png))?, 40, false)
+    }
+
+    /// A PNG of opaque pixels.
+    fn png(width: i32, height: i32, rgba: &[u8]) -> Vec<u8> {
+        use skia_rs_safe::codec::{ImageEncoder as _, PngEncoder};
+        let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+        let image = Image::from_raster_data(&info, rgba, width as usize * 4).expect("whole");
+        PngEncoder::new().encode_bytes(&image).expect("encode")
+    }
+
+    fn colour(picture: &Picture, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * picture.side() as u32 + x) * 4) as usize;
+        picture.bytes()[at..at + 4].try_into().expect("four bytes")
+    }
+
+    /// Mutation check: draw the image smaller without averaging, or at the top
+    /// left, or stretch it.
+    #[test]
+    fn a_file_is_drawn_whole_and_centred_in_its_box() {
+        // One white column in four, the rest black.
+        let columns = (0..160 * 80).flat_map(|at| match at % 4 {
+            0 => [255; 4],
+            _ => [0, 0, 0, 255],
+        });
+        let wide = png(160, 80, &columns.collect::<Vec<u8>>());
+        let small = png(1, 2, &[[9, 8, 7, 255]; 2].concat());
+        let wide = drawn("wide.png", &wide).expect("draws");
+        let small = drawn("small.png", &small).expect("draws");
+        for at in 0..40 {
+            assert_eq!(colour(&wide, at, 9), [0; 4]);
+            // At either end there is less around it to average.
+            if (1..39).contains(&at) {
+                assert_eq!(colour(&wide, at, 10), [64, 64, 64, 255]);
+                assert_eq!(colour(&wide, at, 29), [64, 64, 64, 255]);
+            }
+            assert_eq!(colour(&wide, at, 30), [0; 4]);
+            assert_eq!(colour(&small, 9, at), [0; 4]);
+            assert_eq!(colour(&small, 10, at), [9, 8, 7, 255]);
+            assert_eq!(colour(&small, 29, at), [9, 8, 7, 255]);
+            assert_eq!(colour(&small, 30, at), [0; 4]);
+        }
+    }
+
+    /// 16x16: red, green, blue and white, a quarter each, in reading order.
+    const QUARTERS_JPEG: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x14, 0x0e, 0x0f, 0x12, 0x0f,
+        0x0d, 0x14, 0x12, 0x10, 0x12, 0x17, 0x15, 0x14, 0x18, 0x1e, 0x32, 0x21, 0x1e, 0x1c, 0x1c,
+        0x1e, 0x3d, 0x2c, 0x2e, 0x24, 0x32, 0x49, 0x40, 0x4c, 0x4b, 0x47, 0x40, 0x46, 0x45, 0x50,
+        0x5a, 0x73, 0x62, 0x50, 0x55, 0x6d, 0x56, 0x45, 0x46, 0x64, 0x88, 0x65, 0x6d, 0x77, 0x7b,
+        0x81, 0x82, 0x81, 0x4e, 0x60, 0x8d, 0x97, 0x8c, 0x7d, 0x96, 0x73, 0x7e, 0x81, 0x7c, 0xff,
+        0xdb, 0x00, 0x43, 0x01, 0x15, 0x17, 0x17, 0x1e, 0x1a, 0x1e, 0x3b, 0x21, 0x21, 0x3b, 0x7c,
+        0x53, 0x46, 0x53, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10,
+        0x00, 0x10, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+        0x16, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc4,
+        0x00, 0x17, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0x04, 0xff, 0xc4, 0x00, 0x14, 0x11, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0x28,
+        0x3c, 0xe0, 0x78, 0x3d, 0x26, 0x47, 0x2a, 0x06, 0x16, 0xb6, 0x4f, 0x68, 0x7f, 0xff, 0xd9,
+    ];
+
+    /// `jpeg` with EXIF data that has `entries` before the orientation.
+    fn with_orientation(jpeg: &[u8], orientation: u16, little: bool, entries: u16) -> Vec<u8> {
+        let short = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let long = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let mut tiff = if little {
+            b"II".to_vec()
+        } else {
+            b"MM".to_vec()
+        };
+        tiff.extend(short(42));
+        tiff.extend(long(10));
+        tiff.extend([0, 0]);
+        tiff.extend(short(entries + 1));
+        for tag in (0..entries).map(|at| 0x0100 + at).chain([0x0112]) {
+            tiff.extend(short(tag));
+            tiff.extend(short(3));
+            tiff.extend(long(1));
+            // What the others say would be another orientation.
+            let value = if tag == 0x0112 { orientation } else { 9 };
+            tiff.extend(short(value));
+            tiff.extend([0, 0]);
+        }
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xff, 0xe1]);
+        out.extend((tiff.len() as u16 + 8).to_be_bytes());
+        out.extend(b"Exif\0\0");
+        out.extend(tiff);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    /// Mutation check: swap any two arms of `upright`, or have
+    /// `exif_orientation` read one byte order only, or the first entry.
+    #[test]
+    fn a_photo_is_drawn_the_way_up_it_was_taken() {
+        // The colours of the corners, in reading order, as they have to be.
+        let corners = |bytes: &[u8]| {
+            let photo = drawn("photo.jpg", bytes).expect("draws");
+            [(9, 9), (30, 9), (9, 30), (30, 30)].map(|(x, y)| {
+                let [r, g, b, _] = colour(&photo, x, y);
+                match (r > 128, g > 128, b > 128) {
+                    (true, false, false) => 'r',
+                    (false, true, false) => 'g',
+                    (false, false, true) => 'b',
+                    (true, true, true) => 'w',
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+        assert_eq!(corners(QUARTERS_JPEG), ['r', 'g', 'b', 'w']);
+        for (orientation, expected) in [
+            (0, "rgbw"),
+            (1, "rgbw"),
+            (2, "grwb"),
+            (3, "wbgr"),
+            (4, "bwrg"),
+            (5, "rbgw"),
+            (6, "brwg"),
+            (7, "wgbr"),
+            (8, "gwrb"),
+            (9, "rgbw"),
+        ] {
+            for little in [true, false] {
+                let photo = with_orientation(QUARTERS_JPEG, orientation, little, 3);
+                let seen: String = corners(&photo).iter().collect();
+                assert_eq!(seen, expected, "{orientation} {little}");
+            }
+        }
+    }
+
+    /// The EXIF data is as untrusted as the rest of the file.
+    #[test]
+    fn exif_data_that_is_cut_short_or_wrong_says_nothing() {
+        let good = with_orientation(QUARTERS_JPEG, 6, true, 3);
+        assert_eq!(super::exif_orientation(&good), Some(6));
+        let end = 2 + 4 + 6 + 12 + 4 * 12;
+        for len in 0..end {
+            assert_eq!(super::exif_orientation(&good[..len]), None, "{len}");
+        }
+        for at in 0..end {
+            for byte in [0, 1, 0x7f, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = byte;
+                let read = super::exif_orientation(&bad);
+                assert!(read.is_none_or(|o| (1..=8).contains(&o)), "{at} {byte}");
+            }
+        }
+        assert_eq!(super::exif_orientation(QUARTERS_JPEG), None);
+    }
+
+    /// A 1x1 GIF and a 1x1 lossless WebP.
+    const GIF_1X1: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    const WEBP_1X1: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88,
+        0x88, 0xfe, 0x07, 0x00,
+    ];
+
+    #[test]
+    fn gif_and_webp_files_decode() {
+        for (name, bytes) in [("icon.gif", GIF_1X1), ("icon.webp", WEBP_1X1)] {
+            assert!(drawn(name, bytes).is_some(), "{name} decodes");
+        }
+    }
+
+    /// Mutation check: go by the extension alone, or take any XML for one.
+    #[test]
+    fn an_svg_needs_no_extension() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">
+                        <rect width="1" height="1" fill="#ff0000"/></svg>"##;
+        for start in [
+            "",
+            "\u{feff}",
+            "\n ",
+            "<?xml version='1.0'?>\n<!-- icon -->",
+        ] {
+            for name in ["app-icon-Xa91", "icon.tmp"] {
+                let image = drawn(name, format!("{start}{svg}").as_bytes()).expect("draws");
+                assert_eq!(colour(&image, 20, 20), [0xFF, 0, 0, 0xFF], "{start:?}");
+            }
+        }
+        for other in ["<html>an svg</html>", "about <svg>", "<", ""] {
+            assert!(!super::is_svg(other.as_bytes()), "{other:?}");
+        }
+    }
+
+    /// Mutation check: leave out either check of `is_file`, or the size limit.
+    #[test]
+    fn a_missing_or_undecodable_file_is_none() {
+        let none = |path: &std::path::Path| drawn_at(path).is_none();
+        assert!(none("/nonexistent/icon.png".as_ref()));
+        assert!(none("/dev/zero".as_ref()));
+        assert!(drawn("junk.png", b"not an image").is_none());
+        assert!(drawn("junk.svg", b"not an svg").is_none());
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A FIFO with no writer must not block the caller.
+        let fifo = dir.path().join("fifo.png");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.expect("mkfifo runs").success());
+        assert!(none(&fifo));
+        // A good image, but for its size.
+        let mut large = png(1, 1, &[255; 4]);
+        assert!(drawn("large.png", &large).is_some());
+        // As large as a good camera's photos.
+        large.resize(20 * 1024 * 1024, 0);
+        assert!(drawn("large.png", &large).is_some());
+        large.resize(super::MAX_FILE as usize + 1, 0);
+        assert!(drawn("large.png", &large).is_none());
     }
 }

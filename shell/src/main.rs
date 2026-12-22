@@ -7,10 +7,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use icedtea_shell::app_icon::{BarIcons, IconWorker};
+use icedtea_shell::bus_link::Bus;
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
 use icedtea_shell::launcher_view;
+use icedtea_shell::notif_client::{NotifUpdate, NotifierProxy};
+use icedtea_shell::notif_icons;
+use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::taskbar::CompositorUpdate;
@@ -19,7 +23,8 @@ use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
 use icedtea_ui::window::Window;
 
 fn main() {
-    icedtea_ui::icons::helper::enter();
+    // Before anything else: this process may be a helper, for one icon.
+    icedtea_ui::icons::helper::enter_with(notif_icons::draw);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -193,6 +198,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Rc::new(Offline)
         }
     };
+
+    // B3: the notification stack is a third surface on its own thread under
+    // `notif_view::supervise`, fed by a forwarder that does all its reading
+    // (fetching cards, decoding images) on a thread of its own, never the
+    // stack's. Notifications are non-critical: whatever fails here, a bus that
+    // cannot be reached or a thread that cannot be started, the bar runs on.
+    let (notif_tx, notif_rx) = std::sync::mpsc::channel::<NotifUpdate>();
+    match NotifierProxy::new(Bus::Session, notif_tx.clone()).map(Arc::new) {
+        Ok(notifier) => {
+            let bridge = notif_view::Bridge::new(notifier.clone(), notif_tx);
+            if notif_view::start(bridge, notif_rx, &notif_view::spawn_named)
+                && let Err(err) = notifier.connect()
+            {
+                tracing::error!(%err, "the notification link could not start; popups disabled");
+            }
+        }
+        Err(err) => tracing::error!(%err, "no notification link; popups disabled"),
+    }
 
     // The clock thread wakes the panel on every minute boundary; the
     // immediate tick seeds `PanelModel.clock` so the clock appears before

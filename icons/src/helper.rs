@@ -157,6 +157,13 @@ pub struct Helper {
     program: PathBuf,
 }
 
+impl Default for Helper {
+    /// This very program, whatever became of its file since it was started.
+    fn default() -> Self {
+        Helper::new("/proc/self/exe")
+    }
+}
+
 /// The one [`install`]ed.
 static INSTALLED: OnceLock<Helper> = OnceLock::new();
 
@@ -178,8 +185,7 @@ pub fn enter_with(draw: Draw) {
         let done = be_helper(draw).is_some();
         std::process::exit(i32::from(!done));
     }
-    // This very program, whatever became of its file since it was started.
-    install(Helper::new("/proc/self/exe"));
+    install(Helper::default());
 }
 
 /// Have icons drawn by `helper` from now on. The first one counts.
@@ -254,8 +260,9 @@ unsafe fn close_each(range: std::ops::Range<i32>) {
     }
 }
 
-/// Draw `job` from the user's icon theme, or the file it names.
-fn draw(job: &Job, done: &mut dyn FnMut(Piece)) {
+/// Draw `job` from the user's icon theme, or the file it names: what [`enter`]
+/// has a helper do.
+pub fn draw(job: &Job, done: &mut dyn FnMut(Piece)) {
     let mut theme = IconTheme::from_icon_env(&IconEnv::from_env());
     let known = job.known.iter().copied().chain(std::iter::repeat(0));
     for ((size, scale), known) in job.sizes.iter().zip(known) {
@@ -437,6 +444,12 @@ impl Helper {
         }
         command.spawn()
     }
+}
+
+/// How many helpers a kill did not end, and that are still there.
+#[must_use]
+pub fn stuck_helpers() -> usize {
+    stuck().len()
 }
 
 /// The helpers that are still stuck.

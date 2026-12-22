@@ -419,4 +419,24 @@ mod tests {
         assert_eq!(found("both"), Some(IconFormat::Png));
         assert_eq!(found("only"), None);
     }
+
+    /// Mutation check: search for `.xpm` files too.
+    #[test]
+    fn an_xpm_does_not_hide_an_icon_that_can_be_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("hicolor");
+        for (at, file) in [("16x16", "app.xpm"), ("48x48", "app.png")] {
+            std::fs::create_dir_all(theme.join(at)).unwrap();
+            std::fs::write(theme.join(at).join(file), b"").unwrap();
+        }
+        std::fs::write(
+            theme.join("index.theme"),
+            "[Icon Theme]\nName=h\nDirectories=16x16,48x48\n\
+             [16x16]\nSize=16\nType=Fixed\n[48x48]\nSize=48\nType=Fixed\n",
+        )
+        .unwrap();
+        let mut theme = IconTheme::with_name_and_roots("hicolor", vec![dir.path().to_path_buf()]);
+        let found = theme.lookup("app", 16, 1, false).map(|file| file.format);
+        assert_eq!(found, Some(IconFormat::Png));
+    }
 }

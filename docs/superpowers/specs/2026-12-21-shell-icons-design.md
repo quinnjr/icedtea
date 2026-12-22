@@ -189,6 +189,9 @@ The helper (`icons/src/helper.rs`):
   and exits, before anything opens a display, a seat, a GPU or D-Bus. The
   helper has no descriptors but its three, an empty environment but for where
   icons are, no way to gain privileges, and it goes when its parent does.
+- **A program with images of its own** calls `enter_with` with what draws them:
+  the shell has the images on its notification cards drawn like this, and leaves
+  every other job to `helper::draw`.
 - **A program that does not call `enter`** has no icons from
   `IconTheme::from_env()`, and says so in its log. It does not draw them itself.
   A theme made from given directories (`IconTheme::with_name_and_roots` and

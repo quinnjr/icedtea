@@ -198,9 +198,9 @@ impl ImageCache {
         };
         if retry {
             let path = self.resolve(url);
-            let decoded = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| skia_rs_safe::codec::decode_image(&bytes).ok());
+            let decoded = std::fs::read(&path).ok().and_then(|bytes| {
+                crate::icons::decode::decode(&bytes, crate::icons::decode::Bounds::CHOSEN)
+            });
             let entry = match decoded {
                 Some(image) => CacheEntry::Decoded(image),
                 None => {

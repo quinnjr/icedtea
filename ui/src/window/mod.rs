@@ -157,6 +157,19 @@ pub fn restyle(
             stack.push((child, Some(std::rc::Rc::clone(&computed))));
         }
     }
+    // The ceiling half of "the root is the surface" (the floor is above), on
+    // the width only and for a tree that opts in: see
+    // `view::render::layout_tree`, which says why the height is then open.
+    let mut available = available;
+    let width = match available.width {
+        taffy::AvailableSpace::Definite(v) => Some(v),
+        _ => None,
+    };
+    let cap = tree.root_width_cap(width);
+    tree.set_size_cap(root, cap, None);
+    if cap.is_some() {
+        available.height = taffy::AvailableSpace::MaxContent;
+    }
     tree.compute(root, available, measure)
 }
 
@@ -1241,6 +1254,20 @@ pub fn allocation_of(
         .and_then(|node| layout.allocation(&node))
 }
 
+/// Every node in `root` that has an id and an allocation, in tree order.
+#[must_use]
+pub fn allocations_of(
+    root: &Node,
+    layout: &crate::layout::LayoutTree,
+) -> Vec<(String, crate::layout::Allocation)> {
+    root.descendants()
+        .filter_map(|node| {
+            let id = node.id()?.as_str().to_owned();
+            Some((id, layout.allocation(&node)?))
+        })
+        .collect()
+}
+
 /// One window: a surface, its retained tree, and the pump that drives them.
 pub struct Window {
     conn: Connection,
@@ -1611,27 +1638,6 @@ impl Window {
         &self.root
     }
 
-    /// Limit where this surface takes pointer input to `rect`, in
-    /// surface-local pixels; `None` restores the whole surface.
-    ///
-    /// For a surface that draws outside its hit area (the launcher's drop
-    /// shadow): a click on the shadow reaches whatever is beneath it.
-    /// Double-buffered: it applies with the next frame's commit.
-    pub fn set_input_region(&self, rect: Option<(i32, i32, i32, i32)>) {
-        let surface = self.surface.wl_surface();
-        match (rect, self.state.compositor.as_ref()) {
-            (Some((x, y, width, height)), Some(compositor)) => {
-                let region = compositor.create_region(&self.qh, ());
-                region.add(x, y, width, height);
-                surface.set_input_region(Some(&region));
-                region.destroy();
-            }
-            _ => {
-                surface.set_input_region(None);
-            }
-        }
-    }
-
     /// Every laid-out node of this window's tree, labelled and centred.
     ///
     /// The live counterpart of `App::probe`, which is offscreen-only: a
@@ -1651,6 +1657,14 @@ impl Window {
     #[must_use]
     pub fn allocation(&self, id: &str) -> Option<crate::layout::Allocation> {
         allocation_of(&self.root, &self.layout, id)
+    }
+
+    /// Every node with an id and its allocation, in tree order: for a caller
+    /// that finds its nodes by an id pattern rather than one id (each card
+    /// of a list, say).
+    #[must_use]
+    pub fn allocations(&self) -> Vec<(String, crate::layout::Allocation)> {
+        allocations_of(&self.root, &self.layout)
     }
 
     /// Hand this window's layout tree to its caller, leaving an empty one
@@ -1841,6 +1855,41 @@ impl Window {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         self.surface.size()
+    }
+
+    /// Limit where the main surface takes pointer and touch input to `rects`,
+    /// in surface-local pixels; `None` gives it back the whole surface.
+    ///
+    /// Input anywhere else passes to whatever is beneath, which is what lets a
+    /// mostly transparent overlay (the notification stack) stay mapped without
+    /// swallowing clicks meant for the windows under it. An empty slice takes
+    /// no input at all. Each rect is rounded outwards to whole pixels.
+    ///
+    /// The region is double-buffered state, so this commits it at once rather
+    /// than waiting for the next frame, which may never come on a settled
+    /// surface. Call it from an `on_frame` hook, after the frame's own commit,
+    /// and only when the region changed.
+    pub fn set_input_region(&self, rects: Option<&[crate::layout::Rect]>) {
+        let surface = self.surface.wl_surface();
+        match rects {
+            None => surface.set_input_region(None),
+            Some(rects) => {
+                let Some(compositor) = &self.state.compositor else {
+                    return;
+                };
+                let region = compositor.create_region(&self.qh, ());
+                for rect in rects {
+                    let (x, y, w, h) = region_rect(rect);
+                    region.add(x, y, w, h);
+                }
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+        }
+        surface.commit();
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "the input region could not be sent");
+        }
     }
 
     /// Set the toplevel's title.
@@ -3197,6 +3246,23 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for WindowState {
     }
 }
 
+/// A layout rect as a `wl_region` rect: `(x, y, width, height)` in whole
+/// pixels, rounded outwards so the region never leaves a sliver of the rect
+/// without input.
+#[must_use]
+pub fn region_rect(rect: &crate::layout::Rect) -> (i32, i32, i32, i32) {
+    let left = rect.x.floor();
+    let top = rect.y.floor();
+    let right = (rect.x + rect.width).ceil();
+    let bottom = (rect.y + rect.height).ceil();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "surface coordinates are far inside i32; `as` saturates anyway"
+    )]
+    let px = |v: f32| v as i32;
+    (px(left), px(top), px(right - left), px(bottom - top))
+}
+
 delegate_noop!(WindowState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
@@ -3598,6 +3664,17 @@ impl Dispatch<wl_touch::WlTouch, ()> for WindowState {
 
 #[cfg(test)]
 mod tests {
+
+    /// A fractional layout rect becomes a region that covers all of it.
+    #[test]
+    fn an_input_region_rect_rounds_outwards() {
+        let rect = crate::layout::Rect::new(10.4, 5.6, 100.2, 20.1);
+        // 10.4..110.6 covers pixels 10..111; 5.6..25.7 covers 5..26.
+        assert_eq!(super::region_rect(&rect), (10, 5, 101, 21));
+        let whole = crate::layout::Rect::new(0.0, 0.0, 360.0, 80.0);
+        assert_eq!(super::region_rect(&whole), (0, 0, 360, 80));
+    }
+
     use super::{SurfaceError, SurfaceStates, node_addr};
     use crate::css::node::Node;
     use std::error::Error;
@@ -4333,5 +4410,101 @@ mod tests {
             !release_matches(None, 7),
             "a slot the pool never had is not ours"
         );
+    }
+}
+
+#[cfg(test)]
+mod root_size_tests {
+    use super::{StyleMap, restyle};
+    use crate::css::cascade::CompiledSheet;
+    use crate::css::computed::ResolveEnv;
+    use crate::css::node::Node;
+    use crate::layout::{FixedMeasure, LayoutTree};
+
+    /// A window root holding a 3000 px leaf, restyled into a 300x160
+    /// surface; the root's allocation.
+    fn root_with_wide_leaf(capped: bool) -> crate::layout::Allocation {
+        let root = Node::new("window");
+        let wide = Node::new("label");
+        root.append_child(&wide);
+        let sheet = CompiledSheet::compile("");
+        let env = ResolveEnv::default();
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(capped);
+        let mut styles = StyleMap::new();
+        let mut measure = FixedMeasure(taffy::Size {
+            width: 3000.0,
+            height: 20.0,
+        });
+        restyle(
+            &root,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(160.0),
+            },
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        tree.allocation(&root).expect("root allocation")
+    }
+
+    #[test]
+    fn a_capped_root_is_exactly_the_available_width_whatever_its_content() {
+        // A leaf far wider than the surface must not widen an opted-in root:
+        // the floor keeps it from being narrower, the cap from wider.
+        let alloc = root_with_wide_leaf(true);
+        assert!((alloc.content_box.width - 300.0).abs() < 0.5, "{alloc:?}");
+        assert!((alloc.content_box.height - 160.0).abs() < 0.5, "{alloc:?}");
+    }
+
+    /// Mutation check: leave the height of a capped root definite.
+    #[test]
+    fn a_capped_root_does_not_squeeze_a_column_that_is_too_tall() {
+        let root = Node::new("window");
+        let column = Node::new("column");
+        root.append_child(&column);
+        let labels = [Node::new("label"), Node::new("label")];
+        for label in &labels {
+            column.append_child(label);
+        }
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(true);
+        // An expanding child's flex basis is 0, so it asks for no height.
+        let expanding = crate::layout::ChildLayout {
+            vexpand: true,
+            ..Default::default()
+        };
+        tree.sync(&root).expect("the tree syncs");
+        tree.set_child_layout(&column, expanding);
+        restyle(
+            &root,
+            &CompiledSheet::compile(""),
+            &ResolveEnv::default(),
+            &mut StyleMap::new(),
+            &mut tree,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(300.0),
+                height: taffy::AvailableSpace::Definite(10.0),
+            },
+            &mut FixedMeasure(taffy::Size {
+                width: 50.0,
+                height: 20.0,
+            }),
+        )
+        .expect("the tree lays out");
+        for label in &labels {
+            let alloc = tree.allocation(label).expect("label allocation");
+            assert!(alloc.border_box.height >= 20.0, "{alloc:?}");
+        }
+    }
+
+    #[test]
+    fn by_default_the_root_grows_with_its_content_to_be_clipped() {
+        let alloc = root_with_wide_leaf(false);
+        assert!(alloc.content_box.width >= 3000.0, "{alloc:?}");
     }
 }

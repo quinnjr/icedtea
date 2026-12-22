@@ -276,6 +276,73 @@ fn a_click_on_the_window_still_reaches_the_window_after_a_popup_opened() {
     );
 }
 
+/// A press on what a popup's next view disables is over, as in the window: it
+/// does not count again once that is enabled again.
+///
+/// Mutation check: leave the popup's tree out of `cancel_disabled_press`.
+#[test]
+fn a_press_in_a_popup_ends_as_its_button_is_disabled() {
+    let run = |toggles: usize| {
+        let picked: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let sink = picked.clone();
+        let on = Rc::new(std::cell::Cell::new(true));
+        let app = App::new(
+            (),
+            move |(): &mut (), msg: Msg| match msg {
+                Msg::Open => {
+                    let on = on.clone();
+                    Cmd::OpenPopup {
+                        anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                        positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                        view: Rc::new(move || {
+                            let row = button::<Msg>("row").on_click(Msg::Picked(7));
+                            box_(Orientation::Vertical, [row.sensitive(on.get())])
+                        }),
+                    }
+                }
+                Msg::Picked(0) => {
+                    on.set(!on.get());
+                    Cmd::None
+                }
+                Msg::Picked(id) => {
+                    sink.borrow_mut().push(id);
+                    Cmd::None
+                }
+                Msg::Opened(_) | Msg::Dismissed(_) => Cmd::None,
+            },
+            |(): &()| box_(Orientation::Horizontal, []),
+        )
+        .with_sheet(sheet())
+        .with_fonts(FontDatabase::probe_only());
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let mut script = vec![
+            ScriptStep::Message(Msg::Open),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            ScriptStep::Event(InputEvent::PointerEnter {
+                x: 40.0,
+                y: 10.0,
+                serial: 1,
+                target: SurfaceTarget::Popup(PopupKey::from_raw(0)),
+            }),
+            button(true),
+        ];
+        script.extend((0..toggles).map(|_| ScriptStep::Message(Msg::Picked(0))));
+        script.push(button(false));
+        app.run_offscreen((200, 60), Rc::new(ManualClock::new()), script)
+            .expect("offscreen run");
+        picked.take()
+    };
+    assert_eq!(run(0), [7]);
+    assert!(run(2).is_empty());
+}
+
 #[test]
 fn an_open_popup_is_rebuilt_from_the_model_every_fold() {
     let clock = Rc::new(ManualClock::new());

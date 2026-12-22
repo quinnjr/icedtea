@@ -583,9 +583,10 @@ impl IconTheme {
         self.listener = Some(Arc::new(Listener(Box::new(wake))));
     }
 
-    /// Draw `icon`, an absolute path or a name, from the disk. `known` is the
-    /// version of it there is already.
-    pub(crate) fn piece(
+    /// Draw `icon`, an absolute path or a name, from the disk and here: this is
+    /// for a [`Draw`](crate::helper::Draw). `known` is the version of it there is
+    /// already, or 0.
+    pub fn piece(
         &mut self,
         icon: &OsStr,
         symbolic: bool,

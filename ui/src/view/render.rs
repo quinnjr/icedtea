@@ -304,12 +304,23 @@ pub fn layout_tree(
     // where they are folded into the styles `write_styles` just wrote,
     // immediately before the axes they affect are computed.
     crate::widgets::flush_layout(tree);
+    // The root is the surface: floored at the available size by
+    // `write_styles`, and, on a tree that opts in, its width capped at it
+    // here, so content wider than the surface wraps or ellipsizes inside it
+    // instead of widening the whole layout
+    // (`LayoutTree::set_root_width_capped`). Width only: every minimum here
+    // is an explicit 0, so a height cap would squeeze a too-tall column's
+    // children to nothing instead of letting it overflow and clip. (So would
+    // laying it out for a definite height, which a column fits itself into.)
+    let cap = tree.root_width_cap(available.0);
+    tree.set_size_cap(root, cap, None);
+    let height = available.1.filter(|_| cap.is_none());
     let space = taffy::Size {
         width: available.0.map_or(
             taffy::AvailableSpace::MaxContent,
             taffy::AvailableSpace::Definite,
         ),
-        height: available.1.map_or(
+        height: height.map_or(
             taffy::AvailableSpace::MaxContent,
             taffy::AvailableSpace::Definite,
         ),
@@ -703,6 +714,149 @@ mod tests {
         );
         // Allocations are absolute, so a nested node is offset by its parent.
         assert!(label_alloc.border_box.y >= button_alloc.border_box.y);
+    }
+
+    /// The fixture (window > button > label) laid out as a row (a taskbar)
+    /// in a 200x10 surface, the label measuring 3000x16: `(root, button)`
+    /// allocations.
+    fn lay_out_too_wide(capped: bool) -> (crate::layout::Allocation, crate::layout::Allocation) {
+        let (sheet, env, window, button, label) = fixture();
+        let mut styles = StyleMap::new();
+        let mut anims = Animations::new();
+        restyle_tree(
+            &window,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut anims,
+            Duration::ZERO,
+        );
+        let mut containers: HashMap<NodeAddr, Container> = HashMap::new();
+        containers.insert(
+            node_addr(&window),
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
+        containers.insert(
+            node_addr(&button),
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
+        containers.insert(node_addr(&label), Container::Leaf);
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(capped);
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 3000.0,
+            height: 16.0,
+        });
+        layout_tree(
+            &window,
+            &styles,
+            &containers,
+            &mut tree,
+            &env,
+            (Some(200.0), Some(10.0)),
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        (
+            tree.allocation(&window).expect("window allocation"),
+            tree.allocation(&button).expect("button allocation"),
+        )
+    }
+
+    #[test]
+    fn a_capped_root_is_the_surface_width_whatever_its_content() {
+        let (root, _) = lay_out_too_wide(true);
+        assert!(
+            root.content_box.height >= 16.0,
+            "a too-tall root overflows rather than squeezing its content: {}",
+            root.content_box.height
+        );
+        assert!(
+            (root.content_box.width - 200.0).abs() < 0.5,
+            "the root took its content's width: {}",
+            root.content_box.width
+        );
+    }
+
+    /// Mutation check: lay a capped root out for the height there is.
+    #[test]
+    fn a_capped_root_keeps_the_height_of_a_column_that_is_too_tall() {
+        let (sheet, env, ..) = fixture();
+        let window = Node::new("window");
+        let column = Node::new("column");
+        window.append_child(&column);
+        let labels = [Node::new("label"), Node::new("label")];
+        let mut containers: HashMap<NodeAddr, Container> = HashMap::new();
+        for node in [&window, &column] {
+            let direction = BoxDirection::Column;
+            containers.insert(node_addr(node), Container::Box { direction });
+        }
+        for label in &labels {
+            column.append_child(label);
+            containers.insert(node_addr(label), Container::Leaf);
+        }
+        let mut styles = StyleMap::new();
+        let mut anims = Animations::new();
+        restyle_tree(
+            &window,
+            &sheet,
+            &env,
+            &mut styles,
+            &mut anims,
+            Duration::ZERO,
+        );
+        let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(true);
+        // An expanding child's flex basis is 0, so it asks for no height.
+        let expanding = crate::layout::ChildLayout {
+            vexpand: true,
+            ..Default::default()
+        };
+        tree.sync(&window).expect("the tree syncs");
+        tree.set_child_layout(&column, expanding);
+        let mut measure = crate::layout::FixedMeasure(taffy::Size {
+            width: 50.0,
+            height: 16.0,
+        });
+        layout_tree(
+            &window,
+            &styles,
+            &containers,
+            &mut tree,
+            &env,
+            (Some(200.0), Some(10.0)),
+            &mut measure,
+        )
+        .expect("the tree lays out");
+        for label in &labels {
+            let alloc = tree.allocation(label).expect("label allocation");
+            assert!(alloc.border_box.height >= 16.0, "{alloc:?}");
+        }
+    }
+
+    #[test]
+    fn an_uncapped_root_lets_wide_content_overflow_rather_than_collapse() {
+        // The default: a row wider than its surface (a crowded taskbar)
+        // keeps its content's width, to be clipped at the surface edge,
+        // instead of shrinking every child toward nothing.
+        let (root, button) = lay_out_too_wide(false);
+        assert!(
+            button.border_box.width >= 3000.0,
+            "the button kept its content's width: {}",
+            button.border_box.width
+        );
+        assert!(root.content_box.width >= 3000.0, "{root:?}");
+        // Opted in, the same button is squeezed to the surface.
+        let (_, button) = lay_out_too_wide(true);
+        assert!(
+            button.border_box.width <= 200.5,
+            "the opt-in fits it to the surface: {}",
+            button.border_box.width
+        );
     }
 
     #[test]

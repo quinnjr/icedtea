@@ -281,3 +281,68 @@ window.launcher-surface {
     background-color: #7a2e35;
     color: #ffffff;
 }
+
+/* contrast: unverified — rest gates assert paint, not contrast */
+/* B3: the notification stack (`notif_view`). Its surface stays mapped and
+   transparent wherever there is no card (`style::notif_sheet_for` clears the
+   window background for that surface alone); its input region follows the
+   stack, so the empty part passes clicks through. Colours follow the bar's
+   dark chrome. */
+.notification {
+    background-color: rgba(28, 28, 34, 0.96);
+    color: #e6e6e6;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    padding: 6px 8px;
+}
+
+/* A critical card keeps the same metrics and carries the accent the bar uses
+   for attention. */
+.notification.critical {
+    border-color: #f38ba8;
+}
+
+.notification .app-name {
+    font-size: 0.85em;
+    margin-left: 6px;
+}
+
+.notification .summary {
+    font-weight: bold;
+}
+
+.notification .icon {
+    min-width: 20px;
+    min-height: 20px;
+}
+
+.notification button.notification-content {
+    padding: 4px 2px;
+}
+
+/* The body and the close glyph sit in flat buttons, and every theme gives
+   `button` its own (light themes: dark) text colour; `.flat` clears only the
+   background, so restate the card's colour or the text vanishes into the dark
+   card. Action buttons keep the theme's button look, colours and all. */
+.notification button.flat {
+    color: #e6e6e6;
+}
+
+/* Hover and press likewise: the light themes give `button.flat` a light
+   background for both, and the card's light text would vanish into it. Lift
+   the dark card instead, by the same amounts in every theme. */
+.notification button.flat:hover {
+    color: #e6e6e6;
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: none;
+}
+
+.notification button.flat:active {
+    color: #e6e6e6;
+    background-color: rgba(255, 255, 255, 0.18);
+    background-image: none;
+}
+
+.notification .actions button {
+    margin: 2px;
+}

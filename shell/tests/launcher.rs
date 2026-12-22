@@ -1263,6 +1263,25 @@ fn the_context_menu_anchor_is_in_window_frame_space() {
     );
 }
 
+/// The rail's entries fill its column, and the content starts where the padding of
+/// its own column ends, with no gap besides. Mutation check: give either of them
+/// a margin, which counts.
+#[test]
+fn the_rail_is_one_gap_from_the_content() {
+    let dir = app_dir();
+    let (model, _) = seeded_model(&dir);
+    let probe = probe(Theme::Dark, model);
+    let rail = border_box_of(&probe, "launcher_rail");
+    let actions = border_box_of(&probe, "launcher_rail_actions");
+    let content = border_box_of(&probe, "launcher_content");
+    assert_eq!((actions.x, actions.width), (rail.x, rail.width));
+    let gap = content.x - (rail.x + rail.width);
+    assert!(
+        (gap - 20.0).abs() < 0.5,
+        "one 20px gap between the rail and the content, not {gap}px: {rail:?} {content:?}"
+    );
+}
+
 /// Acceptance (spec §1–§2): the Win10 shape end to end. Pinned rests as a left
 /// rail beside the pinned body with the `All apps ›` toggle on the header; the
 /// rendered toggle's own click folds through the real `update` into `AllApps`;

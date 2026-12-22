@@ -75,6 +75,13 @@ impl Picture {
         self.symbolic
     }
 
+    /// Whether there is nothing to see in it, in any colours.
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        let pixel = if self.symbolic { 8 } else { 4 };
+        self.pixels.chunks_exact(pixel).all(|px| px[pixel - 1] == 0)
+    }
+
     pub(crate) fn bytes(&self) -> &Arc<[u8]> {
         &self.pixels
     }
@@ -107,7 +114,8 @@ impl Picture {
     }
 
     /// [`coloured`](Self::coloured), to draw with skia.
-    pub(crate) fn image(&self, palette: &Palette) -> Option<Image> {
+    #[must_use]
+    pub fn image(&self, palette: &Palette) -> Option<Image> {
         let info = ImageInfo::new(self.side, self.side, ColorType::Rgba8888, AlphaType::Premul);
         let row = usize::try_from(self.side).ok()? * 4;
         Image::from_raster_data(&info, &self.coloured(palette), row)

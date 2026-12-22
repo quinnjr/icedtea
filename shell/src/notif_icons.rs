@@ -1,0 +1,477 @@
+//! The pictures on notification cards.
+//!
+//! An app names files and icons of the theme for its card, and may send
+//! pixels besides ([`Icon`]). A file is whatever the app says it is, so it is
+//! found, read and decoded in a process of its own, as every icon is
+//! ([`icedtea_ui::icons::helper`], which has the limits and what is taken from
+//! it). A helper draws one name at one scale:
+//!
+//! ```text
+//!   IconLoader ──(notification:name, scale)──▶ a helper: this very program
+//!        ▲                                     again, whose `main` has it [`draw`]
+//!        └──────────── a Picture ───────────────────┘
+//! ```
+//!
+//! One that got to its end has the last word on a name. One that did not says
+//! nothing about the image: by [`NAME_DEADLINE`] it is twice over what its
+//! processor time comes to, so either the disk does not answer or the machine is
+//! busy. The card asks again after a pause, a few times ([`LATE_PAUSES`]).
+//!
+//! Pixels an app sent need none of this: they are at most 128 a side by the
+//! time they get here ([`icedtea_contract::notifications::MAX_ICON_SIDE`]),
+//! and averaging those is less work than starting a process.
+//!
+//! At most [`MAX_HELPERS`] run at once, and one of them for any one app. The
+//! next to run is of the app that had its turn longest ago. (An app can lie
+//! about its name, but only cards on screen are waited for, a handful, and
+//! each for [`CARD_DEADLINE`] at most.) A helper that a kill does not end, its
+//! disk gone from under it, gives its place up all the same. Its app then gets
+//! no other until those have ended, and no app does once [`MAX_STUCK`] have one.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use icedtea_contract::{Icon, NotificationKey, Pixels};
+use icedtea_ui::css::value::Rgba;
+use icedtea_ui::icons::helper::{self, End, Helper, Job, Piece};
+use icedtea_ui::icons::{Palette, Picture};
+use icedtea_ui::widgets::picture::DecodedPicture;
+
+/// A card icon's side, in logical pixels. Every icon is drawn into this box,
+/// whatever its own size.
+pub(crate) const ICON_SIZE: u32 = 20;
+
+/// The largest output scale icons are drawn for.
+pub(crate) const MAX_SCALE: u32 = 4;
+const _: () = assert!(ICON_SIZE * MAX_SCALE <= icedtea_contract::notifications::MAX_ICON_SIDE);
+
+/// The colour of a card's text (`.notification` in `style.css`), and so of a
+/// symbolic icon beside it.
+const TEXT_COLOUR: Rgba = {
+    const LEVEL: f32 = 0xe6 as f32 / 255.0;
+    Rgba {
+        r: LEVEL,
+        g: LEVEL,
+        b: LEVEL,
+        a: 1.0,
+    }
+};
+
+/// What the icon of a [`Job`] begins with if the rest is what an app calls the
+/// image of its notification. (An installed app whose `Icon=` begins like that
+/// gets one of those instead, which is no more than any app may ask for.)
+const NOTIFICATION: &str = "notification:";
+
+/// How long a helper has for one of an icon's names, from its start on. Then
+/// the next one has its turn. It is for what waits, not for what works: a
+/// helper that only computes is out of processor time (a second) before that,
+/// unless it gets less than half of a processor.
+const NAME_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long all of one icon's names may take together.
+const CARD_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long a card waits before it asks again for an icon that was late: after
+/// the first time, after the second, and then no more.
+pub(crate) const LATE_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+
+/// The most helpers at once.
+const MAX_HELPERS: usize = 2;
+
+/// The most apps with a helper that a kill did not end.
+const MAX_STUCK: usize = 8;
+
+/// How many apps are remembered by when they last had a turn: more than have
+/// cards on screen.
+const MAX_SERVED: usize = 16;
+
+/// Draw `job` in a helper: this shell's way to
+/// ([`enter_with`](helper::enter_with)).
+pub fn draw(job: &Job, done: &mut dyn FnMut(Piece)) {
+    match job
+        .icon
+        .to_str()
+        .and_then(|icon| icon.strip_prefix(NOTIFICATION))
+    {
+        Some(name) => draw_named(name, job, done),
+        None => helper::draw(job, done),
+    }
+}
+
+/// The image `name` stands for: a file's path or URI, or else an icon of the
+/// user's theme, with colours of its own or, if there is none, symbolic.
+fn draw_named(name: &str, job: &Job, done: &mut dyn FnMut(Piece)) {
+    let icons = match icon_path(name) {
+        Some(path) => vec![path.into()],
+        None => vec![name.into(), format!("{name}-symbolic").into()],
+    };
+    let mut left = icons.into_iter().peekable();
+    while let Some(icon) = left.next() {
+        let mut pieces = Vec::new();
+        let job = Job {
+            icon,
+            ..job.clone()
+        };
+        helper::draw(&job, &mut |piece| pieces.push(piece));
+        let is_drawn = |piece: &Piece| match piece {
+            Piece::Picture { picture, .. } => !picture.is_blank(),
+            Piece::Same => true,
+            Piece::Nothing { .. } => false,
+        };
+        if left.peek().is_some() && !pieces.iter().all(is_drawn) {
+            continue;
+        }
+        for piece in pieces {
+            // With nothing to see in it, the app's initial says more.
+            done(match piece {
+                Piece::Picture { version, .. } if !is_drawn(&piece) => Piece::Nothing { version },
+                _ => piece,
+            });
+        }
+        return;
+    }
+}
+
+/// The file an `app_icon`/`image-path` names: an absolute path or a local
+/// `file://` URI (`file:///p` or `file://localhost/p`, percent-escapes
+/// decoded). `None` for a themed icon's name, or another host's file.
+fn icon_path(name: &str) -> Option<PathBuf> {
+    let path = match name.strip_prefix("file://") {
+        Some(uri) => percent_decode(uri.strip_prefix("localhost").unwrap_or(uri))?,
+        None => name.to_string(),
+    };
+    path.starts_with('/').then(|| PathBuf::from(path))
+}
+
+/// `%XX` escapes decoded; `None` for a malformed escape or non-UTF-8 result.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let digit = |at: usize| char::from(*bytes.get(at)?).to_digit(16);
+            out.push(u8::try_from(digit(i + 1)? * 16 + digit(i + 2)?).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What a helper made of one of an icon's names.
+enum Drawn {
+    Image(Picture),
+    /// There is nothing to draw, or nothing that can be: nor will there be the
+    /// next time.
+    Never,
+    /// It did not get to its end. It may the next time.
+    Late,
+    /// Nor did it end when it was killed.
+    Stuck,
+}
+
+/// What a helper is asked for to have `name` for an output of this `scale`.
+#[must_use]
+pub fn job_for(name: &str, scale: u32) -> Job {
+    Job {
+        icon: OsString::from(format!("{NOTIFICATION}{name}")),
+        symbolic: false,
+        sizes: vec![(ICON_SIZE, scale)],
+        known: Vec::new(),
+    }
+}
+
+/// Have `helper` draw `name` for an output of this `scale`, by `deadline` or not
+/// at all.
+fn ask(helper: &Helper, name: &str, scale: u32, deadline: Instant) -> Drawn {
+    let mut drawing = helper.draw(&job_for(name, scale), deadline);
+    match (drawing.end, drawing.pieces.pop()) {
+        (End::Finished, Some(Piece::Picture { picture, .. })) => Drawn::Image(picture),
+        (End::Finished, _) => Drawn::Never,
+        (End::Cut, _) => Drawn::Late,
+        (End::Stuck, _) => Drawn::Stuck,
+    }
+}
+
+/// An icon to make for the card of `key`, on an output of this `scale`.
+#[derive(Clone, Debug)]
+pub struct IconJob {
+    pub key: NotificationKey,
+    pub scale: u32,
+    pub app: String,
+    pub icon: Icon,
+}
+
+/// What became of an [`IconJob`].
+#[derive(Clone, Debug)]
+pub struct LoadedIcon {
+    pub key: NotificationKey,
+    pub scale: u32,
+    /// `None`: nothing it named was drawn.
+    pub image: Option<DecodedPicture>,
+    /// A name before the one that `image` is of was late ([`Drawn::Late`]):
+    /// there may be a better one to be had.
+    pub late: bool,
+}
+
+/// `pixels`, as a card on an output of this `scale` draws them.
+pub(crate) fn from_pixels(pixels: Option<Pixels>, scale: u32) -> Option<DecodedPicture> {
+    DecodedPicture::from_pixels(pixels?, ICON_SIZE * scale)
+}
+
+/// Makes the icons of the cards on screen, a few at a time; see the module's
+/// own doc.
+pub struct IconLoader(Arc<Shared>);
+
+struct Shared {
+    helper: Helper,
+    done: Box<dyn Fn(LoadedIcon) + Send + Sync>,
+    queue: Mutex<Queue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    wanted: Vec<IconJob>,
+    /// The app, notification and scale of each job that has a thread.
+    running: Vec<(String, NotificationKey, u32)>,
+    /// The apps that had a turn, the last one last.
+    served: VecDeque<String>,
+    /// The apps with a helper that was killed and is not gone.
+    stuck: Vec<String>,
+}
+
+impl Queue {
+    /// The next job to run, if there is room for one: it is running then.
+    fn take(&mut self) -> Option<IconJob> {
+        if self.running.len() >= MAX_HELPERS {
+            return None;
+        }
+        let turn = |app: &String| self.served.iter().position(|a| a == app);
+        let (at, _) = self
+            .wanted
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| self.running.iter().all(|(app, ..)| *app != job.app))
+            .min_by_key(|(_, job)| turn(&job.app))?;
+        let job = self.wanted.remove(at);
+        self.served.retain(|app| *app != job.app);
+        self.served.push_back(job.app.clone());
+        if self.served.len() > MAX_SERVED {
+            self.served.pop_front();
+        }
+        self.running.push((job.app.clone(), job.key, job.scale));
+        Some(job)
+    }
+
+    /// Whether `app` may have a helper, now that so many are stuck.
+    fn may_start(&mut self, app: &str, stuck_helpers: usize) -> bool {
+        if stuck_helpers == 0 {
+            self.stuck.clear();
+        }
+        self.stuck.len() < MAX_STUCK && self.stuck.iter().all(|of| of != app)
+    }
+
+    fn is_running(&self, key: NotificationKey, scale: u32) -> bool {
+        self.running
+            .iter()
+            .any(|(_, k, s)| (*k, *s) == (key, scale))
+    }
+}
+
+impl IconLoader {
+    /// `done` is told of every icon asked for, on a thread of the loader's,
+    /// unless [`IconLoader::want`] is called again without it first.
+    pub fn new(helper: Helper, done: impl Fn(LoadedIcon) + Send + Sync + 'static) -> Self {
+        IconLoader(Arc::new(Shared {
+            helper,
+            done: Box::new(done),
+            queue: Mutex::default(),
+        }))
+    }
+
+    /// Make these icons, in place of whatever was still waiting. Never blocks.
+    pub fn want(&self, mut jobs: Vec<IconJob>) {
+        let mut start = Vec::new();
+        {
+            let mut queue = self.0.queue();
+            jobs.retain(|job| !queue.is_running(job.key, job.scale));
+            queue.wanted = jobs;
+            while let Some(job) = queue.take() {
+                start.push(job);
+            }
+        }
+        for job in start {
+            let (key, scale) = (job.key, job.scale);
+            let shared = Arc::clone(&self.0);
+            let started = std::thread::Builder::new()
+                .name("notif-icon".into())
+                .spawn(move || shared.work(job));
+            if let Err(err) = started {
+                tracing::warn!(%err, "no thread to load an icon");
+                self.0.finish(LoadedIcon {
+                    key,
+                    scale,
+                    image: None,
+                    late: true,
+                });
+            }
+        }
+    }
+}
+
+impl Shared {
+    /// Nothing panics with the queue locked, so it is as good poisoned.
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Do `job`, and then every other there is room for.
+    fn work(&self, mut job: IconJob) {
+        loop {
+            self.finish(self.load(job));
+            // (Not in the same breath: `want` may start the next one itself.)
+            let Some(next) = self.queue().take() else {
+                return;
+            };
+            job = next;
+        }
+    }
+
+    /// The first of the icon's names that a helper can draw, or its pixels.
+    fn load(&self, job: IconJob) -> LoadedIcon {
+        let IconJob {
+            key,
+            scale,
+            app,
+            icon,
+        } = job;
+        let end = Instant::now() + CARD_DEADLINE;
+        let (mut drawn, mut late) = (None, false);
+        for name in &icon.names {
+            let now = Instant::now();
+            let stuck = helper::stuck_helpers();
+            if now >= end || !self.queue().may_start(&app, stuck) {
+                late = true;
+                break;
+            }
+            match ask(&self.helper, name, scale, end.min(now + NAME_DEADLINE)) {
+                Drawn::Image(picture) => {
+                    drawn = DecodedPicture::from_icon(&picture, &Palette::for_color(TEXT_COLOUR));
+                    break;
+                }
+                Drawn::Never => {}
+                Drawn::Late => late = true,
+                Drawn::Stuck => {
+                    late = true;
+                    self.queue().stuck.push(app.clone());
+                }
+            }
+        }
+        LoadedIcon {
+            key,
+            scale,
+            image: drawn.or_else(|| from_pixels(icon.pixels, scale)),
+            late,
+        }
+    }
+
+    /// Off the list first: one asked for from here on is a new job, and one
+    /// asked for before is this one.
+    fn finish(&self, icon: LoadedIcon) {
+        let mut queue = self.queue();
+        let done = (icon.key, icon.scale);
+        queue.running.retain(|(_, k, s)| (*k, *s) != done);
+        drop(queue);
+        (self.done)(icon);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notif_client::test_key;
+
+    /// Mutation check: let `style.css` have another colour.
+    #[test]
+    fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
+        let sheet = include_str!("../style.css");
+        let rule = sheet
+            .split_once("\n.notification {")
+            .expect("the card's rule")
+            .1;
+        let colour = rule.split_once("\n    color: #").expect("its colour").1;
+        let level = u8::from_str_radix(&colour[..2], 16).expect("hex");
+        assert_eq!(&colour[..7], format!("{level:02x}{level:02x}{level:02x};"));
+        let Rgba { r, g, b, a } = TEXT_COLOUR;
+        assert_eq!([r, g, b], [f32::from(level) / 255.0; 3]);
+        assert_eq!(a, 1.0);
+    }
+
+    #[test]
+    fn icon_paths_accept_absolute_paths_and_local_file_uris_only() {
+        let path = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(icon_path("/a/b.png"), path("/a/b.png"));
+        assert_eq!(icon_path("file:///a/my%20icon.png"), path("/a/my icon.png"));
+        assert_eq!(icon_path("file://localhost/a/b.png"), path("/a/b.png"));
+        assert_eq!(icon_path("file://elsewhere/a/b.png"), None);
+        assert_eq!(icon_path("mail-unread"), None);
+        assert_eq!(icon_path("file://relative"), None);
+        // Hex digits only, though the number parser takes a sign.
+        for bad in ["%zz", "%+5", "%-5", "% 5", "%5", "%é"] {
+            assert_eq!(icon_path(&format!("file:///bad{bad}")), None, "{bad}");
+        }
+    }
+
+    /// Mutation check: have `may_start` forget the app, the limit, or that they
+    /// have ended.
+    #[test]
+    fn a_stuck_helper_costs_its_app_the_next_and_no_place() {
+        let mut queue = Queue::default();
+        queue.stuck.push("hog".into());
+        assert!(!queue.may_start("hog", 1) && queue.may_start("chat", 1));
+        for app in 1..MAX_STUCK {
+            queue.stuck.push(app.to_string());
+        }
+        assert!(
+            !queue.may_start("chat", MAX_STUCK),
+            "there are enough of them"
+        );
+        assert!(queue.may_start("hog", 0) && queue.stuck.is_empty());
+    }
+
+    /// Mutation check: take the first job whatever its app, or two of one app;
+    /// or forget who was served.
+    #[test]
+    fn apps_take_turns_and_each_has_one_helper_at_most() {
+        let mut queue = Queue::default();
+        let apps = ["hog", "hog", "pest", "pest", "chat"];
+        let job = |app: &str, id| IconJob {
+            key: test_key(id),
+            scale: 1,
+            app: app.to_string(),
+            icon: Icon::default(),
+        };
+        let jobs = apps.iter().zip(1..).map(|(app, id)| job(app, id));
+        queue.wanted = jobs.collect();
+        let mut order = Vec::new();
+        for _ in 0..apps.len() {
+            while let Some(job) = queue.take() {
+                order.push(job.key.id);
+            }
+            assert!(queue.running.len() <= MAX_HELPERS);
+            // The one that has run longest ends.
+            queue.running.remove(0);
+        }
+        assert_eq!(order, [1, 3, 5, 2, 4]);
+        // Nor does it get the other place because no one else wants it.
+        assert!(queue.running.is_empty());
+        queue.wanted = [6, 7].map(|id| job("hog", id)).into();
+        assert!(queue.take().is_some() && queue.take().is_none());
+    }
+}

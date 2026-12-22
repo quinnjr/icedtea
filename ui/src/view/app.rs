@@ -180,6 +180,8 @@ fn fire_pointer_handlers<Msg: Clone + 'static>(
 
 /// The focus half of [`fire_pointer_handlers`]: `on_focus_in`/`on_focus_out`,
 /// on the node the focus moved to or from and on every container around it.
+/// `on_hover` rides along for the same reason: the pointer entering or leaving
+/// a node reaches every container around it, whatever its controllers do.
 fn fire_focus_handlers<Msg: Clone + 'static>(
     event: &Event,
     handlers: &Handlers<Msg>,
@@ -187,6 +189,8 @@ fn fire_focus_handlers<Msg: Clone + 'static>(
     match event {
         Event::FocusIn { .. } => handlers.fire_unit(EventKind::FocusIn),
         Event::FocusOut => handlers.fire_unit(EventKind::FocusOut),
+        Event::PointerEnter { .. } => handlers.fire_bool(EventKind::Hover, true),
+        Event::PointerLeave => handlers.fire_bool(EventKind::Hover, false),
         _ => None,
     }
 }
@@ -241,6 +245,8 @@ fn deliver_reporting<Msg: Clone + 'static>(
     }
     let mut out = Vec::new();
     let mut handled = false;
+    // How many nodes, from the root, a taken release has yet to reach.
+    let mut unreleased = 0;
     let last = path.len() - 1;
     // P0-D8's bubble pass, and the capture pass before it, hand the *same*
     // `Event` to every node on the path — and `local` is relative to the node
@@ -330,9 +336,21 @@ fn deliver_reporting<Msg: Clone + 'static>(
             // the target and a handled target never lets it bubble.
             if ecx.handled && !matches!(event, Event::PointerCancel) {
                 handled = true;
+                let release = matches!(event, Event::PointerUp { button, .. }
+                    if *button == crate::window::layer::BTN_LEFT);
+                if release && phase != Phase::Capture {
+                    unreleased = index;
+                }
                 break 'phases;
             }
         }
+    }
+    // The nodes a taken release never bubbled to may have seen its press (a
+    // button holding a label whose link was clicked): the press is over for
+    // them too.
+    if unreleased > 0 {
+        let (msgs, _) = deliver_reporting(roots, &path[..unreleased], &Event::PointerCancel, cx);
+        out.extend(msgs);
     }
     (out, handled)
 }
@@ -604,6 +622,8 @@ pub struct App<M, Msg> {
     autofocus_first: bool,
     /// The node autofocus prefers, from [`App::with_autofocus_id`].
     autofocus_id: Option<Rc<str>>,
+    /// Opt-in, see [`App::with_root_width_capped`].
+    root_width_capped: bool,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
     /// Observes the live window once per rendered frame (M5-D5's `on_frame`).
@@ -638,6 +658,15 @@ struct Runtime<Msg> {
     focus: FocusRing,
     grab: ImplicitGrab,
     hovered: Option<Node>,
+    /// `hovered` and its ancestors as they were when the pointer entered it,
+    /// outermost first: when it leaves the tree, the ones still in it are
+    /// owed the leave ([`leaving`]).
+    hovered_path: Vec<Node>,
+    /// The path to the node the pointer's grab began on, for when that node goes
+    /// while the button is down.
+    grab_path: Vec<Node>,
+    /// Whether the pointer is on the surface, over a node or not.
+    pointer_inside: bool,
     /// The node the last `Event::FocusIn` was delivered to.
     ///
     /// `FocusRing` records who holds the focus but not that the change has
@@ -861,6 +890,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             frame_hook: None,
             autofocus_first: false,
             autofocus_id: None,
+            root_width_capped: false,
             press_dismisses_popups: false,
             drag_seat: None,
         }
@@ -958,6 +988,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         self
     }
 
+    /// Opt in to a root exactly as wide as the surface: content wider than it
+    /// wraps or ellipsizes inside instead of widening the layout (see
+    /// [`crate::layout::LayoutTree::set_root_width_capped`] for why it is
+    /// not the default). The notification stack sets it; its cards must fit.
+    #[must_use]
+    pub fn with_root_width_capped(mut self, on: bool) -> Self {
+        self.root_width_capped = on;
+        self
+    }
+
     /// Opt in to open-time focus landing: a `KeyboardEnter` that finds an
     /// empty focus ring focuses the first focusable node in reading order,
     /// so typing reaches (e.g.) the launcher's search box with no prior
@@ -1049,7 +1089,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // Same body as `run`'s per-frame pass, minus the surface: build the
         // view from the model, reconcile it into instances, restyle the
         // whole tree, then lay out against `size` as the available space.
-        let App { model, view, .. } = self;
+        let App {
+            model,
+            view,
+            root_width_capped,
+            ..
+        } = self;
         let env = ResolveEnv::default();
         let root = Node::with_classes(Kind::Window.css_name(), Kind::Window.base_classes());
         let mut instances: Vec<Instance<Msg>> = Vec::new();
@@ -1057,6 +1102,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut styles = StyleMap::new();
         let mut anims = Animations::new();
         let mut tree = LayoutTree::new();
+        tree.set_root_width_capped(root_width_capped);
         {
             let mut cx = BuildCx {
                 sheet: &sheet,
@@ -1215,12 +1261,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -1734,12 +1787,19 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
                 .iter()
                 .any(|popup| popup.root.is_ancestor_of(node))
         };
-        if rt.hovered.as_ref().is_some_and(closing) {
+        // The pointer may be in it and over nothing, so the surface counts too.
+        let inside = match rt.pointer_target {
+            SurfaceTarget::Popup(key) => rt.popups[index..].iter().any(|p| p.key == key),
+            SurfaceTarget::Window => false,
+        };
+        if inside || rt.hovered.as_ref().is_some_and(closing) {
             rt.hovered = None;
+            rt.pointer_inside = false;
         }
         // So does a button held on it, whose release will never arrive: the
         // grab would send everything after it to the dead node.
-        if rt.grab.target().is_some_and(|node| closing(&node)) {
+        // By the whole path: the node itself may be gone already.
+        if rt.grab.target().is_some() && rt.grab_path.iter().any(closing) {
             rt.grab = ImplicitGrab::default();
         }
         if rt.dnd.as_ref().is_some_and(|drag| closing(&drag.source)) {
@@ -1979,7 +2039,7 @@ pub fn is_hidden(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
 /// Whether the pressed widget, or one between it and `source`, is moving
 /// something of its own: the press is its drag, not the source's.
 fn drags_itself<Msg: Clone + 'static>(rt: &Runtime<Msg>, source: &Node) -> bool {
-    let Some(pressed) = rt.grab.target() else {
+    let Some(pressed) = held(rt) else {
         return false;
     };
     path_to(&rt.instances, &pressed)
@@ -2247,9 +2307,63 @@ fn route<Msg: Clone + 'static>(
     out
 }
 
+/// The node that whatever becomes of the press that began the grab is for: the
+/// one that was pressed, or the innermost around it that is still in the tree. A
+/// text that went while the button around it is held leaves the press to that
+/// button. `None` while nothing is pressed.
+fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
+    let pressed = rt.grab.target()?;
+    let alive = |node: &&Node| !path_to(&rt.instances, node).is_empty();
+    let left = rt.grab_path.iter().rev().find(alive).cloned();
+    Some(left.unwrap_or(pressed))
+}
+
+/// End the press on what the view just applied disabled, and the drag it armed:
+/// it would go on acting on motion and time until the release.
+fn cancel_disabled_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) {
+    let popup = match rt.pointer_target {
+        SurfaceTarget::Window => None,
+        SurfaceTarget::Popup(key) => match rt.popups.iter().position(|p| p.key == key) {
+            Some(index) => Some(index),
+            None => return,
+        },
+    };
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    if let Some(node) = held(rt).filter(is_insensitive) {
+        if rt.dnd.as_ref().is_some_and(|d| !d.session.is_dragging()) {
+            rt.dnd = None;
+        }
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let msgs = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
+        rt.queue.extend(msgs);
+    }
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+}
+
 /// The node an event at `(x, y)` is aimed at, and the point in its own space.
 fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node, (f32, f32))> {
-    if let Some(target) = rt.grab.target() {
+    if let Some(target) = held(rt) {
         let local = rt
             .layout
             .allocation(&target)
@@ -2273,50 +2387,23 @@ fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node,
         .map(|hit| (hit.node.clone(), hit.local))
 }
 
-/// End the press on a widget that was disabled under it: the release is no
-/// click, and nothing it was dragging or repeating goes on. Returns whether
-/// there was one, which no longer looks pressed.
-fn cancel_disabled_press<Msg: Clone + 'static>(
-    rt: &mut Runtime<Msg>,
-    fonts: &mut FontDatabase,
-    icons: &mut IconTheme,
-    clipboard: &mut Clipboard,
-    clock: &Rc<dyn Clock>,
-) -> bool {
-    let Some(node) = rt.grab.target().filter(is_insensitive) else {
-        return false;
-    };
-    rt.grab = ImplicitGrab::default();
-    // One that has begun is over with the release, which it still gets.
-    if rt
-        .dnd
-        .as_ref()
-        .is_some_and(|drag| !drag.session.is_dragging())
-    {
-        rt.dnd = None;
-    }
-    let popup = rt.popups.iter().position(|p| p.root.is_ancestor_of(&node));
-    if let Some(index) = popup {
-        swap_popup_tree(rt, index);
-    }
-    let path = path_to(&rt.instances, &node);
-    let mut cx = Dispatch {
-        styles: &rt.styles,
-        tree: &rt.layout,
-        focus: &mut rt.focus,
-        clipboard,
-        icons,
-        fonts,
-        clock,
-        env: &rt.env,
-        cmds: &mut rt.cmds,
-    };
-    let produced = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
-    rt.queue.extend(produced);
-    if let Some(index) = popup {
-        swap_popup_tree(rt, index);
-    }
-    true
+/// The pointer is now over `node`.
+fn enter<Msg: Clone + 'static>(rt: &mut Runtime<Msg>, node: Node) {
+    rt.hovered_path = path_to(&rt.instances, &node);
+    rt.hovered = Some(node);
+}
+
+/// The pointer has left the hovered node: the node to tell. A node that is no
+/// longer in the tree cannot hear of it, but the ancestors that outlived it
+/// (the card whose text was replaced under the pointer) heard the enter
+/// through it, and would wait for the leave for ever: it goes to the innermost
+/// of those, and on up from there. `None` when there is nothing to tell.
+fn leaving<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) -> Option<Node> {
+    rt.hovered.take()?;
+    let path = std::mem::take(&mut rt.hovered_path);
+    path.into_iter()
+        .rev()
+        .find(|node| !path_to(&rt.instances, node).is_empty())
 }
 
 /// Bring the hover up to date with a new layout under a pointer that did not
@@ -2330,24 +2417,32 @@ fn rehover<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> bool {
-    let cancelled = cancel_disabled_press(rt, fonts, icons, clipboard, clock);
-    let Some(old) = rt.hovered.clone() else {
-        return cancelled;
-    };
     // A popup's nodes live in its own tree, and a press keeps its target.
-    if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
-        return cancelled;
+    if !rt.pointer_inside
+        || rt.pointer_target != SurfaceTarget::Window
+        || rt.grab.target().is_some()
+    {
+        return false;
     }
     let (x, y) = rt.last_pointer;
     let target = aim(rt, x, y);
-    let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
-        return cancelled;
+    let same = match (rt.hovered.as_ref(), target.as_ref()) {
+        (Some(old), Some((new, _))) => old.ptr_eq(new),
+        (None, None) => true,
+        _ => false,
     };
-    rt.hovered = Some(new.clone());
-    for (node, ev) in [
-        (old, Event::PointerLeave),
-        (new, Event::PointerEnter { local }),
-    ] {
+    if same {
+        return false;
+    }
+    let mut pending = Vec::new();
+    if let Some(old) = leaving(rt) {
+        pending.push((old, Event::PointerLeave));
+    }
+    if let Some((new, local)) = target {
+        pending.push((new.clone(), Event::PointerEnter { local }));
+        enter(rt, new);
+    }
+    for (node, ev) in pending {
         let path = path_to(&rt.instances, &node);
         let mut cx = Dispatch {
             styles: &rt.styles,
@@ -2415,13 +2510,14 @@ fn route_surface<Msg: Clone + 'static>(
                 (None, None) => true,
                 _ => false,
             };
+            rt.pointer_inside = true;
             if !same {
-                if let Some(old) = rt.hovered.take() {
+                if let Some(old) = leaving(rt) {
                     pending.push((old, Event::PointerLeave));
                 }
                 if let Some((node, local)) = target.clone() {
                     pending.push((node.clone(), Event::PointerEnter { local }));
-                    rt.hovered = Some(node);
+                    enter(rt, node);
                 }
             }
             if let Some((node, local)) = target {
@@ -2444,7 +2540,7 @@ fn route_surface<Msg: Clone + 'static>(
                     DragTransition::BeganDragging => {
                         // The press is over for everything it reached, not
                         // just the source: no release will follow it.
-                        let pressed = rt.grab.target().unwrap_or_else(|| drag.source.clone());
+                        let pressed = held(rt).unwrap_or_else(|| drag.source.clone());
                         pending.push((pressed, Event::PointerCancel));
                         pending.push((drag.source.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The
@@ -2497,7 +2593,8 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::PointerLeave => {
-            if let Some(old) = rt.hovered.take() {
+            rt.pointer_inside = false;
+            if let Some(old) = leaving(rt) {
                 pending.push((old, Event::PointerLeave));
             }
         }
@@ -2513,7 +2610,9 @@ fn route_surface<Msg: Clone + 'static>(
             let (x, y) = rt.last_pointer;
             if let Some((node, local)) = aim(rt, x, y) {
                 if *pressed {
-                    rt.grab.press(*button, &node);
+                    if rt.grab.press(*button, &node) {
+                        rt.grab_path = path_to(&rt.instances, &node);
+                    }
                     // M6: arm a drag before `node` moves into `pending`. One
                     // drag at a time — a press while one is tracked is only
                     // a press — and only `BTN_LEFT` arms.
@@ -2559,14 +2658,17 @@ fn route_surface<Msg: Clone + 'static>(
                             .as_ref()
                             .is_some_and(|drag| drag.session.is_dragging());
                     if !ends_drag {
-                        pending.push((
-                            node,
+                        // What was disabled while it was held does nothing.
+                        let release = if is_insensitive(&node) {
+                            Event::PointerCancel
+                        } else {
                             Event::PointerUp {
                                 button: *button,
                                 local,
                                 serial: *serial,
-                            },
-                        ));
+                            }
+                        };
+                        pending.push((node, release));
                     }
                     // M6: settling the drag slot. Armed-only is a click, so
                     // the slot just clears; a finished drag drops onto the
@@ -2595,10 +2697,9 @@ fn route_surface<Msg: Clone + 'static>(
         }
         InputEvent::Scroll(scroll) => {
             // Aimed afresh: the list may have changed under a still pointer,
-            // and the node last hovered may be gone. `hovered` still says
-            // whether the pointer is on the surface at all.
+            // and the node last hovered may be gone.
             let (x, y) = rt.last_pointer;
-            if rt.hovered.is_some()
+            if rt.pointer_inside
                 && let Some((node, _)) = aim(rt, x, y)
             {
                 pending.push((node, Event::Scroll(*scroll)));
@@ -2903,6 +3004,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     if folded {
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
+        cancel_disabled_press(rt, fonts, icons, clipboard, clock);
     }
     unhandled
 }
@@ -3170,12 +3272,19 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             styles: StyleMap::new(),
             anims: Animations::new(),
             containers: HashMap::new(),
-            layout: LayoutTree::new(),
+            layout: {
+                let mut layout = LayoutTree::new();
+                layout.set_root_width_capped(self.root_width_capped);
+                layout
+            },
             focus: <FocusRing as Default>::default(),
             grab: ImplicitGrab::default(),
             dnd: None,
             seat: self.drag_seat.take(),
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -4078,6 +4187,9 @@ mod tests {
             dnd: None,
             seat: None,
             hovered: None,
+            hovered_path: Vec::new(),
+            grab_path: Vec::new(),
+            pointer_inside: false,
             focused: None,
             window_focus: None,
             focused_below: None,
@@ -4919,6 +5031,557 @@ mod tests {
         );
     }
 
+    /// `on_hover` on a container reports the pointer entering it through a
+    /// child and leaving the surface: the notification stack pauses a card's
+    /// timer on exactly this.
+    ///
+    /// Mutation check: drop the two `Hover` arms from `fire_focus_handlers`;
+    /// nothing is recorded and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_pointer_enter_and_leave_through_its_child() {
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&seen),
+            |m: &mut Rc<std::cell::RefCell<Vec<bool>>>, hovered: bool| {
+                m.borrow_mut().push(hovered);
+                Cmd::None
+            },
+            |_m: &Rc<std::cell::RefCell<Vec<bool>>>| {
+                crate::view::builders::box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    [crate::view::builders::button("in")],
+                )
+                .hexpand(true)
+                .vexpand(true)
+                .on_hover(|hovered| hovered)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerLeave),
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false]);
+    }
+
+    /// A press on a link reaches the button around its label; the release is
+    /// the link's own.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `deliver_reporting` and the
+    /// button stays `:active`.
+    #[test]
+    fn a_button_is_not_left_pressed_when_a_link_in_it_takes_the_release() {
+        use crate::widgets::label::LabelExt as _;
+        const LINK: &str = "<a href=\"https://example.org\">WWWWWWWWWWWWWWWWWWWW</a>";
+        link_takes_the_release(|| crate::view::builders::label(LINK).markup(true));
+        // The same from spans that the caller made.
+        link_takes_the_release(|| {
+            let (text, spans) = crate::text::parse_markup(LINK);
+            crate::view::builders::label(&text).spans(spans)
+        });
+    }
+
+    fn link_takes_the_release(link: impl Fn() -> View<&'static str> + 'static) {
+        use crate::view::builders::button_from;
+        let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let app = App::new(
+            Rc::clone(&clicks),
+            |m: &mut Rc<std::cell::RefCell<Vec<&'static str>>>, msg: &'static str| {
+                m.borrow_mut().push(msg);
+                Cmd::None
+            },
+            move |_: &Rc<std::cell::RefCell<Vec<&'static str>>>| {
+                button_from(link().on_activate_link(|uri| {
+                    assert_eq!(uri, "https://example.org");
+                    "link"
+                }))
+                .on_click("button")
+            },
+        )
+        .with_sheet(CompiledSheet::compile(
+            "button { background-color: #ffffff; min-width: 80px; min-height: 40px; }
+             button:active { background-color: #ff0000; }",
+        ));
+        let press = |pressed| {
+            ScriptStep::Event(crate::window::InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let frames = app
+            .run_offscreen(
+                (80, 40),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                        x: 40.0,
+                        y: 20.0,
+                        serial: 1,
+                        target: crate::window::SurfaceTarget::Window,
+                    }),
+                    ScriptStep::Capture,
+                    press(true),
+                    ScriptStep::Capture,
+                    press(false),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("runs");
+        assert_eq!(*clicks.borrow(), vec!["link"], "the link's click alone");
+        let corner = |frame: usize| frames.pixel(frame, 1, 1);
+        assert_ne!(corner(1), corner(2), "the button takes the press");
+        assert_eq!(corner(1), corner(3), "and lets it go");
+    }
+
+    /// Presses, releases and new views, on a surface of 200x40.
+    fn pressed_through<M: 'static>(
+        model: M,
+        view: impl Fn(&M) -> View<Pressed> + 'static,
+        show: impl Fn(&mut M) + 'static,
+        script: &[Step],
+    ) -> Vec<&'static str> {
+        let clicks: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+        let log = Rc::clone(&clicks);
+        let app = App::new(
+            model,
+            move |m: &mut M, msg: Pressed| {
+                match msg {
+                    Pressed::Click(what) => log.borrow_mut().push(what),
+                    Pressed::Show => show(m),
+                }
+                Cmd::None
+            },
+            view,
+        )
+        .with_sheet(CompiledSheet::compile(
+            "button { min-width: 20px; min-height: 20px; }",
+        ));
+        let button = |pressed| crate::window::InputEvent::PointerButton {
+            button: crate::window::layer::BTN_LEFT,
+            pressed,
+            serial: 2,
+            time_ms: 0,
+        };
+        let motion =
+            |x, y| ScriptStep::Event(crate::window::InputEvent::PointerMotion { x, y, time_ms: 0 });
+        let mut steps = vec![
+            ScriptStep::Capture,
+            ScriptStep::Event(crate::window::InputEvent::pointer_enter(0.0, 0.0, 1)),
+        ];
+        for step in script {
+            steps.push(match *step {
+                Step::To(x) => motion(x, 20.0),
+                Step::At(x, y) => motion(x, y),
+                Step::Down => ScriptStep::Event(button(true)),
+                Step::Up => ScriptStep::Event(button(false)),
+                Step::Show => ScriptStep::Message(Pressed::Show),
+                Step::Wait => ScriptStep::Advance(Duration::from_secs(1)),
+            });
+            steps.push(ScriptStep::Capture);
+        }
+        app.run_offscreen((200, 40), Rc::new(crate::anim::ManualClock::new()), steps)
+            .expect("runs");
+        clicks.take()
+    }
+
+    #[derive(Clone)]
+    enum Pressed {
+        Click(&'static str),
+        Show,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Halfway down the surface.
+        To(f64),
+        At(f64, f64),
+        Down,
+        Up,
+        Show,
+        /// Long enough for a held button to repeat.
+        Wait,
+    }
+
+    /// A button that a new layout moves is still the one that was pressed: for
+    /// a pointer that follows it, and for one that stays where it was. A press
+    /// is over with its node, but not with a node inside it.
+    ///
+    /// Mutation check: have `ButtonC` leave out `stayed`, or take any release
+    /// for one; or have `aim` go by the pressed node alone.
+    #[test]
+    fn a_press_stays_with_its_button_whatever_the_next_view_moves() {
+        use crate::view::builders::{box_, button, button_from, label};
+        use crate::widgets::types::Orientation::Horizontal;
+        use Step::{Down, Show, To, Up};
+        // One button at the left end of the row, and then at the right end of
+        // it; or in its place another; or the same without its text.
+        let row = |then: &'static str| {
+            move |shown: &bool| {
+                let pressed = |text: bool| {
+                    let text = text.then(|| label("WW"));
+                    button_from(box_(Horizontal, text))
+                        .key("first")
+                        .on_click(Pressed::Click("first"))
+                };
+                let other = || button("WW").key("other").on_click(Pressed::Click("other"));
+                let filler = || label("").key("filler").hexpand(true);
+                let row = match (*shown, then) {
+                    (false, _) => vec![pressed(true), filler()],
+                    (_, "moved") => vec![other(), filler(), pressed(true)],
+                    (_, "replaced") => vec![other(), filler()],
+                    _ => vec![pressed(false), filler()],
+                };
+                box_(Horizontal, row)
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true)
+            }
+        };
+        let run = |then, script: &[Step]| {
+            pressed_through(false, row(then), |shown| *shown = true, script)
+        };
+        assert_eq!(run("moved", &[To(10.0), Down, Up]), ["first"]);
+        assert_eq!(run("moved", &[To(10.0), Down, Show, Up]), ["first"]);
+        assert_eq!(
+            run("moved", &[To(10.0), Down, Show, To(190.0), Up]),
+            ["first"]
+        );
+        assert!(run("moved", &[To(10.0), Down, Show, To(100.0), Up]).is_empty());
+        assert!(run("moved", &[To(10.0), Down, To(100.0), Up]).is_empty());
+        assert!(run("moved", &[To(100.0), Down, Show, To(10.0), Up]).is_empty());
+        assert!(run("replaced", &[To(10.0), Down, Show, Up]).is_empty());
+        let after = [To(10.0), Down, Show, Up, Down, Up];
+        assert_eq!(run("replaced", &after), ["other"]);
+        assert_eq!(run("without text", &[To(10.0), Down, Show, Up]), ["first"]);
+    }
+
+    /// A press on what is disabled before the release, itself or around it,
+    /// does nothing, and is over.
+    ///
+    /// Mutation check: drop both `cancel_disabled_press` and the
+    /// `is_insensitive` at the release.
+    #[test]
+    fn a_press_ends_when_its_widget_is_disabled() {
+        use crate::view::builders::{box_, button, label, switch};
+        use crate::widgets::label::LabelExt as _;
+        use Step::{Down, Show, To, Up};
+        type Part = fn() -> View<Pressed>;
+        let parts: [Part; 3] = [
+            || button("WWWW").on_click(Pressed::Click("part")),
+            || {
+                switch(false)
+                    .width_request(40)
+                    .height_request(40)
+                    .on_toggle(|_| Pressed::Click("part"))
+            },
+            || {
+                label("<a href='a'>WWWW</a>")
+                    .markup(true)
+                    .valign(crate::layout::Align::Center)
+                    .on_activate_link(|_| Pressed::Click("part"))
+            },
+        ];
+        for part in parts {
+            for around in [false, true] {
+                let view = move |on: &bool| {
+                    let part = part();
+                    let filler = label("").hexpand(true);
+                    let part = if around { part } else { part.sensitive(*on) };
+                    let row = box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [part, filler],
+                    )
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true);
+                    if around { row.sensitive(*on) } else { row }
+                };
+                let run = |script: &[Step]| pressed_through(true, view, |on| *on = !*on, script);
+                assert_eq!(run(&[To(10.0), Down, Up]), ["part"]);
+                assert!(run(&[To(10.0), Down, Show, Up]).is_empty());
+                let again = [To(10.0), Down, Show, Up, Show, Down, Up];
+                assert_eq!(run(&again), ["part"], "that press is over");
+            }
+        }
+    }
+
+    /// What a press keeps doing while it is held stops as its widget is
+    /// disabled, not only at the release, and does not go on once it is enabled
+    /// again.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `cancel_disabled_press`, or
+    /// (for the drag) leave `rt.dnd` armed there.
+    #[test]
+    fn a_held_widget_stops_acting_as_it_is_disabled() {
+        use crate::view::builders::button;
+        use crate::widgets::{scale::scale, spin_button::spin_button};
+        use Step::{At, Down, Show, To, Up, Wait};
+        type Part = fn() -> View<Pressed>;
+        let run = |part: Part, script: &[Step]| {
+            let view = move |on: &bool| part().sensitive(*on);
+            pressed_through(true, view, |on| *on = !*on, script)
+        };
+        let slider: Part = || scale(0.0, 100.0).on_value_changed(|_| Pressed::Click("moved"));
+        assert_eq!(run(slider, &[To(100.0), Down, To(150.0)]).len(), 2);
+        let script = [To(100.0), Down, Show, To(150.0), Show, To(50.0), Up];
+        assert_eq!(run(slider, &script).len(), 1);
+
+        let spin: Part =
+            || spin_button(50.0, 0.0, 100.0).on_value_changed(|_| Pressed::Click("stepped"));
+        // Where a stepper is.
+        let x = (0..50)
+            .map(|at| f64::from(at) * 4.0 + 1.0)
+            .find(|x| !run(spin, &[At(*x, 10.0), Down, Up]).is_empty())
+            .expect("a stepper");
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Wait]).len(), 2);
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Show, Wait, Up]).len(), 1);
+
+        let source: Part = || {
+            button("WWWW")
+                .drag_source("dragged")
+                .on_drag_start(Pressed::Click("dragged"))
+        };
+        assert_eq!(run(source, &[To(100.0), Down, To(150.0)]), ["dragged"]);
+        assert!(run(source, &[To(100.0), Down, Show, To(150.0), Up]).is_empty());
+    }
+
+    /// The release cancels the press on a node that is insensitive by then,
+    /// however it became so.
+    ///
+    /// Mutation check: have the release deliver nothing to such a node.
+    #[test]
+    fn a_release_cancels_the_press_on_an_insensitive_node() {
+        use crate::css::node::PseudoStates;
+        let (sheet, mut fonts, mut icons, clock, _env, root, instances) = tree();
+        let node = instances[0].children[0].node.clone();
+        let mut rt = runtime(root, instances);
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        // Held already, so that nothing needs a place on the surface.
+        rt.grab.press(crate::window::layer::BTN_LEFT, &node);
+        rt.grab_path = path_to(&rt.instances, &node);
+        let mut button = |rt: &mut Runtime<Msg>, pressed| {
+            let event = InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 1,
+                time_ms: 0,
+            };
+            route(
+                rt,
+                &event,
+                &sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+            )
+        };
+        button(&mut rt, true);
+        assert!(node.states().contains(PseudoStates::ACTIVE));
+        node.set_state(PseudoStates::DISABLED, true);
+        assert_eq!(button(&mut rt, false), []);
+        assert!(!node.states().contains(PseudoStates::ACTIVE));
+    }
+
+    /// A link is opened by a press and a release on it, not by a release that
+    /// happens to end there.
+    ///
+    /// Mutation check: leave the pressed link out of `LabelC::on_event`, or
+    /// have it go by the link's place in the text.
+    #[test]
+    fn a_link_opens_only_if_the_press_was_on_it_too() {
+        use crate::view::builders::label;
+        use crate::widgets::label::LabelExt as _;
+        use Step::{Down, Show, To, Up};
+        const TEXT: &str = "WWWW<a href='a'>WWWW</a><a href='b'>WWWW</a>";
+        const LONGER: &str = "WWWW<a href='b'>WWWW</a><a href='a'>WWWW</a>";
+        let run = |script: &[Step]| {
+            let view = |text: &&'static str| {
+                label(text)
+                    .markup(true)
+                    .halign(crate::layout::Align::Start)
+                    .on_activate_link(|uri| {
+                        Pressed::Click(match uri {
+                            "a" => "a",
+                            _ => "b",
+                        })
+                    })
+            };
+            pressed_through(TEXT, view, |text| *text = LONGER, script)
+        };
+        // Where each of them is.
+        let found: Vec<(f64, &str)> = (0..50)
+            .map(|at| f64::from(at) * 4.0 + 1.0)
+            .filter_map(|x| Some((x, *run(&[To(x), Down, Up]).first()?)))
+            .collect();
+        let at = |link: &str| {
+            let places: Vec<_> = found.iter().filter(|(_, l)| *l == link).collect();
+            places[places.len() / 2].0
+        };
+        let (a, b) = (at("a"), at("b"));
+        let text = found[0].0 - 10.0;
+        assert!(run(&[To(text), Down, To(a), Up]).is_empty());
+        assert!(run(&[To(a), Down, To(b), Up]).is_empty());
+        assert!(run(&[To(a), Down, To(text), Up]).is_empty());
+        assert_eq!(run(&[To(a), Down, To(b), To(a), Up]), ["a"]);
+        // Another text in between: the link counts, not its place.
+        assert!(run(&[To(a), Down, Show, Up]).is_empty());
+        assert_eq!(run(&[To(a), Down, Show, To(b), Up]), ["a"]);
+    }
+
+    /// The title of an expander is clicked by a press and a release on it.
+    ///
+    /// Mutation check: have `ExpanderC` go by the one alone.
+    #[test]
+    fn an_expander_goes_by_a_press_and_a_release_on_its_title() {
+        use crate::view::builders::{expander, label};
+        use crate::widgets::expander::ExpanderExt as _;
+        use Step::{At, Down, Up};
+        let run = |script: &[Step]| {
+            let view = |_: &()| {
+                expander("", label("WWWWWWWW").key("inside"))
+                    .expanded(true)
+                    .width_request(100)
+                    .on_expanded(|_| Pressed::Click("title"))
+            };
+            pressed_through((), view, |_| (), script)
+        };
+        let title = (0..40)
+            .map(f64::from)
+            .rfind(|y| !run(&[At(100.0, *y), Down, Up]).is_empty())
+            .expect("the title can be clicked");
+        let (title, inside) = (At(100.0, title), At(100.0, title + 6.0));
+        assert!(run(&[inside, Down, title, Up]).is_empty());
+        assert!(run(&[title, Down, inside, Up]).is_empty());
+        assert_eq!(run(&[title, Down, inside, title, Up]), ["title"]);
+    }
+
+    /// A popup that closes under the pointer takes the pointer with it, also
+    /// when that was over none of its nodes: its place in the popup says
+    /// nothing about the window.
+    ///
+    /// Mutation check: have `close_popup` look at the hovered node alone, or
+    /// at no popup but the one it closes.
+    #[test]
+    fn a_popup_that_closes_takes_the_pointer_with_it() {
+        let popup = |key: u64| PopupSurface::<()> {
+            key: PopupKey(key),
+            root: Node::new("popover"),
+            instances: Vec::new(),
+            styles: StyleMap::new(),
+            anims: Animations::new(),
+            containers: HashMap::new(),
+            layout: LayoutTree::new(),
+            origin: (0.0, 0.0),
+            size: (1, 1),
+            view: Rc::new(|| crate::view::builders::label("")),
+        };
+        for (target, closes, inside) in [
+            (SurfaceTarget::Popup(PopupKey(2)), 2, false),
+            (SurfaceTarget::Popup(PopupKey(2)), 1, false),
+            (SurfaceTarget::Popup(PopupKey(1)), 2, true),
+            (SurfaceTarget::Window, 1, true),
+        ] {
+            let mut rt = runtime::<()>(Node::new("window"), Vec::new());
+            rt.popups = vec![popup(1), popup(2)];
+            rt.pointer_target = target;
+            rt.pointer_inside = true;
+            close_popup(&mut rt, PopupKey(closes));
+            assert_eq!(rt.pointer_inside, inside, "{target:?} {closes}");
+        }
+    }
+
+    /// The hovered node is replaced under a still pointer: the container that
+    /// outlives it hears the leave, whether the pointer is then over another
+    /// node or over nothing, and hears the next enter.
+    ///
+    /// Mutation check: have `leaving` return the old node itself; the `false`
+    /// of each step is missing and this test fails. Restore.
+    #[test]
+    fn a_container_hears_the_leave_when_its_hovered_child_is_replaced() {
+        #[derive(Clone)]
+        enum Msg {
+            Hover(bool),
+            Show(u8),
+        }
+        let seen: Rc<std::cell::RefCell<Vec<bool>>> = Rc::default();
+        let app = App::new(
+            (0u8, Rc::clone(&seen)),
+            |m: &mut (u8, Rc<std::cell::RefCell<Vec<bool>>>), msg: Msg| {
+                match msg {
+                    Msg::Hover(on) => m.1.borrow_mut().push(on),
+                    Msg::Show(step) => m.0 = step,
+                }
+                Cmd::None
+            },
+            |m: &(u8, Rc<std::cell::RefCell<Vec<bool>>>)| {
+                use crate::view::builders::{box_, button};
+                use crate::widgets::types::Orientation::Horizontal;
+                // Step 0 and 1 fill the card with two different nodes; step 2
+                // empties the card, and moves another node under the pointer.
+                let filled = |key: u64| {
+                    button("in")
+                        .key(key)
+                        .hexpand(true)
+                        .halign(crate::layout::Align::Fill)
+                };
+                let card = box_(
+                    Horizontal,
+                    match m.0 {
+                        0 => vec![filled(1)],
+                        1 => vec![filled(2)],
+                        _ => Vec::new(),
+                    },
+                )
+                .key("card")
+                .hexpand(m.0 < 2)
+                .on_hover(Msg::Hover);
+                let mut row = vec![card];
+                if m.0 == 2 {
+                    row.push(filled(3));
+                }
+                box_(Horizontal, row)
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true)
+            },
+        );
+        app.run_offscreen(
+            (80, 40),
+            Rc::new(crate::anim::ManualClock::new()),
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(crate::window::InputEvent::PointerEnter {
+                    x: 40.0,
+                    y: 20.0,
+                    serial: 1,
+                    target: crate::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(1)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+                ScriptStep::Message(Msg::Show(2)),
+                ScriptStep::Capture,
+                ScriptStep::Capture,
+            ],
+        )
+        .expect("runs");
+        assert_eq!(*seen.borrow(), vec![true, false, true, false]);
+    }
+
     /// A label is shaped with its node's own font: size and weight from CSS,
     /// its own or inherited, change its box.
     ///
@@ -5043,6 +5706,62 @@ mod tests {
                 crate::text::LAYOUTS_BUILT.get() - before
             };
             assert_eq!(built(3), built(1), "{name} is shaped again every frame");
+        }
+    }
+
+    /// So is what is typed into: a text view and every kind of entry. What is
+    /// typed later is shaped in the same font, before there is a new layout.
+    ///
+    /// Mutation check: drop `measure_styled` from any of them, or have `reshape`
+    /// go back to the initial style.
+    #[test]
+    fn a_text_field_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, widget};
+        use crate::view::{Kind, Prop, PropName};
+        const KINDS: [Kind; 6] = [
+            Kind::TextView,
+            Kind::Entry,
+            Kind::SearchEntry,
+            Kind::PasswordEntry,
+            Kind::SpinButton,
+            Kind::EditableLabel,
+        ];
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let column = |class: &str| {
+                    let field = |kind| widget(kind).prop(PropName::Text, Prop::Str("12345".into()));
+                    box_(
+                        crate::widgets::types::Orientation::Vertical,
+                        KINDS.map(|kind| field(kind).halign(crate::layout::Align::Start)),
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    ["plain", "big"].map(column),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(".plain { font-size: 16px } .big { font-size: 64px }");
+        let probe = app
+            .probe(
+                (2000, 1000),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let columns = &probe.instances()[0].children;
+        let height = |column: usize, at: usize| {
+            let node = &columns[column].children[at].node;
+            probe.allocation(node).expect("laid out").border_box.height
+        };
+        for (at, kind) in KINDS.into_iter().enumerate() {
+            let (plain, big) = (height(0, at), height(1, at));
+            assert!(big > plain * 1.6, "{kind:?}: {big} {plain}");
         }
     }
 

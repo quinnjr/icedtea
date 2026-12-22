@@ -553,6 +553,33 @@ mod tests {
         (node, controller)
     }
 
+    /// A child is selected by a press and a release on it.
+    ///
+    /// Mutation check: leave the release out of `FlowBoxC::on_event`.
+    #[test]
+    fn a_press_let_go_on_another_child_selects_none() {
+        for (release, selected) in [(5.0, vec![0]), (35.0, vec![])] {
+            let (node, mut c) = flow_box_with_children::<usize>(4);
+            let mut hx = Headless::new();
+            hx.place_rows(&node, 30.0);
+            let mut cx = hx.event_cx(&node);
+            let (button, serial) = (0x110, 1);
+            let down = Event::PointerDown {
+                button,
+                local: (2.0, 2.0),
+                serial,
+            };
+            c.on_event(&down, &mut cx);
+            let up = Event::PointerUp {
+                button,
+                local: (2.0, release),
+                serial,
+            };
+            c.on_event(&up, &mut cx);
+            assert_eq!(FlowBoxC::selected_children(c.as_ref()), selected);
+        }
+    }
+
     #[test]
     fn a_rubberband_drag_selects_the_children_it_covers_and_then_disappears() {
         // Interaction test. Mutation check: leaving the rubberband node in
