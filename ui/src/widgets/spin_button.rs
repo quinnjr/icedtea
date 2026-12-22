@@ -204,11 +204,15 @@ impl SpinButtonC {
         self.typed = false;
     }
 
-    /// Write the value out in place of what the user typed. It is laid out with
-    /// the next `measure`, like what is typed.
+    /// Write the value out in place of what the user typed, and have it be what
+    /// is written: typed digits past `digits` are not kept unseen. The text is
+    /// laid out with the next `measure`, like what is typed.
     fn end_typing(&mut self) {
         if std::mem::take(&mut self.typed) {
             self.edit.buffer = Self::format(self.adj.value, self.digits);
+            if let Ok(written) = self.edit.buffer.parse() {
+                self.adj.set_value(written);
+            }
             self.edit.cursor = self.edit.buffer.len();
             self.edit.anchor = None;
         }
@@ -347,7 +351,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // `Cmd::Focus`, or a keyboard binding).
         focus_on_press(ev, cx);
         if matches!(ev, Event::FocusOut) {
+            let before = self.adj.value;
             self.end_typing();
+            return self.tell(before, cx);
         }
         let stepper_rects = cx
             .tree
@@ -373,8 +379,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                         REPEAT_INTERVAL,
                         self.climb,
                     ));
-                    self.end_typing();
                     let before = self.adj.value;
+                    self.end_typing();
                     self.step_by(direction, false);
                     cx.handled = true;
                     return self.tell(before, cx);
@@ -399,8 +405,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 return Vec::new();
             }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
-            self.end_typing();
             let before = self.adj.value;
+            self.end_typing();
             self.step_by(steps, false);
             cx.handled = true;
             return self.tell(before, cx);
@@ -417,29 +423,30 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             _ => None,
         };
         if let Some((steps, page)) = steps {
-            self.end_typing();
             let before = self.adj.value;
+            self.end_typing();
             self.step_by(steps, page);
             cx.handled = true;
             return self.tell(before, cx);
         }
         // Typing edits the text; the model re-parses it on `Change`.
         match self.edit.key(key, cx) {
-            outcome @ (EditOutcome::Changed | EditOutcome::Activated) => {
+            EditOutcome::Changed => {
                 cx.handled = true;
-                self.typed |= outcome == EditOutcome::Changed;
+                self.typed = true;
                 let before = self.adj.value;
                 let parsed = self.edit.buffer.trim().parse::<f64>().ok();
                 if let Some(value) = parsed.filter(|v| v.is_finite()) {
                     self.adj.set_value(value);
                 }
-                let said = self.tell(before, cx);
-                if outcome == EditOutcome::Activated {
-                    self.end_typing();
-                    // Of no more use here: it is for the default button.
-                    cx.handled = !said.is_empty();
-                }
-                said
+                self.tell(before, cx)
+            }
+            // The value is what was typed already. Of no more use here, the key
+            // is for the default button.
+            EditOutcome::Activated => {
+                let before = self.adj.value;
+                self.end_typing();
+                self.tell(before, cx)
             }
             EditOutcome::Moved => {
                 cx.handled = true;

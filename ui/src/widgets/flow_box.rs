@@ -382,7 +382,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
             }
             Event::Key(key) if key.pressed => {
                 let count = self.children.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 // The keyboard is at the child that has the focus. On something
                 // inside it, Return and Space are for that.
@@ -443,7 +443,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.mode == SelectionMode::Multiple => {
+                    keysyms::KEY_a if ctrl && !shifted && self.mode == SelectionMode::Multiple => {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }

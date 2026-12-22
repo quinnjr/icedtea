@@ -712,7 +712,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
             Event::Key(key) if key.pressed && !self.model.is_empty() => {
                 let before = self.cursor;
                 let count = self.model.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 match sym {
                     keysyms::KEY_Down => {
@@ -750,7 +750,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.selection.mode() == SelectionMode::Multiple => {
+                    keysyms::KEY_a
+                        if ctrl && !shifted && self.selection.mode() == SelectionMode::Multiple =>
+                    {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }

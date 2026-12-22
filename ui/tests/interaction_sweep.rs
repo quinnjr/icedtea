@@ -447,10 +447,10 @@ fn table() -> Vec<Row> {
                 "",
                 "",
                 "",
-                "",
+                "Change Text view",
                 "Change Text view",
                 "",
-                "Change Text view a",
+                "Change Text view\n a",
             ],
         ),
         row(

@@ -113,7 +113,11 @@ fn play<Msg: Clone + Debug + 'static>(
                     // With one held that is the letter still.
                     utf8: (!mods.is_empty()).then(|| xkb::keysym_to_utf8(keysym)),
                     mods,
-                    consumed: Mods::empty(),
+                    // As xkb has it, of a letter also where neither is held.
+                    consumed: match u8::try_from(sym) {
+                        Ok(letter) if letter.is_ascii_alphabetic() => Mods::SHIFT | Mods::CAPS,
+                        _ => Mods::empty(),
+                    },
                     pressed,
                     repeat: false,
                     serial: 2,
@@ -1653,6 +1657,112 @@ fn return_in_an_entry_answers_an_alert_dialog() {
     }
     let used = || w::entry("abc").on_activate(9);
     assert_eq!(answered(used, Some(1)), ["9"], "it has its own use for it");
+    let used = || w::EntryExt::editable(w::entry("abc").on_activate(9), false);
+    assert_eq!(answered(used, Some(1)), ["9"], "to read as well");
+    let read_only = || w::EntryExt::editable(w::entry("abc"), false);
+    assert_eq!(answered(read_only, Some(1)), ["1"]);
+    // One line more is what it is for in a text view.
+    let lines = || w::text_view("").on_change(|text| 100 + text.matches('\n').count());
+    assert_eq!(answered(lines, Some(1)), ["101"]);
+    let read_only = || w::TextViewExt::editable(w::text_view("abc"), false);
+    assert_eq!(answered(read_only, Some(1)), ["1"]);
+}
+
+/// Mutation check: have a window, or an alert dialog, pass on a Return it has
+/// nothing to do with.
+#[test]
+fn return_in_a_dialog_is_not_for_the_one_around_it() {
+    use icedtea_ui::widgets::alert_dialog::AlertDialogExt;
+    let sheet = "button { min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); color: transparent; min-width: 40px;
+            min-height: 24px; }";
+    for (default, want) in [(None, &[][..]), (Some(1), &["11"])] {
+        let view = move || {
+            let inner = w::alert_dialog("In").buttons(["Cancel", "OK"]);
+            let inner = match default {
+                Some(default) => inner.default_button(default),
+                None => inner,
+            };
+            let inner = View::child(inner, w::entry("abc").class("it"));
+            let outer = w::alert_dialog("Out").buttons(["Cancel", "OK"]);
+            let outer = outer.default_button(1).on_response(|at| at);
+            View::child(outer, inner.on_response(|at| 10 + at))
+        };
+        let (x, y) = blue(&play(sheet, view, &[]).1).expect("the entry");
+        assert_eq!(play(sheet, view, &[Do::Click(x, y), RETURN]).0, want);
+    }
+}
+
+/// Mutation check: send the key of a widget that was disabled to what it is in.
+#[test]
+fn return_in_a_disabled_entry_answers_nothing() {
+    use icedtea_ui::widgets::alert_dialog::AlertDialogExt;
+    let sheet = "button { min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); color: transparent; min-width: 40px;
+            min-height: 24px; }";
+    let view = || {
+        let entry = w::entry("").on_change(|text| 100 + text.len());
+        let entry = entry.class("it").sensitive(TOLD.get() == 0);
+        let dialog = w::alert_dialog("Name?").buttons(["Cancel", "OK"]);
+        View::child(dialog, entry).on_response(|at| at)
+    };
+    TOLD.set(0);
+    let (x, y) = blue(&play(sheet, view, &[]).1).expect("the entry");
+    let typed = Do::With(Mods::NUM, keysyms::KEY_x);
+    let all = [Do::Click(x, y), typed, RETURN, SPACE];
+    assert_eq!(play(sheet, view, &all).0, ["101"]);
+}
+
+/// Every shortcut with a letter in it, with each of the locks on and `Shift` held
+/// or not.
+///
+/// Mutation check: compare the keysym itself, or `effective_mods`' `Shift`.
+#[test]
+fn shortcuts_work_with_the_locks_on() {
+    use w::ListBoxExt;
+    let ctrl = |letter: u8, shift: bool, locks: Mods| {
+        let big = shift != locks.contains(Mods::CAPS);
+        let letter = if big {
+            letter.to_ascii_uppercase()
+        } else {
+            letter
+        };
+        let shift = if shift { Mods::SHIFT } else { Mods::empty() };
+        Do::With(Mods::CTRL | shift | locks, u32::from(letter))
+    };
+    let x = Do::With(Mods::NUM, keysyms::KEY_x);
+    let entry = || w::entry("abc").on_change(str::to_owned);
+    let text = || w::text_view("abc").on_change(str::to_owned);
+    for locks in [Mods::empty(), Mods::CAPS, Mods::NUM, Mods::CAPS | Mods::NUM] {
+        let plain = |letter| ctrl(letter, false, locks);
+        let shifted = |letter| ctrl(letter, true, locks);
+        let all = plain(b'a');
+        assert_eq!(told(entry, &[TAB, all, x]), ["x"], "{locks:?}");
+        assert_eq!(told(entry, &[TAB, all, shifted(b'a'), x]), ["abcx"]);
+        assert_eq!(told(entry, &[TAB, all, plain(b'x')]), [""]);
+        assert_eq!(told(text, &[TAB, all, x]), ["x"], "{locks:?}");
+        for again in [plain(b'y'), shifted(b'z')] {
+            let keys = [TAB, all, x, plain(b'z'), again];
+            assert_eq!(told(entry, &keys), ["x", "abc", "x"], "{locks:?}");
+            assert_eq!(told(text, &keys), ["x", "abc", "x"], "{locks:?}");
+        }
+        let lists: [fn() -> View<usize>; 5] = [
+            || w::list_view(items(3), rows()),
+            || w::grid_view(items(3), rows()),
+            || w::column_view(items(3), [w::column_view_column("Name", rows())]),
+            || w::list_box((0..3).map(|_| w::list_box_row(w::label("a")))),
+            || w::flow_box((0..3).map(|_| w::label("a"))),
+        ];
+        for (at, list) in lists.into_iter().enumerate() {
+            let list = move || {
+                list()
+                    .selection_mode(SelectionMode::Multiple)
+                    .on_selected(|i| i)
+            };
+            assert_eq!(told(list, &[TAB, all]), ["0"], "{at}, {locks:?}");
+            assert_eq!(told(list, &[TAB, shifted(b'a')]), [""; 0], "{at}");
+        }
+    }
 }
 
 /// Mutation check: write the text out with every value the model gives back, or
@@ -1725,10 +1835,16 @@ fn a_number_can_be_typed_into_a_spin_button() {
         let at = text.len() + 3;
         assert_eq!(changed((&frames, at), (&want, 2)), 0, "{text}, and left");
     }
+    // What is written out is the value, and a value that was not typed stays.
+    for then in [RETURN, TAB] {
+        let (told, _) = run(1.0, &with("1.256", then));
+        assert_eq!(told, ["1.2", "1.25", "1.256", "1.26"]);
+        assert_eq!(run(4.0 / 3.0, &[TAB, then]).0, [""; 0]);
+    }
 }
 
 /// Mutation check: keep the tabs in the order they first came in, or a page of
-/// a tab that is gone.
+/// a tab that is gone, or the place of the selected tab.
 #[test]
 fn a_notebooks_tabs_and_pages_stay_together() {
     let sheet = "tab, button { min-width: 40px; min-height: 30px; }
@@ -1745,8 +1861,8 @@ fn a_notebooks_tabs_and_pages_stay_together() {
         };
         w::notebook(order.chars().map(tab)).on_page_changed(|page| page)
     };
-    let (told, frames) = play(sheet, view, &[TAB, RIGHT, LEFT, RIGHT, LEFT]);
-    assert_eq!(told, ["1", "0", "1", "0"]);
+    let (told, frames) = play(sheet, view, &[TAB, RIGHT, RIGHT, LEFT, LEFT]);
+    assert_eq!(told, ["1", "1", "1", "0"]);
     let shown = |at: usize| -> Vec<char> {
         let all = [
             ('a', (255, 0, 0, 255)),
@@ -1759,5 +1875,28 @@ fn a_notebooks_tabs_and_pages_stay_together() {
         there.map(|(name, _)| name).collect()
     };
     let all: Vec<_> = (0..6).map(shown).collect();
-    assert_eq!(all, [['a'], ['a'], ['a'], ['c'], ['b'], ['b']]);
+    assert_eq!(all, [['a'], ['a'], ['b'], ['a'], ['b'], ['b']]);
+}
+
+/// Mutation check: ask for the page among the tabs there were before.
+#[test]
+fn a_notebook_can_be_told_to_show_a_tab_it_just_got() {
+    let sheet = "tab { min-width: 40px; min-height: 30px; }
+        button { min-width: 40px; min-height: 30px; background-color: rgb(0, 0, 255); }";
+    let view = || {
+        let now = TOLD.get() > 0;
+        let pages = (0..if now { 3usize } else { 2 }).map(move |at| {
+            let shown = at == if now { 2 } else { 1 };
+            let page = if shown { w::button("") } else { w::label("a") };
+            w::notebook_tab("", page).key(at)
+        });
+        let page = if now { 2i64 } else { 1 };
+        w::NotebookExt::page(w::notebook(pages), page).on_page_changed(|page| page)
+    };
+    TOLD.set(0);
+    let (told, frames) = play(sheet, view, &[TAB, LEFT]);
+    assert_eq!(told, ["0"]);
+    assert!(blue(&frames).is_some(), "the second of two at first");
+    let last = |x, y| frames.pixel(2, x, y) == Some((0, 0, 255, 255));
+    assert!((0..SIZE.1).any(|y| (0..SIZE.0).any(|x| last(x, y))));
 }

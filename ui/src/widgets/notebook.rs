@@ -90,8 +90,11 @@ pub struct NotebookC {
     pub tabs: RefCell<Vec<Node>>,
     /// Horizontal scroll of the strip, px, when `scrollable`.
     pub scroll: f32,
-    /// `(index, grab offset)` while a tab is being dragged.
-    pub drag: Option<(usize, f32)>,
+    /// `(tab, grab offset)` while a tab is being dragged.
+    drag: Option<(Node, f32)>,
+    /// The page the application asked for, until the tabs of the same view are
+    /// there to have it.
+    wanted: Cell<Option<usize>>,
     /// `header`.
     pub header: Node,
     /// `stack`.
@@ -207,6 +210,7 @@ impl NotebookC {
         let mut placed = root.children();
         placed.retain(|child| !child.ptr_eq(&self.header) && !child.ptr_eq(&self.stack));
         let mut tabs = self.tabs.borrow_mut();
+        let selected = tabs.get(self.page.get()).cloned();
         if !placed.is_empty() || tabs.iter().any(|tab| tab.parent().is_none()) {
             // What is left here is the page of a tab that is gone.
             for page in self.stack.children() {
@@ -227,9 +231,12 @@ impl NotebookC {
             }
             *tabs = placed;
         }
-        let count = tabs.len();
-        if count > 0 && self.page.get() >= count {
-            self.page.set(count - 1);
+        if let Some(last) = tabs.len().checked_sub(1) {
+            // The selected tab stays that wherever it went, unless the application
+            // asks for another. For one that is gone it is the one in its place.
+            let went = |tab: Node| tabs.iter().position(|other| other.ptr_eq(&tab));
+            let page = self.wanted.take().or_else(|| selected.and_then(went));
+            self.page.set(page.unwrap_or(self.page.get()).min(last));
         }
         drop(tabs);
         self.apply_selection();
@@ -358,6 +365,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
             tabs: RefCell::new(Vec::new()),
             scroll: 0.0,
             drag: None,
+            wanted: Cell::new(None),
             header,
             stack,
             arrows: [None, None],
@@ -393,6 +401,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
         match name {
             PropName::Page => {
                 let page = prop_i64(value, 0).clamp(0, i64::from(u32::MAX)) as usize;
+                self.wanted.set(Some(page));
                 self.goto(page);
             }
             PropName::TabPos => {
@@ -454,8 +463,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                         out.push(msg);
                     }
                     if self.reorderable {
-                        self.drag = Some((index, local.0));
-                        self.tabs.borrow()[index].add_class("dragging");
+                        let tab = self.tabs.borrow()[index].clone();
+                        tab.add_class("dragging");
+                        self.drag = Some((tab, local.0));
                     }
                     focus_on_press(ev, cx);
                     cx.handled = true;
@@ -474,9 +484,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 }
             }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
-                if let Some((from, _)) = self.drag.take() {
+                if let Some((tab, _)) = self.drag.take() {
                     self.end_drag();
-                    if let Some(to) = self.tab_at(cx.tree, cx.node, *local)
+                    // It can have moved meanwhile, or be gone.
+                    let from = self.tabs.borrow().iter().position(|at| at.ptr_eq(&tab));
+                    if let Some(from) = from
+                        && let Some(to) = self.tab_at(cx.tree, cx.node, *local)
                         && to != from
                         && let Some(msg) = cx.handlers.fire_indices(EventKind::Reordered, from, to)
                     {
@@ -670,6 +683,45 @@ mod tests {
             &mut cx,
         );
         assert_eq!(msgs, vec![(0, 2)]);
+    }
+
+    /// Mutation check: say where a tab was dragged from by its place at the press.
+    #[test]
+    fn a_tab_that_goes_while_it_is_dragged_is_not_dropped() {
+        let mut props = three_tabs();
+        props.set(PropName::Reorderable, Prop::Bool(true));
+        let built = build_widget::<(usize, usize)>(Kind::Notebook, &props);
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        let at = |x: f32, down: bool| {
+            let (button, local, serial) = (0x110, (x, 8.0), 1);
+            if down {
+                Event::PointerDown {
+                    button,
+                    local,
+                    serial,
+                }
+            } else {
+                Event::PointerUp {
+                    button,
+                    local,
+                    serial,
+                }
+            }
+        };
+        for (left, want) in [(3, vec![(2, 0)]), (2, vec![])] {
+            let mut send = |c: &mut Box<dyn crate::view::Controller<_>>, ev: &Event| {
+                let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                    let both = Handler::Indices(std::rc::Rc::new(|a, b| (a, b)));
+                    h.set(EventKind::Reordered, both);
+                });
+                c.on_event(ev, &mut cx)
+            };
+            send(&mut c, &at(210.0, true));
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<NotebookC>().expect("a notebook");
+            me.tabs.borrow_mut().truncate(left);
+            assert_eq!(send(&mut c, &at(10.0, false)), want);
+        }
     }
 
     #[test]

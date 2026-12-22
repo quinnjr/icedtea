@@ -664,7 +664,7 @@ impl TextEditState {
         let shift = mods.contains(Mods::SHIFT);
         // Then it is a shortcut: a notebook's, a menu's or the desktop's.
         let shortcut = mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
-        let sym = u32::from(key.keysym);
+        let (sym, shifted) = key.shortcut_letter();
 
         let move_to = |this: &mut Self, to: usize| {
             if shift {
@@ -703,16 +703,20 @@ impl TextEditState {
                 move_to(self, end);
                 EditOutcome::Moved
             }
-            keysyms::KEY_a | keysyms::KEY_slash if ctrl && !shift => {
+            keysyms::KEY_a if ctrl && shifted => {
+                self.anchor = None;
+                EditOutcome::Moved
+            }
+            keysyms::KEY_backslash if ctrl => {
+                self.anchor = None;
+                EditOutcome::Moved
+            }
+            keysyms::KEY_a | keysyms::KEY_slash if ctrl => {
                 self.anchor = Some(0);
                 self.cursor = self.buffer.len();
                 EditOutcome::Moved
             }
-            keysyms::KEY_A | keysyms::KEY_backslash if ctrl => {
-                self.anchor = None;
-                EditOutcome::Moved
-            }
-            keysyms::KEY_z if ctrl && !shift => match self.undo.undo() {
+            keysyms::KEY_z if ctrl && !shifted => match self.undo.undo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -721,7 +725,7 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_y | keysyms::KEY_Z if ctrl => match self.undo.redo() {
+            keysyms::KEY_y | keysyms::KEY_z if ctrl => match self.undo.redo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -730,14 +734,14 @@ impl TextEditState {
                 }
                 None => EditOutcome::Ignored,
             },
-            keysyms::KEY_c if ctrl => {
+            keysyms::KEY_c if ctrl && !shifted => {
                 let range = self.selection();
                 if !range.is_empty() {
                     cx.cmds.push(Cmd::Copy(self.buffer[range].to_owned()));
                 }
                 EditOutcome::Ignored
             }
-            keysyms::KEY_x if ctrl => {
+            keysyms::KEY_x if ctrl && !shifted => {
                 let range = self.selection();
                 if range.is_empty() {
                     EditOutcome::Ignored

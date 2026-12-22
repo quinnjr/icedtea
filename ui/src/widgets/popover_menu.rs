@@ -390,11 +390,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                 }
                 let count = self.items.len();
                 match u32::from(key.keysym) {
+                    keysyms::KEY_Down | keysyms::KEY_Up if count == 0 => {}
                     keysyms::KEY_Down => {
-                        self.go_to(Some(
-                            self.cursor
-                                .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        ));
+                        self.go_to(Some(self.cursor.map_or(0, |c| (c + 1).min(count - 1))));
                         cx.handled = true;
                         cx.focus.note_moved_within();
                     }
@@ -586,9 +584,12 @@ mod tests {
             assert_eq!(menu.items.iter().position(focused), then, "{labels:?}");
             let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
             assert_eq!(said, Vec::from_iter(then), "{labels:?}");
-            for _ in labels {
+            // In an empty one there is nothing to go to.
+            for _ in 0..labels.len().max(1) {
                 c.on_event(&Event::Key(Headless::key("Down")), &mut cx);
             }
+            let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
+            assert_eq!(said.is_empty(), labels.is_empty(), "{labels:?}, and down");
         }
     }
 }

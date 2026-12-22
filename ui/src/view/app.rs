@@ -2037,6 +2037,12 @@ fn repair_focus<Msg>(rt: &mut Runtime<Msg>) {
     }
 }
 
+/// Whether `key` presses what has the focus.
+fn presses(key: &crate::window::keyboard::KeyEvent) -> bool {
+    let binding = window_binding(key);
+    matches!(binding, Some(Binding::Activate | Binding::ActivateDefault))
+}
+
 /// Whether `node` is insensitive, itself or through a container.
 fn is_insensitive(node: &Node) -> bool {
     let disabled = |node: &Node| {
@@ -2653,7 +2659,9 @@ fn route_surface<Msg: Clone + 'static>(
                 // a key. What it is in may: a window's shortcuts still work.
                 let on = std::iter::once(node.clone())
                     .chain(node.ancestors())
-                    .find(|node| !is_insensitive(node));
+                    .find(|node| !is_insensitive(node))
+                    // Nor is what it is in to be pressed in its place.
+                    .filter(|on| on.ptr_eq(&node) || !presses(key));
                 pending.extend(on.map(|node| (node, Event::Key(key.clone()))));
             } else if unfocused_popup && let Some(root) = rt.instances.first() {
                 pending.push((root.node.clone(), Event::Key(key.clone())));
@@ -2748,10 +2756,7 @@ fn route_surface<Msg: Clone + 'static>(
             && !key.repeat
             // A button that its own action greyed out still has the focus.
             && !cx.focus.focus().is_some_and(|node| is_insensitive(&node))
-            && matches!(
-                window_binding(key),
-                Some(Binding::Activate | Binding::ActivateDefault)
-            )
+            && presses(key)
         {
             let (msgs, used) = deliver_reporting(
                 &mut rt.instances,

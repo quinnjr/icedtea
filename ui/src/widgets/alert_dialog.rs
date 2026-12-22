@@ -252,10 +252,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
         }
         // Return, in something in the dialog that has no use for it.
         if matches!(ev, Event::ActivateDefault)
-            && !cx.handled
+            && self.window.default_widget.borrow().is_none()
             && let Some(at) = self.default_button
         {
-            cx.handled = true;
             msgs.extend(cx.handlers.fire_index(EventKind::Response, at));
         }
         if let Event::Key(key) = ev

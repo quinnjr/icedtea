@@ -369,18 +369,23 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // engine.
         if key.pressed
             && key.effective_mods().contains(Mods::CTRL)
-            && u32::from(key.keysym) == xkbcommon::xkb::keysyms::KEY_v
+            && key.shortcut_letter().0 == xkbcommon::xkb::keysyms::KEY_v
         {
             cx.handled = true;
             return Vec::new();
         }
-        if !self.editable
-            && !matches!(
-                u32::from(key.keysym),
-                xkbcommon::xkb::keysyms::KEY_Left | xkbcommon::xkb::keysyms::KEY_Right
-            )
-        {
-            return Vec::new();
+        if !self.editable {
+            use xkbcommon::xkb::keysyms;
+            let sym = u32::from(key.keysym);
+            // Neither changes the text.
+            let moves = matches!(sym, keysyms::KEY_Left | keysyms::KEY_Right);
+            let ends = matches!(
+                sym,
+                keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter
+            );
+            if !moves && !ends {
+                return Vec::new();
+            }
         }
         match self.edit.key(key, cx) {
             EditOutcome::Ignored => Vec::new(),

@@ -78,6 +78,16 @@ impl KeyEvent {
         self.mods.difference(self.consumed)
     }
 
+    /// The keysym a shortcut with a letter in it goes by, and whether `Shift` is
+    /// held with it. A letter is the small one, also with Caps Lock on, which
+    /// makes an `a` an `A` and is consumed, as `Shift` is.
+    #[must_use]
+    pub fn shortcut_letter(&self) -> (u32, bool) {
+        let sym = u32::from(self.keysym);
+        let small = u8::try_from(sym).map_or(sym, |c| u32::from(c.to_ascii_lowercase()));
+        (small, self.mods.contains(Mods::SHIFT))
+    }
+
     /// Whether this event is `keysym` with exactly `mods` held.
     #[must_use]
     pub fn matches(&self, keysym: xkb::Keysym, mods: Mods) -> bool {
@@ -896,6 +906,29 @@ mod tests {
         assert_eq!(ctrl_a.effective_mods(), Mods::CTRL);
         assert!(ctrl_a.matches(xkb::Keysym::a, Mods::CTRL));
         assert!(!ctrl_a.matches(xkb::Keysym::a, Mods::empty()));
+    }
+
+    /// Mutation check: take the keysym as it is, or `Shift` from what is left of
+    /// the modifiers.
+    #[test]
+    fn a_shortcuts_letter_is_the_same_with_the_locks_on() {
+        for (caps, num) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut keymap = us();
+            for (on, code) in [(caps, KEY_CAPSLOCK), (num, 69)] {
+                if on {
+                    keymap.update_key(code, true);
+                    keymap.update_key(code, false);
+                }
+            }
+            for shift in [false, true] {
+                keymap.update_key(KEY_LEFTSHIFT, shift);
+                let key = keymap.translate(KEY_A, true, 1, 0);
+                assert_eq!(key.mods.contains(Mods::CAPS), caps);
+                assert_eq!(key.mods.contains(Mods::NUM), num);
+                let small = u32::from(xkb::Keysym::a);
+                assert_eq!(key.shortcut_letter(), (small, shift), "{key:?}");
+            }
+        }
     }
 
     use std::time::Duration;

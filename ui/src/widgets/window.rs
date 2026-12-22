@@ -198,13 +198,13 @@ impl<Msg: Clone + 'static> crate::view::View<Msg> {
 /// What `key` does to a window.
 fn shortcut<Msg>(key: &KeyEvent) -> Option<Cmd<Msg>> {
     use xkbcommon::xkb::keysyms;
-    // Caps Lock and Num Lock are not held for it, and make an `h` an `H`.
+    // Caps Lock and Num Lock are not held for it.
     let mods = key.effective_mods().difference(Mods::CAPS | Mods::NUM);
-    let shifted = key.mods.contains(Mods::SHIFT);
-    match (u32::from(key.keysym), mods) {
+    let (sym, shifted) = key.shortcut_letter();
+    match (sym, mods) {
         (keysyms::KEY_F4, Mods::ALT) => Some(Cmd::CloseWindow),
         (keysyms::KEY_F10, Mods::LOGO) => Some(Cmd::ToggleMaximized),
-        (keysyms::KEY_h | keysyms::KEY_H, Mods::ALT) if !shifted => Some(Cmd::Minimize),
+        (keysyms::KEY_h, Mods::ALT) if !shifted => Some(Cmd::Minimize),
         _ => None,
     }
 }
@@ -288,11 +288,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
                     cx.handled = true;
                 }
             }
+            // One in a window of its own is not for the window around that.
             Event::ActivateDefault => {
                 if let Some(default) = self.default_widget.borrow().clone() {
                     cx.cmds.push(Cmd::Focus(default));
-                    cx.handled = true;
                 }
+                cx.handled = true;
             }
             _ => {}
         }
@@ -396,7 +397,7 @@ mod tests {
         assert!(cx.cmds.iter().any(|c| matches!(c, Cmd::ToggleMaximized)));
     }
 
-    /// Mutation check: compare with the locks, or leave out `KEY_H`, or `shifted`.
+    /// Mutation check: compare with the locks, or leave out `shifted`.
     #[test]
     fn a_lock_that_is_on_changes_no_shortcut() {
         let of = |name, mods: &[&str]| super::shortcut::<()>(&Headless::key_with_mods(name, mods));

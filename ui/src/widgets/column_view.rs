@@ -182,10 +182,13 @@ impl ColumnViewC {
         (column, next)
     }
 
-    /// Whether the header shows `column` as the sorted one: a click made it so.
+    /// Whether the header shows `column` as the sorted one, as a click made it, by
+    /// an order this widget has. Without a sorter of its own the application may
+    /// have another one, and sort by that when it is told of the click.
     fn says_sorted(&self, column: usize) -> bool {
         let columns = self.columns.borrow();
-        columns.get(column).is_some_and(|column| {
+        let column = columns.get(column).filter(|c| c.sorter.is_some());
+        column.is_some_and(|column| {
             let classes = column.node.classes();
             let mut classes = classes.iter().map(|class| class.as_str());
             classes.any(|class| matches!(class, "ascending" | "descending"))
@@ -439,7 +442,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
 mod tests {
     use crate::view::{Event, EventKind, Handler, Kind, Props};
     use crate::widgets::column_view::ColumnViewC;
-    use crate::widgets::types::SortOrder;
+    use crate::widgets::types::{SortOrder, Sorter};
     use crate::widgets::{Headless, build_widget, matches_fixture};
 
     #[test]
@@ -525,7 +528,7 @@ mod tests {
     }
 
     /// Mutation check: leave the rows as they come, or sort them by an order that
-    /// only the application has shown.
+    /// only the application has shown, or that it may have another one for.
     #[test]
     fn new_rows_are_in_the_order_the_header_shows() {
         use crate::view::{ListItem, Prop, PropName};
@@ -533,7 +536,15 @@ mod tests {
         props.set(PropName::SortColumn, Prop::Int(0));
         let built = build_widget::<()>(Kind::ColumnView, &props);
         let (mut c, mut hx) = (built.controller, Headless::new());
-        for (clicks, want) in [(0, "bca"), (1, "cba"), (1, "abc")] {
+        for (clicks, sorter, want) in [
+            (0, true, "bca"),
+            (1, true, "cba"),
+            (1, true, "abc"),
+            (1, false, "bca"),
+        ] {
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<ColumnViewC>().expect("a column view");
+            me.columns.borrow_mut()[0].sorter = sorter.then(Sorter::by_label);
             hx.place_columns(&built.node, 120.0);
             for _ in 0..clicks {
                 let press = Event::PointerDown {

@@ -126,14 +126,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ShortcutsWindowC {
         {
             use crate::window::keyboard::Mods;
             use xkbcommon::xkb::keysyms;
-            let sym = u32::from(key.keysym);
+            let (sym, shifted) = key.shortcut_letter();
             if sym == keysyms::KEY_Escape {
                 cx.handled = true;
                 if let Some(m) = cx.handlers.fire_unit(EventKind::Close) {
                     msgs.push(m);
                 }
-            } else if matches!(sym, keysyms::KEY_f | keysyms::KEY_F)
-                && !key.mods.contains(Mods::SHIFT)
+            } else if sym == keysyms::KEY_f
+                && !shifted
                 && key.effective_mods().difference(Mods::CAPS | Mods::NUM) == Mods::CTRL
             {
                 cx.handled = true;

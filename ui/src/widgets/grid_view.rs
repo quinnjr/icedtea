@@ -630,7 +630,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
             Event::Key(key) if key.pressed && !self.model.is_empty() => {
                 let before = self.cursor;
                 let count = self.model.len();
-                let sym = u32::from(key.keysym);
+                let (sym, shifted) = key.shortcut_letter();
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let columns = self.columns.max(1);
                 match sym {
@@ -686,7 +686,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                         }
                         cx.handled = true;
                     }
-                    keysyms::KEY_a if ctrl && self.selection.mode() == SelectionMode::Multiple => {
+                    keysyms::KEY_a
+                        if ctrl && !shifted && self.selection.mode() == SelectionMode::Multiple =>
+                    {
                         changed = self.selection.select_all(count);
                         cx.handled = true;
                     }

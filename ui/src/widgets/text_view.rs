@@ -261,8 +261,9 @@ impl TextViewC {
             }
             this.cursor = to;
         };
-        match u32::from(key.keysym) {
-            keysyms::KEY_z if ctrl && !shift => match self.undo.undo() {
+        let (sym, shifted) = key.shortcut_letter();
+        match sym {
+            keysyms::KEY_z if ctrl && !shifted => match self.undo.undo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -271,7 +272,7 @@ impl TextViewC {
                 }
                 None => false,
             },
-            keysyms::KEY_y | keysyms::KEY_Z if ctrl => match self.undo.redo() {
+            keysyms::KEY_y | keysyms::KEY_z if ctrl => match self.undo.redo() {
                 Some((buffer, cursor)) => {
                     self.buffer = buffer;
                     self.cursor = clamp_to_boundary(&self.buffer, cursor);
@@ -307,7 +308,7 @@ impl TextViewC {
                 extend(self, end);
                 false
             }
-            keysyms::KEY_a if ctrl => {
+            keysyms::KEY_a if ctrl && !shifted => {
                 self.anchor = Some(0);
                 self.cursor = self.buffer.len();
                 false
@@ -351,7 +352,14 @@ impl TextViewC {
                 // As in an entry, a shortcut writes nothing.
                 let held = key.effective_mods();
                 let types = !held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
-                let Some(text) = key.utf8.as_deref().filter(|_| self.editable && types) else {
+                // Return has no text of its own.
+                let text = match sym {
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => {
+                        Some("\n")
+                    }
+                    _ => key.utf8.as_deref(),
+                };
+                let Some(text) = text.filter(|_| self.editable && types) else {
                     return false;
                 };
                 if text.chars().all(|c| c.is_control() && c != '\n') {
