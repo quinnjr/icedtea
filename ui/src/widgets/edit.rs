@@ -300,6 +300,20 @@ impl TextEditState {
         }
     }
 
+    /// Where the line is in `content`: in the middle, if that is taller.
+    #[must_use]
+    pub fn line_rect(&self, content: crate::layout::Rect) -> crate::layout::Rect {
+        // Whole pixels, or the text is blurred.
+        let above = ((content.height - self.layout.size().1) / 2.0).floor();
+        let above = above.max(0.0);
+        crate::layout::Rect::new(
+            content.x,
+            content.y + above,
+            content.width,
+            content.height - above,
+        )
+    }
+
     /// The buffer byte offset a point inside the shaped line names.
     ///
     /// [`TextLayout::byte_at`] answers in offsets into
@@ -410,13 +424,21 @@ impl TextEditState {
         node: &Node,
     ) -> Cmd<Msg> {
         let caret = self.layout.caret_rect(self.cursor);
+        let above = tree.allocation(node).map_or(0.0, |at| {
+            self.line_rect(at.content_box).y - at.content_box.y
+        });
         Cmd::ImeSync(Snapshot::new(
             &self.buffer,
             self.cursor,
             self.anchor,
             hint,
             purpose,
-            caret_surface_rect(tree, node, &caret, (self.scroll_offset - self.inset, 0.0)),
+            caret_surface_rect(
+                tree,
+                node,
+                &caret,
+                (self.scroll_offset - self.inset, -above),
+            ),
         ))
     }
 
@@ -1059,5 +1081,23 @@ mod tests {
         }));
         edit.set_text("bye", &mut hx.cx());
         assert_eq!(edit.preedit, None);
+    }
+
+    /// Mutation check: start at the top.
+    #[test]
+    fn a_line_is_in_the_middle_of_a_taller_box() {
+        use crate::layout::Rect;
+        let mut hx = crate::widgets::Headless::new();
+        let node = Node::new("entry");
+        let edit = TextEditState::build(&node, "hi", &mut hx.cx());
+        let high = edit.layout.size().1;
+        let top = |height: f32| edit.line_rect(Rect::new(3.0, 5.0, 50.0, height)).y;
+        assert_eq!(top(high), 5.0);
+        assert_eq!(top(high + 20.0), 15.0);
+        assert_eq!(
+            top(high - 4.0),
+            5.0,
+            "one that is too high starts at the top"
+        );
     }
 }

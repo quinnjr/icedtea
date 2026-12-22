@@ -12,6 +12,7 @@
 //! object identity, because the reactive layer has no stable handles).
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::view::controller::{Controller, Event, EventCx};
@@ -57,21 +58,23 @@ pub struct ToggleButtonC {
     pub face: Face,
     pointer: PointerState,
     universal: Universal,
+    node: Node,
 }
 
 impl ToggleButtonC {
-    /// Another of the group may have been turned on since, and this one off
+    /// Whether another of the group has been turned on since, and this one off
     /// ([`Self::clear_group`]).
-    fn sync(&mut self, node: &Node) {
-        if self.group.is_some() {
-            self.active = node.states().contains(PseudoStates::CHECKED);
-        }
+    fn was_cleared(&self) -> bool {
+        self.active && !self.node.states().contains(PseudoStates::CHECKED)
+    }
+
+    /// Take that in.
+    fn sync(&mut self) {
+        self.active &= !self.was_cleared();
     }
 
     /// Turn the others of the group in this window off: `node` is on.
-    ///
-    /// They tell nobody. The application hears that this one is on, and that
-    /// a group has one that is.
+    /// Each says so itself, with its next [`Controller::tick`].
     fn clear_group(&self, node: &Node) {
         let Some(group) = self.group.as_deref().filter(|_| self.active) else {
             return;
@@ -104,6 +107,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
             face: Face::build(node, props),
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::ToggleButton),
+            node: node.clone(),
         };
         this.apply(node);
         this
@@ -113,7 +117,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         if self.face.set_prop(node, name, value) {
             return;
         }
-        self.sync(node);
+        self.sync();
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => {
                 self.active = *on;
@@ -147,7 +151,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         if !clicked && !matches!(ev, Event::Activate) {
             return Vec::new();
         }
-        self.sync(cx.node);
+        self.sync();
         // A grouped toggle cannot be turned off by clicking it, exactly as a
         // radio button cannot; an ungrouped one flips.
         let next = if self.group.is_some() {
@@ -165,5 +169,45 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         cx.handlers
             .fire_bool(EventKind::Toggle, next)
             .map_or_else(Vec::new, |m| vec![m])
+    }
+
+    fn tick(&mut self, _now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if !self.was_cleared() {
+            return Vec::new();
+        }
+        self.sync();
+        cx.handlers
+            .fire_bool(EventKind::Toggle, false)
+            .map_or_else(Vec::new, |m| vec![m])
+    }
+
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        self.was_cleared().then_some(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::headless::{Headless, build_widget};
+
+    /// One that was turned off by its group says so, soon and once.
+    ///
+    /// Mutation check: have no deadline for it, or leave out `sync` in `tick`.
+    #[test]
+    fn one_that_its_group_turned_off_is_due() {
+        let now = Duration::from_secs(1);
+        let mut props = Props::default();
+        props.set(PropName::Active, Prop::Bool(true));
+        props.set(PropName::Group, Prop::Str("g".into()));
+        let mut built = build_widget::<()>(Kind::ToggleButton, &props);
+        assert_eq!(built.controller.next_deadline(now), None);
+        // As `clear_group` of another does.
+        built.node.set_state(PseudoStates::CHECKED, false);
+        assert_eq!(built.controller.next_deadline(now), Some(now));
+        let mut hx = Headless::new();
+        let mut cx = hx.event_cx(&built.node);
+        built.controller.tick(now, &mut cx);
+        assert_eq!(built.controller.next_deadline(now), None);
     }
 }

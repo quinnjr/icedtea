@@ -392,10 +392,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
             }
             Event::Key(key) if key.pressed => {
                 let count = self.items.len();
-                let typed = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym))
-                    .filter(|c| !c.is_control());
                 if let Some(open) = self.open
-                    && let Some(item) = typed.and_then(|c| self.menus[open].mnemonic_target(c))
+                    && let Some(item) = self.menus[open].mnemonic_item(key)
                 {
                     return self.activate(item, cx);
                 }

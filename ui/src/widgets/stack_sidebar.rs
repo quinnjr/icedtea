@@ -188,6 +188,8 @@ impl StackSidebarC {
         }
         self.list.selection.retain_below(self.list.rows.len());
         self.list.apply_selection();
+        // The arrows go on from the selected page, wherever it is now.
+        self.list.cursor = self.list.selection.first();
     }
 }
 
@@ -517,5 +519,30 @@ mod tests {
             3,
             "all three page rows survived the reconcile"
         );
+    }
+
+    /// Mutation check: leave the cursor where it was in `reconcile_pages`.
+    #[test]
+    fn the_arrows_go_on_from_the_selected_page_wherever_it_is() {
+        let build = || {
+            let mut props = Props::default();
+            props.set(PropName::Pages, pages(&["a", "b", "c", "d"]));
+            props.set(PropName::Selected, Prop::Int(1));
+            build_widget::<()>(Kind::StackSidebar, &props)
+        };
+        let after = |titles: &[&str]| {
+            let mut built = build();
+            let mut hx = Headless::new();
+            let mut cx = hx.cx();
+            let pages = pages(titles);
+            built
+                .controller
+                .set_prop(&built.node, PropName::Pages, &pages, &mut cx);
+            let any: &dyn std::any::Any = built.controller.as_ref();
+            let sidebar = any.downcast_ref::<super::StackSidebarC>();
+            sidebar.expect("a sidebar").list.cursor
+        };
+        assert_eq!(after(&["c", "a", "d", "b"]), Some(3), "it moved");
+        assert_eq!(after(&["a", "c", "d"]), None, "it is gone");
     }
 }

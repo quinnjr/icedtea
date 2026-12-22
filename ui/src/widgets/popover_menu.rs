@@ -67,6 +67,7 @@ use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
 use crate::widgets::{focus_on_press, local_rect, set_container};
+use crate::window::keyboard::{KeyEvent, Mods};
 use crate::window::popup::PopupKey;
 
 /// A `GtkPopoverMenu` over `items` (each a [`popover_menu_item`]).
@@ -189,10 +190,12 @@ impl PopoverMenuC {
     pub fn mnemonic_target(&self, ch: char) -> Option<usize> {
         let want = ch.to_ascii_lowercase();
         self.labels.iter().position(|label| {
-            let mut chars = label.chars().peekable();
+            let mut chars = label.chars();
             while let Some(c) = chars.next() {
+                // `__` is a `_` that is shown.
                 if c == '_'
-                    && let Some(next) = chars.peek()
+                    && let Some(next) = chars.next()
+                    && next != '_'
                     && next.to_ascii_lowercase() == want
                 {
                     return true;
@@ -200,6 +203,17 @@ impl PopoverMenuC {
             }
             false
         })
+    }
+
+    /// The item that `key` is the mnemonic of. With Ctrl, Alt or Super held it
+    /// is a shortcut, and none of the menu's.
+    pub(crate) fn mnemonic_item(&self, key: &KeyEvent) -> Option<usize> {
+        let held = key.effective_mods();
+        if held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO) {
+            return None;
+        }
+        let typed = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym));
+        self.mnemonic_target(typed.filter(|c| !c.is_control())?)
     }
 
     /// Test hook: [`PopoverMenuC::mnemonic_target`] through a `&dyn
@@ -360,9 +374,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                 Vec::new()
             }
             Event::Key(key) if key.pressed => {
-                let mnemonic = char::from_u32(xkbcommon::xkb::keysym_to_utf32(key.keysym))
-                    .filter(|c| !c.is_control());
-                if let Some(index) = mnemonic.and_then(|ch| self.mnemonic_target(ch)) {
+                if let Some(index) = self.mnemonic_item(key) {
                     cx.handled = true;
                     let msg = cx.handlers.fire_index(EventKind::Activate, index);
                     self.popover.close(cx);
@@ -509,5 +521,36 @@ mod tests {
             let built = build_widget::<()>(Kind::PopoverMenu, &p);
             let _ = PopoverMenuC::mnemonic_of(built.controller.as_ref(), '_');
         }
+    }
+
+    /// Mutation check: look at the second `_` of a `__` as well, or do not ask
+    /// what is held.
+    #[test]
+    fn a_shown_underscore_and_a_shortcut_are_no_mnemonics() {
+        use crate::window::keyboard::{KeyEvent, Mods};
+        let mut props = Props::default();
+        let labels = ["snake__case", "a___b", "_Copy"];
+        let labels = labels.map(std::rc::Rc::from).to_vec();
+        props.set(PropName::Menus, Prop::Classes(labels.into()));
+        let built = build_widget::<u32>(Kind::PopoverMenu, &props);
+        let of = |c| PopoverMenuC::mnemonic_of(built.controller.as_ref(), c);
+        assert_eq!([of('c'), of('b'), of('_')], [Some(2), Some(1), None]);
+
+        let any: &dyn std::any::Any = built.controller.as_ref();
+        let menu = any.downcast_ref::<PopoverMenuC>().expect("a menu");
+        let item = |mods, consumed| {
+            menu.mnemonic_item(&KeyEvent {
+                mods,
+                consumed,
+                ..Headless::key("c")
+            })
+        };
+        for held in [Mods::CTRL, Mods::ALT, Mods::LOGO, Mods::CTRL | Mods::SHIFT] {
+            assert_eq!(item(held, Mods::empty()), None, "{held:?}");
+        }
+        for held in [Mods::empty(), Mods::SHIFT, Mods::CAPS] {
+            assert_eq!(item(held, Mods::empty()), Some(2), "{held:?}");
+        }
+        assert_eq!(item(Mods::ALT, Mods::ALT), Some(2), "it made the letter");
     }
 }

@@ -206,6 +206,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 (content.width - reserve).max(0.0),
                 content.height,
             );
+            let rect = self.edit.line_rect(rect);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
@@ -295,7 +296,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let whole = alloc.content_box;
+        let content = self.edit.line_rect(whole);
         // Selection behind the text, caret in front -- the same three steps,
         // in the same order, as `EntryC::paint`. A password entry hides
         // *which* characters were typed, not where the caret is: GTK draws
@@ -322,10 +324,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             .paint_placeholder(canvas, &content, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
         if self.peek_node.is_some() {
-            let size = 16.0_f32.min(content.height).min(PEEK_WIDTH_PX);
+            let size = 16.0_f32.min(whole.height).min(PEEK_WIDTH_PX);
             let icon = Rect::new(
                 content.right() - PEEK_WIDTH_PX + (PEEK_WIDTH_PX - size) / 2.0,
-                content.y + (content.height - size) / 2.0,
+                whole.y + (whole.height - size) / 2.0,
                 size,
                 size,
             );

@@ -152,11 +152,12 @@ impl EntryC {
         }
     }
 
-    /// Where the text is in the content box.
+    /// Where the line of text is in the content box.
     fn text_rect(&self, content: Rect) -> Rect {
         let [left, right] = [0, 1].map(|side| self.icon_space(side));
         let width = (content.width - left - right).max(0.0);
-        Rect::new(content.x + left, content.y, width, content.height)
+        let beside = Rect::new(content.x + left, content.y, width, content.height);
+        self.edit.line_rect(beside)
     }
 
     /// Where the icon on `side` is in the content box, if there is one.

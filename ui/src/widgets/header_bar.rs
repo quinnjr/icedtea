@@ -206,6 +206,9 @@ impl HeaderBarC {
         let Some(root) = self.handle.parent() else {
             return;
         };
+        // The caption has the title's place, unless a child is to have it.
+        let own = self.titles.as_ref().map_or(&self.caption, |(both, _)| both);
+        let mut title_child = None;
         for child in root.children() {
             if child.ptr_eq(&self.handle) {
                 continue;
@@ -219,17 +222,25 @@ impl HeaderBarC {
                         .unwrap_or_else(|| self.end.child_count());
                     self.end.insert_child(idx, &child);
                 }
-                "title" => {
-                    let mut title = self.title.borrow_mut();
-                    // It is back in the root after every reconcile, the one
-                    // that has the title's place already, too.
-                    title.detach();
-                    let index = self.start.index_in_parent().map_or(0, |at| at + 1);
-                    self.row.insert_child(index, &child);
-                    *title = child;
-                }
+                // It is back in the root after every reconcile, the one that
+                // has the title's place already, too.
+                "title" => title_child = Some(child),
                 _ => self.start.append_child(&child),
             }
+        }
+        let wanted = title_child.unwrap_or_else(|| own.clone());
+        let mut title = self.title.borrow_mut();
+        let there = wanted
+            .parent()
+            .is_some_and(|parent| parent.ptr_eq(&self.row));
+        if !there {
+            title.detach();
+            let index = self.start.index_in_parent().map_or(0, |at| at + 1);
+            self.row.insert_child(index, &wanted);
+            if wanted.ptr_eq(own) {
+                set_child_layout(&wanted, title_layout(true));
+            }
+            *title = wanted;
         }
     }
 }
@@ -511,6 +522,50 @@ mod tests {
             "\u{feff}minimize:close",
         ] {
             let _ = build_widget::<()>(Kind::HeaderBar, &props(layout, true));
+        }
+    }
+
+    /// Mutation check: leave the caption out when no child has its place, or
+    /// put back the caption alone where there is a subtitle.
+    #[test]
+    fn the_caption_is_back_when_the_title_widget_is_gone() {
+        use crate::css::node::Node;
+        for subtitle in ["", "below"] {
+            let mut props = props(":", false);
+            props.set(PropName::Subtitle, Prop::Str(subtitle.into()));
+            let mut built = build_widget::<()>(Kind::HeaderBar, &props);
+            let mut hx = Headless::new();
+            for name in [PropName::Title, PropName::Subtitle] {
+                let value = props.get(name).expect("set").clone();
+                let mut cx = hx.cx();
+                built
+                    .controller
+                    .set_prop(&built.node, name, &value, &mut cx);
+            }
+            let row = built.node.child(0).and_then(|h| h.child(0)).expect("a row");
+            let shown = || row.children();
+            let before = shown();
+            assert_eq!(before.len(), 3);
+
+            let mut section = Props::default();
+            section.set(PropName::Section, Prop::Str("title".into()));
+            let widget = Node::new("entry");
+            crate::widgets::record_props(&widget, &section);
+            for _ in 0..2 {
+                // What a reconcile does, whether or not it was there before.
+                built.node.append_child(&widget);
+                built.controller.reserved_total(1);
+                assert!(shown()[1].ptr_eq(&widget));
+                assert_eq!(shown().len(), 3);
+            }
+            widget.detach();
+            built.controller.reserved_total(0);
+            let after = shown();
+            assert_eq!(after.len(), 3, "{subtitle:?}");
+            assert!(after.iter().zip(&before).all(|(a, b)| a.ptr_eq(b)));
+            // And it stays there.
+            built.controller.reserved_total(0);
+            assert_eq!(shown().len(), 3);
         }
     }
 }

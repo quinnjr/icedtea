@@ -137,7 +137,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         // leaving the whole block dead. `content_rect_local` derives the same
         // region from this controller's own allocation instead, which
         // `window/pointer.rs::descend` does stop at.
-        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
+        if let Some(content) = content_rect_local(cx.tree, cx.node) {
+            let rect = self.edit.line_rect(content);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
@@ -243,7 +244,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let content = self.edit.line_rect(alloc.content_box);
         for rect in self.edit.layout.selection_rects(self.edit.selection()) {
             let placed = Rect::new(
                 content.x + rect.x,

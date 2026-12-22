@@ -255,7 +255,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        let content = self.edit.line_rect(alloc.content_box);
         self.edit
             .layout
             .draw(canvas, (content.x, content.y), style.color());
