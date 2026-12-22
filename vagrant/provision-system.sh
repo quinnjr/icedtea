@@ -13,10 +13,9 @@ pacman -Su --noconfirm
 # (wlroots-0.20.pc). clang is for wlr-sys's bindgen; foot is a Wayland
 # terminal to open test windows inside the compositor.
 #
-# wdm (the box's display manager) is deliberately NOT in this list: the
-# generic/arch snapshot ships it, and it is not in `core`/`extra` by name, so
-# a `pacman -S wdm-wayland` would abort this whole phase. It is checked for
-# below and its absence is a clear, early failure.
+# wdm (the box's display manager) is not in this list: it is not in
+# `core`/`extra`, so a `pacman -S wdm-wayland` would abort this whole phase.
+# It comes from AUR below.
 pacman -S --noconfirm --needed \
   base-devel git rustup clang pkgconf \
   wlroots0.20 wayland wayland-protocols \
@@ -25,19 +24,44 @@ pacman -S --noconfirm --needed \
   gtk4 gtk4-layer-shell dbus \
   foot
 
-# The display manager is preinstalled box state, not something this script
-# installs (it is not resolvable from `core`/`extra`). Fail early and clearly
-# if it is missing, rather than half-provisioning a box with no login path.
+# The display manager: wdm and its webkit greeter, from AUR (wdm's own
+# packages), unless the box already has them. makepkg refuses root, so they
+# build as the vagrant user, whose sudo installs them. The greeter first: it
+# provides `wdm-greeter-implementation`, which wdm-wayland depends on.
+if ! command -v wdm >/dev/null 2>&1 || [ ! -x /usr/lib/wdm/wdm-webkit-greeter ]; then
+  pacman -S --noconfirm --needed webkitgtk-6.0
+  for pkg in wdm-webkit-greeter wdm-wayland; do
+    sudo -u vagrant bash -euo pipefail -c '
+      build=$(mktemp -d)
+      trap "rm -rf \"$build\"" EXIT
+      git clone --depth 1 "https://aur.archlinux.org/$1.git" "$build/$1"
+      cd "$build/$1"
+      makepkg --syncdeps --install --needed --noconfirm
+    ' _ "$pkg"
+  done
+fi
+
+# The login path must exist before anything is enabled against it.
 if ! command -v wdm >/dev/null 2>&1; then
-  echo "provision-system: wdm is not installed on this box; it ships with the" >&2
-  echo "generic/arch snapshot and is not in core/extra. Install it before" >&2
-  echo "provisioning, or the VM has no login path." >&2
+  echo "provision-system: wdm did not install; the VM would have no login path." >&2
   exit 1
 fi
 
 # wlroots takes the session through libseat -> seatd; the vagrant user needs
 # the seat group for that, plus video/input for the DRM and evdev nodes.
-systemctl enable --now seatd.service
+#
+# Arch's hardened seatd.service sets ProtectSystem=strict, which leaves /run
+# read-only to it, without granting the one path it must write: its socket,
+# /run/seatd.sock. seatd then exits ("Could not bind socket: Read-only file
+# system"), libseat has no backend, and wdm cannot open its seat (ENOSYS).
+install -d -m 0755 /etc/systemd/system/seatd.service.d
+cat > /etc/systemd/system/seatd.service.d/10-socket.conf <<'EOF'
+[Service]
+ReadWritePaths=/run
+EOF
+systemctl daemon-reload
+systemctl enable seatd.service
+systemctl restart seatd.service
 usermod -aG seat,video,input vagrant
 
 # The DE's own session definition, installed where systemd finds it. The

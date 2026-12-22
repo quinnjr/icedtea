@@ -167,17 +167,11 @@ pub struct LayerEntry {
     /// pass -- costs one comparison rather than a wire round trip.
     pub last_configured: Option<(u32, u32, i32, i32)>,
     /// The client's requested margin, `(top, right, bottom, left)` --
-    /// wlr-layer-shell's own field order. Always `(0, 0, 0, 0)` for now:
-    /// task 7 (N8) added this field so the rest of the placement plumbing
-    /// has somewhere to read a margin from, but `wlr` 0.20.12's
-    /// `LayerSurface` exposes no accessor to actually capture the
-    /// client's requested value (`anchor`/`exclusive_zone`/`desired_size`/
-    /// `keyboard_interactive` all exist; `margin` does not) -- verified
-    /// against both 0.20.11 and 0.20.12's `layer.rs`. Capturing a real
-    /// value in `layer_surface_commit` and insetting placement/exclusive
-    /// folds by it is deferred until a future `wlr` release adds the
-    /// accessor (tracked as a 0.20.13 additive gap); nothing here may
-    /// synthesize a margin from anything else in the meantime.
+    /// wlr-layer-shell's own field order -- captured on every commit
+    /// ([`wlr::LayerSurface::margin`]) and bounded by [`clamp_margin`].
+    /// Placement insets each anchored edge by it
+    /// ([`State::compute_layer_placement`]), and an exclusive zone reserves
+    /// its edge's margin too ([`fold_exclusive_zone`]).
     pub margin: (i32, i32, i32, i32),
 }
 
@@ -267,10 +261,21 @@ pub struct PopupEntry {
 /// guard here costs nothing and turns "two large-exclusive panels overflow
 /// `rect.x`/`rect.y`" from a debug-build panic (release: silent i32
 /// wraparound corruption) into a saturated, still-sane rect.
-fn fold_exclusive_zone(mut rect: Rectangle, anchor: wlr::Anchor, exclusive: i32) -> Rectangle {
+fn fold_exclusive_zone(
+    mut rect: Rectangle,
+    anchor: wlr::Anchor,
+    exclusive: i32,
+    margin: (i32, i32, i32, i32),
+) -> Rectangle {
     if exclusive <= 0 {
         return rect;
     }
+    // The reservation is the zone plus the surface's margin on the same
+    // edge (wlroots' own reference compositor and sway both do this): a
+    // bar inset 8px from the bottom with a 28px zone keeps windows 36px
+    // clear, not 28px, or they would slide under it. Negative margins
+    // reserve nothing extra.
+    let (m_top, m_right, m_bottom, m_left) = margin;
     // Task 7 (N8/exclusive-edge), corrected post-review (2f04984's Major
     // finding): matches wlroots' own `wlr_layer_surface_v1_get_exclusive_
     // edge`, which is the protocol spec's own rule
@@ -306,18 +311,38 @@ fn fold_exclusive_zone(mut rect: Rectangle, anchor: wlr::Anchor, exclusive: i32)
     // `a_corner_anchored_exclusive_zone_reserves_nothing`, which now both
     // pass against this rule.
     let (left, right, top, bottom) = (anchor.left, anchor.right, anchor.top, anchor.bottom);
+    let with = |m: i32| exclusive.saturating_add(m.max(0));
     if top && !bottom && (left == right) {
-        rect.y = rect.y.saturating_add(exclusive);
-        rect.height = rect.height.saturating_sub(exclusive).max(0);
+        let zone = with(m_top);
+        rect.y = rect.y.saturating_add(zone);
+        rect.height = rect.height.saturating_sub(zone).max(0);
     } else if bottom && !top && (left == right) {
-        rect.height = rect.height.saturating_sub(exclusive).max(0);
+        rect.height = rect.height.saturating_sub(with(m_bottom)).max(0);
     } else if left && !right && (top == bottom) {
-        rect.x = rect.x.saturating_add(exclusive);
-        rect.width = rect.width.saturating_sub(exclusive).max(0);
+        let zone = with(m_left);
+        rect.x = rect.x.saturating_add(zone);
+        rect.width = rect.width.saturating_sub(zone).max(0);
     } else if right && !left && (top == bottom) {
-        rect.width = rect.width.saturating_sub(exclusive).max(0);
+        rect.width = rect.width.saturating_sub(with(m_right)).max(0);
     }
     rect
+}
+
+/// Bound a client's layer-surface margins (any `i32`, either sign) to the
+/// output's extent, as [`clamp_exclusive_zone`] bounds its zone: placement
+/// arithmetic then cannot overflow, and no margin can push a surface
+/// further than a whole output away. `(top, right, bottom, left)`.
+fn clamp_margin(margin: wlr::LayerMargin, output: Option<&OutputSurface>) -> (i32, i32, i32, i32) {
+    let bound = output
+        .map(|o| o.geometry.width.max(o.geometry.height))
+        .unwrap_or(i32::MAX);
+    let c = |m: i32| m.clamp(-bound, bound);
+    (
+        c(margin.top),
+        c(margin.right),
+        c(margin.bottom),
+        c(margin.left),
+    )
 }
 
 /// H2: bound a client-controlled exclusive zone to something sane before it
@@ -2012,7 +2037,8 @@ impl State {
             let Some(output) = self.outputs.get_mut(&entry.output) else {
                 continue;
             };
-            output.usable = fold_exclusive_zone(output.usable, entry.anchor, entry.exclusive);
+            output.usable =
+                fold_exclusive_zone(output.usable, entry.anchor, entry.exclusive, entry.margin);
         }
 
         // Re-review finding Minor-1: the fold above can change a *later*
@@ -2104,7 +2130,7 @@ impl State {
             if entry.output != output_idx || entry.sequence >= before || !entry.mapped {
                 continue;
             }
-            rect = fold_exclusive_zone(rect, entry.anchor, entry.exclusive);
+            rect = fold_exclusive_zone(rect, entry.anchor, entry.exclusive, entry.margin);
         }
         Some(rect)
     }
@@ -2130,7 +2156,17 @@ impl State {
         // this output has already carved, not the raw output box --
         // otherwise two same-edge exclusive panels draw on top of each
         // other. See `usable_before`'s own doc.
-        let box_ = self.usable_before(output_idx, sequence)?;
+        let mut box_ = self.usable_before(output_idx, sequence)?;
+        // Margins inset each *anchored* edge (wlr-layer-shell: a margin on
+        // an edge the surface is not anchored to has no effect).
+        let (m_top, m_right, m_bottom, m_left) = entry.margin;
+        let inset = |anchored: bool, m: i32| if anchored { m } else { 0 };
+        let (dl, dr) = (inset(a.left, m_left), inset(a.right, m_right));
+        let (dt, db) = (inset(a.top, m_top), inset(a.bottom, m_bottom));
+        box_.x = box_.x.saturating_add(dl);
+        box_.width = box_.width.saturating_sub(dl).saturating_sub(dr).max(0);
+        box_.y = box_.y.saturating_add(dt);
+        box_.height = box_.height.saturating_sub(dt).saturating_sub(db).max(0);
 
         // Placement is per-axis and independent (review finding I3) -- see
         // `layer_axis_placement`. The rule task 20 shipped keyed on
@@ -6165,6 +6201,50 @@ impl State {
     /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
     /// exactly the part of this method that stays testable without a live
     /// pointer.
+    /// Reframe `window_id` around `drawn`, the window geometry its client
+    /// committed, when that differs from the frame's content size -- see
+    /// `ToplevelHandler::surface_committed` for why and when. The frame
+    /// keeps its top-left corner. A no-op mid-resize (the pointer drives
+    /// the size), maximized (xdg-shell obliges the client to fill the
+    /// size it is given, and a window a rule maximizes at map must not be
+    /// shrunk to the placeholder it first drew), fullscreen (the client is
+    /// centred and letterboxed rather than reframed), or for an empty
+    /// geometry (nothing drawn yet).
+    fn adopt_drawn_size(&mut self, window_id: WindowId, drawn: wlr::Box2D) {
+        if self.resize.window_id() == Some(window_id) {
+            return;
+        }
+        let Some(w) = self.window_manager.get(window_id) else {
+            return;
+        };
+        if w.fullscreen || w.maximized || drawn.width <= 0 || drawn.height <= 0 {
+            return;
+        }
+
+        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, false);
+        let content = crate::decoration::content_rect(w.geometry, ssd);
+        if (drawn.width, drawn.height) == (content.width, content.height) {
+            return;
+        }
+        let frame = crate::decoration::frame_rect(
+            icedtea_contract::Rectangle {
+                width: drawn.width,
+                height: drawn.height,
+                ..content
+            },
+            ssd,
+        );
+        tracing::debug!(
+            ?window_id,
+            configured = ?(content.width, content.height),
+            drawn = ?(drawn.width, drawn.height),
+            "the client drew a different size than configured; reframing"
+        );
+        self.window_manager.set_geometry(window_id, frame);
+        self.sync_window_to_scene(window_id);
+        self.emit_pending();
+    }
+
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
         if !self.pointer_pressed {
             return;
@@ -7679,6 +7759,7 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.window_manager.set_mapped(window_id, true);
             self.sync_window_to_scene(window_id);
+            self.adopt_drawn_size(window_id, toplevel.window_geometry());
             self.emit_pending();
             return;
         }
@@ -7687,6 +7768,14 @@ impl wlr::ToplevelHandler for State {
         let pid = toplevel.pid().unwrap_or(0);
         tracing::info!(?id, %app_id, %title, pid, "toplevel mapped");
         self.new_toplevel(key, &app_id, &title, pid);
+        // The map commit is the client's answer to the initial configure,
+        // already acked, and an idle client may not commit again: frame
+        // what it mapped with now. The configure `new_toplevel` just
+        // scheduled has not gone out yet, so the reframe's size replaces
+        // it rather than following it.
+        if let Some(window_id) = self.wayland.window_for(key) {
+            self.adopt_drawn_size(window_id, toplevel.window_geometry());
+        }
     }
 
     fn unmapped(&mut self, id: wlr::ToplevelId) {
@@ -7811,6 +7900,38 @@ impl wlr::ToplevelHandler for State {
     /// user believes the lock surface is consuming.
     /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
     /// that geometry, since focus would say nothing here.
+    /// A toplevel's commit: frame the window the client actually drew.
+    ///
+    /// The compositor configures a size, but the client chooses what it
+    /// commits: a terminal snaps to its cell grid (foot answers 640 with
+    /// 636), a client with a minimum size commits more than asked. A frame
+    /// kept at the configured size then overhangs a smaller window (its
+    /// title-bar buttons past the content's edge) or is overrun by a larger
+    /// one (content under the panel). So once the client has answered the
+    /// latest configure, its committed window geometry becomes the frame's
+    /// content size, the frame keeping its top-left corner.
+    ///
+    /// Not while a configure is pending: a commit then still answers an
+    /// earlier one, and adopting it would undo the resize or maximize just
+    /// asked for. The map commit, which comes before the window is
+    /// modelled, is adopted from `mapped`; [`State::adopt_drawn_size`] has
+    /// the remaining exceptions.
+    fn surface_committed(&mut self, surface: &wlr::Surface<'_>) {
+        let Some(toplevel) = wlr::Toplevel::from_surface(surface) else {
+            return;
+        };
+        if toplevel.configure_pending() {
+            return;
+        }
+        let key = crate::wayland::ToplevelKey::new(toplevel.id());
+        let Some(window_id) = self.wayland.window_for(key) else {
+            // Not modelled yet: this is the commit that maps the window,
+            // which `mapped` adopts itself once the row exists.
+            return;
+        };
+        self.adopt_drawn_size(window_id, toplevel.window_geometry());
+    }
+
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {
         if !self.client_grab_requests_allowed() {
             tracing::debug!(
@@ -7946,9 +8067,7 @@ impl wlr::ToplevelHandler for State {
                 // a surface with no buffer yet must not reserve space.
                 mapped: false,
                 last_configured: None,
-                // N8: no accessor to capture this from -- see
-                // `LayerEntry::margin`'s own doc.
-                margin: (0, 0, 0, 0),
+                margin: clamp_margin(surface.margin(), output.and_then(|o| self.outputs.get(&o))),
             },
         );
         // The client left the output unset: this crate chose one on its
@@ -7999,6 +8118,7 @@ impl wlr::ToplevelHandler for State {
         entry.anchor = surface.anchor();
         entry.exclusive = exclusive;
         entry.size = surface.desired_size();
+        entry.margin = clamp_margin(surface.margin(), self.outputs.get(&entry.output));
         let was_interactive = entry.interactive;
         entry.interactive = surface.keyboard_interactive();
         let now_interactive = entry.interactive;
@@ -15234,6 +15354,105 @@ mod tests {
     /// `if`/`else if` and reserved nothing -- a real, silent regression
     /// (the corner test above and every pre-existing exclusive-zone test
     /// use `TOP | LEFT | RIGHT`, so none of them caught it).
+    #[test]
+    fn a_layer_margin_insets_anchored_edges_and_widens_the_reservation() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        state.create_output(
+            0,
+            Rectangle {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+        );
+        // A bottom bar spanning the width, inset 8 from the bottom and 10/20
+        // from the sides; the top margin (on an unanchored edge) is ignored.
+        let id = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(
+            id,
+            LayerEntry {
+                anchor: wlr::Anchor {
+                    top: false,
+                    left: true,
+                    right: true,
+                    bottom: true,
+                },
+                exclusive: 28,
+                size: (0, 28),
+                mapped: true,
+                margin: (99, 20, 8, 10),
+                ..top_panel_entry(28, true)
+            },
+        );
+        assert_eq!(
+            state.compute_layer_placement(id),
+            Some((770, 28, 10, 564)),
+            "x = left margin, width = output - left - right, y = 600 - 8 - 28"
+        );
+        state.arrange_layers();
+        assert_eq!(
+            state.outputs[&0].usable,
+            Rectangle {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 564,
+            },
+            "windows keep clear of the zone plus the bar's bottom margin"
+        );
+    }
+
+    #[test]
+    fn a_negative_layer_margin_reserves_nothing_extra_and_huge_ones_are_clamped() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        state.create_output(
+            0,
+            Rectangle {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+        );
+        let output = &state.outputs[&0];
+        let margin = wlr::LayerMargin {
+            top: i32::MIN,
+            right: i32::MAX,
+            bottom: -5,
+            left: 3,
+        };
+        assert_eq!(
+            clamp_margin(margin, Some(output)),
+            (-800, 800, -5, 3),
+            "margins are bounded by the output's larger side"
+        );
+        let anchor = wlr::Anchor {
+            top: true,
+            left: true,
+            right: true,
+            bottom: false,
+        };
+        let rect = Rectangle {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            fold_exclusive_zone(rect, anchor, 30, (-5, 0, 0, 0)).y,
+            30,
+            "a negative margin does not shrink the reservation below the zone"
+        );
+        assert_eq!(
+            fold_exclusive_zone(rect, anchor, 0, (40, 0, 0, 0)),
+            rect,
+            "no zone, no reservation, whatever the margin"
+        );
+    }
+
     #[test]
     fn a_single_edge_only_anchor_still_reserves_its_exclusive_zone() {
         let (tx, _rx) = crossbeam_channel::unbounded();
