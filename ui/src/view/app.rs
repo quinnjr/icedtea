@@ -2222,6 +2222,49 @@ fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
     Some(left.unwrap_or(pressed))
 }
 
+/// End the press on what the view just applied disabled, and the drag it armed:
+/// it would go on acting on motion and time until the release.
+fn cancel_disabled_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) {
+    let popup = match rt.pointer_target {
+        SurfaceTarget::Window => None,
+        SurfaceTarget::Popup(key) => match rt.popups.iter().position(|p| p.key == key) {
+            Some(index) => Some(index),
+            None => return,
+        },
+    };
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    if let Some(node) = held(rt).filter(is_insensitive) {
+        if rt.dnd.as_ref().is_some_and(|d| !d.session.is_dragging()) {
+            rt.dnd = None;
+        }
+        let path = path_to(&rt.instances, &node);
+        let mut cx = Dispatch {
+            styles: &rt.styles,
+            tree: &rt.layout,
+            focus: &mut rt.focus,
+            clipboard,
+            icons,
+            fonts,
+            clock,
+            env: &rt.env,
+            cmds: &mut rt.cmds,
+        };
+        let msgs = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
+        rt.queue.extend(msgs);
+    }
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+}
+
 /// The node an event at `(x, y)` is aimed at, and the point in its own space.
 fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node, (f32, f32))> {
     if let Some(target) = held(rt) {
@@ -2854,6 +2897,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     if folded {
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
+        cancel_disabled_press(rt, fonts, icons, clipboard, clock);
     }
     unhandled
 }
@@ -4516,6 +4560,7 @@ mod tests {
                 Step::Down => ScriptStep::Event(button(true)),
                 Step::Up => ScriptStep::Event(button(false)),
                 Step::Show => ScriptStep::Message(Pressed::Show),
+                Step::Wait => ScriptStep::Advance(Duration::from_secs(1)),
             });
             steps.push(ScriptStep::Capture);
         }
@@ -4538,6 +4583,8 @@ mod tests {
         Down,
         Up,
         Show,
+        /// Long enough for a held button to repeat.
+        Wait,
     }
 
     /// A button that a new layout moves is still the one that was pressed: for
@@ -4595,7 +4642,8 @@ mod tests {
     /// A press on what is disabled before the release, itself or around it,
     /// does nothing, and is over.
     ///
-    /// Mutation check: have the release reach an insensitive node.
+    /// Mutation check: drop both `cancel_disabled_press` and the
+    /// `is_insensitive` at the release.
     #[test]
     fn a_press_ends_when_its_widget_is_disabled() {
         use crate::view::builders::{box_, button, label, switch};
@@ -4638,6 +4686,84 @@ mod tests {
                 assert_eq!(run(&again), ["part"], "that press is over");
             }
         }
+    }
+
+    /// What a press keeps doing while it is held stops as its widget is
+    /// disabled, not only at the release, and does not go on once it is enabled
+    /// again.
+    ///
+    /// Mutation check: drop the `PointerCancel` in `cancel_disabled_press`, or
+    /// (for the drag) leave `rt.dnd` armed there.
+    #[test]
+    fn a_held_widget_stops_acting_as_it_is_disabled() {
+        use crate::view::builders::button;
+        use crate::widgets::{scale::scale, spin_button::spin_button};
+        use Step::{At, Down, Show, To, Up, Wait};
+        type Part = fn() -> View<Pressed>;
+        let run = |part: Part, script: &[Step]| {
+            let view = move |on: &bool| part().sensitive(*on);
+            pressed_through(true, view, |on| *on = !*on, script)
+        };
+        let slider: Part = || scale(0.0, 100.0).on_value_changed(|_| Pressed::Click("moved"));
+        assert_eq!(run(slider, &[To(100.0), Down, To(150.0)]).len(), 2);
+        let script = [To(100.0), Down, Show, To(150.0), Show, To(50.0), Up];
+        assert_eq!(run(slider, &script).len(), 1);
+
+        let spin: Part =
+            || spin_button(50.0, 0.0, 100.0).on_value_changed(|_| Pressed::Click("stepped"));
+        // Where a stepper is.
+        let x = (0..50)
+            .map(|at| f64::from(at) * 4.0 + 1.0)
+            .find(|x| !run(spin, &[At(*x, 10.0), Down, Up]).is_empty())
+            .expect("a stepper");
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Wait]).len(), 2);
+        assert_eq!(run(spin, &[At(x, 10.0), Down, Show, Wait, Up]).len(), 1);
+
+        let source: Part = || {
+            button("WWWW")
+                .drag_source("dragged")
+                .on_drag_start(Pressed::Click("dragged"))
+        };
+        assert_eq!(run(source, &[To(100.0), Down, To(150.0)]), ["dragged"]);
+        assert!(run(source, &[To(100.0), Down, Show, To(150.0), Up]).is_empty());
+    }
+
+    /// The release cancels the press on a node that is insensitive by then,
+    /// however it became so.
+    ///
+    /// Mutation check: have the release deliver nothing to such a node.
+    #[test]
+    fn a_release_cancels_the_press_on_an_insensitive_node() {
+        use crate::css::node::PseudoStates;
+        let (sheet, mut fonts, mut icons, clock, _env, root, instances) = tree();
+        let node = instances[0].children[0].node.clone();
+        let mut rt = runtime(root, instances);
+        let mut clipboard = crate::window::selection::Clipboard::offscreen();
+        // Held already, so that nothing needs a place on the surface.
+        rt.grab.press(crate::window::layer::BTN_LEFT, &node);
+        rt.grab_path = path_to(&rt.instances, &node);
+        let mut button = |rt: &mut Runtime<Msg>, pressed| {
+            let event = InputEvent::PointerButton {
+                button: crate::window::layer::BTN_LEFT,
+                pressed,
+                serial: 1,
+                time_ms: 0,
+            };
+            route(
+                rt,
+                &event,
+                &sheet,
+                &mut fonts,
+                &mut icons,
+                &mut clipboard,
+                &clock,
+            )
+        };
+        button(&mut rt, true);
+        assert!(node.states().contains(PseudoStates::ACTIVE));
+        node.set_state(PseudoStates::DISABLED, true);
+        assert_eq!(button(&mut rt, false), []);
+        assert!(!node.states().contains(PseudoStates::ACTIVE));
     }
 
     /// A link is opened by a press and a release on it, not by a release that
