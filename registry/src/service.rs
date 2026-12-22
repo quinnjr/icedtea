@@ -241,13 +241,15 @@ pub fn spawn(
     changes_rx: crossbeam_channel::Receiver<Change>,
     changes_tx: Sender<Change>,
 ) -> Result<Connection, SpawnError> {
-    let conn = Connection::session()?;
     let iface = RegistryIface {
         store,
         changes: changes_tx,
     };
-    conn.object_server()
-        .at(REGISTRY_PATH, iface)
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.serve_at(REGISTRY_PATH, iface))
+        .and_then(|builder| builder.build())
         .map_err(SpawnError::Bus)?;
 
     let name_taken = || {

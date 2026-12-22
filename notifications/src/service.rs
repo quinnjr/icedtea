@@ -370,18 +370,18 @@ pub fn spawn(
     changes_rx: Receiver<Change>,
     ticks: Sender<Tick>,
 ) -> Result<Connection, SpawnError> {
-    let conn = Connection::session()?;
-
     let shared = Arc::new(Shared {
         store,
         changes: changes_tx,
         ticks,
     });
 
-    conn.object_server()
-        .at(NOTIF_PATH, StdInterface(shared.clone()))?;
-    conn.object_server()
-        .at(NOTIF_PATH, IcedteaInterface(shared))?;
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()?
+        .serve_at(NOTIF_PATH, StdInterface(shared.clone()))?
+        .serve_at(NOTIF_PATH, IcedteaInterface(shared))?
+        .build()?;
     // `request_name`'s default flags are `AllowReplacement | ReplaceExisting
     // | DoNotQueue` (see zbus's own fdo/dbus.rs test), which would let us
     // steal the name from a replacement-allowing owner and would mark

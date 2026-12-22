@@ -1,8 +1,7 @@
 //! The `org.icedtea.Session` zbus service.
 //!
-//! Registered exactly like `clipboard/src/service.rs::spawn`: a
-//! `zbus::blocking::Connection::session()`, `object_server().at(...)`, and
-//! `request_name(...)` on the session bus. Every method answers from a trait
+//! Registered exactly like `clipboard/src/service.rs::spawn`: `serve_at(...)`
+//! while connecting to the session bus, and `request_name(...)` once connected. Every method answers from a trait
 //! seam ([`Logind`] for lock/power, [`WmClient`] for the compositor's lock
 //! state and `Quit`), so the whole surface is unit-testable with
 //! `RecordingLogind`/`RecordingWm` and no bus.
@@ -376,9 +375,11 @@ impl SessionInterface {
 /// the session bus is unavailable or the name is already owned (another daemon
 /// running) — the binary treats that as fatal.
 pub fn spawn(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Connection> {
-    let conn = Connection::session()?;
-    conn.object_server()
-        .at(SESSION_PATH, SessionInterface::new(logind, wm))?;
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()?
+        .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?
+        .build()?;
     conn.request_name(SESSION_BUS_NAME)?;
     Ok(conn)
 }
@@ -388,9 +389,10 @@ pub fn spawn(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Connection> {
 /// session bus. The credential lookup follows the same address, so the
 /// same-UID gate is exercised over the private bus too.
 pub fn spawn_on_bus(logind: SharedLogind, wm: SharedWm, address: &str) -> zbus::Result<Connection> {
-    let conn = zbus::blocking::connection::Builder::address(address)?.build()?;
     let iface = SessionInterface::with_auth(logind, wm, Arc::new(BusCallerAuth::at(address)));
-    conn.object_server().at(SESSION_PATH, iface)?;
+    let conn = zbus::blocking::connection::Builder::address(address)?
+        .serve_at(SESSION_PATH, iface)?
+        .build()?;
     conn.request_name(SESSION_BUS_NAME)?;
     Ok(conn)
 }

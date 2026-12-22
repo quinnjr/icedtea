@@ -865,15 +865,17 @@ pub fn spawn_service(
     quit_signal: Arc<AtomicBool>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
-    let conn = Connection::session().expect("session bus available");
     let iface = CompositorInterface {
         cmd_tx,
         wake: cmd_wake,
         reply_budget: SESSION_LOCK_REPLY_BUDGET,
     };
-    conn.object_server()
-        .at(COMPOSITOR_PATH, iface)
-        .expect("register org.icedtea.Compositor interface");
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, iface))
+        .and_then(|builder| builder.build())
+        .expect("session bus available");
     conn.request_name(COMPOSITOR_BUS_NAME).unwrap_or_else(|err| {
         panic!(
             "failed to acquire the {COMPOSITOR_BUS_NAME} bus name -- is another icedtea-compositor \
