@@ -32,6 +32,7 @@ use crate::css::value::{
     LineHeight, Rgba, Value, VariationSetting,
 };
 use crate::layout::Rect;
+use icedtea_contract::notifications::tag_end;
 
 /// Well-known UI sans-serif faces, in preference order.
 pub const FONT_CANDIDATES: &[&str] = &[
@@ -2068,7 +2069,8 @@ pub struct MarkupSpan {
     /// size: markup comes from elsewhere, and a line's height is the layout's
     /// to say (a card's bounds how many fit on screen).
     pub size_px: Option<f32>,
-    /// Where the `<a>` over this run leads, empty if it does not say.
+    /// Where the `<a>` over this run leads, as its `href` reads with the
+    /// entities decoded; empty if it does not say.
     pub link: Option<Rc<str>>,
 }
 
@@ -2160,7 +2162,7 @@ impl MarkupRuns {
                     .find(|(name, _)| name.eq_ignore_ascii_case("href"))
                     .map_or("", |(_, value)| value);
                 adds.underline = true;
-                adds.link = Some(Rc::from(href));
+                adds.link = Some(Rc::from(decode_entities(href)));
             }
             _ => apply_span_attrs(attributes, &mut adds),
         }
@@ -2216,11 +2218,62 @@ impl MarkupRuns {
     }
 }
 
+/// A tag as it is written, whatever its name: see [`read_tag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag<'a> {
+    /// As written: names are matched whatever their case.
+    pub name: &'a str,
+    /// All between the name and the `>`, for [`markup_attributes`].
+    pub attributes: &'a str,
+    /// `</b>`.
+    pub closing: bool,
+    /// `<b/>`: it ends where it starts, so nothing is inside it.
+    pub empty: bool,
+}
+
+/// The tag that `s` starts with, and its length. `None` if it starts with
+/// none, and then its `<` is a character like any other.
+///
+/// The one place that says what a tag is, for [`parse_markup`] as for
+/// whoever reads markup by rules of its own. It has a name right behind the
+/// `<` (or `</`), of letters and digits, and ends where [`tag_end`] says. So
+/// `x < 5 and y > 3` has none, nor has `<ann@example.org>`.
+#[must_use]
+pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
+    let inside = s.strip_prefix('<')?;
+    let closing = inside.starts_with('/');
+    let named = &inside[usize::from(closing)..];
+    if !named.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let end = tag_end(inside)?;
+    let tag = &inside[usize::from(closing)..end];
+    let name = tag.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let (name, attributes) = tag.split_at(name);
+    if !(attributes.is_empty() || attributes.starts_with(|c: char| c == '/' || c.is_whitespace())) {
+        return None;
+    }
+    // In `<a href=x/>` the slash is the value's, which has no quotes to end
+    // before it.
+    let empty = !closing
+        && attributes.strip_suffix('/').is_some_and(|before| {
+            before.is_empty()
+                || before.ends_with(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\''))
+        });
+    let tag = Tag {
+        name,
+        attributes,
+        closing,
+        empty,
+    };
+    Some((tag, end + 2))
+}
+
 /// Parse the `<b>`, `<i>`, `<u>`, `<a>` and `<span foreground|weight|size>`
 /// subset.
 ///
-/// Everything else — any other tag, any other attribute, a malformed entity, a
-/// stray angle bracket — is dropped and logged once. This never panics and
+/// Any other tag ([`read_tag`]) and any other attribute is dropped and logged
+/// once; what is no tag or no entity is text. This never panics and
 /// never returns a span that is not on a char boundary of the returned string:
 /// markup reaches here from application models and other processes, which are
 /// untrusted input (contract §9, cross-cutting rules).
@@ -2230,39 +2283,24 @@ impl MarkupRuns {
 pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
     let mut runs = MarkupRuns::default();
     let mut warned = false;
-    // Looked for once: after the last one, every `<` is text.
-    let last_close = text.rfind('>').unwrap_or(0);
-    let mut i = 0usize;
-    while let Some(ch) = text[i..].chars().next() {
-        match ch {
-            '<' if i < last_close => {
-                let close = i + text[i..].find('>').unwrap_or(0);
-                let tag = &text[i + 1..close];
-                let (closing, tag) = match tag.strip_prefix('/') {
-                    Some(rest) => (true, rest.trim_start()),
-                    None => (false, tag.trim_start()),
-                };
-                let (name, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
-                let name = name.to_ascii_lowercase();
-                warned |= !if closing {
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((tag, len)) = read_tag(rest) {
+            let name = tag.name.to_ascii_lowercase();
+            warned |= !(tag.empty
+                || if tag.closing {
                     runs.close(&name)
                 } else {
-                    runs.open(&name, attributes)
-                };
-                i = close + 1;
-            }
-            '&' => {
-                let decoded = decode_entity(&text[i..]);
-                warned |= decoded.is_none();
-                let (shown, consumed) = decoded.unwrap_or(('&', 1));
-                runs.push(shown);
-                i += consumed;
-            }
-            _ => {
-                runs.push(ch);
-                i += ch.len_utf8();
-            }
+                    runs.open(&name, tag.attributes)
+                });
+            rest = &rest[len..];
+            continue;
         }
+        let decoded = decode_entity(rest);
+        warned |= ch == '&' && decoded.is_none();
+        let (shown, len) = decoded.unwrap_or((ch, ch.len_utf8()));
+        runs.push(shown);
+        rest = &rest[len..];
     }
     if warned {
         MARKUP_WARNED.call_once(|| {
@@ -2274,8 +2312,20 @@ pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
     runs.finish()
 }
 
+/// What an attribute's value, or any text, says once its entities are read.
+fn decode_entities(mut value: &str) -> String {
+    let mut decoded = String::with_capacity(value.len());
+    while let Some(first) = value.chars().next() {
+        let (shown, len) = decode_entity(value).unwrap_or((first, first.len_utf8()));
+        decoded.push(shown);
+        value = &value[len..];
+    }
+    decoded
+}
+
 /// The `name=value` pairs of a tag, up to one whose quote never ends. A
-/// value may have no quotes: it then ends at the next space.
+/// value may have no quotes: it then ends at the next space. It is as
+/// written, entities and all.
 pub fn markup_attributes(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = attributes;
     std::iter::from_fn(move || {
@@ -2296,6 +2346,8 @@ pub fn markup_attributes(attributes: &str) -> impl Iterator<Item = (&str, &str)>
 /// An attribute that does not parse is dropped, never defaulted to nonsense.
 fn apply_span_attrs(attrs: &str, look: &mut MarkupSpan) {
     for (name, value) in markup_attributes(attrs) {
+        let value = decode_entities(value);
+        let value = value.as_str();
         match name.to_ascii_lowercase().as_str() {
             "foreground" | "color" => {
                 if let Some(rgba) = parse_markup_color(value) {
@@ -4007,29 +4059,52 @@ mod tests {
         assert_eq!(coloured.size_px, Some(20.0));
     }
 
+    /// Mutation check: have `read_tag` skip spaces before the name, take a
+    /// name that goes on past it, or end a tag at any `>`; or have
+    /// `parse_markup` open an empty tag.
     #[test]
-    fn markup_tolerates_whitespace_before_the_tag_name() {
-        // Both ASCII and multi-byte leading whitespace: the name is recognised
-        // and the attributes still parse (the old raw-offset slice either
-        // panicked on a char boundary or fed garbage to the attribute parser).
-        for input in [
-            "<  span foreground=\"#ff0000\">x</span>",
-            "<\u{3000}\u{3000}span foreground=\"#ff0000\">x</span>",
-            "<\u{2028}span foreground=\"#ff0000\">x</span>",
+    fn only_what_is_a_tag_is_read_as_one() {
+        for (markup, text) in [
+            ("5 < 6 and 7 > 3", "5 < 6 and 7 > 3"),
+            ("<  b>x</b>", "<  b>x"),
+            (
+                "<\u{3000}span foreground='red'>x",
+                "<\u{3000}span foreground='red'>x",
+            ),
+            ("<ann@example.org> <>", "<ann@example.org> <>"),
+            ("a <<b>b</b>>", "a <b>"),
+            ("<a href='x>y'>z</a>", "z"),
+            ("<a href='x>y</a>", "<a href='x>y"),
+            ("<b/>x<a href='y'/>z<span size='90' />w", "xzw"),
+            ("<B>x</B\n>", "x"),
         ] {
-            let (plain, spans) = super::parse_markup(input);
-            assert_eq!(plain, "x", "tags removed for {input:?}");
-            let coloured = spans
-                .iter()
-                .find(|s| s.color.is_some())
-                .unwrap_or_else(|| panic!("a coloured span for {input:?}"));
-            assert_eq!(coloured.range, 0..1);
-            assert_eq!(
-                coloured.color.map(|c| (c.r, c.g, c.b)),
-                Some((1.0, 0.0, 0.0)),
-                "attributes parse for {input:?}"
-            );
+            assert_eq!(super::parse_markup(markup).0, text, "{markup}");
         }
+        let (_, spans) = super::parse_markup("<b/>x<a href='y'/>z<span size='90' />w");
+        assert_eq!(spans, []);
+    }
+
+    /// Mutation check: store the `href` as it is written, or read a `<span>`'s
+    /// values so.
+    #[test]
+    fn an_attribute_is_what_its_entities_stand_for() {
+        let link = |markup: &str| {
+            let (_, spans) = super::parse_markup(markup);
+            spans[0].link.as_deref().map(str::to_owned)
+        };
+        for (href, address) in [
+            ("https://x.org/?a=1&amp;b=2", "https://x.org/?a=1&b=2"),
+            ("https://x.org/?a=1&b=2", "https://x.org/?a=1&b=2"),
+            ("https://x.org/?q=a>b", "https://x.org/?q=a>b"),
+            ("&quot;&#xe9;&lt;", "\"\u{e9}<"),
+            ("", ""),
+        ] {
+            let markup = format!("<a href=\"{href}\">link</a>");
+            assert_eq!(link(&markup).as_deref(), Some(address), "{href}");
+        }
+        assert_eq!(link("<a>link</a>").as_deref(), Some(""));
+        let (_, spans) = super::parse_markup("<span foreground='&#35;ff0000'>x</span>");
+        assert!(spans[0].color.is_some());
     }
 
     #[test]
