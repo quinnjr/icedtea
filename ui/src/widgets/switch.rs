@@ -195,6 +195,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        // Held, the slider is where the pointer put it.
+        if self.drag.is_some() {
+            self.last_tick = None;
+            return Vec::new();
+        }
         // At rest there is no slide to time: ticks only come while something
         // happens, and the pause before a toggle is not part of its slide.
         if (self.target - self.slide).abs() <= f32::EPSILON {
@@ -217,7 +222,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        ((self.target - self.slide).abs() > f32::EPSILON).then_some(Duration::ZERO)
+        (self.drag.is_none() && (self.target - self.slide).abs() > f32::EPSILON)
+            .then_some(Duration::ZERO)
     }
 
     fn measure(
@@ -257,8 +263,32 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
 mod tests {
     use std::time::Duration;
 
-    use crate::view::{Kind, Prop, PropName, Props};
+    use super::SwitchC;
+    use crate::css::node::Node;
+    use crate::view::{Controller, Kind, Prop, PropName, Props};
     use crate::widgets::{Headless, build_widget};
+
+    /// Whoever pauses halfway through a drag finds the slider where they left
+    /// it, and past the midpoint it still toggles.
+    #[test]
+    fn a_held_slider_stays_under_the_pointer() {
+        let node = Node::new("switch");
+        let mut hx = Headless::new();
+        let mut c = <SwitchC as Controller<()>>::build(&node, &Props::default(), &mut hx.cx());
+        c.drag = Some(0.0);
+        c.slide = 0.9;
+        let mut now = Duration::ZERO;
+        for _ in 0..20 {
+            assert_eq!(
+                Controller::<()>::next_deadline(&c, now),
+                None,
+                "nothing to animate"
+            );
+            Controller::<()>::tick(&mut c, now, &mut hx.event_cx(&node));
+            now += Duration::from_millis(16);
+        }
+        assert!((c.slide - 0.9).abs() < f32::EPSILON, "slid to {}", c.slide);
+    }
 
     /// The loop sleeps while nothing happens, so the tick before a toggle can
     /// be long ago. The slide is still timed from the toggle.
