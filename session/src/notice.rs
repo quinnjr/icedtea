@@ -3,37 +3,39 @@
 //! The journal is no place for that: whoever walks away from a machine that they
 //! believe to be locked does not read it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::Value;
 
-/// Why the session is not locked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the session is not locked, from the least serious to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trouble {
-    /// There is no `locker_command`.
-    NoLocker,
-    /// The settings that would name it cannot be read.
+    /// A setting of when to lock is damaged, and what locks stands in for it.
+    PolicyDamaged,
+    /// The setting that names the locker is damaged, but was read before.
+    LockerRemembered,
+    /// Another program has the name that `icedtea-session lock` calls.
+    NameTaken,
+    /// The machine slept the last time without being locked in time.
+    SleptUnlocked,
+    /// The locker does not lock.
+    NotLocking,
+    /// The settings that would name the locker cannot be read.
     NoPolicy,
     /// The setting that would name it is damaged.
     LockerDamaged,
-    /// It is damaged, but was read before.
-    LockerRemembered,
-    /// Another setting of when to lock is damaged, and what locks stands in for it.
-    PolicyDamaged,
-    /// The locker does not lock.
-    NotLocking,
-    /// The machine slept, and was not locked in time.
-    SleptUnlocked,
-    /// Another program has the name that `icedtea-session lock` calls.
-    NameTaken,
+    /// There is no `locker_command`.
+    NoLocker,
 }
 
 impl Trouble {
-    /// Whether it is about the policy, and so over when nothing is wrong with that.
-    fn is_with_policy(self) -> bool {
+    /// Whether it is about the policy, of which there is one, so that no two of these
+    /// are true at once.
+    pub(crate) fn is_with_policy(self) -> bool {
         match self {
             Self::NoLocker
             | Self::NoPolicy
@@ -82,7 +84,51 @@ impl Trouble {
     }
 }
 
-/// Whoever tells the user: `None` is that nothing is wrong with the policy any more.
+/// All that is wrong now. The user is told of the most serious of it.
+#[derive(Default)]
+pub struct Notice {
+    now: Mutex<BTreeSet<Trouble>>,
+    tell: OnceLock<Box<Tell>>,
+}
+
+impl Notice {
+    /// Have `tell` show the user.
+    pub fn tell_with(&self, tell: Box<Tell>) {
+        let _ = self.tell.set(tell);
+    }
+
+    /// `trouble` is there from now on. Whether it was not before. If something came of
+    /// it just now, as when the user asked for a lock, they are told `again`.
+    pub fn begin(&self, trouble: Trouble, again: bool) -> bool {
+        self.change(again, |now| {
+            now.retain(|other| {
+                *other == trouble || !(other.is_with_policy() && trouble.is_with_policy())
+            });
+            now.insert(trouble)
+        })
+    }
+
+    /// Those that `is_over` is true of are not there any more.
+    pub fn end(&self, is_over: impl Fn(Trouble) -> bool) {
+        self.change(false, |now| now.retain(|trouble| !is_over(*trouble)));
+    }
+
+    fn change<T>(&self, again: bool, change: impl FnOnce(&mut BTreeSet<Trouble>) -> T) -> T {
+        // Held while telling, so that what is told last is what is true.
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let before = now.last().copied();
+        let changed = change(&mut now);
+        let worst = now.last().copied();
+        if let Some(tell) = self.tell.get()
+            && (again || worst != before)
+        {
+            tell(worst);
+        }
+        changed
+    }
+}
+
+/// Whoever tells the user of this trouble, and of no other. `None` is that there is none.
 pub type Tell = dyn Fn(Option<Trouble>) + Send + Sync;
 
 /// How long to wait for a notification daemon that was not there.
@@ -98,7 +144,7 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
     std::thread::Builder::new()
         .name("icedtea-session-notice".to_string())
         .spawn(move || deliver(&received, RETRY, show))?;
-    let troubles = std::sync::Mutex::<Sender<Option<Trouble>>>::new(troubles);
+    let troubles = Mutex::<Sender<Option<Trouble>>>::new(troubles);
     Ok(Box::new(move |trouble| {
         let troubles = troubles.lock().unwrap_or_else(|e| e.into_inner());
         let _ = troubles.send(trouble);
@@ -107,14 +153,13 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told
 /// which notification to replace, and returns the new one. For `None` it is to take
-/// that one away.
+/// that one away, and returns 0, which none has.
 fn deliver(
     received: &Receiver<Option<Trouble>>,
     retry: Duration,
     mut show: impl FnMut(Option<Trouble>, u32) -> zbus::Result<u32>,
 ) {
     let mut last = 0;
-    let mut shown = None::<Trouble>;
     let mut undelivered = None::<Option<Trouble>>;
     loop {
         let next = match undelivered {
@@ -122,32 +167,23 @@ fn deliver(
             None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let (trouble, is_new) = match (next, undelivered) {
-            (Ok(Some(trouble)), _) => (Some(trouble), true),
-            // It takes the place of what is shown.
-            (Ok(None), Some(Some(other))) if !other.is_with_policy() => continue,
-            (Ok(None), _) => {
-                undelivered = None;
-                if !shown.is_some_and(Trouble::is_with_policy) {
-                    continue;
-                }
-                (None, true)
-            }
+            (Ok(trouble), _) => (trouble, true),
             (Err(RecvTimeoutError::Timeout), Some(trouble)) => (trouble, false),
             _ => return,
         };
-        undelivered = match show(trouble, last) {
-            Ok(id) => {
-                last = id;
-                shown = trouble;
-                None
-            }
+        undelivered = None;
+        if trouble.is_none() && last == 0 {
+            continue;
+        }
+        match show(trouble, last) {
+            Ok(id) => last = id,
             Err(err) => {
                 if is_new {
                     tracing::error!(%err, ?trouble, "cannot tell the user; trying again");
                 }
-                Some(trouble)
+                undelivered = Some(trouble);
             }
-        };
+        }
     }
 }
 
@@ -219,9 +255,67 @@ mod tests {
         assert_eq!(next(), (5, Some(Trouble::NotLocking), 7));
     }
 
-    /// What is wrong with the policy is taken off the screen when it is over, and
-    /// nothing else is.
-    // Mutation check: take away whatever is shown, or go on trying to show it.
+    /// Every two troubles, begun in both orders and ended in both: the more serious one
+    /// is on the screen, then the one that is left, then nothing. Of two with the policy
+    /// the later one takes the place of the other.
+    // Mutation check: show the one that came last, or the least serious, or take the
+    // notice away with the first one that ends.
+    #[test]
+    fn the_most_serious_trouble_that_there_is_is_shown() {
+        use Trouble::*;
+        let all = [
+            PolicyDamaged,
+            LockerRemembered,
+            NameTaken,
+            SleptUnlocked,
+            NotLocking,
+            NoPolicy,
+            LockerDamaged,
+            NoLocker,
+        ];
+        for (i, first) in all.into_iter().enumerate() {
+            for (j, second) in all.into_iter().enumerate().filter(|(j, _)| *j != i) {
+                for over in [[first, second], [second, first]] {
+                    let what = format!("{first:?}, {second:?}, over: {over:?}");
+                    let shown = std::sync::Arc::new(Mutex::new(Vec::new()));
+                    let sink = std::sync::Arc::clone(&shown);
+                    let notice = Notice::default();
+                    notice.tell_with(Box::new(move |trouble| {
+                        sink.lock().unwrap().push(trouble);
+                    }));
+                    let news = || std::mem::take(&mut *shown.lock().unwrap());
+                    assert!(notice.begin(first, false), "{what}");
+                    assert_eq!(news(), [Some(first)], "{what}");
+                    assert!(!notice.begin(first, false), "{what}");
+                    assert_eq!(news(), [], "{what}");
+
+                    let one_policy = first.is_with_policy() && second.is_with_policy();
+                    let top = if one_policy || j > i { second } else { first };
+                    assert!(notice.begin(second, false), "{what}");
+                    let new = (top == second).then_some(Some(second));
+                    assert_eq!(news(), Vec::from_iter(new), "{what}");
+                    notice.begin(second, true);
+                    assert_eq!(news(), [Some(top)], "{what}, again");
+
+                    let mut left = vec![first, second];
+                    left.retain(|trouble| !one_policy || *trouble == second);
+                    let mut on_screen = Some(top);
+                    for ended in over {
+                        notice.end(|trouble| trouble == ended);
+                        left.retain(|trouble| *trouble != ended);
+                        let next = all.into_iter().rev().find(|t| left.contains(t));
+                        let new = (next != on_screen).then_some(next);
+                        assert_eq!(news(), Vec::from_iter(new), "{what}, {ended:?} ended");
+                        on_screen = next;
+                    }
+                    assert_eq!(on_screen, None, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Also while nobody is there to show it.
+    // Mutation check: go on trying to show what is over.
     #[test]
     fn a_trouble_that_is_over_is_taken_away() {
         use Trouble::{LockerDamaged, NoPolicy, NotLocking};
@@ -265,16 +359,15 @@ mod tests {
         set_there(true);
         nothing();
 
+        // What is on the screen goes, though the one after it never got there.
         send(Some(NotLocking));
         assert_eq!(next(), (Some(NotLocking), 0));
-        send(None);
-        nothing();
-
         set_there(false);
-        send(Some(NotLocking));
+        send(Some(NoPolicy));
         send(None);
         std::thread::sleep(Duration::from_millis(100));
         set_there(true);
-        assert_eq!(next(), (Some(NotLocking), 7), "it is not over");
+        assert_eq!(next(), (None, 7));
+        nothing();
     }
 }

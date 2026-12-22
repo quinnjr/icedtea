@@ -239,23 +239,15 @@ fn go_by(
 ) -> impl FnMut(Result<Policy, RegistryError>) {
     let mut is_known = false;
     move |policy| match policy {
-        Ok(Policy { power, damaged }) => {
+        Ok(policy) => {
             is_known = true;
-            let locker = power.locker_command.as_deref().unwrap_or("(none)");
+            let locker = policy.power.locker_command.as_deref().unwrap_or("(none)");
             tracing::info!(locker, "read the power policy");
-            if !damaged.is_empty() {
-                tracing::error!(?damaged, "damaged lock settings; locking all the same");
+            if !policy.damaged.is_empty() {
+                tracing::error!(damaged = ?policy.damaged, "damaged lock settings; locking all the same");
             }
-            let trouble = if power.locker_command.is_none() {
-                power.lock_idle_timeout_ms.map(|_| Trouble::NoLocker)
-            } else if damaged.contains(&power::LOCKER_COMMAND) {
-                Some(Trouble::LockerRemembered)
-            } else {
-                (!damaged.is_empty()).then_some(Trouble::PolicyDamaged)
-            };
-            set_timeout(power.lock_idle_timeout_ms);
-            flow.set_policy(power);
-            flow.policy_trouble(trouble);
+            set_timeout(policy.power.lock_idle_timeout_ms);
+            flow.follow(policy);
         }
         // There may be a locker, so it does not count as there being none. Trying again
         // does not help, so the user hears of it at once.
@@ -263,13 +255,12 @@ fn go_by(
             tracing::error!(%err, "the locker_command is damaged; trying again");
             is_known = true;
             flow.forget_policy(Trouble::LockerDamaged);
-            flow.policy_trouble(Some(Trouble::LockerDamaged));
         }
         // What was known before still holds.
         Err(err) => {
             tracing::error!(%err, is_known, "cannot read the power policy; trying again");
             if !is_known && started.elapsed() >= POLICY_BUDGET {
-                flow.policy_trouble(Some(Trouble::NoPolicy));
+                flow.cannot_lock(false);
             }
         }
     }
@@ -287,7 +278,6 @@ fn leave() -> ExitCode {
 /// the user is told.
 fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> std::io::Result<()> {
     const RETRY: Duration = Duration::from_secs(5);
-    let mut was_told = false;
     std::thread::Builder::new()
         .name("icedtea-session-service".to_string())
         .spawn(move || {
@@ -299,9 +289,8 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
                         std::process::exit(0);
                     }
                     Ok(Claim::Taken(by)) => {
-                        if !std::mem::replace(&mut was_told, true) {
+                        if flow.name_is_taken(true) {
                             tracing::error!(%by, "another program has org.icedtea.Session; locking without it");
-                            flow.tell(Trouble::NameTaken);
                         }
                     }
                     Err(err) => tracing::error!(
@@ -313,6 +302,7 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
                 claim = service::claim(flow.logind(), Arc::clone(&wm));
             };
             tracing::info!("org.icedtea.Session registered");
+            flow.name_is_taken(false);
             loop {
                 std::thread::park();
             }
@@ -389,7 +379,7 @@ mod tests {
             (away(), None),
             (policy(None, Some(1), &[]), Some(Some(NoLocker))),
             (policy(None, Some(2), &[]), None),
-            (policy(None, None, &[]), None),
+            (policy(None, None, &[]), Some(None)),
             (policy(None, Some(2), &[]), Some(Some(NoLocker))),
             (policy(mine, Some(2), &[]), Some(None)),
             (damaged(), Some(Some(LockerDamaged))),

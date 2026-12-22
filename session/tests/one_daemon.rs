@@ -239,7 +239,15 @@ fn a_notification_daemon_that_hangs_is_not_waited_for() {
             }
         }
     });
-    login.inhibited.1.store(true, Ordering::Relaxed);
+    {
+        // To be locked, and with nothing: that lasts.
+        use icedtea_registry_schema::power::LOCK_IDLE_TIMEOUT_MS;
+        let db = login.dir.path().join("registry.redb");
+        let store = icedtea_registry::Store::open(&db, icedtea_registry_schema::schema());
+        let timeout = icedtea_registry::Value::Uint(600_000);
+        let set = store.expect("a store").set(LOCK_IDLE_TIMEOUT_MS, &timeout);
+        set.expect("set the timeout");
+    }
     let _daemon = login.start();
     // Also a second time, so the first one is over.
     wait_for("questions", || calls.lock().expect("lock").len() > 1);
