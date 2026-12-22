@@ -41,7 +41,10 @@ pub struct SettingsModel {
     /// The registry handle every read/write goes through.
     pub registry: icedtea_registry::Registry,
     pub page: PageId,
+    /// Set by [`Self::say`] and [`Self::warn`].
     pub status: String,
+    /// Whether it says that something is wrong, which no reload changes.
+    is_warning: bool,
     /// What is permanently unavailable because a worker thread could not be
     /// started, or empty when they all did.
     ///
@@ -97,6 +100,18 @@ fn damage_text(damaged: &[String]) -> String {
 }
 
 impl SettingsModel {
+    /// Show `text` until something else happens.
+    fn say(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.is_warning = false;
+    }
+
+    /// Show `text`, which says that something is wrong, until the user does something.
+    fn warn(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.is_warning = true;
+    }
+
     /// Load the working copy from the registry.
     #[must_use]
     pub fn new(registry: icedtea_registry::Registry, workers: crate::ipc::WorkerHandles) -> Self {
@@ -117,6 +132,7 @@ impl SettingsModel {
             registry,
             page: PageId::Appearance,
             worker_warning: worker_warning(&workers),
+            is_warning: !status.is_empty(),
             status,
             capturing: None,
             conflicts,
@@ -356,7 +372,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     // $ICEDTEA_PROBE_REPORT.
     crate::probe::report(&format!("msg {msg:?}"));
     if clears_status(&msg) {
-        m.status.clear();
+        m.say("");
     }
     let cmd = match msg {
         Msg::PageSelected(index) => {
@@ -367,7 +383,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::Apply if !m.model.is_loaded => {
-            m.status = NOT_LOADED.to_string();
+            m.warn(NOT_LOADED);
             Cmd::None
         }
         Msg::Apply => {
@@ -378,7 +394,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.applying.push(cfg.clone());
             let registry = m.registry.clone();
             let workers = m.workers.clone();
-            m.status = "Applying\u{2026}".to_string();
+            m.say("Applying\u{2026}");
             Cmd::Task(Rc::new(move || {
                 workers.apply(cfg.clone(), since.clone(), registry.clone())
             }))
@@ -405,7 +421,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 .unwrap_or_default();
             m.wallpaper_error = None;
             m.conflicts = crate::model::duplicate_bindings(&m.model.working);
-            m.status = damage_text(&damaged);
+            match damaged.is_empty() {
+                true => m.say(""),
+                false => m.warn(damage_text(&damaged)),
+            }
             m.model.damaged = damaged;
             // Displays is deliberately not reverted: it owns its own Revert
             // and never routes through this working copy (main.rs:165-174).
@@ -417,7 +436,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // must NOT adopt factory defaults here: leave `working` and `saved`
             // untouched (a corrupt read is not a clean revert) and surface the
             // failure instead of clearing the status line.
-            m.status = "Could not read your saved settings".to_string();
+            m.warn("Could not read your saved settings");
             Cmd::None
         }
         Msg::Applied { shipped, result } => {
@@ -433,34 +452,35 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                     // So does what was left out of it.
                     m.model.saved = shipped.with_from(&left, &m.model.saved);
                     m.maybe_applied.clear();
-                    m.status = match outcome {
+                    let done = match outcome {
                         ReloadOutcome::Reloaded => "Applied",
                         ReloadOutcome::CompositorAbsent => {
                             "Saved; will apply when the compositor starts"
                         }
-                    }
-                    .to_string();
-                    if !left.is_empty() {
-                        m.status += &format!(
-                            ". Not saved, as the stored value is damaged: {} \
+                    };
+                    if left.is_empty() {
+                        m.say(done);
+                    } else {
+                        m.warn(format!(
+                            "{done}. Not saved, as the stored value is damaged: {} \
                              (`registry unset` clears it)",
                             left.join(", ")
-                        );
+                        ));
                     }
                 }
                 // The write failed, or only its answer did: the model stays dirty on
                 // purpose, whatever the user puts back.
                 Err(err) => {
                     m.maybe_applied.push((*shipped).clone());
-                    m.status = format!("Failed to save: {err}");
+                    m.warn(format!("Failed to save: {err}"));
                 }
             }
             Cmd::None
         }
         Msg::ConfigReloaded => {
-            // An Apply causes it as well, and what that said is not over with it.
-            if m.status.is_empty() {
-                m.status = "Compositor reloaded its configuration".to_string();
+            // An Apply causes it as well, and what is wrong after that still is.
+            if !m.is_warning {
+                m.say("Compositor reloaded its configuration");
             }
             Cmd::None
         }
@@ -573,7 +593,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::WallpaperBrowse => {
             if !m.portal_available {
-                m.status = "No file portal available; type a path instead".to_string();
+                m.warn("No file portal available; type a path instead");
                 Cmd::None
             } else if m.browse_in_flight {
                 // The chooser is already up. Serving this click after it
@@ -596,7 +616,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
         }
         Msg::WallpaperPickerFailed(reason) => {
-            m.status = reason;
+            m.warn(reason);
             m.portal_available = false;
             m.browse_in_flight = false;
             Cmd::None
@@ -606,7 +626,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         // bug amendment P2-D16 records; contract §2.6's latch text is about
         // a portal that is not there.
         Msg::WallpaperPickerCancelled => {
-            m.status = "Wallpaper selection cancelled".to_string();
+            m.say("Wallpaper selection cancelled");
             m.browse_in_flight = false;
             Cmd::None
         }
@@ -1014,6 +1034,7 @@ pub(crate) mod tests {
             registry: direct_registry(),
             page: crate::pages::PageId::Appearance,
             status: String::new(),
+            is_warning: false,
             worker_warning: String::new(),
             capturing: None,
             conflicts: Vec::new(),
@@ -1627,6 +1648,55 @@ pub(crate) mod tests {
             "an external reload must not touch the working copy"
         );
         assert_eq!(m.status, "Compositor reloaded its configuration");
+    }
+
+    /// What was said before is over with a reload, but for what is wrong.
+    // Mutation check: keep whatever is said, or nothing.
+    #[test]
+    fn a_reload_takes_the_place_of_all_but_warnings() {
+        let applied = |m: &SettingsModel, outcome, left: &[&str]| Msg::Applied {
+            shipped: std::sync::Arc::new(m.model.working.clone()),
+            result: Ok((
+                outcome,
+                left.iter().map(|path| (*path).to_string()).collect(),
+            )),
+        };
+        let failed = |m: &SettingsModel| Msg::Applied {
+            shipped: std::sync::Arc::new(m.model.working.clone()),
+            result: Err("disk on fire".to_string()),
+        };
+        let terminal = icedtea_registry_schema::behavior::TERMINAL;
+        type Said<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
+        let reloaded = ReloadOutcome::Reloaded;
+        let absent = ReloadOutcome::CompositorAbsent;
+        let cases: [(Said, bool); 9] = [
+            (&|_| Msg::Apply, false),
+            (&|m| applied(m, reloaded, &[]), false),
+            (&|m| applied(m, absent, &[]), false),
+            (&|_| Msg::WallpaperPickerCancelled, false),
+            (&|_| Msg::ConfigReloaded, false),
+            (&|m| applied(m, reloaded, &[terminal]), true),
+            (&|m| applied(m, absent, &[terminal]), true),
+            (&|m| failed(m), true),
+            (
+                &|_| Msg::WallpaperPickerFailed("no portal".to_string()),
+                true,
+            ),
+        ];
+        for (said, is_warning) in cases {
+            let (mut m, _dir, _workers) = model();
+            let msg = said(&m);
+            let what = format!("{msg:?}");
+            update(&mut m, msg);
+            let before = m.status.clone();
+            assert!(!before.is_empty(), "{what}");
+            update(&mut m, Msg::ConfigReloaded);
+            let expected = match is_warning {
+                true => before.as_str(),
+                false => "Compositor reloaded its configuration",
+            };
+            assert_eq!(m.status, expected, "{what}");
+        }
     }
 
     /// Run a `Cmd::Task`'s closure, the way `App::drain` does after the fold.
