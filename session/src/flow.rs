@@ -3004,7 +3004,8 @@ mod tests {
         struct Panics;
         impl WmClient for Panics {
             fn is_locked(&self) -> bool {
-                panic!("on purpose");
+                // Without a backtrace: to print one can take seconds on a busy machine.
+                std::panic::resume_unwind(Box::new("on purpose"));
             }
 
             fn quit(&self) -> bool {

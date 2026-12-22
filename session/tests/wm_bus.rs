@@ -355,4 +355,10 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
     );
     assert!(version_mismatch(Some(1), COMPOSITOR_CONTRACT_VERSION).is_some());
     assert!(version_mismatch(None, COMPOSITOR_CONTRACT_VERSION).is_some());
+
+    // One that is gone says nothing of its age.
+    fake.service
+        .release_name(COMPOSITOR_BUS_NAME)
+        .expect("release");
+    wm.read_contract_version().expect_err("nobody is there");
 }

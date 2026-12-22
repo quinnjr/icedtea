@@ -77,7 +77,13 @@ impl RegistryError {
         if msg == STALE {
             return Some(RegistryError::Stale);
         }
-        let (path, reason) = msg.strip_prefix(CORRUPT)?.split_once(": ")?;
+        let (path, reason) = match msg.strip_prefix(CORRUPT) {
+            Some(what) => what.split_once(": ")?,
+            // So says a daemon that still runs from before an upgrade.
+            None => msg
+                .strip_prefix("storage error: stored value at ")?
+                .split_once(" is corrupt: ")?,
+        };
         Some(RegistryError::Corrupt {
             path: path.into(),
             reason: reason.into(),
@@ -117,6 +123,11 @@ mod tests {
             let back = RegistryError::from_message(&err.to_string());
             assert_eq!(back, Some(err));
         }
+        let old = "storage error: stored value at /apps/a is corrupt: bad: worse";
+        let Some(RegistryError::Corrupt { path, reason }) = RegistryError::from_message(old) else {
+            panic!("{old}");
+        };
+        assert_eq!((path.as_str(), reason.as_str()), ("/apps/a", "bad: worse"));
         let other = RegistryError::Storage("disk".into()).to_string();
         assert_eq!(RegistryError::from_message(&other), None);
     }

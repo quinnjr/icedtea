@@ -179,9 +179,14 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
     }
 }
 
-/// Whether the bus says so of a compositor that is not there, and not the compositor.
-fn is_absence(error: &str) -> bool {
-    let names = ["ServiceUnknown", "NameHasNoOwner", "NoReply"];
+/// Whether a compositor says with this error that it has no such property.
+fn is_without_property(error: &str) -> bool {
+    let names = [
+        "UnknownProperty",
+        "UnknownInterface",
+        "UnknownMethod",
+        "InvalidArgs",
+    ];
     let error = error.strip_prefix("org.freedesktop.DBus.Error.");
     error.is_some_and(|error| names.contains(&error))
 }
@@ -223,7 +228,7 @@ impl ZbusWmClient {
     ///
     /// # Errors
     ///
-    /// When it does not answer, or is not there.
+    /// When it does not answer, or is not there, or the bus refuses.
     pub fn read_contract_version(&self) -> zbus::Result<Option<u32>> {
         // Not through a proxy that caches: to fill that takes a call without a time limit.
         let get = (COMPOSITOR_IFACE, "Version");
@@ -236,7 +241,9 @@ impl ZbusWmClient {
         );
         let version = match reply {
             Ok(reply) => reply.body().deserialize::<OwnedValue>()?,
-            Err(zbus::Error::MethodError(name, ..)) if !is_absence(&name) => return Ok(None),
+            Err(zbus::Error::MethodError(name, ..)) if is_without_property(&name) => {
+                return Ok(None);
+            }
             Err(err) => return Err(err),
         };
         Ok(version.try_into().ok())
@@ -525,6 +532,27 @@ impl WmClient for RecordingWm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the compositor can say that it is too old, and not the bus.
+    // Mutation check: take any error but some for that.
+    #[test]
+    fn an_error_of_the_bus_does_not_make_the_compositor_outdated() {
+        for (error, is_outdated) in [
+            ("UnknownProperty", true),
+            ("UnknownInterface", true),
+            ("UnknownMethod", true),
+            ("InvalidArgs", true),
+            ("ServiceUnknown", false),
+            ("NoReply", false),
+            ("TimedOut", false),
+            ("Disconnected", false),
+            ("AccessDenied", false),
+            ("LimitsExceeded", false),
+        ] {
+            let name = format!("org.freedesktop.DBus.Error.{error}");
+            assert_eq!(is_without_property(&name), is_outdated, "{error}");
+        }
+    }
 
     /// The double itself: it records what it was asked and answers with the
     /// state it was built with.
