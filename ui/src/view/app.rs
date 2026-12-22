@@ -2787,8 +2787,10 @@ struct FramePump {
     /// a list's row height), and an animation that ended with it still has its
     /// end to show. Repeats for as long as the layout keeps moving.
     settle: bool,
-    /// A `wl_surface.frame` callback is outstanding.
-    awaiting_frame: bool,
+    /// The surface whose `wl_surface.frame` callback the next frame of an
+    /// animation waits for. All surfaces are painted together, and the callback
+    /// of each would make the loop run once for every one of them per refresh.
+    awaiting_frame: Option<SurfaceTarget>,
     /// When the first thing on screen that moves by itself, an animation or a
     /// controller, has something new to show.
     due_at: Option<Duration>,
@@ -2811,7 +2813,7 @@ impl FramePump {
         match soonest {
             // The callback is the wakeup. Nor would a paint that found no
             // buffer find one by being repeated: its release wakes the loop.
-            Some(Duration::ZERO) if self.awaiting_frame || self.dirty => Some(FRAME_LOST),
+            Some(Duration::ZERO) if self.awaiting_frame.is_some() || self.dirty => Some(FRAME_LOST),
             other => other,
         }
     }
@@ -2832,11 +2834,37 @@ impl FramePump {
         self.dirty
     }
 
-    /// The frame was drawn; `committed` says whether it got a buffer.
-    fn painted(&mut self, committed: bool) {
-        self.awaiting_frame |= committed;
+    /// The frame was drawn; `committed` says whether it got a buffer, and
+    /// `moving` which surface has the animation, if any.
+    fn painted(&mut self, committed: bool, moving: SurfaceTarget) {
+        if committed {
+            self.awaiting_frame = Some(moving);
+        }
         self.dirty = !committed;
     }
+
+    /// The compositor is ready for another frame of `target`.
+    fn frame_done(&mut self, target: SurfaceTarget) {
+        if self.awaiting_frame == Some(target) {
+            self.awaiting_frame = None;
+        }
+    }
+}
+
+/// The surface to pace the frames by: one that moves, the window first.
+fn moving_surface<Msg: Clone + 'static>(rt: &Runtime<Msg>, now: Duration) -> SurfaceTarget {
+    let moves = |anims: &Animations, instances| {
+        anims.next_deadline(now).is_some() || next_controller_deadline(instances, now).is_some()
+    };
+    if moves(&rt.anims, &rt.instances) {
+        return SurfaceTarget::Window;
+    }
+    rt.popups
+        .iter()
+        .find(|popup| moves(&popup.anims, &popup.instances))
+        .map_or(SurfaceTarget::Window, |popup| {
+            SurfaceTarget::Popup(popup.key)
+        })
 }
 
 /// When the first of the animations on the app's surfaces has something to show
@@ -3085,7 +3113,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
             for event in &events {
                 match event {
-                    InputEvent::Frame { .. } => pump.awaiting_frame = false,
+                    InputEvent::Frame { target, .. } => pump.frame_done(*target),
                     // Its messages, if any, are the news.
                     InputEvent::FdReady(_) => {}
                     _ => pump.changed(),
@@ -3417,7 +3445,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             last_paint = clock.now();
-            pump.painted(committed);
+            pump.painted(committed, moving_surface(&rt, now));
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -4330,9 +4358,9 @@ mod tests {
         let mut pump = FramePump::default();
         pump.changed();
         assert!(pump.begin(now), "the change is painted");
-        pump.painted(true);
+        pump.painted(true, SurfaceTarget::Window);
         assert!(pump.begin(now), "and the layout it left is settled");
-        pump.painted(true);
+        pump.painted(true, SurfaceTarget::Window);
         assert!(!pump.begin(now), "and that is all");
         assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
     }
@@ -4344,7 +4372,7 @@ mod tests {
         assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
         pump.due_at = Some(now);
         assert!(pump.begin(now));
-        pump.painted(true);
+        pump.painted(true, SurfaceTarget::Window);
         assert_eq!(
             pump.wait(Some(Duration::ZERO)),
             Some(FRAME_LOST),
@@ -4353,8 +4381,28 @@ mod tests {
         // It ends between two frames: the end is still to be shown.
         pump.due_at = None;
         assert!(pump.begin(now));
-        pump.painted(true);
+        pump.painted(true, SurfaceTarget::Window);
         assert!(!pump.begin(now));
+    }
+
+    /// The callbacks of the others come at the same refresh, or at that of
+    /// another monitor.
+    #[test]
+    fn only_the_surface_that_moves_paces_an_animation() {
+        let popup = SurfaceTarget::Popup(PopupKey(1));
+        for (moving, other) in [
+            (SurfaceTarget::Window, popup),
+            (popup, SurfaceTarget::Window),
+        ] {
+            let mut pump = FramePump::default();
+            pump.changed();
+            pump.begin(Duration::ZERO);
+            pump.painted(true, moving);
+            pump.frame_done(other);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(FRAME_LOST));
+            pump.frame_done(moving);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        }
     }
 
     /// However long the frame before it took to paint.
@@ -4391,7 +4439,7 @@ mod tests {
         let mut pump = FramePump::default();
         pump.changed();
         assert!(pump.begin(now));
-        pump.painted(false);
+        pump.painted(false, SurfaceTarget::Window);
         assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
         assert!(pump.begin(now), "still owed");
     }

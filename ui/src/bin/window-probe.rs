@@ -205,7 +205,7 @@ fn main() {
                         Err(err) => report(&format!("popup-error {err}")),
                     }
                 }
-                InputEvent::Frame { now } => {
+                InputEvent::Frame { now, .. } => {
                     if frames < 3 {
                         frames += 1;
                         report(&format!("frame {}", now.as_micros()));
@@ -301,7 +301,7 @@ fn run_ingress(mut window: Window, two_watches: bool, silent_watch: bool) {
                 InputEvent::Configure { size, states } => {
                     report(&format!("configure {} {} {states:?}", size.0, size.1));
                 }
-                InputEvent::Frame { now } => {
+                InputEvent::Frame { now, .. } => {
                     if frames < 3 {
                         frames += 1;
                         report(&format!("frame {}", now.as_micros()));
