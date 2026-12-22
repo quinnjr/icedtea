@@ -39,13 +39,8 @@ use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 ///   actually pins it.
 /// * The layer surface *is* anchored left+right and spans the output — the
 ///   synthetic `root` the app fills reports its centre at the output centre
-///   below — but on the bare, unseeded panel this test spawns, `#bar` itself
-///   still has not converged on `root`'s width yet (`panel::PanelModel`'s
-///   `bar_width`, via its `Msg::SurfaceWidth` round trip, needs a frame
-///   beyond the very first one `Panel::spawn` waits for), so asserting a
-///   span here, before that message has had a chance to land, would be
-///   exactly the kind of race `the_bar_spans_the_output_and_fits_its_surface`
-///   is careful to wait out instead.
+///   below. That `#bar` does too is for
+///   `the_bar_spans_the_output_and_fits_its_surface` to pin.
 ///
 /// What is asserted instead is exactly what proves the scaffolding, non-
 /// vacuously: the panel joined *this* compositor (not the developer's live
@@ -195,28 +190,8 @@ fn the_bar_spans_the_output_and_fits_its_surface() {
     let (out_w, _) = panel.output();
     let out_w = out_w as i32;
 
-    // The panel's own `Msg::SurfaceWidth` round trip (`on_frame` reads the
-    // surface's just-configured width, sends it in, `update` folds it into
-    // the model, and only *then* does `view` re-run with the corrected
-    // `width_request`) takes one extra frame beyond the very first one
-    // `Panel::spawn` already waited for -- so this waits for the bar's width
-    // to actually converge instead of reading whatever the first frame
-    // happened to publish.
-    panel.wait_until(
-        |lines| {
-            lines
-                .iter()
-                .rev()
-                .find(|l| l.starts_with("alloc bar "))
-                .is_some_and(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    let width: f32 = f[4].parse().unwrap_or(0.0);
-                    (width - out_w as f32).abs() <= 2.0
-                })
-        },
-        "the bar's width converged on the output width",
-    );
-
+    // The bar gets its width from a message (`Msg::SurfaceWidth`), a frame after
+    // the first; `Panel::spawn` returns once it has it.
     let (_, _, bar_w, bar_h) = panel.allocation("bar");
 
     assert!(
