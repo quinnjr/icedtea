@@ -604,11 +604,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
                 } else if let Some(slot) = self.press_hit
+                    && self.slot_at(cx.tree, *local) == Some(slot)
                     && let Some(row) = self.pool.get(slot)
                     && let Some(index) = crate::widgets::row_index_of(row)
                 {
@@ -1146,6 +1147,33 @@ pub(crate) mod tests {
                 .filter(|p| *p != background)
                 .count();
             assert!(ink > 0, "no pooled row painted anything");
+        }
+
+        /// A row is selected by a press and a release on it.
+        ///
+        /// Mutation check: leave the release out of `ListViewC::on_event`.
+        #[test]
+        fn a_press_let_go_on_another_row_selects_none() {
+            let settle = || ScriptStep::Advance(Duration::from_millis(16));
+            let selected = |release: f64| {
+                let script = vec![
+                    settle(),
+                    settle(),
+                    point(ROW1_Y),
+                    settle(),
+                    ScriptStep::Capture,
+                    button(true),
+                    point(release),
+                    button(false),
+                    point(ROW1_Y),
+                    settle(),
+                    ScriptStep::Capture,
+                ];
+                let out = frames(0usize, update, view, (200, 260), script);
+                whole(&out, 0) != whole(&out, 1)
+            };
+            assert!(selected(ROW1_Y));
+            assert!(!selected(ROW1_Y + 23.0));
         }
 
         /// A scroll rebinds the pool, and the selection made before the

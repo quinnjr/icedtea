@@ -55,8 +55,9 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
     )
 }
 
-/// The largest file [`draw_file`] reads, in bytes.
-const MAX_PICTURE_FILE: u64 = 8 * 1024 * 1024;
+/// The largest file [`draw_file`] reads, in bytes: more than a photo of 24
+/// megapixels takes, at the best quality a camera has.
+const MAX_PICTURE_FILE: u64 = 32 * 1024 * 1024;
 
 /// A small image from elsewhere (a notification's icon), made ready to draw
 /// by [`picture_sized`].
@@ -104,7 +105,8 @@ impl DecodedPicture {
 
 /// An image file, whole and centred in a box of `px` x `px`: an SVG document
 /// by its extension or by what it starts with (a symbolic one in `palette`'s
-/// colours), else a PNG, JPEG, GIF, WebP, BMP or ICO.
+/// colours), else a PNG, JPEG, GIF, WebP, BMP or ICO. A photo is the way up that
+/// its camera noted ([`exif_orientation`]).
 ///
 /// This is for a file that another program names, and so is made for a
 /// process that decodes this one image and ends (the shell's
@@ -112,8 +114,8 @@ impl DecodedPicture {
 /// memory, or crash; the open and the read can hang, on a mount that does not
 /// answer. Limits on the process are what stops all of that. What is checked
 /// here is only what is cheaper refused at once: whatever is not a regular
-/// file, or is larger than a few MiB, and an image that declares too large a
-/// size.
+/// file, or is larger than [`MAX_PICTURE_FILE`], and an image that declares too
+/// large a size.
 #[must_use]
 pub fn draw_file(path: &Path, px: u32, palette: &Palette) -> Option<Pixels> {
     let px = px.clamp(1, icons::MAX_ICON_PX);
@@ -122,7 +124,8 @@ pub fn draw_file(path: &Path, px: u32, palette: &Palette) -> Option<Pixels> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
     if !svg && !is_svg(&bytes) {
-        return draw_boxed(decode::decode(&bytes, Bounds::CHOSEN)?, px);
+        let drawn = draw_boxed(decode::decode(&bytes, Bounds::CHOSEN)?, px)?;
+        return upright(drawn, exif_orientation(&bytes).unwrap_or(1));
     }
     let dom = icons::svg_parse_logged(path, &String::from_utf8_lossy(&bytes))?;
     let symbolic = icons::lookup::path_is_symbolic(path);
@@ -174,6 +177,83 @@ fn draw_boxed(image: skia_rs_safe::codec::Image, px: u32) -> Option<Pixels> {
         canvas.draw_image_rect(&image, None, &dest.to_skia(), Some(&Paint::new()));
     }
     pixels_of(&surface.make_image_snapshot()?)
+}
+
+/// The orientation in a JPEG's EXIF data, 1 to 8: how the picture has to be
+/// turned or mirrored to be the right way up. `None` if it says nothing.
+fn exif_orientation(jpeg: &[u8]) -> Option<u16> {
+    let mut rest = jpeg.strip_prefix(b"\xff\xd8")?;
+    let tiff = loop {
+        // A marker, and the length of what follows, itself included. The data
+        // of the picture is no such segment, and no EXIF comes after it.
+        let (&[0xff, marker, high, low], _) = rest.split_first_chunk()? else {
+            return None;
+        };
+        let end = 2 + usize::from(u16::from_be_bytes([high, low]));
+        if marker == 0xda {
+            return None;
+        }
+        let segment = rest.get(4..end)?;
+        rest = &rest[end..];
+        if marker == 0xe1
+            && let Some(tiff) = segment.strip_prefix(b"Exif\0\0")
+        {
+            break tiff;
+        }
+    };
+    let little = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let short = |at: usize| {
+        let two = *tiff.get(at..)?.first_chunk()?;
+        Some(if little {
+            u16::from_le_bytes(two)
+        } else {
+            u16::from_be_bytes(two)
+        })
+    };
+    let four = *tiff.get(4..)?.first_chunk()?;
+    let directory = usize::try_from(if little {
+        u32::from_le_bytes(four)
+    } else {
+        u32::from_be_bytes(four)
+    })
+    .ok()?;
+    // Entries of twelve bytes: a tag, a type, a count, and here the value.
+    (0..usize::from(short(directory)?))
+        .map(|entry| directory + 2 + 12 * entry)
+        .find(|&at| short(at) == Some(0x0112))
+        .and_then(|at| short(at + 8))
+        .filter(|orientation| (1..=8).contains(orientation))
+}
+
+/// The square `drawn`, turned and mirrored as `orientation` says. Done to the
+/// finished box, not to the photo, which has a thousand times the pixels.
+fn upright(drawn: Pixels, orientation: u16) -> Option<Pixels> {
+    if orientation == 1 {
+        return Some(drawn);
+    }
+    let side = drawn.width() as usize;
+    let last = side.checked_sub(1)?;
+    let from = drawn.rgba().as_chunks::<4>().0;
+    let mut rgba = Vec::with_capacity(drawn.rgba().len());
+    for y in 0..side {
+        for x in 0..side {
+            let (x, y) = match orientation {
+                2 => (last - x, y),
+                3 => (last - x, last - y),
+                4 => (x, last - y),
+                5 => (y, x),
+                6 => (y, last - x),
+                7 => (last - y, last - x),
+                _ => (last - y, x),
+            };
+            rgba.extend(from.get(y * side + x)?);
+        }
+    }
+    Pixels::new(drawn.width(), drawn.height(), rgba)
 }
 
 /// The pixels of `image`, all of them.
@@ -492,6 +572,132 @@ mod tests {
         }
     }
 
+    /// 16x16: red, green, blue and white, a quarter each, in reading order.
+    const QUARTERS_JPEG: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x14, 0x0e, 0x0f, 0x12, 0x0f,
+        0x0d, 0x14, 0x12, 0x10, 0x12, 0x17, 0x15, 0x14, 0x18, 0x1e, 0x32, 0x21, 0x1e, 0x1c, 0x1c,
+        0x1e, 0x3d, 0x2c, 0x2e, 0x24, 0x32, 0x49, 0x40, 0x4c, 0x4b, 0x47, 0x40, 0x46, 0x45, 0x50,
+        0x5a, 0x73, 0x62, 0x50, 0x55, 0x6d, 0x56, 0x45, 0x46, 0x64, 0x88, 0x65, 0x6d, 0x77, 0x7b,
+        0x81, 0x82, 0x81, 0x4e, 0x60, 0x8d, 0x97, 0x8c, 0x7d, 0x96, 0x73, 0x7e, 0x81, 0x7c, 0xff,
+        0xdb, 0x00, 0x43, 0x01, 0x15, 0x17, 0x17, 0x1e, 0x1a, 0x1e, 0x3b, 0x21, 0x21, 0x3b, 0x7c,
+        0x53, 0x46, 0x53, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
+        0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10,
+        0x00, 0x10, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+        0x16, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc4,
+        0x00, 0x17, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0x04, 0xff, 0xc4, 0x00, 0x14, 0x11, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0x28,
+        0x3c, 0xe0, 0x78, 0x3d, 0x26, 0x47, 0x2a, 0x06, 0x16, 0xb6, 0x4f, 0x68, 0x7f, 0xff, 0xd9,
+    ];
+
+    /// `jpeg` with EXIF data that has `entries` before the orientation.
+    fn with_orientation(jpeg: &[u8], orientation: u16, little: bool, entries: u16) -> Vec<u8> {
+        let short = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let long = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let mut tiff = if little {
+            b"II".to_vec()
+        } else {
+            b"MM".to_vec()
+        };
+        tiff.extend(short(42));
+        tiff.extend(long(10));
+        tiff.extend([0, 0]);
+        tiff.extend(short(entries + 1));
+        for tag in (0..entries).map(|at| 0x0100 + at).chain([0x0112]) {
+            tiff.extend(short(tag));
+            tiff.extend(short(3));
+            tiff.extend(long(1));
+            // What the others say would be another orientation.
+            let value = if tag == 0x0112 { orientation } else { 9 };
+            tiff.extend(short(value));
+            tiff.extend([0, 0]);
+        }
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xff, 0xe1]);
+        out.extend((tiff.len() as u16 + 8).to_be_bytes());
+        out.extend(b"Exif\0\0");
+        out.extend(tiff);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    /// Mutation check: swap any two arms of `upright`, or have
+    /// `exif_orientation` read one byte order only, or the first entry.
+    #[test]
+    fn a_photo_is_drawn_the_way_up_it_was_taken() {
+        // The colours of the corners, in reading order, as they have to be.
+        let corners = |bytes: &[u8]| {
+            let photo = drawn("photo.jpg", bytes).expect("draws");
+            [(9, 9), (30, 9), (9, 30), (30, 30)].map(|(x, y)| {
+                let [r, g, b, _] = colour(&photo, x, y);
+                match (r > 128, g > 128, b > 128) {
+                    (true, false, false) => 'r',
+                    (false, true, false) => 'g',
+                    (false, false, true) => 'b',
+                    (true, true, true) => 'w',
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+        assert_eq!(corners(QUARTERS_JPEG), ['r', 'g', 'b', 'w']);
+        for (orientation, expected) in [
+            (0, "rgbw"),
+            (1, "rgbw"),
+            (2, "grwb"),
+            (3, "wbgr"),
+            (4, "bwrg"),
+            (5, "rbgw"),
+            (6, "brwg"),
+            (7, "wgbr"),
+            (8, "gwrb"),
+            (9, "rgbw"),
+        ] {
+            for little in [true, false] {
+                let photo = with_orientation(QUARTERS_JPEG, orientation, little, 3);
+                let seen: String = corners(&photo).iter().collect();
+                assert_eq!(seen, expected, "{orientation} {little}");
+            }
+        }
+    }
+
+    /// The EXIF data is as untrusted as the rest of the file.
+    #[test]
+    fn exif_data_that_is_cut_short_or_wrong_says_nothing() {
+        let good = with_orientation(QUARTERS_JPEG, 6, true, 3);
+        assert_eq!(exif_orientation(&good), Some(6));
+        let end = 2 + 4 + 6 + 12 + 4 * 12;
+        for len in 0..end {
+            assert_eq!(exif_orientation(&good[..len]), None, "{len}");
+        }
+        for at in 0..end {
+            for byte in [0, 1, 0x7f, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = byte;
+                let read = exif_orientation(&bad);
+                assert!(read.is_none_or(|o| (1..=8).contains(&o)), "{at} {byte}");
+            }
+        }
+        assert_eq!(exif_orientation(QUARTERS_JPEG), None);
+    }
+
     /// Mutation check: have `find` fall back to `image-missing`, or
     /// `draw_file` render every document as it is.
     #[test]
@@ -604,6 +810,9 @@ mod tests {
         assert!(none(&fifo));
         // A good image, but for its size.
         let mut large = png(Pixels::new(1, 1, vec![255; 4]).expect("whole"));
+        assert!(drawn("large.png", &large).is_some());
+        // As large as a good camera's photos.
+        large.resize(20 * 1024 * 1024, 0);
         assert!(drawn("large.png", &large).is_some());
         large.resize(MAX_PICTURE_FILE as usize + 1, 0);
         assert!(drawn("large.png", &large).is_none());

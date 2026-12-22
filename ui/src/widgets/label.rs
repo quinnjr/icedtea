@@ -184,6 +184,8 @@ pub struct LabelC {
     pub links: Vec<(Range<usize>, Rc<str>)>,
     /// Index into `links` under the pointer.
     pub hovered_link: Option<usize>,
+    /// Where the link leads that the primary button went down on.
+    pressed_link: Option<Rc<str>>,
     /// The `selection` subnode, present only while selectable.
     pub selection_node: Option<Node>,
     /// One `link` subnode per entry in `links`.
@@ -353,6 +355,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             selection: None,
             links: Vec::new(),
             hovered_link: None,
+            pressed_link: None,
             selection_node: None,
             link_nodes: Vec::new(),
             text: props
@@ -432,9 +435,32 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             .pointer
             .observe(cx.node, ev, local_rect(cx.tree, cx.node, cx.node));
         let under = match (ev, content_rect_local(cx.tree, cx.node)) {
-            (Event::PointerMotion { local } | Event::PointerUp { local, .. }, Some(content)) => {
-                self.link_at(*local, content)
+            (
+                Event::PointerMotion { local }
+                | Event::PointerDown { local, .. }
+                | Event::PointerUp { local, .. },
+                Some(content),
+            ) => self.link_at(*local, content),
+            _ => None,
+        };
+        let uri = under
+            .and_then(|link| self.links.get(link))
+            .map(|l| l.1.clone());
+        // A click on a link is a press and a release on it. By where it leads:
+        // the label may have been given another text in between.
+        let pressed = match ev {
+            Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            } => {
+                self.pressed_link = uri.clone();
+                None
             }
+            Event::PointerUp {
+                button: crate::window::layer::BTN_LEFT,
+                ..
+            }
+            | Event::PointerCancel => self.pressed_link.take(),
             _ => None,
         };
         if matches!(ev, Event::PointerMotion { .. } | Event::PointerLeave) {
@@ -443,9 +469,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
                 link.set_state(PseudoStates::HOVER, self.hovered_link == Some(index));
             }
         }
-        if clicked && let Some((_, uri)) = under.and_then(|link| self.links.get(link)) {
+        if clicked
+            && let Some(uri) = uri
+            && pressed.as_ref() == Some(&uri)
+        {
             cx.handled = true;
-            if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, uri) {
+            if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, &uri) {
                 return vec![msg];
             }
         }

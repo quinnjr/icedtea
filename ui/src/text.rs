@@ -1225,7 +1225,10 @@ impl Look {
             style.size_px = size.min(style.size_px);
         }
         let matched = fonts.match_face(&style.query());
-        let same = matched.as_ref() == face;
+        // The same file is the same glyphs: the index of a variable font's
+        // instance is not something the renderer can act on (`load_typeface`).
+        let path = |face: &FontFace| face.path.clone();
+        let same = matched.as_ref().map(path) == face.map(path);
         Look {
             embolden: same && style.weight >= 600.0 && own.0 < 600.0,
             slant: same && span.italic && own.1 == FontStyle::Normal,
@@ -2236,8 +2239,9 @@ pub struct Tag<'a> {
 ///
 /// The one place that says what a tag is, for [`parse_markup`] as for
 /// whoever reads markup by rules of its own. It has a name right behind the
-/// `<` (or `</`), of letters and digits, and ends where [`tag_end`] says. So
-/// `x < 5 and y > 3` has none, nor has `<ann@example.org>`.
+/// `<` (or `</`), of letters and digits, and of `-`, `:` and `_` between them,
+/// and ends where [`tag_end`] says. So `x < 5 and y > 3` has none, nor has
+/// `<ann@example.org>` or `<https://example.org>`.
 #[must_use]
 pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
     let inside = s.strip_prefix('<')?;
@@ -2248,7 +2252,12 @@ pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
     }
     let end = tag_end(inside)?;
     let tag = &inside[usize::from(closing)..end];
-    let name = tag.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let bytes = tag.as_bytes();
+    let in_name = |at: usize| {
+        let alphanumeric = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
+        alphanumeric(at) || (matches!(bytes[at], b'-' | b':' | b'_') && alphanumeric(at + 1))
+    };
+    let name = (0..bytes.len()).take_while(|&at| in_name(at)).count();
     let (name, attributes) = tag.split_at(name);
     if !(attributes.is_empty() || attributes.starts_with(|c: char| c == '/' || c.is_whitespace())) {
         return None;
@@ -2273,8 +2282,9 @@ pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
 /// subset.
 ///
 /// Any other tag ([`read_tag`]) and any other attribute is dropped and logged
-/// once; what is no tag or no entity is text. This never panics and
-/// never returns a span that is not on a char boundary of the returned string:
+/// once; a comment (`<!-- … -->`) is dropped; what is no tag or no entity is
+/// text. This never panics and never returns a span that is not on a char
+/// boundary of the returned string:
 /// markup reaches here from application models and other processes, which are
 /// untrusted input (contract §9, cross-cutting rules).
 ///
@@ -2283,8 +2293,17 @@ pub fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
 pub fn parse_markup(text: &str) -> (String, Vec<MarkupSpan>) {
     let mut runs = MarkupRuns::default();
     let mut warned = false;
+    let mut comments = true;
     let mut rest = text;
     while let Some(ch) = rest.chars().next() {
+        if comments && let Some(inside) = rest.strip_prefix("<!--") {
+            if let Some(end) = inside.find("-->") {
+                rest = &inside[end + 3..];
+                continue;
+            }
+            // Nor does any after it end, so there is no need to look again.
+            comments = false;
+        }
         if let Some((tag, len)) = read_tag(rest) {
             let name = tag.name.to_ascii_lowercase();
             warned |= !(tag.empty
@@ -4077,11 +4096,28 @@ mod tests {
             ("<a href='x>y</a>", "<a href='x>y"),
             ("<b/>x<a href='y'/>z<span size='90' />w", "xzw"),
             ("<B>x</B\n>", "x"),
+            ("<my-tag>a</my-tag><x:y z='1'>b</x:y><a_b/>c", "abc"),
+            (
+                "<https://example.org> <a-> <a:> <a--b>",
+                "<https://example.org> <a-> <a:> <a--b>",
+            ),
+            ("a<!-- <b>no</b> > -->b<!---->c", "abc"),
+            ("a <!-- b <i>c</i>", "a <!-- b c"),
+            ("a <!- b --> <!b>", "a <!- b --> <!b>"),
         ] {
             assert_eq!(super::parse_markup(markup).0, text, "{markup}");
         }
         let (_, spans) = super::parse_markup("<b/>x<a href='y'/>z<span size='90' />w");
         assert_eq!(spans, []);
+    }
+
+    /// Mutation check: look for the end of every comment anew.
+    #[test]
+    fn comments_that_never_end_take_no_time() {
+        let started = std::time::Instant::now();
+        let markup = "<!--".repeat(1 << 18);
+        assert_eq!(super::parse_markup(&markup).0, markup);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     /// Mutation check: store the `href` as it is written, or read a `<span>`'s
@@ -4343,6 +4379,31 @@ mod tests {
         }
         assert!(ink(&paint("<b>Hill mill</b>")) > ink(&plain) * 11 / 10);
         assert_ne!(paint("<i>Hill mill</i>"), plain);
+    }
+
+    /// A variable font's bold is another index into the same file, which is as
+    /// good as the same face: only the default instance is ever loaded.
+    ///
+    /// Mutation check: compare the whole face in `Look::marked`.
+    #[test]
+    fn a_bold_from_the_same_file_is_made_up_too() {
+        let mut fonts = FontDatabase::new();
+        let style = ui_style("");
+        let bold = super::MarkupSpan {
+            weight: Some(700.0),
+            ..super::MarkupSpan::default()
+        };
+        let mut query = style.clone();
+        query.weight = 700.0;
+        let Some(mut face) = fonts.match_face(&query.query()) else {
+            eprintln!("no font; skipped");
+            return;
+        };
+        face.index += 1 << 16;
+        face.family += " Variable";
+        assert!(super::Look::marked(&bold, &style, Some(&face), &mut fonts).embolden);
+        face.path = "/another.ttf".into();
+        assert!(!super::Look::marked(&bold, &style, Some(&face), &mut fonts).embolden);
     }
 
     /// Wrapping, ellipsizing, carets and drawing measure what is drawn: the

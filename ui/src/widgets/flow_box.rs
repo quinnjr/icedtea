@@ -331,11 +331,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
-                } else if let Some(index) = self.press_hit {
+                } else if let Some(index) = self.press_hit
+                    && self.child_at(cx.tree, *local) == Some(index)
+                {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
                     if self.activate_single
@@ -478,6 +480,33 @@ mod tests {
             build_controller::<Msg>(Kind::FlowBox, &node, &props(), &mut cx)
         };
         (node, controller)
+    }
+
+    /// A child is selected by a press and a release on it.
+    ///
+    /// Mutation check: leave the release out of `FlowBoxC::on_event`.
+    #[test]
+    fn a_press_let_go_on_another_child_selects_none() {
+        for (release, selected) in [(5.0, vec![0]), (35.0, vec![])] {
+            let (node, mut c) = flow_box_with_children::<usize>(4);
+            let mut hx = Headless::new();
+            hx.place_rows(&node, 30.0);
+            let mut cx = hx.event_cx(&node);
+            let (button, serial) = (0x110, 1);
+            let down = Event::PointerDown {
+                button,
+                local: (2.0, 2.0),
+                serial,
+            };
+            c.on_event(&down, &mut cx);
+            let up = Event::PointerUp {
+                button,
+                local: (2.0, release),
+                serial,
+            };
+            c.on_event(&up, &mut cx);
+            assert_eq!(FlowBoxC::selected_children(c.as_ref()), selected);
+        }
     }
 
     #[test]
