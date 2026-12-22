@@ -43,10 +43,17 @@ const PATIENCE_MAX: Duration = Duration::from_secs(40);
 /// How long somebody else's locker gets to ask for the lock that it took.
 const GRACE: Duration = Duration::from_secs(1);
 
+/// How long to wait after this many failures in a row before the next one.
+pub(crate) fn backoff(failures: u32) -> Duration {
+    (BACKOFF_MIN * 2u32.pow(failures.min(6))).min(BACKOFF_MAX)
+}
+
 /// A locker that ended.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Exit {
     generation: u64,
+    /// The `locker_command` that it was started with.
+    command: Option<String>,
     lived: Duration,
     unlocked: bool,
 }
@@ -145,10 +152,17 @@ impl Bell {
     }
 
     /// The locker ended after `lived`, and did or did not unlock.
-    pub fn locker_exited(&self, generation: u64, lived: Duration, unlocked: bool) {
+    pub fn locker_exited(
+        &self,
+        generation: u64,
+        command: Option<String>,
+        lived: Duration,
+        unlocked: bool,
+    ) {
         self.ring(|news| {
             news.exited = Some(Exit {
                 generation,
+                command,
                 lived,
                 unlocked,
             });
@@ -210,6 +224,8 @@ pub struct Keeper {
     is_user_back: bool,
     /// Whether the last locker failed by itself, and not because the user came back.
     has_failed: bool,
+    /// Whether the locker that runs was started with another command than `locker`.
+    is_other: bool,
     /// The locker that the last request started.
     requested: Option<u64>,
     /// The last locker that unlocked. It may have done so before it is heard that
@@ -240,6 +256,7 @@ impl Default for Keeper {
             is_idle: false,
             is_user_back: false,
             has_failed: false,
+            is_other: false,
             requested: None,
             unlocked: None,
             seen: None,
@@ -276,7 +293,7 @@ impl Keeper {
             self.requested = locker;
             self.retry();
         }
-        if let Some(exit) = news.exited {
+        if let Some(exit) = &news.exited {
             self.foreign = false;
             self.exited = true;
             if exit.unlocked {
@@ -287,7 +304,7 @@ impl Keeper {
                 }
             } else if exit.lived >= STARTED && !(self.is_idle && self.attempts > 0) {
                 self.retry();
-            } else {
+            } else if exit.command == self.locker {
                 // It may be heard only in a moment that the user is back.
                 self.failed(now);
                 self.has_failed = exit.lived < AT_ONCE;
@@ -309,9 +326,8 @@ impl Keeper {
 
     /// A locker could not be started, or did not last.
     pub fn failed(&mut self, now: Instant) {
-        let backoff = BACKOFF_MIN * 2u32.pow(self.failures.min(6));
+        self.retry_at = Some(now + backoff(self.failures));
         self.failures += 1;
-        self.retry_at = Some(now + backoff.min(BACKOFF_MAX));
     }
 
     /// One that starts a locker for a lock that was asked for.
@@ -347,6 +363,16 @@ impl Keeper {
             0
         };
         self.has_failed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runs_other(&self) -> bool {
+        self.is_other
+    }
+
+    /// The locker that runs, if one does, was started with this.
+    pub fn runs(&mut self, command: &Option<String>) {
+        self.is_other = self.locker != *command;
     }
 
     /// Whether the lock that is or was tried last is only that of the idle timeout.
@@ -469,7 +495,7 @@ impl Keeper {
         }
         if running {
             let next = self.end_after(STARTING, now);
-            self.has_failed = next == Next::End;
+            self.has_failed = next == Next::End && !self.is_other;
             return next;
         }
         if self.is_idle && self.is_user_back {
@@ -539,6 +565,7 @@ mod tests {
         let news = News {
             exited: Some(Exit {
                 generation: 1,
+                command: keeper.locker.clone(),
                 lived,
                 unlocked: false,
             }),
@@ -574,6 +601,7 @@ mod tests {
         let exit = News {
             exited: Some(Exit {
                 generation: 1,
+                command: None,
                 lived: Duration::ZERO,
                 unlocked: true,
             }),
@@ -597,7 +625,7 @@ mod tests {
             let bell = Bell::default();
             bell.locked();
             bell.lock_requested(request, false);
-            bell.locker_exited(1, STARTED, true);
+            bell.locker_exited(1, None, STARTED, true);
             let mut keeper = Keeper::default();
             keeper.wait(&bell, None);
             let now = Instant::now();
@@ -802,6 +830,56 @@ mod tests {
         assert_eq!(next, Next::Wait(None));
     }
 
+    /// The one from before goes on for a while, and is ended or fails at once.
+    // Mutation check: have either count against the new one, or neither against its own.
+    #[test]
+    fn a_locker_that_fails_is_not_the_one_that_was_set_since() {
+        for has_changed in [false, true] {
+            for is_ended in [false, true] {
+                let what = format!("changed: {has_changed}, ended: {is_ended}");
+                let mut now = Instant::now();
+                let old = Some("old".to_string());
+                let mut keeper = Keeper::default();
+                keeper.go_by(old.as_deref());
+                let news = News {
+                    insisted: false,
+                    user_back: Some(true),
+                    ..request(Some(1))
+                };
+                keeper.hear(&news, now);
+                assert_eq!(keeper.next(LockScreen::Unlocked, true, now), wait(60));
+                if has_changed {
+                    keeper.go_by(Some("new"));
+                }
+                keeper.runs(&old);
+                if is_ended {
+                    now += STARTING;
+                    let next = keeper.next(LockScreen::Unlocked, true, now);
+                    assert_eq!(next, Next::End, "{what}");
+                } else {
+                    let news = News {
+                        exited: Some(Exit {
+                            generation: 1,
+                            command: old,
+                            lived: Duration::ZERO,
+                            unlocked: false,
+                        }),
+                        ..News::default()
+                    };
+                    keeper.hear(&news, now);
+                    let is_put_off = keeper.retry_at.is_some();
+                    assert_eq!(is_put_off, !has_changed, "{what}");
+                }
+                let expected = match has_changed {
+                    true => Next::Wait(None),
+                    false => Next::GiveUp,
+                };
+                let next = keeper.next(LockScreen::Unlocked, false, now);
+                assert_eq!(next, expected, "{what}");
+            }
+        }
+    }
+
     /// Whoever was asked for the lock may start one before the keeper has looked.
     // Mutation check: count that start twice, or not at all.
     #[test]
@@ -852,6 +930,7 @@ mod tests {
         let news = News {
             exited: Some(Exit {
                 generation: 1,
+                command: None,
                 lived: Duration::ZERO,
                 unlocked: true,
             }),

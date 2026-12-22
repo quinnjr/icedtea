@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_session::logind::{
-    INHIBIT_WHO, InhibitMode, Logind, LogindEvents, SharedLogindEvents, ZbusLogind,
-    run_signal_loop_on,
+    INHIBIT_DELAY_MAX, INHIBIT_WHO, InhibitMode, Logind, LogindEvents, SharedLogindEvents,
+    ZbusLogind, run_signal_loop_on,
 };
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
 
@@ -44,6 +44,8 @@ struct Recorded {
     interactive: Mutex<Vec<bool>>,
     locks: AtomicUsize,
     unlocks: AtomicUsize,
+    /// `None` is a logind that does not say.
+    inhibit_delay_max_usec: Mutex<Option<u64>>,
 }
 
 /// `org.freedesktop.login1.Manager` at [`MANAGER_PATH`].
@@ -84,6 +86,12 @@ impl ManagerIface {
         drop(write);
         let read: OwnedFd = read.into();
         read.into()
+    }
+
+    #[zbus(property, name = "InhibitDelayMaxUSec")]
+    fn inhibit_delay_max_usec(&self) -> zbus::fdo::Result<u64> {
+        let max = *self.recorded.inhibit_delay_max_usec.lock().unwrap();
+        max.ok_or_else(|| zbus::fdo::Error::UnknownProperty("no such".to_string()))
     }
 
     fn suspend(&self, interactive: bool) {
@@ -311,6 +319,25 @@ fn inhibit_sends_the_reviewed_who_what_and_mode() {
         )]
     );
     assert_eq!(INHIBIT_WHO, "icedtea-session");
+}
+
+/// It can change, and an old logind may not have it.
+// Mutation check: misspell the property, or take it for ms.
+#[test]
+fn how_long_sleep_can_be_held_up_is_asked_each_time() {
+    let Some(fake) = fake_logind("how_long_sleep_can_be_held_up_is_asked_each_time") else {
+        return;
+    };
+    let logind = fake.logind(None, 4242);
+    for (says, max) in [
+        (None, INHIBIT_DELAY_MAX),
+        (Some(1_500_000), Duration::from_millis(1500)),
+        (Some(60_000_000), Duration::from_secs(60)),
+        (Some(u64::MAX), Duration::from_micros(u64::MAX)),
+    ] {
+        *fake.recorded.inhibit_delay_max_usec.lock().unwrap() = says;
+        assert_eq!(logind.inhibit_delay_max(), max);
+    }
 }
 
 /// All four power actions reach logind with `interactive == false`: a change
