@@ -140,7 +140,7 @@ decoded. No check made beforehand is complete, so no such file is read in the
 compositor, the shell or the settings program. `icedtea_icons::helper` has it
 drawn in another process.
 
-- **Which files.** All but those of a theme directly in `/usr/share/icons`,
+- **Which files.** All but those of a theme's directory in `/usr/share/icons`,
   which the system's administrator installed as an icon theme. `hicolor` is not
   one of these, as every package puts its app's icon there. Where a link goes
   counts, not where it is. An `Icon=` path, a file in the user's home, Flatpak's

@@ -17,12 +17,14 @@ use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, ScriptStep};
 use icedtea_ui::view::builders as w;
 use icedtea_ui::view::{App, Cmd, Kind, View};
-use icedtea_ui::widgets::Orientation;
 use icedtea_ui::widgets::button::ButtonExt;
 use icedtea_ui::widgets::menu_button::MenuButtonExt;
+use icedtea_ui::widgets::popover::PopoverExt;
 use icedtea_ui::widgets::scale::ScaleExt;
 use icedtea_ui::widgets::search_bar::SearchBarExt;
+use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
 use icedtea_ui::widgets::types::SelectionMode;
+use icedtea_ui::widgets::{Orientation, Position};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::{InputEvent, SurfaceTarget};
 use icedtea_ui::{BUNDLED_ADWAITA_DARK, BUNDLED_ADWAITA_LIGHT};
@@ -419,7 +421,8 @@ fn the_keyboard_goes_past_an_insensitive_row() {
             }
             .on_selected(|i| i)
         };
-        let told = play(ROWS, view, &[TAB, DOWN, DOWN, UP]).0;
+        let (next, back) = if flow { (RIGHT, LEFT) } else { (DOWN, UP) };
+        let told = play(ROWS, view, &[TAB, next, next, back]).0;
         assert_eq!(told, ["2", "0"], "flow box: {flow}");
     }
 }
@@ -567,8 +570,7 @@ fn the_focus_still_shows_after_an_arrow_key() {
         );
         assert_eq!(changed((&frames, 1), (&frames, 3)), 0, "{kind:?}");
     }
-    // Of a list, it is on the row the keyboard is at. (On a selected one the
-    // theme's ring has the colour of the selection.)
+    // Of a list, it is on the row the keyboard is at.
     for kind in [Kind::ListView, Kind::GridView, Kind::ColumnView] {
         let view = move || w::ListBoxExt::selection_mode(own(kind), SelectionMode::None);
         let (_, frames) = play(BUNDLED_ADWAITA_LIGHT, view, &[TAB, DOWN, SPACE]);
@@ -869,4 +871,321 @@ fn a_paned_forgets_a_position_that_is_taken_back() {
             "{before:?} to {after:?}"
         );
     }
+}
+
+/// The pixels of a frame that are `color` or, at the edge of a letter, most of
+/// it over nothing, and the box they are in.
+fn inked(frames: &Frames, at: usize, color: (u8, u8, u8)) -> (usize, [u32; 4]) {
+    let near = |is: u8, wanted: u8| {
+        if wanted == 255 {
+            is > 90
+        } else {
+            is.abs_diff(wanted) < 40
+        }
+    };
+    let is = |x, y| {
+        frames
+            .pixel(at, x, y)
+            .is_some_and(|(r, g, b, _)| near(r, color.0) && near(g, color.1) && near(b, color.2))
+    };
+    let mut found = (0, [u32::MAX, u32::MAX, 0, 0]);
+    for y in 0..SIZE.1 {
+        for x in (0..SIZE.0).filter(|&x| is(x, y)) {
+            let [left, top, right, bottom] = found.1;
+            found.0 += 1;
+            found.1 = [left.min(x), top.min(y), right.max(x), bottom.max(y)];
+        }
+    }
+    found
+}
+
+const RED: (u8, u8, u8) = (255, 0, 0);
+
+/// Mutation check: have `clear_group` do nothing, or take no notice of the
+/// group's name, or not `sync` before a press.
+#[test]
+fn one_toggle_button_of_a_group_is_on() {
+    let sheet = "button { min-width: 20px; min-height: 20px; background-image: none; }
+        button:checked { background-color: rgb(255, 0, 0); }";
+    let view = || {
+        let one = |name, group| {
+            let toggle = ToggleButtonExt::on_toggle(w::toggle_button(""), move |on| (name, on));
+            ToggleButtonExt::group(toggle, group)
+        };
+        let all = [
+            ToggleButtonExt::active(one('a', "x"), true),
+            one('b', "x"),
+            one('c', "y"),
+            ToggleButtonExt::on_toggle(w::toggle_button(""), |on| ('d', on)),
+        ];
+        w::box_(Orientation::Vertical, all)
+    };
+    let steps = [TAB, TAB, SPACE, TAB, SPACE, TAB, SPACE, TAB, SPACE, SPACE];
+    let (told, frames) = play(sheet, view, &steps);
+    let on = |at| inked(&frames, at, RED).0 / inked(&frames, 0, RED).0;
+    assert_eq!([on(0), on(3), on(5), on(7)], [1, 1, 2, 3]);
+    // Back at the first, which is off and can be turned on again; once.
+    assert_eq!(on(9), 3);
+    assert_eq!(inked(&frames, 9, RED).1[1], inked(&frames, 0, RED).1[1]);
+    let expected = [('b', true), ('c', true), ('d', true), ('a', true)];
+    assert_eq!(told, expected.map(|t| format!("{t:?}")));
+}
+
+/// Mutation check: have Up and Down go to the child beside, or count the one
+/// that is not sensitive as a place to stop.
+#[test]
+fn up_and_down_go_by_line_in_a_flow_box() {
+    let view = || {
+        // 0 1 2 / 3 4 5 / 6 7
+        let all = (0..8).map(|i| w::label(&i.to_string()));
+        let flow = w::FlowBoxExt::max_children_per_line(w::flow_box(all), 3);
+        flow.on_selected(|i| i)
+    };
+    let selected = |keys: &[Do]| told(view, keys).pop().expect("a selection");
+    assert_eq!(selected(&[TAB, RIGHT, DOWN]), "4");
+    assert_eq!(selected(&[TAB, RIGHT, DOWN, DOWN]), "7");
+    assert_eq!(selected(&[TAB, RIGHT, DOWN, DOWN, DOWN]), "7");
+    assert_eq!(selected(&[TAB, RIGHT, DOWN, DOWN, UP, UP]), "1");
+    // Nothing is under the last of the second line.
+    assert_eq!(selected(&[TAB, RIGHT, RIGHT, DOWN, DOWN]), "5");
+    let with_gap = move || {
+        let mut flow = view();
+        let child = flow.children.remove(4).sensitive(false);
+        flow.children.insert(4, child);
+        flow
+    };
+    let past = told(with_gap, &[TAB, RIGHT, DOWN]).pop();
+    assert_eq!(past.as_deref(), Some("7"));
+}
+
+/// Mutation check: do nothing with a subtitle, or leave its box when it goes.
+#[test]
+fn a_header_bar_has_a_subtitle_under_the_title() {
+    let sheet = "label { color: rgb(0, 0, 255); } .subtitle { color: rgb(255, 0, 0); }
+        headerbar { min-height: 60px; } button { min-width: 20px; min-height: 20px; }";
+    let bar = |subtitle: &str| {
+        let bar = w::HeaderBarExt::title(w::header_bar(), "IIIIII");
+        let bar = w::HeaderBarExt::subtitle(bar, subtitle);
+        let next = w::button("").on_click(());
+        w::box_(Orientation::Vertical, [bar.width_request(280), next])
+    };
+    TOLD.set(0);
+    let changing = move || bar(["", "HHHHHHHHHH", "HH", ""][TOLD.get().min(3)]);
+    let (_, frames) = play(sheet, changing, &[TAB, SPACE, SPACE, SPACE]);
+    let blue = (0, 0, 255);
+    assert_eq!(inked(&frames, 1, RED).0, 0);
+    for at in [2, 3] {
+        let (ink, [left, top, right, _]) = inked(&frames, at, RED);
+        assert!(ink > 8, "after step {at}: {ink}");
+        let (_, [title_left, _, title_right, title_bottom]) = inked(&frames, at, blue);
+        assert!(top > title_bottom, "after step {at}");
+        let (middle, title_middle) = ((left + right) / 2, (title_left + title_right) / 2);
+        assert!(middle.abs_diff(title_middle) < 4, "after step {at}");
+    }
+    assert!(inked(&frames, 2, RED).0 > 2 * inked(&frames, 3, RED).0);
+    assert_eq!(changed((&frames, 1), (&frames, 4)), 0);
+    // A widget in the title's place has all of it.
+    let own = move || {
+        let bar = w::HeaderBarExt::subtitle(w::header_bar(), "HHHH");
+        w::HeaderBarExt::title_widget(bar, w::label("mine"))
+    };
+    let (_, frames) = play::<()>(sheet, own, &[]);
+    assert_eq!(inked(&frames, 0, RED).0, 0);
+}
+
+/// Mutation check: do not draw the icons, or make no room for them, or take a
+/// press on the text for one on an icon.
+#[test]
+fn an_entry_has_its_icons() {
+    let sheet = "entry { min-width: 150px; min-height: 30px; color: rgb(255, 0, 0); }";
+    let icon = || IconRef::Theme {
+        name: Rc::from("window-close-symbolic"),
+    };
+    let entry = move |left: bool, right: bool| {
+        let mut entry = w::entry("II").on_change(str::to_owned);
+        if left {
+            entry = w::EntryExt::icon_left(entry, icon());
+        }
+        if right {
+            entry = w::EntryExt::icon_right(entry, icon());
+        }
+        w::EntryExt::on_icon_press(entry, |i| format!("icon {i}"))
+    };
+    let ink = |left, right, all: &[Do]| {
+        let (told, frames) = play(sheet, move || entry(left, right), all);
+        let ink = inked(&frames, 0, RED);
+        (ink, told)
+    };
+    let ((plain, [start, _, end, _]), _) = ink(false, false, &[]);
+    let ((left, [_, _, with_left, _]), _) = ink(true, false, &[]);
+    let ((right, [with_right, _, far, _]), _) = ink(false, true, &[]);
+    assert!(left > plain + 20 && right > plain + 20);
+    assert_eq!((with_left - end, with_right), (22, start));
+    assert!(far > end + 60, "{far} {end}");
+
+    // Where the icons are, and beside the text.
+    let y = f64::from(SIZE.1) / 2.0;
+    let find = |x: f64| ink(true, true, &[Do::Click(x, y)]).1;
+    let across: Vec<_> = (0..SIZE.0)
+        .step_by(8)
+        .flat_map(|x| find(f64::from(x)))
+        .collect();
+    let of = |name: &str| across.iter().filter(|told| *told == name).count();
+    assert_eq!((of("icon 0"), of("icon 1")), (2, 2), "{across:?}");
+    assert_eq!(across.len(), 4);
+    let ((_, [first, ..]), _) = ink(true, false, &[]);
+    let before_text = f64::from(first) + 21.0;
+    let (told, _) = play(
+        sheet,
+        move || entry(true, false),
+        &[Do::Click(before_text, y), Do::Key(keysyms::KEY_Delete)],
+    );
+    assert_eq!(told, ["I"], "the caret is where the press was");
+}
+
+/// Mutation check: draw no tail, or on the wrong side, or under the border.
+#[test]
+fn a_popover_has_a_tail_to_its_anchor() {
+    let sheet = "contents { background-color: rgb(255, 0, 0); border: 1px solid rgb(0, 0, 255);
+        min-width: 80px; min-height: 60px; }";
+    let show = |position: Option<Position>| {
+        let view = move || {
+            let popover = w::popover(w::label("")).autohide(false);
+            let popover = popover.has_arrow(position.is_some());
+            let popover = popover.position(position.unwrap_or(Position::Bottom));
+            w::box_(Orientation::Vertical, [popover.halign(Align::Start)])
+        };
+        let (_, frames) = play::<()>(sheet, view, &[]);
+        let (_, [left, top, right, bottom]) = inked(&frames, 0, RED);
+        ((right - left, bottom - top), frames)
+    };
+    let ((width, height), _) = show(None);
+    for position in [
+        Position::Top,
+        Position::Bottom,
+        Position::Left,
+        Position::Right,
+    ] {
+        let ((wide, high), frames) = show(Some(position));
+        let across = matches!(position, Position::Left | Position::Right);
+        let (longer, same) = if across {
+            (wide - width, high - height)
+        } else {
+            (high - height, wide - width)
+        };
+        assert!((7..=10).contains(&longer), "{position:?}: {longer}");
+        assert_eq!(same, 0, "{position:?}");
+        // The most of it is the box; the tail is on the other side.
+        let (_, [left, top, right, bottom]) = inked(&frames, 0, RED);
+        let red = |x, y| {
+            let there = frames.pixel(0, x, y);
+            there.is_some_and(|(r, g, b, _)| r > 90 && g < 40 && b < 40)
+        };
+        let (middle_x, middle_y) = ((left + right) / 2, (top + bottom) / 2);
+        let (tip, corner) = match position {
+            Position::Bottom => ((middle_x, top + 1), (left, top + 1)),
+            Position::Top => ((middle_x, bottom - 1), (left, bottom - 1)),
+            Position::Left => ((right - 1, middle_y), (right - 1, top)),
+            Position::Right => ((left + 1, middle_y), (left + 1, top)),
+        };
+        assert!(
+            red(tip.0, tip.1) && !red(corner.0, corner.1),
+            "{position:?}"
+        );
+        // No line between the two.
+        let open = if across {
+            (left..=right).all(|x| red(x, middle_y))
+        } else {
+            (top..=bottom).all(|y| red(middle_x, y))
+        };
+        assert!(open, "{position:?}");
+    }
+}
+
+/// Mutation check: draw the theme's own ring.
+#[test]
+fn the_focus_shows_on_a_selected_row() {
+    let light = (BUNDLED_ADWAITA_LIGHT, (0x35, 0x84, 0xe4));
+    for (sheet, selection) in [light, (BUNDLED_ADWAITA_DARK, (0x15, 0x53, 0x9e))] {
+        for flow in [false, true] {
+            let view = move || {
+                let all = ["one", "two"].map(w::label);
+                let list = if flow {
+                    w::flow_box(all)
+                } else {
+                    w::list_box(all.map(w::list_box_row))
+                };
+                list.width_request(200)
+            };
+            let (next, back) = if flow { (RIGHT, LEFT) } else { (DOWN, UP) };
+            let (_, frames) = play::<()>(sheet, view, &[TAB, next, back]);
+            // White beside the selection: a letter has little of that.
+            let is = |x, y, (r, g, b)| frames.pixel(3, x, y) == Some((r, g, b, 255));
+            let ring = (0..SIZE.1)
+                .flat_map(|y| (1..SIZE.0 - 1).map(move |x| (x, y)))
+                .filter(|&(x, y)| is(x, y, (255, 255, 255)))
+                .filter(|&(x, y)| y > 0 && (is(x, y - 1, selection) || is(x, y + 1, selection)))
+                .count();
+            assert!(ring > 40, "flow box: {flow}: {ring}");
+        }
+    }
+}
+
+/// Mutation check: give the menus nothing, or number the items within their
+/// menu, or let the bar be as it was with an open menu over it.
+#[test]
+fn a_menu_bar_opens_its_menus() {
+    let view = || {
+        let items = |all: &[&str]| w::popover_menu(all.iter().map(|s| w::popover_menu_item(s)));
+        let bar =
+            w::PopoverMenuBarExt::menu(w::popover_menu_bar([]), "File", items(&["_Open", "_Quit"]));
+        let bar = w::PopoverMenuBarExt::menu(bar, "Empty", items(&[]));
+        let bar = w::PopoverMenuBarExt::menu(bar, "Edit", items(&["_Copy", "_Paste"]));
+        w::box_(Orientation::Vertical, [bar.on_item_activated(|i| i)])
+    };
+    let keys = |all: &[Do]| told(view, all);
+    assert_eq!(keys(&[TAB, SPACE, RETURN]), ["0"]);
+    assert_eq!(keys(&[TAB, SPACE, DOWN, RETURN]), ["1"]);
+    assert_eq!(keys(&[TAB, SPACE, DOWN, DOWN, UP, RETURN]), ["0"]);
+    assert_eq!(keys(&[TAB, SPACE, RIGHT, RIGHT, DOWN, RETURN]), ["3"]);
+    assert_eq!(keys(&[TAB, SPACE, LEFT, RETURN]), ["2"]);
+    assert_eq!(keys(&[TAB, SPACE, RIGHT, RETURN, DOWN, RETURN]), [""; 0]);
+    assert_eq!(keys(&[TAB, SPACE, LEFT, Do::Key(keysyms::KEY_p)]), ["3"]);
+    assert_eq!(
+        keys(&[TAB, SPACE, ESCAPE, Do::Key(keysyms::KEY_o)]),
+        [""; 0]
+    );
+
+    let one = || {
+        let items = w::popover_menu(["a", "b"].map(w::popover_menu_item));
+        w::PopoverMenuBarExt::menu(w::popover_menu_bar([]), "One", items).on_item_activated(|i| i)
+    };
+    assert_eq!(told(one, &[TAB, SPACE, RIGHT, LEFT, RETURN]), ["0"]);
+
+    // The menu shows under its title, and is gone after.
+    let sheet = "label { color: rgb(255, 0, 0); }";
+    let (_, frames) = play(sheet, view, &[TAB, SPACE, RETURN]);
+    let (closed, [.., bottom]) = inked(&frames, 1, RED);
+    let (open, [_, _, _, below]) = inked(&frames, 2, RED);
+    assert!(open > closed + 20 && below > bottom + 10);
+    assert_eq!(changed((&frames, 0), (&frames, 3)), 0);
+
+    // By pointer: the title, then an item.
+    let (x, y) = {
+        let (_, [left, top, ..]) = inked(&frames, 1, RED);
+        (f64::from(left) + 2.0, f64::from(top) + 2.0)
+    };
+    let press = Do::Click(x, y);
+    let (told, frames) = play(sheet, view, &[press]);
+    assert_eq!(told, [""; 0]);
+    let (_, [_, top, _, bottom]) = inked(&frames, 1, RED);
+    let hits: Vec<_> = (top..bottom)
+        .step_by(4)
+        .flat_map(|at| play(sheet, view, &[press, Do::Click(x, f64::from(at))]).0)
+        .collect();
+    assert!(
+        hits.contains(&"0".to_owned()) && hits.contains(&"1".to_owned()),
+        "{hits:?}"
+    );
+    assert!(hits.is_sorted());
 }

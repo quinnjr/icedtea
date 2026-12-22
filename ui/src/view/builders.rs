@@ -438,7 +438,7 @@ pub fn header_bar<Msg: Clone + 'static>() -> View<Msg> {
 pub trait HeaderBarExt<Msg>: Sized {
     /// `GtkHeaderBar:title`.
     fn title(self, text: &str) -> Self;
-    /// `GtkHeaderBar:subtitle` (GTK 3; kept for the CSS-node shape only).
+    /// `GtkHeaderBar:subtitle` (GTK 3's), under the title.
     fn subtitle(self, text: &str) -> Self;
     /// `GtkHeaderBar:title-widget`.
     fn title_widget(self, view: View<Msg>) -> Self;

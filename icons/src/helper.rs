@@ -179,10 +179,14 @@ const APPS_THEME: &str = "hicolor";
 pub fn is_trusted(path: &Path) -> bool {
     // Most are not, and need no look at the disk to tell.
     path.starts_with("/usr/")
-        && std::fs::canonicalize(path).is_ok_and(|real| {
-            real.strip_prefix(SYSTEM_THEMES)
-                .is_ok_and(|inside| !inside.starts_with(APPS_THEME))
-        })
+        && std::fs::canonicalize(path).is_ok_and(|real| is_in_a_system_theme(&real))
+}
+
+/// Whether the file that is really at `path` is one of a theme's, and not only
+/// in the same place as the themes.
+fn is_in_a_system_theme(path: &Path) -> bool {
+    path.strip_prefix(SYSTEM_THEMES)
+        .is_ok_and(|inside| inside.components().count() > 1 && !inside.starts_with(APPS_THEME))
 }
 
 /// Read what to draw from standard input, draw it, and write its pixels to
@@ -421,8 +425,8 @@ impl Helper {
     }
 }
 
-/// Set limits on `child`, one of them these `seconds`, send it `request`, and take the `len` bytes that
-/// answer it.
+/// Set limits on `child`, `seconds` of processor time among them, send it
+/// `request`, and take the `len` bytes that answer it.
 fn ask(
     child: &mut Child,
     seconds: u64,
@@ -537,9 +541,19 @@ mod tests {
     }
 
     /// Only a system theme's own files are trusted.
-    // Mutation check: drop the `hicolor` exception, or the `canonicalize`.
+    // Mutation check: drop the `hicolor` exception, or the `canonicalize`, or
+    // the number of components.
     #[test]
     fn only_a_system_theme_is_trusted() {
+        for (inside, trusted) in [
+            ("Adwaita/symbolic/actions/go-up-symbolic.svg", true),
+            ("hicolor/48x48/apps/app.png", false),
+            // An app's own, put there without a theme.
+            ("app.png", false),
+        ] {
+            let path = Path::new(SYSTEM_THEMES).join(inside);
+            assert_eq!(is_in_a_system_theme(&path), trusted, "{inside}");
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         for path in [
             dir.path().join("a.svg"),

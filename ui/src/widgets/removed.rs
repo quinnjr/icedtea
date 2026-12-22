@@ -63,7 +63,7 @@ pub(crate) fn default_prop(kind: Kind, name: PropName) -> Prop {
 
         (Kind::StackSidebar | Kind::StackSwitcher, PropName::Pages)
         | (Kind::PopoverMenu | Kind::PopoverMenuBar, PropName::Menus) => none(),
-        (Kind::DropDown, PropName::Model) => Prop::Items(Rc::from([])),
+        (Kind::DropDown | Kind::PopoverMenuBar, PropName::Model) => Prop::Items(Rc::from([])),
         (Kind::DrawingArea, PropName::DrawFn) => Prop::Draw(Rc::new(|_, _, _| {})),
         (Kind::Image, PropName::Icon) => Prop::Icon(IconRef::Theme {
             name: Rc::from("image-missing"),

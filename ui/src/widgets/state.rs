@@ -21,7 +21,7 @@ use crate::css::node::{Node, NodeInner};
 use crate::layout::{Align, ChildLayout, Container};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
 
-use super::{Orientation, Universal, grid, overlay, types};
+use super::{Orientation, Position, Universal, grid, overlay, types};
 
 /// One controller's not-yet-flushed layout decisions for one node.
 ///
@@ -296,7 +296,7 @@ fn purge_tables() {
 /// `MeasureOverlay`/`ClipOverlay` (`Prop::Bool`) -- all four cheap, and all
 /// four re-derive a child's placement from the child's own node rather than
 /// owning that child's `Instance`.
-const RECORDED_PROP_NAMES: [PropName; 21] = [
+const RECORDED_PROP_NAMES: [PropName; 22] = [
     PropName::Column,
     PropName::Row,
     PropName::ColumnSpan,
@@ -331,6 +331,8 @@ const RECORDED_PROP_NAMES: [PropName; 21] = [
     // `restore_own_layout`'s, with the alignment above.
     PropName::WidthRequest,
     PropName::HeightRequest,
+    // `toggle_button::ToggleButtonC::clear_group`'s.
+    PropName::Group,
     // `list_box::ListBoxC::reserved_total`'s: whether a row can be activated.
     PropName::Activatable,
 ];
@@ -483,6 +485,9 @@ struct RowBinding {
     icon: Option<crate::css::value::image::IconRef>,
     /// A colour that fills the node, over its own background.
     fill: Option<crate::css::value::Rgba>,
+    /// The side of its anchor that a popover's `contents` are on, when they
+    /// have a tail to it. See [`set_tail`].
+    tail: Option<Position>,
 }
 
 impl Default for RowBinding {
@@ -493,6 +498,7 @@ impl Default for RowBinding {
             classes: Rc::from(&[][..]),
             icon: None,
             fill: None,
+            tail: None,
         }
     }
 }
@@ -514,6 +520,105 @@ pub(crate) fn set_fill(node: &Node, color: crate::css::value::Rgba) {
     ROW_BINDING.with(|m| {
         m.borrow_mut().entry_mut(node).fill = Some(color);
     });
+}
+
+/// How far a popover's tail reaches out of its box, and half its width there:
+/// GTK's `TAIL_HEIGHT` and `TAIL_GAP_WIDTH`.
+const TAIL: (f32, f32) = (10.0, 10.0);
+
+/// Give the `contents` of a popover a tail to its anchor, which they are on
+/// the side `position` of, or none.
+///
+/// It is drawn with the contents, over their border, and in a margin of
+/// theirs: as a box of its own the `arrow` node would be a square under them.
+pub(crate) fn set_tail(contents: &Node, position: Option<Position>) {
+    let before = ROW_BINDING.with(|m| {
+        let mut m = m.borrow_mut();
+        std::mem::replace(&mut m.entry_mut(contents).tail, position)
+    });
+    if before == position {
+        return;
+    }
+    let margin = match position {
+        Some(Position::Bottom) => [TAIL.0, 0.0, 0.0, 0.0],
+        Some(Position::Left) => [0.0, TAIL.0, 0.0, 0.0],
+        Some(Position::Top) => [0.0, 0.0, TAIL.0, 0.0],
+        Some(Position::Right) => [0.0, 0.0, 0.0, TAIL.0],
+        None => [0.0; 4],
+    };
+    set_child_layout(
+        contents,
+        ChildLayout {
+            margin,
+            ..child_layout_of(contents)
+        },
+    );
+}
+
+/// Draw the tail of a popover's contents, whose box is `alloc`.
+fn paint_tail(
+    position: Position,
+    canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+    alloc: &crate::layout::Allocation,
+    style: &crate::css::computed::ComputedStyle,
+) {
+    let at = alloc.border_box;
+    let (middle_x, middle_y) = (at.x + at.width / 2.0, at.y + at.height / 2.0);
+    // The middle of the edge it is on, the way out of the box, and that edge.
+    let ((x, y), (out_x, out_y), side, length) = match position {
+        Position::Bottom => ((middle_x, at.y), (0.0, -1.0), 0, at.width),
+        Position::Left => ((at.right(), middle_y), (1.0, 0.0), 1, at.height),
+        Position::Top => ((middle_x, at.bottom()), (0.0, 1.0), 2, at.width),
+        Position::Right => ((at.x, middle_y), (-1.0, 0.0), 3, at.height),
+    };
+    let radii = style.border_radii(at.width, at.height);
+    let round = radii.iter().flatten().copied().fold(0.0, f32::max);
+    let half = TAIL.1.min(length / 2.0 - round);
+    if !half.is_finite() || half < 1.0 {
+        return;
+    }
+    let border = alloc.border[side].clamp(0.0, TAIL.0);
+    // `along` the edge and `out` of the box.
+    let point = |along: f32, out: f32| {
+        (
+            x + along * out_y + out * out_x,
+            y + along * out_x + out * out_y,
+        )
+    };
+    let draw =
+        |canvas: &mut skia_rs_safe::canvas::Canvas<'_>, points: &[(f32, f32)], closed, paint| {
+            let mut path = skia_rs_safe::path::PathBuilder::new();
+            path.move_to(points[0].0, points[0].1);
+            for (x, y) in &points[1..] {
+                path.line_to(*x, *y);
+            }
+            // What is filled has to end where it began: nothing else closes it.
+            if closed {
+                path.close();
+            }
+            canvas.draw_path(&path.build(), &paint);
+        };
+    let background = style.get(crate::css::registry::Prop::BackgroundColor);
+    // Over the border too: the tail is open to the box.
+    let inside = [
+        point(-half, -border),
+        point(-half, 0.0),
+        point(0.0, TAIL.0),
+        point(half, 0.0),
+        point(half, -border),
+    ];
+    draw(canvas, &inside, true, crate::paint::fill_paint(background));
+    if border > 0.0 {
+        let mut line = crate::paint::fill_paint(style.border_colors()[side]);
+        line.set_style(skia_rs_safe::paint::Style::Stroke);
+        line.set_stroke_width(border);
+        let edge = [
+            point(-half, -border / 2.0),
+            point(0.0, TAIL.0 - border / 2.0),
+            point(half, -border / 2.0),
+        ];
+        draw(canvas, &edge, false, line);
+    }
 }
 
 /// The side of a bound icon: GTK's normal icon size.
@@ -640,7 +745,14 @@ pub(crate) fn paint_row(
     cx: &mut crate::paint::PaintCx<'_>,
 ) -> bool {
     let mut drew = false;
-    let fill = ROW_BINDING.with(|m| m.borrow().get(node).and_then(|b| b.fill));
+    let (fill, tail) = ROW_BINDING.with(|m| {
+        let m = m.borrow();
+        m.get(node).map_or((None, None), |b| (b.fill, b.tail))
+    });
+    if let Some(position) = tail {
+        paint_tail(position, canvas, alloc, style);
+        drew = true;
+    }
     if let Some(fill) = fill.filter(|_| !alloc.content_box.is_empty()) {
         canvas.draw_rect(
             &alloc.content_box.to_skia(),

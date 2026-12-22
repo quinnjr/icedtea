@@ -376,7 +376,7 @@ pub fn paint_node_with_children<'cx>(
         alloc,
         outline_width,
         outline_offset,
-        outline_color,
+        outline::outline_on(node, style, outline_offset, outline_color),
         outline_style,
         &radii,
     );

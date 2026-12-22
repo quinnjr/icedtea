@@ -8,7 +8,11 @@
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::path::{DashEffect, PathEffectRef};
 
+use icedtea_icons::GRAPHIC_CONTRAST;
+
 use crate::css::computed::ComputedStyle;
+use crate::css::node::{Node, PseudoStates};
+use crate::css::registry::Prop;
 use crate::css::value::{Keyword, Rgba};
 use crate::layout::{Allocation, Rect};
 use crate::paint::border::is_visible_border_style;
@@ -49,6 +53,23 @@ pub fn selection_color(style: &ComputedStyle, cx: &PaintCx<'_>) -> Rgba {
         .get("theme_selected_bg_color")
         .and_then(|color| color.resolve(&cx.color_ctx(own)))
         .unwrap_or(own)
+}
+
+/// The colour of the outline of `node`, that the theme has as `color`.
+///
+/// Of a selected row that is Adwaita's focus ring inside the row, in the colour
+/// of the selection: it has a rule for a white one there, which its own rule
+/// for the focus outweighs. One that does not show is drawn as the text is.
+#[must_use]
+pub fn outline_on(node: &Node, style: &ComputedStyle, offset: f32, color: Rgba) -> Rgba {
+    let background: Rgba = style.get(Prop::BackgroundColor);
+    let ring = PseudoStates::SELECTED | PseudoStates::FOCUS;
+    let hidden = node.states().contains(ring)
+        && offset < 0.0
+        && color.a > 0.0
+        && background.a >= 1.0
+        && color.contrast_on(background) < GRAPHIC_CONTRAST;
+    if hidden { style.color() } else { color }
 }
 
 /// Paint the focus ring of a widget the theme's own rules draw none for, just

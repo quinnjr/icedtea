@@ -54,6 +54,9 @@ pub(crate) const DEFAULT_LAYOUT: &str = "icon:minimize,maximize,close";
 pub struct HeaderBarC {
     /// The `label` that shows the title.
     caption: Node,
+    /// The box with the caption and the `label` for the subtitle, when there
+    /// is one: GTK 3's, which its theme still has rules for.
+    titles: Option<(Node, Node)>,
     /// `box.start`.
     pub start: Node,
     /// `box.end`.
@@ -152,6 +155,49 @@ impl HeaderBarC {
         self.build_controls::<Msg>(cx);
     }
 
+    /// Show `text` under the title. A widget that has the title's place has
+    /// all of it.
+    fn set_subtitle(&mut self, text: &str) {
+        if !text.is_empty()
+            && let Some((_, label)) = &self.titles
+        {
+            crate::widgets::set_text(label, text);
+            return;
+        }
+        let now = match self.titles.take() {
+            Some((titles, _)) => {
+                self.caption.detach();
+                titles
+            }
+            None => self.caption.clone(),
+        };
+        let next = if text.is_empty() {
+            self.caption.clone()
+        } else {
+            let titles = Node::with_classes("box", &["vertical"]);
+            let direction = BoxDirection::Column;
+            set_container(&titles, Container::Box { direction });
+            let label = Node::with_classes("label", &["subtitle"]);
+            crate::widgets::set_text(&label, text);
+            self.titles = Some((titles.clone(), label));
+            titles
+        };
+        let mut title = self.title.borrow_mut();
+        if title.ptr_eq(&now) {
+            let index = now.index_in_parent().unwrap_or(1);
+            now.detach();
+            self.row.insert_child(index, &next);
+            set_child_layout(&next, title_layout(true));
+            *title = next;
+        }
+        if let Some((titles, label)) = &self.titles {
+            for part in [&self.caption, label] {
+                titles.append_child(part);
+                set_child_layout(part, title_layout(false));
+            }
+        }
+    }
+
     /// Move every real child the reconciler just attached flat to `node`
     /// (this controller's own root, alongside `handle`) into its recorded
     /// [`PropName::Section`] -- `"start"` (the default), `"end"` or
@@ -186,6 +232,15 @@ impl HeaderBarC {
                 _ => self.start.append_child(&child),
             }
         }
+    }
+}
+
+/// In the middle, and of all the space there is if it is to be `wide`.
+fn title_layout(wide: bool) -> ChildLayout {
+    ChildLayout {
+        halign: Align::Center,
+        hexpand: wide,
+        ..ChildLayout::default()
     }
 }
 
@@ -241,23 +296,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
         row.append_child(&start);
         row.append_child(&title);
         row.append_child(&end);
-        set_child_layout(
-            &title,
-            ChildLayout {
-                halign: Align::Center,
-                hexpand: true,
-                ..ChildLayout::default()
-            },
-        );
-        // Chrome subnodes don't carry real text content anywhere in this
-        // codebase yet (`Frame`'s `label`, `Expander`'s `label`, ...); the
-        // `label` node exists purely for the fixture/CSS shape, so `Title`
-        // and `Subtitle` are recorded on nothing further than that shape.
+        set_child_layout(&title, title_layout(true));
         let layout: Rc<str> = Rc::from(props.str(PropName::Decoration).unwrap_or(DEFAULT_LAYOUT));
         let mut me = Self {
             start,
             end,
             caption: title.clone(),
+            titles: None,
             title: RefCell::new(title),
             controls: [None, None],
             layout,
@@ -275,10 +320,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match name {
-            // See the "Chrome subnodes" note in `build`.
             // Shown until a widget takes its place.
             PropName::Title => crate::widgets::set_text(&self.caption, prop_str(value)),
-            PropName::Subtitle => {}
+            PropName::Subtitle => self.set_subtitle(prop_str(value)),
             PropName::Decoration => {
                 self.layout = Rc::from(prop_str(value));
                 if self.controls[0].is_some() || self.controls[1].is_some() {

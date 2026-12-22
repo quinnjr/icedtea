@@ -20,7 +20,7 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState, UndoStack};
-use crate::widgets::{PointerState, content_rect_local, local_rect, shift_event};
+use crate::widgets::{PointerState, content_rect_local, shift_event};
 use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
 use crate::window::keyboard::Mods;
 use crate::window::popup::PopupKey;
@@ -124,6 +124,9 @@ pub struct EntryC {
     pub edit: TextEditState,
     /// `[left, right]` `image` subnodes.
     pub icons: [Option<Node>; 2],
+    /// What they show. It is drawn here, in the entry's own content box, as
+    /// the text is.
+    shown: [Option<IconRef>; 2],
     /// The `progress` subnode, when a fraction is set.
     pub progress: Option<Node>,
     /// The context menu's popup, while open.
@@ -135,7 +138,39 @@ pub struct EntryC {
     dnd: DndState,
 }
 
+/// The side of an icon, and the theme's margin between it and the text.
+const ICON_PX: f32 = 16.0;
+const ICON_GAP: f32 = 6.0;
+
 impl EntryC {
+    /// The space the icon on `side` takes from the text.
+    fn icon_space(&self, side: usize) -> f32 {
+        if self.shown[side].is_some() {
+            ICON_PX + ICON_GAP
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the text is in the content box.
+    fn text_rect(&self, content: Rect) -> Rect {
+        let [left, right] = [0, 1].map(|side| self.icon_space(side));
+        let width = (content.width - left - right).max(0.0);
+        Rect::new(content.x + left, content.y, width, content.height)
+    }
+
+    /// Where the icon on `side` is in the content box, if there is one.
+    fn icon_rect(&self, side: usize, content: Rect) -> Option<Rect> {
+        self.shown[side].as_ref()?;
+        let x = if side == 0 {
+            content.x
+        } else {
+            content.right() - ICON_PX
+        };
+        let y = content.y + (content.height - ICON_PX) / 2.0;
+        Some(Rect::new(x, y, ICON_PX, ICON_PX))
+    }
+
     fn apply(&self, _node: &Node) {
         if self.editable {
             self.edit.text_node.remove_class("read-only");
@@ -196,6 +231,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         let this = EntryC {
             edit,
             icons: [left, right],
+            shown: [None, None],
             progress,
             menu: None,
             editable: props.bool(PropName::Editable, true),
@@ -228,6 +264,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                     Node::new("progress")
                 });
             }
+            (PropName::Icon | PropName::Paintable, _) => {
+                self.shown[usize::from(name == PropName::Paintable)] = match value {
+                    Prop::Icon(icon) => Some(icon.clone()),
+                    _ => None,
+                };
+                self.edit.inset = self.icon_space(0);
+            }
             (PropName::Visibility, Prop::Bool(on)) => {
                 self.edit.visibility = *on;
                 self.edit.reshape(cx);
@@ -248,27 +291,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
-        // An icon press reports its index and consumes the event.
-        for (index, icon) in self.icons.iter().enumerate() {
-            let Some(icon) = icon.as_ref() else {
-                continue;
-            };
-            let Some(rect) = local_rect(cx.tree, cx.node, icon) else {
-                continue;
-            };
-            let shifted = shift_event(ev, rect);
-            let mut probe = PointerState::default();
-            if probe.observe(
-                icon,
-                &shifted,
-                Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
-            ) {
-                cx.handled = true;
-                return cx
-                    .handlers
-                    .fire_index(EventKind::Selected, index)
-                    .map_or_else(Vec::new, |m| vec![m]);
-            }
+        // An icon press reports its index and consumes the event. One that
+        // nobody listens to is a press on the entry.
+        if let Event::PointerDown { local, .. } = ev
+            && let Some(content) = content_rect_local(cx.tree, cx.node)
+            && let Some(index) = (0..2).find(|&side| {
+                self.icon_rect(side, content).is_some_and(|r| {
+                    (r.x..r.right()).contains(&local.0) && (r.y..r.bottom()).contains(&local.1)
+                })
+            })
+            && let Some(msg) = cx.handlers.fire_index(EventKind::Selected, index)
+        {
+            cx.handled = true;
+            return vec![msg];
         }
         if matches!(ev, Event::PointerDown { .. }) {
             // Plan reconciliation: the plan's `on_event` never granted focus
@@ -300,7 +335,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // shorter buffer, or inside one of its codepoints, which
         // `TextEditState::insert`'s own `String::replace_range` then panics
         // on.
-        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
+        if let Some(content) = content_rect_local(cx.tree, cx.node) {
+            let rect = self.text_rect(content);
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.edit.text_node,
@@ -373,7 +409,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
     ) -> Option<(f32, f32)> {
         self.edit.reshape(cx);
         let (w, h) = self.edit.layout.size();
-        Some((w.max(CARET_WIDTH_PX), h))
+        let icons = self.icon_space(0) + self.icon_space(1);
+        let h = if icons > 0.0 { h.max(ICON_PX) } else { h };
+        Some((w.max(CARET_WIDTH_PX) + icons, h))
     }
 
     fn paint(
@@ -383,7 +421,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         style: &crate::css::computed::ComputedStyle,
         cx: &mut crate::view::controller::PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
+        for (side, icon) in self.shown.iter().enumerate() {
+            if let (Some(icon), Some(rect)) = (icon, self.icon_rect(side, alloc.content_box)) {
+                crate::paint::icon::paint_icon(canvas, icon, rect, style, cx);
+            }
+        }
+        let content = self.text_rect(alloc.content_box);
         for rect in self.edit.layout.selection_rects(self.edit.selection()) {
             let placed = Rect::new(
                 content.x + rect.x,

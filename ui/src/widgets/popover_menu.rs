@@ -266,15 +266,22 @@ impl PopoverMenuC {
             .push((Rc::clone(&self.section_name), section_box));
     }
 
-    /// The item a point (in this controller's own root-node space) lands in.
-    fn go_to(&mut self, item: Option<usize>) {
+    /// Take the keyboard to `item`.
+    pub(crate) fn go_to(&mut self, item: Option<usize>) {
         self.cursor = item;
         for (at, node) in self.items.iter().enumerate() {
             node.set_state(PseudoStates::FOCUS, item == Some(at));
         }
     }
 
-    fn item_at(&self, tree: &LayoutTree, root: &Node, point: (f32, f32)) -> Option<usize> {
+    /// The item a point (in the space of `root`, the controller's own node or
+    /// one it is in) lands in.
+    pub(crate) fn item_at(
+        &self,
+        tree: &LayoutTree,
+        root: &Node,
+        point: (f32, f32),
+    ) -> Option<usize> {
         self.items.iter().position(|item| {
             local_rect(tree, root, item).is_some_and(|r| {
                 point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()

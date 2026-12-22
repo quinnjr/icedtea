@@ -6,14 +6,11 @@
 //! ╰── [label]
 //! ```
 //!
-//! Grouping is recorded, not enforced. `GtkToggleButton` in a group behaves
-//! radio-like — activating one clears its siblings — and the `Group` prop
-//! names the group (contract §5.2's "Switch group note"; groups are keyed by
-//! name, not by object identity, because the reactive layer has no stable
-//! handles). **Sibling clearing is not implemented here**: a controller sees
-//! only its own node and has no registry of the other members, so the model
-//! is what keeps a group exclusive today — the widget stores and reports the
-//! name, and every toggle in a group still toggles independently.
+//! A `GtkToggleButton` in a group behaves
+//! radio-like: one that is turned on turns the others of its group in the
+//! window off. The `Group` prop names the group (contract §5.2's "Switch group
+//! note"; groups are keyed by name, not by object identity, because the
+//! reactive layer has no stable handles).
 
 use std::rc::Rc;
 
@@ -21,7 +18,7 @@ use crate::css::node::{Node, PseudoStates};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::button::Face;
-use crate::widgets::{PointerState, Universal, focus_on_press};
+use crate::widgets::{PointerState, Universal, focus_on_press, props_of};
 
 /// A `GtkToggleButton` labelled `label`.
 #[must_use]
@@ -64,6 +61,32 @@ pub struct ToggleButtonC {
 }
 
 impl ToggleButtonC {
+    /// Another of the group may have been turned on since, and this one off
+    /// ([`Self::clear_group`]).
+    fn sync(&mut self, node: &Node) {
+        if self.group.is_some() {
+            self.active = node.states().contains(PseudoStates::CHECKED);
+        }
+    }
+
+    /// Turn the others of the group in this window off: `node` is on.
+    ///
+    /// They tell nobody. The application hears that this one is on, and that
+    /// a group has one that is.
+    fn clear_group(&self, node: &Node) {
+        let Some(group) = self.group.as_deref().filter(|_| self.active) else {
+            return;
+        };
+        for other in node.root().descendants() {
+            if !other.ptr_eq(node)
+                && &*other.name() == "button"
+                && props_of(&other).str(PropName::Group) == Some(group)
+            {
+                other.set_state(PseudoStates::CHECKED, false);
+            }
+        }
+    }
+
     fn apply(&self, node: &Node) {
         node.add_class("toggle");
         node.set_state(PseudoStates::CHECKED, self.active);
@@ -91,8 +114,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         if self.face.set_prop(node, name, value) {
             return;
         }
+        self.sync(node);
         match (name, value) {
-            (PropName::Active, Prop::Bool(on)) => self.active = *on,
+            (PropName::Active, Prop::Bool(on)) => {
+                self.active = *on;
+                self.clear_group(node);
+            }
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
             (PropName::Group, _) => self.group = None,
             _ => {
@@ -121,6 +148,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         if !clicked && !matches!(ev, Event::Activate) {
             return Vec::new();
         }
+        self.sync(cx.node);
         // A grouped toggle cannot be turned off by clicking it, exactly as a
         // radio button cannot; an ungrouped one flips.
         let next = if self.group.is_some() {
@@ -132,6 +160,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
             return Vec::new();
         }
         self.active = next;
+        self.clear_group(cx.node);
         self.apply(cx.node);
         cx.handled = true;
         cx.handlers

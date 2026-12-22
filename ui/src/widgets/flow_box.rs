@@ -181,14 +181,35 @@ impl FlowBoxC {
         }
     }
 
+    /// How many children a line has.
+    fn columns(&self) -> u16 {
+        let most = self.max_per_line.max(self.min_per_line.max(1));
+        most.clamp(1, 1024) as u16
+    }
+
+    /// The sensitive child above or below the cursor's, in the nearest line
+    /// that has one there; the cursor's own again if none has.
+    fn in_next_line(&self, tree: &LayoutTree, down: bool) -> Option<usize> {
+        // One that is not shown has no place in a line.
+        let shown: Vec<usize> = (0..self.children.len())
+            .filter(|&at| local_rect(tree, &self.node, &self.children[at]).is_some())
+            .collect();
+        let nodes: Vec<Node> = shown.iter().map(|&at| self.children[at].clone()).collect();
+        let Some(from) = shown.iter().position(|at| Some(*at) == self.cursor) else {
+            return beside(&self.children, None, true);
+        };
+        let columns = usize::from(self.columns());
+        let line: Vec<usize> = (from % columns..nodes.len()).step_by(columns).collect();
+        let column: Vec<Node> = line.iter().map(|&at| nodes[at].clone()).collect();
+        let at = beside(&column, Some(from / columns), down)?;
+        Some(shown[line[at]])
+    }
+
     /// Re-derive the node's `Container::Grid` from `min_per_line`/
     /// `max_per_line`/spacing/`homogeneous`. See the module doc for why the
     /// column count here is fixed rather than resize-aware.
     fn rewrite_grid(&self, node: &Node) {
-        let columns = self
-            .max_per_line
-            .max(self.min_per_line.max(1))
-            .clamp(1, 1024) as u16;
+        let columns = self.columns();
         set_container(
             node,
             Container::Grid {
@@ -382,7 +403,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 }
                 match sym {
                     keysyms::KEY_Right | keysyms::KEY_Down => {
-                        self.cursor = beside(&self.children, self.cursor, true);
+                        self.cursor = if sym == keysyms::KEY_Down {
+                            self.in_next_line(cx.tree, true)
+                        } else {
+                            beside(&self.children, self.cursor, true)
+                        };
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
                         {
@@ -391,7 +416,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                         cx.handled = true;
                     }
                     keysyms::KEY_Left | keysyms::KEY_Up => {
-                        self.cursor = beside(&self.children, self.cursor, false);
+                        self.cursor = if sym == keysyms::KEY_Up {
+                            self.in_next_line(cx.tree, false)
+                        } else {
+                            beside(&self.children, self.cursor, false)
+                        };
                         if self.mode != SelectionMode::Multiple
                             && let Some(cursor) = self.cursor
                         {

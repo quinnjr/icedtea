@@ -1019,9 +1019,9 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::PopoverMenuBar => Sample::Own(
             w::PopoverMenuBarExt::menu(
-                w::popover_menu_bar([w::popover_menu_item("File").key("file")]),
+                w::popover_menu_bar([]),
                 "File",
-                w::label("File menu"),
+                w::popover_menu([w::popover_menu_item("_Open"), w::popover_menu_item("_Quit")]),
             )
             .on_item_activated(|i| GalleryMsg::Selected(Kind::PopoverMenuBar, i))
             .width_request(200),

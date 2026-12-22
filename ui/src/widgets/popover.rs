@@ -23,7 +23,7 @@ use crate::layout::Rect;
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{Position, WidgetEnum};
+use crate::widgets::{Position, WidgetEnum, set_tail};
 use crate::window::popup::{
     Anchor, ConstraintAdjustment, Gravity, PopupAnchorPoint, PopupKey, Positioner,
 };
@@ -274,6 +274,7 @@ impl PopoverC {
         } else {
             self.arrow.detach();
         }
+        set_tail(&self.contents, self.has_arrow.then_some(self.position));
     }
 }
 
@@ -285,9 +286,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverC {
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let arrow = Node::new("arrow");
         node.append_child(&arrow);
-        // GTK draws a triangle in the popover's margin. No widget here draws
-        // one, and as a box in the layout the node would be an empty square
-        // beside the contents.
+        // Not a box in the layout: the contents draw it ([`set_tail`]).
         crate::widgets::set_displayed(&arrow, false);
         let contents = Node::new("contents");
         node.append_child(&contents);

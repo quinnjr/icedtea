@@ -37,8 +37,8 @@ use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::{
-    ArrowDirection, PointerState, WidgetEnum, can_focus, focus_on_press, keep_node, local_rect,
-    mirror_focus, shift_event,
+    ArrowDirection, PointerState, Position, WidgetEnum, can_focus, focus_on_press, keep_node,
+    local_rect, mirror_focus, shift_event,
 };
 use crate::window::focus::{Binding, FocusCause, window_binding};
 use crate::window::popup::PopupAnchorPoint;
@@ -179,6 +179,15 @@ impl MenuButtonC {
     }
 }
 
+/// What the menu is built with. It is laid out beside the button, and its tail
+/// is on that side.
+fn popover_props() -> Props {
+    let mut props = Props::default();
+    props.set(PropName::ShowArrow, Prop::Bool(true));
+    props.set(PropName::Position, Position::Right.to_prop());
+    props
+}
+
 impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
     fn kind(&self) -> Kind {
         Kind::MenuButton
@@ -197,8 +206,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
         // named this the case it served; nothing in production uses it now.
         let popover_node = Node::with_classes("popover", &["background", "menu"]);
         node.append_child(&popover_node);
-        let mut popover_props = Props::default();
-        popover_props.set(PropName::ShowArrow, Prop::Bool(true));
+        let popover_props = popover_props();
         let mut popover = <PopoverC as Controller<Msg>>::build(&popover_node, &popover_props, cx);
         // A closed menu shows no menu. Without this the body would simply be
         // painted beside the button for the widget's whole life, which is the

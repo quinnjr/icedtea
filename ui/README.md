@@ -117,7 +117,7 @@ per widget class — one driven interaction. The name is what
 | `column_view` | `columnview` | multi-column recycled list |
 | `column_view_column` | `button` | one `column_view` header (sub-kind) |
 | `popover_menu` | `popover.background.menu` | menu-model-backed popover |
-| `popover_menu_bar` | `menubar` | horizontal menu bar opening `popover_menu`s |
+| `popover_menu_bar` | `menubar` | horizontal menu bar opening `popover_menu`s; an item is told by its number over all menus |
 | `popover_menu_item` | `button.model` | one `popover_menu` row (sub-kind) |
 | `window` | `window.background` | toplevel surface, title, decoration |
 | `shortcuts_window` | `window.shortcuts` | grouped accelerator reference (kept, ruling R1) |

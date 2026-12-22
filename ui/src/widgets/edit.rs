@@ -184,6 +184,8 @@ pub struct TextEditState {
     pub anchor: Option<usize>,
     /// Horizontal scroll of the text inside the entry, in px.
     pub scroll_offset: f32,
+    /// How far into the content box the text begins: an entry's icon is there.
+    pub inset: f32,
     /// The undo stack.
     pub undo: UndoStack,
     /// `GtkText:overwrite-mode`.
@@ -231,6 +233,7 @@ impl TextEditState {
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
+            inset: 0.0,
             undo: UndoStack::new(true),
             overwrite: false,
             visibility: true,
@@ -413,7 +416,7 @@ impl TextEditState {
             self.anchor,
             hint,
             purpose,
-            caret_surface_rect(tree, node, &caret, (self.scroll_offset, 0.0)),
+            caret_surface_rect(tree, node, &caret, (self.scroll_offset - self.inset, 0.0)),
         ))
     }
 

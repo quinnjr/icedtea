@@ -878,11 +878,12 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 #[doc(inline)]
 pub use state::flush_layout;
 pub(crate) use state::{
-    apply_universal, child_layout_of, child_layout_or_centred, container_of, forget_subtree,
-    mark_grid_children, mark_overlay_children, measure_row, paint_row, pooled_extent, props_of,
-    record_props, restore_own_layout, row_index_of, set_aligned, set_child_layout, set_container,
-    set_displayed, set_fill, set_gap, set_homogeneous, set_icon, set_row_classes, set_row_index,
-    set_size_request, set_text, set_transition_progress, set_viewport, size_request_of, text_of,
+    apply_universal, centred_child_layout, child_layout_of, child_layout_or_centred, container_of,
+    forget_subtree, mark_grid_children, mark_overlay_children, measure_row, paint_row,
+    pooled_extent, props_of, record_props, restore_own_layout, row_index_of, set_aligned,
+    set_child_layout, set_container, set_displayed, set_fill, set_gap, set_homogeneous, set_icon,
+    set_row_classes, set_row_index, set_size_request, set_tail, set_text, set_transition_progress,
+    set_viewport, size_request_of, text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.
