@@ -130,7 +130,7 @@ system/
     bluetooth/ mod.rs, bluez.rs      # BlueZ proxies
     power/     mod.rs, upower.rs     # UPower + power-profiles-daemon
     brightness/mod.rs, backlight.rs  # sysfs read + logind SetBrightness write
-  systemd/icedtea-system.service     # mirrors clipboard/systemd/icedtea-clipboard.service
+  systemd/icedtea-system.service     # mirrors session/launch/units/icedtea-clipboard.service
   tests/                             # per-domain live-bus integration tests
 ```
 
@@ -278,7 +278,7 @@ independent (separate modules, features, object paths) and can be parallelized.
   (snapshot cell + emitter + command plumbing), `service.rs` registration, the
   two-connection + PW-thread `main.rs` skeleton with **no** real domains wired,
   the `client.rs` scaffold, the `icedtea-system.service` systemd unit
-  (copy of `clipboard/systemd/icedtea-clipboard.service`, `After=` the
+  (copy of `session/launch/units/icedtea-clipboard.service`, `After=` the
   compositor's `org.icedtea.WM`), and Cargo features. Exit: daemon starts, owns
   the name, an empty `GetState` per domain answers over a live session bus.
 

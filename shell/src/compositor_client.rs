@@ -41,7 +41,7 @@ const QUIT_MEMBER: &str = "Quit";
 /// with `zbus::Error::SignatureMismatch`. Logging and letting this worker
 /// thread end leaves the panel running with a permanently empty, permanently
 /// stale taskbar -- and, because the process is still alive and healthy as
-/// far as the service manager can tell, `Restart=always` never fires and the
+/// far as the service manager can tell, `Restart=on-failure` never fires and the
 /// upgraded shell binary is never picked up. A non-zero exit is the only
 /// signal that actually gets the session restarted onto the matching build,
 /// so any error out of `run` takes the process down with it.

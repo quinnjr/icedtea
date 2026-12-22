@@ -686,7 +686,7 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// locker-spawn site (the `Lock` handler) can never run — the loop logs an
 /// error, re-subscribes with exponential backoff, and after
 /// [`SIGNAL_LOOP_MAX_ATTEMPTS`] *consecutive* failures calls
-/// [`std::process::exit`] so the systemd unit's `Restart=always` recovers the
+/// [`std::process::exit`] so the systemd unit's `Restart=on-failure` recovers the
 /// daemon. The returned [`JoinHandle`] is for the caller to monitor; the
 /// thread itself exits the process rather than completing.
 pub fn spawn_signal_loop(
