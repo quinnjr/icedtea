@@ -123,7 +123,7 @@ fn everything_ends_with_the_session() {
     // An app that had to be killed is no reason to end the next login.
     assert!(has(
         &end,
-        "ExecStart=/bin/sh -c '[ \"$$MONITOR_SERVICE_RESULT\" != start-limit-hit ] || \
+        "ExecStart=/bin/sh -c '[ \"$$MONITOR_SERVICE_RESULT\" = timeout ] || \
          exec systemctl --user --no-block stop icedtea-session.target'"
     ));
     // The name published for the clients is still there at a restart.
@@ -135,6 +135,19 @@ fn everything_ends_with_the_session() {
     assert!(has(&compositor, "TimeoutStopSec=10"));
     // Nor 10 s for every open terminal: an interactive shell ignores it.
     assert!(has(&compositor, "SendSIGHUP=yes"));
+}
+
+/// The compositor takes the seat, which an X server would have, and its unit
+/// drops `DISPLAY`.
+#[test]
+fn no_x11_display_manager_offers_the_session() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vagrant/provision-system.sh");
+    let script = std::fs::read_to_string(script).expect("provisioning script");
+    let uses: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.starts_with('#') && line.contains("xsessions"))
+        .collect();
+    assert_eq!(uses, ["rm -f /usr/share/xsessions/icedtea.desktop"]);
 }
 
 #[test]

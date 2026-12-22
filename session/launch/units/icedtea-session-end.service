@@ -6,7 +6,8 @@ Documentation=https://github.com/quinnjr/icedtea
 # session like the others, which would stop this in the middle of stopping it.
 [Service]
 Type=oneshot
-# Every other failure is followed by a restart, or is a stop that had to kill an
-# app: by then the session is over, or the compositor is being restarted by
-# hand, and what would be ended here is the next login.
-ExecStart=/bin/sh -c '[ "$$MONITOR_SERVICE_RESULT" != start-limit-hit ] || exec systemctl --user --no-block stop icedtea-session.target'
+# A timeout is a stop that had to kill an app: by then the session is over, or the
+# compositor is being restarted by hand, and what would be ended here is the next
+# login. Anything else ends the session: which result a unit is left with that
+# reached its start limit is up to systemd, and nobody is there to try again.
+ExecStart=/bin/sh -c '[ "$$MONITOR_SERVICE_RESULT" = timeout ] || exec systemctl --user --no-block stop icedtea-session.target'
