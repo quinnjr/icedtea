@@ -989,8 +989,8 @@ pub struct State {
     stand_in: Option<wlr::OutputId>,
     /// Whether outputs came or went since that was looked at.
     outputs_changed: bool,
-    /// When to try again to light an output, if none is on and none could be lit,
-    /// and how long that was waited for.
+    /// When to try again to light an output, if none is on and none could be lit, or to
+    /// switch off the one that stood in, and how long that was waited for.
     relight: Option<(std::time::Instant, std::time::Duration)>,
     /// The outputs that got another mode or transform in this turn of the loop.
     /// wlroots drops from a commit what is so already.
@@ -1008,6 +1008,8 @@ pub struct State {
     /// output by itself.
     #[doc(hidden)]
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether [`Self::settle_stand_in`] is to fail to switch off an output.
+    cannot_disable_for_test: bool,
     /// The name of an output that gets no frame, as one whose commits all fail.
     #[doc(hidden)]
     pub stuck_output_for_test: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -1527,8 +1529,6 @@ pub struct LaunchEntry {
     pub terminal: bool,
 }
 
-impl State {
-    pub fn new(config: Config, dbus_tx: crossbeam_channel::Sender<SeqEvent>) -> Self {
 /// How long after a failed save the displays are saved again.
 const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1561,6 +1561,8 @@ fn save_displays(
     }
 }
 
+impl State {
+    pub fn new(config: Config, dbus_tx: crossbeam_channel::Sender<SeqEvent>) -> Self {
         let workspace_names = config.workspace_names.clone();
         // Review finding I4: report unusable bindings once, here, instead of
         // from inside the per-key-press lookup.
@@ -1620,9 +1622,10 @@ fn save_displays(
             #[cfg(test)]
             in_loop: None,
             displays_loaded: true,
-            first_load: None,
-            cannot_light_for_test: Default::default(),
             display_saver: None,
+            first_load: None,
+            cannot_disable_for_test: false,
+            cannot_light_for_test: Default::default(),
             stuck_output_for_test: Default::default(),
             background: None,
             shutdown_source: None,
@@ -4640,14 +4643,9 @@ fn save_displays(
         });
     }
 
-    /// Persist `self.config` to the redb file off the render loop, the write
-    /// sibling of [`Self::spawn_config_reload`]. Called from
-    /// `OutputHandler::output_configuration_applied` after it has upserted the
-    /// applied heads into `config.displays`: the handler runs on the render
-    /// thread underneath a wlroots `extern "C"` frame, so it must never block
-    /// on redb I/O. A cloned `Config` and the db path move onto a worker
-    /// thread that opens the database and writes; failures are logged, never
-    /// propagated (a persist failure must not take down the compositor).
+    /// Persist what `config.displays` has for the outputs `names`, off the render loop:
+    /// `output_configuration_applied` runs underneath a wlroots `extern "C"` frame, so
+    /// it must never wait for the registry.
     ///
     /// Only those: what is known here of the others may be older than what is stored.
     /// One worker writes them all, in the order they come in ([`save_displays`]).
@@ -4667,6 +4665,8 @@ fn save_displays(
             .cloned()
             .collect();
         if changed.is_empty() {
+            return;
+        }
         let saver = self.display_saver.get_or_insert_with(|| {
             let (saver, changes) = crossbeam_channel::unbounded();
             let save = move |displays: &[_]| {
@@ -4676,8 +4676,6 @@ fn save_displays(
             saver
         });
         let _ = saver.send(changed);
-            return;
-        }
     }
 
     /// Switch an output on, wherever that is asked for: a hotplug, a power
@@ -4896,15 +4894,23 @@ fn save_displays(
         {
             let index = self.output_ids.get(&id);
             let name = index.and_then(|index| self.outputs.get(index).map(|o| o.name.clone()));
-            self.stand_in = None;
-            match (runtime.output(id).map(|output| output.disable()), name) {
+            let output = runtime.output(id);
+            let disabled = output.map(|output| match self.cannot_disable_for_test {
+                true => Err(wlr::Error::Operation("not disabled, for a test")),
+                false => output.disable(),
+            });
+            match (disabled, name) {
                 (Some(Ok(())), Some(name)) => {
                     tracing::info!(%name, "another output is on; switching off the disabled one");
                     self.output_went_off(id, name, OffReason::Disabled);
                     self.settle_outputs(&runtime);
                 }
-                (Some(Err(err)), _) => tracing::error!(%err, "cannot switch off the output"),
-                _ => {}
+                // It is on, and still not to be.
+                (Some(Err(err)), _) => {
+                    tracing::error!(%err, "cannot switch off the output");
+                    self.relight_later(now, waited.map(|(_, delay)| delay));
+                }
+                _ => self.stand_in = None,
             }
         } else if self.outputs.is_empty() {
             let mut off: Vec<(OffReason, String, wlr::OutputId)> = self
@@ -16990,12 +16996,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_saved_before_the_saved_displays_are_known() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let registry = direct_registry(&dir.path().join("registry.redb"));
-        let saved = || {
-            // The worker thread has it done by then.
-    #[test]
     fn changes_of_displays_are_saved_in_order_and_until_they_are() {
         use icedtea_registry_schema::DisplayConfig;
         let display = |name: &str, x| {
@@ -17057,6 +17057,12 @@ mod tests {
         assert_eq!(stored(), state.config.displays[..1]);
     }
 
+    #[test]
+    fn nothing_is_saved_before_the_saved_displays_are_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = direct_registry(&dir.path().join("registry.redb"));
+        let saved = || {
+            // The worker thread has it done by then.
             std::thread::sleep(std::time::Duration::from_millis(500));
             icedtea_registry_schema::DisplayConfig::load_all(&registry)
                 .expect("load")
@@ -17120,6 +17126,38 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// The one that the user disabled went on for want of another, and now there is one.
+    // Mutation check: forget that it stood in, or do not come back to it.
+    #[test]
+    fn an_output_that_stood_in_and_cannot_be_switched_off_is_tried_again() {
+        use wlr::LoopHandler as _;
+        with_headless_outputs(
+            2,
+            |_| {},
+            move |state, _| {
+                let mut ids = state.output_ids.iter();
+                let (id, index) = ids.next().expect("one");
+                let (id, name) = (*id, state.outputs[index].name.clone());
+                state.stand_in = Some(id);
+                state.cannot_disable_for_test = true;
+                state.outputs_changed = true;
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "control");
+                assert_eq!(state.stand_in, Some(id), "it is still not to be on");
+
+                state.cannot_disable_for_test = false;
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "not at each turn");
+                let (at, _) = state.relight.as_mut().expect("it is tried again");
+                *at = std::time::Instant::now();
+                state.should_stop();
+                assert!(!state.output_ids.contains_key(&id));
+                assert_eq!(state.off_outputs[&id].name, name);
+                assert_eq!((state.stand_in, state.relight), (None, None));
+            },
+        );
     }
 
     /// As with a graphics card that is busy with the output that was unplugged.
