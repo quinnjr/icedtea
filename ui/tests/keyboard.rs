@@ -1000,6 +1000,15 @@ fn a_header_bar_has_a_subtitle_under_the_title() {
         assert_eq!(inked(&frames, at, RED).0, 0, "after step {at}");
         assert_eq!(inked(&frames, at, blue), mine, "after step {at}");
     }
+    // It is after what is packed at the start.
+    let packed = || {
+        let bar = w::PackExt::pack_start(w::header_bar(), w::label("HH").class("subtitle"));
+        w::HeaderBarExt::title_widget(bar.width_request(280), w::label("mine"))
+    };
+    let (_, frames) = play::<()>(sheet, packed, &[]);
+    let (_, [_, _, start_right, _]) = inked(&frames, 0, RED);
+    let (ink, [title_left, ..]) = inked(&frames, 0, blue);
+    assert!(ink > 8 && start_right <= title_left);
 }
 
 /// Mutation check: do not draw the icons, or make no room for them, or take a
