@@ -1088,7 +1088,7 @@ struct Look {
     color: Option<Rgba>,
     underline: bool,
     /// The font has no face of its own for this weight or slope (the match
-    /// is the paragraph's face again), so the regular one is drawn heavier or
+    /// is the regular or upright one again), so that one is drawn heavier or
     /// slanted, as Pango does.
     embolden: bool,
     slant: bool,
@@ -1117,15 +1117,7 @@ impl<'a> Styled<'a> {
         style: &TextStyle,
         fonts: &mut FontDatabase,
     ) -> Self {
-        let face = fonts.match_face(&style.query());
-        let own = || Look {
-            style: style.clone(),
-            face: face.clone(),
-            color: None,
-            underline: false,
-            embolden: false,
-            slant: false,
-        };
+        let own = Look::new(style.clone(), fonts);
         let mut looks = Vec::new();
         let mut at = 0;
         for span in spans {
@@ -1134,13 +1126,13 @@ impl<'a> Styled<'a> {
                 continue;
             }
             if start > at {
-                looks.push((start, own()));
+                looks.push((start, own.clone()));
             }
-            looks.push((end, Look::marked(span, style, face.as_ref(), fonts)));
+            looks.push((end, Look::marked(span, style, fonts)));
             at = end;
         }
         if at < text.len() || looks.is_empty() {
-            looks.push((text.len(), own()));
+            looks.push((text.len(), own));
         }
         let mid_word = match style.transform {
             Keyword::Capitalize => looks.iter().map(|(_, look)| look.uncapitalized()).collect(),
@@ -1203,15 +1195,38 @@ impl<'a> Styled<'a> {
 }
 
 impl Look {
-    /// The paragraph's `style` (and its `face`) with `span` applied.
-    fn marked(
-        span: &MarkupSpan,
-        style: &TextStyle,
-        face: Option<&FontFace>,
-        fonts: &mut FontDatabase,
-    ) -> Self {
+    /// `style` and nothing else.
+    fn new(style: TextStyle, fonts: &mut FontDatabase) -> Self {
+        let face = fonts.match_face(&style.query());
+        // The same file is the same glyphs: the index of a variable font's
+        // instance is not something the renderer can act on (`load_typeface`).
+        let mut same_as = |other: TextStyle| {
+            let other = fonts.match_face(&other.query());
+            face.as_ref().map(|face| &face.path) == other.as_ref().map(|face| &face.path)
+        };
+        let embolden = style.weight >= 600.0
+            && same_as(TextStyle {
+                weight: 400.0,
+                ..style.clone()
+            });
+        let slant = css_style_to_fc_slant(style.style) != 0
+            && same_as(TextStyle {
+                style: FontStyle::Normal,
+                ..style.clone()
+            });
+        Look {
+            style,
+            face,
+            color: None,
+            underline: false,
+            embolden,
+            slant,
+        }
+    }
+
+    /// The paragraph's `style` with `span` applied.
+    fn marked(span: &MarkupSpan, style: &TextStyle, fonts: &mut FontDatabase) -> Self {
         let mut style = style.clone();
-        let own = (style.weight, style.style);
         if let Some(weight) = span.weight {
             // To the hundred, the steps fonts come in: each weight and slope
             // is a font match (a tenth of a millisecond) and an entry of a
@@ -1224,18 +1239,10 @@ impl Look {
         if let Some(size) = span.size_px {
             style.size_px = size.min(style.size_px);
         }
-        let matched = fonts.match_face(&style.query());
-        // The same file is the same glyphs: the index of a variable font's
-        // instance is not something the renderer can act on (`load_typeface`).
-        let path = |face: &FontFace| face.path.clone();
-        let same = matched.as_ref().map(path) == face.map(path);
         Look {
-            embolden: same && style.weight >= 600.0 && own.0 < 600.0,
-            slant: same && span.italic && own.1 == FontStyle::Normal,
-            style,
-            face: matched,
             color: span.color,
             underline: span.underline,
+            ..Look::new(style, fonts)
         }
     }
 
@@ -4422,7 +4429,7 @@ mod tests {
 
     /// A font with one face only is still told apart.
     ///
-    /// Mutation check: leave out `embolden` or `slant` in `Look::marked`.
+    /// Mutation check: leave out `embolden` or `slant` in `Look::new`.
     #[test]
     fn a_font_without_a_bold_or_an_italic_has_them_made_up() {
         let mut fonts = FontDatabase::new();
@@ -4439,28 +4446,80 @@ mod tests {
     }
 
     /// A variable font's bold is another index into the same file, which is as
-    /// good as the same face: only the default instance is ever loaded.
+    /// good as the same face: only the default instance is ever loaded. It is
+    /// made up for a paragraph that is bold itself as for a span, and once.
     ///
-    /// Mutation check: compare the whole face in `Look::marked`.
+    /// Mutation check: compare the whole face in `Look::new`; compare with the
+    /// paragraph's face; leave either out for the paragraph's own look.
     #[test]
-    fn a_bold_from_the_same_file_is_made_up_too() {
+    fn a_bold_or_italic_from_the_same_file_is_made_up_once() {
+        use super::{Look, MarkupSpan, Styled};
         let mut fonts = FontDatabase::new();
-        let style = ui_style("");
-        let bold = super::MarkupSpan {
+        let base = ui_style("");
+        let styled = |weight, style| TextStyle {
+            weight,
+            style,
+            ..base.clone()
+        };
+        let (upright, italic) = (FontStyle::Normal, FontStyle::Italic);
+        // One file for the upright weights, one for the italic ones.
+        for (index, (weight, slope, path)) in [
+            (400.0, upright, "/upright.ttf"),
+            (700.0, upright, "/upright.ttf"),
+            (400.0, italic, "/italic.ttf"),
+            (700.0, italic, "/italic.ttf"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let face = FontFace {
+                path: path.into(),
+                index: index as i32,
+                family: String::new(),
+            };
+            let key = super::match_cache_key(&styled(weight, slope).query());
+            fonts.faces.insert(key, Some(face));
+        }
+        let made_up = |look: &Look| (look.embolden, look.slant);
+        let bold = MarkupSpan {
+            range: 0..1,
             weight: Some(700.0),
-            ..super::MarkupSpan::default()
+            ..MarkupSpan::default()
         };
-        let mut query = style.clone();
-        query.weight = 700.0;
-        let Some(mut face) = fonts.match_face(&query.query()) else {
-            eprintln!("no font; skipped");
-            return;
+        let lean = MarkupSpan {
+            range: 0..1,
+            italic: true,
+            ..MarkupSpan::default()
         };
-        face.index += 1 << 16;
-        face.family += " Variable";
-        assert!(super::Look::marked(&bold, &style, Some(&face), &mut fonts).embolden);
-        face.path = "/another.ttf".into();
-        assert!(!super::Look::marked(&bold, &style, Some(&face), &mut fonts).embolden);
+        for (weight, slope, own, with_bold, with_lean) in [
+            (400.0, upright, false, true, false),
+            (700.0, upright, true, true, true),
+            (400.0, italic, false, true, false),
+            (700.0, italic, true, true, true),
+        ] {
+            let style = styled(weight, slope);
+            for (span, embolden) in [(&bold, with_bold), (&lean, with_lean)] {
+                let styled = Styled::new("ab", std::slice::from_ref(span), &style, &mut fonts);
+                assert_eq!(made_up(styled.look(0)), (embolden, false), "{span:?}");
+                assert_eq!(made_up(styled.look(1)), (own, false), "{weight} {slope:?}");
+            }
+        }
+        // A bold of its own, and no italic.
+        for (weight, path) in [(400.0, "/upright.ttf"), (700.0, "/bold.ttf")] {
+            for slope in [upright, italic] {
+                let face = FontFace {
+                    path: path.into(),
+                    index: 0,
+                    family: String::new(),
+                };
+                let key = super::match_cache_key(&styled(weight, slope).query());
+                fonts.faces.insert(key, Some(face));
+            }
+        }
+        let own = Look::new(styled(700.0, upright), &mut fonts);
+        assert_eq!(made_up(&own), (false, false));
+        let own = Look::new(styled(700.0, italic), &mut fonts);
+        assert_eq!(made_up(&own), (false, true));
     }
 
     /// Wrapping, ellipsizing, carets and drawing measure what is drawn: the
