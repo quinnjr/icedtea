@@ -475,6 +475,8 @@ pub struct CompositorInterface {
     /// a regression reverting `is_locked` to an unbounded `recv()` would not
     /// have caught). Production always builds this from the constant.
     reply_budget: Duration,
+    /// See [`Self::locker_display`]. From the first time that one is asked for.
+    locker_socket: std::sync::Mutex<Option<crate::lock::ContextSocket>>,
 }
 
 impl CompositorInterface {
@@ -686,25 +688,43 @@ impl CompositorInterface {
         self.ask(|reply| DbCommand::WaylandDisplay { reply })?
             .ok_or_else(|| zbus::fdo::Error::Failed("no Wayland socket".into()))
     }
-    /// A connection to the compositor for the locker of the session daemon. This
-    /// process made it, which no other client can say of its own: the socket
-    /// tells who connected. See "Who may lock" in
-    /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
-    fn locker_connection(
+    /// The Wayland socket for the lockers of the session daemon, by its path. A lock
+    /// that is held already is only given to who comes through this one, so it is
+    /// not for everyone, though every program of the user's can ask. See "Who may
+    /// lock" in `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
+    fn locker_display(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
-    ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+    ) -> zbus::fdo::Result<String> {
         let failed = |why: String| zbus::fdo::Error::Failed(why);
         if !caller_is_self(&header) {
             return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
         }
         let name = self.wayland_display()?;
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .ok_or_else(|| failed("no runtime directory".into()))?;
-        let socket = std::path::Path::new(&dir).join(name);
-        let connection = std::os::unix::net::UnixStream::connect(socket)
-            .map_err(|err| failed(err.to_string()))?;
-        Ok(std::os::fd::OwnedFd::from(connection).into())
+        let mut opened = self
+            .locker_socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if opened
+            .as_ref()
+            .is_some_and(|socket| !socket.path().exists())
+        {
+            // Before there is another, whose file it would remove.
+            *opened = None;
+        }
+        let socket = match opened.take() {
+            Some(socket) => socket,
+            None => {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .ok_or_else(|| failed("no runtime directory".into()))?;
+                let common = std::path::Path::new(&dir).join(name);
+                crate::lock::open_locker_socket(&common).map_err(|err| failed(err.to_string()))?
+            }
+        };
+        let path = opened.insert(socket).path();
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| failed("a path that is no text".into()))
     }
     fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         if !caller_is_self(&header) {
@@ -879,6 +899,7 @@ pub fn spawn_service(
         cmd_tx,
         wake: cmd_wake,
         reply_budget: SESSION_LOCK_REPLY_BUDGET,
+        locker_socket: Default::default(),
     };
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
@@ -1050,6 +1071,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1084,6 +1106,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1112,6 +1135,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1145,6 +1169,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
 
         let answer =
@@ -1177,6 +1202,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: Duration::from_millis(50),
+            locker_socket: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -1228,6 +1254,7 @@ mod tests {
                     cmd_tx,
                     wake,
                     reply_budget: SESSION_LOCK_REPLY_BUDGET,
+                    locker_socket: Default::default(),
                 },
             )
             .expect("register CompositorInterface at COMPOSITOR_PATH")

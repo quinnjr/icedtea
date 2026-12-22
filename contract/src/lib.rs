@@ -44,7 +44,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   records them in the ledger so a client can discover the surface.
 /// * `8` -- `LockScreen()->(by)` (locked, and a [`LockScreenState`]),
 ///   `WaylandDisplay()->(s)`, for a session daemon that outlives a compositor,
-///   `LockerConnection()->(h)`, a Wayland connection for the locker that it starts,
+///   `LockerDisplay()->(s)`, the Wayland socket for the lockers that it starts,
 ///   and `LockCount()->(u)`, by which to tell whether that one has locked.
 ///   `IsLocked` and `SessionLockChanged(true)` wait until no screen shows the
 ///   desktop any more; `LockScreen` tells of the lock from its request on.

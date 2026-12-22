@@ -1340,3 +1340,137 @@ fn a_disabled_output_stands_in_while_there_is_no_other() {
         }
     }
 }
+
+/// A compositor that keeps watch over its lock screen, and what it says of that.
+struct Lockable(icedtea_harness::Compositor);
+
+impl Lockable {
+    fn spawn(set: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static) -> Self {
+        let guard = boot_lock();
+        let compositor = icedtea_harness::Compositor::spawn_with(move |state| {
+            set(state);
+            let runtime = state.wayland.runtime().expect("a runtime").clone();
+            let (record, _) = icedtea_compositor::lock::LockRecord::open(None).expect("no record");
+            state.attach_lock_record(&runtime, record);
+        });
+        drop(guard);
+        Self(compositor)
+    }
+
+    fn ask<T>(
+        &self,
+        question: impl FnOnce(crossbeam_channel::Sender<T>) -> icedtea_compositor::dbus::DbCommand,
+    ) -> T {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        self.0.send(question(reply));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("an answer")
+    }
+
+    fn screen(&self) -> (bool, icedtea_contract::LockScreenState) {
+        self.ask(|reply| icedtea_compositor::dbus::DbCommand::LockScreen { reply })
+    }
+
+    fn is_locked(&self) -> bool {
+        self.ask(|reply| icedtea_compositor::dbus::DbCommand::SessionLocked { reply })
+    }
+
+    /// Whether the notice is on the first output that is on, by the color of its text.
+    /// One that gets no frames cannot be looked at.
+    fn has_notice(&self) -> bool {
+        let mut client = icedtea_harness::ScreencopyClient::spawn(&self.0.socket);
+        let is_on = |output: &icedtea_harness::OutputInfo| output.enabled;
+        let frame = if self.outputs().iter().all(is_on) {
+            client.capture()
+        } else {
+            client.capture_all().remove(0)
+        };
+        let mut pixels = frame.bytes.as_chunks::<4>().0.iter();
+        pixels.any(|pixel| pixel[..3] == [0xe0; 3])
+    }
+
+    fn outputs(&self) -> Vec<icedtea_harness::OutputInfo> {
+        icedtea_harness::OutputManagerClient::outputs(&self.0.socket)
+    }
+}
+
+/// A display whose every frame fails may still show the desktop, and no locker is
+/// told of its lock for that long, nor may unlock. The user has to learn why.
+#[test]
+fn a_display_that_shows_no_frame_is_not_locked_and_the_user_is_told() {
+    use icedtea_contract::LockScreenState;
+    let stuck = std::sync::Arc::<std::sync::Mutex<Option<String>>>::default();
+    let hook = stuck.clone();
+    let compositor = Lockable::spawn(move |state| state.stuck_output_for_test = hook);
+    let last = "HEADLESS-2";
+    assert!(
+        compositor
+            .outputs()
+            .iter()
+            .any(|output| output.name == last)
+    );
+    *stuck.lock().expect("stuck") = Some(last.to_string());
+
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    // What it drew has to arrive.
+    let _ = locker.key_events();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!compositor.has_notice(), "too early to complain");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(compositor.has_notice(), "the user is not told");
+    assert_eq!(compositor.screen(), (true, LockScreenState::Shown));
+    assert!(!compositor.is_locked());
+
+    // Which helps.
+    icedtea_harness::OutputPowerClient::spawn(&compositor.0.socket, last).set(false);
+    assert!(locker.wait_locked(), "never told of its lock");
+    assert!(compositor.is_locked());
+    assert!(!compositor.has_notice(), "it is over");
+    locker.unlock();
+    assert!(!compositor.screen().0);
+}
+
+/// An output that cannot be lit, like one behind a switch that is off or one too
+/// many for the graphics card, keeps no locker waiting.
+#[test]
+fn a_locker_does_not_wait_for_an_output_that_cannot_be_lit() {
+    use icedtea_contract::LockScreenState;
+    let cannot_light = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let hook = cannot_light.clone();
+    let compositor = Lockable::spawn(move |state| state.cannot_light_for_test = hook);
+    let unlit = compositor.outputs()[0].name.clone();
+    let change = icedtea_harness::OutputChange::Disable;
+    icedtea_harness::OutputManagerClient::apply(&compositor.0.socket, &unlit, change);
+    cannot_light.store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = compositor.outputs();
+
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "never told of its lock");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(compositor.screen(), (true, LockScreenState::Shown));
+    assert!(!compositor.has_notice());
+    assert_eq!(compositor.outputs(), before);
+    locker.unlock();
+    assert!(!compositor.screen().0);
+}
+
+/// The compositor was about to lock before sleep, and a locker came first.
+#[test]
+fn a_locker_that_comes_before_the_compositors_own_lock_can_be_unlocked() {
+    let compositor = Lockable::spawn(|_| {});
+    let first = compositor.outputs()[0].name.clone();
+    let change = icedtea_harness::OutputChange::Disable;
+    icedtea_harness::OutputManagerClient::apply(&compositor.0.socket, &first, change);
+    compositor.ask(|reply| icedtea_compositor::dbus::DbCommand::OwnLock {
+        expected: true,
+        reply,
+    });
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.0.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "never told of its lock");
+    locker.unlock();
+    assert!(!compositor.screen().0);
+}

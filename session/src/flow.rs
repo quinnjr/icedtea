@@ -23,7 +23,6 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1145,28 +1144,20 @@ impl LockFlow {
         // [`Self::terminate_locker`], not just the `sh` wrapper.
         let mut shell = Command::new(self.locker_shell());
         shell.arg("-c").arg(command).process_group(0);
-        // The one in our environment may be that of a compositor that crashed.
-        if let Some(display) = self.wayland_display() {
+        // The compositor lets a locker take over a locked session through this socket
+        // only. The one in our environment may be that of one that crashed.
+        let display = self.wm.locker_display().or_else(|| self.wayland_display());
+        if let Some(display) = display {
             shell.env("WAYLAND_DISPLAY", display);
         }
+        // It would come before that.
+        shell.env_remove("WAYLAND_SOCKET");
         // In this order: one that is locked in between counts as locked.
         let count_before = self
             .wm
             .lock_count()
             .filter(|_| self.wm.lock_screen() == LockScreen::Unlocked);
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        // Not to be inherited by anything else: nothing else is started, and no
-        // other locker while we hold that lock.
-        let connection = self.wm.locker_connection().filter(|connection| {
-            rustix::io::fcntl_setfd(connection, rustix::io::FdFlags::empty()).is_ok()
-        });
-        if let Some(connection) = &connection {
-            let fd = connection.as_raw_fd().to_string();
-            if is_one_program(command) {
-                shell.env("WAYLAND_SOCKET", &fd);
-            }
-            shell.env(LOCKER_SOCKET, fd);
-        }
         let mut child = match shell.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -1342,36 +1333,6 @@ fn run_pre_sleep_lock(
             false
         }
     }
-}
-
-/// The locker's own connection to the compositor, for a `locker_command` that is
-/// more than a locker: `chayang && WAYLAND_SOCKET=$ICEDTEA_LOCKER_SOCKET swaylock`.
-const LOCKER_SOCKET: &str = "ICEDTEA_LOCKER_SOCKET";
-
-/// Whether this runs one program, and that is no script. A connection serves one
-/// client only: whatever else ran first, to dim the screen or to take a picture of
-/// it, would use up the locker's.
-fn is_one_program(command: &str) -> bool {
-    if command.contains(|c: char| ";&|<>()$`\\\"'\n#*?[~".contains(c)) {
-        return false;
-    }
-    let Some(program) = command.split_whitespace().next() else {
-        return false;
-    };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    // With a slash in it, it is not looked for.
-    let found = match program.contains('/') {
-        true => Some(program.into()),
-        false => std::env::split_paths(&path)
-            .map(|dir| dir.join(program))
-            .find(|file| file.is_file()),
-    };
-    let mut magic = [0; 4];
-    found
-        .and_then(|file: std::path::PathBuf| std::fs::File::open(file).ok())
-        .is_some_and(|mut file| {
-            io::Read::read_exact(&mut file, &mut magic).is_ok() && magic == *b"\x7fELF"
-        })
 }
 
 /// The processes whose parent we are.
@@ -2853,28 +2814,6 @@ mod tests {
         assert!(pid_alive(child.id()));
         child.wait().expect("reap");
         assert!(!pid_alive(child.id()), "control");
-    }
-
-    #[test]
-    fn only_a_single_binary_gets_the_connection_by_itself() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("lock.sh");
-        std::fs::write(&script, "#!/bin/sh\ngrim x; swaylock").expect("write");
-        for single in ["sleep 1", "  sleep  -x 1", "/bin/sh"] {
-            assert!(is_one_program(single), "{single}");
-        }
-        for other in [
-            "sleep 1 && sleep 2",
-            "sleep 1; true",
-            "sleep $X",
-            "X=1 sleep 1",
-            "exec sleep 1",
-            "no-such-program",
-            script.to_str().expect("a path"),
-            "",
-        ] {
-            assert!(!is_one_program(other), "{other}");
-        }
     }
 
     /// A failing `Session.Lock` neither lets the machine sleep unlocked nor keeps

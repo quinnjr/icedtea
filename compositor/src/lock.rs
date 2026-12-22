@@ -7,10 +7,10 @@
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::fd::OwnedFd;
+use std::io::{self, Read as _};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,10 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_v1::ExtSessionLockV1,
+};
+use wayland_protocols::wp::security_context::v1::client::{
+    wp_security_context_manager_v1::WpSecurityContextManagerV1,
+    wp_security_context_v1::WpSecurityContextV1,
 };
 
 use icedtea_contract::{LockScreenState, Rectangle};
@@ -123,6 +127,7 @@ pub struct BootLock {
 #[derive(Debug, Default)]
 struct Client {
     manager: Option<ExtSessionLockManagerV1>,
+    contexts: Option<WpSecurityContextManagerV1>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
@@ -137,15 +142,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         if let wl_registry::Event::Global {
             name, interface, ..
         } = event
-            && interface == "ext_session_lock_manager_v1"
         {
-            client.manager = Some(registry.bind(name, 1, queue, ()));
+            match interface.as_str() {
+                "ext_session_lock_manager_v1" => {
+                    client.manager = Some(registry.bind(name, 1, queue, ()));
+                }
+                "wp_security_context_manager_v1" => {
+                    client.contexts = Some(registry.bind(name, 1, queue, ()));
+                }
+                _ => {}
+            }
         }
     }
 }
 
 delegate_noop!(Client: ExtSessionLockManagerV1);
 delegate_noop!(Client: ignore ExtSessionLockV1);
+delegate_noop!(Client: WpSecurityContextManagerV1);
+delegate_noop!(Client: WpSecurityContextV1);
 
 impl BootLock {
     /// Connect to `display`, through a socket in `dir` that nobody else learns
@@ -228,6 +242,123 @@ pub(crate) fn take(socket: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Another socket of a running compositor, which knows each client that connects
+/// through it by a security context. Closed when this is dropped; who is connected
+/// by then stays so.
+#[derive(Debug)]
+pub struct ContextSocket {
+    path: PathBuf,
+    /// The compositor listens for as long as this is open.
+    _open: UnixStream,
+}
+
+impl ContextSocket {
+    /// Have the compositor at `socket` listen at `path` as well.
+    ///
+    /// # Errors
+    ///
+    /// When it has no such protocol, or refuses, as it does from within a context.
+    pub fn open(socket: &Path, path: PathBuf, engine: &str, instance: &str) -> io::Result<Self> {
+        let connection =
+            Connection::from_socket(UnixStream::connect(socket)?).map_err(io::Error::other)?;
+        let mut queue = connection.new_event_queue();
+        let mut client = Client::default();
+        connection.display().get_registry(&queue.handle(), ());
+        queue.roundtrip(&mut client).map_err(io::Error::other)?;
+        let Some(contexts) = &client.contexts else {
+            return Err(io::Error::other("no wp_security_context_manager_v1"));
+        };
+        // Of a compositor that had this name before and crashed.
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        let (theirs, open) = UnixStream::pair()?;
+        // From here on the file is removed again.
+        let opened = Self { path, _open: open };
+        let context =
+            contexts.create_listener(listener.as_fd(), theirs.as_fd(), &queue.handle(), ());
+        context.set_sandbox_engine(engine.to_string());
+        context.set_instance_id(instance.to_string());
+        context.commit();
+        queue.roundtrip(&mut client).map_err(io::Error::other)?;
+        Ok(opened)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ContextSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+const ENGINE: &str = "org.icedtea.Compositor";
+
+/// By what this process knows its own context from one that somebody else made:
+/// anyone can claim any name in theirs, but nobody can guess this.
+fn secret() -> io::Result<&'static str> {
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if SECRET.get().is_none() {
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let _ = SECRET.set(format!("{:032x}", u128::from_ne_bytes(bytes)));
+    }
+    SECRET
+        .get()
+        .map(String::as_str)
+        .ok_or_else(|| io::Error::other("no secret"))
+}
+
+/// Open the socket for the lockers of the session daemon, next to the one at
+/// `socket`. See "Who may lock" in
+/// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
+pub(crate) fn open_locker_socket(socket: &Path) -> io::Result<ContextSocket> {
+    let name = socket.file_name().unwrap_or_default().to_string_lossy();
+    let path = socket.with_file_name(format!("icedtea-locker-{name}"));
+    ContextSocket::open(socket, path, ENGINE, secret()?)
+}
+
+/// What the compositor knows of a client that wants to lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// This process, or a locker on the socket that it opened for those.
+    Ours,
+    /// An app in a sandbox.
+    Sandboxed,
+    /// Any other program.
+    Other,
+}
+
+impl Asker {
+    pub(crate) fn of(request: &wlr::SessionLockRequest) -> Self {
+        let context = request.security_context();
+        Self::new(
+            request.pid(),
+            context.map(|context| (context.sandbox_engine(), context.instance_id())),
+        )
+    }
+
+    /// By the process that connected it, and the engine and the instance of its
+    /// security context.
+    fn new(pid: Option<u32>, context: Option<(Option<&str>, Option<&str>)>) -> Self {
+        match context {
+            Some((engine, instance)) => {
+                let secret = secret().ok();
+                if engine == Some(ENGINE) && secret.is_some() && instance == secret {
+                    Self::Ours
+                } else {
+                    Self::Sandboxed
+                }
+            }
+            None if pid == Some(std::process::id()) => Self::Ours,
+            None => Self::Other,
+        }
+    }
+}
+
 /// A directory that is removed again.
 struct PrivateDir(PathBuf);
 
@@ -290,6 +421,12 @@ const ASKED: [&str; 4] = [
     "If that changes nothing, another program started it: only to end that, or to log out, helps then.",
     "To log out, press Ctrl+Alt+Backspace. That closes all apps, and unsaved work is lost.",
 ];
+/// What follows is the name of the display.
+const NOT_EVERYWHERE: &str = "This session cannot be locked on every display. Not working: ";
+const WAY_OUT: [&str; 2] = [
+    "It may still show your apps, and until it works or is gone you cannot unlock.",
+    "Switch that display on, or unplug it. To log out, press Ctrl+Alt+Delete.",
+];
 const NOTICE_COLOR: [u8; 4] = [0xe0, 0xe0, 0xe0, 0xff];
 /// What the user is told over a locked session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +435,9 @@ enum Notice {
     None,
     /// That there is no working lock screen.
     Missing,
+    /// That a display does not show that the session is locked, for which no locker
+    /// can be told that it is, and none unlock.
+    NotEverywhere,
     /// What they can do, because they asked.
     Asked,
 }
@@ -318,6 +458,12 @@ pub(crate) struct LockScreen {
     /// Whether the desktop may still be on a screen, and so the bus is yet to be told
     /// that the session is locked.
     unreported: bool,
+    /// The outputs that were given a frame since the session was locked.
+    painted: HashSet<wlr::OutputId>,
+    /// When it is too long for the desktop to be gone from every screen.
+    unreported_at: Option<Instant>,
+    /// Whether it was too long.
+    late: bool,
     /// How often the session was locked.
     count: u32,
     record: LockRecord,
@@ -373,7 +519,8 @@ impl LockScreen {
         let Some((timer, _)) = &self.timer else {
             return;
         };
-        let due = [self.missing_at, self.asked_until].into_iter().flatten();
+        let due = [self.missing_at, self.unreported_at, self.asked_until];
+        let due = due.into_iter().flatten();
         // Zero would disarm it.
         let delay = due.min().map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
@@ -417,8 +564,8 @@ impl State {
         }
     }
 
-    /// Come up locked: hide the desktop from the first frame on, and expect the
-    /// lock that `boot` asked for.
+    /// Come up locked, and expect the lock that `boot` asked for. Nothing is painted
+    /// before that is there: only then does `wlr` hide the desktop.
     pub fn start_locked(&mut self, boot: BootLock) {
         self.session_locked = true;
         self.lock_screen.boot = Some(boot);
@@ -430,6 +577,9 @@ impl State {
         self.lock_screen.record.set(true);
         self.lock_screen.count = self.lock_screen.count.wrapping_add(1);
         self.lock_screen.unreported = true;
+        self.lock_screen.painted.clear();
+        self.lock_screen.late = false;
+        self.lock_screen.unreported_at = Some(Instant::now() + NOTICE_DELAY);
         self.lock_screen.broken = false;
         let own = std::mem::take(&mut self.lock_screen.own);
         self.lock_screen.asked = !own && self.lock_screen.boot.is_none();
@@ -453,8 +603,10 @@ impl State {
         self.lock_screen.asked = false;
         self.lock_screen.broken = false;
         self.lock_screen.missing_at = None;
-        self.set_notice(Notice::None);
+        self.lock_screen.unreported_at = None;
+        self.lock_screen.late = false;
         self.lock_screen.unreported = false;
+        self.set_notice(Notice::None);
     }
 
     /// Whether the session is locked and no output shows the desktop any more. One
@@ -484,8 +636,45 @@ impl State {
     /// Tell the bus of the lock once it is there to see.
     pub(crate) fn lock_presented(&mut self) {
         if self.session_locked && std::mem::take(&mut self.lock_screen.unreported) {
+            self.lock_screen.unreported_at = None;
+            if std::mem::take(&mut self.lock_screen.late)
+                && self.lock_screen.notice == Notice::NotEverywhere
+            {
+                // One without a lock screen is told of when it is time for that.
+                let is_missing = !self.lock_screen.works() && self.lock_screen.missing_at.is_none();
+                self.set_notice(if is_missing {
+                    Notice::Missing
+                } else {
+                    Notice::None
+                });
+            }
+            self.lock_screen.set_timer();
             self.tell_of_lock();
         }
+    }
+
+    /// An output was given a frame.
+    pub(crate) fn output_painted(&mut self, id: wlr::OutputId) {
+        if self.session_locked {
+            self.lock_screen.painted.insert(id);
+        }
+    }
+
+    /// The displays that got no frame since the session was locked, or all of them
+    /// if each got one, and so it is not known which does not show it.
+    fn displays_not_locked(&self) -> String {
+        let name = |index| self.outputs.get(index).map(|output| output.name.as_str());
+        let painted = &self.lock_screen.painted;
+        let unpainted = self
+            .output_ids
+            .iter()
+            .filter(|(id, _)| !painted.contains(id));
+        let mut names: Vec<_> = unpainted.filter_map(|(_, index)| name(index)).collect();
+        if names.is_empty() {
+            names = self.output_ids.values().filter_map(name).collect();
+        }
+        names.sort_unstable();
+        names.join(", ")
     }
 
     /// Have whoever starts lock screens look at this one.
@@ -503,12 +692,15 @@ impl State {
 
     /// Whether a client may lock the session, and so unlock it.
     ///
-    /// Not one in a sandbox. A session that is locked already is taken over only
-    /// through a connection that this process made, as [`BootLock`], [`take`] and
-    /// `CompositorInterface::locker_connection` do: anyone else would open it.
-    pub(crate) fn may_lock(&self, pid: Option<u32>, is_sandboxed: bool) -> bool {
-        let is_own = pid == Some(std::process::id());
-        !is_sandboxed && (is_own || !self.session_locked)
+    /// Not one in a sandbox. A session that is locked already is taken over only by
+    /// this process, as [`BootLock`] and [`take`] do, or through the socket that
+    /// [`open_locker_socket`] opened: anyone else would open it.
+    pub(crate) fn may_lock(&self, asker: Asker) -> bool {
+        match asker {
+            Asker::Ours => true,
+            Asker::Sandboxed => false,
+            Asker::Other => !self.session_locked,
+        }
     }
 
     /// The lock screen is of no use, and only another locker changes that.
@@ -545,7 +737,7 @@ impl State {
             self.lock_screen.missing_at = None;
             self.lock_screen.set_timer();
             if self.lock_screen.notice == Notice::Missing {
-                self.set_notice(Notice::None);
+                self.set_notice(self.standing_notice());
             }
         }
     }
@@ -573,7 +765,7 @@ impl State {
             if asked {
                 tracing::warn!("the user has the lock screen replaced");
                 self.break_lock_screen();
-                self.set_notice(Notice::Missing);
+                self.set_notice(self.standing_notice());
             } else {
                 self.set_notice(Notice::Asked);
             }
@@ -601,7 +793,9 @@ impl State {
 
     /// What there is to say of the lock screen as it is.
     fn standing_notice(&self) -> Notice {
-        if self.lock_screen.works() {
+        if self.lock_screen.late {
+            Notice::NotEverywhere
+        } else if self.lock_screen.works() {
             Notice::None
         } else {
             Notice::Missing
@@ -618,6 +812,10 @@ impl State {
         if is_due(self.lock_screen.missing_at) {
             self.lock_screen.missing_at = None;
             self.miss_lock_screen();
+        }
+        if is_due(self.lock_screen.unreported_at) {
+            self.lock_screen.unreported_at = None;
+            self.miss_displays();
         }
         self.lock_screen.set_timer();
     }
@@ -638,6 +836,20 @@ impl State {
         }
     }
 
+    /// A display has not shown for a while that the session is locked. Say so: the
+    /// locker is not told either, and one that is not may not unlock.
+    fn miss_displays(&mut self) {
+        if !self.session_locked || !self.lock_screen.unreported {
+            return;
+        }
+        let displays = self.displays_not_locked();
+        tracing::error!(%displays, "the session is locked, but not shown to be on every display");
+        self.lock_screen.late = true;
+        if self.lock_screen.notice != Notice::Asked {
+            self.set_notice(Notice::NotEverywhere);
+        }
+    }
+
     fn set_notice(&mut self, notice: Notice) {
         let asked = notice == Notice::Asked;
         self.lock_screen.asked_until = asked.then(|| Instant::now() + ASKED_FOR);
@@ -652,9 +864,14 @@ impl State {
     /// Put the notice, if there is one, in the middle of every output there is
     /// now. Call this when they changed.
     pub(crate) fn place_lock_notice(&mut self) {
+        let not_everywhere;
         let text: &[&str] = match self.lock_screen.notice {
             Notice::None => return,
             Notice::Missing => &MISSING,
+            Notice::NotEverywhere => {
+                not_everywhere = format!("{NOT_EVERYWHERE}{}.", self.displays_not_locked());
+                &[&not_everywhere, WAY_OUT[0], WAY_OUT[1]]
+            }
             Notice::Asked => &ASKED,
         };
         let areas: Vec<Rectangle> = self.outputs.values().map(|o| o.geometry).collect();
@@ -746,19 +963,31 @@ mod tests {
         let (events, _received) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), events);
         let (own, other) = (Some(std::process::id()), Some(1));
-        for (locked, pid, is_sandboxed, may) in [
-            (false, own, false, true),
-            (false, other, false, true),
-            (false, None, false, true),
-            (false, other, true, false),
-            (true, own, false, true),
-            (true, other, false, false),
-            (true, None, false, false),
-            (true, own, true, false),
+        let ours = Some((Some(ENGINE), Some(secret().expect("a secret"))));
+        let claimed = Some((Some(ENGINE), Some("0")));
+        let nameless = Some((Some(ENGINE), None));
+        let flatpak = Some((Some("org.flatpak"), None));
+        let stolen = Some((Some("org.flatpak"), ours.and_then(|(_, secret)| secret)));
+        for (pid, context, unlocked, locked) in [
+            (own, None, true, true),
+            (other, None, true, false),
+            (None, None, true, false),
+            (other, ours, true, true),
+            (other, claimed, false, false),
+            (other, nameless, false, false),
+            (other, flatpak, false, false),
+            (other, stolen, false, false),
+            (own, flatpak, false, false),
         ] {
-            state.session_locked = locked;
-            let answer = state.may_lock(pid, is_sandboxed);
-            assert_eq!(answer, may, "{locked} {pid:?} {is_sandboxed}");
+            let asker = Asker::new(pid, context);
+            for (is_locked, may) in [(false, unlocked), (true, locked)] {
+                state.session_locked = is_locked;
+                assert_eq!(
+                    state.may_lock(asker),
+                    may,
+                    "{is_locked} {pid:?} {context:?}"
+                );
+            }
         }
     }
 
@@ -773,6 +1002,58 @@ mod tests {
         crate::state::with_headless_outputs(2, lock, |state, _| {
             assert_eq!(state.lock_screen.notice_backs.len(), 2);
         });
+    }
+
+    /// Before it has the lock, `wlr` would paint the desktop.
+    #[test]
+    fn nothing_is_painted_before_the_lock_that_was_asked_for_at_the_start() {
+        crate::state::with_headless_outputs(
+            1,
+            |_| {},
+            |state, runtime| {
+                let (ours, _) = UnixStream::pair().expect("pair");
+                let connection = Connection::from_socket(ours).expect("connection");
+                state.start_locked(BootLock {
+                    queue: connection.new_event_queue(),
+                    connection,
+                    client: Client::default(),
+                });
+                let id = *state.output_ids.keys().next().expect("an output");
+                let output = runtime.output(id).expect("it is there");
+                wlr::OutputHandler::frame(state, &output);
+                assert!(state.lock_screen.painted.is_empty());
+                state.boot_lock_arrived();
+                wlr::OutputHandler::frame(state, &output);
+                assert!(state.lock_screen.painted.contains(&id), "control");
+            },
+        );
+    }
+
+    #[test]
+    fn the_display_that_does_not_show_the_lock_is_named() {
+        crate::state::with_headless_outputs(
+            2,
+            |_| {},
+            |state, _| {
+                state.session_locked = true;
+                state.enter_lock();
+                assert_eq!(state.displays_not_locked(), "HEADLESS-1, HEADLESS-2");
+                let first = state.output_ids.iter().map(|(id, index)| (*index, *id));
+                let (index, first) = first.min_by_key(|(index, _)| *index).expect("one");
+                let first_name = state.outputs[&index].name.clone();
+                state.output_painted(first);
+                let left = state.displays_not_locked();
+                assert!(left != first_name && !left.contains(','), "{left}");
+                // Each has one, and one of them still is not on the screen.
+                for id in state.output_ids.clone().into_keys() {
+                    state.output_painted(id);
+                }
+                assert_eq!(state.displays_not_locked(), "HEADLESS-1, HEADLESS-2");
+                state.enter_lock();
+                state.output_painted(first);
+                assert_eq!(state.displays_not_locked(), left, "each lock anew");
+            },
+        );
     }
 
     /// A lock screen that breaks is told of by the signal that tells of the lock.

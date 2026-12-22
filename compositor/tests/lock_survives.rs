@@ -10,6 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use binary::{Killed, bus, command, exit, wait_for};
+use icedtea_compositor::lock::ContextSocket;
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
     CapturedFrame, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
@@ -101,9 +102,17 @@ impl Session {
 
     /// A locker as the session daemon starts it, which may replace another.
     fn locker(&self) -> SessionLockClient {
-        let fd: zbus::zvariant::OwnedFd = self.call("LockerConnection").expect("a connection");
-        let fd = std::os::fd::OwnedFd::from(fd);
-        SessionLockClient::connected(fd.into())
+        let socket: String = self.call("LockerDisplay").expect("a socket");
+        SessionLockClient::spawn(&socket)
+    }
+
+    /// A locked session is not given to a client that just asks for it.
+    fn refuses_a_stranger(&self, socket: &str) {
+        let before = self.lock_screen();
+        assert!(before.0, "it is locked");
+        let stranger = SessionLockClient::spawn(socket).lock_without_covering();
+        assert!(stranger.is_finished(), "it was let in");
+        assert_eq!(self.lock_screen(), before);
     }
 
     /// Whether it is locked, and what its lock screen is doing.
@@ -189,6 +198,7 @@ fn a_compositor_that_crashed_while_locked_comes_back_locked() {
 
     // A new locker takes over, and can unlock, which is remembered as well.
     let (compositor, socket) = session.start();
+    session.refuses_a_stranger(&socket);
     let locker = locked_by_a_locker(&session);
     assert_eq!(session.lock_screen(), (true, SHOWN));
     unlock(&session, locker);
@@ -413,10 +423,82 @@ fn a_dead_locker_is_not_replaced_by_just_anyone() {
     assert!(first.wait_locked(), "anyone may lock what is not locked");
     drop(first);
     session.wait_for_lock_screen(ABSENT);
-    let mut stranger = SessionLockClient::spawn(&socket).lock_without_covering();
-    assert!(!stranger.wait_locked());
+    session.refuses_a_stranger(&socket);
+    let locker = locked_by_a_locker(&session);
+    session.refuses_a_stranger(&socket);
+    unlock(&session, locker);
+
+    // Somebody tidied up the runtime directory.
+    let path = session.call::<String>("LockerDisplay").expect("a socket");
+    std::fs::remove_file(&path).expect("remove");
+    let locker = locked_by_a_locker(&session);
+    unlock(&session, locker);
+}
+
+/// An app in a sandbox could show a password prompt of its own, or unlock once the
+/// user has gone. Whatever it claims to be, and whether it is locked already.
+#[test]
+fn a_sandboxed_app_never_locks() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start();
+    let common = runtime_dir().join(&socket);
+    let sandbox = |engine: &str, name: &str| {
+        let path = runtime_dir().join(format!("{socket}-{name}"));
+        ContextSocket::open(&common, path, engine, "1").expect("a sandbox")
+    };
+    let sandboxes = [
+        sandbox("org.flatpak", "flatpak"),
+        sandbox("org.icedtea.Compositor", "claims"),
+    ];
+    let is_refused = |sandbox: &ContextSocket| {
+        let path = sandbox.path().to_str().expect("text");
+        let client = SessionLockClient::spawn(path).lock_without_covering();
+        client.is_finished()
+    };
+    for sandbox in &sandboxes {
+        assert!(is_refused(sandbox));
+        assert_eq!(session.lock_screen(), (false, ABSENT));
+
+        // It is not to get out of there by a context of its own.
+        let inner = runtime_dir().join(format!("{socket}-inner"));
+        let nested = ContextSocket::open(sandbox.path(), inner, "org.flatpak", "2");
+        assert!(nested.is_err());
+
+        // Any app is to work in it.
+        let path = sandbox.path().to_str().expect("text");
+        let app = icedtea_harness::TestClient::map_toplevel(path, "sandboxed", "sandboxed");
+        drop(app);
+    }
+
+    let locker = locked_by_a_locker(&session);
+    assert!(sandboxes.iter().all(is_refused));
+    drop(locker);
+    session.wait_for_lock_screen(ABSENT);
+    assert!(sandboxes.iter().all(is_refused));
     assert_eq!(session.lock_screen(), (true, ABSENT));
     let locker = locked_by_a_locker(&session);
+    unlock(&session, locker);
+}
+
+/// Whichever has it.
+#[test]
+fn the_keyboard_moves_on_when_an_output_is_powered_off() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut locker = locked_by_a_locker(&session);
+    for name in ["HEADLESS-1", "HEADLESS-2"] {
+        let mut power = OutputPowerClient::spawn(&socket, name);
+        power.set(false);
+        let before = locker.key_events();
+        keyboard.key_press(KEY_A);
+        wait_for("the key", || (locker.key_events() > before).then_some(()));
+        power.set(true);
+    }
     unlock(&session, locker);
 }
 
@@ -484,23 +566,6 @@ fn only_safe_key_bindings_work_while_locked() {
         .expect("ps");
     let children = String::from_utf8_lossy(&children.stdout).into_owned();
     assert!(!children.contains("defunct"), "{children}");
-}
-
-/// What the session daemon gets for its locker is a connection that this
-/// compositor made: the other end sees its process.
-#[test]
-fn the_connection_for_the_locker_is_the_compositors_own() {
-    let Some(session) = Session::new() else {
-        return;
-    };
-    let (_compositor, _) = session.start();
-    let fd: zbus::zvariant::OwnedFd = session.call("LockerConnection").expect("a connection");
-    let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(fd));
-    let mut locker = SessionLockClient::connected(stream);
-    locker.lock();
-    assert!(locker.wait_locked());
-    assert_eq!(session.lock_screen(), (true, SHOWN));
-    unlock(&session, locker);
 }
 
 /// Without a record, a crash would unlock.
@@ -1192,6 +1257,7 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
     assert_eq!(session.call("IsLocked"), Some(true));
     assert_eq!(session.lock_screen(), (true, ABSENT));
     assert!(is_black(&socket));
+    session.refuses_a_stranger(&socket);
     prepare(&system, None, false);
     wait_for("the hold, again", || {
         (is_held() == Some(true)).then_some(())

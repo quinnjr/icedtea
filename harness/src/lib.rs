@@ -5461,11 +5461,7 @@ impl SessionLockClient {
     /// Connect and bind. Panics if the compositor did not advertise
     /// `ext_session_lock_manager_v1` or a `wl_output`.
     pub fn spawn(socket: &str) -> SessionLockClient {
-        Self::connected(UnixStream::connect(runtime_dir().join(socket)).expect("connect"))
-    }
-
-    /// [`Self::spawn`], over a connection that someone else made.
-    pub fn connected(stream: UnixStream) -> SessionLockClient {
+        let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
         let (conn, queue, qh, state) = bind(stream);
         assert!(
             state.session_lock_manager.is_some(),

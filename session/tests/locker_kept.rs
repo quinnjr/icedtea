@@ -26,8 +26,8 @@ struct FakeWm {
     delay: Mutex<Duration>,
     /// How often it was locked, if it tells.
     count: Mutex<Option<u32>>,
-    /// What a locker's connection is to be.
-    connection: Mutex<Option<std::os::unix::net::UnixStream>>,
+    /// The socket for lockers.
+    locker_display: Mutex<Option<String>>,
 }
 
 impl FakeWm {
@@ -60,8 +60,8 @@ impl WmClient for FakeWm {
         reachable.then(|| self.display.lock().unwrap().clone())
     }
 
-    fn locker_connection(&self) -> Option<std::os::fd::OwnedFd> {
-        self.connection.lock().unwrap().take().map(Into::into)
+    fn locker_display(&self) -> Option<String> {
+        self.locker_display.lock().unwrap().clone()
     }
 
     fn lock_count(&self) -> Option<u32> {
@@ -97,7 +97,7 @@ impl Session {
             display: Mutex::new("wayland-1".to_string()),
             delay: Mutex::default(),
             count: Mutex::default(),
-            connection: Mutex::default(),
+            locker_display: Mutex::default(),
         });
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         let mut power = icedtea_registry_schema::default_config().power;
@@ -463,43 +463,17 @@ fn the_user_is_told_when_nothing_locks() {
     }
 }
 
-/// A connection is for one client, so only a command that is one gets it as such.
+/// Whatever the command is, each client that it starts finds the way in that the
+/// compositor keeps for lockers. Without one there is the common socket.
 #[test]
-fn a_locker_gets_the_connection_that_the_compositor_made_for_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    for (first, as_wayland) in [("", true), ("true && ", false)] {
-        let out = dir.path().join("out");
-        let _ = std::fs::remove_file(&out);
-        let script = dir.path().join("script");
-        let command = format!("{first}bash {}", script.display());
-        std::fs::write(
-            script,
-            format!(
-                "fd=$ICEDTEA_LOCKER_SOCKET; echo \"$fd ${{WAYLAND_SOCKET-none}}\" > {0}.new; \
-                 eval \"echo hello >&$fd\"; mv {0}.new {0}; sleep 60",
-                out.display()
-            ),
-        )
-        .expect("write");
-        let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().expect("pair");
-        let session = Session::with_command(
-            LockScreen::Unlocked,
-            Some(command),
-            tempfile::tempdir().expect("tempdir"),
-        );
-        *session.wm.connection.lock().unwrap() = Some(theirs);
+fn a_locker_gets_the_socket_that_the_compositor_has_for_it() {
+    for own in [Some("/run/lockers"), None] {
+        let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+        *session.wm.locker_display.lock().unwrap() = own.map(str::to_string);
         session.flow.on_lock();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !out.exists() {
-            assert!(Instant::now() < deadline, "no locker");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let line = std::fs::read_to_string(&out).expect("read");
-        let (fd, wayland) = line.trim().split_once(' ').expect("two");
-        assert_eq!(wayland, if as_wayland { fd } else { "none" });
-        let mut said = [0; 6];
-        std::io::Read::read_exact(&mut ours, &mut said).expect("the connection");
-        assert_eq!(&said, b"hello\n");
+        let common = session.wm.display.lock().unwrap().clone();
+        let expected = own.map_or(common, str::to_string);
+        assert_eq!(session.wait_for_lockers(1)[0].0, expected);
     }
 }
 
