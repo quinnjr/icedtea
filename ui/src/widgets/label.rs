@@ -219,6 +219,24 @@ impl LabelC {
         self.lines
     }
 
+    /// How far from the left of a content box `width` wide the paragraph is
+    /// drawn.
+    fn indent(&self, width: f32) -> f32 {
+        let (text_w, _) = self.layout.size();
+        (width - text_w).max(0.0) * self.xalign.clamp(0.0, 1.0)
+    }
+
+    /// The link drawn at `local`, in a content box `width` wide.
+    fn link_at(&self, local: (f32, f32), width: f32) -> Option<usize> {
+        let (x, y) = (local.0 - self.indent(width), local.1);
+        self.links.iter().position(|(range, _)| {
+            let rects = self.layout.selection_rects(range.clone());
+            rects
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        })
+    }
+
     /// The paragraph, laid out in at most `width`.
     fn lay_out(&self, fonts: &mut FontDatabase, width: Option<f32>) -> TextLayout {
         let fit = Fit {
@@ -411,23 +429,22 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
             ev,
             alloc.map(|r| Rect::new(0.0, 0.0, r.width, r.height)),
         );
-        if let Event::PointerMotion { local } = ev {
-            let byte = self.layout.byte_at(*local);
-            self.hovered_link = self
-                .links
-                .iter()
-                .position(|(range, _)| range.contains(&byte));
+        let under = match (ev, alloc) {
+            (Event::PointerMotion { local } | Event::PointerUp { local, .. }, Some(content)) => {
+                self.link_at(*local, content.width)
+            }
+            _ => None,
+        };
+        if matches!(ev, Event::PointerMotion { .. } | Event::PointerLeave) {
+            self.hovered_link = under;
             for (index, link) in self.link_nodes.iter().enumerate() {
                 link.set_state(PseudoStates::HOVER, self.hovered_link == Some(index));
             }
         }
-        if clicked && let Event::PointerUp { local, .. } = ev {
-            let byte = self.layout.byte_at(*local);
-            if let Some((_, uri)) = self.links.iter().find(|(range, _)| range.contains(&byte)) {
-                cx.handled = true;
-                if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, uri) {
-                    return vec![msg];
-                }
+        if clicked && let Some((_, uri)) = under.and_then(|link| self.links.get(link)) {
+            cx.handled = true;
+            if let Some(msg) = cx.handlers.fire_text(EventKind::ActivateLink, uri) {
+                return vec![msg];
             }
         }
         Vec::new()
@@ -468,9 +485,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         _cx: &mut PaintCx<'_>,
     ) -> bool {
         let content = alloc.content_box;
-        let (text_w, _) = self.layout.size();
-        let slack = (content.width - text_w).max(0.0);
-        let x = content.x + slack * self.xalign.clamp(0.0, 1.0);
+        let x = content.x + self.indent(content.width);
         self.layout.draw(canvas, (x, content.y), style.color());
         true
     }

@@ -284,6 +284,74 @@ fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
 }
 
 #[test]
+fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
+    // mutation: hit-test by `byte_at`, whose nearest caret for the right half
+    // of the last letter is the one after the link; or leave the indent that
+    // `xalign` gives the text out of `link_at`.
+    use icedtea_ui::view::builders::label;
+    use icedtea_ui::widgets::label::LabelExt;
+    use std::cell::RefCell;
+
+    type Model = (f32, Rc<RefCell<u32>>);
+    let click = |x: u32| {
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        let enter = InputEvent::pointer_enter(f64::from(x) + 0.5, 20.0, 1);
+        [ScriptStep::Event(enter), button(true), button(false)]
+    };
+    for xalign in [0.0, 0.5, 1.0] {
+        let opened = Rc::new(RefCell::new(0));
+        let run = |script| {
+            run(
+                (xalign, Rc::clone(&opened)),
+                |model: &mut Model, ()| {
+                    *model.1.borrow_mut() += 1;
+                    Cmd::None
+                },
+                |model: &Model| {
+                    label("go <a href='x'><span foreground='#ff0000'>WWW</span></a> now")
+                        .markup(true)
+                        .xalign(model.0)
+                        .hexpand(true)
+                        .halign(icedtea_ui::layout::Align::Fill)
+                        .on_activate_link(|_| ())
+                },
+                (240, 40),
+                script,
+            )
+        };
+        let frame = run(vec![ScriptStep::Capture]);
+        let red = |x: &u32| {
+            (0..40).any(|y| {
+                let (r, g, ..) = frame.pixel(0, *x, y).expect("inside");
+                r > 200 && g < 150
+            })
+        };
+        let inked: Vec<u32> = (0..240).filter(red).collect();
+        let (first, last) = (inked[0], inked[inked.len() - 1]);
+        assert!(last - first > 20, "three wide letters");
+        let hit: Vec<u32> = (0..240)
+            .filter(|&x| {
+                let before = *opened.borrow();
+                run(click(x).into());
+                *opened.borrow() > before
+            })
+            .collect();
+        let ends = (hit[0], hit[hit.len() - 1]);
+        assert!(
+            ends.0.abs_diff(first) <= 2 && ends.1.abs_diff(last) <= 2,
+            "at {xalign}: drawn {first}..{last}, clicked {ends:?}"
+        );
+    }
+}
+
+#[test]
 fn a_spinner_carries_checked_while_spinning_and_advances_its_phase() {
     // mutation: drop the `phase` advance in `SpinnerC::tick` (or its
     // `next_deadline`, so no tick ever runs) and the two captured rows are
