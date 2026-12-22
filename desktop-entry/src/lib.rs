@@ -235,16 +235,48 @@ fn read_entry(id: &str, path: &Path, locale: Option<&Locale>) -> Option<DesktopE
 /// write gives nobody anything new. A link to anyone else's would hand them
 /// this session, so that is not followed.
 fn link_is_safe(link: &Metadata, target: &Metadata) -> bool {
-    let owners = |of: &Metadata| (of.uid(), of.gid());
-    !link.is_symlink() || only_theirs(owners(link), owners(target), target.mode())
+    let owners = (target.uid(), target.gid());
+    !link.is_symlink()
+        || only_theirs(link.uid(), owners, target.mode(), |group| {
+            let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+            is_private_group(&read("/etc/passwd"), &read("/etc/group"), link.uid(), group)
+        })
 }
 
-/// Whether none but the user and group of `theirs`, and root, can write a file
-/// of the user and group `file` with this `mode`.
-fn only_theirs(theirs: (u32, u32), file: (u32, u32), mode: u32) -> bool {
-    let owned = [0, theirs.0].contains(&file.0);
-    let own_group = [0, theirs.1].contains(&file.1);
-    owned && mode & 0o002 == 0 && (own_group || mode & 0o020 == 0)
+/// Whether none but `user` and root can write a file of the user and group
+/// `file` with this `mode`. `private` says whether a group is only that user.
+fn only_theirs(user: u32, file: (u32, u32), mode: u32, private: impl FnOnce(u32) -> bool) -> bool {
+    let owned = [0, user].contains(&file.0);
+    owned && mode & 0o002 == 0 && (mode & 0o020 == 0 || file.1 == 0 || private(file.1))
+}
+
+/// Whether nobody but `user` is in `group`, their primary one, by what the
+/// files `passwd` and `groups` say: many systems give everyone a group of
+/// their own, and let it write what they make.
+///
+/// Accounts can come from elsewhere (LDAP, say). A group that is not in the
+/// file is not taken for private: who else is in it cannot be told.
+fn is_private_group(passwd: &str, groups: &str, user: u32, group: u32) -> bool {
+    let is = |field: Option<&&str>, id: u32| field.is_some_and(|field| field.parse() == Ok(id));
+    let rows = |file| str::lines(file).map(|line| line.split(':').collect::<Vec<&str>>());
+    let mut name = None;
+    for row in rows(passwd).filter(|row| is(row.get(3), group)) {
+        if !is(row.get(2), user) {
+            return false;
+        }
+        name = row.first().copied();
+    }
+    let mut listed = rows(groups).filter(|row| is(row.get(2), group)).peekable();
+    let Some(name) = name.filter(|_| listed.peek().is_some()) else {
+        return false;
+    };
+    listed.all(|row| {
+        let members = row.get(3).copied().unwrap_or_default();
+        members
+            .split(',')
+            .map(str::trim)
+            .all(|member| member.is_empty() || member == name)
+    })
 }
 
 /// An application, as its `.desktop` file has it.
@@ -646,6 +678,7 @@ mod tests {
     #[test]
     fn a_link_is_followed_to_what_only_its_maker_or_root_can_write() {
         let me = (1000, 1000);
+        let private = |group| group == 1000;
         for (file, mode, follow) in [
             (me, 0o100_644, true),
             (me, 0o100_664, true),
@@ -657,10 +690,34 @@ mod tests {
             ((1000, 100), 0o100_664, false),
             ((1001, 1000), 0o100_644, false),
         ] {
-            assert_eq!(only_theirs(me, file, mode), follow, "{file:?} {mode:o}");
+            let followed = only_theirs(1000, file, mode, private);
+            assert_eq!(followed, follow, "{file:?} {mode:o}");
         }
         // Root's link gives root's trust to nobody.
-        assert!(!only_theirs((0, 0), me, 0o100_644));
+        assert!(!only_theirs(0, me, 0o100_644, private));
+    }
+
+    // Mutation check: drop any of the conditions.
+    #[test]
+    fn a_group_is_private_when_nobody_else_is_in_it() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n\
+                      bob:x:1001:1001::/home/bob:/bin/sh\ncat:x:1002:100::/home/cat:/bin/sh\n\
+                      dan:x:1003:100::/home/dan:/bin/sh\n+\n";
+        let groups = "root:x:0:\nann:x:1000:\nbob:x:1001:bob,ann\nusers:x:100:\n\
+                      wheel:x:10:ann\n+\n";
+        let private = |user, group| is_private_group(passwd, groups, user, group);
+        assert!(private(1000, 1000));
+        assert!(!private(1001, 1001), "another is a member");
+        assert!(!private(1002, 100), "another has it as their own");
+        assert!(!private(1000, 1001), "it is another's");
+        assert!(!private(1000, 10), "it is not their primary one");
+        assert!(!private(1000, 4242), "unknown");
+        let own = groups.replace("ann:x:1000:", "ann:x:1000:ann");
+        assert!(is_private_group(passwd, &own, 1000, 1000));
+        let twice = format!("{groups}also:x:1000:bob\n");
+        assert!(!is_private_group(passwd, &twice, 1000, 1000));
+        assert!(!is_private_group(passwd, "", 1000, 1000));
+        assert!(!is_private_group("", groups, 1000, 1000));
     }
 
     // Mutation check: drop the check for a slash in `find`.
