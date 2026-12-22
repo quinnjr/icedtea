@@ -126,65 +126,114 @@ For an `Icon=` value:
 - "Can be drawn" means it was: the file is decoded once and the answer kept. An
   icon with one broken size is drawn from another.
 
-Resolving therefore reads and decodes files, and is done on a worker thread:
-one in the compositor (section 5) and one in the shell, which the panel and the
-Start menu share. Both show the last answer there was, or the generic icon,
-until the new one arrives as a message. The panel has one question out at a
-time.
+Resolving therefore reads directories and waits for drawings, and is done on a
+worker thread: one in the compositor (section 5) and one in the shell, which the
+panel and the Start menu share. Each keeps the last question of everyone who
+asked, answers it again whenever the answer changes, and never has to be asked
+twice. Whoever asked shows the last answer there was, or the generic icon, until
+the first one arrives.
 
-#### The helper process
+#### Who draws
 
 An app's icon is a file from anywhere: an SVG that nests or refers to itself
 until the stack or the memory is gone, a PNG of a few bytes that is gigabytes
-decoded. No check made beforehand is complete, so no such file is read in the
-compositor, the shell or the settings program. `icedtea_icons::helper` has it
-drawn in another process.
+decoded, a path on a mount that never answers. No check made beforehand is
+complete, so no program of the desktop opens an icon file. `icedtea_icons` has
+it drawn in another process, whichever file it is: the system's own themes too,
+since a third-party theme in `/usr/share/icons` is as much of an unknown as an
+app's icon, and one way for all is less to get wrong than two.
 
-- **Which files.** All but those of a theme's directory in `/usr/share/icons`,
-  which the system's administrator installed as an icon theme. `hicolor` is not
-  one of these, as every package puts its app's icon there. Where a link goes
-  counts, not where it is. An `Icon=` path, a file in the user's home, Flatpak's
-  exports and `/usr/share/pixmaps` all go to the helper.
+- **Paint never waits.** A thread that paints starts no helper, waits for none,
+  and touches no file for an icon. It draws what is ready. If that is not there
+  at the size it needs, it draws the size there is, scaled; if there is none,
+  nothing, or the word or glyph the caller has for that; and it is painted again
+  when better pixels arrive. To ask is to look into a table in memory and, for
+  what is not in it, to leave a note.
+- **One table for each process** (`icons/src/drawn.rs`), by icon (a name or a
+  path) and size. Threads of its own, up to eight and none while there is
+  nothing to do, take the notes and have helpers draw them.
+- **A symbolic icon is drawn once for each size**, as a mask: how much of each of
+  the palette's four colours a pixel has, and what it has of its own. Colouring
+  it is arithmetic on the spot, so a new colour, or a transition from one to
+  the next, costs no helper.
+- **A change of scale** makes sizes be asked for that are not in the table. The
+  ones there stand in, scaled, until they are drawn.
+- **An answer is final or provisional.** Final is a picture, and "there is
+  none": a helper that ran to its end said so. A helper that was late, was ended
+  by a limit or by anything else (the kernel's OOM killer), said less than it was
+  asked, or could not be started said nothing about the icon. That is provisional, and tried again: at
+  most four times in all, with 1, 5 and 25 seconds in between and more time at
+  each (0.5, 2, 4 and 8 seconds). Nobody has to ask for that, and all who asked
+  hear of what comes of it. After the fourth time it is final, so one that runs
+  into its limits whenever it is drawn costs at most that.
+- **Final is not for ever.** `AppIcons::refresh` (below) has every icon looked at
+  again that may be another by now. One that was given up gets one more try
+  then, if the last is a minute ago.
+- **Each size counts for itself.** What a helper drew before it was ended is
+  kept, and only the rest is tried again.
+- **One dead mount blocks no other icon.** A first try waits for half a second,
+  goes before every second one, and at most half of the threads are busy with
+  icons that failed before.
+
+The helper (`icons/src/helper.rs`):
+
 - **Which program.** The running one, started again with `--decode-icon`.
   `icons::helper::enter()` is the first line of `main`: in the helper it draws
   and exits, before anything opens a display, a seat, a GPU or D-Bus. The
   helper has no descriptors but its three, an empty environment but for where
-  icons are, no way to gain privileges, and it goes when its parent does. A
-  program that does not call `enter` draws in its own process, as tests do.
-- **One file for each process.** It is given one path, one palette and the
-  sizes that are wanted, so nothing of one app's file can be in another's
-  result. Starting one takes about 2 ms, and up to eight run at a time.
+  icons are, no way to gain privileges, and it goes when its parent does.
+- **A program that does not call `enter`** has no icons from
+  `IconTheme::from_env()`, and says so in its log. It does not draw them itself.
+  A theme made from given directories (`IconTheme::with_name_and_roots` and
+  the like) draws on the spot: that is what the helper itself does, and tests.
+- **One icon for each process.** It is given one name or path and the sizes that
+  are wanted, so nothing of one app's file can be in another's result. It finds
+  the file as well: a lookup touches as many places as a read. Starting one takes
+  about 2 ms.
+- **What it answers**, for each size: a picture and the version of the file it is
+  from (its path and time), that there is none, or, if it was told the version
+  that is in the table, that this is still the one. The last costs no drawing.
 - **Limits**, set before it is told what to read: one second of CPU for each
   size, 512 MiB of address space, 16 descriptors, no file may be written and no
-  core dumped. What it writes has to be exactly the pixels asked for.
+  core dumped. It cannot say more than the pixels asked for.
 - **Time.** One that is not done by its deadline is killed and waited for. If
-  even that does not end it (a file on a dead network mount), it is left, and at
-  eight of those no more are started until one has ended.
-- **What is kept.** The pixels, by path, time of change, size and, if the icon
-  is symbolic, palette. A file that failed is not tried again until it changes.
-  One that was late is, after ten seconds, then twice that and so on up to an
-  hour.
+  even that does not end it (a disk that is gone), it is left alone, its icon
+  is given up, and at 64 of those no more are started until one has ended.
+
+What is kept: up to 32 MiB of pixels. Beyond that the pictures go that nobody
+has used for ten seconds; that they can be drawn stays known, so making room is
+no reason to ask for them again. Only painting them is.
 
 The service units have neither a sandbox nor a seccomp filter or limits of
 their own that a second process would run into. The helpers are in the unit's
 cgroup and count towards what it uses.
 
-Icons are drawn in every size they are shown in while they are found, off the
-main thread, so painting finds them ready. With 77 SVG apps on a release build
-the Start menu had all icons after 1.8 s before and has the first answer after
-0.4 s and all after 1.5 s now; painting them took 630 ms at each opening and
-takes 0.5 ms. An app whose icon takes longer than 300 ms is answered for after
-the others. An icon that nobody prepared is drawn when it is painted, and that
-waits for 250 ms at most, once.
+**What it costs** (release build, 120 apps with real SVG icons in the user's
+theme; `shell/tests/icon_cost.rs`):
 
-`AppIcons::refresh` notices apps and icons installed, updated or removed, from
-the times of their files and directories. Each user asks for it when it has a
-reason to, never on a timer: the panel and the title bars when a window opens,
-the panel also when a pin is added, the Start menu when it opens. A change also
-makes every `IconTheme` of the process, the toolkit's own included, read the
-themes again. An `IconTheme` remembers that a name has no icon for one second
-only, and never records the `image-missing` fallback under another name, so an
-app that is painted in the middle of its update gets its icon afterwards.
+| | plain theme | and 120 directories of 300 icons |
+|---|---|---|
+| Start menu, first time: first answer | 0.30 s | 0.30 s |
+| all icons | 0.51 s | 0.52 s |
+| Start menu, again | 0.2 to 0.4 ms | 0.3 to 0.6 ms |
+| painting all of them | 0.3 ms or less | 0.3 ms or less |
+
+One of those icons takes 0.43 s by itself, the usual one 2 ms. A window with 20
+symbolic icons of the large theme, like Settings, has them all 7 ms after its
+first frame; no frame takes longer for them than 1.3 ms, and another colour for
+all costs 0.03 ms.
+
+`AppIcons::refresh` notices apps and icons installed, updated or removed. For
+desktop entries and the directories of themes it compares times; the worker does
+that itself, as these are the session's own directories, without which there is
+no menu either. An icon file is only ever looked at by a helper: if a theme's
+directory changed, every icon is, when it is next used; otherwise the ones an
+`Icon=` names by path. A theme's file that is written over in place, and not
+replaced as every package manager does, is therefore noticed with the next
+change to its directory, as in GTK. Each user asks for it when it has a reason
+to, never on a timer: the panel and the title bars when a window opens, the panel
+also when a pin is added, the Start menu when it opens. A program without
+`AppIcons` (Settings) has the theme as it was when it first showed an icon.
 
 ### 3. Start menu (Option A)
 
@@ -233,13 +282,14 @@ Layout and behaviour follow the Win10 spec; the look changes:
 - **Start button:** the icedtea logo (`icedtea-start`, a symbolic SVG shipped
   in `shell/data/icons/hicolor/scalable/apps/` and installed into hicolor)
   in place of the word `start`; the accessible name stays "Start". Where the
-  logo is not installed the button says "Start", from the first answer of the
-  icon worker on, which is asked for as soon as the panel starts.
+  logo is not installed, or is late, the button says "Start", from the first
+  answer of the icon worker on, which is asked for as soon as the panel starts.
 - **Window buttons:** a 16 px app icon (section 2) before the title.
   Collapsed buttons (when the taskbar is crowded) show the icon alone, with
   the title as tooltip and accessible name; so does a title that is cut. Room
   is counted in text cells, of which a CJK character takes two.
-- **Clipboard:** `edit-paste-symbolic` in place of `clip`.
+- **Clipboard:** `edit-paste-symbolic` in place of `clip`, which it says where
+  the theme has no such icon.
 - **Tooltips** are drawn by `icedtea-ui`: any widget's `.tooltip()` shows
   after the pointer has been on it for 500 ms, in a popup that takes neither
   input nor a grab, below the widget or above it at the edge of the output.
@@ -260,8 +310,9 @@ Layout and behaviour follow the Win10 spec; the look changes:
   that is enough, or else in the text's of a focused window, or else black or
   white.
 - Icons are found and drawn on a worker thread: the compositor's own never
-  reads an icon or a directory. Until the answer is in, a title bar shows the
-  generic icon, or the last colour's pixels, and font glyphs for buttons.
+  reads an icon or a directory. The worker answers with pictures, and the title
+  bar colours a symbolic one itself. Until the answer is in it shows the last
+  picture there was, or else the generic icon, and font glyphs for buttons.
   Each window has at most one question out, so a client that keeps changing
   its app id cannot queue up work.
 - An answer redraws the title bars that show something else, and only those.
@@ -286,7 +337,7 @@ order reversed. The B3 review loop is not interrupted for it.
 ## Testing
 
 - `icedtea-icons`: the existing icon tests move with the code. New tests
-  cover the cache key (a recolour is a different entry) and the
+  cover the mask (a colour is not drawn again) and the
   `StartupWMClass` match.
 - `AppIcons`: the table above; a desktop id match, a WM class match, an `app_id` that is
   itself an icon name, and the generic fallback (fixture XDG dirs).
@@ -294,6 +345,9 @@ order reversed. The B3 review loop is not interrupted for it.
   helpers that hang, crash, take too much memory or write something else, in
   the shell and in a running compositor, which has to go on drawing frames. A
   bad file costs its own icon, and nothing is left behind.
+- Helpers that are slow, hang, are killed or cannot be started at first, while
+  the panel, the Start menu and the title bars paint: no frame waits, and the
+  right icon is there afterwards without anyone asking again.
 - Launcher: view tests assert the rail has four icon buttons with accessible
   names, the power flyout lists five actions and dispatches each, tiles carry
   icons, and the shadow inset is excluded from the input region. The gallery

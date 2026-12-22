@@ -6,13 +6,16 @@
 
 #[path = "../../icons/tests/support/hostile.rs"]
 mod hostile;
+#[path = "../../icons/tests/support/late.rs"]
+mod late;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{Compositor, ScreencopyClient, TestClient};
-use icedtea_icons::helper::{Helper, install};
+use icedtea_icons::helper::{self, Helper, install};
+use late::{Fault, Late};
 
 /// The longest a frame may take on a loaded machine. A compositor that waited
 /// for a helper would take the second or more that helpers here have.
@@ -126,8 +129,7 @@ fn hostile_icons_do_not_stop_the_compositor() {
 fn misbehaving_helpers_do_not_stop_the_compositor() {
     let dir = tempfile::tempdir().expect("tempdir");
     let script = dir.path().join("helper");
-    // Its two sizes: what a title bar shows, and what an icon is tried out at.
-    let bytes = (16 * 16 + 48 * 48) * 4;
+    let bytes = 16 * 16 * 4;
     std::fs::write(
         &script,
         format!(
@@ -138,7 +140,8 @@ fn misbehaving_helpers_do_not_stop_the_compositor() {
              *eats.png) exec tail /dev/zero;;\n\
              *garbage.png) exec cat /dev/urandom;;\n\
              *short.png) echo no;;\n\
-             *) head -c {bytes} /dev/zero | tr '\\0' '\\377';;\nesac\n"
+             *good.png) printf '\\3\\1\\0\\0\\0\\0\\0\\0\\0'\n\
+             head -c {bytes} /dev/zero | tr '\\0' '\\377';;\nesac\n"
         ),
     )
     .expect("written");
@@ -154,4 +157,51 @@ fn misbehaving_helpers_do_not_stop_the_compositor() {
     install_apps(dir.path(), &icons);
     install(Helper::new(script));
     frames_go_on_until_the_last_has_its_icon(icons.len(), [255; 3]);
+}
+
+/// A title bar whose app's icon is late has a stand-in, and the icon as soon as
+/// there is one, though nothing else happens.
+fn a_late_icon_comes_by_itself(fault: Fault) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let late = Late::install(dir.path(), fault, "late-app", &[]);
+    let compositor = Compositor::spawn();
+    let mut screen = ScreencopyClient::spawn(&compositor.socket);
+    let _window = TestClient::map_decorated_toplevel(&compositor.socket, "late-app", "");
+    let mut shown = || {
+        let began = Instant::now();
+        let frame = screen.capture();
+        let took = began.elapsed();
+        assert!(took < FRAME, "a frame took {took:?}");
+        let at = compositor.snapshot().windows[0].geometry;
+        frame.rgb((at.x + 16) as usize, (at.y + 14) as usize)
+    };
+    // Well into the second try.
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        assert_ne!(shown(), late::COLOUR, "no helper has drawn anything");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    late.is_well();
+    let end = Instant::now() + Duration::from_secs(40);
+    while shown() != late::COLOUR {
+        assert!(Instant::now() < end, "the icon never came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Mutation check: have the worker forget what it was asked, or not hear when
+/// an icon comes.
+#[test]
+fn a_title_bar_has_its_icon_after_slow_helpers() {
+    a_late_icon_comes_by_itself(Fault::Slow);
+}
+
+#[test]
+fn a_title_bar_has_its_icon_after_killed_helpers() {
+    a_late_icon_comes_by_itself(Fault::Killed);
+}
+
+#[test]
+fn a_title_bar_has_its_icon_after_helpers_that_did_not_start() {
+    a_late_icon_comes_by_itself(Fault::Refused);
 }

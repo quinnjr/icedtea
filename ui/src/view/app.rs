@@ -10,7 +10,7 @@ use crate::css::cascade::CompiledSheet;
 use crate::css::computed::ResolveEnv;
 use crate::css::node::Node;
 use crate::dnd::{DragOutcome, DragPayload, DragSession, DragTransition, SeatDragRequest};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::{Container, LayoutError, LayoutTree, Measure};
 use crate::paint::{ImageCache, PaintCx};
 use crate::text::FontDatabase;
@@ -1196,7 +1196,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .take()
             .unwrap_or_else(|| CompiledSheet::compile(crate::BUNDLED_ADWAITA_LIGHT));
         let mut fonts = self.fonts.take().unwrap_or_default();
-        let mut icons = self.icons.take().unwrap_or_else(IconTheme::from_env);
+        // No frame comes after the last one: icons are drawn on the spot.
+        let mut icons = self
+            .icons
+            .take()
+            .unwrap_or_else(|| IconTheme::from_icon_env(&IconEnv::from_env()));
         let mut clipboard = Clipboard::offscreen();
         let dyn_clock: Rc<dyn Clock> = clock.clone();
 
@@ -2956,10 +2960,11 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             .unwrap_or_else(|| std::mem::take(window.fonts()));
         // The window already selected a theme from the environment; take it
         // rather than building a second one, so the two never disagree.
-        let mut icons = self
-            .icons
-            .take()
-            .unwrap_or_else(|| window.take_icon_theme());
+        // It wakes the window when an icon comes.
+        if let Some(icons) = self.icons.take() {
+            window.set_icon_theme(icons);
+        }
+        let mut icons = window.take_icon_theme();
         let clock: Rc<dyn Clock> = Rc::clone(window.clock());
 
         let mut rt = Runtime {

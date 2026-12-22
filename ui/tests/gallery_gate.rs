@@ -7,6 +7,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use icedtea_harness::{Compositor, ScreencopyClient};
 use icedtea_ui::gallery::{
     GalleryModel, Sample, SampleShape, kind_name, own_kinds, sample, sample_shape,
@@ -160,6 +162,9 @@ fn visible_in_slice(
 /// light-theme test fails with "scrollbar painted nothing in the light theme".
 const KNOWN_BLANK_AT_REST: &[&str] = &[];
 
+/// How long a page may take from its first frame to its last layout.
+const SETTLE: Duration = Duration::from_secs(20);
+
 /// Every own-kind entry paints something, in `theme`.
 ///
 /// "Paints something" is the honest assertion: a widget whose entry rectangle
@@ -219,7 +224,15 @@ fn every_widget_renders_at_rest(theme: &str) {
                 seen.push(widget);
                 continue;
             }
-            if !paints_something(&frame, rect, page_background) {
+            // The first frame may be of a page that is still settling: a grid
+            // knows its cells' size only once it has drawn them.
+            let end = Instant::now() + SETTLE;
+            let mut painted = paints_something(&frame, rect, page_background);
+            while !painted && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+                painted = paints_something(&screencopy.capture(), rect, page_background);
+            }
+            if !painted {
                 diagnostics.push(format!(
                     "{widget} painted nothing in the {theme} theme; its entry is {rect:?}"
                 ));

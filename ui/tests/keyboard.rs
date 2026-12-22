@@ -11,7 +11,7 @@ use icedtea_ui::anim::ManualClock;
 use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::css::value::{IconRef, Rgba};
 use icedtea_ui::gallery::{GalleryModel, GalleryMsg, Sample, Theme, own_kinds, sample};
-use icedtea_ui::icons::IconTheme;
+use icedtea_ui::icons::{IconEnv, IconTheme};
 use icedtea_ui::layout::Align;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, ScriptStep};
@@ -145,7 +145,7 @@ fn play<Msg: Clone + Debug + 'static>(
     )
     .with_sheet(compiled(sheet))
     .with_fonts(FontDatabase::new())
-    .with_icons(IconTheme::from_env())
+    .with_icons(IconTheme::from_icon_env(&IconEnv::from_env()))
     .run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
     .expect("offscreen run");
     let told = log.borrow().clone();
@@ -902,7 +902,7 @@ fn inked(frames: &Frames, at: usize, color: (u8, u8, u8)) -> (usize, [u32; 4]) {
 const RED: (u8, u8, u8) = (255, 0, 0);
 
 /// Mutation check: have `clear_group` do nothing, or take no notice of the
-/// group's name, or not `sync` before a press.
+/// group's name, or not `sync` before a press; or leave out `tick`.
 #[test]
 fn one_toggle_button_of_a_group_is_on() {
     let sheet = "button { min-width: 20px; min-height: 20px; background-image: none; }
@@ -927,7 +927,15 @@ fn one_toggle_button_of_a_group_is_on() {
     // Back at the first, which is off and can be turned on again; once.
     assert_eq!(on(9), 3);
     assert_eq!(inked(&frames, 9, RED).1[1], inked(&frames, 0, RED).1[1]);
-    let expected = [('b', true), ('c', true), ('d', true), ('a', true)];
+    // Whoever is turned off says so too, after the one that did it.
+    let expected = [
+        ('b', true),
+        ('a', false),
+        ('c', true),
+        ('d', true),
+        ('a', true),
+        ('b', false),
+    ];
     assert_eq!(told, expected.map(|t| format!("{t:?}")));
 }
 

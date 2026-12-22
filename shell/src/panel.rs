@@ -24,7 +24,7 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::app_icon::{BarIcons, Resolved, START_ICON};
+use crate::app_icon::{BarIcons, CLIP_ICON, Resolved, START_ICON};
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
@@ -621,7 +621,7 @@ fn end_spacer() -> View<Msg> {
 /// It shows the icedtea logo, named "Start" by its tooltip, or the word
 /// where the logo is not installed.
 fn start_button(m: &PanelModel) -> View<Msg> {
-    let view = if m.icons.has_logo() {
+    let view = if m.icons.has(START_ICON) {
         icon_button(START_ICON)
     } else {
         button("Start")
@@ -921,9 +921,14 @@ fn layout_indicator(m: &PanelModel) -> Option<View<Msg>> {
 
 /// The clipboard popover's trigger. `active` while the popover is open, the
 /// same class `#workspaces button.active` uses for the same "this is the one"
-/// meaning.
+/// meaning. A word stands in for an icon that the theme does not have.
 fn clip_button(m: &PanelModel) -> View<Msg> {
-    let view = icon_button("edit-paste-symbolic")
+    let view = if m.icons.has(CLIP_ICON) {
+        icon_button(CLIP_ICON)
+    } else {
+        button("clip")
+    };
+    let view = view
         .tooltip("Clipboard")
         .id("clip")
         .on_click(Msg::ClipButtonClicked);
@@ -1584,16 +1589,27 @@ mod tests {
         let start = by_id(&v, "start").expect("start");
         assert_eq!(text(start), Some("Start"), "no logo installed: the word");
         let clip = by_id(&v, "clip").expect("clip");
-        assert_eq!(icon(clip), Some("edit-paste-symbolic"));
-        assert_eq!(clip.props.str(PropName::Tooltip), Some("Clipboard"));
+        assert_eq!((icon(clip), text(clip)), (None, Some("clip")));
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let _answer = with_icons(&mut m, dir.path());
+        let answer = with_icons(&mut m, dir.path());
         let v = view(&m);
         let start = by_id(&v, "start").expect("start");
         assert_eq!(icon(start), Some("icedtea-start-symbolic"));
         assert_eq!(text(start), None);
         assert_eq!(start.props.str(PropName::Tooltip), Some("Start"));
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!(icon(clip), Some("edit-paste-symbolic"));
+        assert_eq!(clip.props.str(PropName::Tooltip), Some("Clipboard"));
+
+        // The mini theme has the first and not the other.
+        sync_icons(&mut m);
+        let _ = update(&mut m, Msg::IconsResolved(answer()));
+        let v = view(&m);
+        let start = by_id(&v, "start").expect("start");
+        assert_eq!(icon(start), Some("icedtea-start-symbolic"));
+        let clip = by_id(&v, "clip").expect("clip");
+        assert_eq!((icon(clip), text(clip)), (None, Some("clip")));
     }
 
     /// Spec §4: a window button carries its app's icon, from the desktop

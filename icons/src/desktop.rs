@@ -22,27 +22,24 @@
 //! an absolute path is that file, anything else a theme name, whose `.png`,
 //! `.svg` or `.xpm` ending is dropped (old entries have one). A value nothing
 //! can draw (a name the theme lacks or has only as `.xpm`, a file that is
-//! gone or broken) counts as no match. That is found out by drawing it, so
-//! none of this is for a thread that has a user waiting.
+//! gone or broken) counts as no match. That is found out by drawing it, which
+//! is a helper's to do ([`crate::helper`]): until it has, there is no answer
+//! ([`Found`]), and whoever asked [is told](IconTheme::on_change) to ask again.
+//! The entries and the theme's directories are read on the spot, so none of
+//! this is for a thread that has a user waiting.
 //!
 //! What was read is kept until [`AppIcons::refresh`] sees that an application
-//! or icon dir, or one of the icons, changed. Nothing here polls: call it when
-//! an app appears.
+//! or icon dir changed. Nothing here polls: call it when an app appears.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::IconFormat;
-use crate::drawn;
+use crate::drawn::{self, Look};
 pub use crate::entry::AppIcon;
 use crate::entry::{self, MAX_ENTRIES};
-use crate::theme::{IconListing, IconTheme, PROBE_SIZE, Palette, mtime_of, note_change};
-
-/// How long to wait for the helper that draws one icon, for each size. That is
-/// twice the processor time it has: one that is late waited, for a disk or its turn.
-const PATIENCE: Duration = Duration::from_secs(2);
+use crate::theme::{IconListing, IconTheme};
 
 /// The theme's generic application icon, the last resort.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
@@ -121,8 +118,6 @@ pub struct AppIcons {
     theme: IconTheme,
     /// The icon names the theme has; read when first needed.
     icons: Option<IconListing>,
-    /// The icons tried out so far.
-    probes: HashMap<AppIcon, Probe>,
     /// `fingerprint(dirs)` when they were read; `None` until then.
     scanned: Option<u64>,
     /// Desktop id, as written and lower-cased → the app.
@@ -139,21 +134,14 @@ struct App {
     icon: Option<String>,
 }
 
-/// Whether an icon could be drawn.
-struct Probe {
-    drawn: bool,
-    /// Whether it was not for lack of time.
-    late: bool,
-    /// The file it is drawn from, and when that last changed.
-    file: PathBuf,
-    mtime: Option<u64>,
-}
-
-impl Probe {
-    fn is_stale(&self) -> bool {
-        mtime_of(&self.file) != self.mtime
-            || (self.late && !drawn::is_waiting(&self.file, self.mtime))
-    }
+/// Which icon stands for an app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    Icon(AppIcon),
+    /// Not known yet: the best one is being drawn, for the first time.
+    Soon,
+    /// The same, and it was tried before.
+    Late,
 }
 
 impl AppIcons {
@@ -161,13 +149,11 @@ impl AppIcons {
     /// a desktop id wins), and `theme`. Nothing is read until the first
     /// lookup.
     #[must_use]
-    pub fn new(dirs: Vec<PathBuf>, mut theme: IconTheme) -> AppIcons {
-        theme.set_patience(PATIENCE);
+    pub fn new(dirs: Vec<PathBuf>, theme: IconTheme) -> AppIcons {
         AppIcons {
             dirs,
             theme,
             icons: None,
-            probes: HashMap::new(),
             scanned: None,
             by_id: HashMap::new(),
             by_wm_class: HashMap::new(),
@@ -180,10 +166,9 @@ impl AppIcons {
         AppIcons::new(default_app_dirs(), IconTheme::from_env())
     }
 
-    /// Forget what was read if the application or icon dirs changed since, or
-    /// an icon that was late is to be tried again.
-    /// Returns whether they did, and so whether an earlier answer may now be
-    /// another. Costs a `stat` per desktop entry, per icon dir and per icon
+    /// Forget what was read if the application or icon dirs changed since, which
+    /// is what this returns. It costs a `stat` per desktop entry and per icon
+    /// dir. The icons that no dir tells about are looked at again when next
     /// asked for.
     pub fn refresh(&mut self) -> bool {
         let apps = self
@@ -192,15 +177,19 @@ impl AppIcons {
         if apps {
             self.scanned = None;
         }
-        let icons = self.icons.as_ref().is_some_and(IconListing::is_stale)
-            || self.probes.values().any(Probe::is_stale);
+        let icons = self.icons.as_ref().is_some_and(IconListing::is_stale);
         if icons {
-            self.icons = None;
-            self.probes.clear();
-            // Whoever draws the answers has a theme of its own.
-            note_change();
+            self.reload();
+        } else {
+            drawn::recheck();
         }
         apps || icons
+    }
+
+    /// Read the icon theme anew: the user may have chosen another.
+    pub fn reload(&mut self) {
+        self.icons = None;
+        self.theme.reload();
     }
 
     /// Read the application dirs, unless they have been.
@@ -263,43 +252,18 @@ impl AppIcons {
         path.into_iter().chain(listed).collect()
     }
 
-    /// The icon for the window or app `app_id`.
-    pub fn icon_for(&mut self, app_id: &str) -> AppIcon {
-        self.candidates(app_id)
-            .into_iter()
-            .find(|icon| self.is_drawable(icon))
-            .unwrap_or_else(|| AppIcon::Named(GENERIC_APP_ICON.to_owned()))
-    }
-
-    /// Have the icons of `apps` drawn at `sizes`, in logical pixels: all at
-    /// once, where asking for one [after the other](Self::icon_for) would draw
-    /// them one after the other, and for every thread that shows them.
-    ///
-    /// With `patience` for each, it returns the apps whose icon was late: to
-    /// ask for one of those now is to be told of another. Without, they are
-    /// tried again for as long as it takes.
-    pub fn prepare<'a>(
-        &mut self,
-        apps: &'a [String],
-        sizes: &[u32],
-        patience: Option<Duration>,
-    ) -> Vec<&'a String> {
-        let icons: Vec<(&String, AppIcon)> = apps
-            .iter()
-            .filter_map(|app| Some((app, self.candidates(app).into_iter().next()?)))
-            .collect();
-        let asked: Vec<AppIcon> = icons.iter().map(|(_, icon)| icon.clone()).collect();
-        let late = self.theme.prepare(
-            &asked,
-            sizes,
-            patience.unwrap_or(PATIENCE),
-            patience.is_none(),
-        );
-        icons
-            .into_iter()
-            .filter(|(_, icon)| late.contains(icon))
-            .map(|(app, _)| app)
-            .collect()
+    /// The icon for the window or app `app_id`. It is drawn at each of `sizes`,
+    /// in logical pixels, for whoever [shows](IconTheme::render) it.
+    pub fn find(&mut self, app_id: &str, sizes: &[u32]) -> Found {
+        for icon in self.candidates(app_id) {
+            match self.theme.can_draw(&icon, sizes) {
+                Ok(true) => return Found::Icon(icon),
+                Ok(false) => {}
+                Err(Look::Soon) => return Found::Soon,
+                Err(_) => return Found::Late,
+            }
+        }
+        Found::Icon(AppIcon::Named(GENERIC_APP_ICON.to_owned()))
     }
 
     /// Whether the theme has a file for an icon called `name`.
@@ -310,47 +274,14 @@ impl AppIcons {
             .contains(name)
     }
 
-    /// Whether the theme has an icon called `name` that can be drawn.
-    pub fn has(&mut self, name: &str) -> bool {
+    /// The theme's icon `name`, unless it has none that can be drawn, or none
+    /// yet.
+    pub fn named(&mut self, name: &str, size: u32) -> Look {
         // Most names asked for are of no icon, which this is quicker to tell.
-        self.is_listed(name) && self.is_drawable(&AppIcon::Named(name.to_owned()))
-    }
-
-    /// Whether drawing `icon` gives a picture, found out by drawing it once.
-    /// A file is timed before it is read: a change in between is then seen by
-    /// the next `refresh`, not lost.
-    fn is_drawable(&mut self, icon: &AppIcon) -> bool {
-        if let Some(probe) = self.probes.get(icon) {
-            return probe.drawn;
+        if !self.is_listed(name) {
+            return Look::Nothing;
         }
-        let (file, mtime, drawn) = match icon {
-            AppIcon::Named(name) => {
-                let Some(probe) = self.theme.probe(name) else {
-                    return false;
-                };
-                probe
-            }
-            AppIcon::Path(file) => {
-                let mtime = mtime_of(file);
-                let drawn = file.is_file()
-                    && self
-                        .theme
-                        .render_path(file.clone(), PROBE_SIZE, 1, false, &Palette::black())
-                        .is_some();
-                (file.clone(), mtime, drawn)
-            }
-        };
-        if self.probes.len() >= MAX_ENTRIES {
-            self.probes.clear();
-        }
-        let probe = Probe {
-            drawn,
-            late: !drawn && drawn::is_late(&file, mtime),
-            file,
-            mtime,
-        };
-        self.probes.insert(icon.clone(), probe);
-        drawn
+        self.theme.look(&AppIcon::Named(name.to_owned()), size, 1)
     }
 
     /// The theme the answers are drawn with.
@@ -362,6 +293,22 @@ impl AppIcons {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Palette;
+
+    impl AppIcons {
+        /// [`find`](Self::find), of a theme that knows at once.
+        fn icon_for(&mut self, app: &str) -> AppIcon {
+            match self.find(app, &[16]) {
+                Found::Icon(icon) => icon,
+                other => panic!("{app}: {other:?}"),
+            }
+        }
+    }
+
+    const PALETTE: Palette = Palette::for_color(crate::Rgba {
+        a: 1.0,
+        ..crate::Rgba::TRANSPARENT
+    });
     use crate::test_support::roots;
 
     fn write(dir: &Path, name: &str, text: &str) {
@@ -446,7 +393,6 @@ mod tests {
         let mut icons = AppIcons::new(vec![dir.path().to_path_buf()], theme());
         assert_eq!(icons.icon_for("tool"), AppIcon::Path(file.clone()));
         std::fs::remove_file(&file).expect("remove the icon");
-        assert!(icons.refresh(), "an icon's own file counts");
         assert_eq!(
             icons.icon_for("tool"),
             AppIcon::Named(GENERIC_APP_ICON.into())
@@ -582,8 +528,7 @@ mod tests {
     }
 
     // An icon that is overwritten in place changes no dir.
-    // Mutation check: leave the probes out of `refresh`, or answer `has` from
-    // the listing.
+    // Mutation check: answer `find` from the listing.
     #[test]
     fn an_icon_counts_once_it_decodes() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -595,15 +540,13 @@ mod tests {
             icons.icon_for("late"),
             AppIcon::Named(GENERIC_APP_ICON.into())
         );
-        assert!(!icons.refresh(), "nothing changed");
         std::fs::copy(roots()[0].join("MiniTheme/16x16/actions/dual.png"), &file)
             .expect("the whole icon");
-        assert!(icons.refresh());
         assert_eq!(icons.icon_for("late"), AppIcon::Named("late".into()));
     }
 
     // One bad size does not cost the icon, which was tried at another.
-    // Mutation check: let `render_named` give up on the first file.
+    // Mutation check: let `IconTheme::piece` give up on the first file.
     #[test]
     fn an_icon_with_one_broken_size_is_drawn_from_another() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -622,48 +565,8 @@ mod tests {
         let theme = IconTheme::with_name_and_roots("hicolor", vec![root.path().to_path_buf()]);
         let mut icons = AppIcons::new(Vec::new(), theme);
         assert_eq!(icons.icon_for("app"), AppIcon::Named("app".into()));
-        let drawn = icons.theme().render("app", 16, 1, false, &Palette::black());
+        let drawn = icons.theme().render("app", 16, 1, false, &PALETTE);
         assert_eq!(drawn.expect("the 48px one").width(), 16);
-    }
-
-    // The theme that draws the answers is another than the one that found
-    // them.
-    // Mutation check: drop `note_change` from `refresh`, and the painter
-    // keeps the old file; remember the fallback in `lookup` under `app`, and
-    // it has the fallback for good.
-    #[test]
-    fn an_app_updated_under_the_painter_has_its_new_icon() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let (theme, apps) = small_theme(root.path());
-        let (mut painter, _) = small_theme(root.path());
-        let art = roots()[0].join("MiniTheme/16x16/actions/dual.png");
-        std::fs::copy(&art, apps.join("app.png")).expect("the icon");
-        std::fs::copy(&art, apps.join("image-missing.png")).expect("the fallback");
-        let path_of =
-            |painter: &mut IconTheme| painter.lookup("app", 48, 1, false).expect("found").path;
-        let mut icons = AppIcons::new(Vec::new(), theme);
-        icons.icon_for("app");
-        assert_eq!(path_of(&mut painter), apps.join("app.png"));
-
-        std::fs::remove_file(apps.join("app.png")).expect("the old version goes");
-        painter.render("app", 48, 1, false, &Palette::black());
-        assert_eq!(path_of(&mut painter), apps.join("image-missing.png"));
-        std::fs::write(
-            apps.join("app.svg"),
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
-        )
-        .expect("the new one");
-        std::thread::sleep(std::time::Duration::from_millis(1050));
-        assert_eq!(
-            path_of(&mut painter),
-            apps.join("app.svg"),
-            "even if nobody refreshes"
-        );
-        // A better file for the same name, while the first is still there.
-        std::fs::copy(&art, apps.join("app.png")).expect("a png again");
-        assert_eq!(path_of(&mut painter), apps.join("app.svg"));
-        assert!(icons.refresh());
-        assert_eq!(path_of(&mut painter), apps.join("app.png"));
     }
 
     // An app installed after the first lookup is found after a refresh.
@@ -716,7 +619,7 @@ mod tests {
         std::fs::create_dir_all(hicolor.join("16x16/apps")).expect("theme dir");
         assert!(icons.refresh(), "a new dir is a change");
         icons.icon_for("late");
-        let palette = Palette::black();
+        let palette = PALETTE;
         assert!(
             icons
                 .theme()

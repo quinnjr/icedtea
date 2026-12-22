@@ -13,8 +13,10 @@
 //!    `FindIcon` exactly — including its "closest size *within this theme*
 //!    before the next theme in the chain" rule, which is the part
 //!    implementations usually get wrong.
-//! 2. [`render::render`] rasterises one such file at a requested pixel size,
-//!    recolouring it first when it is symbolic.
+//! 2. [`render`] rasterises one such file at a requested pixel size, a symbolic
+//!    one as a mask ([`Picture`]) that takes any colours. For the user's own
+//!    theme a process of its own does this and the lookup ([`helper`]), and
+//!    nobody who paints waits for it.
 //! 3. The toolkit's `paint::icon::paint_icon` reads the `-gtk-icon-*` properties off
 //!    a computed style and draws the result into an allocation.
 //!
@@ -27,6 +29,7 @@ pub mod desktop;
 mod drawn;
 pub mod helper;
 pub mod lookup;
+mod picture;
 pub mod render;
 pub mod symbolic;
 pub mod theme;
@@ -36,6 +39,8 @@ use std::rc::Rc;
 pub use icedtea_desktop_entry as entry;
 
 pub use color::{GRAPHIC_CONTRAST, Rgba};
+pub use drawn::Look;
+pub use picture::Picture;
 pub use theme::{
     DirKind, IconEnv, IconFile, IconListing, IconTheme, Palette, SubDir, ThemeIndex,
     theme_name_from_settings_ini,
@@ -153,8 +158,8 @@ fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<skia_rs_s
 /// `parse_svg`, with the failure logged once per path.
 ///
 /// Both the parser and the renderer recurse over the document, and `<use>` can
-/// make a few lines of it endless: this is for a file that is trusted, or for a
-/// process that may crash over it ([`helper`]).
+/// make a few lines of it endless: this is for a process that may crash over it
+/// ([`helper`]).
 pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_safe::svg::SvgDom> {
     match skia_rs_safe::svg::parse_svg(&hex_percent_colours(text)) {
         Ok(mut dom) => {
@@ -199,8 +204,8 @@ pub enum IconFormat {
     /// Raster.
     Png,
     /// Named by old desktop entries, never searched for or decoded:
-    /// `skia-rs-codec` has no XPM decoder, so [`render::render`] returns
-    /// `None` for it.
+    /// `skia-rs-codec` has no XPM decoder, so it cannot be
+    /// drawn.
     Xpm,
 }
 
@@ -350,15 +355,9 @@ mod mod_tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
             <rect width="8" height="8" fill="rgb(100%, 50%, 0%)"/></svg>"#;
         let dom = super::svg_parse_logged(std::path::Path::new("percent.svg"), svg);
-        let palette = super::Palette::for_color(super::Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        });
-        let image = super::render::render_dom(&dom.expect("parsed"), 8, false, &palette);
-        let pixels = super::render::premultiplied_rgba(&image.expect("rendered"));
-        assert_eq!(pixels.expect("pixels")[..4], [255, 128, 0, 255]);
+        let source = super::render::Source::Document(Box::new(dom.expect("parsed")));
+        let drawn = super::render::draw(&source, 8, false).expect("drawn");
+        assert_eq!(drawn.bytes()[..4], [255, 128, 0, 255]);
     }
 
     /// Mutation check: read the attributes of the first `<` there is, or past

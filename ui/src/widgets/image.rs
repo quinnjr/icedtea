@@ -15,9 +15,7 @@ use skia_rs_safe::canvas::Canvas;
 
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
-use crate::css::value::Rgba;
 use crate::css::value::image::IconRef;
-use crate::icons::Palette;
 use crate::layout::{Allocation, Rect};
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
@@ -83,10 +81,6 @@ impl<Msg: Clone + 'static> ImageExt<Msg> for View<Msg> {
 pub struct ImageC {
     /// What to draw.
     pub icon: IconRef,
-    /// The rasterised icon, prefetched at build time and refreshed by the
-    /// last paint (which is the first moment the node's `color` — and so its
-    /// symbolic palette — is known).
-    pub resolved: Option<Rc<skia_rs_safe::codec::Image>>,
     /// Requested size in px; 16 when unset, as GTK's `normal` icon size is.
     pub pixel_size: i32,
     size_class: IconSize,
@@ -105,42 +99,6 @@ impl ImageC {
             node.add_class(class);
         }
     }
-
-    /// Resolve `self.icon` through the icon theme.
-    ///
-    /// A build-time prefetch: it warms `IconTheme`'s lookup and rasterisation
-    /// caches (and tells `measure` whether there is anything to show) using
-    /// the default palette, because a node's computed `color` does not exist
-    /// until the restyle that follows. `paint` re-resolves against the real
-    /// palette; both hit the same memo table, so the second resolve is a hash
-    /// probe.
-    fn resolve(&mut self, cx: &mut BuildCx<'_>) {
-        let size = self.pixel_size.clamp(1, 512) as u32;
-        let scale = cx.icons.scale();
-        let palette = Palette::for_color(Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        });
-        self.resolved = match &self.icon {
-            IconRef::Theme { name } => {
-                let symbolic = name.ends_with("-symbolic");
-                cx.icons.render(name, size, scale, symbolic, &palette)
-            }
-            IconRef::File { path } => {
-                cx.icons
-                    .render_path(path.to_path_buf(), size, scale, false, &palette)
-            }
-            IconRef::Recolor { url, .. } => {
-                let path = std::path::PathBuf::from(url.as_ref());
-                cx.icons.render_path(path, size, scale, true, &palette)
-            }
-            // `-gtk-scaled()` picks its arm from the output scale, which is a
-            // paint-time decision; nothing is prefetched for one.
-            IconRef::Scaled { .. } => None,
-        };
-    }
 }
 
 impl<Msg: Clone + 'static> Controller<Msg> for ImageC {
@@ -148,7 +106,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ImageC {
         Kind::Image
     }
 
-    fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
+    fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let icon = match props.get(PropName::Icon) {
             Some(Prop::Icon(icon)) => icon.clone(),
             _ => IconRef::Theme {
@@ -172,18 +130,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ImageC {
             }
             _ => (16, IconSize::Inherit),
         };
-        let mut this = ImageC {
+        let this = ImageC {
             icon,
-            resolved: None,
             pixel_size,
             size_class,
         };
         this.apply(node);
-        this.resolve(cx);
         this
     }
 
-    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Icon, Prop::Icon(icon)) => self.icon = icon.clone(),
             (PropName::IconSize, Prop::Int(px)) => {
@@ -200,7 +156,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ImageC {
             _ => return,
         }
         self.apply(node);
-        self.resolve(cx);
     }
 
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
@@ -238,19 +193,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ImageC {
             size,
             size,
         );
-        // Re-resolve against the node's real palette before drawing, so
-        // `resolved` is what was last shown rather than what the build-time
-        // prefetch guessed, and so a symbolic icon follows `color`.
-        #[allow(
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "`size` is finite, positive and at most 512 by the clamp above"
-        )]
-        let px = size as u32;
-        self.resolved = crate::paint::icon::resolve_icon(&self.icon, px, style, cx);
-        if self.resolved.is_none() {
-            return false;
-        }
         crate::paint::icon::paint_icon(canvas, &self.icon, rect, style, cx);
         true
     }

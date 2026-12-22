@@ -1,11 +1,14 @@
 //! Icons for the title bars the compositor draws: each window's app icon and
 //! the button symbols, looked up exactly as the shell does (`icedtea-icons`).
 //!
-//! Finding and drawing an icon reads the disk, which the compositor's own
-//! thread must not wait for: a worker does it. A title bar asks for what it
-//! needs, shows a stand-in, and is drawn again when the answer is in. The files
-//! are not even decoded in this process, unless they are a system theme's own:
-//! see [`icedtea_icons::helper`].
+//! Finding an icon reads the disk, which the compositor's own thread must not
+//! wait for: a worker does it. A title bar asks for what it needs, shows a
+//! stand-in, and is drawn again when the answer is in. The files are not even
+//! opened in this process: see [`icedtea_icons::helper`].
+//!
+//! A question is asked once. The worker remembers it, and answers again when
+//! the icon is another: one that was late is there now, or its app or the
+//! theme was updated.
 //!
 //! App ids are client strings, and a client may change its own as often as it
 //! likes. Each window has at most one question out at a time, so all that
@@ -18,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use icedtea_contract::WindowId;
-use icedtea_icons::desktop::{AppIcon, AppIcons, GENERIC_APP_ICON};
-use icedtea_icons::{Palette, Rgba, render};
+use icedtea_icons::desktop::{AppIcons, Found, GENERIC_APP_ICON};
+use icedtea_icons::{Look, Palette, Picture, Rgba};
 
 /// The size every title-bar icon is drawn at, in px.
 pub const ICON_PX: i32 = 16;
@@ -32,7 +35,7 @@ const RECHECK: Duration = Duration::from_millis(250);
 type Source = Arc<dyn Fn() -> AppIcons + Send + Sync>;
 
 /// An `ICON_PX` square of premultiplied RGBA.
-type Pixels = Arc<Vec<u8>>;
+type Pixels = Arc<[u8]>;
 
 /// What an icon is asked for by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,50 +51,48 @@ enum Name {
 enum Asker {
     Window(WindowId),
     /// Every title bar: the button symbols and the generic app icon.
-    All(&'static str, [u8; 4]),
+    All(&'static str),
 }
 
 enum Request {
-    Draw {
-        asker: Asker,
-        name: Name,
-        fg: [u8; 4],
-        /// Which [`TitleIcons::refresh`] it was asked after.
-        epoch: u64,
-    },
+    /// Tell of this icon, now and whenever it is another.
+    Watch(Asker, Name),
+    /// The window is gone.
+    Forget(WindowId),
     /// Read everything again.
     Reload,
+    /// An icon that was asked for is another now.
+    Changed,
+    /// Say when all of the above is done.
+    #[cfg(test)]
+    Settle(Sender<()>),
 }
 
 struct Answer {
     asker: Asker,
     name: Name,
-    fg: [u8; 4],
-    epoch: u64,
-    drawn: Option<Drawn>,
-    /// The dirs had changed: every earlier answer may now be another.
-    changed: bool,
+    known: Known,
 }
 
-struct Drawn {
-    pixels: Vec<u8>,
-    symbolic: bool,
+/// What is known of an icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Known {
+    /// Not yet what it is.
+    Pending,
+    /// There is none.
+    Missing,
+    /// It, before a symbolic one has its color.
+    Icon(Picture),
 }
 
-/// How many colors of one icon to keep, stale ones included: the focused and
-/// the other title bars', now and before a palette change.
-const MAX_COLORS: usize = 4;
+/// How many colors of one icon to keep: the focused and the other title bars',
+/// its buttons', and those from before a palette change.
+const MAX_COLORS: usize = 8;
 
-/// One icon in one color, as last answered.
-#[derive(Clone)]
+/// One icon as last answered, and its pixels in each color it was shown in.
 struct Slot {
-    /// The text color it is for; `None` when it has its own colors.
-    fg: Option<[u8; 4]>,
-    pixels: Option<Pixels>,
-    /// Tells one answer from the next.
-    serial: u64,
-    /// To be asked for again; good enough to show until then.
-    stale: bool,
+    known: Known,
+    colored: Vec<([u8; 4], Pixels, u64)>,
 }
 
 /// What a title bar shows for an icon now.
@@ -120,14 +121,13 @@ impl Shown {
 /// from the disk, with the first of them.
 pub struct TitleIcons {
     source: Source,
-    worker: Option<(Sender<Request>, Receiver<Answer>)>,
-    /// Nudged by the worker after each answer.
+    worker: Option<(Arc<Sender<Request>>, Receiver<Answer>)>,
+    /// Nudged by the worker after its answers.
     wake: Option<UnixStream>,
-    slots: HashMap<Name, Vec<Slot>>,
+    slots: HashMap<Name, Slot>,
     /// The app each window last asked for.
     windows: HashMap<WindowId, String>,
     waiting: HashSet<Asker>,
-    epoch: u64,
     serial: u64,
 }
 
@@ -141,7 +141,6 @@ impl TitleIcons {
             slots: HashMap::new(),
             windows: HashMap::new(),
             waiting: HashSet::new(),
-            epoch: 0,
             serial: 0,
         }
     }
@@ -158,27 +157,17 @@ impl TitleIcons {
         self.wake = Some(wake);
     }
 
-    /// The theme may have changed: read everything again. What is drawn
-    /// stands in until it is.
+    /// The theme may have changed: read everything again. What there is
+    /// stays until something else is found.
     pub fn refresh(&mut self) {
-        self.epoch += 1;
-        self.waiting.clear();
-        self.expire();
-        if let Some((requests, _)) = &self.worker {
-            let _ = requests.send(Request::Reload);
-        }
-    }
-
-    fn expire(&mut self) {
-        for slot in self.slots.values_mut().flatten() {
-            slot.stale = true;
-        }
+        self.send(Request::Reload);
     }
 
     /// Forget a window that closed.
     pub fn forget_window(&mut self, window: WindowId) {
         self.waiting.remove(&Asker::Window(window));
         if let Some(app) = self.windows.remove(&window) {
+            self.send(Request::Forget(window));
             self.forget_unused(app);
         }
     }
@@ -198,12 +187,11 @@ impl TitleIcons {
         let name = Name::App(app_id.to_owned());
         let asker = Asker::Window(window);
         let same = self.windows.get(&window).is_some_and(|app| app == app_id);
-        if !(same && self.is_fresh(&name, fg)) && !self.waiting.contains(&asker) {
-            let before = self.windows.insert(window, app_id.to_owned());
-            if let Some(before) = before.filter(|_| !same) {
+        if !same && !self.waiting.contains(&asker) {
+            if let Some(before) = self.windows.insert(window, app_id.to_owned()) {
                 self.forget_unused(before);
             }
-            self.ask(asker, name.clone(), fg);
+            self.watch(asker, name.clone());
         }
         match self.shown(&name, fg) {
             Shown::Pending => self.icon(GENERIC_APP_ICON, fg),
@@ -213,65 +201,80 @@ impl TitleIcons {
 
     /// The theme's icon `name`, a symbolic one in the color `fg`.
     pub fn icon(&mut self, name: &'static str, fg: [u8; 4]) -> Shown {
-        let asker = Asker::All(name, fg);
+        let asker = Asker::All(name);
         let name = Name::Icon(name);
-        if !self.is_fresh(&name, fg) && !self.waiting.contains(&asker) {
-            self.ask(asker, name.clone(), fg);
+        if !self.slots.contains_key(&name) && !self.waiting.contains(&asker) {
+            self.watch(asker, name.clone());
         }
         self.shown(&name, fg)
     }
 
-    fn slot(&self, name: &Name, fg: [u8; 4]) -> Option<&Slot> {
-        let slots = self.slots.get(name)?;
-        slots.iter().find(|slot| slot.fg.is_none_or(|of| of == fg))
-    }
-
-    fn is_fresh(&self, name: &Name, fg: [u8; 4]) -> bool {
-        self.slot(name, fg).is_some_and(|slot| !slot.stale)
-    }
-
-    /// The best there is: `name` in `fg`, else in another color.
-    fn shown(&self, name: &Name, fg: [u8; 4]) -> Shown {
-        let other = || self.slots.get(name)?.last();
-        match self.slot(name, fg).or_else(other) {
-            Some(slot) => match &slot.pixels {
-                Some(pixels) => Shown::Icon(Arc::clone(pixels), slot.serial),
-                None => Shown::Missing,
-            },
+    /// What there is of `name`, in `fg`.
+    fn shown(&mut self, name: &Name, fg: [u8; 4]) -> Shown {
+        let Some(slot) = self.slots.get_mut(name) else {
             // Without a worker no answer is coming.
-            None if self.worker.is_none() => Shown::Missing,
-            None => Shown::Pending,
+            return if self.worker.is_none() {
+                Shown::Missing
+            } else {
+                Shown::Pending
+            };
+        };
+        let picture = match &slot.known {
+            Known::Pending => return Shown::Pending,
+            Known::Missing => return Shown::Missing,
+            Known::Icon(picture) => picture,
+        };
+        // One with its own colors has the same in every title bar.
+        let fg = if picture.is_symbolic() { fg } else { [0; 4] };
+        if let Some((_, pixels, serial)) = slot.colored.iter().find(|(of, ..)| *of == fg) {
+            return Shown::Icon(Arc::clone(pixels), *serial);
         }
+        let [r, g, b, a] = fg.map(|c| f32::from(c) / 255.0);
+        let pixels = picture.coloured(&Palette::for_color(Rgba { r, g, b, a }));
+        if slot.colored.len() >= MAX_COLORS {
+            slot.colored.remove(0);
+        }
+        self.serial += 1;
+        slot.colored.push((fg, Arc::clone(&pixels), self.serial));
+        Shown::Icon(pixels, self.serial)
     }
 
-    fn ask(&mut self, asker: Asker, name: Name, fg: [u8; 4]) {
+    fn watch(&mut self, asker: Asker, name: Name) {
         if self.worker.is_none() {
             self.worker = self.spawn();
         }
-        let Some((requests, _)) = &self.worker else {
-            return;
-        };
-        let epoch = self.epoch;
-        let request = Request::Draw {
-            asker,
-            name,
-            fg,
-            epoch,
-        };
-        if requests.send(request).is_ok() {
+        if self.send(Request::Watch(asker, name)) {
             self.waiting.insert(asker);
         }
     }
 
-    fn spawn(&self) -> Option<(Sender<Request>, Receiver<Answer>)> {
+    fn send(&self, request: Request) -> bool {
+        let worker = self.worker.as_ref();
+        worker.is_some_and(|(requests, _)| requests.send(request).is_ok())
+    }
+
+    fn spawn(&self) -> Option<(Arc<Sender<Request>>, Receiver<Answer>)> {
         let (requests, inbox) = crossbeam_channel::unbounded();
         let (outbox, answers) = crossbeam_channel::unbounded();
+        let requests = Arc::new(requests);
+        // Weak, or the worker would keep itself from ending.
+        let news = Arc::downgrade(&requests);
         let source = Arc::clone(&self.source);
+        let load = move || {
+            let mut icons = source();
+            let news = news.clone();
+            icons.theme().on_change(move || {
+                if let Some(requests) = news.upgrade() {
+                    let _ = requests.send(Request::Changed);
+                }
+            });
+            icons
+        };
         let wake = self.wake.as_ref().and_then(|wake| wake.try_clone().ok());
         std::thread::Builder::new()
             .name("title-icons".into())
-            .spawn(move || work(&source, &inbox, &outbox, wake.as_ref()))
-            .inspect_err(|err| tracing::warn!(%err, "no title-bar icons: no thread to draw them"))
+            .spawn(move || work(&load, &inbox, &outbox, wake.as_ref()))
+            .inspect_err(|err| tracing::warn!(%err, "no title-bar icons: no thread to find them"))
             .ok()?;
         Some((requests, answers))
     }
@@ -285,152 +288,130 @@ impl TitleIcons {
             .as_ref()
             .and_then(|(_, answers)| answers.try_recv().ok())
         {
-            news |= self.take(answer);
+            self.take(answer);
+            news = true;
         }
         news
     }
 
-    fn take(&mut self, answer: Answer) -> bool {
-        // From before a `refresh`, which has asked anew.
-        if answer.epoch != self.epoch {
-            return false;
-        }
+    fn take(&mut self, answer: Answer) {
         self.waiting.remove(&answer.asker);
-        if answer.changed {
-            self.expire();
-        }
+        // Its window may have closed since, or changed its app: it asks again
+        // then.
         let used = match &answer.name {
             Name::App(app) => self.windows.values().any(|used| used == app),
             Name::Icon(_) => true,
         };
-        if used {
-            self.serial += 1;
-            let (pixels, symbolic) = match answer.drawn {
-                Some(drawn) => (Some(Arc::new(drawn.pixels)), drawn.symbolic),
-                None => (None, false),
+        let before = self.slots.get(&answer.name).map(|slot| &slot.known);
+        // What there was is better than nothing, and the same again is not
+        // news to a title bar that has it.
+        let better = match before {
+            Some(before) => answer.known != Known::Pending && answer.known != *before,
+            None => true,
+        };
+        if used && better {
+            let slot = Slot {
+                known: answer.known,
+                colored: Vec::new(),
             };
-            let slots = self.slots.entry(answer.name).or_default();
-            let fg = symbolic.then_some(answer.fg);
-            // The same pixels again are not news to a title bar that has them.
-            let known = slots
-                .iter()
-                .find(|slot| slot.fg == fg && slot.pixels == pixels)
-                .map(|slot| slot.serial);
-            // The other colors stay, stale or not: until they are answered
-            // too, they are nearer to it than this one.
-            slots.retain(|slot| fg.is_some() && slot.fg != fg && slot.fg.is_some());
-            slots.push(Slot {
-                fg,
-                pixels,
-                serial: known.unwrap_or(self.serial),
-                stale: false,
-            });
-            // Those of a palette that is gone are not asked for again.
-            while slots.len() > MAX_COLORS
-                && let Some(old) = slots.iter().position(|slot| slot.stale)
-            {
-                slots.remove(old);
-            }
+            self.slots.insert(answer.name, slot);
         }
-        // Also when its window has changed its app since: it asks again then.
-        true
     }
 
-    /// Wait for every answer that is out, for a test without an event loop.
+    /// Wait until the worker has nothing left to do, and take in what it says,
+    /// for a test without an event loop.
     #[cfg(test)]
     pub fn settle(&mut self) {
-        while !self.waiting.is_empty() {
-            let (_, answers) = self.worker.as_ref().expect("a worker");
-            let answer = answers
-                .recv_timeout(Duration::from_secs(20))
-                .expect("an answer");
-            self.take(answer);
+        let (done, settled) = crossbeam_channel::unbounded();
+        if self.send(Request::Settle(done)) {
+            let settled = settled.recv_timeout(Duration::from_secs(20));
+            settled.expect("the worker goes on");
         }
+        self.drain();
     }
 }
 
-/// The worker: answer each request in turn until the compositor is gone.
+/// The worker: keep everyone who asks up to date until the compositor is gone.
 fn work(
-    source: &Source,
+    load: &dyn Fn() -> AppIcons,
     requests: &Receiver<Request>,
     answers: &Sender<Answer>,
     wake: Option<&UnixStream>,
 ) {
     let mut loaded: Option<AppIcons> = None;
     let mut checked: Option<Instant> = None;
-    for request in requests {
-        let Request::Draw {
-            asker,
-            name,
-            fg,
-            epoch,
-        } = request
-        else {
-            loaded = None;
-            continue;
-        };
-        let icons = loaded.get_or_insert_with(|| source());
-        let due = checked.is_none_or(|at| at.elapsed() >= RECHECK);
-        let changed = matches!(name, Name::App(_)) && due && {
-            let changed = icons.refresh();
-            checked = Some(Instant::now());
-            changed
-        };
-        let drawn = draw(icons, &name, fg);
-        let answer = Answer {
-            asker,
-            name,
-            fg,
-            epoch,
-            drawn,
-            changed,
-        };
-        if answers.send(answer).is_err() {
-            return;
+    // What each asked for, and the last answer.
+    let mut watched: HashMap<Asker, (Name, Option<Known>)> = HashMap::new();
+    #[cfg(test)]
+    let mut settled = Vec::new();
+    while let Ok(first) = requests.recv() {
+        let mut recheck = false;
+        // Whatever else there is at once: one look will do for all.
+        for request in std::iter::once(first).chain(requests.try_iter()) {
+            match request {
+                Request::Watch(asker, name) => {
+                    recheck |= matches!(name, Name::App(_));
+                    watched.insert(asker, (name, None));
+                }
+                Request::Forget(window) => {
+                    watched.remove(&Asker::Window(window));
+                }
+                Request::Reload => {
+                    if let Some(mut icons) = loaded.take() {
+                        icons.reload();
+                    }
+                }
+                Request::Changed => {}
+                #[cfg(test)]
+                Request::Settle(done) => settled.push(done),
+            }
         }
-        if let Some(wake) = wake {
+        let icons = loaded.get_or_insert_with(load);
+        if recheck && checked.is_none_or(|at| at.elapsed() >= RECHECK) {
+            icons.refresh();
+            checked = Some(Instant::now());
+        }
+        let mut news = false;
+        for (asker, (name, last)) in &mut watched {
+            let known = find(icons, name);
+            if last.as_ref() == Some(&known) {
+                continue;
+            }
+            *last = Some(known.clone());
+            let answer = Answer {
+                asker: *asker,
+                name: name.clone(),
+                known,
+            };
+            if answers.send(answer).is_err() {
+                return;
+            }
+            news = true;
+        }
+        if let Some(wake) = wake.filter(|_| news) {
             crate::backend::wake(wake);
         }
+        #[cfg(test)]
+        for done in settled.drain(..) {
+            let _ = done.send(());
+        }
     }
 }
 
-/// `name` as an `ICON_PX` square, a symbolic icon in the color `fg` (its alpha
-/// included). `None` when the theme has no such icon.
-fn draw(icons: &mut AppIcons, name: &Name, fg: [u8; 4]) -> Option<Drawn> {
-    let [r, g, b, _] = fg.map(|c| f32::from(c) / 255.0);
-    let palette = Palette::for_color(Rgba { r, g, b, a: 1.0 });
+/// `name` as an `ICON_PX` square.
+fn find(icons: &mut AppIcons, name: &Name) -> Known {
     let px = ICON_PX.unsigned_abs();
-    let icon = match name {
-        Name::App(app) => {
-            // One helper draws it at both sizes that this takes.
-            icons.prepare(std::slice::from_ref(app), &[px], None);
-            icons.icon_for(app)
-        }
-        Name::Icon(name) => AppIcon::Named((*name).to_owned()),
+    let look = match name {
+        Name::App(app) => match icons.find(app, &[px]) {
+            Found::Icon(icon) => icons.theme().look(&icon, px, 1),
+            Found::Soon | Found::Late => return Known::Pending,
+        },
+        Name::Icon(name) => icons.named(name, px),
     };
-    let image = match &icon {
-        // `render` draws `image-missing` for a name it cannot find, where a
-        // title bar has a better answer: a glyph, or nothing.
-        AppIcon::Named(name) if !icons.has(name) => return None,
-        AppIcon::Named(name) => icons.theme().render(name, px, 1, false, &palette)?,
-        AppIcon::Path(path) => {
-            let path = path.clone();
-            icons.theme().render_path(path, px, 1, false, &palette)?
-        }
-    };
-    let symbolic = icon.is_symbolic();
-    let mut pixels = render::premultiplied_rgba(&image)?;
-    if symbolic {
-        fade(&mut pixels, fg[3]);
-    }
-    Some(Drawn { pixels, symbolic })
-}
-
-/// Scale premultiplied pixels to `alpha`.
-fn fade(pixels: &mut [u8], alpha: u8) {
-    for channel in pixels {
-        let scaled = u16::from(*channel) * u16::from(alpha) / 255;
-        *channel = u8::try_from(scaled).unwrap_or(u8::MAX);
+    match look {
+        Look::Picture(picture) if picture.side() == ICON_PX => Known::Icon(picture),
+        Look::Picture(_) | Look::Soon | Look::Late => Known::Pending,
+        Look::Nothing => Known::Missing,
     }
 }
 
@@ -484,10 +465,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, loads) = table(dir.path());
         for (window, case) in (1..).zip(cases::CASES) {
-            assert_eq!(icons.app_icon(WindowId(window), case.id, FG), {
-                // The stand-in, once that is known.
-                icons.icon(GENERIC_APP_ICON, FG)
-            });
+            let shown = icons.app_icon(WindowId(window), case.id, FG);
+            // The stand-in, once that is known.
+            assert_eq!(shown, icons.icon(GENERIC_APP_ICON, FG));
         }
         icons.settle();
         for (window, case) in (1..).zip(cases::CASES) {
@@ -542,8 +522,8 @@ mod tests {
 
     /// An app installed or updated while the session runs has its icon in the
     /// next window it opens, and in those already open.
-    // Mutation check: do not ask for a new window whose app is known, or drop
-    // `changed`, and an assertion fails.
+    // Mutation check: do not ask for a new window whose app is known, or tell
+    // only who asked.
     #[test]
     fn a_new_window_brings_an_updated_icon_to_all() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -560,8 +540,6 @@ mod tests {
         // Another app's window will do.
         icons.app_icon(WindowId(2), "named", FG);
         icons.settle();
-        icons.app_icon(WindowId(1), "absent", FG);
-        icons.settle();
         let after = icons.app_icon(WindowId(1), "absent", FG);
         assert_ne!(after, before);
         // And the same app's next window asks even though its icon is known.
@@ -569,48 +547,61 @@ mod tests {
         assert_eq!(icons.waiting.len(), 1);
     }
 
-    /// A symbolic icon that is being asked for again shows in its own color,
-    /// whichever color is answered first; and old palettes do not pile up.
-    // Mutation check: drop stale slots in `take`, or the `MAX_COLORS` loop, and
-    // an assertion fails.
+    /// An icon that is late has a stand-in, the last picture if there was one,
+    /// and nobody asks for it again.
+    // Mutation check: take `Pending` for an answer like any other, or for none.
     #[test]
-    fn a_stale_color_stands_in_for_itself() {
+    fn a_late_icon_does_not_take_away_the_old_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut icons, _) = table(dir.path());
+        icons.app_icon(WindowId(1), "named", FG);
+        icons.settle();
+        let named = icons.app_icon(WindowId(1), "named", FG);
+        let generic = icons.icon(GENERIC_APP_ICON, FG);
+        assert_ne!(named, generic);
+        let late = |icons: &mut TitleIcons, app: &str| {
+            icons.windows.insert(WindowId(1), app.into());
+            icons.take(Answer {
+                asker: Asker::Window(WindowId(1)),
+                name: Name::App(app.into()),
+                known: Known::Pending,
+            });
+            icons.app_icon(WindowId(1), app, FG)
+        };
+        assert_eq!(late(&mut icons, "named"), named);
+        assert_eq!(late(&mut icons, "slow"), generic);
+        assert!(icons.waiting.is_empty());
+    }
+
+    /// A symbolic icon has the color of each title bar, made once; and old
+    /// palettes do not pile up.
+    // Mutation check: keep one color, or drop the limit.
+    #[test]
+    fn a_symbolic_icon_is_colored_for_each_title_bar() {
         const FAINT: [u8; 4] = [255, 255, 0, 100];
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut icons, _) = table(dir.path());
-        let symbolic = "icedtea-test-symbolic";
-        let answer = |icons: &TitleIcons, fg: [u8; 4]| Answer {
-            asker: Asker::All(symbolic, fg),
-            name: Name::Icon(symbolic),
-            fg,
-            epoch: icons.epoch,
-            drawn: Some(Drawn {
-                pixels: vec![fg[3]; 4],
-                symbolic: true,
-            }),
-            changed: false,
-        };
-        let pixels = |icons: &TitleIcons, fg| match icons.shown(&Name::Icon(symbolic), fg) {
-            Shown::Icon(pixels, _) => pixels[0],
+        icons.app_icon(WindowId(1), "path-symbolic", FG);
+        icons.settle();
+        let mut middle = |fg| match icons.app_icon(WindowId(1), "path-symbolic", fg) {
+            Shown::Icon(pixels, serial) => {
+                let at = (8 * 16 + 8) * 4;
+                (
+                    <[u8; 4]>::try_from(&pixels[at..at + 4]).expect("a pixel"),
+                    serial,
+                )
+            }
             other => panic!("{other:?}"),
         };
-        for fg in [FAINT, FG] {
-            let answer = answer(&icons, fg);
-            icons.take(answer);
+        let first = middle(FG);
+        assert_eq!(first.0, FG);
+        assert_eq!(middle(FAINT).0, [100, 100, 0, 100]);
+        assert_eq!(middle(FG), first, "still there");
+        for red in 0..20 {
+            assert_eq!(middle([red, 0, 0, 255]).0, [red, 0, 0, 255]);
         }
-        for first in [FG, FAINT] {
-            icons.refresh();
-            let answer = answer(&icons, first);
-            icons.take(answer);
-            assert_eq!(pixels(&icons, FG), 255);
-            assert_eq!(pixels(&icons, FAINT), 100);
-        }
-        for palette in 0..20 {
-            icons.refresh();
-            let answer = answer(&icons, [palette, 0, 0, 255]);
-            icons.take(answer);
-        }
-        assert_eq!(icons.slots[&Name::Icon(symbolic)].len(), MAX_COLORS);
+        let slot = &icons.slots[&Name::App("path-symbolic".into())];
+        assert_eq!(slot.colored.len(), MAX_COLORS);
     }
 
     /// The worker wakes the loop, and only when it has something to say.

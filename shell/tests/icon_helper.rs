@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use hostile::{RED, svg};
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::icons::Palette;
-use icedtea_ui::icons::helper::{Helper, Job};
+use icedtea_ui::icons::helper::{End, Helper, Job, Piece};
 use support::TempDir;
 
 const DEADLINE: Duration = Duration::from_millis(500);
@@ -26,21 +26,30 @@ fn job(icon: &str) -> Job {
     Job {
         icon: icon.into(),
         symbolic: false,
-        palette: Palette::for_color(Rgba {
-            r: 0.0,
-            g: 1.0,
-            b: 0.0,
-            a: 1.0,
-        }),
         sizes: vec![(20, 2), (16, 1)],
+        known: vec![],
     }
 }
 
 /// The colour of every pixel `job` is drawn with, if it is one, however long
-/// that takes a loaded machine.
+/// that takes a loaded machine. A symbolic icon is shown in green.
 fn colour(job: &Job) -> Option<[u8; 4]> {
-    let drawn = shell().draw(job, Instant::now() + Duration::from_secs(20));
-    let drawn = drawn.ok()?.concat();
+    let drawing = shell().draw(job, Instant::now() + Duration::from_secs(20));
+    assert_eq!(drawing.end, End::Finished, "{}", job.icon.display());
+    let green = Palette::for_color(Rgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    });
+    let mut drawn = Vec::new();
+    for piece in drawing.pieces {
+        match piece {
+            Piece::Picture { picture, .. } => drawn.extend_from_slice(&picture.coloured(&green)),
+            Piece::Nothing { .. } => return None,
+            Piece::Same => panic!("nothing was known"),
+        }
+    }
     assert_eq!(drawn.len(), (40 * 40 + 16 * 16) * 4);
     let pixels = drawn.as_chunks::<4>().0;
     pixels
@@ -70,7 +79,11 @@ fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
         let began = Instant::now();
         let drawn = shell().draw(&job(&file.to_string_lossy()), began + DEADLINE);
         let took = began.elapsed();
-        eprintln!("{took:>8.1?} {:<5} {}", drawn.is_ok(), file.display());
+        eprintln!(
+            "{took:>8.1?} {:<5} {}",
+            drawn.end == End::Finished,
+            file.display()
+        );
         assert!(took < DEADLINE + SLACK, "{} took {took:?}", file.display());
         assert_eq!(left_behind(), before, "after {}", file.display());
     }
@@ -86,7 +99,7 @@ fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
 /// A document is one whatever it is called, a symbolic one has the colours it
 /// was asked for in, and a name is looked up in the user's theme.
 ///
-/// Mutation check: go by the extension alone, or leave the palette or
+/// Mutation check: go by the extension alone, or leave
 /// `symbolic` out of the request.
 #[test]
 fn a_helper_draws_what_it_is_asked_for() {
@@ -127,6 +140,44 @@ fn a_helper_has_no_descriptor_of_the_shells() {
     assert_eq!(
         colour(&job(&path.to_string_lossy())),
         Some([255, 0, 0, 255])
+    );
+}
+
+/// What is known already is not drawn again, until the file is another.
+///
+/// Mutation check: leave the versions out of the request, or the time of the
+/// file out of the version.
+#[test]
+fn a_helper_says_when_nothing_changed() {
+    let dir = TempDir::new("helper-same");
+    let path = dir.path().join("app.svg");
+    std::fs::write(&path, svg(RED)).expect("written");
+    let ask = |known: Vec<u64>| {
+        let job = Job {
+            known,
+            ..job(&path.to_string_lossy())
+        };
+        let drawing = shell().draw(&job, Instant::now() + Duration::from_secs(20));
+        assert_eq!(drawing.end, End::Finished);
+        drawing.pieces
+    };
+    let first = ask(vec![]);
+    let Piece::Picture { version, .. } = first[0] else {
+        panic!("{first:?}");
+    };
+    assert_ne!(version, 0);
+    assert_eq!(ask(vec![version; 2]), [Piece::Same, Piece::Same]);
+    let partly = ask(vec![0, version]);
+    assert_eq!(partly, [first[0].clone(), Piece::Same]);
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    let file = std::fs::File::options().write(true).open(&path);
+    file.and_then(|file| file.set_modified(later))
+        .expect("touched");
+    assert_ne!(ask(vec![version; 2])[0], Piece::Same);
+    std::fs::remove_file(&path).expect("removed");
+    assert_eq!(
+        ask(vec![version; 2]),
+        [Piece::Nothing { version: 0 }, Piece::Nothing { version: 0 }]
     );
 }
 

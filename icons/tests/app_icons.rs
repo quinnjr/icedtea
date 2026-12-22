@@ -3,11 +3,18 @@
 #[path = "support/app_icon_cases.rs"]
 mod cases;
 
-use icedtea_icons::desktop::AppIcon;
+use icedtea_icons::desktop::{AppIcon, AppIcons, Found};
 use icedtea_icons::{Palette, Rgba, render};
 
+fn icon_of(icons: &mut AppIcons, app: &str) -> AppIcon {
+    match icons.find(app, &[16]) {
+        Found::Icon(icon) => icon,
+        other => panic!("{app}: {other:?}"),
+    }
+}
+
 // Mutation check: each case's comment in the table names its rule; drop the
-// rule from `AppIcons::resolve` (or `resample`) and that case fails.
+// rule from `AppIcons::find` (or `resample`) and that case fails.
 #[test]
 fn every_app_has_the_icon_the_table_says() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -20,7 +27,7 @@ fn every_app_has_the_icon_the_table_says() {
         a: 1.0,
     });
     for case in cases::CASES {
-        let image = match icons.icon_for(case.id) {
+        let image = match icon_of(&mut icons, case.id) {
             AppIcon::Named(name) => icons.theme().render(&name, 16, 1, false, &palette),
             AppIcon::Path(path) => icons.theme().render_path(path, 16, 1, false, &palette),
         };

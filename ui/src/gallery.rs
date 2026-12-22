@@ -19,7 +19,7 @@ use crate::css::node::Node;
 use crate::css::parse::parse_stylesheet_with_base;
 use crate::css::parse::{ColorScheme, Contrast, MediaEnv};
 use crate::css::value::{IconRef, Rgba};
-use crate::icons::IconTheme;
+use crate::icons::{IconEnv, IconTheme};
 use crate::layout::Allocation;
 use crate::layout::Rect;
 use crate::text::FontDatabase;
@@ -1289,7 +1289,7 @@ pub fn build(opts: &Options) -> Result<Probe<GalleryMsg>, AppError> {
         opts.size,
         compile_sheet(opts),
         FontDatabase::new(),
-        IconTheme::from_env(),
+        IconTheme::from_icon_env(&IconEnv::from_env()),
         Rc::new(MonotonicClock::new()) as Rc<dyn Clock>,
     )
 }

@@ -976,6 +976,23 @@ impl Watches {
     }
 }
 
+fn is_from(event: &InputEvent, watch: WatchId) -> bool {
+    matches!(event, InputEvent::FdReady(id) if *id == watch)
+}
+
+/// Have `icons` tell `news` when there is another icon than was painted.
+fn tell_of_icons(
+    icons: &mut crate::icons::IconTheme,
+    news: Option<&(crate::view::Inbox<()>, WatchId)>,
+) {
+    if let Some((inbox, _)) = news {
+        let news = inbox.sender();
+        icons.on_change(move || {
+            let _ = news.send(());
+        });
+    }
+}
+
 /// Block until `ready`, the surface closes, or `timeout` expires.
 ///
 /// wayland-client 0.31's bounded-wait shape: dispatch what is queued,
@@ -1241,6 +1258,9 @@ pub struct Window {
     /// `Window` directly gets the user's real icons; replaceable through
     /// [`Window::set_icon_theme`] for a client that wants a hermetic one.
     icons: crate::icons::IconTheme,
+    /// Where the icon theme says that an icon came: it is painted anew then.
+    /// `None` if there could be no pipe.
+    icon_news: Option<(crate::view::Inbox<()>, WatchId)>,
     clock: Rc<dyn Clock>,
     /// `Window::render` gates its first attach on this.
     phase: MapPhase,
@@ -1431,6 +1451,18 @@ impl Window {
         // `wl_surface.preferred_buffer_scale` already reported.
         let mut icons = crate::icons::IconTheme::from_env();
         icons.set_scale(u32::try_from(state.scale).unwrap_or(1));
+        let mut watches = Watches::default();
+        let icon_news = match crate::view::Inbox::new() {
+            Ok((inbox, _)) => inbox.watch_fd().ok().map(|fd| {
+                let id = watches.add(fd, Interest::Read);
+                (inbox, id)
+            }),
+            Err(err) => {
+                tracing::warn!(%err, "no pipe: icons show up with the next repaint");
+                None
+            }
+        };
+        tell_of_icons(&mut icons, icon_news.as_ref());
         Ok(Self {
             conn,
             queue,
@@ -1449,6 +1481,7 @@ impl Window {
             sheet,
             fonts,
             icons,
+            icon_news,
             clock: Rc::new(MonotonicClock::new()),
             phase: MapPhase::Configured,
             dirty: true,
@@ -1456,7 +1489,7 @@ impl Window {
             next_popup_key: 1,
             clipboard: None,
             texts: std::collections::HashMap::new(),
-            watches: Watches::default(),
+            watches,
         })
     }
 
@@ -1492,6 +1525,19 @@ impl Window {
             self.state.events.push(InputEvent::Key(event));
         }
         let mut batch = std::mem::take(&mut self.state.events);
+        if let Some((inbox, watch)) = &self.icon_news
+            && batch.iter().any(|event| is_from(event, *watch))
+        {
+            // Nobody else's business. The pipe first: what comes after that
+            // wakes again.
+            batch.retain(|event| !is_from(event, *watch));
+            inbox.drain_pipe();
+            inbox.drain_into(&mut std::collections::VecDeque::new());
+            self.dirty = true;
+            for popup in &mut self.popups {
+                popup.dirty = true;
+            }
+        }
         // A `wl_callback.done` carries a compositor timestamp in an unrelated
         // clock domain, so the dispatch pushes `Frame { now: Duration::ZERO }`
         // and the reading of *our* clock -- the one `AnimationState` and the
@@ -1623,7 +1669,9 @@ impl Window {
     /// Every live watch, in registration order.
     #[must_use]
     pub fn watches(&self) -> Vec<WatchId> {
-        self.watches.ids()
+        let mut ids = self.watches.ids();
+        ids.retain(|id| self.icon_news.as_ref().is_none_or(|(_, own)| own != id));
+        ids
     }
 
     /// The icon theme this window's own paints resolve through.
@@ -1657,6 +1705,7 @@ impl Window {
     /// reactive loop resolve icons through the same theme.
     pub fn set_icon_theme(&mut self, mut icons: crate::icons::IconTheme) {
         icons.set_scale(u32::try_from(self.state.scale).unwrap_or(1));
+        tell_of_icons(&mut icons, self.icon_news.as_ref());
         self.icons = icons;
         self.dirty = true;
     }

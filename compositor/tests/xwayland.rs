@@ -812,6 +812,9 @@ fn a_covered_x11_title_bar_stays_covered() {
             (key, was)
         })
     };
+    icedtea_icons::helper::install(icedtea_icons::helper::Helper::new(env!(
+        "CARGO_BIN_EXE_icedtea-compositor"
+    )));
     let mut config = icedtea_registry_schema::default_config();
     config.behavior.raise_on_focus = false;
     let comp = Compositor::spawn_with(config);

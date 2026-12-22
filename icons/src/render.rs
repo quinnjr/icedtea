@@ -14,12 +14,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use skia_rs_safe::canvas::Surface;
-use skia_rs_safe::codec::{Image, ImageInfo, decode_image};
-use skia_rs_safe::core::{AlphaType, Color, ColorType};
+use skia_rs_safe::codec::{Image, decode_image};
+use skia_rs_safe::core::Color;
 use skia_rs_safe::svg::{SvgDom, render_svg_in_container};
 
-use super::theme::{IconFile, Palette};
-use super::{IconFormat, MAX_ICON_PX, symbolic};
+use super::picture::Picture;
+use super::theme::Palette;
+use super::{IconFormat, MAX_ICON_PX, Rgba, symbolic};
 
 thread_local! {
     /// Paths already complained about, so a broken icon in a hot paint path
@@ -67,26 +68,21 @@ pub fn pixel_size(size: u32, scale: u32) -> i32 {
     px.clamp(1, u64::from(MAX_ICON_PX)) as i32
 }
 
+/// An icon file that was read, to be drawn at any size.
+pub(crate) enum Source {
+    Document(Box<SvgDom>),
+    Image(Image),
+}
+
 /// Rasterise an already-parsed document.
-///
-/// The parse is the expensive half and is cached by
-/// `IconTheme::dom_for`; the recolour clones it per palette.
-#[must_use]
-pub fn render_dom(dom: &SvgDom, px: i32, symbolic_file: bool, palette: &Palette) -> Option<Image> {
-    let recoloured;
-    let dom = if symbolic_file {
-        recoloured = symbolic::recolour(dom, palette);
-        &recoloured
-    } else {
-        dom
-    };
+fn render_dom(dom: &SvgDom, px: i32) -> Option<Vec<u8>> {
     let mut surface = Surface::new_raster_n32_premul(px, px)?;
     {
         let mut canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
         render_svg_in_container(dom, &mut canvas, px as f32, px as f32);
     }
-    surface.make_image_snapshot()
+    Some(surface.pixels().to_vec())
 }
 
 /// Whether the file that `bytes` are is an SVG document, whatever it is called.
@@ -95,16 +91,9 @@ fn is_svg(bytes: &[u8]) -> bool {
     text.trim_ascii_start().starts_with(b"<")
 }
 
-/// The icon file at `path` as a square of each of `sides`, read and parsed
-/// once: an SVG document if `format` or its beginning says so, else whatever
-/// the codecs make of it.
-pub(crate) fn render_sizes(
-    path: &Path,
-    format: IconFormat,
-    sides: &[i32],
-    symbolic_file: bool,
-    palette: &Palette,
-) -> Option<Vec<Image>> {
+/// The icon file at `path`: an SVG document if `format` or its beginning says
+/// so, else whatever the codecs make of it.
+pub(crate) fn read(path: &Path, format: IconFormat) -> Option<Source> {
     if format == IconFormat::Xpm {
         log_once(path, "XPM icons are located but not decoded");
         return None;
@@ -114,19 +103,48 @@ pub(crate) fn render_sizes(
         // `parse_svg` takes `&str`; an icon file need not be valid UTF-8, and
         // a lossy read keeps every ASCII tag and attribute intact.
         let dom = super::svg_parse_logged(path, &String::from_utf8_lossy(&bytes))?;
-        let draw = |px: &i32| render_dom(&dom, *px, symbolic_file, palette);
-        return sides.iter().map(draw).collect();
+        return Some(Source::Document(Box::new(dom)));
     }
     let image = decode_image(&bytes)
         .map_err(|_| log_once(path, "icon image could not be decoded"))
         .ok()?;
-    let fit = |px: &i32| {
-        if (image.width(), image.height()) == (*px, *px) {
-            return Some(image.clone());
+    Some(Source::Image(image))
+}
+
+/// `source` as a square of `side` pixels: a document through
+/// `render_svg_in_container` (which honours `preserveAspectRatio`, i.e. GTK's
+/// icon-scaling contract), an image through [`resample`]. Only a document has
+/// colours to replace if it is `symbolic`.
+pub(crate) fn draw(source: &Source, side: i32, symbolic: bool) -> Option<Picture> {
+    match source {
+        Source::Document(dom) if symbolic => {
+            let colour = |r: u8, g: u8, b: u8| {
+                let [r, g, b] = [r, g, b].map(f32::from);
+                Rgba { r, g, b, a: 1.0 }
+            };
+            let (black, red) = (colour(0, 0, 0), colour(1, 0, 0));
+            let none = Palette {
+                foreground: black,
+                success: black,
+                warning: black,
+                error: black,
+            };
+            let three = Palette {
+                foreground: red,
+                success: colour(0, 1, 0),
+                warning: colour(0, 0, 1),
+                error: black,
+            };
+            let last = Palette { error: red, ..none };
+            let draw = |palette| render_dom(&symbolic::recolour(dom, palette), side);
+            Picture::from_drawings(side, &draw(&none)?, &draw(&three)?, &draw(&last)?)
         }
-        resample(&image, *px)
-    };
-    sides.iter().map(fit).collect()
+        Source::Document(dom) => Picture::new(side, false, render_dom(dom, side)?),
+        Source::Image(image) if (image.width(), image.height()) == (side, side) => {
+            Picture::new(side, false, premultiplied_rgba(image)?)
+        }
+        Source::Image(image) => Picture::new(side, false, resample(image, side)?),
+    }
 }
 
 /// Scale `image` to fit `px × px`, centred, with nothing drawn where it is
@@ -137,7 +155,7 @@ pub(crate) fn render_sizes(
 /// strokes icons are made of. Here every pixel of the source counts: each one
 /// of the result is an average around its place in the source, weighted by a
 /// tent as wide as two pixels of whichever of the two is coarser.
-fn resample(image: &Image, px: i32) -> Option<Image> {
+fn resample(image: &Image, px: i32) -> Option<Vec<u8>> {
     let source = premultiplied_rgba(image)?;
     let (width, height) = (
         usize::try_from(image.width()).ok()?,
@@ -178,8 +196,7 @@ fn resample(image: &Image, px: i32) -> Option<Image> {
         }
     }
     pixels.resize(size * size * 4, 0);
-    let info = ImageInfo::new(px, px, ColorType::Rgba8888, AlphaType::Premul);
-    Image::from_raster_data_owned(info, pixels, size * 4)
+    Some(pixels)
 }
 
 /// For each of `to` pixels, the first of the `from` pixels it is made of and
@@ -204,26 +221,6 @@ fn tents(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
-/// SVG via `skia_rs_safe::svg::{parse_svg, render_svg_in_container}` (which
-/// honours `preserveAspectRatio`, i.e. GTK's icon-scaling contract); PNG via
-/// `skia_rs_safe::codec::decode_image` and [`resample`].
-/// A decode failure resolves to `image-missing` and is **logged once per
-/// path**.
-///
-/// `IconFormat::Xpm` is always `None`, as `skia-rs-codec` has no XPM decoder.
-#[must_use]
-pub fn render(file: &IconFile, size: u32, scale: u32, palette: &Palette) -> Option<Image> {
-    let symbolic_file = symbolic::is_symbolic(file);
-    let px = pixel_size(size, scale);
-    render_sizes(&file.path, file.format, &[px], symbolic_file, palette)?.pop()
-}
-
-/// The `px × px` image of these premultiplied RGBA bytes.
-pub(crate) fn from_premultiplied(px: i32, pixels: &[u8]) -> Option<Image> {
-    let info = ImageInfo::new(px, px, ColorType::Rgba8888, AlphaType::Premul);
-    Image::from_raster_data(&info, pixels, usize::try_from(px).ok()? * 4)
-}
-
 /// `image`'s pixels as tightly packed premultiplied RGBA bytes, for a caller
 /// that is not drawing with skia.
 #[must_use]
@@ -239,7 +236,7 @@ pub fn premultiplied_rgba(image: &Image) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pixel_size, render, resample};
+    use super::{draw, pixel_size, read};
     use crate::Rgba;
     use crate::test_support::roots;
     use crate::{DirKind, IconFile, IconFormat, MAX_ICON_PX, Palette};
@@ -247,6 +244,17 @@ mod tests {
     use skia_rs_safe::codec::{Image, ImageInfo};
     use skia_rs_safe::core::{AlphaType, Color, ColorType};
     use std::path::PathBuf;
+
+    fn render(file: &IconFile, size: u32, scale: u32, palette: &Palette) -> Option<Image> {
+        let source = read(&file.path, file.format)?;
+        let symbolic = crate::symbolic::is_symbolic(file);
+        draw(&source, pixel_size(size, scale), symbolic)?.image(palette)
+    }
+
+    fn resample(image: &Image, side: i32) -> Option<Image> {
+        let pixels = super::resample(image, side)?;
+        crate::Picture::new(side, false, pixels)?.image(&test_palette())
+    }
 
     fn rgba(r: u8, g: u8, b: u8) -> Rgba {
         Rgba {

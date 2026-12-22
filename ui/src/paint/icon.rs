@@ -106,9 +106,8 @@ fn palette_with_overrides(
 
 /// Resolve an `IconRef` to a rasterised handle at `size`.
 ///
-/// This is the half a widget controller calls to keep a handle between
-/// frames (`ImageC { resolved: Option<icons::Handle>, .. }`); `paint_icon`
-/// is resolve-and-draw.
+/// `None` also while a [helper](crate::icons::helper) is still drawing it;
+/// `paint_icon` is resolve-and-draw.
 #[must_use]
 pub fn resolve_icon(
     icon: &IconRef,
