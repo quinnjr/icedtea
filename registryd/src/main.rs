@@ -1,9 +1,10 @@
 //! `icedtea-registryd` — the registry broker.
 //!
-//! Sole opener of `registry.redb`; serves `org.icedtea.Registry`. When nothing
-//! was ever written to it and there is a pre-registry `config.redb` next to it,
-//! the settings are taken over first. `--import <config.redb>` does the same
-//! with any old file, and fails if it cannot. The old file is only ever read.
+//! Sole opener of `registry.redb`; serves `org.icedtea.Registry`. If there is a
+//! pre-registry `config.redb` next to it, the settings are taken over first, once;
+//! what cannot be read is tried again at every start. `--import <config.redb>`
+//! does the same with any old file, at any time, and fails if it cannot. Neither
+//! overwrites what is set by then. The old file is only ever read.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -127,16 +128,18 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
     Ok(import)
 }
 
-/// Take over the settings from before the registry, on the first start. Whatever
-/// is wrong with them, the desktop starts, if need be on the defaults.
+/// Take over the settings from before the registry, unless that is done. Whatever
+/// is wrong with them, the desktop starts, if need be on the defaults, and the
+/// next start tries again.
 fn migrate(store: &Store, config_db: &Path) {
-    // Not the number of keys: after a reset there are none either, and the old
-    // settings must not come back.
-    match store.seq() {
-        Ok(0) => {}
-        Ok(_) => return,
+    // Neither the number of keys nor of commits: an import that failed must not
+    // be given up on for a setting that was changed since, and after a reset the
+    // old ones must not come back.
+    match store.schema_version() {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
         Err(err) => {
-            tracing::warn!(%err, "could not tell whether the registry is new");
+            tracing::warn!(%err, "could not tell whether the old settings were taken over");
             return;
         }
     }
@@ -144,20 +147,14 @@ fn migrate(store: &Store, config_db: &Path) {
         return;
     }
     let from = config_db.display();
-    match import(store, config_db) {
-        Ok(count) => tracing::info!(%from, count, "took over the old settings"),
-        Err(err) => tracing::warn!(%from, %err, "could not take over the old settings"),
+    if let Err(err) = import(store, config_db) {
+        tracing::warn!(%from, %err, "could not take over the old settings; the next start tries again");
     }
 }
 
-/// Write the old settings into a registry without any, and say how many. What
-/// the schema refuses is left at its default.
-fn import(store: &Store, config_db: &Path) -> Result<usize, RegistryError> {
-    if store.key_count()? > 0 {
-        return Err(RegistryError::Storage(
-            "the registry already has settings".to_string(),
-        ));
-    }
+/// Write the old settings into the registry, but for those that were changed in
+/// it. What the schema refuses is left at its default.
+fn import(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
     let mut entries = icedtea_registry_schema::import::import_config_db(config_db)?;
     entries.retain(|(path, value)| match store.check(path, value) {
         Ok(()) => true,
@@ -171,7 +168,21 @@ fn import(store: &Store, config_db: &Path) -> Result<usize, RegistryError> {
             "none of its settings are valid".to_string(),
         ));
     }
-    store.set_many(&entries)?;
+    let mut kept = 0;
+    let mut missing = Vec::new();
+    for (path, value) in entries {
+        if store.was_changed(&path)? {
+            tracing::info!(%path, "keeping the newer setting");
+            kept += 1;
+        } else {
+            missing.push((path, value));
+        }
+    }
+    if !missing.is_empty() {
+        store.set_many(&missing)?;
+    }
     store.stamp_schema_version(SCHEMA_VERSION)?;
-    Ok(entries.len())
+    let from = config_db.display();
+    tracing::info!(%from, imported = missing.len(), kept, "took over the old settings");
+    Ok(())
 }

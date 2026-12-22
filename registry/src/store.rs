@@ -25,6 +25,9 @@ use crate::value::{Tag, Value};
 
 const DB_KEYS: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("keys");
 const DB_META: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("meta");
+/// What was put back to its default, or replaced as a whole, before the settings
+/// from before the registry were imported. See [`Store::was_changed`].
+const DB_RESET: TableDefinition<&'static str, ()> = TableDefinition::new("reset");
 const KEY_SEQ: &str = "seq";
 const KEY_SCHEMA_VERSION: &str = "schema_version";
 
@@ -50,19 +53,19 @@ impl Store {
             let _ = std::fs::create_dir_all(dir);
         }
         let owned = db_path.to_path_buf();
-        let db = match catch_unwind_silently(move || Database::create(&owned)) {
-            Ok(Ok(db)) => db,
-            Ok(Err(err)) => return Err(RegistryError::Storage(err.to_string())),
-            Err(payload) => {
-                return Err(RegistryError::Storage(format!(
-                    "redb panicked while opening the database: {}",
-                    panic_message(&payload)
-                )));
-            }
-        };
-        let store = Store { db, schema };
-        store.ensure_tables()?;
-        Ok(store)
+        // The first use of the tables can find what opening the file did not.
+        let opened = catch_unwind_silently(AssertUnwindSafe(move || {
+            let db = Database::create(&owned).map_err(storage_err)?;
+            let store = Store { db, schema };
+            store.ensure_tables()?;
+            Ok(store)
+        }));
+        opened.unwrap_or_else(|payload| {
+            Err(RegistryError::Storage(format!(
+                "redb panicked while opening the database: {}",
+                panic_message(&*payload)
+            )))
+        })
     }
 
     /// An in-memory store with the same semantics as [`Store::open`] — the
@@ -214,6 +217,7 @@ impl Store {
                 )));
             }
         }
+        mark_reset(&write, roots.iter().map(String::as_str))?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok((Commit { seq }, removed.into_iter().collect()))
@@ -230,12 +234,17 @@ impl Store {
             validate_path(path)?;
         }
         let write = self.db.begin_write().map_err(storage_err)?;
+        let mut reset = Vec::new();
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             for path in paths {
-                table.remove(path.as_str()).map_err(storage_err)?;
+                let was_set = table.remove(path.as_str()).map_err(storage_err)?.is_some();
+                if was_set || self.schema.get(path).is_some() {
+                    reset.push(path.as_str());
+                }
             }
         }
+        mark_reset(&write, reset)?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok(Commit { seq })
@@ -253,6 +262,7 @@ impl Store {
                 table.remove(path.as_str()).map_err(storage_err)?;
             }
         }
+        mark_reset(&write, [prefix])?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok((Commit { seq }, removed))
@@ -322,7 +332,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Record the schema version stamped into the store.
+    /// Whether someone chose what `path` is: it is set, or was put back to its
+    /// default while the settings from before the registry were not imported yet.
+    /// An import leaves it alone.
+    pub fn was_changed(&self, path: &str) -> Result<bool, RegistryError> {
+        let read = self.db.begin_read().map_err(storage_err)?;
+        if let Ok(table) = read.open_table(DB_KEYS)
+            && table.get(path).map_err(storage_err)?.is_some()
+        {
+            return Ok(true);
+        }
+        let Ok(table) = read.open_table(DB_RESET) else {
+            return Ok(false);
+        };
+        for row in table.iter().map_err(storage_err)? {
+            let (root, _) = row.map_err(storage_err)?;
+            if is_path_prefix(root.value(), path) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record the schema version of the settings that were imported, which ends
+    /// the keeping of what is reset.
     pub fn stamp_schema_version(&self, version: u64) -> Result<(), RegistryError> {
         let write = self.db.begin_write().map_err(storage_err)?;
         {
@@ -330,6 +363,7 @@ impl Store {
             meta.insert(KEY_SCHEMA_VERSION, version.to_le_bytes().as_slice())
                 .map_err(storage_err)?;
         }
+        write.delete_table(DB_RESET).map_err(storage_err)?;
         write.commit().map_err(storage_err)?;
         Ok(())
     }
@@ -373,6 +407,25 @@ fn subtree<'t>(
             row.as_ref()
                 .map_or(true, |(key, _)| is_path_prefix(prefix, key.value()))
         }))
+}
+
+/// Remember that `roots` were reset, unless there is nothing left to import.
+fn mark_reset<'a>(
+    write: &redb::WriteTransaction,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RegistryError> {
+    let meta = write.open_table(DB_META).map_err(storage_err)?;
+    if meta.get(KEY_SCHEMA_VERSION).map_err(storage_err)?.is_some() {
+        return Ok(());
+    }
+    let mut table = write.open_table(DB_RESET).map_err(storage_err)?;
+    for root in roots {
+        if table.len().map_err(storage_err)? >= limits::MAX_KEY_COUNT {
+            break;
+        }
+        table.insert(root, ()).map_err(storage_err)?;
+    }
+    Ok(())
 }
 
 /// Read the current `seq`, write `seq + 1`, return the new value — inside the
@@ -475,6 +528,52 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("registry.redb"), schema()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_reset_is_a_choice_until_the_import() {
+        let store = Store::in_memory(schema()).unwrap();
+        let (height, position) = (
+            "/org/icedtea/appearance/bar_height",
+            "/org/icedtea/appearance/bar_position",
+        );
+        assert!(!store.was_changed(height).unwrap());
+        store.set(height, &Value::Uint(40)).unwrap();
+        assert!(store.was_changed(height).unwrap());
+        store.unset(height).unwrap();
+        assert!(store.was_changed(height).unwrap(), "back to the default");
+        assert!(!store.was_changed(position).unwrap());
+        store.reset("/org/icedtea").unwrap();
+        assert!(store.was_changed(position).unwrap(), "with all the others");
+        store.unset("/org/unknown").unwrap();
+        assert!(!store.was_changed("/org/unknown").unwrap());
+
+        store.stamp_schema_version(1).unwrap();
+        store.reset("/org/icedtea").unwrap();
+        assert!(!store.was_changed(height).unwrap());
+    }
+
+    /// redb asserts on a file like this one.
+    #[test]
+    fn the_message_of_a_panic_is_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.redb");
+        drop(Store::open(&path, schema()).unwrap());
+        let good = std::fs::read(&path).unwrap();
+        let mut messages = Vec::new();
+        for start in (0..good.len().min(8192)).step_by(16) {
+            let mut bad = good.clone();
+            bad[start..start + 16].fill(0xa5);
+            std::fs::write(&path, bad).unwrap();
+            if let Err(err) = Store::open(&path, schema()) {
+                messages.push(err.to_string());
+            }
+        }
+        messages.retain(|message| message.contains("redb panicked"));
+        assert!(!messages.is_empty(), "nothing made redb panic");
+        for message in messages {
+            assert!(!message.contains("non-string"), "{message}");
+        }
     }
 
     #[test]

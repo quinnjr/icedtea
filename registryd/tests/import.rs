@@ -186,20 +186,49 @@ fn the_first_start_takes_over_the_old_settings_once() {
     assert_eq!(desk.stored(BAR_HEIGHT), None);
 }
 
+/// The first start could not read the old settings, and the user went on to
+/// change some.
 #[test]
-fn a_registry_in_use_is_left_alone() {
+fn an_import_that_failed_is_made_up_for_without_undoing_changes() {
     let Some(desk) = Desk::new() else { return };
-    let old = old_settings(&desk.path("config.redb"));
-    desk.store().set(BAR_HEIGHT, &Value::Uint(60)).expect("set");
-    drop(desk.serve(&[]));
-    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
-
-    // Asked for, that is a failure.
     let config = desk.path("config.redb");
-    let out = desk.fail(&["--import", config.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let good = old_settings(&config);
+    std::fs::write(&config, "unreadable for now").unwrap();
+    drop(desk.serve(&[]));
+    desk.store().set(BAR_HEIGHT, &Value::Uint(60)).expect("set");
+    desk.store()
+        .unset("/org/icedtea/appearance/bar_position")
+        .expect("reset");
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(NAMES), None, "still unreadable");
+
+    std::fs::write(&config, &good).unwrap();
+    drop(desk.serve(&[]));
+    let names = Value::StrList(vec!["web".into(), "mail".into()]);
+    assert_eq!(desk.stored(NAMES), Some(names));
     assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
-    assert_eq!(std::fs::read(config).unwrap(), old);
+    assert_eq!(desk.stored("/org/icedtea/appearance/bar_position"), None);
+
+    // Only once.
+    desk.store().unset(NAMES).expect("unset");
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(NAMES), None);
+}
+
+#[test]
+fn an_import_into_a_registry_in_use_adds_what_is_not_set() {
+    let Some(desk) = Desk::new() else { return };
+    let other = desk.path("other.redb");
+    let old = old_settings(&other);
+    desk.store().set(BAR_HEIGHT, &Value::Uint(60)).expect("set");
+    drop(desk.serve(&["--import", other.to_str().unwrap()]));
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
+    let names = Value::StrList(vec!["web".into(), "mail".into()]);
+    assert_eq!(desk.stored(NAMES), Some(names));
+    assert_eq!(std::fs::read(&other).unwrap(), old);
+    // Again, there is nothing left to do, which is fine.
+    drop(desk.serve(&["--import", other.to_str().unwrap()]));
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
 }
 
 /// Cut short, overwritten in the middle, empty, no database at all, and one

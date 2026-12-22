@@ -301,12 +301,14 @@ concurrent registrations cannot lose each other.
 ## Migration
 
 **Importer.** `import_config(&Config) -> Vec<(path, Value)>` is a pure function
-in `icedtea-registry-schema` (unit-testable with no DB); the daemon invokes it on
-first boot, when nothing was ever written to `registry.redb` and `config.redb`
-is present next to it. `config.redb` is only ever read. `icedtea-registryd
---import <config.redb>` does the same by hand and fails if it did not import:
-when a daemon is already serving, when the registry has settings, or when the
-file is missing, corrupt or without settings. The mapping is
+in `icedtea-registry-schema` (unit-testable with no DB); the daemon invokes it at
+start when `config.redb` is present next to `registry.redb` and was not imported
+yet, which the schema version in the registry records. `config.redb` is only ever
+read. An import that fails is tried again at every start. `icedtea-registryd
+--import <config.redb>` does the same by hand, at any time, and fails if it did
+not import: when a daemon is already serving, or when the file is missing,
+corrupt or without settings. Neither overwrites a key that is set by then, nor
+one that was reset before the first import. The mapping is
 mechanical:
 
 | Today | Registry |
@@ -485,7 +487,7 @@ Recorded so the design and the code agree:
     stay in `contract`; the registry's typed structs live in `registry-schema`.
     `render::wallpaper_color` takes the schema type so the conversion stays at
     the one D-Bus boundary (`Event::ConfigReloaded`) rather than every call site.
-11. **A `registryd/systemd/icedtea-registryd.service` unit ships with the
-    daemon**, ordered `Before=` the consumers so the direct-store fallback is
+11. **The daemon's unit is `session/launch/units/icedtea-registryd.service`**,
+    ordered `Before=` the consumers so the direct-store fallback is
     only ever the genuine "daemon is not running" case.
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
