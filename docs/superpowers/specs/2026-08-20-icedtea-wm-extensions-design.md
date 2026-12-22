@@ -385,7 +385,7 @@ fn handle_pointer_motion(&mut self, pointer: (i32, i32)) -> Option<()> {
 }
 ```
 
-This reuses `window_at_point` (the same MRU/is-visible-aware topmost-hit
+This reuses `window_at_point` (the same is-visible-aware topmost-hit
 helper `pointer_button`'s press path already calls, review finding I1's
 fix), `WindowManager::focus` (the same mutator click-to-focus calls — no
 new focus primitive), and `sync_focus_change` (the existing seat-activation

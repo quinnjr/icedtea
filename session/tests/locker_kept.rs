@@ -105,8 +105,10 @@ impl Session {
         let flow = Arc::new(LockFlow::new(logind.clone(), wm.clone(), &power));
         let troubles = Arc::<Mutex<Vec<Trouble>>>::default();
         let told = Arc::clone(&troubles);
-        flow.tell_user_with(Box::new(move |trouble| {
-            told.lock().unwrap().extend(trouble)
+        flow.tell_user_with(Box::new(move |warning| {
+            told.lock()
+                .unwrap()
+                .extend(warning.map(|warning| warning.trouble))
         }));
         flow.keep_locked().expect("the keeper");
         Self {
@@ -416,8 +418,10 @@ fn a_lock_waits_for_the_policy_and_the_user_is_told() {
         let flow = Arc::new(LockFlow::without_policy(session.logind.clone(), wm));
         let told = Arc::<Mutex<Vec<Trouble>>>::default();
         let sink = Arc::clone(&told);
-        flow.tell_user_with(Box::new(move |trouble| {
-            sink.lock().unwrap().extend(trouble)
+        flow.tell_user_with(Box::new(move |warning| {
+            sink.lock()
+                .unwrap()
+                .extend(warning.map(|warning| warning.trouble))
         }));
         flow.keep_locked().expect("the keeper");
         if is_locked {

@@ -525,8 +525,7 @@ fn a_client_without_pointer_focus_cannot_name_the_cursor() {
     let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
 
     // B is mapped FIRST so that A, mapped second, is the topmost window at
-    // the default placement the two share -- `window_at_point` is MRU
-    // ordered, so the pointer put inside that rect belongs to A. Without
+    // the default placement the two share, so the pointer put inside that rect belongs to A. Without
     // this the pointer would land on B and there would be no unfocused
     // client left to test.
     let mut b = TestClient::map_toplevel(&comp.socket, "background.app", "background");
@@ -1089,8 +1088,8 @@ struct GrabFixture {
 ///
 /// Both halves are load-bearing:
 ///
-/// * Outside `other`, because `State::window_at_point` is MRU-ordered -- a
-///   point both windows cover answers with whichever one is focused, and
+/// * Outside `other`, because `State::window_at_point` goes by what is on top -- a
+///   point both windows cover answers with whichever one was raised last, and
 ///   these tests deliberately focus the other one. Cascade placement offsets
 ///   the two frames by `layout::cascade_point`'s step, so such a point
 ///   always exists.

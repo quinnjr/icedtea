@@ -148,6 +148,14 @@ impl Bell {
         });
     }
 
+    /// Whether a lock was asked for that the keeper has yet to hear of, and now will not.
+    #[cfg(test)]
+    pub(crate) fn take_request(&self) -> bool {
+        std::mem::take(&mut *self.news.lock().unwrap())
+            .lock_requested
+            .is_some()
+    }
+
     fn wait(&self, timeout: Option<Duration>) -> News {
         let news = self.news.lock().unwrap_or_else(|e| e.into_inner());
         let mut news = match timeout {
@@ -290,6 +298,29 @@ impl Keeper {
         let backoff = BACKOFF_MIN * 2u32.pow(self.failures.min(6));
         self.failures += 1;
         self.retry_at = Some(now + backoff.min(BACKOFF_MAX));
+    }
+
+    /// One that starts a locker for a lock that was asked for.
+    #[cfg(test)]
+    pub(crate) fn asked() -> Self {
+        Self {
+            attempts: LOCK_ATTEMPTS,
+            ..Self::default()
+        }
+    }
+
+    /// One that gives up on the lock that was asked for the next time that it can.
+    #[cfg(test)]
+    pub(crate) fn at_the_last_attempt() -> Self {
+        Self {
+            attempts: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the lock that is or was tried last is only that of the idle timeout.
+    pub fn is_idle(&self) -> bool {
+        self.is_idle
     }
 
     /// There is nothing to lock with.

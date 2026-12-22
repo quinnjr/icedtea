@@ -1590,13 +1590,15 @@ fn managed_transient_dialog_is_centered_over_its_parent() {
     );
 
     // The bar is hidden while the parent is fullscreen, and its dialog, which is on
-    // top of it, does not bring the bar back.
-    // Mutation check: have `State::is_of_fullscreen` look at the dialog alone.
-    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    // top of it, does not bring the bar back. Nor does a dialog of
+    // that dialog. Any other window of the same client does.
+    // Mutation check: have `State::is_of_fullscreen` look at the dialog alone, or at its
+    // parent only, or have it go by the process.
+    let mut camera = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
     let mut at_the_top = |before: Option<[u8; 3]>| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let now = screen.capture().rgb(5, 5);
+            let now = camera.capture().rgb(5, 5);
             if Some(now) != before || Instant::now() > deadline {
                 return now;
             }
@@ -1618,6 +1620,49 @@ fn managed_transient_dialog_is_centered_over_its_parent() {
     );
     assert_ne!(at_the_top(Some(bar)), bar, "the dialog brings the bar back");
 
+    let nested = conn.generate_id().expect("generate window id");
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        nested,
+        screen.root,
+        0,
+        0,
+        90,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(screen.white_pixel),
+    )
+    .expect("create the nested dialog");
+    let (name, text) = (AtomEnum::WM_NAME, AtomEnum::STRING);
+    conn.change_property8(PropMode::REPLACE, nested, name, text, b"nested")
+        .expect("set WM_NAME");
+    let (parent_of, window) = (AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW);
+    conn.change_property32(PropMode::REPLACE, nested, parent_of, window, &[dialog])
+        .expect("set WM_TRANSIENT_FOR");
+    conn.map_window(nested).expect("map the nested dialog");
+    conn.flush().expect("flush");
+    let is_on_top =
+        |s: &icedtea_contract::Snapshot| s.windows.iter().any(|w| w.title == "nested" && w.focused);
+    assert!(poll_until(&comp, Duration::from_secs(15), is_on_top));
+    std::thread::sleep(Duration::from_millis(500));
+    let now = at_the_top(Some(bar));
+    assert_ne!(now, bar, "the nested dialog brings the bar back");
+
+    let other = map_managed_x11(&conn, screen, 90, 60);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while at_the_top(None) != bar {
+        assert!(
+            Instant::now() < deadline,
+            "the bar is hidden below a window"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for window in [other, nested] {
+        conn.destroy_window(window).expect("destroy");
+    }
     conn.destroy_window(dialog).expect("destroy dialog");
     conn.destroy_window(parent).expect("destroy parent");
     conn.flush().expect("flush destroy");

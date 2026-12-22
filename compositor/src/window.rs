@@ -558,9 +558,9 @@ impl WindowManager {
             .collect()
     }
 
-    /// The windows that should actually be drawn and hit-tested right now:
-    /// the active workspace's non-minimized windows, topmost (most recently
-    /// focused) first.
+    /// The windows that should actually be drawn right now: the active
+    /// workspace's non-minimized windows, most recently focused first. That
+    /// is not what is on top, see [`Self::painted_windows`].
     ///
     /// Review finding I1: rendering and click-to-focus both consumed the raw
     /// `windows()` MRU list -- every window on *every* workspace, minimized
@@ -583,11 +583,11 @@ impl WindowManager {
     }
 
     /// The topmost visible window containing `point` (output logical
-    /// coordinates), i.e. what a click at that point acts on. Used by the
+    /// coordinates), i.e. what a click at that point acts on: the one that is
+    /// seen there, which need not be the one focused last. Used by the
     /// backend's click-to-focus path (review finding I1).
     pub fn window_at(&self, point: (i32, i32)) -> Option<&Window> {
-        self.visible_windows()
-            .into_iter()
+        self.painted_windows()
             .find(|w| w.geometry.contains(point.0, point.1))
     }
 
@@ -992,7 +992,7 @@ mod tests {
     }
 
     /// I1: only the active workspace's non-minimized windows are drawn and
-    /// hit-tested, topmost (MRU) first.
+    /// hit-tested.
     #[test]
     fn visible_windows_filters_by_workspace_and_minimized() {
         let mut m = mgr();
@@ -1030,13 +1030,28 @@ mod tests {
         let mut m = mgr();
         let a = m.add_window("a", "a", 1, GEO);
         let b = m.add_window("b", "b", 2, GEO);
-        // Both cover (10, 10); `b` is MRU head, so it wins while visible.
+        // Both cover (10, 10); `b` was painted last, so it wins while visible.
         assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(b));
         m.set_workspace(b, 1).unwrap();
         assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(a));
         m.set_minimized(a, true).unwrap();
         assert!(m.window_at((10, 10)).is_none());
         assert!(m.window_at((10_000, 10_000)).is_none());
+    }
+
+    /// With `raise_on_focus` off a window has the focus below another, which is the
+    /// one that is seen and clicked.
+    // Mutation check: go by `visible_windows`.
+    #[test]
+    fn window_at_is_the_one_on_top_whatever_has_the_focus() {
+        let mut m = mgr();
+        let a = m.add_window("a", "a", 1, GEO);
+        let b = m.add_window("b", "b", 2, GEO);
+        m.focus(a).unwrap();
+        assert_eq!(m.visible_windows()[0].id, a);
+        assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(b));
+        m.raise(a);
+        assert_eq!(m.window_at((10, 10)).map(|w| w.id), Some(a));
     }
 
     /// Task 6: minimizing (or otherwise hiding) the sole window on a

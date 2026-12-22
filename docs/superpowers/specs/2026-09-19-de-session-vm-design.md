@@ -227,12 +227,14 @@ that but the person in front of it. So what the user can do does not depend on i
   A damaged `lock_idle_timeout_ms` counts as the one known before, or else 10
   minutes, and a damaged `lock_before_sleep` as yes: with a locker that is known,
   the rest must not keep it from locking. Only a key the registry daemon does not
-  know, as it is older, has its default. The user is told which it is.
+  know, as it is older, has its default. An old power section that cannot be read is
+  imported as a damaged locker and a damaged idle timeout.
 - *If locking is not available*, the user gets a notification that stays: when a
   lock was asked for and there is no locker, when the policy cannot be read or a
   part of it is damaged, when a locker does not lock, when another program has the daemon's name, and when the
-  machine slept unlocked. One that no notification daemon took is tried again until
-  one does; of several, the last.
+  machine slept unlocked. Of several it is the most serious, and the next once that is
+  over. One that no notification daemon took is tried again until one does. A text says
+  no more than the settings in force do, and is shown again when they change what it says.
   It is on the screen once the shell draws notifications (B3); until then only
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
@@ -261,6 +263,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
+| Suspend that nothing could hold up | locked as soon as it can be, and the user is told if that took more than 3 s |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
@@ -268,6 +271,39 @@ that but the person in front of it. So what the user can do does not depend on i
 | An output was off when the session was locked, or cannot be lit | it stays so, and the locker does not wait for it |
 | No frame gets to an output that is on | not told of as locked; after 4 s a notice with its name, over the lock screen, until it works, is off or is unplugged |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
+
+*What the settings do.* "Damaged" is as above, "before" is what was known until then, and
+an empty cell is any. The user is told at once, if not otherwise said, and whenever they
+ask for a lock that does not come.
+
+| Locker | Idle timeout | Before sleep | When idle | Before sleep | When asked for | The user is told |
+|---|---|---|---|---|---|---|
+| set | set | yes | locks | locks | locks | nothing |
+| set | set | no | locks | – | locks | nothing |
+| set | none | yes | – | locks | locks | nothing |
+| set | none | no | – | – | locks | nothing |
+| set | damaged | yes or damaged | locks, after 10 min or as before | locks | locks | what to reset; until then it locks when idle and before sleep |
+| set | damaged | no | the same | – | locks | the same, but only when idle |
+| set | set | damaged | locks | locks | locks | what to reset; until then it locks when idle and before sleep |
+| set | none | damaged | – | locks | locks | the same, but only before sleep |
+| damaged, known before | | | as with that one | as with that one | locks | what to unset; the old one works until logout |
+| none | set or damaged | | – | – | – | to set a locker, there is none |
+| none | none | yes | – | – | – | the same, before sleep and when they ask |
+| none | none | no | – | – | – | the same, when they ask |
+| none | none | damaged | – | – | – | what to reset; until then it does not lock by itself. The one above before sleep and when they ask |
+| damaged, not known | | | once it is known, by the timeout from before, if any | the compositor locks | once it is known | what to unset, and that it is damaged |
+| not read yet | | | – | the compositor locks | once it is known, if there is one | that the settings cannot be read, after 10 s or when they ask |
+
+A lock that is wanted ends in one of three ways, also if the settings change at that
+moment: it locks, it is tried again, or the user is told. It is dropped only if the user
+is back or unlocks from outside.
+
+| What the user is told | Is over |
+|---|---|
+| Of a damaged setting, no locker, or settings that cannot be read | with other settings |
+| The locker does not lock | when the session is locked, or there is another locker or none |
+| It slept unlocked | when it was locked before the next sleep, there is another locker or none, or it is not to be locked before sleep |
+| Another program has the name | when that lets go of it |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
 the user disabled it in the settings, it was powered off, or it could not be

@@ -337,7 +337,9 @@ mod tests {
         let flow = Arc::new(LockFlow::without_policy(logind, wm));
         let told = Arc::<Mutex<Vec<Option<Trouble>>>>::default();
         let sink = Arc::clone(&told);
-        flow.tell_user_with(Box::new(move |trouble| sink.lock().unwrap().push(trouble)));
+        flow.tell_user_with(Box::new(move |told| {
+            sink.lock().unwrap().push(told.map(|told| told.trouble));
+        }));
         let started = Instant::now() - POLICY_BUDGET;
         let mut hear = go_by(flow, |_| {}, started);
         let policy = |locker: Option<&str>, idle, damaged: &[&'static str]| {
@@ -371,7 +373,9 @@ mod tests {
             (policy(mine, None, &[]), Some(None)),
             (damaged(), Some(Some(LockerDamaged))),
             (policy(mine, None, &[idle]), Some(Some(PolicyDamaged))),
-            (policy(mine, Some(1), &[idle]), None),
+            // It locks when idle by now, and the text says when it does.
+            (policy(mine, Some(1), &[idle]), Some(Some(PolicyDamaged))),
+            (policy(mine, Some(2), &[idle]), None),
             (
                 policy(mine, None, &[power::LOCKER_COMMAND, idle]),
                 Some(Some(LockerRemembered)),

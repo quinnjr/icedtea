@@ -737,8 +737,7 @@ fn a_press_on_an_unfocused_window_moves_focus_at_both_ends() {
     );
 
     // Press inside A's frame, but outside B's: B cascades 24px off A
-    // (`layout::cascade_point_in`, step 24) in both axes, on top of A in
-    // MRU order, so A's *geometric* center (the brief's original point) is
+    // (`layout::cascade_point_in`, step 24) in both axes, on top of A, so A's *geometric* center (the brief's original point) is
     // actually covered by B and would hit the wrong window. A's top-left
     // corner plus a few pixels is inside A's frame and strictly left of/above
     // B's origin (`geo_a.x + 24`, `geo_a.y + 24`), so it can only ever hit A.

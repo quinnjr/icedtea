@@ -393,6 +393,19 @@ fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
     let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
     assert_eq!(damaged, [path_for("close")]);
 
+    // Not one of them: that is no reason for the defaults, of which most were removed.
+    for others in [vec![], vec![("workspaces", r#"["web"]"#)]] {
+        let Some(desk) = Desk::new() else { return };
+        let none = [
+            vec![("meta", "2"), ("keybindings", r#"{"close":[7]}"#)],
+            others,
+        ]
+        .concat();
+        old_config(&desk.path("config.redb"), &none);
+        drop(desk.serve(&[]));
+        assert_eq!(shortcuts(&desk), BTreeMap::new());
+    }
+
     let Some(desk) = Desk::new() else { return };
     let taken = r#"{"spawn:foot":{"modifiers":[],"key":"KEY_XF86PowerOff"}}"#;
     old_config(&desk.path("config.redb"), &[("keybindings", taken)]);
@@ -527,14 +540,23 @@ fn a_default_that_the_user_put_back_stays() {
 
 /// Shortcuts that were lost to an earlier import are still due after `--import` of a
 /// file that has none, and one that has some brings its own.
-// Mutation check: count them as restored after any `--import`, or keep the defaults.
+// Mutation check: count them as restored after any `--import`, or after none, or keep
+// the defaults.
 #[test]
 fn another_import_does_not_give_up_on_lost_shortcuts() {
     use icedtea_registry_schema::keybindings::{default_bindings, path_for};
     let own = r#"{"close":{"modifiers":["SUPER"],"key":"KEY_x"}}"#;
+    let defaults =
+        serde_json::to_string(&default_bindings().into_iter().collect::<BTreeMap<_, _>>());
+    let defaults = defaults.expect("JSON");
     for (other, expected) in [
         (vec![("workspaces", r#"["web"]"#)], "SUPER+KEY_w"),
         (vec![("meta", "2"), ("keybindings", own)], "SUPER+KEY_x"),
+        // The defaults, which the user asked for.
+        (
+            vec![("meta", "2"), ("keybindings", &defaults)],
+            "SUPER+KEY_q",
+        ),
     ] {
         let Some(desk) = Desk::new() else { return };
         old_config(&desk.path("config.redb"), OLD_VERSIONS[1]);
@@ -552,34 +574,50 @@ fn another_import_does_not_give_up_on_lost_shortcuts() {
     }
 }
 
-/// Nobody knows what the old locker was, so the user has to hear of it: an empty setting
-/// would say that they want none. One that was set since is not touched.
-// Mutation check: take an unreadable section for a missing one, or write over the new one.
+/// Nobody knows what the old locker and idle timeout were, so the user has to hear of
+/// it: an empty setting would say that they want none. One that was set since is not
+/// touched.
+// Mutation check: take an unreadable section for a missing one, or the timeout for none,
+// or write over the new one.
 #[test]
 fn an_old_locker_that_cannot_be_read_is_damaged() {
-    use icedtea_registry_schema::{damaged, power::LOCKER_COMMAND};
+    use icedtea_registry_schema::damaged;
+    use icedtea_registry_schema::power::{LOCK_IDLE_TIMEOUT_MS, LOCKER_COMMAND};
     let long = format!(
         r#"{{"locker_command":"{}","lock_idle_timeout_ms":null,"lock_before_sleep":true}}"#,
         "x".repeat(5_000_000)
     );
     for power in ["not json", r#"{"locker_command":[7]}"#, &long] {
-        for own in [None, Some(Value::Str("mine".to_string()))] {
+        let settings = [
+            (LOCK_IDLE_TIMEOUT_MS, Value::Uint(7)),
+            (LOCKER_COMMAND, Value::Str("mine".to_string())),
+        ];
+        for own in 0..4 {
             let Some(desk) = Desk::new() else { return };
             old_config(&desk.path("config.redb"), &[("power", power)]);
-            if let Some(own) = &own {
-                desk.store().set(LOCKER_COMMAND, own).expect("set");
+            let is_own = |i: usize| own & (1 << i) != 0;
+            for (i, (path, value)) in settings.iter().enumerate() {
+                if is_own(i) {
+                    desk.store().set(path, value).expect("set");
+                }
             }
             drop(desk.serve(&[]));
-            if own.is_some() {
-                assert_eq!(desk.stored(LOCKER_COMMAND), own);
-                continue;
+            let mut left = Vec::new();
+            for (i, (path, value)) in settings.iter().enumerate() {
+                if is_own(i) {
+                    assert_eq!(desk.stored(path).as_ref(), Some(value));
+                } else if *path == LOCKER_COMMAND || *power != *long {
+                    // That one says that there was no timeout.
+                    left.push((*path).to_string());
+                }
             }
             let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
             let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
-            assert_eq!(damaged, [LOCKER_COMMAND]);
+            assert_eq!(damaged, left);
             // It can be set again, as in Settings.
-            let new = Value::Str("new".to_string());
-            desk.store().set(LOCKER_COMMAND, &new).expect("set");
+            for (path, value) in &settings {
+                desk.store().set(path, value).expect("set");
+            }
         }
     }
 }

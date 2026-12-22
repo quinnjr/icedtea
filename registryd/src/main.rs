@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use icedtea_registry::service::{self, SpawnError};
 use icedtea_registry::store::Store;
 use icedtea_registry::{RegistryError, SCHEMA_VERSION, Value, default_db_path};
+use icedtea_registry_schema::import::{OldConfig, import_config_db};
 use icedtea_registry_schema::{displays, keybindings, launcher, power};
 
 fn main() {
@@ -150,8 +151,19 @@ struct Found {
     is_unbound: bool,
     has_keybindings: bool,
     rows: Rows,
-    /// Whether there may be a file with the settings from before the registry.
-    has_old: bool,
+    old: Old,
+}
+
+/// The file with the settings from before the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Old {
+    Missing,
+    /// The one beside the registry, which was not looked into.
+    Beside,
+    /// That of `--import`, and whether it has shortcuts.
+    Imported {
+        has_shortcuts: bool,
+    },
 }
 
 /// The keybindings that are stored.
@@ -168,12 +180,14 @@ enum Rows {
 struct Plan {
     /// Give the keybindings that were removed a row.
     unbind: bool,
+    /// Then mark [`UNBOUND`] as done.
+    mark_unbound: bool,
     /// What to take over of the old file.
     take: Take,
     /// The old keybindings go over the stored ones.
     replaces: bool,
-    /// Then [`KEYBINDINGS`] is done.
-    has_keybindings: bool,
+    /// Then mark [`KEYBINDINGS`] as done.
+    mark_keybindings: bool,
     /// Then the settings have a version, if they had none.
     stamp: bool,
 }
@@ -188,31 +202,39 @@ enum Take {
 /// All that is decided of the settings at a start, with `--import` or without.
 ///
 /// An earlier version took all old keybindings for the defaults. Where these are all
-/// there is, the old ones are due yet, from the file beside the registry: what
-/// `--import` has may be another.
-fn plan(found: Found, is_import: bool) -> Plan {
+/// there is, the old ones are due yet, from the file beside the registry, unless the
+/// user has others imported.
+fn plan(found: Found) -> Plan {
     let is_imported = found.version.is_some();
     let is_due = is_imported && !found.has_keybindings && found.rows == Rows::Defaults;
-    let take = if is_import || (!is_imported && found.has_old) {
-        Take::All
-    } else if is_due && found.has_old {
-        Take::Keybindings
-    } else {
-        Take::Nothing
+    let take = match found.old {
+        Old::Imported { .. } => Take::All,
+        Old::Beside if !is_imported => Take::All,
+        Old::Beside if is_due => Take::Keybindings,
+        Old::Beside | Old::Missing => Take::Nothing,
     };
+    let brings_none = found.old
+        == Old::Imported {
+            has_shortcuts: false,
+        };
     Plan {
         unbind: !found.is_unbound && found.version.is_none_or(|v| v < UNBOUND_SINCE),
+        mark_unbound: !found.is_unbound,
         take,
         replaces: is_due,
-        has_keybindings: !(is_import && is_due),
+        mark_keybindings: !found.has_keybindings && !(is_due && brings_none),
         // Without an old file there is nothing to take over later either.
         stamp: !is_imported,
     }
 }
 
 /// Bring the settings up to this version, and take over those from before the
-/// registry, from the file `old`.
+/// registry, from the file `old`. Nothing is written if nothing is due.
 fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), RegistryError> {
+    let imported = match old {
+        Some(old) if is_import => Some(read_old(old)?),
+        _ => None,
+    };
     let listed = store.list(keybindings::ROOT, true)?;
     let mut defaults = keybindings::entries(
         keybindings::default_bindings()
@@ -232,20 +254,32 @@ fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), Regi
         is_unbound: store.is_done(UNBOUND)?,
         has_keybindings: store.is_done(KEYBINDINGS)?,
         rows,
-        has_old: old.is_some_and(|old| old.try_exists().unwrap_or(true)),
+        old: match (&imported, old) {
+            (Some(imported), _) => Old::Imported {
+                has_shortcuts: imported.has_shortcuts,
+            },
+            (None, Some(old)) if old.try_exists().unwrap_or(true) => Old::Beside,
+            (None, _) => Old::Missing,
+        },
     };
-    let plan = plan(found, is_import);
+    let plan = plan(found);
     if plan.unbind {
         unbind(store)?;
     }
-    store.mark_done(UNBOUND)?;
+    if plan.mark_unbound {
+        store.mark_done(UNBOUND)?;
+    }
     let Some(old) = old else {
         return Ok(());
     };
     if plan.take != Take::Nothing {
-        import(store, old, plan)?;
+        let config = match imported {
+            Some(imported) => imported,
+            None => read_old(old)?,
+        };
+        import(store, old, config, plan)?;
     }
-    if plan.has_keybindings {
+    if plan.mark_keybindings {
         store.mark_done(KEYBINDINGS)?;
     }
     if plan.stamp {
@@ -266,13 +300,22 @@ fn unbind(store: &Store) -> Result<(), RegistryError> {
     Ok(())
 }
 
+fn read_old(config_db: &Path) -> Result<OldConfig, RegistryError> {
+    import_config_db(config_db)
+        .map_err(|err| RegistryError::Storage(format!("{}: {err}", config_db.display())))
+}
+
 /// Write the old settings into the registry, but for those that were changed in
-/// it. What the schema refuses is left at its default. Not so the locker: it is not
-/// known that there was none, so its row is a damaged one, of which the user hears.
-fn import(store: &Store, config_db: &Path, plan: Plan) -> Result<(), RegistryError> {
+/// it. What the schema refuses is left at its default. Not so the locker and the idle
+/// timeout: it is not known that there was none, so their rows are damaged ones, of
+/// which the user hears.
+fn import(
+    store: &Store,
+    config_db: &Path,
+    config: OldConfig,
+    plan: Plan,
+) -> Result<(), RegistryError> {
     let from = config_db.display();
-    let entries = icedtea_registry_schema::import::import_config_db(config_db)
-        .map_err(|err| RegistryError::Storage(format!("{from}: {err}")))?;
     let shortcuts = format!("{}/", keybindings::ROOT);
     // The rows under these are a list, and what the user removed from it left no
     // trace. So one that is there at all was chosen as a whole.
@@ -284,16 +327,16 @@ fn import(store: &Store, config_db: &Path, plan: Plan) -> Result<(), RegistryErr
     }
     let mut is_empty = true;
     let mut kept = 0;
-    let mut damaged = false;
+    let mut damaged = Vec::new();
     let mut missing = Vec::new();
-    for (path, value) in entries {
+    for (path, value) in config.entries {
         let is_shortcut = path.starts_with(&shortcuts);
         if plan.take == Take::Keybindings && !is_shortcut {
             continue;
         }
         let refused = store.check(&path, &value).err();
-        let is_locker = path == power::LOCKER_COMMAND;
-        if let Some(err) = refused.as_ref().filter(|_| !is_locker) {
+        let locks = [power::LOCKER_COMMAND, power::LOCK_IDLE_TIMEOUT_MS].contains(&path.as_str());
+        if let Some(err) = refused.as_ref().filter(|_| !locks) {
             tracing::warn!(%path, %err, "dropping an old setting");
             continue;
         }
@@ -304,7 +347,7 @@ fn import(store: &Store, config_db: &Path, plan: Plan) -> Result<(), RegistryErr
             tracing::info!(%path, "keeping the newer setting");
             kept += 1;
         } else if refused.is_some() {
-            damaged = true;
+            damaged.push(path);
         } else {
             missing.push((path, value));
         }
@@ -314,11 +357,11 @@ fn import(store: &Store, config_db: &Path, plan: Plan) -> Result<(), RegistryErr
             "{from}: none of its settings are valid"
         )));
     }
-    if damaged {
-        tracing::error!("the old locker_command cannot be read");
+    for path in damaged {
+        tracing::error!(%path, "an old lock setting cannot be read");
         let mut row = Vec::new();
         Value::Record(BTreeMap::new()).encode(&mut row);
-        store.set_raw(power::LOCKER_COMMAND, &row)?;
+        store.set_raw(&path, &row)?;
     }
     if !missing.is_empty() {
         store.set_many(&missing)?;
@@ -337,50 +380,33 @@ mod tests {
     fn a_start_does_what_is_left_to_do() {
         use Rows::{Defaults, Others};
         use Take::{All, Keybindings, Nothing};
-        type Case = (
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-            Option<Rows>,
-            Option<bool>,
-        );
-        // `--import`, a version, the mark of the keybindings, their rows and the old file;
-        // what is taken, if over what is there, and whether that mark and a version are set.
+        type Case = (Option<Old>, Option<bool>, Option<bool>, Option<Rows>);
         let (yes, no) = (Some(true), Some(false));
-        let cases: [(Case, (Take, bool, bool, bool)); 12] = [
-            ((yes, no, None, None, None), (All, false, true, true)),
-            ((yes, yes, yes, None, None), (All, false, true, false)),
-            (
-                (yes, yes, no, Some(Rows::None), None),
-                (All, false, true, false),
-            ),
-            (
-                (yes, yes, no, Some(Others), None),
-                (All, false, true, false),
-            ),
-            (
-                (yes, yes, no, Some(Defaults), None),
-                (All, true, false, false),
-            ),
-            ((no, no, None, None, yes), (All, false, true, true)),
-            ((no, no, None, None, no), (Nothing, false, true, true)),
-            ((no, yes, yes, None, None), (Nothing, false, true, false)),
-            (
-                (no, yes, no, Some(Rows::None), None),
-                (Nothing, false, true, false),
-            ),
-            (
-                (no, yes, no, Some(Others), None),
-                (Nothing, false, true, false),
-            ),
-            (
-                (no, yes, no, Some(Defaults), yes),
-                (Keybindings, true, true, false),
-            ),
-            (
-                (no, yes, no, Some(Defaults), no),
-                (Nothing, true, true, false),
-            ),
+        let imported = |has_shortcuts| Some(Old::Imported { has_shortcuts });
+        let (with, without) = (imported(true), imported(false));
+        let (beside, missing) = (Some(Old::Beside), Some(Old::Missing));
+        // The old file, a version, the mark of the keybindings and their rows; what is
+        // taken, if over what is there, and whether they are settled then.
+        let cases: [(Case, (Take, bool, bool)); 18] = [
+            ((with, no, None, None), (All, false, true)),
+            ((with, yes, yes, None), (All, false, true)),
+            ((with, yes, no, Some(Rows::None)), (All, false, true)),
+            ((with, yes, no, Some(Others)), (All, false, true)),
+            ((with, yes, no, Some(Defaults)), (All, true, true)),
+            ((without, no, None, None), (All, false, true)),
+            ((without, yes, yes, None), (All, false, true)),
+            ((without, yes, no, Some(Rows::None)), (All, false, true)),
+            ((without, yes, no, Some(Others)), (All, false, true)),
+            // Those of the file beside are due yet.
+            ((without, yes, no, Some(Defaults)), (All, true, false)),
+            ((beside, no, None, None), (All, false, true)),
+            ((beside, yes, yes, None), (Nothing, false, true)),
+            ((beside, yes, no, Some(Rows::None)), (Nothing, false, true)),
+            ((beside, yes, no, Some(Others)), (Nothing, false, true)),
+            ((beside, yes, no, Some(Defaults)), (Keybindings, true, true)),
+            ((missing, None, yes, None), (Nothing, false, true)),
+            ((missing, no, no, None), (Nothing, false, true)),
+            ((missing, yes, no, None), (Nothing, false, true)),
         ];
         // The version and the mark of the removed ones; whether to look for those.
         let unbinds = [
@@ -392,35 +418,37 @@ mod tests {
             ((Some(2), true), false),
         ];
         for ((version, is_unbound), unbind) in unbinds {
-            for bits in 0..8 {
-                let [is_import, has_keybindings, has_old] = [1, 2, 4].map(|bit| bits & bit != 0);
-                for rows in [Rows::None, Defaults, Others] {
-                    let found = Found {
-                        version,
-                        is_unbound,
-                        has_keybindings,
-                        rows,
-                        has_old,
-                    };
-                    let mut fitting = cases.iter().filter(|((a, b, c, d, e), _)| {
-                        a.is_none_or(|a| a == is_import)
-                            && b.is_none_or(|b| b == version.is_some())
-                            && c.is_none_or(|c| c == has_keybindings)
-                            && d.is_none_or(|d| d == rows)
-                            && e.is_none_or(|e| e == has_old)
-                    });
-                    let what = format!("{found:?}, --import: {is_import}");
-                    let (_, (take, replaces, has_keybindings, stamp)) =
-                        *fitting.next().expect(&what);
-                    assert!(fitting.next().is_none(), "{what}: two cases");
-                    let expected = Plan {
-                        unbind,
-                        take,
-                        replaces,
-                        has_keybindings,
-                        stamp,
-                    };
-                    assert_eq!(plan(found, is_import), expected, "{what}");
+            for old in [with, without, beside, missing].map(Option::unwrap) {
+                for has_keybindings in [false, true] {
+                    for rows in [Rows::None, Defaults, Others] {
+                        let found = Found {
+                            version,
+                            is_unbound,
+                            has_keybindings,
+                            rows,
+                            old,
+                        };
+                        let mut fitting = cases.iter().filter(|((a, b, c, d), _)| {
+                            a.is_none_or(|a| a == old)
+                                && b.is_none_or(|b| b == version.is_some())
+                                && c.is_none_or(|c| c == has_keybindings)
+                                && d.is_none_or(|d| d == rows)
+                        });
+                        let what = format!("{found:?}");
+                        let (_, (take, replaces, is_settled)) = *fitting.next().expect(&what);
+                        assert!(fitting.next().is_none(), "{what}: two cases");
+                        let plan = plan(found);
+                        assert_eq!(plan.unbind, unbind, "{what}");
+                        assert_eq!(plan.take, take, "{what}");
+                        if take != Nothing {
+                            assert_eq!(plan.replaces, replaces, "{what}");
+                        }
+                        // Each is written once, and nothing that is there already.
+                        assert_eq!(plan.mark_unbound, !is_unbound, "{what}");
+                        let marks = is_settled && !has_keybindings;
+                        assert_eq!(plan.mark_keybindings, marks, "{what}");
+                        assert_eq!(plan.stamp, version.is_none(), "{what}");
+                    }
                 }
             }
         }
