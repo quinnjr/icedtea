@@ -304,6 +304,11 @@ impl Compositor {
     /// Boot a headless compositor on its own thread; returns once its socket
     /// exists. Panics (test context) on any boot failure.
     pub fn spawn() -> Compositor {
+        Compositor::spawn_with(icedtea_registry_schema::default_config())
+    }
+
+    /// [`spawn`](Self::spawn) with `config` instead of the defaults.
+    pub fn spawn_with(config: icedtea_registry_schema::Config) -> Compositor {
         ensure_headless_env();
 
         let (boot_tx, boot_rx) = crossbeam_channel::bounded::<(String, UnixStream)>(1);
@@ -452,10 +457,7 @@ impl Compositor {
             // `state` is declared after `display`/`runtime`/`backend` so that
             // ordinary end-of-scope drop order drops it first: `attach` hands
             // it a `Runtime` clone, which must not outlive the `Display`.
-            let mut state = icedtea_compositor::state::State::new(
-                icedtea_registry_schema::default_config(),
-                event_tx,
-            );
+            let mut state = icedtea_compositor::state::State::new(config, event_tx);
             state.wayland.attach(runtime.clone());
 
             // Same "harness cannot degrade" tone as the globals above, and
@@ -3174,6 +3176,25 @@ pub struct ScreencopyClient {
     queue: EventQueue<ClientState>,
     qh: QueueHandle<ClientState>,
     state: ClientState,
+}
+
+impl CapturedFrame {
+    /// The red, green and blue of the pixel at `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// In a format the headless renderer does not hand out.
+    #[must_use]
+    pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        // `Bgr888` is R, G, B in memory, and the 32-bit formats B, G, R.
+        let (bpp, order) = match self.format {
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => (4, [2, 1, 0]),
+            wl_shm::Format::Bgr888 => (3, [0, 1, 2]),
+            other => panic!("unexpected screencopy format {other:?}"),
+        };
+        let at = y * self.stride as usize + x * bpp;
+        order.map(|channel| self.bytes[at + channel])
+    }
 }
 
 impl ScreencopyClient {

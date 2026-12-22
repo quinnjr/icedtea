@@ -99,13 +99,15 @@ pub enum Shown {
     Missing,
 }
 
-/// What answers have come in: what is to be drawn again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct News {
-    /// Some title bar's icon may be another.
-    pub titles: bool,
-    /// So may the button symbols.
-    pub symbols: bool,
+impl Shown {
+    /// The serial of the pixels, if there are any.
+    #[must_use]
+    pub fn serial(&self) -> Option<u64> {
+        match self {
+            Shown::Icon(_, serial) => Some(*serial),
+            Shown::Pending | Shown::Missing => None,
+        }
+    }
 }
 
 /// The icons title bars have asked for so far. The worker starts, and reads
@@ -268,27 +270,25 @@ impl TitleIcons {
         Some((requests, answers))
     }
 
-    /// Take in what the worker has answered.
-    pub fn drain(&mut self) -> News {
-        let mut news = News::default();
+    /// Take in what the worker has answered. Returns whether there was
+    /// anything, and so whether some title bar may show another icon now.
+    pub fn drain(&mut self) -> bool {
+        let mut news = false;
         while let Some(answer) = self
             .worker
             .as_ref()
             .and_then(|(_, answers)| answers.try_recv().ok())
         {
-            self.take(answer, &mut news);
+            news |= self.take(answer);
         }
         news
     }
 
-    fn take(&mut self, answer: Answer, news: &mut News) {
+    fn take(&mut self, answer: Answer) -> bool {
         // From before a `refresh`, which has asked anew.
         if answer.epoch != self.epoch {
-            return;
+            return false;
         }
-        // Also when its window has changed its app since: it asks again then.
-        news.titles = true;
-        news.symbols |= answer.changed || matches!(answer.name, Name::Icon(_));
         self.waiting.remove(&answer.asker);
         if answer.changed {
             self.expire();
@@ -318,18 +318,19 @@ impl TitleIcons {
                 stale: false,
             });
         }
+        // Also when its window has changed its app since: it asks again then.
+        true
     }
 
     /// Wait for every answer that is out, for a test without an event loop.
     #[cfg(test)]
     pub fn settle(&mut self) {
-        let mut news = News::default();
         while !self.waiting.is_empty() {
             let (_, answers) = self.worker.as_ref().expect("a worker");
             let answer = answers
                 .recv_timeout(Duration::from_secs(20))
                 .expect("an answer");
-            self.take(answer, &mut news);
+            self.take(answer);
         }
     }
 }
@@ -566,11 +567,11 @@ mod tests {
         let (mut icons, _) = table(dir.path());
         let (mut read, write) = UnixStream::pair().expect("a pipe");
         icons.set_wake(write);
-        assert_eq!(icons.drain(), News::default());
+        assert!(!icons.drain());
         icons.app_icon(WindowId(1), "named", FG);
         read.set_read_timeout(Some(Duration::from_secs(20)))
             .expect("a timeout");
         read.read_exact(&mut [0]).expect("woken");
-        assert!(icons.drain().titles);
+        assert!(icons.drain());
     }
 }

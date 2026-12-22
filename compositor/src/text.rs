@@ -94,6 +94,18 @@ pub fn rasterize_title(
     );
     buffer.shape_until_scroll(true);
 
+    draw(buffer, swash, (width, height), pad_x, fg)
+}
+
+/// `buffer`'s text in the color `fg`, its alpha included, `pad_x` from the left
+/// of a `width x height` raster. `None` when that leaves it blank.
+fn draw(
+    mut buffer: cosmic_text::BorrowedWithFontSystem<'_, cosmic_text::Buffer>,
+    swash: &mut cosmic_text::SwashCache,
+    (width, height): (i32, i32),
+    pad_x: i32,
+    fg: [u8; 4],
+) -> Option<Vec<u8>> {
     let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
     let mut drew = false;
     buffer.draw(
@@ -187,39 +199,7 @@ pub fn rasterize_glyph(
     }
     buffer.shape_until_scroll(true);
 
-    let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
-    let mut drew = false;
-    buffer.draw(
-        swash,
-        cosmic_text::Color::rgba(fg[0], fg[1], fg[2], fg[3]),
-        |x, y, w, h, color| {
-            for dy in 0..h as i32 {
-                for dx in 0..w as i32 {
-                    let (tx, ty) = (x + dx, y + dy);
-                    if tx < 0 || ty < 0 || tx >= width || ty >= height {
-                        continue;
-                    }
-                    let a = color.a();
-                    if a == 0 {
-                        continue;
-                    }
-                    let i = ((ty * width + tx) * 4) as usize;
-                    // Same coverage-max rationale as `rasterize_title`.
-                    if a <= px[i + 3] {
-                        continue;
-                    }
-                    drew = true;
-                    let scale = |c: u8| ((c as u16 * a as u16) / 255) as u8;
-                    px[i] = scale(color.r());
-                    px[i + 1] = scale(color.g());
-                    px[i + 2] = scale(color.b());
-                    px[i + 3] = a;
-                }
-            }
-        },
-    );
-
-    if drew { Some(px) } else { None }
+    draw(buffer, swash, (width, height), 0, fg)
 }
 
 #[cfg(test)]
@@ -336,6 +316,27 @@ mod tests {
             px.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
             "glyph has opaque pixels"
         );
+    }
+
+    /// Mutation check: take the coverage alone for a pixel's alpha in `draw`,
+    /// and an unfocused window's symbols are at full strength.
+    #[test]
+    fn a_translucent_glyph_is_translucent() {
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut swash = cosmic_text::SwashCache::new();
+        let mut strongest = |alpha: u8| {
+            let fg = [255, 255, 255, alpha];
+            let px = rasterize_glyph(&mut fonts, &mut swash, "\u{2715}", 40, 28, fg);
+            let px = px.expect("glyph");
+            let strongest = px.as_chunks::<4>().0.iter().max_by_key(|p| p[3]);
+            *strongest.expect("a pixel")
+        };
+        let full = u16::from(strongest(255)[3]);
+        let half = strongest(128);
+        assert!(full > 128, "{full}");
+        let wanted = full * 128 / 255;
+        assert!(u16::from(half[3]).abs_diff(wanted) <= 1, "{half:?}");
+        assert!(half[0] <= half[3], "premultiplied: {half:?}");
     }
 
     #[test]

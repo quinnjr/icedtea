@@ -175,6 +175,12 @@ Layout and behaviour follow the Win10 spec; the look changes:
   generic icon, or the last colour's pixels, and font glyphs for buttons.
   Each window has at most one question out, so a client that keeps changing
   its app id cannot queue up work.
+- An answer redraws the title bars that show something else, and only those.
+  It configures no client, moves no focus and restacks nothing: an X11 window's
+  title bar, whose nodes lie among the windows, keeps its place there. While
+  the session is locked nothing is drawn; unlocking redraws every window.
+- An unfocused window's symbols are as dim as its title, drawn from the icon
+  theme or from the font.
 - Rasters are memoised like `title_rasters`, keyed additionally by the icon
   shown and the text colour; a theme change (palette reload) invalidates them.
 
@@ -201,7 +207,9 @@ order reversed. The B3 review loop is not interrupted for it.
 - Panel: the start logo and clipboard icon render; a window button carries
   its app's icon; a crowded taskbar collapses to icons with tooltips.
 - Compositor: title-bar icon and glyph rasters are memoised and invalidated
-  by a palette change; the title text shifts right by the icon's width.
+  by a palette change; the title text shifts right by the icon's width. An
+  icon that arrives for a covered X11 window stays covered, with
+  `raise_on_focus` off.
 - Manual check in the VM through `vagrant/verify.sh`, which gains a Start
   menu screenshot.
 

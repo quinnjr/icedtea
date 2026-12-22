@@ -1224,6 +1224,9 @@ type ButtonGlyphKey = (&'static str, i32, i32, [u8; 4]);
 
 /// One button symbol's memoized raster; the fields are `TitleRasterEntry`'s.
 struct ButtonGlyphEntry {
+    /// Which icon it shows ([`crate::icons::Shown::serial`]); `None` is the
+    /// font's glyph.
+    icon: Option<u64>,
     generation: u64,
     pixels: Option<Vec<u8>>,
 }
@@ -1242,6 +1245,13 @@ struct TitleRasterEntry {
 
 /// Left inset of the title text inside the band, in pixels.
 const TITLE_PAD_X: i32 = 8;
+
+/// The cell of a title bar's buttons that each symbol is rasterized into. All
+/// three rects share one size (`BUTTON_WIDTH x TITLE_BAR_HEIGHT`).
+fn button_cell(bar: Rectangle) -> (i32, i32) {
+    let cell = crate::decoration::button_rects(bar)[0];
+    (cell.width.max(1), cell.height.max(1))
+}
 
 /// The button symbols' icon names, `decoration::button_rects`' own order;
 /// for a maximized window the middle one restores.
@@ -3254,11 +3264,7 @@ impl State {
         // or fullscreen window's title is never drawn, and shaping it would
         // be pure waste on the most common client kind there is.
         let decorated = ssd && visible;
-        // All three button rects share one size (`BUTTON_WIDTH x
-        // TITLE_BAR_HEIGHT`); index 0 stands in for the cell every glyph is
-        // rasterized into.
-        let button_cell = crate::decoration::button_rects(bar)[0];
-        let (gw, gh) = (button_cell.width.max(1), button_cell.height.max(1));
+        let (gw, gh) = button_cell(bar);
         let button_fg = self.title_fg(focused);
         if decorated {
             let title = w.title.clone();
@@ -3468,17 +3474,18 @@ impl State {
     }
 
     /// Make sure every symbol of a title bar's buttons has a `width x height`
-    /// raster in `fg` in `button_glyph_cache`, drawing only the missing ones:
+    /// raster in `fg` in `button_glyph_cache`, drawing only what is not there:
     /// the theme's icon centered in the cell, or the font glyph where the
-    /// theme has none, or not yet: [`drain_title_icons`](Self::drain_title_icons)
-    /// drops what an answer replaces.
+    /// theme has none, or not yet.
     fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [u8; 4], maximized: bool) {
         for (name, glyph) in button_icons(maximized).into_iter().zip(BUTTON_GLYPHS) {
             let key = (name, width, height, fg);
-            if self.button_glyph_cache.contains_key(&key) {
+            let icon = self.title_icons.icon(name, fg);
+            let serial = icon.serial();
+            let known = self.button_glyph_cache.get(&key);
+            if known.is_some_and(|entry| entry.icon == serial) {
                 continue;
             }
-            let icon = self.title_icons.icon(name, fg);
             let pixels = if let crate::icons::Shown::Icon(icon, _) = icon {
                 let mut cell = vec![0; (width as usize) * (height as usize) * 4];
                 let px = crate::icons::ICON_PX;
@@ -3501,32 +3508,54 @@ impl State {
             };
             let generation = self.next_title_generation;
             self.next_title_generation += 1;
-            self.button_glyph_cache
-                .insert(key, ButtonGlyphEntry { generation, pixels });
+            let entry = ButtonGlyphEntry {
+                icon: serial,
+                generation,
+                pixels,
+            };
+            self.button_glyph_cache.insert(key, entry);
         }
     }
 
     /// Take in the icons the worker has found since, and draw the title bars
-    /// that waited for them.
+    /// that show another now.
     pub fn drain_title_icons(&mut self) {
-        let news = self.title_icons.drain();
-        if news.symbols {
-            // Unlike a title, a symbol is not compared with the icon it shows.
-            self.button_glyph_cache.clear();
-        }
-        // Whatever is locked away is drawn when it comes back, as ever.
-        if !news.titles || self.session_locked {
+        // What is locked away is drawn when it comes back
+        // (`session_lock_changed`).
+        if !self.title_icons.drain() || self.session_locked {
             return;
         }
-        // Only the title bars: an icon is no reason to configure a client,
-        // which may be on its way out, or to move the focus.
-        let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
+        // All of them before any is drawn: they share the button symbols.
+        let visible = self.window_manager.visible_windows();
+        let mut ids: Vec<WindowId> = visible.iter().map(|w| w.id).collect();
+        ids.retain(|id| self.wayland.is_backed(*id) && self.title_bar_is_stale(*id));
+        // Only the title bars: an icon is no reason to configure a client, to
+        // move the focus or to restack anything.
         for id in ids {
-            if self.wayland.is_backed(id) {
-                self.sync_decoration(id);
-            }
+            self.sync_decoration(id);
         }
-        self.restack();
+    }
+
+    /// Whether the title bar drawn for `id` shows an icon or a symbol that is
+    /// no longer the one to show. Asks for those that are out of date.
+    fn title_bar_is_stale(&mut self, id: WindowId) -> bool {
+        let Some(w) = self.window_manager.get(id) else {
+            return false;
+        };
+        let (app_id, maximized) = (w.app_id.clone(), w.maximized);
+        let bar = crate::decoration::title_bar_rect(w.geometry);
+        let fg = self.title_fg(w.focused);
+        let icon = self.title_icons.app_icon(id, &app_id, fg);
+        let Some(drawn) = self.title_rasters.get(&id) else {
+            return false;
+        };
+        let (width, height) = button_cell(bar);
+        drawn.key.1 != icon
+            || button_icons(maximized).into_iter().any(|name| {
+                let icon = self.title_icons.icon(name, fg).serial();
+                let drawn = self.button_glyph_cache.get(&(name, width, height, fg));
+                drawn.is_none_or(|drawn| drawn.icon != icon)
+            })
     }
 
     /// Wire the pipe [`crate::icons::TitleIcons`]' worker wakes the loop with.
@@ -9315,10 +9344,9 @@ impl wlr::SeatHandler for State {
         // own I-beam rides back onto the desktop.
         self.apply_cursor_shape(wlr::CursorShape::Default);
         if !locked {
-            match self.focused_id() {
-                Some(id) => self.sync_window_to_scene(id),
-                None => self.sync_seat_focus(),
-            }
+            // Every window, not only the focused one: whatever changed about
+            // any of them meanwhile (a title, an icon) was not shown.
+            self.sync_scene();
         }
         // Same emit-then-flush pattern as `gesture_began`/`apply_switch_toggle`:
         // `emit` only queues, so the signal reaches `dbus_tx` (and the shell)
@@ -12779,7 +12807,6 @@ mod tests {
     fn draw_with_icons(state: &mut State, draw: impl Fn(&mut State)) {
         draw(state);
         state.title_icons.settle();
-        state.button_glyph_cache.clear();
         draw(state);
     }
 
@@ -12829,8 +12856,9 @@ mod tests {
 
     /// The buttons show the theme's symbols in the title's text color, once
     /// each; a maximized window's middle button is restore.
-    // Mutation check: ignore `maximized` in `button_icons`, or drop the
-    // `contains_key` early-out, and an assertion fails.
+    // Mutation check: ignore `maximized` in `button_icons`, or drop the early
+    // `continue`, or do it whatever icon the entry has, and an assertion
+    // fails.
     #[test]
     fn button_symbols_are_memoized_and_a_maximized_window_shows_restore() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -12892,6 +12920,57 @@ mod tests {
             [0x10, 0x20, 0x30, 0x80],
             "an unfocused window's symbols are dimmed, premultiplied"
         );
+    }
+
+    /// An answer concerns the title bars that show something else, and no
+    /// others.
+    // Mutation check: drop either half of `title_bar_is_stale`, or have it
+    // say yes to all, and an assertion fails.
+    #[test]
+    fn an_answer_redraws_only_what_it_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.title_icons = icons_in(dir.path());
+        let geometry = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let bar = crate::decoration::title_bar_rect(geometry);
+        let (width, height) = button_cell(bar);
+        let windows = &mut state.window_manager;
+        let named = windows.add_window("plain.app", "a", 1, geometry);
+        let unknown = windows.add_window("no.such.app", "b", 1, geometry);
+        let draw = |state: &mut State, id: WindowId| {
+            let focused = state.window_manager.get(id).expect("a window").focused;
+            let fg = state.title_fg(focused);
+            state.ensure_title_raster(id, "t".into(), bar, focused);
+            state.ensure_button_glyphs(width, height, fg, false);
+        };
+        let stale = |state: &mut State| [named, unknown].map(|id| state.title_bar_is_stale(id));
+        assert_eq!(stale(&mut state), [false; 2], "never drawn");
+        draw(&mut state, named);
+        draw(&mut state, unknown);
+        assert_eq!(stale(&mut state), [false; 2], "nothing has come");
+
+        state.title_icons.settle();
+        assert_eq!(stale(&mut state), [true; 2], "the symbols have");
+        draw(&mut state, unknown);
+        state.title_icons.settle();
+        draw(&mut state, unknown);
+        for focused in [true, false] {
+            let fg = state.title_fg(focused);
+            state.ensure_button_glyphs(width, height, fg, false);
+        }
+        assert_eq!(stale(&mut state), [true, false], "and one app's icon");
+        draw(&mut state, named);
+        state.title_icons.settle();
+        assert_eq!(stale(&mut state), [false; 2]);
+
+        state.button_glyph_cache.clear();
+        assert_eq!(stale(&mut state), [true; 2], "the symbols alone");
     }
 
     /// Without the theme's symbols the buttons fall back to font glyphs, and

@@ -487,13 +487,17 @@ impl SsdFactory for AnyWindowBackend {
 ///
 /// One struct rather than three maps because they share a lifetime exactly:
 /// they are created together the first time a window needs decorations and
-/// destroyed together when it stops (`sync_ssd`) or dies (`remove_ssd`).
+/// destroyed together when it stops (`sync_ssd`) or dies (`remove_ssd`). An
+/// X11 window's live in the toplevel band, beside the windows, and are only
+/// disabled when it stops: their place in the stacking order is the window's.
 /// The two `Option`s inside are the pieces that can legitimately be absent
 /// while the band itself exists: a title that rasterized to nothing (an
 /// empty title, or no font on the machine with the glyphs for it), and a
 /// button rect wlroots refused to create. Neither is a reason to drop the
 /// band -- a decoration degrades, it never fails the window.
 struct SsdVisual {
+    /// Whether its nodes are enabled. They always are but for an X11 window's.
+    shown: bool,
     /// The title-bar band, the full width of the frame.
     band: wlr::RectId,
     /// The rasterized title, sitting over the band's left-hand span.
@@ -1123,7 +1127,7 @@ impl Wayland {
     /// itself untouched, since color is a rect property and the glyph
     /// buffer just rides on top of it.
     ///
-    /// Removes (rather than merely hides) every node when `ssd` is `false`
+    /// Removes (rather than merely hides) an xdg window's nodes when `ssd` is `false`
     /// or the window isn't currently visible: a hidden decoration is cheaper
     /// to recreate than to keep, and unlike the old root-rect scheme there is
     /// no stacking-order reason to keep it around invisible.
@@ -1148,8 +1152,17 @@ impl Wayland {
         active_button: Option<(usize, ButtonState)>,
     ) {
         if !ssd || !visible {
-            self.remove_ssd(id);
-            return;
+            // An X11 window's nodes have a place among the windows, which new
+            // ones would not get back.
+            // It gets them now if it has none, so that they have it too.
+            if !matches!(self.backend(id), Some(AnyWindowBackend::X11(_))) {
+                self.remove_ssd(id);
+                return;
+            }
+            if self.ssd.contains_key(&id) {
+                self.show_ssd(id, false);
+                return;
+            }
         }
         let Some(runtime) = self.runtime.clone() else {
             return;
@@ -1196,6 +1209,7 @@ impl Wayland {
             self.ssd.insert(
                 id,
                 SsdVisual {
+                    shown: true,
                     band,
                     title: None,
                     title_generation: None,
@@ -1205,8 +1219,16 @@ impl Wayland {
                 },
             );
         }
+        self.show_ssd(id, ssd && visible);
         let Some(visual) = self.ssd.get_mut(&id) else {
             return;
+        };
+        // A node that is made later goes on top of its siblings, which for an
+        // X11 window are other windows too: it belongs right above `on`.
+        let place = |node: Option<wlr::NodeId>, on: wlr::RectId| {
+            if let (Some(node), Some(on)) = (node, runtime.rect_node(on)) {
+                runtime.place_node_above(node, on);
+            }
         };
 
         runtime.set_rect_size(visual.band, width, height);
@@ -1227,6 +1249,9 @@ impl Wayland {
             let slot = &mut visual.buttons[i];
             if slot.is_none() {
                 *slot = make_ssd_rect(r.width.max(1), r.height.max(1), color);
+                if let Some(rect) = *slot {
+                    place(runtime.rect_node(rect), visual.band);
+                }
             }
             let Some(rect) = *slot else { continue };
             runtime.set_rect_size(rect, r.width.max(1), r.height.max(1));
@@ -1252,6 +1277,9 @@ impl Wayland {
                             }
                             visual.button_glyphs[i] =
                                 make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                            if let Some(buffer) = visual.button_glyphs[i] {
+                                place(runtime.buffer_node(buffer), rect);
+                            }
                         }
                         visual.button_glyph_generations[i] =
                             visual.button_glyphs[i].map(|_| raster.generation);
@@ -1290,6 +1318,9 @@ impl Wayland {
                             runtime.remove_buffer(stale);
                         }
                         visual.title = make_ssd_buffer(raster.width, raster.height, raster.pixels);
+                        if let Some(buffer) = visual.title {
+                            place(runtime.buffer_node(buffer), visual.band);
+                        }
                     }
                     // Only claim the generation if a node actually holds it:
                     // a refused `add_buffer_in_toplevel` must be retried on
@@ -1306,6 +1337,30 @@ impl Wayland {
                 }
                 visual.title_generation = None;
             }
+        }
+    }
+
+    /// Enable or disable `id`'s SSD nodes, where they are.
+    fn show_ssd(&mut self, id: WindowId, shown: bool) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let Some(visual) = self.ssd.get_mut(&id).filter(|ssd| ssd.shown != shown) else {
+            return;
+        };
+        visual.shown = shown;
+        let rects = [Some(visual.band)].into_iter().chain(visual.buttons);
+        let buffers = [visual.title].into_iter().chain(visual.button_glyphs);
+        let nodes = rects
+            .flatten()
+            .filter_map(|rect| runtime.rect_node(rect))
+            .chain(
+                buffers
+                    .flatten()
+                    .filter_map(|buffer| runtime.buffer_node(buffer)),
+            );
+        for node in nodes {
+            runtime.set_node_enabled(node, shown);
         }
     }
 
@@ -1336,11 +1391,11 @@ impl Wayland {
         }
     }
 
-    /// How many SSD title bars are currently tracked -- one per decorated
+    /// How many SSD title bars are currently shown -- one per decorated
     /// window, whatever it is made of. Introspection for tests; nothing in a
     /// real boot needs to count these itself.
     pub fn ssd_rect_count(&self) -> usize {
-        self.ssd.len()
+        self.ssd.values().filter(|ssd| ssd.shown).count()
     }
 }
 

@@ -17,8 +17,8 @@ use std::time::Duration;
 use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
     Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
-    PopupGravity, PopupSpec, SessionLockClient, TestClient, TextInputClient, TouchClient,
-    VirtualKeyboardClient, VirtualPointerClient,
+    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, TestClient, TextInputClient,
+    TouchClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1557,6 +1557,44 @@ fn the_focused_window_has_the_keyboard_after_a_menu_whose_window_goes() {
         );
         b.detach();
     }
+}
+
+/// What changed about an unfocused window behind the lock screen shows when
+/// it comes off.
+///
+/// Mutation check: sync only the focused window in `session_lock_changed` and
+/// the title bar keeps its old title.
+#[test]
+fn an_unlock_redraws_every_title_bar() {
+    let comp = Compositor::spawn();
+    let mut a = TestClient::map_decorated_toplevel(&comp.socket, "a.app", "");
+    let at = comp.snapshot().windows[0].geometry;
+    let _b = TestClient::map_toplevel(&comp.socket, "b.app", "b");
+    let mut screen = ScreencopyClient::spawn(&comp.socket);
+    // Where the title starts, right of any icon, which `b` leaves clear.
+    let mut title = || {
+        let frame = screen.capture();
+        let rows = at.y + 2..at.y + 22;
+        rows.flat_map(|y| (at.x + 28..at.x + 68).map(move |x| (x, y)))
+            .map(|(x, y)| frame.rgb(x as usize, y as usize))
+            .collect::<Vec<_>>()
+    };
+    comp.settle();
+    let before = title();
+    assert!(before.iter().all(|px| *px == before[0]), "nothing there");
+
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "the session is not locked");
+    a.set_title("MMMM");
+    comp.wait_event(|e| {
+        matches!(e, Event::WindowUpdated { update, .. }
+            if update.title.as_deref() == Some("MMMM"))
+    });
+    locker.unlock();
+    comp.settle();
+    assert!(!comp.session_locked());
+    assert_ne!(title(), before, "the title came while locked");
 }
 
 /// A window that unmapped is not to be configured until its client commits to
