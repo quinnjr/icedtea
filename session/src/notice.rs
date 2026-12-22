@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use icedtea_registry_schema::Power;
-use zbus::blocking::connection::Builder;
+use zbus::connection::Builder;
 use zbus::zvariant::Value;
 
 /// When the session is locked without anyone asking for it, by the settings that are in
@@ -316,7 +316,7 @@ fn deliver<T: Clone + std::fmt::Debug>(
 fn show(warning: Option<Warning>, replaces: u32) -> zbus::Result<u32> {
     let name = "org.freedesktop.Notifications";
     let path = "/org/freedesktop/Notifications";
-    let bus = Builder::session()?.method_timeout(ANSWER).build()?;
+    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
     match bus.call_method(Some(name), path, Some(name), "GetServerInformation", &()) {
         // That it does not know the question is an answer.
         Ok(_) | Err(zbus::Error::MethodError(..)) => {}

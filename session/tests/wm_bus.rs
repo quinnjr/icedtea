@@ -196,10 +196,15 @@ fn a_compositor_that_stalls_does_not_block_the_daemon() {
         .expect("build the client connection");
     let (done, is_done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = done.send(ZbusWmClient::with_connection(conn).is_locked());
+        let wm = ZbusWmClient::with_connection(conn);
+        let _ = done.send((wm.is_locked(), wm.contract_mismatch()));
     });
-    let is_locked = is_done.recv_timeout(Duration::from_secs(10));
-    assert_eq!(is_locked, Ok(true));
+    let (is_locked, complaint) = is_done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("it is not waited for without end");
+    assert!(is_locked);
+    let complaint = complaint.expect("a complaint");
+    assert!(!complaint.contains("restart"), "not outdated: {complaint}");
 }
 
 /// A retained subscriber records the compositor's changes in order, and a
@@ -326,7 +331,7 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
     };
     let wm = fake.client();
 
-    assert_eq!(wm.read_contract_version(), Some(6));
+    assert_eq!(wm.read_contract_version(), Ok(Some(6)));
     let complaint = wm
         .contract_mismatch()
         .expect("a v6 compositor must be flagged");

@@ -70,6 +70,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, SeqEvent, Snapshot, WindowId};
+use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::OwnedValue;
@@ -585,15 +586,22 @@ fn current_uid() -> Option<u32> {
 /// ever blocks this handler thread. These calls (`spawn_app`, `quit`) are
 /// rare enough that one extra connection setup each is negligible.
 fn caller_uid(sender: &str) -> Option<u32> {
-    let conn = Connection::session().ok()?;
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "GetConnectionCredentials",
-            &(sender,),
-        )
+    let reply = zbus::connection::Builder::session()
+        .and_then(|builder| bus::connect(builder, bus::PATIENCE))
+        .and_then(|conn| {
+            conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionCredentials",
+                &(sender,),
+            )
+        });
+    let reply = reply
+        .inspect_err(|err| {
+            let is_timeout = bus::is_timeout(err);
+            tracing::error!(%err, is_timeout, sender, "the bus does not say who calls");
+        })
         .ok()?;
     let creds: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
     creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())

@@ -327,7 +327,7 @@ fn inhibit_sends_the_reviewed_who_what_and_mode() {
 }
 
 /// It can change, and an old logind may not have it.
-// Mutation check: misspell the property, or take it for ms.
+// Mutation check: misspell the property, take it for ms, or forget what it said.
 #[test]
 fn how_long_sleep_can_be_held_up_is_asked_each_time() {
     let Some(fake) = fake_logind("how_long_sleep_can_be_held_up_is_asked_each_time") else {
@@ -343,6 +343,11 @@ fn how_long_sleep_can_be_held_up_is_asked_each_time() {
         *fake.recorded.inhibit_delay_max_usec.lock().unwrap() = says;
         assert_eq!(logind.inhibit_delay_max(), max);
     }
+    *fake.recorded.inhibit_delay_max_usec.lock().unwrap() = Some(1_000_000);
+    assert_eq!(logind.inhibit_delay_max(), Duration::from_secs(1));
+    // It does not say this time.
+    *fake.recorded.inhibit_delay_max_usec.lock().unwrap() = None;
+    assert_eq!(logind.inhibit_delay_max(), Duration::from_secs(1));
 }
 
 /// It grants the inhibitor, and then answers nothing more.

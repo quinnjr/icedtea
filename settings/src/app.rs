@@ -482,7 +482,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 // purpose, whatever the user puts back.
                 Err(err) => {
                     m.maybe_applied.push((*shipped).clone());
-                    m.warn(format!("Failed to save: {err}"));
+                    if err.contains(icedtea_registry::client::NO_ANSWER) {
+                        m.warn(format!("Your changes may not be saved: {err}"));
+                    } else {
+                        m.warn(format!("Failed to save: {err}"));
+                    }
                 }
             }
             Cmd::None
@@ -1276,6 +1280,21 @@ pub(crate) mod tests {
             "Failed to save: disk on fire",
             "a failure the model stays dirty for must still be readable"
         );
+
+        // It may have been written after all.
+        let snapshot = shipped(&m);
+        let late = format!(
+            "registry unavailable: {}",
+            icedtea_registry::client::NO_ANSWER
+        );
+        let result = Err(late);
+        let answer = Msg::Applied {
+            shipped: snapshot,
+            result,
+        };
+        update(&mut m, answer);
+        let said = "Your changes may not be saved: ";
+        assert!(m.is_dirty() && m.status.starts_with(said), "{}", m.status);
     }
 
     /// Apply saves all but what is damaged, which stays and is named, and leaves

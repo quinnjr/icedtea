@@ -179,13 +179,19 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
     }
 }
 
+/// Whether the bus says so of a compositor that is not there, and not the compositor.
+fn is_absence(error: &str) -> bool {
+    let names = ["ServiceUnknown", "NameHasNoOwner", "NoReply"];
+    let error = error.strip_prefix("org.freedesktop.DBus.Error.");
+    error.is_some_and(|error| names.contains(&error))
+}
+
 impl ZbusWmClient {
     /// Open the session bus with [`COMPOSITOR_CALL_TIMEOUT`] on every call
     /// made through it. `Err` if the bus is unavailable.
     pub fn new() -> zbus::Result<Self> {
-        let conn = zbus::blocking::connection::Builder::session()?
-            .method_timeout(COMPOSITOR_CALL_TIMEOUT)
-            .build()?;
+        let bus = zbus::connection::Builder::session()?;
+        let conn = icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)?;
         Ok(Self::with_connection(conn))
     }
 
@@ -204,13 +210,21 @@ impl ZbusWmClient {
     /// The contract mismatch between the compositor and this build, or `None`
     /// when they agree. Public so the `wm_bus` test can pin the v6 case.
     pub fn contract_mismatch(&self) -> Option<String> {
-        version_mismatch(self.read_contract_version(), COMPOSITOR_CONTRACT_VERSION)
+        match self.read_contract_version() {
+            Ok(remote) => version_mismatch(remote, COMPOSITOR_CONTRACT_VERSION),
+            Err(err) => Some(format!(
+                "the compositor does not say which contract it speaks: {err}"
+            )),
+        }
     }
 
-    /// Read the compositor's advertised `Version` property. `None` when the
-    /// property is absent or unreadable — itself reported as a mismatch by
-    /// [`version_mismatch`].
-    pub fn read_contract_version(&self) -> Option<u32> {
+    /// Read the compositor's advertised `Version` property. `None` when it has none —
+    /// itself reported as a mismatch by [`version_mismatch`].
+    ///
+    /// # Errors
+    ///
+    /// When it does not answer, or is not there.
+    pub fn read_contract_version(&self) -> zbus::Result<Option<u32>> {
         // Not through a proxy that caches: to fill that takes a call without a time limit.
         let get = (COMPOSITOR_IFACE, "Version");
         let reply = self.conn.call_method(
@@ -220,8 +234,12 @@ impl ZbusWmClient {
             "Get",
             &get,
         );
-        let version = reply.ok()?.body().deserialize::<OwnedValue>().ok()?;
-        version.try_into().ok()
+        let version = match reply {
+            Ok(reply) => reply.body().deserialize::<OwnedValue>()?,
+            Err(zbus::Error::MethodError(name, ..)) if !is_absence(&name) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(version.try_into().ok())
     }
 
     fn call(&self, member: &str) -> zbus::Result<zbus::Message> {

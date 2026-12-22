@@ -17,13 +17,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
 
 use crate::logind::Logind;
-use crate::wm_client::{COMPOSITOR_CALL_TIMEOUT, LockState, WmClient};
+use crate::wm_client::{LockState, WmClient};
 
 /// How long `Lock()` waits for the compositor to confirm the session actually
 /// locked before replying with an error. `Session.Lock` only *sets*
@@ -118,24 +119,29 @@ impl BusCallerAuth {
     /// Open a short-lived connection to resolve a caller's credentials.
     fn open(&self) -> zbus::Result<Connection> {
         let bus = match &self.address {
-            Some(address) => zbus::blocking::connection::Builder::address(address.as_str())?,
-            None => zbus::blocking::connection::Builder::session()?,
+            Some(address) => zbus::connection::Builder::address(address.as_str())?,
+            None => zbus::connection::Builder::session()?,
         };
-        bus.method_timeout(COMPOSITOR_CALL_TIMEOUT).build()
+        bus::connect(bus, bus::PATIENCE)
     }
 }
 
 impl CallerAuth for BusCallerAuth {
     fn caller_uid(&self, sender: &str) -> Option<u32> {
-        let conn = self.open().ok()?;
-        let reply = conn
-            .call_method(
+        let reply = self.open().and_then(|conn| {
+            conn.call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
                 Some("org.freedesktop.DBus"),
                 "GetConnectionCredentials",
                 &(sender,),
             )
+        });
+        let reply = reply
+            .inspect_err(|err| {
+                let is_timeout = bus::is_timeout(err);
+                tracing::error!(%err, is_timeout, sender, "the bus does not say who calls");
+            })
             .ok()?;
         let creds: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
         creds.get("UnixUserID").and_then(|v| u32::try_from(v).ok())
@@ -388,10 +394,9 @@ pub enum Claim {
 pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
-    let conn = zbus::blocking::connection::Builder::session()?
-        .method_timeout(COMPOSITOR_CALL_TIMEOUT)
-        .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?
-        .build()?;
+    let bus = zbus::connection::Builder::session()?
+        .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?;
+    let conn = bus::connect(bus, bus::PATIENCE)?;
     // By default a name that is taken is waited for, and that is no error.
     let flags = zbus::fdo::RequestNameFlags::DoNotQueue;
     match conn.request_name_with_flags(SESSION_BUS_NAME, flags.into()) {
@@ -402,6 +407,10 @@ pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
     let bus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
     // An error if it is gone again.
     let owner = bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?)?;
+    // An earlier try that the bus got to only after we gave up on it. It is gone soon.
+    if owner == std::process::id() {
+        return Err(zbus::Error::NameTaken);
+    }
     let owner = executable(owner);
     let own = executable(std::process::id());
     Ok(match owner {

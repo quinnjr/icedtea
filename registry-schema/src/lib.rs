@@ -28,6 +28,7 @@ pub mod workspaces;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use icedtea_registry::client::NO_ANSWER;
 use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Schema, Value};
 
 pub use appearance::{Appearance, Palette};
@@ -396,6 +397,10 @@ pub(crate) fn fixed<T>(
     reg.seq()?;
     let err = match read() {
         Ok(value) => return Ok(value),
+        // The key may be as good as any.
+        Err(RegistryError::Unavailable(err)) if err == NO_ANSWER => {
+            return Err(RegistryError::Unavailable(err));
+        }
         Err(err) => err,
     };
     tracing::warn!(%path, %err, "using the default of an unreadable registry key");
