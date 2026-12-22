@@ -477,6 +477,36 @@ fn a_locker_gets_the_socket_that_the_compositor_has_for_it() {
     }
 }
 
+/// It is a connection that comes before any socket, and not one for lockers.
+#[test]
+fn a_locker_does_not_get_the_connection_of_the_daemon() {
+    const NAME: &str = "a_locker_does_not_get_the_connection_of_the_daemon";
+    if std::env::var_os("WAYLAND_SOCKET").is_none() {
+        // Again, in a process that was started with one.
+        let again = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", NAME])
+            .env("WAYLAND_SOCKET", "99")
+            .output()
+            .expect("run it again");
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(
+            again.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+    let session = Session::new(LockScreen::Unlocked, "");
+    let mut policy = session.policy("");
+    let log = session.dir.path().join("lockers");
+    policy.locker_command = Some(format!(
+        "echo socket=$WAYLAND_SOCKET $$ >> {}; exec sleep 60",
+        log.display()
+    ));
+    session.flow.set_policy(policy);
+    session.flow.on_lock();
+    assert_eq!(session.wait_for_lockers(1)[0].0, "socket=");
+}
+
 /// A locker that fails before it locks leaves the desktop open.
 #[test]
 fn a_lock_that_was_asked_for_is_tried_again() {

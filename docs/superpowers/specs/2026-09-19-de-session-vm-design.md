@@ -304,19 +304,23 @@ compositor refuses a lock that it does not want. The rule:
   configured one, and not by another that is started by hand.
 
 The socket for lockers is a second one, `icedtea-locker-wayland-0` for `wayland-0`,
-which the compositor opens when the session daemon asks for it (`LockerDisplay()`). It
+which the compositor opens as it starts, and whose path `LockerDisplay()` tells. It
 has a security context of its own by which the compositor knows who came through it,
 with a random number in it, as anyone can give theirs any name. `locker_command` finds
 it as its `WAYLAND_DISPLAY`. So it may be a script, or `chayang -d 10 && swaylock`:
 each program in it comes through that socket. Only a command that has something else
 start the locker, like `systemd-run` or the bus, does not get there. That one can lock
 an open session, but not take over after a crash or the compositor's own lock.
+A sandboxed app that is started from there, as in `swaylock; flatpak run …`, gets no
+Wayland, as there is no context within another. It needs the ordinary socket:
+`WAYLAND_DISPLAY=${WAYLAND_DISPLAY##*icedtea-locker-}` in front of the command.
 
 **This does not keep out a program that runs as the user outside of any sandbox.** Such
-a one can ask for the socket as well, or connect to it, and so take over a lock whose
+a one can connect to the socket as well, and so take over a lock whose
 locker has died and unlock. It could also change `locker_command`. The same goes for
-whatever the locker itself starts, and for an app in a sandbox that may talk to
-`org.icedtea.Compositor` and also gets to see the runtime directory.
+whatever the locker itself starts, and for an app in a sandbox that gets to see the
+runtime directory itself, and not only a socket of its own in it. A sandbox that sets no
+security context counts as no sandbox at all.
 
 A sandboxed app is refused the lock and nothing else. It finds the same protocols as
 any other client, also those to take pictures of the screen, to read the clipboard, to
@@ -326,7 +330,7 @@ filter for them yet.
 *A display that does not show the lock.* As long as one that is on has not shown a
 frame without the desktop, the session does not count as locked for anyone who asks,
 and no locker is told that it is, and one that is not may not unlock. After 4 s a
-notice says so and names the display. To switch it off or to unplug it helps.
+notice says so and names the display, or all that it may be. To switch it off or to unplug it helps.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why

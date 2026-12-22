@@ -5,6 +5,7 @@
 #[path = "support/binary.rs"]
 mod binary;
 
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -256,7 +257,7 @@ fn no_client_is_served_before_the_lock() {
                 .into_iter()
                 .find(|name| !before.contains(name));
             if let Some(name) = new
-                && std::os::unix::net::UnixStream::connect(runtime_dir().join(&name)).is_ok()
+                && UnixStream::connect(runtime_dir().join(&name)).is_ok()
             {
                 break name;
             }
@@ -433,6 +434,44 @@ fn a_dead_locker_is_not_replaced_by_just_anyone() {
     std::fs::remove_file(&path).expect("remove");
     let locker = locked_by_a_locker(&session);
     unlock(&session, locker);
+}
+
+/// `until swaylock; do sleep 1; done` outlives the compositor, and the session daemon
+/// starts no other as long as it runs.
+#[test]
+fn a_locker_that_keeps_trying_gets_in_after_a_crash() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (compositor, _socket) = session.start();
+    let path = session.call::<String>("LockerDisplay").expect("a socket");
+    drop(locked_by_a_locker(&session));
+    session.crash(compositor);
+    assert!(UnixStream::connect(&path).is_err(), "control");
+    let (_compositor, _socket) = session.start();
+    wait_for("the socket", || UnixStream::connect(&path).ok());
+    let mut locker = SessionLockClient::spawn(&path);
+    locker.lock();
+    assert!(locker.wait_locked(), "never locked");
+    unlock(&session, locker);
+}
+
+#[test]
+fn the_compositor_stops_listening_when_a_context_is_closed() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start();
+    let common = runtime_dir().join(&socket);
+    let path = runtime_dir().join(format!("{socket}-closed"));
+    let context =
+        ContextSocket::open(&common, path.clone(), "org.flatpak", "1").expect("a sandbox");
+    // Closing it removes the file, which alone would keep others out.
+    let kept = runtime_dir().join(format!("{socket}-kept"));
+    std::fs::rename(path, &kept).expect("rename");
+    assert!(UnixStream::connect(&kept).is_ok(), "control");
+    drop(context);
+    wait_for("the end of it", || UnixStream::connect(&kept).err());
 }
 
 /// An app in a sandbox could show a password prompt of its own, or unlock once the

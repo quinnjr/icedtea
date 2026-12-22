@@ -358,12 +358,13 @@ pub fn run() -> wlr::Result<()> {
     }
 
     let dbus_quit_signal = Arc::new(AtomicBool::new(false));
-    let (_dbus_conn, dbus_emitter_thread) = dbus::spawn_service(
+    let (dbus_conn, dbus_emitter_thread) = dbus::spawn_service(
         dbus_events_rx,
         cmd_tx,
         dbus_quit_signal.clone(),
         cmd_wake_write,
     );
+    dbus::open_locker_socket(&dbus_conn);
 
     let wallpaper_path = resolve_wallpaper(
         state.config.appearance.wallpaper.as_deref(),
