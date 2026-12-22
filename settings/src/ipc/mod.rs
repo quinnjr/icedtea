@@ -171,8 +171,9 @@ pub struct Workers {
 }
 
 /// How long [`Workers::shutdown`] waits for a worker to finish what it is
-/// doing. A `redb` commit plus a blocking `ReloadConfig` is the long case.
-pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// doing. The long case is an Apply that waits behind a blocking `ReloadConfig`, which has
+/// 20 s.
+pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl Workers {
     /// The handles the model folds `Cmd::Task`s onto.
@@ -343,8 +344,39 @@ mod tests {
         assert!(inbox.try_recv().is_none(), "one answer");
     }
 
+    /// The window is closed while more than one Apply waits.
+    // Mutation check: stop as soon as nobody listens to the answers.
+    #[test]
+    fn each_apply_from_before_the_window_was_closed_is_saved() {
+        let registry = crate::app::tests::direct_registry();
+        let (inbox, tx) = icedtea_ui::view::Inbox::<crate::app::Msg>::new().expect("inbox");
+        let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
+        let handles = super::WorkerHandles {
+            answers: Some(tx),
+            ..handles
+        };
+        let mut saved = icedtea_registry_schema::default_config();
+        for accent in ["#000001", "#000002", "#000003"] {
+            let since = saved.clone();
+            saved.appearance.palette.accent = accent.to_string();
+            handles.apply(saved.clone(), vec![since], registry.clone());
+        }
+        drop(inbox);
+        let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus".to_string());
+        let workers = super::Workers {
+            reload: super::reload::spawn_worker_on_bus(reload_rx, nowhere),
+            handles,
+            portal: None,
+            fs: None,
+        };
+        workers.shutdown();
+        let stored = icedtea_registry_schema::Config::load(&registry).expect("read back");
+        assert_eq!(stored.appearance.palette.accent, "#000003");
+    }
+
     /// The worker is gone, before it got a request, over it, or with it still to come: each
-    /// is answered once, the user is told, and only what it had begun to write may be saved.
+    /// is answered once, the user is told, and only what it had begun to write may be saved,
+    /// which they are still told after the next ones.
     // Mutation check: answer for what could not be sent only, for the last one only, or
     // twice; or take any of them for one that may be saved, or none.
     #[test]
@@ -401,6 +433,7 @@ mod tests {
                 assert!(!m.applying.is_empty(), "{what}");
                 update(&mut m, inbox.try_recv().expect("an answer"));
                 assert!(m.status.contains("saved. Restart"), "{}", m.status);
+                assert_eq!(m.status.contains("may not be"), has_begun, "{what}");
             }
             assert!(inbox.try_recv().is_none(), "{what}");
             assert!(m.applying.is_empty() && m.is_dirty(), "{what}");

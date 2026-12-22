@@ -50,11 +50,13 @@ impl Answer {
         }
     }
 
-    /// Returns whether there is still an app to give it to.
-    fn give(mut self, result: Result<(ReloadOutcome, Vec<String>), String>) -> bool {
+    /// To nobody, if the app is gone.
+    fn give(mut self, result: Result<(ReloadOutcome, Vec<String>), String>) {
         let shipped = Arc::clone(&self.cfg);
         let answer = Msg::Applied { shipped, result };
-        self.to.take().is_none_or(|to| to.send(answer).is_ok())
+        if let Some(to) = self.to.take() {
+            let _ = to.send(answer);
+        }
     }
 }
 
@@ -86,8 +88,8 @@ const CONFIG_RELOADED: &str = "ConfigReloaded";
 /// `ipc::portal::PORTAL_CONNECT_TIMEOUT`, sized the same way.
 const WATCH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Start the worker. It returns when every `Inbox` is dropped (the app exited)
-/// or the request channel closes.
+/// Start the worker. It returns at a `Shutdown`, or when the request channel closes: what
+/// was queued before the window was closed is still to be saved.
 ///
 /// Unlike shell's worker it does **not** `process::exit` on a D-Bus failure:
 /// settings is a foreground app with no unit that would restart it, and a dead
@@ -165,10 +167,7 @@ pub fn spawn_worker_on_bus(
                 // The snapshot travels back with the answer: `update`
                 // re-baselines `saved` from *this* config, not from whatever
                 // the working copy has become while the write was in flight.
-                if !answer.give(apply_and_reload(&cfg, &since, &registry, &client)) {
-                    // Every Inbox is gone: the app exited.
-                    return;
-                }
+                answer.give(apply_and_reload(&cfg, &since, &registry, &client));
             }
         })
         // Fix wave: `.expect` here panicked the whole app at boot under
