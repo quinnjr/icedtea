@@ -60,6 +60,11 @@ const KILL_GRACE: Duration = Duration::from_millis(500);
 /// The most helpers stuck like that before no more are started.
 const MAX_STUCK: usize = 64;
 
+/// The longest name or path of an icon, and what may be in front of it, for a
+/// program with its own [`Draw`] to tell what it is.
+const MAX_ICON: usize = 4096;
+pub const MAX_PREFIX: usize = 64;
+
 /// The most sizes one job may ask for.
 pub const MAX_SIZES: usize = 32;
 
@@ -132,8 +137,8 @@ pub enum End {
     /// asked, or it was never started. That says nothing about the icon: the
     /// machine may have less to do the next time.
     Cut,
-    /// Not even when it was killed.
-    Stuck,
+    /// Not even when it was killed: it is one of [`stuck_helpers`], as this.
+    Stuck(u32),
 }
 
 /// What came of a [`Job`].
@@ -331,7 +336,10 @@ impl Job {
     /// `None` for more than a pipe is sure to take at once, which is more than
     /// any path is long.
     fn to_bytes(&self) -> Option<Vec<u8>> {
-        if self.sizes.is_empty() || self.sizes.len() > MAX_SIZES || self.icon.len() > 4096 {
+        if self.sizes.is_empty()
+            || self.sizes.len() > MAX_SIZES
+            || self.icon.len() > MAX_ICON + MAX_PREFIX
+        {
             return None;
         }
         let mut out = vec![u8::from(self.symbolic), self.sizes.len() as u8];
@@ -402,9 +410,10 @@ impl Helper {
         let _ = child.kill();
         if !gone_within(&child, KILL_GRACE) {
             tracing::warn!("a helper that draws icons is stuck");
+            let end = End::Stuck(child.id());
             stuck().push(child);
             return Drawing {
-                end: End::Stuck,
+                end,
                 ..Drawing::NONE
             };
         }
@@ -446,10 +455,10 @@ impl Helper {
     }
 }
 
-/// How many helpers a kill did not end, and that are still there.
+/// The process ids of the helpers that a kill did not end, and that are still there.
 #[must_use]
-pub fn stuck_helpers() -> usize {
-    stuck().len()
+pub fn stuck_helpers() -> Vec<u32> {
+    stuck().iter().map(Child::id).collect()
 }
 
 /// The helpers that are still stuck.
@@ -577,11 +586,12 @@ mod tests {
             ..job.clone()
         };
         assert_eq!(none.to_bytes(), None);
-        let long = Job {
-            icon: "x".repeat(4097).into(),
-            ..job
+        let long = |len| Job {
+            icon: "x".repeat(len).into(),
+            ..job.clone()
         };
-        assert_eq!(long.to_bytes(), None);
+        assert!(long(4096 + MAX_PREFIX).to_bytes().is_some());
+        assert_eq!(long(4097 + MAX_PREFIX).to_bytes(), None);
     }
 
     /// And so does each piece, whole or not at all.

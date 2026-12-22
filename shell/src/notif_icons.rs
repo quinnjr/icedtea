@@ -13,9 +13,10 @@
 //! ```
 //!
 //! One that got to its end has the last word on a name. One that did not says
-//! nothing about the image: by [`NAME_DEADLINE`] it is twice over what its
+//! nothing about the image. By [`NAME_DEADLINE`] it is twice over what its
 //! processor time comes to, so either the disk does not answer or the machine is
-//! busy. The card asks again after a pause, a few times ([`LATE_PAUSES`]).
+//! busy; or it crashed, or came to a limit, which may as well be for want of
+//! memory. The card asks again after a pause, a few times ([`LATE_PAUSES`]).
 //!
 //! Pixels an app sent need none of this: they are at most 128 a side by the
 //! time they get here ([`icedtea_contract::notifications::MAX_ICON_SIDE`]),
@@ -26,7 +27,7 @@
 //! about its name, but only cards on screen are waited for, a handful, and
 //! each for [`CARD_DEADLINE`] at most.) A helper that a kill does not end, its
 //! disk gone from under it, gives its place up all the same. Its app then gets
-//! no other until those have ended, and no app does once [`MAX_STUCK`] have one.
+//! no other until that one has ended, and no app does while [`MAX_STUCK`] are left.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -64,6 +65,7 @@ const TEXT_COLOUR: Rgba = {
 /// image of its notification. (An installed app whose `Icon=` begins like that
 /// gets one of those instead, which is no more than any app may ask for.)
 const NOTIFICATION: &str = "notification:";
+const _: () = assert!(NOTIFICATION.len() <= helper::MAX_PREFIX);
 
 /// How long a helper has for one of an icon's names, from its start on. Then
 /// the next one has its turn. It is for what waits, not for what works: a
@@ -81,7 +83,7 @@ pub(crate) const LATE_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration:
 /// The most helpers at once.
 const MAX_HELPERS: usize = 2;
 
-/// The most apps with a helper that a kill did not end.
+/// The most helpers left that a kill did not end.
 const MAX_STUCK: usize = 8;
 
 /// How many apps are remembered by when they last had a turn: more than have
@@ -172,8 +174,8 @@ enum Drawn {
     Never,
     /// It did not get to its end. It may the next time.
     Late,
-    /// Nor did it end when it was killed.
-    Stuck,
+    /// Nor did it end when it was killed, this process.
+    Stuck(u32),
 }
 
 /// What a helper is asked for to have `name` for an output of this `scale`.
@@ -195,7 +197,7 @@ fn ask(helper: &Helper, name: &str, scale: u32, deadline: Instant) -> Drawn {
         (End::Finished, Some(Piece::Picture { picture, .. })) => Drawn::Image(picture),
         (End::Finished, _) => Drawn::Never,
         (End::Cut, _) => Drawn::Late,
-        (End::Stuck, _) => Drawn::Stuck,
+        (End::Stuck(helper), _) => Drawn::Stuck(helper),
     }
 }
 
@@ -242,8 +244,8 @@ struct Queue {
     running: Vec<(String, NotificationKey, u32)>,
     /// The apps that had a turn, the last one last.
     served: VecDeque<String>,
-    /// The apps with a helper that was killed and is not gone.
-    stuck: Vec<String>,
+    /// The helpers that were killed and may not be gone, and their apps.
+    stuck: Vec<(String, u32)>,
 }
 
 impl Queue {
@@ -269,12 +271,12 @@ impl Queue {
         Some(job)
     }
 
-    /// Whether `app` may have a helper, now that so many are stuck.
-    fn may_start(&mut self, app: &str, stuck_helpers: usize) -> bool {
-        if stuck_helpers == 0 {
-            self.stuck.clear();
-        }
-        self.stuck.len() < MAX_STUCK && self.stuck.iter().all(|of| of != app)
+    /// Whether `app` may have a helper, now that these are stuck, of whatever this
+    /// program draws.
+    fn may_start(&mut self, app: &str, stuck_helpers: &[u32]) -> bool {
+        self.stuck
+            .retain(|(_, helper)| stuck_helpers.contains(helper));
+        self.stuck.len() < MAX_STUCK && self.stuck.iter().all(|(of, _)| of != app)
     }
 
     fn is_running(&self, key: NotificationKey, scale: u32) -> bool {
@@ -356,7 +358,7 @@ impl Shared {
         for name in &icon.names {
             let now = Instant::now();
             let stuck = helper::stuck_helpers();
-            if now >= end || !self.queue().may_start(&app, stuck) {
+            if now >= end || !self.queue().may_start(&app, &stuck) {
                 late = true;
                 break;
             }
@@ -367,9 +369,9 @@ impl Shared {
                 }
                 Drawn::Never => {}
                 Drawn::Late => late = true,
-                Drawn::Stuck => {
+                Drawn::Stuck(helper) => {
                     late = true;
-                    self.queue().stuck.push(app.clone());
+                    self.queue().stuck.push((app.clone(), helper));
                 }
             }
         }
@@ -428,21 +430,22 @@ mod tests {
         }
     }
 
-    /// Mutation check: have `may_start` forget the app, the limit, or that they
-    /// have ended.
+    /// Mutation check: have `may_start` forget the app, the limit, or that one has
+    /// ended while others have not.
     #[test]
     fn a_stuck_helper_costs_its_app_the_next_and_no_place() {
         let mut queue = Queue::default();
-        queue.stuck.push("hog".into());
-        assert!(!queue.may_start("hog", 1) && queue.may_start("chat", 1));
-        for app in 1..MAX_STUCK {
-            queue.stuck.push(app.to_string());
+        queue.stuck.push(("hog".into(), 100));
+        // 99 is an icon of the bar's.
+        assert!(!queue.may_start("hog", &[99, 100]) && queue.may_start("chat", &[99, 100]));
+        let all: Vec<u32> = (100..).take(MAX_STUCK).collect();
+        for helper in &all[1..] {
+            queue.stuck.push((helper.to_string(), *helper));
         }
-        assert!(
-            !queue.may_start("chat", MAX_STUCK),
-            "there are enough of them"
-        );
-        assert!(queue.may_start("hog", 0) && queue.stuck.is_empty());
+        assert!(!queue.may_start("chat", &all), "there are enough of them");
+        assert!(queue.may_start("hog", &all[1..]), "its own has ended");
+        assert!(!queue.may_start("101", &all[1..]), "and this one's has not");
+        assert!(queue.may_start("101", &[99]) && queue.stuck.is_empty());
     }
 
     /// Mutation check: take the first job whatever its app, or two of one app;

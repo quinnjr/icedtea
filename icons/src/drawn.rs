@@ -280,7 +280,7 @@ impl Entry {
             return (news, grown);
         }
         // One that is stuck would only get more of the kind.
-        let tried = if drawing.end == End::Stuck {
+        let tried = if matches!(drawing.end, End::Stuck(_)) {
             TRIES.len()
         } else {
             self.tries + 1
@@ -628,7 +628,7 @@ mod tests {
         run(&mut entry, drawing(vec![picture(1)], End::Finished));
         entry.answers.get_mut(&SIZE).expect("drawn").found = Found::Dropped;
         entry.want(SIZE, true);
-        run(&mut entry, drawing(vec![], End::Stuck));
+        run(&mut entry, drawing(vec![], End::Stuck(1)));
         entry.want(SIZE, true);
         assert!(entry.wanted.is_empty());
         assert_eq!(entry.without(), Look::Nothing);
@@ -656,7 +656,7 @@ mod tests {
     fn a_stuck_icon_is_given_up_at_once() {
         let mut entry = Entry::new(Instant::now());
         entry.want(SIZE, true);
-        run(&mut entry, drawing(vec![], End::Stuck));
+        run(&mut entry, drawing(vec![], End::Stuck(1)));
         assert!(entry.given_up && entry.wanted.is_empty());
     }
 
@@ -677,7 +677,7 @@ mod tests {
 
         entry.epoch += 1;
         entry.want(SIZE, true);
-        run(&mut entry, drawing(vec![], End::Stuck));
+        run(&mut entry, drawing(vec![], End::Stuck(1)));
         assert!(entry.picture(SIZE).is_some());
     }
 
