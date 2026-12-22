@@ -364,6 +364,39 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
     }
 }
 
+/// The fixed key `path`, read by `parse`. Every section reads its keys through
+/// this.
+///
+/// A key that cannot be had costs only itself: it counts as its own default,
+/// and is logged. That is one the daemon does not know (it still runs from
+/// before the key existed), or one whose value is damaged or of another type.
+/// Failing instead would make a caller fall back to defaults for everything,
+/// which it could then save over what is stored. Only failing to read the
+/// registry at all is an error.
+pub(crate) fn fixed<T>(
+    reg: &Registry,
+    path: &str,
+    parse: impl Fn(Value, &str) -> Result<T, RegistryError>,
+) -> Result<T, RegistryError> {
+    let read = || reg.get(path).and_then(|(value, _)| parse(value, path));
+    if let Ok(value) = read() {
+        return Ok(value);
+    }
+    // Tells a bad key from a registry that is not there, or was not for a
+    // moment: a default taken for that could be saved over a good value.
+    reg.seq()?;
+    let err = match read() {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+    tracing::warn!(%path, %err, "using the default of an unreadable registry key");
+    let spec = first_party_schema()
+        .into_iter()
+        .find(|spec| spec.path == path)
+        .ok_or(err)?;
+    parse(spec.default, path)
+}
+
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.
 ///
 /// Nothing type-checks these rows on the way in, so one that does not parse is
@@ -435,5 +468,122 @@ mod tests {
                 spec.path
             );
         }
+    }
+
+    /// Every fixed key set to something other than its default.
+    fn unusual() -> Config {
+        let mut config = default_config();
+        config.appearance = Appearance {
+            bar_position: "top".into(),
+            bar_height: 41,
+            corner_radius: 3,
+            snap_gap: 5,
+            palette: Palette {
+                background: "#010101".into(),
+                foreground: "#020202".into(),
+                accent: "#030303".into(),
+            },
+            wallpaper: Some("/w.png".into()),
+        };
+        config.behavior = Behavior {
+            raise_on_focus: !config.behavior.raise_on_focus,
+            hide_bar_on_fullscreen: !config.behavior.hide_bar_on_fullscreen,
+            snap_enabled: !config.behavior.snap_enabled,
+            terminal: "kitty".into(),
+        };
+        config.power = Power {
+            locker_command: Some("lock".into()),
+            lock_idle_timeout_ms: Some(9),
+            lock_before_sleep: !config.power.lock_before_sleep,
+        };
+        config.workspace_names = vec!["one".into()];
+        config.launcher.pinned = vec!["a".into()];
+        config.launcher.taskbar_pinned = vec!["b".into()];
+        config.launcher.tile_groups = vec![TileGroup {
+            name: "Web".into(),
+            ids: vec!["c".into()],
+            size: 2,
+        }];
+        config
+    }
+
+    /// `config` as the entries that store its fixed keys.
+    fn fixed_entries(config: &Config) -> std::collections::BTreeMap<String, Value> {
+        let mut entries = config.appearance.entries();
+        entries.extend(config.behavior.entries());
+        entries.extend(config.power.entries());
+        entries.extend(config.launcher.entries());
+        entries.push((
+            workspaces::NAMES.to_string(),
+            Value::StrList(config.workspace_names.clone()),
+        ));
+        entries.into_iter().collect()
+    }
+
+    /// A daemon from before a key existed does not know it, and has no
+    /// default for it; and a key it stores, but does not check, may hold
+    /// anything. Either costs that key, whichever it is.
+    // Mutation check: read a key with `?` past `fixed` and its round fails.
+    #[test]
+    fn an_unreadable_key_costs_only_itself() {
+        let stored = fixed_entries(&unusual());
+        let keys = first_party_schema();
+        for key in &keys {
+            assert!(
+                stored
+                    .get(key.path)
+                    .is_some_and(|value| *value != key.default),
+                "{}: `unusual` leaves it at its default",
+                key.path
+            );
+            for damaged in [
+                None,
+                Some(Value::RecordList(vec![])),
+                Some(Value::Str("?".into())),
+            ] {
+                if damaged.as_ref().is_some_and(|value| value.tag() == key.tag) {
+                    continue;
+                }
+                let without = keys.iter().filter(|spec| spec.path != key.path).cloned();
+                let schema = icedtea_registry::Schema::new(without.collect()).unwrap();
+                let store = icedtea_registry::Store::in_memory(schema).unwrap();
+                let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+                let mut entries = stored.clone();
+                entries.remove(key.path);
+                entries.extend(damaged.map(|value| (key.path.to_string(), value)));
+                let entries: Vec<_> = entries.into_iter().collect();
+                reg.set_many(&entries).unwrap();
+
+                let mut expected = stored.clone();
+                expected.insert(key.path.to_string(), key.default.clone());
+                let config = Config::load(&reg).unwrap();
+                assert_eq!(fixed_entries(&config), expected, "without {}", key.path);
+            }
+        }
+    }
+
+    /// The same for a value no version of this could have written.
+    #[test]
+    fn a_key_that_does_not_decode_costs_only_itself() {
+        const KEYS: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("keys");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.redb");
+        let open = || {
+            let store = icedtea_registry::Store::open(&file, schema()).unwrap();
+            Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
+        };
+        let mut config = unusual();
+        config.save(&open()).unwrap();
+        let db = redb::Database::open(&file).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(KEYS)
+            .unwrap()
+            .insert(behavior::TERMINAL, [250, 1].as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        config.behavior.terminal = behavior::DEFAULT_TERMINAL.into();
+        assert_eq!(Config::load(&open()).unwrap(), config);
     }
 }

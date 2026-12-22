@@ -158,6 +158,13 @@ reverts to its **schema default**; it never means "set to null". `Reset(prefix)`
 is recursive unset. A registered key resolves `stored → default → absent`; an
 unregistered key has no default and simply is or is not there.
 
+A client that loads the settings asks for each fixed key on its own. One the
+daemon does not know (it still runs from before an update added the key), or
+whose stored value is damaged or of another type, counts as that key's own
+default, with a warning. The load fails only when the registry does not answer:
+a client that fell back to defaults for everything could then save them over
+what is stored.
+
 ### Per-field keys
 
 `Appearance` becomes `/org/icedtea/appearance/{bar_position,bar_height,

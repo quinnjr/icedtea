@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
-use crate::{as_record_list, as_str, as_str_list, as_u64, spec};
+use crate::{as_record_list, as_str, as_str_list, as_u64, fixed, spec};
 
 pub const PINNED: &str = "/org/icedtea/launcher/pinned";
 /// App ids pinned to the taskbar, in pin order.
@@ -129,22 +129,12 @@ fn recency_of(
 
 impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
-        let (pinned, _) = reg.get(PINNED)?;
-        // A daemon still running from before this key existed has no default
-        // for it. That must not fail the whole config: a caller falling back
-        // to defaults could then save them over everything.
-        let taskbar_pinned = match reg.get(TASKBAR_PINNED) {
-            Ok((value, _)) => as_str_list(value, TASKBAR_PINNED)?,
-            Err(RegistryError::NotFound(_)) => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        let (groups, _) = reg.get(TILE_GROUPS)?;
         let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
             .into_iter()
             .collect();
         Ok(LauncherConfig {
-            pinned: as_str_list(pinned, PINNED)?,
-            tile_groups: as_record_list(groups, TILE_GROUPS)?
+            pinned: fixed(reg, PINNED, as_str_list)?,
+            tile_groups: fixed(reg, TILE_GROUPS, as_record_list)?
                 .into_iter()
                 .filter_map(|row| {
                     record_to_tile_group(row)
@@ -155,7 +145,7 @@ impl LauncherConfig {
                 })
                 .collect(),
             recency,
-            taskbar_pinned,
+            taskbar_pinned: fixed(reg, TASKBAR_PINNED, as_str_list)?,
         })
     }
 
@@ -201,26 +191,6 @@ mod tests {
         };
         let back = record_to_tile_group(tile_group_to_record(&group)).unwrap();
         assert_eq!(back, group);
-    }
-
-    /// A daemon from before the key existed has no default for it.
-    #[test]
-    fn a_daemon_without_the_taskbar_key_still_loads_the_rest() {
-        let old = icedtea_registry::Schema::new(
-            crate::first_party_schema()
-                .into_iter()
-                .filter(|spec| spec.path != TASKBAR_PINNED)
-                .collect(),
-        )
-        .unwrap();
-        let store = icedtea_registry::Store::in_memory(old).unwrap();
-        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
-        assert!(
-            LauncherConfig::load(&reg)
-                .unwrap()
-                .taskbar_pinned
-                .is_empty()
-        );
     }
 
     #[test]

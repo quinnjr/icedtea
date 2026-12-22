@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
-use crate::{as_bool, as_str, spec};
+use crate::{as_bool, as_str, fixed, spec};
 
 pub const RAISE_ON_FOCUS: &str = "/org/icedtea/behavior/raise_on_focus";
 pub const HIDE_BAR_ON_FULLSCREEN: &str = "/org/icedtea/behavior/hide_bar_on_fullscreen";
@@ -63,15 +63,11 @@ fn default_terminal() -> String {
 
 impl Behavior {
     pub fn load(reg: &Registry) -> Result<Behavior, RegistryError> {
-        let (raise_on_focus, _) = reg.get(RAISE_ON_FOCUS)?;
-        let (hide_bar_on_fullscreen, _) = reg.get(HIDE_BAR_ON_FULLSCREEN)?;
-        let (snap_enabled, _) = reg.get(SNAP_ENABLED)?;
-        let (terminal, _) = reg.get(TERMINAL)?;
         Ok(Behavior {
-            raise_on_focus: as_bool(raise_on_focus, RAISE_ON_FOCUS)?,
-            hide_bar_on_fullscreen: as_bool(hide_bar_on_fullscreen, HIDE_BAR_ON_FULLSCREEN)?,
-            snap_enabled: as_bool(snap_enabled, SNAP_ENABLED)?,
-            terminal: as_str(terminal, TERMINAL)?,
+            raise_on_focus: fixed(reg, RAISE_ON_FOCUS, as_bool)?,
+            hide_bar_on_fullscreen: fixed(reg, HIDE_BAR_ON_FULLSCREEN, as_bool)?,
+            snap_enabled: fixed(reg, SNAP_ENABLED, as_bool)?,
+            terminal: fixed(reg, TERMINAL, as_str)?,
         })
     }
 
