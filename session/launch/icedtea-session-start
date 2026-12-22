@@ -11,7 +11,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 # The launcher hands the user manager only the session's own environment;
 # import the graphical/session variables the DE reads before starting it. Best
 # effort: a minimal login with none of them set still starts the session.
-systemctl --user import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID || true
+systemctl --user import-environment XDG_SESSION_TYPE XDG_SESSION_ID || true
 
 # What the last session gave up on starts with a clean count: a compositor that
 # just reached its start limit would otherwise not be tried at all.

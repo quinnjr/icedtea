@@ -303,6 +303,7 @@ fn session_start_imports_environment_then_starts_target() {
     assert!(
         lines.contains(&"import-environment")
             && lines.contains(&"XDG_SESSION_TYPE")
+            && !lines.contains(&"DISPLAY")
             && lines.contains(&"start")
             && lines.contains(&"--wait")
             && lines.contains(&"icedtea-session.target"),
