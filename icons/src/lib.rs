@@ -127,6 +127,70 @@ fn hex_percent_colours(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// The `width` and `height` of the root element of the SVG document `text`, as
+/// they are written there. The parsed document does not tell whether they are:
+/// it has 100 for one that is missing, and 1 for `100%`.
+fn root_size(text: &str) -> [Option<&str>; 2] {
+    let mut size = [None; 2];
+    let mut rest = text;
+    // The first tag that is an element's.
+    let mut attributes = loop {
+        let Some((_, tag)) = rest.split_once('<') else {
+            return size;
+        };
+        rest = match tag.strip_prefix("!--") {
+            Some(comment) => comment.split_once("-->").map_or("", |(_, after)| after),
+            None if tag.starts_with(['!', '?']) => tag,
+            None => break tag,
+        };
+    };
+    // Each up to its value's closing quote; the tag ends where no more come.
+    while let Some((name, value)) = attributes.split_once('=') {
+        let value = value.trim_start();
+        let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            break;
+        };
+        let Some((value, after)) = value[1..].split_once(quote) else {
+            break;
+        };
+        if name.contains('>') {
+            break;
+        }
+        match name.split_whitespace().next_back() {
+            Some("width") => size[0] = Some(value),
+            Some("height") => size[1] = Some(value),
+            _ => {}
+        }
+        attributes = after;
+    }
+    size
+}
+
+/// The view box to draw the document `dom`, parsed from `text`, with: its own,
+/// or else the one its size implies.
+///
+/// An icon is scaled from its own size to the one asked for. The renderer only
+/// scales a `viewBox`, and draws a document without one at its own size, so
+/// all but the top left corner of a 128 px icon would miss a 16 px box.
+///
+/// Only a `width` and a `height` that are both there, in absolute units, are a
+/// size. Without them the document is as large as the box, which is what the
+/// renderer makes of one without a view box.
+fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<skia_rs_safe::core::Rect> {
+    let absolute = |length: Option<&str>| {
+        length.is_some_and(|length| {
+            let length = length.trim();
+            let units = ["px", "pt", "pc", "cm", "mm", "in"];
+            let number = units.iter().find_map(|unit| length.strip_suffix(unit));
+            number.unwrap_or(length).parse().is_ok_and(f32::is_finite)
+        })
+    };
+    dom.view_box.or_else(|| {
+        let sized = root_size(text).into_iter().all(absolute);
+        (sized && dom.width > 0.0 && dom.height > 0.0).then(|| dom.get_view_box())
+    })
+}
+
 /// `parse_svg`, with the failure logged once per path.
 ///
 /// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
@@ -147,13 +211,7 @@ pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_sa
                 render::log_once(path, "icon SVG exceeds the depth or node budget");
                 return None;
             }
-            // An icon is scaled from its own size to the one asked for. The
-            // renderer only scales a `viewBox`, and draws a document without
-            // one at its own size, so all but the top left corner of a 128 px
-            // icon would miss a 16 px box.
-            if dom.view_box.is_none() && dom.width > 0.0 && dom.height > 0.0 {
-                dom.view_box = Some(dom.get_view_box());
-            }
+            dom.view_box = svg_view_box(text, &dom);
             Some(dom)
         }
         Err(_) => {
@@ -354,6 +412,31 @@ mod mod_tests {
         let image = super::render::render_dom(&dom.expect("parsed"), 8, false, &palette);
         let pixels = super::render::premultiplied_rgba(&image.expect("rendered"));
         assert_eq!(pixels.expect("pixels")[..4], [255, 128, 0, 255]);
+    }
+
+    /// Mutation check: read the attributes of the first `<` there is, or past
+    /// the root's own tag.
+    #[test]
+    fn only_the_roots_own_attributes_are_its_size() {
+        for (text, size) in [
+            ("<svg width=\"1\" height=\"2%\"/>", [Some("1"), Some("2%")]),
+            (
+                "<?xml version='1.0'?><!DOCTYPE svg><!-- <svg width='1'> -->\n<svg a='>' height = '5 '>",
+                [None, Some("5 ")],
+            ),
+            (
+                "<svg width='16'><rect height='1'/></svg>",
+                [Some("16"), None],
+            ),
+            ("<svg><rect width='1'/></svg>", [None; 2]),
+            ("<svg stroke-width='5' height='16'/>", [None, Some("16")]),
+            ("<svg width=1>", [None; 2]),
+            ("<svg width='1", [None; 2]),
+            ("<!-- ", [None; 2]),
+            ("", [None; 2]),
+        ] {
+            assert_eq!(super::root_size(text), size, "{text}");
+        }
     }
 
     // Every parsed document is measured, not only the symbolic ones: the

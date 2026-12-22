@@ -97,6 +97,9 @@ For an `Icon=` value:
   not part of the name.
 - XPM is not decoded, so an `.xpm` counts as no icon.
 - An image that is not square is fitted by its longer side and centred.
+- An SVG is scaled by its `viewBox`, or without one by its `width` and
+  `height` if both are there in absolute units. Any other (one missing, in
+  percent or in `em`) is as large as the box it is drawn in.
 - "Can be drawn" means it was: the file is decoded once and the answer kept. An
   icon with one broken size is drawn from another.
 

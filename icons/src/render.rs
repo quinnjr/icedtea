@@ -598,6 +598,56 @@ mod tests {
         }
     }
 
+    /// A document is scaled by its `viewBox`, or by a width and a height that
+    /// are both there and absolute. Any other is as large as the box it is
+    /// drawn in, and a unit in it is a pixel.
+    // Mutation check: take the parsed size whichever way it was given, and
+    // what lacks one is shrunk and what is in percent blown up; or ask for
+    // only one of the two to be absolute.
+    #[test]
+    fn an_svg_is_scaled_only_from_a_whole_absolute_size() {
+        let lengths = [
+            (None, false),
+            (Some("100%"), false),
+            (Some("50%"), false),
+            (Some("2em"), false),
+            (Some("10vw"), false),
+            (Some("wide"), false),
+            (Some("20"), true),
+            (Some("20px"), true),
+            (Some(" 15pt "), true),
+        ];
+        let written = |name: &str, length: Option<&str>| {
+            length.map_or(String::new(), |length| format!("{name}=\"{length}\""))
+        };
+        for (width, w_absolute) in lengths {
+            for (height, h_absolute) in lengths {
+                for view_box in ["", "viewBox=\"0 0 20 20\""] {
+                    let size = [written("width", width), written("height", height)].join(" ");
+                    let (_dir, icon) = svg_file(&format!(
+                        r##"<svg xmlns="http://www.w3.org/2000/svg" {size} {view_box}>
+                             <rect width="20" height="20" fill="#c0c0c0"/>
+                             <rect x="5" y="5" width="10" height="10" fill="#ff0000"/>
+                           </svg>"##
+                    ));
+                    let image = render(&icon, 40, 1, &test_palette()).expect("rendered");
+                    let along = [2, 7, 12, 17, 22, 27, 32, 37];
+                    let scaled = w_absolute && h_absolute || !view_box.is_empty();
+                    let colour = |at: i32| match if scaled { at / 2 } else { at } {
+                        5..15 => Color(0xFFFF_0000),
+                        0..20 => Color(0xFFC0_C0C0),
+                        _ => Color::TRANSPARENT,
+                    };
+                    assert_eq!(
+                        along.map(|at| pixel(&image, at, at)),
+                        along.map(colour),
+                        "{size} {view_box}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A `size` px square, opaque white where `inked` says so.
     fn drawing(size: i32, inked: impl Fn(i32, i32) -> bool) -> Image {
         let mut pixels = Vec::new();
