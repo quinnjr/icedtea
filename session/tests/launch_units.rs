@@ -126,6 +126,9 @@ fn everything_ends_with_the_session() {
         "ExecStart=/bin/sh -c '[ \"$$MONITOR_SERVICE_RESULT\" = timeout ] || \
          exec systemctl --user --no-block stop icedtea-session.target'"
     ));
+    // It gives up on slow crashes too: a core to dump, an app to kill.
+    assert!(has(&compositor, "StartLimitBurst=5"));
+    assert!(has(&compositor, "StartLimitIntervalSec=180"));
     // The name published for the clients is still there at a restart.
     assert!(has(
         &compositor,

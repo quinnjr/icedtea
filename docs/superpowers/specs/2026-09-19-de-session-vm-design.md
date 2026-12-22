@@ -131,7 +131,9 @@ session) down.
 | Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
 | Another service crashes | that service alone is restarted | `Wants=` |
 | Another service reaches its start limit | it stays `failed`; the session goes on without it | `Wants=` |
-| The compositor never starts, or reaches its start limit | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`; `RestartMode=direct` keeps it from running before a restart |
+| The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
+| An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
+| Login from an X11 display manager | not offered | no entry in `xsessions/` |
 | The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
 | Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
 
