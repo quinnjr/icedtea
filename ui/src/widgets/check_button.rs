@@ -149,6 +149,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CheckButtonC {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
             (PropName::Indeterminate, Prop::Bool(on)) => self.inconsistent = *on,
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
+            (PropName::Group, _) => self.group = None,
             _ => return,
         }
         self.apply(node);

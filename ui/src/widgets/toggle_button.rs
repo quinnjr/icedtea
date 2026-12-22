@@ -93,6 +93,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
+            (PropName::Group, _) => self.group = None,
             _ => {
                 self.universal.apply(node, Kind::ToggleButton, name, value);
                 return;

@@ -320,9 +320,11 @@ fn reconcile_reserved<Msg: Clone + 'static>(
                     // otherwise drop `Classes`/`Id`/`Sensitive`/`Focusable`
                     // and both size requests on the floor.
                     crate::widgets::apply_universal(&instance.node, instance.kind, name, &value);
-                    instance
-                        .controller
-                        .set_prop(&instance.node, name, &value, cx);
+                    let own = match value {
+                        Prop::None => crate::widgets::removed::default_prop(instance.kind, name),
+                        set => set,
+                    };
+                    instance.controller.set_prop(&instance.node, name, &own, cx);
                     ops.push(Op::SetProp { index, name });
                 }
                 instance.props = view.props;

@@ -22,7 +22,7 @@ use crate::widgets::{PointerState, content_rect_local, shift_event};
 use crate::window::focus::FocusCause;
 
 /// GTK's own default `search-delay`.
-const DEFAULT_DELAY_MS: u32 = 150;
+pub(crate) const DEFAULT_DELAY_MS: u32 = 150;
 
 /// Plan reconciliation: see [`crate::widgets::entry`]'s own `CARET_WIDTH_PX`
 /// — an empty buffer measures to zero width, and a zero-area node is one

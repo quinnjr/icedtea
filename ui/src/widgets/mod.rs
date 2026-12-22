@@ -86,6 +86,7 @@ pub mod popover;
 pub mod popover_menu;
 pub mod popover_menu_bar;
 pub mod progress_bar;
+pub(crate) mod removed;
 pub mod scale;
 pub mod scrollbar;
 pub mod scrolled_window;

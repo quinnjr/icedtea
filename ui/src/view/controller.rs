@@ -229,7 +229,10 @@ pub trait Controller<Msg>: std::any::Any {
     /// retained tree outside [`Controller::on_event`] and
     /// [`Controller::tick`].
     ///
-    /// `value` is [`Prop::None`] when the property was removed.
+    /// When the property was removed, `value` is what
+    /// `widgets::removed::default_prop` has for it, if not [`Prop::None`]: a
+    /// controller that ignores `None` for something a view can stop setting
+    /// needs an entry there.
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>);
 
     /// The whole behaviour. Returns the messages this event produced, in
