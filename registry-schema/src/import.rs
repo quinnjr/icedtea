@@ -188,15 +188,3 @@ fn read_json<T: serde::de::DeserializeOwned>(
 fn storage_err<E: std::fmt::Display>(err: E) -> RegistryError {
     RegistryError::Storage(err.to_string())
 }
-
-/// Import and persist in one call, stamping the current schema version.
-pub fn import_into(
-    reg: &icedtea_registry::Registry,
-    config_db: &Path,
-) -> Result<usize, RegistryError> {
-    let entries = import_config_db(config_db)?;
-    if !entries.is_empty() {
-        reg.set_many(&entries)?;
-    }
-    Ok(entries.len())
-}

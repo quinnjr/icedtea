@@ -76,7 +76,15 @@ fn live_set_get_watch_and_spec() {
     }
 
     let config_home = tempfile::tempdir().expect("tempdir");
+    // One value that the daemon cannot read from the start.
+    let db = config_home.path().join("damaged.redb");
+    let damaged = icedtea_registry_schema::behavior::TERMINAL;
+    icedtea_registry::Store::open(&db, icedtea_registry_schema::schema())
+        .and_then(|store| store.set_raw(damaged, &[250, 1]))
+        .expect("a store with a damaged value");
     let child = Command::new(daemon_binary())
+        .arg("--db")
+        .arg(&db)
         .env("XDG_CONFIG_HOME", config_home.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -178,6 +186,33 @@ fn live_set_get_watch_and_spec() {
             break;
         }
     }
+
+    // A replace is one commit, and one of what is not allowed is none at all.
+    let root = "/apps/icedtea-registry-test".to_string();
+    let entry = |name: &str| (format!("{root}/{name}"), Value::Uint(2));
+    let before = registry.seq().expect("seq");
+    let seq = registry
+        .replace(std::slice::from_ref(&root), &[entry("other"), entry("new")])
+        .expect("replace");
+    assert_eq!(seq, before + 1);
+    let left = registry.list(&root, true).expect("list");
+    let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left, [entry("new").0, entry("other").0]);
+    registry
+        .replace(std::slice::from_ref(&root), &[entry("a b")])
+        .expect_err("no such path");
+    assert_eq!(registry.list(&root, true).expect("list").len(), 2);
+
+    // A save over the bus learns which value it is that it has to leave alone.
+    let mut config = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    config.workspace_names = vec!["one".to_string()];
+    let left = config
+        .save_user_settings(&registry)
+        .expect("the rest is saved");
+    assert_eq!(left, [damaged]);
+    let saved = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    assert_eq!(saved, config);
+    registry.get_stored(damaged).expect_err("left as it was");
 
     // Clean up the test's own keys.
     let _ = registry.reset("/apps/icedtea-registry-test");

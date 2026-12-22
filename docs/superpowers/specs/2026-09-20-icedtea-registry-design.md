@@ -187,6 +187,13 @@ is a map of tuples, which a one-level `Record` cannot hold.
 with a monotonic `seq`. Watch subscriptions can resume from a `seq`, so a watcher
 that reconnects never silently misses a change.
 
+`Replace` also removes, in the same transaction, what else is under the given
+roots. All settings are saved with it (`icedtea_registry_schema::write`), so that
+nothing is gone before what takes its place is accepted. What does not decode, as
+a newer build or a damaged file leaves it, costs only itself: a load skips it, a
+save neither removes nor overwrites it but writes the rest, and Settings names it.
+Only `registry unset` or `reset` clears it.
+
 ## Wire protocol
 
 One interface, `org.icedtea.Registry`, at `/org/icedtea/Registry` on the
@@ -207,6 +214,8 @@ D-Bus client can read a value it has no schema for.
   subtree.
 - `SetMany(changes: a(syv))` / `UnsetMany(paths: as)` — one transaction, one
   `seq`, one signal.
+- `Replace(roots: as, changes: a(syv))` — `SetMany` that also removes everything
+  else under `roots`, but for what does not decode; one transaction, one signal.
 - `List(prefix, recurse) -> a(sy)` — paths and tags, cheap.
 - `Dump(prefix) -> a(syv)` — paths, tags and values.
 - `Spec(path) -> a{sv}` — description, type, default, and allowed range/enum for
@@ -298,11 +307,13 @@ default. It is idempotent: running it twice changes nothing. Exec lines are
 parsed, never shell-evaluated, and desktop-entry escaping is validated on the way
 in — this is the one genuinely hostile input in the design.
 
-A scan reads all it needs before it writes, so one that loses the daemon halfway
-has changed nothing. An entry the registry cannot hold, and a stored value that
-cannot be read or is of another type, are left out by themselves: the value stays
-as it is, the rest is scanned, and `registry scan` names each with the reason and
-the `registry unset` that clears it.
+A scan reads all it needs before it writes, so one that loses the daemon while
+reading has changed nothing. It writes in two commits, first what is new and then
+what is gone; the next scan makes up for a second one that was lost. If anything
+else was written since it began to read, it reads again. An entry the registry
+cannot hold, and a stored value that cannot be read or is of another type, are left
+out by themselves: the value stays as it is, the rest is scanned, and
+`registry scan` names each with the reason and what to do about it.
 
 The entries are read by `icedtea-desktop-entry`, as for the Start menu and the
 compositor, so the three agree on what an app is and on which of its entries
@@ -504,4 +515,3 @@ Recorded so the design and the code agree:
 11. **A `registryd/systemd/icedtea-registryd.service` unit ships with the
     daemon**, ordered `Before=` the consumers so the direct-store fallback is
     only ever the genuine "daemon is not running" case.
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        

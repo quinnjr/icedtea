@@ -357,10 +357,11 @@ impl Plan<'_> {
         match self.reg.get_stored(path) {
             Ok(value) => Ok(Some(value)),
             Err(RegistryError::Corrupt { path, reason }) => {
-                self.skip(
-                    &path,
-                    format!("unreadable, {reason}; `registry unset {path}` clears it"),
-                );
+                let mut why = format!("unreadable, {reason}; `registry unset {path}` clears it");
+                if path.ends_with("/removed") {
+                    why += ", and what was removed there comes back";
+                }
+                self.skip(&path, why);
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -383,7 +384,7 @@ impl Plan<'_> {
         let tag = value.tag().name();
         let list = take(value);
         if list.is_none() {
-            let why = format!("a {tag} and not a list; `registry unset {path}` clears it");
+            let why = format!("a {tag} where a list belongs; `registry set {path}` to one");
             self.skip(path, why);
         }
         Ok(list)
@@ -432,6 +433,39 @@ pub fn ingest(
     app_dirs: &[PathBuf],
     autostart_dirs: &[PathBuf],
 ) -> Result<ScanSummary, RegistryError> {
+    // What someone else writes meanwhile, such as the user's choice of an app, is
+    // not to be replaced by what follows from the value before it.
+    for _ in 0..MAX_PLANS {
+        let seq = reg.seq()?;
+        let (plan, summary) = plan(reg, app_dirs, autostart_dirs)?;
+        if summary.unchanged {
+            return Ok(summary);
+        }
+        if reg.seq()? != seq {
+            continue;
+        }
+        if !plan.sets.is_empty() {
+            reg.set_many(&plan.sets)?;
+        }
+        if !plan.unsets.is_empty() {
+            reg.unset_many(&plan.unsets)?;
+        }
+        return Ok(summary);
+    }
+    Err(RegistryError::Unavailable(
+        "it is being changed all the time; scan again later".into(),
+    ))
+}
+
+/// How often a scan starts over because the registry was changed meanwhile.
+const MAX_PLANS: usize = 5;
+
+/// What there is to write for the inputs, given what `reg` holds now.
+fn plan<'a>(
+    reg: &'a Registry,
+    app_dirs: &[PathBuf],
+    autostart_dirs: &[PathBuf],
+) -> Result<(Plan<'a>, ScanSummary), RegistryError> {
     let mut plan = Plan {
         reg,
         sets: Vec::new(),
@@ -503,19 +537,14 @@ pub fn ingest(
 
     seed_daemons(&mut plan)?;
 
-    if !plan.sets.is_empty() {
-        reg.set_many(&plan.sets)?;
-    }
-    if !plan.unsets.is_empty() {
-        reg.unset_many(&plan.unsets)?;
-    }
-    Ok(ScanSummary {
+    let summary = ScanSummary {
         apps,
         handler_lists_changed,
         autostart,
         unchanged: plan.sets.is_empty() && plan.unsets.is_empty(),
-        skipped: plan.skipped,
-    })
+        skipped: std::mem::take(&mut plan.skipped),
+    };
+    Ok((plan, summary))
 }
 
 /// Merge vendor claims into one handler list. Existing entries keep their
@@ -1002,6 +1031,52 @@ mod tests {
         assert!(run("").unwrap().unchanged);
     }
 
+    /// Mutation check: write without another look at `seq`.
+    #[test]
+    fn a_choice_made_during_a_scan_stays() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        write_desktop(
+            dir.path(),
+            "new",
+            "[Desktop Entry]\nName=New\nExec=new\nMimeType=a/b;\n",
+        );
+        let path = mime_handlers_path("a/b");
+        // How often the user changes the list just after the scan has read it.
+        let run = |changes: u32| {
+            let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+            let store = Arc::new(Mutex::new(store));
+            let user = Registry::direct(store.clone());
+            let choose = |id: &str| {
+                let Value::Record(row) = handler_record(id, "user") else {
+                    unreachable!()
+                };
+                Value::RecordList(vec![row])
+            };
+            user.set(&path, &choose("before")).unwrap();
+            let (seen, at) = (AtomicU32::new(0), path.clone());
+            let other = user.clone();
+            // The scan reads the list and then `/desktop/daemons`.
+            let reg = Registry::direct_failing(store, move |call, path| {
+                if (call, path) == ("get_stored", "/desktop/daemons/session")
+                    && seen.fetch_add(1, Ordering::SeqCst) < changes
+                {
+                    other.set(&at, &choose("mine")).unwrap();
+                }
+                false
+            });
+            let result = ingest(&reg, &[dir.path().to_path_buf()], &[]);
+            let Value::RecordList(rows) = user.get(&path).unwrap().0 else {
+                panic!("expected a handler list");
+            };
+            let ids: Vec<_> = rows.iter().filter_map(|row| row_str(row, "id")).collect();
+            (result.is_ok(), ids.join(" "))
+        };
+        assert_eq!(run(0), (true, "before new".into()));
+        assert_eq!(run(1), (true, "mine new".into()));
+        assert_eq!(run(u32::MAX), (false, "mine".into()), "it gives up");
+    }
+
     /// Mutation check: end the scan at one, take one for none, or do not say so.
     #[test]
     fn an_unreadable_value_is_left_alone_and_the_rest_is_scanned() {
@@ -1046,6 +1121,10 @@ mod tests {
                 assert_eq!(said.count(), 1, "{path} in {:?}", summary.skipped);
             }
             assert_eq!(summary.skipped.len(), broken.len() + 1);
+            // Clearing these two loses what the user chose, so say so or better.
+            let said = |what: &str| summary.skipped.iter().any(|line| line.contains(what));
+            assert!(said("what was removed there comes back"));
+            assert!(said(&format!("`registry set {wrong}`")));
         }
         assert_eq!(reg.get(&wrong).unwrap().0, Value::Str("mine".into()));
         for path in [

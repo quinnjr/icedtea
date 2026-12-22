@@ -16269,6 +16269,68 @@ mod tests {
         assert_eq!(loaded.displays[0].refresh_mhz, 60_000);
     }
 
+    /// Start, reload and a display change with damaged values stored: each costs
+    /// itself, and is still there afterwards.
+    // Mutation check: fail the load on one, or remove the displays before saving.
+    #[test]
+    fn damaged_values_cost_only_themselves_at_start_and_reload() {
+        use icedtea_registry_schema::{displays, keybindings, launcher};
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = Registry::direct(store.clone());
+        let mut config = default_config();
+        config.workspace_names = vec!["A".into(), "B".into()];
+        config.save(&registry).unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut before = State::new(config, tx);
+        before.upsert_displays_from_heads(&[head("HDMI-1", true)]);
+        State::save_config_to(&registry, &before.config);
+        let damaged = [
+            keybindings::path_for("close"),
+            launcher::recency_path("foot"),
+            format!("{}/DP-2", displays::ROOT),
+        ];
+        for path in &damaged {
+            store.lock().unwrap().set_raw(path, &[250, 1]).unwrap();
+        }
+
+        let started = Config::load_or_default(&registry);
+        assert_eq!(started.workspace_names, ["A", "B"], "not the defaults");
+        assert!(!started.keybindings.contains_key("close"));
+        assert_eq!(
+            started.keybindings.len(),
+            default_config().keybindings.len() - 1
+        );
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(started, tx);
+        state.registry = Some(registry.clone());
+        let names = icedtea_registry_schema::workspaces::NAMES;
+        let three = ["A", "B", "C"].map(String::from).to_vec();
+        registry
+            .set(names, &icedtea_registry::Value::StrList(three.clone()))
+            .unwrap();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        state.set_config_reload_sender(reload_tx);
+        assert_eq!(state.apply_action("reload"), Some(()));
+        let reloaded = reload_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reload goes through");
+        state.apply_reloaded_config(reloaded);
+        assert_eq!(state.config.workspace_names, three);
+
+        state.config.displays.clear();
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        State::save_config_to(&registry, &state.config);
+        let stored = Config::load(&registry).unwrap();
+        let shown: Vec<_> = stored.displays.iter().map(|d| &*d.name).collect();
+        assert_eq!(shown, ["DP-1", "HDMI-1"], "also the one that is away");
+        assert_eq!(stored.workspace_names, three);
+        for path in &damaged {
+            registry.get_stored(path).expect_err("left as it was");
+        }
+    }
+
     #[test]
     fn guarded_scale_rejects_nonpositive_and_nonfinite() {
         // Review finding #12: a persisted/echoed-back `DisplayConfig.scale`

@@ -11,6 +11,7 @@
 //! `Err`, so `open` and every read path catch the unwind and degrade to the
 //! caller's fallback instead of propagating a panic.
 
+use std::collections::BTreeSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
@@ -152,25 +153,55 @@ impl Store {
 
     /// Set many keys in one transaction. Every path and value is validated
     /// **before** the transaction opens, so a rejected batch writes nothing.
+    /// So is one for a path whose value cannot be read: it is not replaced.
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<Commit, RegistryError> {
-        let mut new_keys = 0u64;
+        self.replace(&[], changes).map(|(commit, _)| commit)
+    }
+
+    /// Set `changes` and remove everything else under `roots`, in one
+    /// transaction: nobody ever sees a kept key missing, not even after a
+    /// crash. The removed paths are returned, for the caller to signal.
+    ///
+    /// A value that cannot be read is neither removed nor replaced: a change to
+    /// one is refused, as [`RegistryError::Corrupt`], and all others with it.
+    pub fn replace(
+        &self,
+        roots: &[String],
+        changes: &[(String, Value)],
+    ) -> Result<(Commit, Vec<String>), RegistryError> {
+        for root in roots {
+            validate_path(root)?;
+        }
         for (path, value) in changes {
             validate_path(path)?;
             limits::check_value(value)?;
             self.schema.validate_write(path, value)?;
-            if self.get(path)?.is_none() {
-                new_keys += 1;
+            self.get(path)?;
+        }
+        let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
+        let mut removed = BTreeSet::new();
+        for root in roots {
+            for path in self.matching(root)? {
+                if kept.contains(path.as_str()) {
+                    continue;
+                }
+                match self.get(&path) {
+                    Ok(_) => {
+                        removed.insert(path);
+                    }
+                    Err(RegistryError::Corrupt { .. }) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
-        if self.key_count()? + new_keys > limits::MAX_KEY_COUNT {
-            return Err(RegistryError::LimitExceeded(format!(
-                "store would exceed {} keys",
-                limits::MAX_KEY_COUNT
-            )));
-        }
+
         let write = self.db.begin_write().map_err(storage_err)?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
+            for path in &removed {
+                table.remove(path.as_str()).map_err(storage_err)?;
+            }
+            let before = table.len().map_err(storage_err)?;
             for (path, value) in changes {
                 let mut buf = Vec::new();
                 value.encode(&mut buf);
@@ -178,10 +209,18 @@ impl Store {
                     .insert(path.as_str(), buf.as_slice())
                     .map_err(storage_err)?;
             }
+            // Returning drops the transaction, which undoes it.
+            let after = table.len().map_err(storage_err)?;
+            if after > before && after > limits::MAX_KEY_COUNT {
+                return Err(RegistryError::LimitExceeded(format!(
+                    "store would exceed {} keys",
+                    limits::MAX_KEY_COUNT
+                )));
+            }
         }
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
-        Ok(Commit { seq })
+        Ok((Commit { seq }, removed.into_iter().collect()))
     }
 
     /// Remove one key (reverting it to its default).
@@ -236,13 +275,9 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
@@ -262,13 +297,9 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             let value = decode(path, bytes.value())?;
             out.push((path.to_string(), value));
         }
@@ -283,13 +314,9 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, _) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             out.push(path.to_string());
         }
         Ok(out)
@@ -331,6 +358,32 @@ impl Store {
             None => Ok(None),
         }
     }
+}
+
+type Row<'t> = (
+    redb::AccessGuard<'t, &'static str>,
+    redb::AccessGuard<'t, &'static [u8]>,
+);
+
+/// The rows of `prefix` and of everything below it.
+///
+/// They are not one run of the table: `-`, `.` and `%` sort before `/`, so
+/// `/a/b-c` comes between `/a/b` and `/a/b/c`.
+fn subtree<'t>(
+    table: &'t redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    prefix: &'t str,
+) -> Result<impl Iterator<Item = Result<Row<'t>, redb::StorageError>> + use<'t>, RegistryError> {
+    Ok(table
+        .range(prefix..)
+        .map_err(storage_err)?
+        .take_while(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.value().starts_with(prefix))
+        })
+        .filter(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| is_path_prefix(prefix, key.value()))
+        }))
 }
 
 /// Read the current `seq`, write `seq + 1`, return the new value — inside the
@@ -470,6 +523,56 @@ mod tests {
         assert!(!is_default);
     }
 
+    // Mutation check: remove by path alone, or before the changes are checked.
+    #[test]
+    fn replace_sets_and_removes_in_one_commit() {
+        let (_dir, store) = store();
+        for path in ["/apps/x/a", "/apps/x/b/c", "/apps/xy", "/apps/z"] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        store.set_raw("/apps/x/newer", &[250, 1, 2]).unwrap();
+        let before = store.seq().unwrap();
+        let roots = ["/apps/x".to_string()];
+        let new = ("/apps/new".to_string(), Value::Uint(3));
+        for refused in [
+            ("/apps/x/newer".to_string(), Value::Uint(2)),
+            ("/apps/x/a b".to_string(), Value::Uint(2)),
+        ] {
+            store.replace(&roots, &[new.clone(), refused]).unwrap_err();
+            assert_eq!(store.seq().unwrap(), before);
+            assert_eq!(store.key_count().unwrap(), 5, "nothing is removed");
+        }
+
+        let (commit, removed) = store
+            .replace(&roots, &[("/apps/x/a".into(), Value::Uint(2)), new])
+            .unwrap();
+        assert_eq!(commit.seq, before + 1, "one commit");
+        assert_eq!(removed, ["/apps/x/b/c"]);
+        assert_eq!(store.get("/apps/x/a").unwrap(), Some(Value::Uint(2)));
+        assert_eq!(store.get("/apps/new").unwrap(), Some(Value::Uint(3)));
+        assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
+        assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
+        store.get("/apps/x/newer").expect_err("still there");
+    }
+
+    #[test]
+    fn a_batch_past_the_key_limit_writes_nothing() {
+        let store = Store::in_memory(schema()).unwrap();
+        let row = |n: u64| (format!("/apps/x/{n}"), Value::Null);
+        let mut rows: Vec<_> = (0..=limits::MAX_KEY_COUNT).map(row).collect();
+        let err = store.set_many(&rows).unwrap_err();
+        assert!(matches!(err, RegistryError::LimitExceeded(_)), "{err}");
+        assert_eq!((store.key_count().unwrap(), store.seq().unwrap()), (0, 0));
+
+        // What a replace removes makes room for what it sets.
+        rows.pop();
+        store.set_many(&rows).unwrap();
+        store
+            .replace(&["/apps/x".into()], &[("/apps/y".into(), Value::Null)])
+            .unwrap();
+        assert_eq!(store.key_count().unwrap(), 1);
+    }
+
     #[test]
     fn unset_reverts_to_default() {
         let (_dir, store) = store();
@@ -588,6 +691,34 @@ mod tests {
         let mut paths: Vec<_> = deep.iter().map(|(p, _)| p.clone()).collect();
         paths.sort();
         assert_eq!(paths, vec!["/apps/a/one", "/apps/a/two", "/apps/ab"]);
+    }
+
+    /// `-`, `.` and `%` sort before `/`, so these siblings come between a node
+    /// and its children.
+    #[test]
+    fn a_sibling_that_sorts_first_hides_no_subtree() {
+        let (_dir, store) = store();
+        for path in [
+            "/apps/x",
+            "/apps/x-y",
+            "/apps/x.z",
+            "/apps/x%20",
+            "/apps/x/a",
+        ] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        let subtree = ["/apps/x", "/apps/x/a"];
+        let listed = store.list("/apps/x", true).unwrap();
+        assert_eq!(listed.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        let dumped = store.dump("/apps/x").unwrap();
+        assert_eq!(dumped.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        assert_eq!(store.list("/apps/x", false).unwrap().len(), 1);
+
+        let (_, removed) = store.replace(&["/apps/x".to_string()], &[]).unwrap();
+        assert_eq!(removed, subtree);
+        store.set("/apps/x/a", &Value::Uint(1)).unwrap();
+        assert_eq!(store.reset("/apps/x").unwrap().1, ["/apps/x/a"]);
+        assert_eq!(store.list("/apps", true).unwrap().len(), 3);
     }
 
     #[test]

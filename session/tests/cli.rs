@@ -122,3 +122,42 @@ fn an_unknown_subcommand_exits_non_zero_without_panicking() {
     assert!(!out.status.success(), "expected a non-zero exit");
     assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
 }
+
+/// The daemon keeps the locker that is set, whatever else in the registry is
+/// damaged: without one the session never locks.
+// Mutation check: fail the load on a row that does not decode.
+#[test]
+fn a_damaged_setting_does_not_cost_the_daemon_its_locker() {
+    use icedtea_registry_schema::{behavior, displays, keybindings, launcher, power};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("registry.redb");
+    {
+        let store = icedtea_registry::Store::open(&db, icedtea_registry_schema::schema())
+            .expect("a test store");
+        let locker = icedtea_registry::Value::Str("my-own-locker --now".into());
+        store
+            .set(power::LOCKER_COMMAND, &locker)
+            .expect("set the locker");
+        for path in [
+            behavior::TERMINAL.to_string(),
+            keybindings::path_for("close"),
+            format!("{}/DP-1", displays::ROOT),
+            launcher::recency_path("foot"),
+        ] {
+            store.set_raw(&path, &[250, 1]).expect("a damaged value");
+        }
+    }
+    // Without logind it says what it goes by, and exits.
+    let nowhere = "unix:path=/nonexistent/icedtea-session-test-bus";
+    let output = Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
+        .env("ICEDTEA_REGISTRY_DB", &db)
+        .env("DBUS_SESSION_BUS_ADDRESS", nowhere)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", nowhere)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("icedtea-session must launch");
+    let said = [output.stdout, output.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(said.contains("my-own-locker --now"), "{said}");
+}

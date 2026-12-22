@@ -325,7 +325,7 @@ mod tests {
         }
         match applied {
             Some(crate::app::Msg::Applied {
-                result: Ok(crate::compositor_reload::ReloadOutcome::CompositorAbsent),
+                result: Ok((crate::compositor_reload::ReloadOutcome::CompositorAbsent, _)),
                 ..
             }) => {}
             other => panic!("expected Msg::Applied(Ok(CompositorAbsent)), got {other:?}"),

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use icedtea_registry::path::{MAX_SEGMENT_LEN, decode_segment, encode_segment};
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::{as_record_list, as_str, as_str_list, as_u64, fixed, spec};
@@ -69,9 +70,10 @@ pub struct LauncherConfig {
 /// One key per app, holding `Record{count, last_seq}`. A record at the app node
 /// (rather than `/<app>/count` leaves) means `List(RECENCY_ROOT, false)` sees
 /// every app directly — leaves under a non-stored intermediate node would be
-/// invisible to a non-recursive listing.
+/// invisible to a non-recursive listing. An id is any file name, so it is
+/// percent-encoded; a plain one is itself.
 pub fn recency_path(app_id: &str) -> String {
-    format!("{RECENCY_ROOT}/{app_id}")
+    format!("{RECENCY_ROOT}/{}", encode_segment(app_id))
 }
 
 fn recency_record(count: u64, last_seq: u64) -> Value {
@@ -131,6 +133,7 @@ impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
             .into_iter()
+            .map(|(name, launches)| (decode_segment(&name), launches))
             .collect();
         Ok(LauncherConfig {
             pinned: fixed(reg, PINNED, as_str_list)?,
@@ -164,6 +167,15 @@ impl LauncherConfig {
         let mut apps: Vec<_> = self.recency.iter().collect();
         apps.sort_by_key(|(id, _)| (*id).clone());
         for (app_id, (count, last_seq)) in apps {
+            // One the registry has no path for is not remembered. Written, it
+            // would have all the others refused.
+            if encode_segment(app_id).len() > MAX_SEGMENT_LEN {
+                tracing::warn!(
+                    app_id,
+                    "the launches of an app with so long an id are not saved"
+                );
+                continue;
+            }
             entries.push((recency_path(app_id), recency_record(*count, *last_seq)));
         }
         entries
@@ -172,9 +184,8 @@ impl LauncherConfig {
     /// Persist, replacing the whole launcher subtree: the fixed keys are set and
     /// the recency subtree is rewritten, so a removed app does not leave a
     /// dangling recency row.
-    pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        reg.reset(RECENCY_ROOT)?;
-        reg.set_many(&self.entries())
+    pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
+        crate::write(reg, &[RECENCY_ROOT], self.entries())
     }
 }
 
@@ -272,5 +283,37 @@ mod tests {
         let back = LauncherConfig::load(&reg).unwrap();
         assert_eq!(back.taskbar_pinned, config.taskbar_pinned);
         assert!(back.pinned.is_empty(), "the taskbar's pins are their own");
+    }
+
+    /// An app's id is any file name, and one there is no room for is left out.
+    // Mutation check: do not encode it, do not decode it, or write one that is too
+    // long.
+    #[test]
+    fn launches_are_kept_by_any_id_that_fits() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let (fits, too_long) = ("я".repeat(21), "я".repeat(22));
+        let ids = [
+            "foot",
+            "org.gnome.Maps",
+            "My App",
+            "Notepad++",
+            "50%20",
+            &fits,
+        ];
+        let mut config = LauncherConfig {
+            pinned: vec![too_long.clone()],
+            recency: ids.iter().map(|id| (id.to_string(), (1, 2))).collect(),
+            ..LauncherConfig::default()
+        };
+        let expected = config.clone();
+        config.recency.insert(too_long, (3, 4));
+        config.save(&reg).unwrap();
+        assert_eq!(LauncherConfig::load(&reg).unwrap(), expected);
+        assert_eq!(
+            recency_path("org.gnome.Maps"),
+            format!("{RECENCY_ROOT}/org.gnome.Maps"),
+            "where those of before are"
+        );
     }
 }

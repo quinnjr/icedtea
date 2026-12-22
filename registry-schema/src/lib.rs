@@ -167,32 +167,34 @@ impl Config {
     }
 
     /// Persist every section. The dynamic subtrees (keybindings, displays, and
-    /// launcher recency) are reset first, so a removed action/display/app
+    /// launcher recency) are replaced, so a removed action/display/app
     /// leaves no stale row — the registry equivalent of the old `save` wiping
     /// its keybindings table.
     pub fn save(&self, reg: &Registry) -> Result<(), String> {
-        reg.reset(displays::ROOT).map_err(|e| e.to_string())?;
-        reg.reset(launcher::RECENCY_ROOT)
-            .map_err(|e| e.to_string())?;
         let mut entries = self.launcher.entries();
         entries.extend(self.displays.iter().flat_map(|d| d.entries()));
-        self.write_user_settings(reg, entries)
+        self.write_user_settings(reg, &[displays::ROOT, launcher::RECENCY_ROOT], entries)
+            .map(|_| ())
     }
 
     /// Persist the sections a user edits as settings, and neither read nor
     /// touch the two other processes own: the compositor's displays and the
     /// shell's launcher (the settings app's scoped write).
-    pub fn save_user_settings(&self, reg: &Registry) -> Result<(), String> {
-        self.write_user_settings(reg, Vec::new())
+    ///
+    /// Returns the paths that were left as they are: what is stored there
+    /// cannot be read.
+    pub fn save_user_settings(&self, reg: &Registry) -> Result<Vec<String>, String> {
+        self.write_user_settings(reg, &[], Vec::new())
     }
 
-    /// Write the settings sections, and `entries` in the same batch.
+    /// Write the settings sections, and `entries` in the same batch, which are
+    /// all there is to be under `roots`.
     fn write_user_settings(
         &self,
         reg: &Registry,
+        roots: &[&str],
         mut entries: Vec<(String, Value)>,
-    ) -> Result<(), String> {
-        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
+    ) -> Result<Vec<String>, String> {
         entries.extend(self.appearance.entries());
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
@@ -203,12 +205,12 @@ impl Config {
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        reg.set_many(&entries)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let roots = [&[keybindings::ROOT], roots].concat();
+        write(reg, &roots, entries).map_err(|e| e.to_string())
     }
 
-    /// Persist only the displays section (the compositor's scoped write).
+    /// Persist only these displays, and leave any other that is saved (the
+    /// compositor's scoped write).
     pub fn save_displays(&self, reg: &Registry) -> Result<(), String> {
         DisplayConfig::save_all(reg, &self.displays)
             .map(|_| ())
@@ -397,11 +399,49 @@ pub(crate) fn fixed<T>(
     parse(spec.default, path)
 }
 
+/// Write `entries`, and remove everything else under `roots`, as one commit.
+/// Every save of settings goes through this, for what it leaves alone: what is
+/// stored but cannot be read is neither removed nor written over, and does not
+/// keep the rest from being written. The paths that were to be written and are
+/// such are returned. Nothing changes if any other entry is refused.
+///
+/// That is of a value that does not decode, as a newer build or a damaged file
+/// leaves it. One that does, but is not what belongs there, is replaced.
+pub(crate) fn write(
+    reg: &Registry,
+    roots: &[&str],
+    mut entries: Vec<(String, Value)>,
+) -> Result<Vec<String>, RegistryError> {
+    let roots: Vec<String> = roots.iter().map(|root| root.to_string()).collect();
+    let mut left = Vec::new();
+    loop {
+        let refused = match reg.replace(&roots, &entries) {
+            Ok(_) => return Ok(left),
+            Err(err) => err,
+        };
+        let count = entries.len();
+        if let RegistryError::Corrupt { path, reason } = &refused {
+            entries.retain(|(entry, _)| entry != path);
+            if entries.len() < count {
+                tracing::warn!(
+                    %path, %reason,
+                    "not saved over an unreadable registry value; `registry unset` clears it"
+                );
+                left.push(path.clone());
+                continue;
+            }
+        }
+        return Err(refused);
+    }
+}
+
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.
 ///
-/// Nothing type-checks these rows on the way in, so one that does not parse is
-/// skipped and logged: it must not take the whole config down with it. Only
-/// failing to read the registry at all is an error.
+/// Nothing type-checks these rows on the way in, so one that does not decode or
+/// parse is skipped and logged: it must not take the whole config down with it.
+/// So is one that was unset since it was listed. Only failing to read the
+/// registry at all is an error: what is taken for missing here, the next save
+/// may remove.
 pub(crate) fn rows<T>(
     reg: &Registry,
     root: &str,
@@ -415,10 +455,11 @@ pub(crate) fn rows<T>(
         else {
             continue;
         };
-        let (value, _) = reg.get(&path)?;
-        let parsed = match value {
-            Value::Record(row) => parse(name, row, &path),
-            other => Err(RegistryError::TypeMismatch {
+        let parsed = match reg.get(&path) {
+            Ok((Value::Record(row), _)) => parse(name, row, &path),
+            Err(err @ (RegistryError::Corrupt { .. } | RegistryError::NotFound(_))) => Err(err),
+            Err(err) => return Err(err),
+            Ok((other, _)) => Err(RegistryError::TypeMismatch {
                 path: path.clone(),
                 expected: icedtea_registry::Tag::Record,
                 got: other.tag(),
@@ -633,5 +674,130 @@ mod tests {
         drop(db);
         config.behavior.terminal = behavior::DEFAULT_TERMINAL.into();
         assert_eq!(Config::load(&open()).unwrap(), config);
+    }
+
+    /// Ways for a stored value not to decode: of a type from a newer build, cut
+    /// short, and empty.
+    const DAMAGED: [&[u8]; 3] = [&[250, 1], &[0, 9], &[]];
+
+    /// A load skips what does not decode, and a save neither removes it nor
+    /// writes over it, but everything else.
+    // Mutation check: reset the roots before writing, remove or replace such a
+    // row in `Store::replace`, or fail `rows` or `write` on one.
+    #[test]
+    fn what_does_not_decode_costs_only_itself_and_survives_a_save() {
+        let display = |name: &str, scale| DisplayConfig {
+            name: name.into(),
+            enabled: true,
+            width: 1,
+            height: 2,
+            refresh_mhz: 3,
+            x: 4,
+            y: 5,
+            scale,
+            transform: 0,
+        };
+        for bytes in DAMAGED {
+            let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+            let reg = Registry::direct(store.clone());
+            let mut config = unusual();
+            config.displays = vec![display("DP-1", 1.0), display("DP-2", 1.0)];
+            config.launcher.recency = [("a".to_string(), (1, 1)), ("b".into(), (1, 2))].into();
+            config.save(&reg).unwrap();
+            let damaged = [
+                behavior::TERMINAL.to_string(),
+                keybindings::path_for("close"),
+                keybindings::path_for("a future one"),
+                format!("{}/DP-1", displays::ROOT),
+                launcher::recency_path("a"),
+            ];
+            for path in &damaged {
+                store.lock().unwrap().set_raw(path, bytes).unwrap();
+            }
+
+            let mut expected = config.clone();
+            expected.behavior.terminal = behavior::DEFAULT_TERMINAL.into();
+            expected.keybindings.remove("close").expect("was bound");
+            expected.displays.remove(0);
+            expected.launcher.recency.remove("a");
+            let mut loaded = Config::load(&reg).unwrap();
+            assert_eq!(loaded, expected, "{bytes:?}");
+
+            loaded.behavior.terminal = "foot".into();
+            loaded.behavior.snap_enabled = !loaded.behavior.snap_enabled;
+            let bound = loaded.keybindings["reload"].clone();
+            loaded.keybindings.remove("reload");
+            loaded.keybindings.insert("close".into(), bound);
+            let left = loaded.save_user_settings(&reg).unwrap();
+            assert_eq!(left.len(), 2, "{left:?}");
+            assert!(damaged[..2].iter().all(|path| left.contains(path)));
+            loaded.displays = vec![display("DP-1", 2.0), display("DP-2", 2.0)];
+            loaded.save_displays(&reg).unwrap();
+            loaded.launcher.recency = [("a".to_string(), (5, 5)), ("c".into(), (6, 6))].into();
+            loaded.save_launcher(&reg).unwrap();
+
+            // All else is what was saved, and what was unbound or forgotten is gone.
+            let check = |mut expected: Config| {
+                expected.behavior.terminal = behavior::DEFAULT_TERMINAL.into();
+                expected.keybindings.remove("close");
+                expected.displays.remove(0);
+                expected.launcher.recency.remove("a");
+                assert_eq!(Config::load(&reg).unwrap(), expected, "{bytes:?}");
+                for path in &damaged {
+                    let err = reg.get_stored(path).expect_err(path);
+                    assert!(matches!(err, RegistryError::Corrupt { .. }), "{err}");
+                }
+            };
+            check(loaded.clone());
+            loaded.launcher.pinned = vec!["z".into()];
+            loaded.save(&reg).unwrap();
+            check(loaded);
+        }
+    }
+
+    /// A save that is refused, for another reason, has changed nothing.
+    // Mutation check: reset the roots before writing.
+    #[test]
+    fn a_refused_save_removes_nothing() {
+        let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let mut config = unusual();
+        config.launcher.recency = [("a".to_string(), (1, 1))].into();
+        config.save(&reg).unwrap();
+        let mut next = config.clone();
+        next.keybindings.clear();
+        next.launcher.recency.clear();
+        next.appearance.bar_position = "nowhere".into();
+        next.save(&reg).expect_err("no such place");
+        next.save_user_settings(&reg).expect_err("no such place");
+        assert_eq!(Config::load(&reg).unwrap(), config);
+    }
+
+    /// A row that is unset between the listing and the reading is not there; one
+    /// that cannot be read for want of a registry is not taken for missing.
+    // Mutation check: skip a row whatever the error, or fail on `NotFound`.
+    #[test]
+    fn a_row_is_missing_only_if_the_registry_says_so() {
+        let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let user = Registry::direct(store.clone());
+        let mut config = unusual();
+        config.save(&user).unwrap();
+        let path = keybindings::path_for("close");
+        let at = path.clone();
+        let reg =
+            Registry::direct_failing(store.clone(), move |call, path| call == "get" && path == at);
+        Config::load(&reg).expect_err("the registry is away");
+
+        let at = path.clone();
+        let reg = Registry::direct_failing(store, move |call, path| {
+            if call == "get" && path == at {
+                user.unset(path).unwrap();
+            }
+            false
+        });
+        config.keybindings.remove("close");
+        assert_eq!(Config::load(&reg).unwrap(), config);
     }
 }

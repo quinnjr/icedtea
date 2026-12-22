@@ -66,7 +66,10 @@ impl Model {
 /// layout on any unrelated Apply (an accent-color change, say).
 /// `cfg.launcher` is the same: the launcher writes its pins, tiles and recency
 /// while Settings is open, and no page here edits them.
-pub fn apply(cfg: &Config, registry: &Registry) -> Result<(), String> {
+///
+/// Returns the paths of what was not written, as what is stored there cannot be
+/// read.
+pub fn apply(cfg: &Config, registry: &Registry) -> Result<Vec<String>, String> {
     cfg.save_user_settings(registry)
 }
 

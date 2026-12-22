@@ -155,19 +155,26 @@ impl RegistryIface {
 
     /// Atomic batch set — one transaction, one `seq`, one `Changed`.
     fn set_many(&self, changes: Vec<(String, u8, Vec<u8>)>) -> Result<u64, zbus::fdo::Error> {
-        let store = self.store();
-        let mut decoded = Vec::with_capacity(changes.len());
-        for (path, tag, value) in &changes {
-            decoded.push((path.clone(), decode_checked(value, *tag).map_err(to_fdo)?));
-        }
-        let commit = store.set_many(&decoded).map_err(to_fdo)?;
-        let paths = changes.into_iter().map(|(p, _, _)| (p, true)).collect();
-        drop(store);
-        let _ = self.changes.send(Change {
-            seq: commit.seq,
-            changes: paths,
-        });
-        Ok(commit.seq)
+        self.replace(Vec::new(), changes)
+    }
+
+    /// Atomic batch set that also removes everything else under `roots` — one
+    /// transaction, one `seq`, one `Changed`.
+    fn replace(
+        &self,
+        roots: Vec<String>,
+        changes: Vec<(String, u8, Vec<u8>)>,
+    ) -> Result<u64, zbus::fdo::Error> {
+        self.commit((|| {
+            let mut decoded = Vec::with_capacity(changes.len());
+            for (path, tag, value) in changes {
+                decoded.push((path, decode_checked(&value, tag)?));
+            }
+            let (commit, removed) = self.store().replace(&roots, &decoded)?;
+            let set = decoded.into_iter().map(|(path, _)| (path, true));
+            let gone = removed.into_iter().map(|path| (path, false));
+            Ok((commit, set.chain(gone).collect()))
+        })())
     }
 
     /// Atomic batch unset.

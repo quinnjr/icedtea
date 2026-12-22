@@ -183,8 +183,8 @@ impl Appearance {
         ]
     }
 
-    pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        reg.set_many(&self.entries())
+    pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
+        crate::write(reg, &[], self.entries())
     }
 }
 

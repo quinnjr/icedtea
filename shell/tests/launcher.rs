@@ -679,6 +679,70 @@ fn pin_and_recency_survive_close_and_reopen() {
     node_by_id(&probe, "pinned_music");
 }
 
+/// Closing the menu after a launch saves it, whatever the app's file is called,
+/// and loses no other: neither for a name there is no room for, nor for a stored
+/// value that cannot be read, which stays.
+// Mutation check: do not encode the id in `recency_path`, or do not leave out the
+// one that is too long.
+#[test]
+fn a_launch_of_an_app_with_an_odd_name_is_saved_and_costs_no_other() {
+    use icedtea_registry_schema::launcher::{PINNED, recency_path};
+    use icedtea_shell::launcher_view::persist_launcher_config;
+
+    let dir = app_dir();
+    let long = "Просмотрщик документов и изображений";
+    for id in ["My App", long] {
+        std::fs::write(
+            dir.path().join(format!("{id}.desktop")),
+            format!("[Desktop Entry]\nName={id}\nExec=odd\n"),
+        )
+        .expect("fixture app");
+    }
+    let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema())
+        .expect("a test store");
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+    let registry = icedtea_registry::Registry::direct(store.clone());
+    let damaged = [PINNED.to_string(), recency_path("newer")];
+    for path in &damaged {
+        store.lock().unwrap().set_raw(path, &[250, 1]).unwrap();
+    }
+
+    let mut launched = Vec::new();
+    for id in ["firefox", "My App", long, "music"] {
+        let mut model = LauncherModel::new(Rc::new(MockWm {
+            spawns: RefCell::new(Vec::new()),
+            succeed: Cell::new(true),
+        }));
+        model.dirs = vec![dir.path().to_path_buf()];
+        let stored = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+        model.seed(&stored.launcher);
+        model.open();
+        let reg = registry.clone();
+        model.on_persist = Some(Rc::new(move |cfg| {
+            persist_launcher_config(&reg, &cfg).expect("the launcher is saved")
+        }));
+        let _ = launcher_view::update(
+            &mut model,
+            LauncherMsg::ActivateResult {
+                kind: ProviderKind::App,
+                id: id.into(),
+            },
+        );
+
+        if id != long {
+            launched.push(id);
+        }
+        launched.sort();
+        let stored = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+        let mut kept: Vec<_> = stored.launcher.recency.keys().collect();
+        kept.sort();
+        assert_eq!(kept, launched, "after {id}");
+        for path in &damaged {
+            registry.get_stored(path).expect_err("left as it was");
+        }
+    }
+}
+
 /// Tile drag-reorder round-trips: a reorder in session 1 reaches
 /// `LauncherConfig.tile_groups` on close, and session 2 (a fresh model seeded
 /// from disk) renders the persisted order.
