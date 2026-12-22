@@ -157,9 +157,8 @@ fn no_x11_display_manager_offers_the_session() {
 fn the_registry_is_served_before_anything_opens_it() {
     let unit = std::fs::read_to_string(units_dir().join("icedtea-registryd.service"))
         .expect("registryd unit");
-    // Whoever finds no daemon opens the store itself and locks out the rest:
-    // the compositor did, and the shell lost every pin. `Before=` alone only
-    // orders the forks; the bus name is what a client looks for.
+    // Whoever finds no daemon has the defaults until it asks again. `Before=` alone
+    // only orders the forks; the bus name is what a client looks for.
     assert!(unit.contains("Type=dbus"), "readiness must be the bus name");
     assert!(
         unit.contains(&format!("BusName={}", icedtea_registry::REGISTRY_BUS_NAME)),
@@ -183,6 +182,29 @@ fn the_registry_is_served_before_anything_opens_it() {
             "{name} may start before the registry daemon"
         );
     }
+}
+
+/// A sandbox is inherited by whatever is started in it: the locker could not check a
+/// password, nor an app from the menu use `sudo` or the network. The registry daemon
+/// starts nothing, and has to write where the user has their settings.
+#[test]
+fn only_what_starts_nothing_is_restricted() {
+    let restricts = |file: &str| {
+        let unit = std::fs::read_to_string(units_dir().join(file)).expect("unit file");
+        let lines = unit.lines().filter(|line| {
+            ["NoNew", "Protect", "Private", "Restrict", "SystemCall"]
+                .iter()
+                .any(|what| line.starts_with(what))
+        });
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    for file in ["icedtea-session.service", "icedtea-compositor.service"] {
+        assert!(restricts(file).is_empty(), "{file}");
+    }
+    assert_eq!(
+        restricts("icedtea-registryd.service"),
+        ["NoNewPrivileges=yes", "RestrictAddressFamilies=AF_UNIX"]
+    );
 }
 
 #[test]

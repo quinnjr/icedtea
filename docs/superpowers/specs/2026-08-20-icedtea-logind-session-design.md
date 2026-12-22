@@ -457,7 +457,8 @@ RestrictAddressFamilies=AF_UNIX
 WantedBy=graphical-session.target
 ```
 
-> The unit in use is `session/launch/units/icedtea-session.service`.
+> The unit in use is `session/launch/units/icedtea-session.service`. It has none of
+> these restrictions: the locker inherits them, and could not check a password.
 
 Same shape as the clipboard's and the shell's; no `After=` on either of those since
 `icedtea-session` doesn't depend on them (only on the compositor's

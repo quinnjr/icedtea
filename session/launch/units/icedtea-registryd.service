@@ -20,4 +20,12 @@ Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-registryd
 Restart=on-failure
 RestartSec=1
+# It starts no program, and talks to the session bus alone.
 NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+# Not ProtectSystem=strict or ProtectHome=read-only: it writes registry.redb, and
+# makes its directory at the first start, in the $XDG_CONFIG_HOME that it is given.
+# That may be set where a unit cannot name it, and the file may be a link to
+# elsewhere. Without the rest, ProtectSystem= and PrivateTmp= guard nothing that
+# this user could write, and they would keep the settings from a session on a
+# system that has no user namespaces.

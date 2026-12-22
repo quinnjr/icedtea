@@ -9,6 +9,11 @@ PartOf=icedtea-session.target
 # Nothing else locks the screen, so this is never given up on.
 StartLimitIntervalSec=0
 
+# No sandbox and no NoNewPrivileges=: all that this starts would inherit it for
+# good, and that is the locker. One of those checks the password with a setuid
+# program (PAM's unix_chkpwd), or talks to a fingerprint or directory service, and
+# writes its own files. If it cannot, the screen stays locked for good, or is not
+# locked at all.
 [Service]
 Type=simple
 Environment=RUST_LOG=info
