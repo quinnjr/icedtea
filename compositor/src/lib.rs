@@ -14,6 +14,7 @@ pub mod input_method;
 pub mod layout;
 pub mod lock;
 pub mod render;
+mod sleep;
 pub mod state;
 pub mod text;
 pub mod wayland;
@@ -83,12 +84,13 @@ pub(crate) fn resolve_wallpaper(
 ///    gives `state.wayland` a `Runtime` clone, and `wlr` documents that a
 ///    `Runtime` must not outlive the `Display` it was initialized against.
 /// 4. `add_socket_auto` and the `WAYLAND_DISPLAY` set happen after the
-///    backend, so that a nested backend opens its window against the
+///    backend and the globals, so that a nested backend opens its window against the
 ///    *host* session's display before that variable is clobbered for our
-///    own children -- and, just as importantly, before the D-Bus service or
-///    the wallpaper decode worker are spawned: the `set_var` below is
+///    own children -- and, just as importantly, before there is another
+///    thread, which the connection to the registry starts, the D-Bus service
+///    and the wallpaper decode worker: the `set_var` below is
 ///    single-threaded-with-respect-to-the-environment only if nothing else
-///    is running yet, so both of those threads start *after* it, not before.
+///    is running yet, so all of those come *after* it, not before.
 ///
 /// # Errors
 ///
@@ -105,15 +107,8 @@ pub fn run() -> wlr::Result<()> {
     unsafe {
         std::env::remove_var("RUNTIME_DIRECTORY");
     }
-    let (lock_record, was_locked) = lock::LockRecord::open(lock_dir.as_deref());
-
-    // The registry when reachable, a direct store otherwise; an unreachable
-    // registry degrades to schema defaults so the compositor always boots.
-    let registry = icedtea_registry_schema::connect().ok();
-    let config = registry
-        .as_ref()
-        .map(icedtea_registry_schema::Config::load_or_default)
-        .unwrap_or_default();
+    let (lock_record, was_locked) =
+        lock::LockRecord::open(lock_dir.as_deref()).map_err(cannot_lock)?;
 
     let display = wlr::Display::new().expect("failed to create the wayland display");
     let runtime = wlr::Runtime::new().expect("failed to create the scene graph");
@@ -169,6 +164,13 @@ pub fn run() -> wlr::Result<()> {
     // Secure screen locking (loginctl lock-session, swaylock, etc.).
     // Non-fatal: the crate enforces the security invariants internally, so a
     // failure here just means no client can lock this session.
+    //
+    // `wlr` TODO: any client may take over a lock whose locker is gone, and
+    // unlock it. Once there is `SeatHandler::session_lock_requested`, refuse
+    // there whoever has a security context, and, for a session that is locked
+    // already, every client but those whose process is this one: these are the
+    // connections made by `BootLock`, by `lock::take`, and by
+    // `dbus::CompositorInterface::locker_connection` for the session daemon.
     if let Err(err) = runtime.create_session_lock_manager(&display) {
         tracing::error!(%err, "session locking is unavailable");
     }
@@ -247,9 +249,48 @@ pub fn run() -> wlr::Result<()> {
         tracing::error!(%err, "Xwayland (X11 application support) is unavailable");
     }
 
+    if let Some(boot_lock) = &boot_lock {
+        // Before anyone else can connect.
+        boot_lock.engage().map_err(cannot_lock)?;
+    }
+    let socket = display
+        .add_socket_auto()
+        .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");
+    // SAFETY (icedtea unsafe exception (c)): single-threaded, full stop --
+    // nothing above this point spawns a thread. The first to do so is the
+    // connection to the registry just below, then come the D-Bus service and the
+    // wallpaper decode worker, so nothing else in the process can be reading or
+    // writing the environment concurrently with it.
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &socket);
+    }
+    // Publish DISPLAY + the X11 cursor hints in the SAME pre-thread window
+    // (review finding #5): the lazy `create_xwayland` above already reserved the
+    // display socket, so the name is known now, and doing this here — rather than
+    // from `xwayland_ready` inside `run_all` — keeps every process-env mutation
+    // before the first thread, where it cannot race a concurrent getenv.
+    State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
+    tracing::info!(%socket, "listening on wayland socket");
+
+    // Never the store itself: whoever opens that first locks out the daemon that
+    // serves it to everyone. Without the daemon there are the defaults, for now.
+    let registry = icedtea_registry_schema::connect_to_daemon()
+        .inspect_err(|err| tracing::error!(%err, "the registry is unavailable"))
+        .ok();
+    let config = registry
+        .as_ref()
+        .map(icedtea_registry_schema::Config::load)
+        .and_then(|loaded| {
+            loaded
+                .inspect_err(|err| tracing::error!(%err, "starting with default settings"))
+                .ok()
+        });
+    let has_config = config.is_some();
+
     let (dbus_tx, dbus_events_rx) = crossbeam_channel::unbounded::<SeqEvent>();
-    let mut state = State::new(config, dbus_tx);
+    let mut state = State::new(config.unwrap_or_default(), dbus_tx);
     state.registry = registry;
+    state.socket = Some(socket.clone());
     state.wayland.attach(runtime.clone());
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<dbus::DbCommand>();
@@ -310,31 +351,16 @@ pub fn run() -> wlr::Result<()> {
 
     state.attach_lock_record(&runtime, lock_record);
     if let Some(boot_lock) = boot_lock {
-        // Before anyone else can connect.
-        boot_lock.engage().map_err(cannot_lock)?;
         state.start_locked(boot_lock);
     }
 
-    let socket = display
-        .add_socket_auto()
-        .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");
-    // SAFETY (icedtea unsafe exception (c)): single-threaded, full stop --
-    // nothing above this point spawns a thread. The D-Bus service and the
-    // wallpaper decode worker are both started below, after this write, so
-    // nothing else in the process can be reading or writing the environment
-    // concurrently with it.
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", &socket);
+    match cmd_wake_write.try_clone() {
+        Ok(wake) => {
+            let ask = sleep::Loop::new(cmd_tx.clone(), wake);
+            sleep::guard(ask, &socket, state.registry.clone(), has_config);
+        }
+        Err(err) => tracing::error!(%err, "sleep will not wait for this compositor"),
     }
-    // Publish DISPLAY + the X11 cursor hints in the SAME pre-thread window
-    // (review finding #5): the lazy `create_xwayland` above already reserved the
-    // display socket, so the name is known now, and doing this here — rather than
-    // from `xwayland_ready` inside `run_all` — keeps every process-env mutation
-    // before the D-Bus and wallpaper threads spawn, where it cannot race a
-    // concurrent getenv.
-    State::publish_xwayland_env(runtime.xwayland_display_name().as_deref());
-    state.socket = Some(socket.clone());
-    tracing::info!(%socket, "listening on wayland socket");
 
     let dbus_quit_signal = Arc::new(AtomicBool::new(false));
     let (_dbus_conn, dbus_emitter_thread) = dbus::spawn_service(

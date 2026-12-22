@@ -231,6 +231,36 @@ fn an_import_into_a_registry_in_use_adds_what_is_not_set() {
     assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
 }
 
+/// The registry had been in use before it took over old settings. What the user
+/// removed from a list since left no trace, and must not come back.
+#[test]
+fn removed_shortcuts_and_displays_do_not_come_back() {
+    let Some(desk) = Desk::new() else { return };
+    let shortcuts = r#"{"spawn:foot":{"modifiers":["SUPER"],"key":"KEY_t"},
+        "close":{"modifiers":["SUPER"],"key":"KEY_q"}}"#;
+    old_config(
+        &desk.path("config.redb"),
+        &[("keybindings", shortcuts), ("appearance", &appearance())],
+    );
+    let root = icedtea_registry_schema::keybindings::ROOT;
+    let mine = icedtea_registry_schema::keybindings::path_for("close");
+    let combo = icedtea_registry_schema::keybindings::KeyCombo {
+        modifiers: vec!["SUPER".into()],
+        key: "KEY_x".into(),
+    };
+    let combo = Value::Record(combo.record());
+    desk.store().set(&mine, &combo).expect("set");
+    drop(desk.serve(&[]));
+    let left = desk.store().list(root, true).expect("list");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(desk.stored(&mine), Some(combo));
+    assert_eq!(
+        desk.stored(BAR_HEIGHT),
+        Some(Value::Uint(50)),
+        "the rest is taken over"
+    );
+}
+
 /// Cut short, overwritten in the middle, empty, no database at all, and one
 /// without settings.
 #[test]

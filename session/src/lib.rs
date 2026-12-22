@@ -6,6 +6,7 @@ pub mod flow;
 pub mod idle;
 pub mod keeper;
 pub mod logind;
+pub mod notice;
 pub mod policy;
 pub mod service;
 pub mod wm_client;

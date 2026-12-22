@@ -6,8 +6,8 @@ Wants=icedtea-wayland-env.service
 # Ends with the session: left behind, it would be restarted without a
 # compositor, and bring that up again where there is nobody logged in.
 PartOf=icedtea-session.target
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Nothing else locks the screen, so this is never given up on.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -17,5 +17,8 @@ Environment=GDK_BACKEND=wayland
 # SessionLockChanged subscription), not the Wayland socket itself.
 ExecStartPre=/usr/bin/env icedtea-wait name org.icedtea.Compositor
 ExecStart=/usr/bin/env icedtea-session
-Restart=on-failure
+# Also after a SIGTERM that systemd did not send.
+Restart=always
 RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=30

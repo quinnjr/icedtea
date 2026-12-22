@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::LockScreenState;
 use icedtea_harness::{Compositor, SessionLockClient};
 use icedtea_session::wm_client::{LockScreen, LockState, WmClient, ZbusWmClient};
 
@@ -209,7 +210,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             "IsLocked must follow the real lock"
         );
         assert!(wm.is_locked());
-        assert_eq!(wm.lock_screen(), LockScreen::Locked { shown: true });
+        assert_eq!(wm.lock_screen(), LockScreen::Locked(LockScreenState::Shown));
 
         // Clear first so the release assertion can only see this cycle's
         // `SessionLockChanged(false)`.

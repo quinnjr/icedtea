@@ -145,12 +145,8 @@ fn unset_idle_timeout_starts_no_client_and_never_locks() {
         Duration::from_millis(200),
     ));
 
-    let started = icedtea_session::idle::spawn(Arc::clone(&flow), None)
+    icedtea_session::idle::spawn(Arc::clone(&flow), None)
         .expect("None must not need a Wayland connection");
-    assert!(
-        started.is_none(),
-        "lock_idle_timeout_ms=None must not start an idle client"
-    );
 
     std::thread::sleep(Duration::from_millis(400));
     assert!(

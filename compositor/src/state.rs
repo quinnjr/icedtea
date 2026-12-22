@@ -26,6 +26,7 @@ use wlr::SeatHandler;
 
 use crate::input;
 use crate::layout::{self, SnapZone};
+use crate::lock::LockKey;
 use crate::render::{self, WallpaperState};
 use crate::window::WindowManager;
 
@@ -376,8 +377,27 @@ enum LowerStep {
     Background,
 }
 
+/// Why an output is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OffReason {
+    /// The user disabled it in the settings. Only they enable it again.
+    Disabled,
+    /// It was powered off, and is powered on again.
+    PoweredOff,
+    /// It could not be switched on.
+    Failed,
+}
+
+/// An output that is off.
+#[derive(Debug, Clone)]
+pub(crate) struct OffOutput {
+    /// Its connector.
+    pub(crate) name: String,
+    pub(crate) why: OffReason,
+}
+
 /// Verdict of [`State::resolve_unique_disabled`] -- the name->id lookup a
-/// re-enable performs against `disabled_outputs` (review finding #13).
+/// re-enable performs against `off_outputs` (review finding #13).
 enum DisabledLookup<K> {
     /// No disabled output carries this connector name.
     None,
@@ -919,24 +939,14 @@ pub struct State {
     /// and `frame` takes it before acting so a rejection still consumes the
     /// entry rather than retrying forever. `None` almost all the time.
     pending_test_action: Option<TestAction>,
-    /// Connector name -> the live `wlr::OutputId` of an output that is
-    /// currently *disabled* and therefore has NO entry in `self.outputs` /
-    /// `self.output_ids`. Populated both by `new_output`'s persisted-disabled
-    /// branch (an output that boots disabled is never inserted into the active
-    /// set) and by `output_configuration_applied`'s disable branch. It exists
-    /// solely so a later re-enable can recover the id: the applied-config
-    /// handler is handed only `Vec<AppliedHead>` (owned name + geometry, no
-    /// id/handle), so without this map a re-enabled head could not be mapped
-    /// back to a `wlr::OutputId` and would be left enabled-but-untracked
-    /// (rendering nothing until restart). `destroyed` prunes it (a disabled
-    /// output can be unplugged).
+    /// The outputs that are off, each with why. They have no entry in
+    /// `self.outputs` / `self.output_ids`: every output is in one or the other.
     ///
-    /// Review finding #15: keyed by the always-unique [`wlr::OutputId`] (the
-    /// value carries the connector name for the re-enable name->id match)
-    /// rather than by name. Two unnamed disabled outputs both key under `""`
-    /// under the old name-keyed map, so the second insert dropped the first
-    /// id and it could never be rehydrated; a unique id key keeps both.
-    pub(crate) disabled_outputs: HashMap<wlr::OutputId, String>,
+    /// Keyed by the always-unique [`wlr::OutputId`] and not by name: two unnamed
+    /// ones would be one (review finding #15). The name is for
+    /// `output_configuration_applied`, which is handed no id. `destroyed` prunes
+    /// this.
+    pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
     /// The scene rect painted behind everything, once boot has made one.
     background: Option<wlr::RectId>,
     /// The fd source SIGINT/SIGTERM write to. Compared in `fd_ready` so that
@@ -1263,6 +1273,58 @@ fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [color[0] * a, color[1] * a, color[2] * a, a]
 }
 
+/// Whether an action may run while the session is locked: by what it does, not by
+/// the key that it is bound to. Whoever presses that need not be the user.
+///
+/// These neither open a window, nor show or read any content, nor lose any work.
+/// Some programs can do nothing else. The others are known by the first of their
+/// arguments that is not an option, which says what they do. Whatever else there
+/// is, a script that sets the volume included, is not known to be safe, and does
+/// not run. Nor does `icedtea-session poweroff|reboot|logout`, which ends every app.
+fn is_safe_while_locked(action: &str) -> bool {
+    /// They set the volume or the brightness, whatever they are told.
+    const SAFE: [&str; 4] = ["amixer", "pamixer", "brightnessctl", "light"];
+    /// Each with the options that take a value, and with what it may do.
+    const SAFE_TO: [(&str, &[&str], &[&str]); 4] = [
+        ("icedtea-session", &[], &["lock", "suspend", "hibernate"]),
+        ("wpctl", &[], &["set-volume", "set-mute"]),
+        (
+            "pactl",
+            &["-s", "-n"],
+            &[
+                "set-sink-volume",
+                "set-sink-mute",
+                "set-source-volume",
+                "set-source-mute",
+            ],
+        ),
+        (
+            "playerctl",
+            &["-p", "-i"],
+            &["play", "pause", "play-pause", "stop", "next", "previous"],
+        ),
+    ];
+    let Some((program, args)) = action.strip_prefix("spawn:").and_then(parse_spawn_argv) else {
+        return false;
+    };
+    if SAFE.contains(&program.as_str()) {
+        return true;
+    }
+    SAFE_TO.iter().any(|(safe, with_value, verbs)| {
+        let mut args = args.iter().map(String::as_str);
+        let verb = loop {
+            match args.next() {
+                Some(option) if with_value.contains(&option) => {
+                    args.next();
+                }
+                Some(option) if option.starts_with('-') => {}
+                verb => break verb,
+            }
+        };
+        *safe == program && verb.is_some_and(|verb| verbs.contains(&verb))
+    })
+}
+
 /// Word-splits a `"spawn"` action's command string into a program plus its
 /// argument vector, for a direct (no-shell) `Command::new(program).args(..)`
 /// exec. This intentionally does NOT implement shell semantics: no pipes,
@@ -1579,7 +1641,7 @@ impl State {
             commit_log: Vec::new(),
             last_request: HashMap::new(),
             pending_test_action: None,
-            disabled_outputs: HashMap::new(),
+            off_outputs: HashMap::new(),
             background: None,
             shutdown_source: None,
             cmd_rx: None,
@@ -4387,59 +4449,109 @@ impl State {
         }
     }
 
-    /// Apply a persisted [`icedtea_contract::DisplayConfig`] to a live output,
-    /// committing mode, scale, transform, and layout position INDEPENDENTLY
-    /// (review finding #7).
+    /// Switch an output on, wherever that is asked for: a hotplug, a power
+    /// request, or a locker that has to cover it. Returns the scale it has then.
     ///
-    /// Enabling is the one hard prerequisite -- an output that cannot be enabled
-    /// cannot come up at all -- so its failure is the only one that propagates
-    /// (via `?`), letting `new_output`'s caller fall back rather than leave the
-    /// output dark. The mode, scale, transform, and position are each applied on
-    /// their own and merely logged on failure: a persisted mode wlroots can no
-    /// longer honor (a panel swapped, a link that renegotiated a different set
-    /// of modes) must NOT throw away the still-valid scale/transform/position by
-    /// short-circuiting the whole apply. A config with a zero width or height
-    /// means "no explicit mode" -- keep the preferred one but still honor
-    /// scale/transform/position.
-    fn apply_display_config(
+    /// First of all it is lit, in its preferred mode, or else in any other that it
+    /// takes: nothing that was saved is worth a dark screen. wlroots wants it
+    /// enabled before a custom mode is set, too. Then comes what was saved for it,
+    /// each part on its own: a mode that a new panel does not have is no reason to
+    /// drop a scale that is still good. One without a size has no saved mode.
+    ///
+    /// # Errors
+    ///
+    /// When no mode lights it.
+    pub(crate) fn light_output(
+        &self,
         runtime: &wlr::Runtime,
         output: &wlr::Output<'_>,
-        cfg: &icedtea_contract::DisplayConfig,
-    ) -> wlr::Result<()> {
-        // A backend's outputs arrive disabled and modeless, and wlroots
-        // requires an output to be *enabled* before a custom mode can be
-        // committed (wlr_output.h: "The output needs to be enabled."). Enable
-        // with a valid preferred baseline first, then override with the
-        // persisted custom mode below. Two commits, but the output is enabled
-        // for both. This is the only setter allowed to abort the apply.
-        output.enable_with_preferred_mode()?;
-        let name = output.name().unwrap_or_default();
-        if cfg.width > 0
-            && cfg.height > 0
-            && let Err(err) = output.set_mode(cfg.width, cfg.height, cfg.refresh_mhz)
+        name: &str,
+    ) -> wlr::Result<f64> {
+        if let Err(err) = output.enable_with_preferred_mode() {
+            tracing::error!(%err, %name, "the preferred mode does not light the output; trying the others");
+            let lit = output.modes().iter().any(|mode| {
+                let mut state = output.state();
+                state.set_enabled(true);
+                state.set_custom_mode(mode.width, mode.height, mode.refresh_mhz);
+                state.commit().is_ok()
+            });
+            if !lit {
+                return Err(err);
+            }
+        }
+        let saved = self.config.displays.iter().find(|d| d.name == name);
+        let Some(saved) = saved else {
+            return Ok(1.0);
+        };
+        if saved.width > 0
+            && saved.height > 0
+            && let Err(err) = output.set_mode(saved.width, saved.height, saved.refresh_mhz)
         {
-            tracing::warn!(?err, %name, "persisted mode rejected; keeping preferred mode, still applying scale/transform/position");
+            tracing::warn!(%err, %name, "the saved mode was refused");
         }
-        // Guard the persisted/echoed-back scale exactly as the settings
-        // head_rect path does (review finding #12): a `scale <= 0` or
-        // non-finite value would otherwise reach wlroots and yield degenerate
-        // geometry. Fall back to 1.0 for any unusable value.
-        if let Err(err) = output.set_scale(Self::guarded_scale(cfg.scale)) {
-            tracing::warn!(?err, %name, "persisted scale rejected");
+        let mut scale = Self::guarded_scale(saved.scale);
+        if let Err(err) = output.set_scale(scale) {
+            tracing::warn!(%err, %name, "the saved scale was refused");
+            scale = 1.0;
         }
-        if let Err(err) = output.set_transform(Self::transform_from_i32(cfg.transform)) {
-            tracing::warn!(?err, %name, "persisted transform rejected");
+        if let Err(err) = output.set_transform(Self::transform_from_i32(saved.transform)) {
+            tracing::warn!(%err, %name, "the saved transform was refused");
         }
-        // `set_output_position` returns `None` on a stale output id; log it and
-        // move on rather than discarding the mode/scale/transform we just
-        // applied.
         if runtime
-            .set_output_position(output.id(), cfg.x, cfg.y)
+            .set_output_position(output.id(), saved.x, saved.y)
             .is_none()
         {
-            tracing::warn!(%name, "persisted layout position rejected (stale output id)");
+            tracing::warn!(%name, "the saved position was refused");
         }
-        Ok(())
+        Ok(f64::from(scale))
+    }
+
+    /// Take an output that is lit into the active set.
+    ///
+    /// The layout has its real box. `fallback` is for one that is not in it yet.
+    fn adopt_output(
+        &mut self,
+        runtime: &wlr::Runtime,
+        id: wlr::OutputId,
+        name: String,
+        scale: f64,
+        fallback: icedtea_contract::Rectangle,
+    ) {
+        // A counter and not `outputs.len()`, which would hand out an index again
+        // that someone still knows an output by (review finding M2).
+        let index = self.next_output_index;
+        self.next_output_index += 1;
+        let geometry = runtime
+            .output_layout_box(id)
+            .map_or(fallback, |(x, y, width, height)| {
+                icedtea_contract::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            });
+        self.create_output(index, geometry);
+        if let Some(surface) = self.outputs.get_mut(&index) {
+            surface.name = name;
+            surface.scale = scale;
+        }
+        self.off_outputs.remove(&id);
+        self.output_ids.insert(id, index);
+        // Nothing else asks for the first frame of one that has nothing to draw
+        // (review finding I1).
+        let _ = runtime.schedule_frame(id);
+    }
+
+    /// Have everything on the desktop fit the outputs there are now.
+    fn settle_outputs(&mut self, runtime: &wlr::Runtime) {
+        self.reclaim_offscreen_windows();
+        self.arrange_layers();
+        self.sync_wallpaper_nodes();
+        self.sync_scene();
+        self.emit_pending();
+        self.resolve_orphaned_layers();
+        runtime.update_output_manager_state();
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -4541,7 +4653,7 @@ impl State {
 
     /// Remove and return the [`wlr::OutputId`] of the currently-disabled
     /// output whose connector `name` matches, if the match is UNAMBIGUOUS
-    /// (review findings #13/#15). `disabled_outputs` is keyed by the unique id
+    /// (review findings #13/#15). `off_outputs` is keyed by the unique id
     /// with the name as its value, so this is the name->id reverse lookup the
     /// re-enable path in `output_configuration_applied` needs. Keying by id (not
     /// name) is what keeps two unnamed disabled outputs -- both named `""` --
@@ -4560,11 +4672,12 @@ impl State {
     /// `AppliedHead` carries only a name, no id). This is inherent -- there is
     /// no other key to disambiguate on -- and self-clears once one of them is
     /// unplugged (`destroyed` prunes it) or renamed. The output simply stays in
-    /// `disabled_outputs` until then; it is never lost.
+    /// `off_outputs` until then; it is never lost.
     fn take_disabled_output(&mut self, name: &str) -> Option<wlr::OutputId> {
-        match Self::resolve_unique_disabled(&self.disabled_outputs, name) {
+        let off = self.off_outputs.iter();
+        match Self::resolve_unique_disabled(off.map(|(id, off)| (*id, off.name.as_str())), name) {
             DisabledLookup::Unique(oid) => {
-                self.disabled_outputs.remove(&oid);
+                self.off_outputs.remove(&oid);
                 Some(oid)
             }
             DisabledLookup::Ambiguous => {
@@ -4584,14 +4697,14 @@ impl State {
     /// (two+ ids share the name). Generic over the id type so it can be unit
     /// tested without a [`wlr::OutputId`], which cannot be constructed outside
     /// the wlr crate.
-    fn resolve_unique_disabled<K: Copy>(
-        disabled: &HashMap<K, String>,
+    fn resolve_unique_disabled<'a, K: Copy>(
+        disabled: impl IntoIterator<Item = (K, &'a str)>,
         name: &str,
     ) -> DisabledLookup<K> {
         let mut matches = disabled
-            .iter()
-            .filter(|(_, n)| n.as_str() == name)
-            .map(|(id, _)| *id);
+            .into_iter()
+            .filter(|(_, n)| *n == name)
+            .map(|(id, _)| id);
         let Some(first) = matches.next() else {
             return DisabledLookup::None;
         };
@@ -5229,7 +5342,12 @@ impl State {
                 return Some(());
             }
             DbCommand::LockScreen { reply } => {
-                let _ = reply.send((self.session_locked, self.has_lock_screen()));
+                let _ = reply.send((self.session_locked, self.lock_screen_state()));
+                return Some(());
+            }
+            DbCommand::OwnLock { expected, reply } => {
+                self.expect_own_lock(expected);
+                let _ = reply.send(());
                 return Some(());
             }
             DbCommand::WaylandDisplay { reply } => {
@@ -5969,6 +6087,15 @@ impl State {
     pub fn handle_key(&mut self, mods: input::Modifiers, keysym: u32) -> Option<()> {
         let action = input::match_action(&self.config.keybindings, mods, keysym)?;
         self.apply_action(&action)
+    }
+
+    /// [`Self::handle_key`], for the actions that a locked session allows.
+    /// Returns whether there was one.
+    fn handle_key_while_locked(&mut self, mods: input::Modifiers, keysym: u32) -> bool {
+        let action = input::match_action(&self.config.keybindings, mods, keysym);
+        action
+            .filter(|action| is_safe_while_locked(action))
+            .is_some_and(|action| self.apply_action(&action).is_some())
     }
 
     /// Dispatch a pointer event (output logical coordinates) through the
@@ -6716,6 +6843,13 @@ impl wlr::OutputHandler for State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
+        let name = output.name().unwrap_or_default();
+        // Off until it is known to be on.
+        let failed = OffOutput {
+            name: name.clone(),
+            why: OffReason::Failed,
+        };
+        self.off_outputs.insert(output.id(), failed);
         // Renderer before enable: the DRM backend's enabling commit needs a
         // framebuffer, which wlroots can only allocate once the output has
         // its renderer/allocator. Nested backends tolerate either order,
@@ -6725,163 +6859,59 @@ impl wlr::OutputHandler for State {
             return;
         }
 
-        // Apply any persisted `DisplayConfig` for this connector before the
+        // The saved `DisplayConfig` of this connector is applied before the
         // geometry/scene sequence below reads the output's resulting box.
-        // The name (`wlr::Output::name()`) is the stable key the settings
-        // client and this lookup share; `None` (an unnamed output) matches
-        // no persisted entry and takes the default preferred-mode path.
-        let name = output.name().unwrap_or_default();
-        // Off until it is known to be on: what cannot be switched on stays so.
-        self.disabled_outputs.insert(output.id(), name.clone());
-        let display_cfg = self
+        //
+        // One that is saved as disabled is lit all the same, and then switched
+        // off: one that never had a mode cannot be enabled by a client that names
+        // none, as `wlr-randr --on` does.
+        let scale = match self.light_output(&runtime, output, &name) {
+            Ok(scale) => scale,
+            Err(err) => {
+                tracing::error!(%err, %name, "could not enable output");
+                runtime.update_output_manager_state();
+                return;
+            }
+        };
+        let is_disabled = self
             .config
             .displays
             .iter()
-            .find(|d| d.name == name)
-            .cloned();
-        // The scale actually committed on this output, mirrored into
-        // `OutputSurface::scale` below so the M4 HiDPI DPI-hint export can read
-        // it off the model without a live handler. Every arm that ends in the
-        // preferred-mode default leaves this at the `1.0` identity; only a
-        // successfully-applied persisted config raises it.
-        let mut applied_scale = 1.0f64;
-        match &display_cfg {
-            Some(cfg) if cfg.enabled => {
-                // On ANY setter error the output must not be left dark:
-                // fall back to the preferred mode with wlroots' own auto
-                // layout position, exactly the no-config path.
-                let contract_cfg = icedtea_contract::DisplayConfig::from(cfg.clone());
-                if let Err(err) = Self::apply_display_config(&runtime, output, &contract_cfg) {
-                    tracing::error!(?err, %name, "persisted display config failed; using preferred mode");
-                    if let Err(err) = output.enable_with_preferred_mode() {
-                        tracing::error!(?err, "could not enable output");
-                        return;
+            .any(|d| d.name == name && !d.enabled);
+        if is_disabled && self.boot_disable_would_strand() {
+            // This fires for an all-disabled saved config AND for the
+            // undocked laptop whose only present connector is the disabled one
+            // (review findings #1/#5).
+            tracing::warn!(
+                %name,
+                "honoring persisted disable would leave zero active outputs; enabling this output to avoid a black screen with no recovery"
+            );
+        } else if is_disabled {
+            match output.disable() {
+                Ok(()) => {
+                    // It has no box now, and stays out of the active set: a 0x0
+                    // phantom there would take new windows.
+                    if let Some(off) = self.off_outputs.get_mut(&output.id()) {
+                        off.why = OffReason::Disabled;
                     }
-                    // A partial apply may have committed a scale/transform
-                    // before the failing setter; reset both to the identity so
-                    // the preferred-mode fallback is a clean default state
-                    // rather than a mix of persisted and preferred values.
-                    if let Err(err) = output.set_scale(1.0) {
-                        tracing::warn!(?err, %name, "could not reset scale on fallback");
-                    }
-                    if let Err(err) = output.set_transform(wlr::Transform::Normal) {
-                        tracing::warn!(?err, %name, "could not reset transform on fallback");
-                    }
-                } else {
-                    // The persisted config committed cleanly, so the scale it
-                    // asked for (guarded the same way `apply_display_config`
-                    // guards it) is what is now live on the output.
-                    applied_scale = Self::guarded_scale(cfg.scale) as f64;
-                }
-            }
-            Some(_) if !self.boot_disable_would_strand() => {
-                // Persisted as disabled AND at least one other output is already
-                // LIVE this boot (review finding #1: keyed off `self.outputs`,
-                // not persisted enabled bools), so honoring this cannot strand
-                // the session at zero outputs: honor it and stop.
-                //
-                // Crucially, a disabled output is modeless (`size()` is 0x0 and
-                // `output_layout_box` is `None`), so it must NOT fall through to
-                // the create_output/geometry/scene block below: inserting a 0x0
-                // phantom into `self.outputs` would make it a survivor
-                // candidate for `outputs.keys().min()` and collapse new-window
-                // placement to the origin. Mirror `output_configuration_applied`'s
-                // disabled branch, which likewise keeps disabled heads out of
-                // the active set. Still re-advertise so bound managers see the
-                // new (disabled) head.
-                if let Err(err) = output.disable() {
-                    // Review finding #12: the disable FAILED, so the output is
-                    // physically still enabled. Recording it disabled and
-                    // returning surfaceless would leave an enabled-but-untracked
-                    // output rendering nothing. Instead, give it a valid mode and
-                    // fall through to the geometry/scene block below, tracking it
-                    // as the live output it actually is. Do NOT insert it into
-                    // `disabled_outputs`.
-                    tracing::error!(?err, %name, "could not disable output per persisted config; keeping it live");
-                    if let Err(err) = output.enable_with_preferred_mode() {
-                        tracing::error!(?err, "could not enable output after failed disable");
-                        return;
-                    }
-                    // fall through (no return): treat as an enabled output.
-                } else {
-                    // Its id is in `disabled_outputs`, by the unique `OutputId`,
-                    // with its connector name, so a later re-enable
-                    // (`output_configuration_applied`, which is handed no id) can
-                    // recover it and rehydrate the output into the active set. Do
-                    // NOT create a surface / add to `self.outputs` -- it stays out
-                    // of the active set exactly as the doc above requires.
                     runtime.update_output_manager_state();
                     return;
                 }
-            }
-            Some(_) => {
-                // Persisted as disabled, but honoring it would leave ZERO active
-                // outputs (`self.outputs` is empty -> `outputs.keys().min()` is
-                // `None` -> window placement/migrate/reclaim early-return -> a
-                // black screen with no way to recover, review findings #1/#5).
-                // This fires for an all-disabled persisted config AND for the
-                // undocked-laptop case where the only present connector is the
-                // persisted-disabled one and the persisted-enabled peer is
-                // absent. Treat it as a config that cannot be honored and enable
-                // this output with its preferred mode instead, falling through to
-                // the geometry/scene block below like the `None` arm.
-                // `output_configuration_applied`'s interactive path has its own
-                // last-output guard for the live-reconfigure case.
-                tracing::warn!(
-                    %name,
-                    "honoring persisted disable would leave zero active outputs; enabling this output to avoid a black screen with no recovery"
-                );
-                if let Err(err) = output.enable_with_preferred_mode() {
-                    tracing::error!(?err, "could not enable output");
-                    return;
-                }
-            }
-            None => {
-                if let Err(err) = output.enable_with_preferred_mode() {
-                    tracing::error!(?err, "could not enable output");
-                    return;
+                // It is on, then, and has to show something (review finding #12).
+                Err(err) => {
+                    tracing::error!(%err, %name, "could not disable output per persisted config; keeping it live");
                 }
             }
         }
 
         let (width, height) = output.size();
-        // `next_output_index` is a monotonic counter, not `outputs.len()`
-        // (review finding M2): `len()` recomputes the same index a
-        // just-removed output had the moment a new one is added, colliding
-        // with whatever the model (or a client-facing consumer) still
-        // remembers about the old one.
-        let index = self.next_output_index;
-        self.next_output_index += 1;
-        // The layout box is the output's real position (and, once placed,
-        // its mode-derived size) in the shared multi-output coordinate
-        // space; a `None` -- the output not yet in the layout, or a
-        // 0x0-mode output, see `output_layout_box`'s own doc -- falls back
-        // to the single-output-at-origin behavior this replaced.
-        let geometry = runtime
-            .output_layout_box(output.id())
-            .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            })
-            .unwrap_or(icedtea_contract::Rectangle {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            });
-        self.create_output(index, geometry);
-        // Record the connector name so the applied-config handler can map an
-        // `AppliedHead` back to this index and `destroyed`/persist can look
-        // it up (see `OutputSurface::name`), and the committed scale so the M4
-        // HiDPI DPI-hint export can read it (see `OutputSurface::scale`).
-        if let Some(surface) = self.outputs.get_mut(&index) {
-            surface.name = name;
-            surface.scale = applied_scale;
-        }
-        self.disabled_outputs.remove(&output.id());
-        self.output_ids.insert(output.id(), index);
+        let fallback = icedtea_contract::Rectangle {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.adopt_output(&runtime, output.id(), name, scale, fallback);
         // A new output needs its own wallpaper node (if a decode has
         // already landed) at this output's own size -- nothing else calls
         // `sync_wallpaper_nodes` when the output set grows.
@@ -6900,14 +6930,6 @@ impl wlr::OutputHandler for State {
         // first (or next) real home and configure the moment any output
         // -- this one -- exists.
         self.resolve_orphaned_layers();
-
-        // Review finding I1: nothing else owns the first frame -- it used to
-        // arrive only incidentally, whenever the background rect's own
-        // damage happened to trigger one. `schedule_frame` (public since
-        // 0.20.1) asks wlroots to fire `OutputHandler::frame` for this
-        // output on its own, so a freshly enabled output that draws nothing
-        // still gets a `frame` callback and a first commit.
-        output.schedule_frame();
 
         // Re-advertise the manager state so every bound
         // `zwlr_output_manager_v1` client sees the new head (and any layout
@@ -7059,13 +7081,9 @@ impl wlr::OutputHandler for State {
     }
 
     fn destroyed(&mut self, id: wlr::OutputId) {
-        // A disabled output (tracked only in `disabled_outputs`, never in
-        // `output_ids`/`outputs`) can be unplugged too. `destroyed` gets only
-        // the id; the map is keyed by that id now (review finding #15), so a
-        // single `remove` drops the entry -- otherwise a stale id mapping would
-        // outlive the physical output and a reconnected connector reusing the
-        // name could rehydrate a dead id.
-        self.disabled_outputs.remove(&id);
+        // One that is off can be unplugged too. A reconnected connector of the
+        // same name must not find the dead id.
+        self.off_outputs.remove(&id);
         // The commit-observation record covers exactly the live set: drop the
         // dead id's entry (if any) with the rest of its model state rather
         // than leaking one entry per unplugged output.
@@ -7126,13 +7144,10 @@ impl wlr::OutputHandler for State {
         // thing standing between the session and an unrecoverable black screen.
         let batch_enables = heads.iter().any(|h| h.enabled);
 
-        // Review finding #6: connector names whose disable we REFUSED below
-        // (kept the output live). Their `AppliedHead` reports enabled=false with
-        // a 0x0 mode, so persisting it would both flip the record to disabled
-        // and wipe the saved mode/scale/transform/position. We skip them in the
-        // upsert instead, leaving their existing (enabled, full-mode) persisted
-        // entry untouched.
-        let mut refused_disables: Vec<String> = Vec::new();
+        // Connector names that this leaves as they were: off already, or the last
+        // one on, which is not disabled (review finding #6). What such a head
+        // says -- disabled, and no mode -- must not replace what is saved.
+        let mut unchanged: Vec<String> = Vec::new();
 
         for head in &heads {
             let Some(head_name) = head.name.as_deref() else {
@@ -7147,58 +7162,25 @@ impl wlr::OutputHandler for State {
             {
                 Some(index) => index,
                 None => {
-                    // Not in the active set. If this head is being ENABLED and
-                    // we still track it as a disabled output (found by name ->
-                    // its unique id), rehydrate it: a fresh index + surface,
-                    // its id re-mapped, and drop it from `disabled_outputs`. It
-                    // then rides the geometry/arrange/scene sequence after this
-                    // loop like any enabled head. If the name is in neither map
-                    // there is nothing we can do without an id -- skip it.
-                    if head.enabled
-                        && let Some(oid) = self.take_disabled_output(head_name)
-                    {
-                        let index = self.next_output_index;
-                        self.next_output_index += 1;
-                        let geometry = runtime
-                            .output_layout_box(oid)
-                            .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                                x,
-                                y,
-                                width: w,
-                                height: h,
-                            })
-                            .or_else(|| {
-                                (head.width > 0 && head.height > 0).then_some(
-                                    icedtea_contract::Rectangle {
-                                        x: head.x,
-                                        y: head.y,
-                                        width: head.width,
-                                        height: head.height,
-                                    },
-                                )
-                            })
-                            .unwrap_or(icedtea_contract::Rectangle {
-                                x: 0,
-                                y: 0,
-                                width: 1920,
-                                height: 1080,
-                            });
-                        self.create_output(index, geometry);
-                        if let Some(surface) = self.outputs.get_mut(&index) {
-                            surface.name = head_name.to_string();
-                        }
-                        self.output_ids.insert(oid, index);
-                        // First-frame parity with `new_output` (review finding
-                        // #13): `new_output` calls `output.schedule_frame()`
-                        // (review finding I1) so a freshly enabled output that
-                        // draws nothing still gets a `frame` callback and a
-                        // first commit. This rehydrate branch has only the
-                        // re-mapped `oid`, so use the id-keyed
-                        // `Runtime::schedule_frame` sibling to give the
-                        // re-enabled output the same one-time kick rather than
-                        // leaving it blank until some incidental damage repaints
-                        // it.
-                        let _ = runtime.schedule_frame(oid);
+                    // It was off. If it is being enabled, `wlr` has lit it: take
+                    // it in. If not, it stays as it was, and so does why: the
+                    // client only repeated what it is.
+                    if !head.enabled {
+                        unchanged.push(head_name.to_string());
+                    } else if let Some(oid) = self.take_disabled_output(head_name) {
+                        let has_mode = head.width > 0 && head.height > 0;
+                        let (width, height) = match has_mode {
+                            true => (head.width, head.height),
+                            false => (1920, 1080),
+                        };
+                        let fallback = icedtea_contract::Rectangle {
+                            x: head.x,
+                            y: head.y,
+                            width,
+                            height,
+                        };
+                        let scale = f64::from(head.scale);
+                        self.adopt_output(&runtime, oid, head_name.to_string(), scale, fallback);
                     }
                     continue;
                 }
@@ -7234,6 +7216,7 @@ impl wlr::OutputHandler for State {
                     .or(old_geometry);
                 if let (Some(surface), Some(geometry)) = (self.outputs.get_mut(&index), geometry) {
                     surface.geometry = geometry;
+                    surface.scale = f64::from(head.scale);
                     // `arrange_layers`/exclusive zones recompute `usable`;
                     // reset it to the full box for now, exactly as a fresh
                     // `create_output` does.
@@ -7262,15 +7245,12 @@ impl wlr::OutputHandler for State {
                     // not record enabled=false (0x0 mode) for the output we just
                     // kept live -- that would lose its saved mode/scale/
                     // transform/position on the next boot.
-                    refused_disables.push(head_name.to_string());
+                    unchanged.push(head_name.to_string());
                     continue;
                 }
                 // Drop it from the active set (mirroring `destroyed`) and
                 // migrate its windows onto a survivor. Before dropping the id,
-                // record it keyed by that id (value = this head's name) in
-                // `disabled_outputs` so a later re-enable (handed no id) can
-                // rehydrate it -- see that map's doc and the enable branch
-                // above.
+                // record it in `off_outputs`, for a later re-enable.
                 self.outputs.remove(&index);
                 if let Some(oid) = self
                     .output_ids
@@ -7278,7 +7258,11 @@ impl wlr::OutputHandler for State {
                     .find(|(_, i)| **i == index)
                     .map(|(id, _)| *id)
                 {
-                    self.disabled_outputs.insert(oid, head_name.to_string());
+                    let off = OffOutput {
+                        name: head_name.to_string(),
+                        why: OffReason::Disabled,
+                    };
+                    self.off_outputs.insert(oid, off);
                     self.output_ids.remove(&oid);
                 }
                 if let Some(old) = old_geometry {
@@ -7310,13 +7294,11 @@ impl wlr::OutputHandler for State {
         self.resolve_orphaned_layers();
 
         // Persist: upsert each applied head into `config.displays`, then
-        // write off-loop. Review finding #6: skip any head whose disable we
-        // refused -- persisting its enabled=false/0x0 record would corrupt the
-        // saved config; its existing (enabled, full-mode) entry is left intact.
+        // write off-loop, but for the heads that did not change.
         let heads_to_persist: Vec<wlr::AppliedHead> = heads
             .iter()
             .filter(|h| match h.name.as_deref() {
-                Some(name) => !refused_disables.iter().any(|r| r == name),
+                Some(name) => !unchanged.iter().any(|r| r == name),
                 None => true,
             })
             .cloned()
@@ -7332,10 +7314,9 @@ impl wlr::OutputHandler for State {
     /// A client requested an output power mode: power the output off
     /// ([`wlr::PowerMode::Off`]) or back on ([`wlr::PowerMode::On`]).
     /// Off mirrors `output_configuration_applied`'s disable branch for this
-    /// id (model-side only: drop from the active set, record in
-    /// `disabled_outputs` keyed by id, migrate windows, run the settle
-    /// sequence); On mirrors its re-enable path via `take_disabled_output`
-    /// by connector name, rehydrating the output into the active set. The
+    /// id. On lights what was powered off, or could not be lit before, and not
+    /// what the user disabled: that idle tools power on every output they know of
+    /// is not the user's wish. The
     /// strand guard is honored with `batch_enables = false`: a lone power
     /// request names no batch enabling to replace the output, so powering
     /// off the last active output is refused exactly like the interactive
@@ -7374,7 +7355,11 @@ impl wlr::OutputHandler for State {
                     return;
                 }
                 self.outputs.remove(&index);
-                self.disabled_outputs.insert(output, head_name);
+                let off = OffOutput {
+                    name: head_name,
+                    why: OffReason::PoweredOff,
+                };
+                self.off_outputs.insert(output, off);
                 self.output_ids.remove(&output);
                 // The observation record covers exactly the live set: drop
                 // the victim id's entries with the rest of its model state,
@@ -7388,77 +7373,38 @@ impl wlr::OutputHandler for State {
                 self.commit_log.retain(|(oid, _)| *oid != output);
                 self.damage_log.retain(|(oid, _)| *oid != output);
                 self.migrate_windows_from(old_geometry);
-                // Settle exactly as `output_configuration_applied` does
-                // after its batch: reclaim, exclusive zones, scene,
-                // re-advertise.
-                self.reclaim_offscreen_windows();
-                self.arrange_layers();
-                self.sync_wallpaper_nodes();
-                self.sync_scene();
-                self.emit_pending();
-                self.resolve_orphaned_layers();
-                runtime.update_output_manager_state();
+                self.settle_outputs(&runtime);
             }
             wlr::PowerMode::On => {
                 let Some(runtime) = self.wayland.runtime().cloned() else {
                     return;
                 };
-                // An id that is not currently disabled has nothing to
-                // re-enable. `take_disabled_output`'s `None` covers both the
-                // no-match and the ambiguous same-name case (which it already
-                // warned about) -- either way there is nothing safe to
-                // rehydrate.
-                let Some(head_name) = self.disabled_outputs.get(&output).cloned() else {
+                let Some(OffOutput { name, why }) = self.off_outputs.get(&output).cloned() else {
                     return;
                 };
-                let Some(oid) = self.take_disabled_output(&head_name) else {
+                if why == OffReason::Disabled {
+                    tracing::info!(%name, "not powering on an output that the user disabled");
                     return;
+                }
+                let lit = runtime
+                    .output(output)
+                    .map(|out| self.light_output(&runtime, &out, &name));
+                let scale = match lit {
+                    Some(Ok(scale)) => scale,
+                    Some(Err(err)) => {
+                        tracing::error!(%err, %name, "cannot power on the output");
+                        return;
+                    }
+                    None => return,
                 };
-                let saved = self.config.displays.iter().find(|d| d.name == head_name);
-                let saved = saved.filter(|d| d.enabled).cloned();
-                let powered = runtime.output(oid).map(|out| match saved {
-                    Some(cfg) => Self::apply_display_config(&runtime, &out, &cfg.into()),
-                    None => out.enable_with_preferred_mode(),
-                });
-                if let Some(Err(err)) = powered {
-                    tracing::error!(%err, %head_name, "cannot power on the output");
-                    self.disabled_outputs.insert(oid, head_name);
-                    return;
-                }
-                let index = self.next_output_index;
-                self.next_output_index += 1;
-                // No `AppliedHead` here, so the head-dims middle fallback the
-                // applied path uses is unavailable: layout box straight to
-                // the same 1920x1080 last resort.
-                let geometry = runtime
-                    .output_layout_box(oid)
-                    .map(|(x, y, w, h)| icedtea_contract::Rectangle {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    })
-                    .unwrap_or(icedtea_contract::Rectangle {
-                        x: 0,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                    });
-                self.create_output(index, geometry);
-                if let Some(surface) = self.outputs.get_mut(&index) {
-                    surface.name = head_name;
-                }
-                self.output_ids.insert(oid, index);
-                // First-frame parity with `new_output`, as the applied
-                // path's rehydrate branch does.
-                let _ = runtime.schedule_frame(oid);
-                self.reclaim_offscreen_windows();
-                self.arrange_layers();
-                self.sync_wallpaper_nodes();
-                self.sync_scene();
-                self.emit_pending();
-                self.resolve_orphaned_layers();
-                runtime.update_output_manager_state();
+                let fallback = icedtea_contract::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                };
+                self.adopt_output(&runtime, output, name, scale, fallback);
+                self.settle_outputs(&runtime);
             }
             _ => {}
         }
@@ -7525,16 +7471,7 @@ impl wlr::OutputHandler for State {
         // after re-deriving: a mode change can shrink an output and strand
         // windows, so reclaim against the fully-updated geometry, recompute
         // exclusive zones, and re-run the scene sequence a hotplug runs.
-        self.reclaim_offscreen_windows();
-        self.arrange_layers();
-        self.sync_wallpaper_nodes();
-        self.sync_scene();
-        self.emit_pending();
-        self.resolve_orphaned_layers();
-        // The layout moved under a live output: re-advertise so bound
-        // managers see the fresh state, as the applied-config handler does
-        // once its own layout is settled.
-        runtime.update_output_manager_state();
+        self.settle_outputs(&runtime);
     }
 
     /// An output state is about to commit: record the staged-field mask plus
@@ -7632,7 +7569,7 @@ impl wlr::FdHandler for State {
         }
         if self.lock_screen.is_timer(source) {
             let _ = rustix::io::read(fd, &mut buf);
-            self.show_lock_notice();
+            self.lock_timer_fired();
         }
     }
 }
@@ -8992,15 +8929,17 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
-        // The keys are the lock screen's. A binding would act on the desktop
-        // behind it.
+        // The keys are the lock screen's, but for the way out of it and for what
+        // is bound to something that is safe.
         if self.session_locked {
-            if self.logs_out_of_lock(mods, event.keysym()) {
-                tracing::info!("logging out of a locked session without a lock screen");
-                self.quitting = true;
-                return true;
-            }
-            return false;
+            return match self.lock_key(mods, event.keysym()) {
+                LockKey::Taken => true,
+                LockKey::LogOut => {
+                    self.quitting = true;
+                    true
+                }
+                LockKey::Pass => self.handle_key_while_locked(mods, event.keysym()),
+            };
         }
 
         // M8: while a shortcuts inhibitor is active the compositor's own
@@ -16199,23 +16138,63 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_known_to_be_safe_runs_while_locked() {
+        for safe in [
+            "spawn:icedtea-session suspend",
+            "spawn:icedtea-session lock",
+            "spawn:wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
+            "spawn:amixer -D pulse sset Master 5%-",
+            "spawn:brightnessctl -d intel_backlight set 10%",
+            "spawn:playerctl -p spotify play-pause",
+            "spawn:playerctl --player=spotify next",
+            "spawn:pactl set-sink-mute @DEFAULT_SINK@ toggle",
+        ] {
+            assert!(is_safe_while_locked(safe), "{safe}");
+        }
+        for unsafe_ in [
+            "spawn:icedtea-session poweroff",
+            "spawn:icedtea-session logout",
+            "spawn:icedtea-session",
+            "spawn:playerctl open file:///secret",
+            "spawn:playerctl -p play open file:///secret",
+            "spawn:pactl load-module x",
+            "spawn:grim",
+            "spawn:foot",
+            "spawn:terminal",
+            "spawn:sh -c 'wpctl set-mute 1; foot'",
+            "spawn:/tmp/wpctl set-volume 1 1",
+            "spawn:env wpctl set-volume 1 1",
+            "spawn:",
+            "close",
+            "quit",
+            "reload",
+            "workspace:2",
+        ] {
+            assert!(!is_safe_while_locked(unsafe_), "{unsafe_}");
+        }
+    }
+
+    #[test]
     fn resolve_unique_disabled_refuses_ambiguous_names() {
         // Review finding #13: the re-enable name->id lookup must not silently
         // rehydrate an arbitrary id when two disabled outputs share a name.
         // Exercised through a plain `HashMap<u64, String>` stand-in because
         // `wlr::OutputId` cannot be constructed outside the wlr crate.
+        fn named(map: &HashMap<u64, String>) -> impl Iterator<Item = (u64, &str)> {
+            map.iter().map(|(id, name)| (*id, name.as_str()))
+        }
         let mut disabled: HashMap<u64, String> = HashMap::new();
         disabled.insert(1, "DP-1".into());
         disabled.insert(2, "DP-2".into());
 
         // Unambiguous name -> its id.
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, "DP-1"),
+            State::resolve_unique_disabled(named(&disabled), "DP-1"),
             DisabledLookup::Unique(1)
         ));
         // Missing name -> None.
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, "HDMI-A-1"),
+            State::resolve_unique_disabled(named(&disabled), "HDMI-A-1"),
             DisabledLookup::None
         ));
 
@@ -16225,7 +16204,7 @@ mod tests {
         disabled.insert(3, String::new());
         disabled.insert(4, String::new());
         assert!(matches!(
-            State::resolve_unique_disabled(&disabled, ""),
+            State::resolve_unique_disabled(named(&disabled), ""),
             DisabledLookup::Ambiguous
         ));
 
@@ -16233,7 +16212,7 @@ mod tests {
         let mut one_empty: HashMap<u64, String> = HashMap::new();
         one_empty.insert(9, String::new());
         assert!(matches!(
-            State::resolve_unique_disabled(&one_empty, ""),
+            State::resolve_unique_disabled(named(&one_empty), ""),
             DisabledLookup::Unique(9)
         ));
     }

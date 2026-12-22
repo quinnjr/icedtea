@@ -6,6 +6,9 @@
 //! adapter over `zbus::blocking::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
+use std::os::fd::OwnedFd;
+
+use icedtea_contract::LockScreenState;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +47,7 @@ const QUIT_MEMBER: &str = "Quit";
 /// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
 const LOCK_SCREEN_MEMBER: &str = "LockScreen";
 const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
+const LOCKER_CONNECTION_MEMBER: &str = "LockerConnection";
 
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
 /// (`(seq, locked)` on the wire, `compositor/src/dbus.rs`'s emitter arm).
@@ -67,15 +71,11 @@ pub enum LockState {
     Unreachable,
 }
 
-/// Whether the session is locked, and has a lock screen to unlock it with.
+/// Whether the session is locked, and what its lock screen is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockScreen {
     Unlocked,
-    Locked {
-        /// Whether a lock screen is on it, whoever started that, or there is no
-        /// output for one.
-        shown: bool,
-    },
+    Locked(LockScreenState),
     /// The compositor did not answer. It says nothing about the lock: a
     /// compositor that is started again comes back locked.
     Unreachable,
@@ -106,7 +106,7 @@ pub trait WmClient {
     /// does not model one has it.
     fn lock_screen(&self) -> LockScreen {
         match self.lock_state() {
-            LockState::Locked => LockScreen::Locked { shown: true },
+            LockState::Locked => LockScreen::Locked(LockScreenState::Shown),
             LockState::Unlocked => LockScreen::Unlocked,
             LockState::Unreachable => LockScreen::Unreachable,
         }
@@ -115,6 +115,10 @@ pub trait WmClient {
     /// outlives a compositor that crashes, and the next one may have found the
     /// old name still taken.
     fn wayland_display(&self) -> Option<String> {
+        None
+    }
+    /// A connection to it that it knows for its session daemon's, for a locker.
+    fn locker_connection(&self) -> Option<OwnedFd> {
         None
     }
     /// End the session through the compositor's `Quit` path. Returns whether
@@ -258,10 +262,13 @@ impl WmClient for ZbusWmClient {
     fn lock_screen(&self) -> LockScreen {
         let state = self
             .call(LOCK_SCREEN_MEMBER)
-            .and_then(|reply| reply.body().deserialize::<(bool, bool)>());
+            .and_then(|reply| reply.body().deserialize::<(bool, u8)>());
         match state {
             Ok((false, _)) => LockScreen::Unlocked,
-            Ok((true, shown)) => LockScreen::Locked { shown },
+            Ok((true, state)) => match LockScreenState::from_wire(state) {
+                Some(state) => LockScreen::Locked(state),
+                None => LockScreen::Unreachable,
+            },
             Err(err) => {
                 tracing::debug!(%err, "the compositor does not tell whether it is locked");
                 LockScreen::Unreachable
@@ -275,6 +282,16 @@ impl WmClient for ZbusWmClient {
             .and_then(|reply| reply.body().deserialize::<String>());
         name.inspect_err(|err| tracing::warn!(%err, "the compositor does not tell its socket"))
             .ok()
+    }
+
+    fn locker_connection(&self) -> Option<OwnedFd> {
+        let connection = self
+            .call(LOCKER_CONNECTION_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<zbus::zvariant::OwnedFd>());
+        connection
+            .inspect_err(|err| tracing::warn!(%err, "no connection for the locker"))
+            .ok()
+            .map(Into::into)
     }
 
     fn quit(&self) -> bool {

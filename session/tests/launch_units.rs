@@ -203,6 +203,20 @@ fn the_session_daemon_waits_for_the_compositor_bus_name() {
     );
 }
 
+/// Nothing else locks the screen. However it ends, and however often, it is back.
+#[test]
+fn the_session_daemon_is_never_given_up_on() {
+    let unit =
+        std::fs::read_to_string(units_dir().join("icedtea-session.service")).expect("session unit");
+    for line in [
+        "Restart=always",
+        "StartLimitIntervalSec=0",
+        "RestartMaxDelaySec=30",
+    ] {
+        assert!(unit.lines().any(|found| found == line), "{line}");
+    }
+}
+
 #[test]
 fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
     let unit = std::fs::read_to_string(units_dir().join("icedtea-wayland-env.service"))

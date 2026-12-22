@@ -273,15 +273,24 @@ fn name_mode_ignores_activatable_names() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn session_start_imports_environment_then_starts_target() {
-    let dir = tmpdir("start");
+/// Run the session's start script against a `systemctl` that says whether the
+/// session is running already, and return what else it was asked.
+fn session_start(is_running: bool) -> String {
+    let dir = tmpdir(if is_running { "start-second" } else { "start" });
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
     let tools = dir.join("bin");
     fs::create_dir_all(&tools).expect("tools dir");
     let recorded = dir.join("systemctl.argv");
-    fake_tool(&tools, "systemctl", &recorded, 0);
+    let status = i32::from(!is_running);
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *is-active*) exit {status};; esac\nprintf '%s\\n' \"$@\" >> {}\n",
+        recorded.display()
+    );
+    let tool = tools.join("systemctl");
+    fs::write(&tool, script).expect("write");
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&tool, executable).expect("chmod");
     let path = format!(
         "{}:{}",
         tools.display(),
@@ -299,6 +308,21 @@ fn session_start_imports_environment_then_starts_target() {
         String::from_utf8_lossy(&out.stderr)
     );
     let argv = fs::read_to_string(&recorded).expect("systemctl was called");
+    let _ = fs::remove_dir_all(&dir);
+    argv
+}
+
+/// Another login of the same user: the session daemon goes on with its own.
+#[test]
+fn a_second_login_leaves_the_running_session_its_id() {
+    let argv = session_start(true);
+    assert!(!argv.contains("XDG_SESSION_ID"), "{argv}");
+    assert!(argv.contains("icedtea-session.target"), "{argv}");
+}
+
+#[test]
+fn session_start_imports_environment_then_starts_target() {
+    let argv = session_start(false);
     let lines: Vec<&str> = argv.lines().collect();
     assert!(
         lines.contains(&"import-environment")
@@ -312,5 +336,4 @@ fn session_start_imports_environment_then_starts_target() {
     // Before the start, or a compositor at its start limit is not even tried.
     let at = |arg| lines.iter().position(|line| *line == arg);
     assert!(at("reset-failed").is_some() && at("reset-failed") < at("start"));
-    let _ = fs::remove_dir_all(&dir);
 }

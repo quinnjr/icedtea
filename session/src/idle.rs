@@ -18,7 +18,8 @@
 //! step records a `tracing` line, and the connection ending just ends the loop.
 
 use std::io;
-use std::sync::Arc;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -130,7 +131,7 @@ enum SessionEnd {
 pub fn run(conn: Connection, timeout_ms: u32, flow: Arc<LockFlow>) {
     run_reconnecting(
         Ok(conn),
-        || connect_with_retry(&flow),
+        || connect_with_retry(&flow).and_then(open),
         |conn| run_session(conn, timeout_ms, &flow),
         BackoffPolicy::PRODUCTION,
     );
@@ -298,15 +299,14 @@ impl BackoffPolicy {
 /// Connect to the Wayland display that is named, or else the ambient one. The
 /// ambient one is what there was when this daemon was started: after a crash of
 /// the compositor the display may have another name.
-fn connect(display: Option<String>) -> io::Result<Connection> {
-    let Some(display) = display else {
-        return Connection::connect_to_env().map_err(io::Error::other);
-    };
+fn connect(display: Option<String>) -> io::Result<UnixStream> {
+    let display = display
+        .map(Into::into)
+        .or_else(|| std::env::var_os("WAYLAND_DISPLAY"))
+        .ok_or_else(|| io::Error::other("WAYLAND_DISPLAY is not set"))?;
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
-    let socket = std::path::Path::new(&runtime_dir).join(display);
-    let stream = std::os::unix::net::UnixStream::connect(socket)?;
-    Connection::from_socket(stream).map_err(io::Error::other)
+    UnixStream::connect(std::path::Path::new(&runtime_dir).join(display))
 }
 
 /// Connect to the compositor that is running, retrying briefly.
@@ -315,12 +315,16 @@ fn connect(display: Option<String>) -> io::Result<Connection> {
 /// ordering between them, so the compositor's socket may not exist yet when
 /// the daemon starts. Without a retry that transient becomes permanent:
 /// idle-lock would stay off for the daemon's whole life.
-fn connect_with_retry(flow: &LockFlow) -> io::Result<Connection> {
+fn connect_with_retry(flow: &LockFlow) -> io::Result<UnixStream> {
     retry_connect(
         || connect(flow.wayland_display()),
         CONNECT_ATTEMPTS,
         CONNECT_RETRY_DELAY,
     )
+}
+
+fn open(stream: UnixStream) -> io::Result<Connection> {
+    Connection::from_socket(stream).map_err(io::Error::other)
 }
 
 /// Run `connect` up to `attempts` times, sleeping `delay` between tries; the
@@ -350,54 +354,85 @@ where
     }
 }
 
-/// Start the idle-lock client on its own thread.
-///
-/// `None` disables idle-lock (spec Decision 7): no connection is opened and no
-/// thread is started, so the result is `Ok(None)`. `Some(ms)` connects to the
-/// ambient Wayland display (with a brief retry) and requests one timer at `ms`
-/// milliseconds, clamped to the protocol's `u32`; the thread reconnects with
-/// backoff if that connection later drops.
-pub fn spawn(flow: Arc<LockFlow>, timeout_ms: Option<u64>) -> io::Result<Option<JoinHandle<()>>> {
-    let connect = {
-        let flow = Arc::clone(&flow);
-        move || connect_with_retry(&flow)
-    };
-    spawn_with_connect(flow, timeout_ms, connect)
+#[derive(Default)]
+struct Idle {
+    timeout_ms: Option<u32>,
+    /// The connection that has the timer.
+    live: Option<UnixStream>,
 }
 
-/// [`spawn`] with an injectable connect seam.
-fn spawn_with_connect(
-    flow: Arc<LockFlow>,
-    timeout_ms: Option<u64>,
-    connect: impl Fn() -> io::Result<Connection> + Send + 'static,
-) -> io::Result<Option<JoinHandle<()>>> {
-    let Some(timeout_ms) = timeout_ms else {
-        tracing::info!("idle-lock disabled (lock_idle_timeout_ms unset)");
-        return Ok(None);
-    };
-    let timeout_ms = u32::try_from(timeout_ms).unwrap_or(u32::MAX);
-    // The idle thread is started even when the initial connect fails: the
-    // compositor and this daemon are independent units with no ordering, so a
-    // not-yet-existing socket must become a retry rather than idle-lock being
-    // off for the daemon's whole life.
-    let handle = std::thread::Builder::new()
+/// The idle-lock client, on its own thread, and after how long it locks.
+#[derive(Clone, Default)]
+pub struct IdleLock {
+    idle: Arc<(Mutex<Idle>, Condvar)>,
+}
+
+impl IdleLock {
+    /// Lock after this long, or not at all for `None` (spec Decision 7), clamped
+    /// to the protocol's `u32`.
+    pub fn set_timeout(&self, timeout_ms: Option<u64>) {
+        let timeout_ms = timeout_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
+        let mut idle = self.idle();
+        if std::mem::replace(&mut idle.timeout_ms, timeout_ms) == timeout_ms {
+            return;
+        }
+        tracing::info!(?timeout_ms, "locking when idle");
+        // A timer keeps its timeout. This ends the connection, and the next has
+        // another.
+        if let Some(live) = idle.live.take() {
+            let _ = live.shutdown(std::net::Shutdown::Both);
+        }
+        self.idle.1.notify_all();
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Idle> {
+        self.idle.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until there is a timeout.
+    fn wait_until_wanted(&self) {
+        let wanted = self
+            .idle
+            .1
+            .wait_while(self.idle(), |idle| idle.timeout_ms.is_none());
+        drop(wanted);
+    }
+
+    fn connect(&self, flow: &LockFlow) -> io::Result<Connection> {
+        self.wait_until_wanted();
+        let stream = connect_with_retry(flow)?;
+        // Before the timeout is read: from here on a new one ends this.
+        self.idle().live = Some(stream.try_clone()?);
+        open(stream)
+    }
+}
+
+/// Start the idle-lock client. It opens no connection until there is a timeout.
+///
+/// The thread keeps trying when the compositor is not there yet: that and this
+/// daemon are independent units with no ordering, and idle-lock must not be off
+/// for the daemon's whole life for that.
+pub fn spawn(flow: Arc<LockFlow>, timeout_ms: Option<u64>) -> io::Result<IdleLock> {
+    let lock = IdleLock::default();
+    lock.set_timeout(timeout_ms);
+    let client = lock.clone();
+    let _: JoinHandle<()> = std::thread::Builder::new()
         .name("icedtea-session-idle".to_string())
         .spawn(move || {
-            let initial = connect();
-            if let Err(err) = &initial {
-                tracing::warn!(
-                    %err,
-                    "idle-lock: initial compositor connect failed; retrying with backoff"
-                );
-            }
             run_reconnecting(
-                initial,
-                connect,
-                |conn| run_session(conn, timeout_ms, &flow),
+                client.connect(&flow),
+                || client.connect(&flow),
+                |conn| {
+                    let timeout_ms = client.idle().timeout_ms;
+                    match timeout_ms {
+                        Some(timeout_ms) => run_session(conn, timeout_ms, &flow),
+                        None => SessionEnd::Disconnected,
+                    }
+                },
                 BackoffPolicy::PRODUCTION,
             );
         })?;
-    Ok(Some(handle))
+    Ok(lock)
 }
 
 #[cfg(test)]

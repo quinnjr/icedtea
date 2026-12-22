@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use icedtea_registry::service::{self, SpawnError};
 use icedtea_registry::store::Store;
 use icedtea_registry::{RegistryError, SCHEMA_VERSION, default_db_path};
+use icedtea_registry_schema::{displays, keybindings, launcher};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -168,10 +169,18 @@ fn import(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
             "none of its settings are valid".to_string(),
         ));
     }
+    // The rows under these are a list, and what the user removed from it left no
+    // trace. So one that is there at all was chosen as a whole.
+    let mut chosen = Vec::new();
+    for root in [keybindings::ROOT, displays::ROOT, launcher::RECENCY_ROOT] {
+        if !store.list(root, true)?.is_empty() {
+            chosen.push(format!("{root}/"));
+        }
+    }
     let mut kept = 0;
     let mut missing = Vec::new();
     for (path, value) in entries {
-        if store.was_changed(&path)? {
+        if chosen.iter().any(|root| path.starts_with(root)) || store.was_changed(&path)? {
             tracing::info!(%path, "keeping the newer setting");
             kept += 1;
         } else {

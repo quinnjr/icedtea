@@ -202,10 +202,16 @@ pub enum DbCommand {
     SessionLocked {
         reply: Sender<bool>,
     },
-    /// Whether the session is locked, and whether a lock screen is on it. Backs
+    /// Whether the session is locked, and what its lock screen is doing. Backs
     /// `CompositorInterface::lock_screen`.
     LockScreen {
-        reply: Sender<(bool, bool)>,
+        reply: Sender<(bool, icedtea_contract::LockScreenState)>,
+    },
+    /// The compositor is about to lock the session itself, or is done with it.
+    /// Sent by [`crate::sleep`] alone.
+    OwnLock {
+        expected: bool,
+        reply: Sender<()>,
     },
     /// The name of the Wayland socket. Backs
     /// `CompositorInterface::wayland_display`.
@@ -660,14 +666,35 @@ impl CompositorInterface {
     /// to start one. Unlike `is_locked`, no answer from the loop is an error:
     /// who starts lock screens must not take it for unlocked. Open to the
     /// session for the same reasons.
-    fn lock_screen(&self) -> zbus::fdo::Result<(bool, bool)> {
-        self.ask(|reply| DbCommand::LockScreen { reply })
+    fn lock_screen(&self) -> zbus::fdo::Result<(bool, u8)> {
+        let (locked, state) = self.ask(|reply| DbCommand::LockScreen { reply })?;
+        Ok((locked, state as u8))
     }
     /// The Wayland socket to connect to. A client that outlives a crash of the
     /// compositor may find the next one at another name.
     fn wayland_display(&self) -> zbus::fdo::Result<String> {
         self.ask(|reply| DbCommand::WaylandDisplay { reply })?
             .ok_or_else(|| zbus::fdo::Error::Failed("no Wayland socket".into()))
+    }
+    /// A connection to the compositor for the locker of the session daemon. This
+    /// process made it, which no other client can say of its own: the socket
+    /// tells who connected. See "Who may lock" in
+    /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
+    fn locker_connection(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        let failed = |why: String| zbus::fdo::Error::Failed(why);
+        if !caller_is_self(&header) {
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
+        }
+        let name = self.wayland_display()?;
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| failed("no runtime directory".into()))?;
+        let socket = std::path::Path::new(&dir).join(name);
+        let connection = std::os::unix::net::UnixStream::connect(socket)
+            .map_err(|err| failed(err.to_string()))?;
+        Ok(std::os::fd::OwnedFd::from(connection).into())
     }
     fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         if !caller_is_self(&header) {
