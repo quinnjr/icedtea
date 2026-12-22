@@ -129,6 +129,17 @@ pub fn connect() -> Result<Registry, RegistryError> {
     }
 }
 
+/// The daemon and nothing else, whether it is there yet or not: for a process that
+/// outlives a daemon which comes late, and must not keep it from its own file.
+///
+/// `$ICEDTEA_REGISTRY_DB` works as in [`connect`].
+pub fn connect_to_daemon() -> Result<Registry, RegistryError> {
+    match std::env::var_os("ICEDTEA_REGISTRY_DB") {
+        Some(_) => connect(),
+        None => Registry::connect(),
+    }
+}
+
 fn direct_store() -> Result<Registry, RegistryError> {
     let store = icedtea_registry::Store::open(&icedtea_registry::default_db_path(), schema())?;
     Ok(Registry::direct(std::sync::Arc::new(

@@ -2845,6 +2845,17 @@ fn connect_and_bind(
     let path = runtime_dir().join(socket);
     let stream = UnixStream::connect(&path)
         .unwrap_or_else(|e| panic!("connecting to {}: {e}", path.display()));
+    bind(stream)
+}
+
+fn bind(
+    stream: UnixStream,
+) -> (
+    Connection,
+    EventQueue<ClientState>,
+    QueueHandle<ClientState>,
+    ClientState,
+) {
     let conn = Connection::from_socket(stream).expect("wayland connection");
 
     let mut queue = conn.new_event_queue::<ClientState>();
@@ -5442,7 +5453,12 @@ impl SessionLockClient {
     /// Connect and bind. Panics if the compositor did not advertise
     /// `ext_session_lock_manager_v1` or a `wl_output`.
     pub fn spawn(socket: &str) -> SessionLockClient {
-        let (conn, queue, qh, state) = connect_and_bind(socket);
+        Self::connected(UnixStream::connect(runtime_dir().join(socket)).expect("connect"))
+    }
+
+    /// [`Self::spawn`], over a connection that someone else made.
+    pub fn connected(stream: UnixStream) -> SessionLockClient {
+        let (conn, queue, qh, state) = bind(stream);
         assert!(
             state.session_lock_manager.is_some(),
             "compositor did not advertise ext_session_lock_manager_v1"
@@ -5510,6 +5526,15 @@ impl SessionLockClient {
             });
         }
         self.conn.flush().expect("flush lock surfaces");
+    }
+
+    /// Destroy the lock surface that was made first, as a locker does when its
+    /// output goes.
+    pub fn uncover_first(&mut self) {
+        let entry = self.state.lock_surfaces.remove(0);
+        entry.lock_surface.destroy();
+        entry.wl_surface.destroy();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
     }
 
     /// Pump until the `locked` event arrives, bounded by `TIMEOUT`. Returns
@@ -5879,12 +5904,18 @@ impl OutputPowerClient {
         }
     }
 
-    /// Switch it on or off, and wait until the compositor says it is.
-    pub fn set(&mut self, on: bool) {
+    /// Ask for it to be on or off, and wait until the compositor has heard.
+    pub fn ask(&mut self, on: bool) {
         self.power.set_mode(match on {
             true => zwlr_output_power_v1::Mode::On,
             false => zwlr_output_power_v1::Mode::Off,
         });
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Switch it on or off, and wait until the compositor says it is.
+    pub fn set(&mut self, on: bool) {
+        self.ask(on);
         let deadline = Instant::now() + timeout();
         while self.state.on != Some(on) {
             assert!(!self.state.failed, "the compositor gave up on the output");

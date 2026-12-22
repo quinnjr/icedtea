@@ -1,15 +1,19 @@
-//! When to start a lock screen for a session that is locked and has none.
+//! When to start a lock screen for a session that is locked and has none, and when
+//! to replace one.
 //!
 //! The compositor keeps a session locked whatever happens to its lock screen,
 //! or to the compositor itself. This is the other half: that there is something
 //! to unlock it with. The compositor is asked for the state each time rather
 //! than followed, so that it does not matter which of them was restarted, and
-//! what was missed meanwhile.
+//! what was missed meanwhile. The states, and who decides each, are in
+//! `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
 //!
 //! [`Keeper`] only decides; [`crate::flow::LockFlow::keep_locked`] acts on it.
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use icedtea_contract::LockScreenState;
 
 use crate::wm_client::LockScreen;
 
@@ -18,7 +22,6 @@ const RECONNECT_POLL: Duration = Duration::from_secs(1);
 /// How often to look after a lock screen. One that is not our child, like one
 /// that put itself in the background, may end, and any may stop to show.
 const SHOWN_POLL: Duration = Duration::from_secs(5);
-const SHOWN: LockScreen = LockScreen::Locked { shown: true };
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A lock screen that lasted this long did start.
@@ -26,20 +29,35 @@ const STARTED: Duration = Duration::from_secs(10);
 /// How often to try to lock a session that was to be locked and is not. An
 /// already locked one is never given up on.
 const LOCK_ATTEMPTS: u32 = 5;
-/// How long a locker may run without a lock screen before it is taken to hang.
-/// Each time that it was too short for one, the next gets twice as long.
+/// How long a locker may run that has not asked for the lock. It may dim the
+/// screen first, and wait whether someone is there.
+const STARTING: Duration = Duration::from_secs(60);
+/// How long one may take from there to its lock screen, before it is taken to
+/// hang. Each time that it was too short for one, the next gets twice as long.
 const PATIENCE: Duration = Duration::from_secs(5);
 const PATIENCE_MAX: Duration = Duration::from_secs(40);
+/// How long somebody else's locker gets to ask for the lock that it took.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// A locker that ended.
+#[derive(Debug, Clone, Copy)]
+struct Exit {
+    generation: u64,
+    lived: Duration,
+    unlocked: bool,
+}
 
 /// What happened since the last look.
 #[derive(Debug, Default)]
 struct News {
     changed: bool,
-    lock_requested: bool,
-    unlocked: bool,
+    /// The session is to be locked, by the locker of this generation if one was
+    /// started for it.
+    lock_requested: Option<Option<u64>>,
+    /// The session was locked since.
+    locked: bool,
     retry_now: bool,
-    /// How long the locker lived that ended.
-    exited: Option<Duration>,
+    exited: Option<Exit>,
 }
 
 /// Wakes the keeper, and tells it why.
@@ -62,13 +80,20 @@ impl Bell {
         self.ring(|_| {});
     }
 
-    /// A locker was started because the session is to be locked.
-    pub fn lock_requested(&self) {
+    /// The session is to be locked, and `locker` was started for that. If none
+    /// was, there may still be one that runs: it may be about to lock, or have
+    /// just unlocked.
+    pub fn lock_requested(&self, locker: Option<u64>) {
         self.ring(|news| {
-            news.lock_requested = true;
+            news.lock_requested = Some(locker);
             // That was the lock before.
-            news.unlocked = false;
+            news.locked = false;
         });
+    }
+
+    /// The session was locked.
+    pub fn locked(&self) {
+        self.ring(|news| news.locked = true);
     }
 
     /// Someone wants to see a lock screen now.
@@ -77,10 +102,13 @@ impl Bell {
     }
 
     /// The locker ended after `lived`, and did or did not unlock.
-    pub fn locker_exited(&self, lived: Duration, unlocked: bool) {
+    pub fn locker_exited(&self, generation: u64, lived: Duration, unlocked: bool) {
         self.ring(|news| {
-            news.exited = Some(lived);
-            news.unlocked = unlocked;
+            news.exited = Some(Exit {
+                generation,
+                lived,
+                unlocked,
+            });
         });
     }
 
@@ -107,8 +135,10 @@ impl Bell {
 pub enum Next {
     /// Start a locker, then look again.
     Spawn,
-    /// End the locker that is running, which hangs, then look again.
+    /// End the lockers that are running, which hang, then look again.
     End,
+    /// The session is not locked, and will not be.
+    GiveUp,
     /// Look again when something happens, or after this long.
     Wait(Option<Duration>),
 }
@@ -120,11 +150,21 @@ pub struct Keeper {
     may_be_locked: bool,
     /// How many more attempts there are to lock a session that is not.
     attempts: u32,
-    unreachable: bool,
+    /// The locker that the last request started.
+    requested: Option<u64>,
+    /// What the last look saw.
+    seen: Option<LockScreen>,
+    /// Since when this is waited out.
+    since: Option<Instant>,
+    /// Whether a locker that is not ours seems to have locked.
+    foreign: bool,
+    /// Whether one of ours ended since the last look.
+    exited: bool,
+    /// Whether what is broken was ended.
+    ended: bool,
+    spawned: Option<Instant>,
     failures: u32,
     retry_at: Option<Instant>,
-    /// Since when a locker of ours runs that shows nothing.
-    blank_since: Option<Instant>,
     patience: Duration,
 }
 
@@ -133,10 +173,15 @@ impl Default for Keeper {
         Self {
             may_be_locked: true,
             attempts: 0,
-            unreachable: false,
+            requested: None,
+            seen: None,
+            since: None,
+            foreign: false,
+            exited: false,
+            ended: false,
+            spawned: None,
             failures: 0,
             retry_at: None,
-            blank_since: None,
             patience: PATIENCE,
         }
     }
@@ -150,21 +195,30 @@ impl Keeper {
     }
 
     fn hear(&mut self, news: &News, now: Instant) {
-        if news.lock_requested {
+        if let Some(locker) = news.lock_requested {
             self.attempts = LOCK_ATTEMPTS;
+            self.requested = locker;
             self.retry();
         }
-        if let Some(lived) = news.exited {
-            if lived >= STARTED {
+        if let Some(exit) = news.exited {
+            self.foreign = false;
+            self.exited = true;
+            if exit.unlocked {
+                // If it was started for the lock that is asked for, there was one.
+                if self.requested == Some(exit.generation) {
+                    self.attempts = 0;
+                }
+            } else if exit.lived >= STARTED {
                 self.retry();
             } else {
                 self.failed(now);
             }
         }
-        if news.unlocked {
+        if news.locked {
             self.attempts = 0;
         }
         if news.retry_now {
+            self.foreign = false;
             self.retry();
         }
     }
@@ -181,71 +235,131 @@ impl Keeper {
         self.retry_at = Some(now + backoff.min(BACKOFF_MAX));
     }
 
-    /// What to do about a locker that runs and shows nothing.
-    fn blank(&mut self, now: Instant) -> Next {
-        let since = *self.blank_since.get_or_insert(now);
-        let left = self.patience.saturating_sub(now - since);
-        if !left.is_zero() {
+    /// There is nothing to lock with.
+    pub fn cannot_lock(&mut self) {
+        self.attempts = 0;
+    }
+
+    /// How much is left of `limit`, from when this state was first seen.
+    fn left(&mut self, limit: Duration, now: Instant) -> Option<Duration> {
+        let since = *self.since.get_or_insert(now);
+        Some(limit.saturating_sub(now - since)).filter(|left| !left.is_zero())
+    }
+
+    fn end(&mut self) -> Next {
+        self.since = None;
+        Next::End
+    }
+
+    /// End a locker that has run for `limit` like this.
+    fn end_after(&mut self, limit: Duration, now: Instant) -> Next {
+        if let Some(left) = self.left(limit, now) {
             return Next::Wait(Some(left));
         }
-        tracing::error!("the locker runs and shows nothing; ending it");
-        self.blank_since = None;
-        self.patience = (self.patience * 2).min(PATIENCE_MAX);
-        Next::End
+        tracing::error!(?limit, "the locker runs and does not lock; ending it");
+        self.end()
+    }
+
+    /// [`Self::end_after`], for one that has yet to show what it locked with.
+    fn end_if_blank(&mut self, now: Instant) -> Next {
+        let next = self.end_after(self.patience, now);
+        if next == Next::End {
+            self.patience = (self.patience * 2).min(PATIENCE_MAX);
+        }
+        next
+    }
+
+    /// Start one, unless the last ones failed just now.
+    fn spawn(&mut self, now: Instant) -> Next {
+        let due = self.retry_at.map(|at| at.saturating_duration_since(now));
+        if let Some(wait) = due.filter(|wait| !wait.is_zero()) {
+            return Next::Wait(Some(wait));
+        }
+        self.spawned = Some(now);
+        self.since = None;
+        Next::Spawn
     }
 
     /// Decide. `running` is whether a locker of ours is.
     pub fn next(&mut self, screen: LockScreen, running: bool, now: Instant) -> Next {
+        let before = self.seen.replace(screen);
+        let exited = std::mem::take(&mut self.exited);
+        if before != Some(screen) {
+            self.since = None;
+        }
         if screen == LockScreen::Unreachable {
-            self.unreachable = true;
             let matters = self.may_be_locked || self.attempts > 0;
             return Next::Wait(matters.then_some(RECONNECT_POLL));
         }
         // What failed without a compositor says nothing about the locker.
-        if std::mem::take(&mut self.unreachable) {
+        if before == Some(LockScreen::Unreachable) {
             self.retry();
         }
-        let due = self
-            .retry_at
-            .map(|at| at.saturating_duration_since(now))
-            .filter(|wait| !wait.is_zero());
-        if !running || screen == SHOWN {
-            self.blank_since = None;
+        let LockScreen::Locked(state) = screen else {
+            self.may_be_locked = false;
+            self.foreign = false;
+            self.ended = false;
+            return self.next_unlocked(running, now);
+        };
+        self.may_be_locked = true;
+        self.attempts = 0;
+        if before == Some(LockScreen::Unlocked) {
+            self.foreign = !running && !exited;
         }
-        match screen {
-            LockScreen::Unreachable | LockScreen::Unlocked => {
-                self.may_be_locked = false;
-                if self.attempts == 0 {
-                    return Next::Wait(None);
-                }
-                if running {
-                    return self.blank(now);
-                }
-                if due.is_some() {
-                    return Next::Wait(due);
-                }
-                self.attempts -= 1;
-                if self.attempts == 0 {
-                    tracing::error!("the locker does not lock the session; giving up");
-                    return Next::Wait(None);
-                }
-                Next::Spawn
+        if state != LockScreenState::Broken {
+            self.ended = false;
+        }
+        match state {
+            LockScreenState::Shown => {
+                self.foreign = false;
+                self.patience = PATIENCE;
+                Next::Wait(Some(SHOWN_POLL))
             }
-            LockScreen::Locked { shown } => {
-                self.may_be_locked = true;
-                self.attempts = 0;
-                if shown {
-                    self.patience = PATIENCE;
-                    Next::Wait(Some(SHOWN_POLL))
-                } else if running {
-                    self.blank(now)
-                } else if due.is_some() {
-                    Next::Wait(due)
+            LockScreenState::Broken if !self.ended => {
+                // At once, unless the last one was no better.
+                let is_new = |at: Instant| now.saturating_duration_since(at) < STARTED;
+                if self.spawned.is_some_and(is_new) {
+                    self.failed(now);
                 } else {
-                    Next::Spawn
+                    self.retry();
                 }
+                self.ended = true;
+                self.end()
+            }
+            LockScreenState::Broken | LockScreenState::Blank if running => self.end_if_blank(now),
+            LockScreenState::Absent if running => self.end_after(STARTING, now),
+            _ => {
+                let grace = match state {
+                    LockScreenState::Blank => self.patience,
+                    _ => GRACE,
+                };
+                if self.foreign
+                    && let Some(left) = self.left(grace, now)
+                {
+                    return Next::Wait(Some(left));
+                }
+                self.foreign = false;
+                self.spawn(now)
             }
         }
+    }
+
+    fn next_unlocked(&mut self, running: bool, now: Instant) -> Next {
+        if self.attempts == 0 {
+            return Next::Wait(None);
+        }
+        if running {
+            return self.end_after(STARTING, now);
+        }
+        let next = self.spawn(now);
+        if next == Next::Spawn {
+            self.attempts -= 1;
+            if self.attempts == 0 {
+                tracing::error!("the locker does not lock the session; giving up");
+                return Next::GiveUp;
+            }
+        }
+        next
     }
 }
 
@@ -253,11 +367,29 @@ impl Keeper {
 mod tests {
     use super::*;
 
-    const LOCKED: LockScreen = LockScreen::Locked { shown: false };
+    const LOCKED: LockScreen = LockScreen::Locked(LockScreenState::Absent);
+    const BLANK: LockScreen = LockScreen::Locked(LockScreenState::Blank);
+    const SHOWN: LockScreen = LockScreen::Locked(LockScreenState::Shown);
+    const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
+
+    fn wait(secs: u64) -> Next {
+        Next::Wait(Some(Duration::from_secs(secs)))
+    }
+
+    fn request(locker: Option<u64>) -> News {
+        News {
+            lock_requested: Some(locker),
+            ..News::default()
+        }
+    }
 
     fn exited(keeper: &mut Keeper, lived: Duration, now: Instant) {
         let news = News {
-            exited: Some(lived),
+            exited: Some(Exit {
+                generation: 1,
+                lived,
+                unlocked: false,
+            }),
             ..News::default()
         };
         keeper.hear(&news, now);
@@ -268,7 +400,7 @@ mod tests {
         let mut keeper = Keeper::default();
         let mut now = Instant::now();
         assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
-        assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(Some(PATIENCE)));
+        assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(Some(STARTING)));
         let mut waits = Vec::new();
         for _ in 0..12 {
             exited(&mut keeper, Duration::ZERO, now);
@@ -283,49 +415,112 @@ mod tests {
         assert_eq!(waits[11], BACKOFF_MAX);
     }
 
+    /// A request that comes while the old locker has unlocked and not yet ended.
     #[test]
     fn an_unlock_does_not_call_off_the_lock_that_is_asked_for_after_it() {
+        // It was started anew, or found the old one still running.
+        for request in [Some(2), None] {
+            let bell = Bell::default();
+            bell.locked();
+            bell.lock_requested(request);
+            bell.locker_exited(1, STARTED, true);
+            let mut keeper = Keeper::default();
+            keeper.wait(&bell, None);
+            let now = Instant::now();
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+        }
+    }
+
+    #[test]
+    fn a_lock_that_came_about_is_not_tried_again() {
         let bell = Bell::default();
-        bell.locker_exited(STARTED, true);
-        bell.lock_requested();
+        bell.lock_requested(None);
+        bell.locked();
         let mut keeper = Keeper::default();
         keeper.wait(&bell, None);
-        let now = Instant::now();
-        assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+        let next = keeper.next(LockScreen::Unlocked, false, Instant::now());
+        assert_eq!(next, Next::Wait(None));
     }
 
     /// `wlr` 0.20.39 never tells a locker of its lock that asked while there was
     /// no output, as when another console is in front.
     #[test]
-    fn a_locker_that_shows_nothing_is_ended_with_growing_patience() {
-        let request = News {
-            lock_requested: true,
-            ..News::default()
-        };
-        for screen in [LOCKED, LockScreen::Unlocked] {
-            let mut keeper = Keeper::default();
-            keeper.hear(&request, Instant::now());
-            let mut now = Instant::now();
-            for patience in [5, 10, 20, 40, 40].map(Duration::from_secs) {
-                let wait = Next::Wait(Some(patience));
-                assert_eq!(keeper.next(screen, true, now), wait);
-                now += patience;
-                assert_eq!(keeper.next(screen, true, now), Next::End);
-                assert_eq!(keeper.next(screen, false, now), Next::Spawn);
-                keeper.hear(&request, now);
-            }
-            // One that shows is left alone, and what it was before is forgotten.
-            let poll = Next::Wait(Some(SHOWN_POLL));
-            assert_eq!(
-                keeper.next(LOCKED, true, now),
-                Next::Wait(Some(PATIENCE_MAX))
-            );
-            now += PATIENCE;
-            assert_eq!(keeper.next(SHOWN, true, now), poll);
-            now += PATIENCE_MAX;
-            assert_eq!(keeper.next(SHOWN, true, now), poll);
-            assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(Some(PATIENCE)));
+    fn a_locker_that_locks_and_shows_nothing_is_ended_with_growing_patience() {
+        let mut keeper = Keeper::default();
+        let mut now = Instant::now();
+        for patience in [5, 10, 20, 40, 40] {
+            assert_eq!(keeper.next(BLANK, true, now), wait(patience));
+            now += Duration::from_secs(patience);
+            assert_eq!(keeper.next(BLANK, true, now), Next::End);
+            assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
         }
+        // One that shows is left alone, and what it was before is forgotten.
+        assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
+        now += PATIENCE_MAX;
+        assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
+        assert_eq!(keeper.next(BLANK, true, now), wait(5));
+    }
+
+    /// `chayang -d 10 && swaylock` dims the screen first.
+    #[test]
+    fn a_locker_that_has_yet_to_lock_gets_a_minute_and_no_more() {
+        for screen in [LockScreen::Unlocked, LOCKED] {
+            let mut keeper = Keeper::default();
+            let mut now = Instant::now();
+            keeper.hear(&request(Some(1)), now);
+            assert_eq!(keeper.next(screen, true, now), wait(60));
+            now += Duration::from_secs(20);
+            assert_eq!(keeper.next(screen, true, now), wait(40));
+            // It asks for the lock, which starts another count.
+            assert_eq!(keeper.next(BLANK, true, now), wait(5));
+            keeper.hear(&request(Some(1)), now);
+            assert_eq!(keeper.next(screen, true, now), wait(60));
+            now += STARTING;
+            assert_eq!(keeper.next(screen, true, now), Next::End);
+        }
+    }
+
+    #[test]
+    fn a_broken_lock_screen_is_replaced_at_once_and_then_with_a_backoff() {
+        let mut keeper = Keeper::default();
+        let mut now = Instant::now();
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
+        now += STARTED;
+        assert_eq!(keeper.next(BROKEN, true, now), Next::End);
+        assert_eq!(keeper.next(BROKEN, false, now), Next::Spawn);
+        // The compositor may not have seen the old one go.
+        assert_eq!(keeper.next(BROKEN, true, now), wait(5));
+        for backoff in [500, 1000, 2000].map(Duration::from_millis) {
+            assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
+            now += Duration::from_secs(4);
+            assert_eq!(keeper.next(BROKEN, true, now), Next::End);
+            assert_eq!(keeper.next(LOCKED, false, now), Next::Wait(Some(backoff)));
+            now += backoff;
+            assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        }
+    }
+
+    /// The lock is known before its lock screen is.
+    #[test]
+    fn a_locker_that_is_not_ours_gets_the_time_to_show() {
+        let mut keeper = Keeper::default();
+        let mut now = Instant::now();
+        keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Wait(Some(GRACE)));
+        assert_eq!(keeper.next(BLANK, false, now), wait(5));
+        assert_eq!(keeper.next(SHOWN, false, now), Next::Wait(Some(SHOWN_POLL)));
+        // It ended.
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        // One that never shows is not waited for longer than that.
+        keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Wait(Some(GRACE)));
+        now += GRACE;
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        // Nor is one of ours that crashed.
+        keeper.next(LockScreen::Unlocked, true, now);
+        exited(&mut keeper, STARTED, now);
+        assert_eq!(keeper.next(BLANK, false, now), Next::Spawn);
     }
 
     #[test]
@@ -363,20 +558,19 @@ mod tests {
     fn a_lock_that_does_not_come_about_is_tried_a_few_times() {
         let mut keeper = Keeper::default();
         let mut now = Instant::now();
-        let request = News {
-            lock_requested: true,
-            ..News::default()
-        };
-        keeper.hear(&request, now);
+        keeper.hear(&request(Some(1)), now);
         let mut spawned = 0;
+        let mut gave_up = 0;
         for _ in 0..40 {
             exited(&mut keeper, Duration::ZERO, now);
             now += BACKOFF_MAX;
-            if keeper.next(LockScreen::Unlocked, false, now) == Next::Spawn {
-                spawned += 1;
+            match keeper.next(LockScreen::Unlocked, false, now) {
+                Next::Spawn => spawned += 1,
+                Next::GiveUp => gave_up += 1,
+                _ => {}
             }
         }
-        assert_eq!(spawned, LOCK_ATTEMPTS - 1);
+        assert_eq!((spawned, gave_up), (LOCK_ATTEMPTS - 1, 1));
     }
 
     #[test]
@@ -384,10 +578,12 @@ mod tests {
         let mut keeper = Keeper::default();
         let now = Instant::now();
         let news = News {
-            lock_requested: true,
-            unlocked: true,
-            exited: Some(Duration::ZERO),
-            ..News::default()
+            exited: Some(Exit {
+                generation: 1,
+                lived: Duration::ZERO,
+                unlocked: true,
+            }),
+            ..request(Some(1))
         };
         keeper.hear(&news, now);
         let later = now + BACKOFF_MAX;

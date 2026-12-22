@@ -10,10 +10,12 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use icedtea_session::flow::LockFlow;
 use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind};
+use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
     self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
@@ -99,18 +101,10 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
 /// `org.icedtea.Session`, arm the idle-lock client and the compositor
 /// lock-change cross-check, then join the supervised logind signal thread.
 /// That thread runs for the daemon's lifetime and only returns if it panicked,
-/// so this returns `FAILURE` and lets systemd's `Restart=on-failure` recover the
+/// so this returns `FAILURE` and lets systemd's `Restart=always` recover the
 /// service rather than keep running with a dead lock funnel.
 fn run_daemon() -> ExitCode {
-    let config = match icedtea_registry_schema::connect() {
-        Ok(registry) => icedtea_registry_schema::Config::load_or_default(&registry),
-        Err(err) => {
-            tracing::warn!(%err, "registry unavailable; using the default power policy");
-            icedtea_registry_schema::default_config()
-        }
-    };
-    let locker = config.power.locker_command.as_deref().unwrap_or("(none)");
-    tracing::info!(locker, "icedtea-session starting");
+    tracing::info!("icedtea-session starting");
 
     let xdg_session_id = std::env::var("XDG_SESSION_ID").ok();
     let logind = match ZbusLogind::connect(xdg_session_id.as_deref(), std::process::id()) {
@@ -136,11 +130,12 @@ fn run_daemon() -> ExitCode {
     // Arm the power-key block inhibitor and the sleep delay inhibitor, then
     // drive them (and the locker funnel) from logind's signals on their own
     // thread.
-    let flow = Arc::new(LockFlow::new(
-        Arc::clone(&logind),
-        Arc::clone(&wm),
-        &config.power,
-    ));
+    let flow = Arc::new(LockFlow::without_policy(logind, Arc::clone(&wm)));
+    flow.adopt_lockers();
+    match notice::notifier() {
+        Ok(tell) => flow.tell_user_with(tell),
+        Err(err) => tracing::error!(%err, "the user will not be told when locking fails"),
+    }
     let events: logind::SharedLogindEvents = flow.clone();
     let signal = match logind::spawn_signal_loop(session_path, events) {
         Ok(handle) => handle,
@@ -151,20 +146,18 @@ fn run_daemon() -> ExitCode {
     };
 
     // Idle→lock rides the same `LockFlow` funnel as lock-before-sleep, so an
-    // idle timeout and an imminent suspend cannot spawn two lockers. `None`
-    // leaves idle-lock disabled and starts no client (spec Decision 7). The
-    // idle thread is daemon-lifetime, so its handle is deliberately dropped
-    // (detached) here.
-    match idle::spawn(Arc::clone(&flow), config.power.lock_idle_timeout_ms) {
-        // The "armed" line is emitted by `idle` itself once the client has
-        // connected and validated the compositor's notifier/seat globals;
-        // logging it here would claim readiness before that thread has run.
-        Ok(Some(_idle)) => {}
-        Ok(None) => {}
-        Err(err) => tracing::warn!(
-            %err,
-            "could not start the idle-lock client; idle-lock is off this session"
-        ),
+    // idle timeout and an imminent suspend cannot spawn two lockers. It connects
+    // once there is a timeout (spec Decision 7).
+    let idle = match idle::spawn(Arc::clone(&flow), None) {
+        Ok(idle) => idle,
+        Err(err) => {
+            tracing::error!(%err, "could not start the idle-lock client; exiting");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = follow_policy(Arc::clone(&flow), idle) {
+        tracing::error!(%err, "could not follow the power policy; exiting");
+        return ExitCode::FAILURE;
     }
 
     // Cross-check logind's `Lock`/`Unlock` funnel against the compositor's own
@@ -192,23 +185,17 @@ fn run_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let _service = match service::spawn(logind, wm) {
-        Ok(conn) => conn,
-        Err(err) => {
-            tracing::error!(
-                %err,
-                "could not register org.icedtea.Session (another daemon running?); exiting"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
+    if let Err(err) = serve(flow.logind(), wm) {
+        tracing::error!(%err, "could not serve org.icedtea.Session; exiting");
+        return ExitCode::FAILURE;
+    }
 
-    tracing::info!("org.icedtea.Session registered; watching logind sleep/lock signals");
+    tracing::info!("watching logind sleep/lock signals");
     // The signal loop supervises itself and exits the process when it can no
     // longer stay subscribed, so `join` only returns if that thread panicked.
     // Either way the daemon must not keep running with a dead logind loop (the
     // lock funnel would never fire); a non-zero exit hands recovery to systemd
-    // `Restart=on-failure`.
+    // `Restart=always`.
     match signal.join() {
         Ok(()) => {
             tracing::error!("logind signal loop ended; exiting so the service manager restarts it");
@@ -221,6 +208,64 @@ fn run_daemon() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// How long the policy may stay unread before the user is told.
+const POLICY_BUDGET: Duration = Duration::from_secs(10);
+
+/// Go by the policy that is set, and by each that is set later.
+fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<()> {
+    let started = Instant::now();
+    let mut is_known = false;
+    let mut was_told = false;
+    icedtea_registry_schema::power::follow(None, move |power| match power {
+        Ok(power) => {
+            is_known = true;
+            let locker = power.locker_command.as_deref().unwrap_or("(none)");
+            tracing::info!(locker, "read the power policy");
+            let wants_idle_lock = power.lock_idle_timeout_ms.is_some();
+            let has_locker = power.locker_command.is_some();
+            idle.set_timeout(power.lock_idle_timeout_ms);
+            flow.set_policy(power);
+            if wants_idle_lock && !has_locker {
+                flow.tell_no_locker_once();
+            }
+        }
+        // What was known before still holds.
+        Err(err) => {
+            tracing::error!(%err, is_known, "cannot read the power policy; trying again");
+            if !is_known && !was_told && started.elapsed() >= POLICY_BUDGET {
+                was_told = true;
+                flow.tell(Trouble::NoPolicy);
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Serve `org.icedtea.Session`, as soon as nobody else has the name. Whoever does
+/// must not end the locking with it.
+fn serve(logind: SharedLogind, wm: SharedWm) -> std::io::Result<()> {
+    const RETRY: Duration = Duration::from_secs(5);
+    std::thread::Builder::new()
+        .name("icedtea-session-service".to_string())
+        .spawn(move || {
+            let _service = loop {
+                match service::spawn(Arc::clone(&logind), Arc::clone(&wm)) {
+                    Ok(conn) => break conn,
+                    Err(err) => tracing::error!(
+                        %err,
+                        "could not register org.icedtea.Session (another daemon running?); trying again"
+                    ),
+                }
+                std::thread::sleep(RETRY);
+            };
+            tracing::info!("org.icedtea.Session registered");
+            loop {
+                std::thread::park();
+            }
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]

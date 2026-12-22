@@ -116,7 +116,8 @@ systemd user unit files, and a small wait helper.
 | `icedtea-session-end.service` | — | oneshot, stops the session target; what the compositor starts when it is given up on |
 
 Every service is `Type=simple` (the two oneshots and the registry daemon excepted), `Restart=on-failure`
-with a bounded `StartLimitBurst`, and logs to the journal. A desktop without a
+with a bounded `StartLimitBurst` (the session daemon excepted, which locks the
+screen: `Restart=always`, without a limit), and logs to the journal. A desktop without a
 compositor is not a degraded session, it is no session, so the target
 `Requires=` it and its exit for good ends the target. The other units are
 `Wants` so that a crashing shell cannot take the compositor (and with it the
@@ -130,7 +131,7 @@ session) down.
 | Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
 | Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
 | Another service crashes | that service alone is restarted | `Wants=` |
-| Another service reaches its start limit | it stays `failed`; the session goes on without it | `Wants=` |
+| Another service reaches its start limit | it stays `failed`; the session goes on without it. The session daemon has none | `Wants=` |
 | The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
 | An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
 | Login from an X11 display manager | not offered | no entry in `xsessions/` |
@@ -143,51 +144,141 @@ along; a scope of their own would let native clients at least outlive it.
 **Locking.** Once the session is locked, no crash, restart or replacement of any
 process shows the desktop, or leaves the user without a way on.
 
+*States.* Whether the session is locked, and what its lock screen is doing, are
+two questions with one owner each. The compositor alone knows both, and answers
+with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
+
+| State | Is it when | Decided by | What happens |
+|---|---|---|---|
+| unlocked | no lock was asked for, or a lock screen unlocked | the compositor, from the locker's own request | a lock that was asked for is started; a locker that has not asked for the lock yet may take 60 s, for one that dims the screen first |
+| locked, *absent* | the locker is gone, or none asked for this lock | the compositor: no lock surface | black; the session daemon starts one, or gives the one that is starting its 60 s |
+| locked, *blank* | a locker asked for the lock, and shows nothing yet | the compositor: asked, no lock surface | black; the daemon replaces its locker after 5 s, longer each time |
+| locked, *shown* | there is a lock surface, or no output for one | the compositor: a mapped lock surface | left alone |
+| locked, *broken* | there is one, but it cannot be used | the compositor when it knows: the locker was not told of its lock within 4 s of its last lock surface, or the keyboard's lock surface went away. The user otherwise | the daemon replaces its locker at once, then with a backoff |
+
+That a lock screen is there does not show that it works, and nothing can judge
+that but the person in front of it. So what the user can do does not depend on it:
+
+- Ctrl+Alt+Delete, while locked, always brings up a notice over whatever is
+  there. In it, Ctrl+Alt+Delete again declares the lock screen broken, which has
+  it replaced and loses nothing. Ctrl+Alt+Backspace logs out, which loses unsaved
+  work, and so takes two different key combinations. Esc, any other key, or 30 s
+  go back to the lock screen.
+- The same notice comes up by itself when no lock screen works after 4 s. It
+  does not log out on the first key press either.
+- Keys that are bound to something that is safe while locked still work. That is
+  a property of the action and not of the key: `icedtea-session
+  lock|suspend|hibernate`, the volume, mute and playback commands of `wpctl`,
+  `pactl` and `playerctl`, and `pamixer`, `amixer`, `brightnessctl` and `light`. None of them opens a window, shows content or takes a picture.
+  Whatever else is bound does not run, `poweroff` and `reboot` included: they
+  throw work away at one key press.
+
+*Who does what.*
+
 - *The compositor* writes `locked` to its `RuntimeDirectory=` before the lock is
   announced, and `unlocked` only for a real unlock. systemd keeps that directory
   over a restart and removes it with the session. A record that cannot be read
-  counts as locked. A compositor that finds the session locked takes the lock
-  itself, through a private socket, before it opens the one for clients.
+  counts as locked. A compositor that cannot write one does not start, and one
+  that finds the session locked takes the lock itself, through a private socket,
+  before it opens the one for clients.
 - While locked it draws no part of the desktop, on any output, rather than cover
-  it. Its shortcuts are off.
+  it.
 - `IsLocked` and `SessionLockChanged` tell of the lock once every output that is
-  on has presented a frame without the desktop. Sleep waits for that. To sleep
-  unlocked is worse than to sleep late, so it waits for about as long as logind
-  lets it, 3 s of its 5 s with what the calls may take, also for a compositor
-  that is being restarted; it sleeps then all the same, and logs that the
-  session was not locked.
-- *The session daemon* starts a locker whenever the session is locked and has
-  none, at once and then with a backoff of up to 30 s, on the socket of the
-  compositor that runs now. It takes the compositor's word for whether a locker
-  unlocked, not the exit code.
-- If there is no working lock screen after 4 s, the compositor says so on every
-  output, and Ctrl+Alt+Delete logs out.
+  on has presented a frame without the desktop, or after 2 s, for one that
+  presents nothing. An output in front of which another console is does not count:
+  wlroots takes it away.
+- *The session daemon* has a locker started whenever the session is locked and
+  its lock screen is absent, on the socket of the compositor that runs now. One
+  that somebody else started gets a second to show. It takes the compositor's word
+  for whether a locker unlocked, not the exit code. Lockers that put themselves in
+  the background stay its children, so that it can end them too. One that it did
+  not start it cannot end: there the ways out are that program and logging out.
+- *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
+  compositor hold a delay inhibitor, so that neither has to be running for the
+  other. The daemon asks for the lock and waits up to 3 s. If nothing has locked
+  1.5 s after sleep was announced, because the daemon is down or the locker is
+  slow, the compositor takes the lock itself, and the locker takes over from it
+  after the resume. That bounds a pre-sleep lock. An idle lock is bounded by the
+  60 s above, five times over, after which the user is told.
+- *The policy* (`locker_command` and the rest) is read by both, again whenever it
+  changes, and until it could be read. Not to know it is not to know of no
+  locker: a locked session goes on waiting for it. But nothing is locked while no
+  locker is known, as nothing could unlock it.
+- *If locking is not available*, the user gets a notification that stays: when a
+  lock was asked for and there is no locker, when the policy cannot be read, when
+  a locker does not lock, and when the machine slept unlocked.
+- If logind does not take `Session.Lock`, the daemon locks without it.
+- The session daemon is restarted however it ended and however often, up to 30 s
+  apart.
 
 | Event | Outcome |
 |---|---|
 | The locker crashes, exits 1, exits 0 without unlocking, or is killed | black, then a new locker |
-| It runs and shows nothing for 5 s, longer each time | ended, then a new one |
+| It asked for the lock and shows nothing for 5 s, longer each time | ended, then a new one |
+| It hangs with its lock screen up | Ctrl+Alt+Delete twice: a new one |
 | It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
-| It fails before it has locked | tried again, five times in all; the desktop is still open |
+| It fails before it has locked | tried again, five times in all, then the user is told; the desktop is still open |
 | The compositor crashes while locked or while locking | it comes back locked, black, and gets a locker |
 | It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
+| The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
+| The output whose lock screen has the keyboard is unplugged or powered off | the locker is replaced |
 | An output was off when the session was locked | lit until the locker is told that it is locked, a few seconds at most, then off as before; no window or saved layout moves |
+| One of those cannot be lit | the lock screen is broken: the notice, and new attempts |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
 
-`wlr` 0.20.39 has no way to start out locked, hence the private client. It tells
-a locker that the session is locked only when every output is covered, those that
-are off included, hence the lighting; that goes once `wlr` leaves them out. Nor does
-it pass on when a frame is presented: the compositor takes that from an output
-asking for the next one. And it never tells a locker that asked while there was
-no output, as when another console is in front, which hence hangs. It also draws every lock surface at the origin of the layout and in physical pixels,
-which only `wlr` can change: with several outputs, or a scale, the lock screen
-works but is misplaced.
+*Outputs.* An output is off for one of three reasons, which are recorded with it:
+the user disabled it in the settings, it was powered off, or it could not be
+switched on. A power request lights the last two only. There is one way to switch
+one on: the preferred mode, or else any other that it has; then the saved mode,
+scale, transform and position, each of which may fail by itself.
+
+*For `wlr` to take over.* 0.20.39 has no way to start out locked, hence the
+private client. Each of these goes once `wlr` does it:
+
+- It tells a locker that the session is locked only when every output is covered,
+  those that are off included, hence the lighting. It never tells one that asked
+  while there was no output, as when another console is in front, which hence
+  hangs.
+- It does not pass on when a frame is presented: the compositor takes that from an
+  output asking for the next one.
+- Only the first lock surface gets the keyboard, and no other when that one goes,
+  hence *broken*. Which one is the first is taken from the order in which they map.
+- It draws every lock surface at the origin of the layout and in physical pixels:
+  with several outputs, or a scale, the lock screen works but is misplaced.
+- Any client of the session may take over a lock whose locker is gone, and unlock.
+  See below.
+
+*Who may lock.* The next `wlr` lets the compositor refuse a lock. What tells the
+session's own locker from another client is not its process id, which a client that
+connected earlier may have had, but its connection: the session daemon asks the
+compositor for one (`LockerConnection()`), and the compositor connects to its own
+socket and hands that over. The process at the other end of it is then the
+compositor itself, for good, and no other client can have that. The locks that the
+compositor takes itself are made the same way. The rule, once it can be kept:
+
+- A client with a security context, a sandboxed app, may never lock.
+- A session that is not locked may be locked by any other client. So `swaylock`
+  from a key binding or a terminal works as before, and can unlock what it locked.
+- A session that is locked already may only be taken over through a connection that
+  the compositor made. A locker that was started by hand and crashed is replaced by
+  the configured one, and not by another that is started by hand.
+
+This does not keep out a program that runs as the user outside of any sandbox: that
+could as well change `locker_command`.
+
+The locker gets the connection as `WAYLAND_SOCKET` if `locker_command` runs one
+program that is no script. A connection serves one client only, and what a script or
+a list of commands starts first, to dim the screen or to take a picture of it, would
+use it up. These find it in `ICEDTEA_LOCKER_SOCKET`, for the locker alone:
+`chayang -d 10 && WAYLAND_SOCKET=$ICEDTEA_LOCKER_SOCKET swaylock`. Without that they
+lock through the common socket, which works until locks can be refused; from then on
+it works for the first lock and not for replacing a locker that crashed.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why

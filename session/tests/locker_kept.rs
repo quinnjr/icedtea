@@ -4,20 +4,26 @@
 //! compositor that says what the test wants and lockers that are shell scripts.
 
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::LockScreenState;
 use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{LogindCall, RecordingLogind};
+use icedtea_session::notice::Trouble;
 use icedtea_session::wm_client::{LockScreen, LockState, WmClient};
 
-const LOCKED: LockScreen = LockScreen::Locked { shown: false };
-const SHOWN: LockScreen = LockScreen::Locked { shown: true };
+const LOCKED: LockScreen = LockScreen::Locked(LockScreenState::Absent);
+const BLANK: LockScreen = LockScreen::Locked(LockScreenState::Blank);
+const SHOWN: LockScreen = LockScreen::Locked(LockScreenState::Shown);
+const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
 
 struct FakeWm {
     screen: Mutex<LockScreen>,
     display: Mutex<String>,
+    /// What a locker's connection is to be.
+    connection: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
 
 impl FakeWm {
@@ -34,7 +40,7 @@ impl WmClient for FakeWm {
     fn lock_state(&self) -> LockState {
         match self.lock_screen() {
             LockScreen::Unlocked => LockState::Unlocked,
-            LockScreen::Locked { .. } => LockState::Locked,
+            LockScreen::Locked(_) => LockState::Locked,
             LockScreen::Unreachable => LockState::Unreachable,
         }
     }
@@ -48,6 +54,10 @@ impl WmClient for FakeWm {
         reachable.then(|| self.display.lock().unwrap().clone())
     }
 
+    fn locker_connection(&self) -> Option<std::os::fd::OwnedFd> {
+        self.connection.lock().unwrap().take().map(Into::into)
+    }
+
     fn quit(&self) -> bool {
         false
     }
@@ -57,6 +67,7 @@ struct Session {
     wm: Arc<FakeWm>,
     logind: Arc<RecordingLogind>,
     flow: Arc<LockFlow>,
+    troubles: Arc<Mutex<Vec<Trouble>>>,
     dir: tempfile::TempDir,
 }
 
@@ -74,18 +85,39 @@ impl Session {
         let wm = Arc::new(FakeWm {
             screen: Mutex::new(screen),
             display: Mutex::new("wayland-1".to_string()),
+            connection: Mutex::default(),
         });
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         let mut power = icedtea_registry_schema::default_config().power;
         power.locker_command = command;
         let flow = Arc::new(LockFlow::new(logind.clone(), wm.clone(), &power));
+        let troubles = Arc::<Mutex<Vec<Trouble>>>::default();
+        let told = Arc::clone(&troubles);
+        flow.tell_user_with(Box::new(move |trouble| told.lock().unwrap().push(trouble)));
         flow.keep_locked().expect("the keeper");
         Self {
             wm,
             logind,
             flow,
+            troubles,
             dir,
         }
+    }
+
+    /// A policy with a locker that notes itself as in [`Self::new`].
+    fn policy(&self, then: &str) -> icedtea_registry_schema::Power {
+        let log = self.dir.path().join("lockers");
+        icedtea_registry_schema::Power {
+            locker_command: Some(format!(
+                "echo {then} $$ >> {}; exec sleep 60",
+                log.display()
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn troubles(&self) -> Vec<Trouble> {
+        self.troubles.lock().unwrap().clone()
     }
 
     /// The display and process of each locker so far.
@@ -156,13 +188,52 @@ fn a_locker_that_is_killed_from_outside_is_replaced() {
     session.no_more_lockers_than(2);
 }
 
-/// Each compositor that is started again may have another socket.
+/// It asked for the lock and shows nothing.
 #[test]
 fn a_locker_that_hangs_is_replaced() {
     let session = Session::new(LOCKED, "exec sleep 60");
+    session.wait_for_lockers(1);
+    session.wm.set(BLANK);
+    session.flow.on_session_lock_changed(true);
     session.wait_for_lockers(2);
     session.wm.set(SHOWN);
     assert_eq!(session.unlocks(), 0);
+}
+
+/// One that hangs behind its lock screen, which the user or the compositor says.
+/// It put itself in the background, where nobody waits for it.
+#[test]
+fn a_broken_lock_screen_is_replaced_wherever_its_locker_is() {
+    for is_in_background in [false, true] {
+        let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+        session.flow.adopt_lockers();
+        let mut policy = session.policy("wayland-1");
+        let log = session.dir.path().join("lockers");
+        if is_in_background {
+            // The process that is noted is the one in the background.
+            policy.locker_command = Some(format!(
+                "setsid sleep 61 & echo wayland-1 $! >> {}",
+                log.display()
+            ));
+        }
+        session.flow.set_policy(policy);
+        session.flow.on_lock();
+        let first = session.wait_for_lockers(1)[0].1.clone();
+        session.wm.set(SHOWN);
+        session.flow.on_session_lock_changed(true);
+        session.no_more_lockers_than(1);
+        session.wm.set(BROKEN);
+        session.flow.on_session_lock_changed(true);
+        session.wait_for_lockers(2);
+        assert!(
+            !Path::new("/proc").join(&first).exists(),
+            "{is_in_background}: it still runs"
+        );
+        session.wm.set(SHOWN);
+        session.no_more_lockers_than(2);
+        assert_eq!(session.unlocks(), 0);
+        kill("-KILL", &session.lockers()[1].1);
+    }
 }
 
 #[test]
@@ -213,6 +284,119 @@ fn what_the_compositor_says_decides_whether_a_locker_unlocked() {
     session.wm.set(SHOWN);
     session.no_more_lockers_than(2);
     assert_eq!(session.unlocks(), 1, "it went into the background");
+}
+
+/// logind hears of an unlock by a locker that nobody waits for.
+#[test]
+fn an_unlock_by_a_locker_in_the_background_is_passed_on_once() {
+    let session = Session::new(LockScreen::Unlocked, "exit 0");
+    session.flow.on_lock();
+    session.wm.set(SHOWN);
+    session.flow.on_session_lock_changed(true);
+    session.wait_for_lockers(1);
+    session.no_more_lockers_than(1);
+    assert_eq!(session.unlocks(), 0);
+    session.wm.set(LockScreen::Unlocked);
+    for _ in 0..2 {
+        session.flow.on_session_lock_changed(false);
+        assert_eq!(session.unlocks(), 1);
+    }
+}
+
+/// The settings could not be read when the lock was asked for.
+#[test]
+fn a_lock_waits_for_the_policy_and_the_user_is_told() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session = Session::with_command(LockScreen::Unlocked, None, dir);
+    for is_locked in [false, true] {
+        let wm: Arc<FakeWm> = session.wm.clone();
+        let flow = Arc::new(LockFlow::without_policy(session.logind.clone(), wm));
+        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |trouble| sink.lock().unwrap().push(trouble)));
+        flow.keep_locked().expect("the keeper");
+        if is_locked {
+            session.wm.set(LOCKED);
+        } else {
+            flow.on_lock();
+            assert_eq!(*told.lock().unwrap(), [Trouble::NoPolicy]);
+        }
+        assert!(!flow.locker_running());
+        flow.set_policy(session.policy("wayland-1"));
+        session.wait_for_lockers(1 + usize::from(is_locked));
+        session.wm.set(LockScreen::Unlocked);
+        flow.on_unlock();
+    }
+}
+
+#[test]
+fn a_changed_locker_command_is_the_next_one_to_be_started() {
+    let session = Session::new(LOCKED, "exec sleep 60");
+    let first = session.wait_for_lockers(1);
+    session.flow.set_policy(session.policy("other"));
+    session.no_more_lockers_than(1);
+    kill("-KILL", &first[0].1);
+    assert_eq!(session.wait_for_lockers(2)[1].0, "other");
+}
+
+#[test]
+fn the_user_is_told_when_nothing_locks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session = Session::with_command(LockScreen::Unlocked, None, dir);
+    // Once for what happens by itself, and each time that they ask.
+    session.flow.on_idle();
+    session.flow.on_prepare_for_sleep(true);
+    assert_eq!(session.troubles(), [Trouble::NoLocker]);
+    session.flow.on_lock();
+    assert_eq!(session.troubles(), [Trouble::NoLocker; 2]);
+
+    let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
+    session.flow.on_prepare_for_sleep(true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.troubles() != [Trouble::SleptUnlocked] {
+        assert!(Instant::now() < deadline, "{:?}", session.troubles());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A connection is for one client, so only a command that is one gets it as such.
+#[test]
+fn a_locker_gets_the_connection_that_the_compositor_made_for_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (first, as_wayland) in [("", true), ("true && ", false)] {
+        let out = dir.path().join("out");
+        let _ = std::fs::remove_file(&out);
+        let script = dir.path().join("script");
+        let command = format!("{first}bash {}", script.display());
+        std::fs::write(
+            script,
+            format!(
+                "fd=$ICEDTEA_LOCKER_SOCKET; echo \"$fd ${{WAYLAND_SOCKET-none}}\" > {0}.new; \
+                 eval \"echo hello >&$fd\"; mv {0}.new {0}; sleep 60",
+                out.display()
+            ),
+        )
+        .expect("write");
+        let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let session = Session::with_command(
+            LockScreen::Unlocked,
+            Some(command),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        *session.wm.connection.lock().unwrap() = Some(theirs);
+        session.flow.on_lock();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() {
+            assert!(Instant::now() < deadline, "no locker");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let line = std::fs::read_to_string(&out).expect("read");
+        let (fd, wayland) = line.trim().split_once(' ').expect("two");
+        assert_eq!(wayland, if as_wayland { fd } else { "none" });
+        let mut said = [0; 6];
+        std::io::Read::read_exact(&mut ours, &mut said).expect("the connection");
+        assert_eq!(&said, b"hello\n");
+    }
 }
 
 /// A locker that fails before it locks leaves the desktop open.
@@ -279,7 +463,8 @@ fn idle_locking_follows_the_compositor_to_another_socket() {
     });
     let session = Session::new(LockScreen::Unlocked, "true");
     *session.wm.display.lock().unwrap() = name(1);
-    icedtea_session::idle::spawn(Arc::clone(&session.flow), Some(60_000)).expect("spawn");
+    let idle =
+        icedtea_session::idle::spawn(Arc::clone(&session.flow), Some(60_000)).expect("spawn");
     let accept = |listener: &UnixListener| {
         listener.set_nonblocking(true).expect("nonblocking");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -294,6 +479,20 @@ fn idle_locking_follows_the_compositor_to_another_socket() {
     let first = accept(&listeners[0]);
     *session.wm.display.lock().unwrap() = name(2);
     drop(first);
+    let mut second = accept(&listeners[1]);
+    // Another timeout takes another timer, and none takes no connection.
+    let is_over = |stream: &mut std::os::unix::net::UnixStream| {
+        stream.set_nonblocking(false).expect("blocking");
+        std::io::copy(stream, &mut std::io::sink()).expect("until the end");
+    };
+    idle.set_timeout(Some(30_000));
+    is_over(&mut second);
+    let mut third = accept(&listeners[1]);
+    idle.set_timeout(None);
+    is_over(&mut third);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(listeners[1].accept().is_err(), "it is off");
+    idle.set_timeout(Some(60_000));
     accept(&listeners[1]);
     for n in [1, 2] {
         let _ = std::fs::remove_file(runtime_dir.join(name(n)));

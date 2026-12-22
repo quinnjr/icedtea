@@ -64,6 +64,8 @@ pub fn command(dir: &Path, backends: &str, address: &str) -> Command {
     command
         .env("XDG_RUNTIME_DIR", dir)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
+        // Nor may it hold up the sleep of the machine that the tests run on.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", address)
         .env("ICEDTEA_REGISTRY_DB", dir.join("registry.redb"))
         .env("WLR_BACKENDS", backends)
         .env("WLR_RENDERER", "pixman")

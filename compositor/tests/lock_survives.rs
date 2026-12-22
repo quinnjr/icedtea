@@ -6,18 +6,30 @@
 mod binary;
 
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use binary::{Killed, bus, command, exit, wait_for};
-use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
+use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, LockScreenState};
 use icedtea_harness::{
     CapturedFrame, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient,
     SessionLockClient, VirtualKeyboardClient, runtime_dir,
 };
 use zbus::blocking::Connection;
 
+const ABSENT: u8 = LockScreenState::Absent as u8;
+const BLANK: u8 = LockScreenState::Blank as u8;
+const SHOWN: u8 = LockScreenState::Shown as u8;
+const BROKEN: u8 = LockScreenState::Broken as u8;
+
+const KEY_ESC: u32 = 1;
+const KEY_BACKSPACE: u32 = 14;
 const KEY_LEFTCTRL: u32 = 29;
+const KEY_A: u32 = 30;
 const KEY_LEFTALT: u32 = 56;
+const KEY_F1: u32 = 59;
+const KEY_F2: u32 = 60;
+const KEY_LEFTMETA: u32 = 125;
 const KEY_DELETE: u32 = 111;
 
 /// One login: what outlives a compositor.
@@ -50,8 +62,14 @@ impl Session {
     }
 
     fn start_with_outputs(&self, outputs: u32) -> (Killed, String) {
+        self.start_with(|compositor| {
+            compositor.env("WLR_HEADLESS_OUTPUTS", outputs.to_string());
+        })
+    }
+
+    fn start_with(&self, set: impl FnOnce(&mut Command)) -> (Killed, String) {
         let mut compositor = command(runtime_dir(), "headless", &self.address);
-        compositor.env("WLR_HEADLESS_OUTPUTS", outputs.to_string());
+        set(&mut compositor);
         compositor.env("RUNTIME_DIRECTORY", self.unit_dir.path());
         let mut compositor = Killed(compositor.spawn().expect("spawn the compositor"));
         let socket = wait_for("the compositor to serve", || {
@@ -81,9 +99,15 @@ impl Session {
             .ok()
     }
 
-    /// Whether it is locked, and has a lock screen.
-    fn lock_screen(&self) -> (bool, bool) {
+    /// Whether it is locked, and what its lock screen is doing.
+    fn lock_screen(&self) -> (bool, u8) {
         self.call("LockScreen").expect("the lock state")
+    }
+
+    fn wait_for_lock_screen(&self, state: u8) {
+        wait_for("the lock screen's state", || {
+            (self.lock_screen() == (true, state)).then_some(())
+        });
     }
 
     fn crash(&self, compositor: Killed) {
@@ -115,14 +139,18 @@ fn locked_by_a_locker(socket: &str) -> SessionLockClient {
 fn unlock(session: &Session, mut locker: SessionLockClient) {
     locker.unlock();
     wait_for("the unlock", || {
-        (session.lock_screen() == (false, false)).then_some(())
+        (session.lock_screen() == (false, ABSENT)).then_some(())
     });
 }
 
 fn press_ctrl_alt_delete(keyboard: &mut VirtualKeyboardClient) {
+    press_ctrl_alt(keyboard, KEY_DELETE);
+}
+
+fn press_ctrl_alt(keyboard: &mut VirtualKeyboardClient, key: u32) {
     keyboard.key_down(KEY_LEFTCTRL);
     keyboard.key_down(KEY_LEFTALT);
-    keyboard.key_press(KEY_DELETE);
+    keyboard.key_press(key);
     keyboard.key_up(KEY_LEFTALT);
     keyboard.key_up(KEY_LEFTCTRL);
     keyboard.pump();
@@ -134,17 +162,17 @@ fn a_compositor_that_crashed_while_locked_comes_back_locked() {
         return;
     };
     let (compositor, socket) = session.start();
-    assert_eq!(session.lock_screen(), (false, false));
+    assert_eq!(session.lock_screen(), (false, ABSENT));
     assert!(!is_black(&socket), "control: the desktop is not black");
     let locker = locked_by_a_locker(&socket);
-    assert_eq!(session.lock_screen(), (true, true));
+    assert_eq!(session.lock_screen(), (true, SHOWN));
 
     session.crash(compositor);
     drop(locker);
     // More than once, and with nobody unlocking in between.
     for _ in 0..3 {
         let (compositor, socket) = session.start();
-        assert_eq!(session.lock_screen(), (true, false));
+        assert_eq!(session.lock_screen(), (true, ABSENT));
         assert_eq!(session.call("IsLocked"), Some(true));
         assert!(is_black(&socket), "the desktop shows");
         session.crash(compositor);
@@ -153,12 +181,12 @@ fn a_compositor_that_crashed_while_locked_comes_back_locked() {
     // A new locker takes over, and can unlock, which is remembered as well.
     let (compositor, socket) = session.start();
     let locker = locked_by_a_locker(&socket);
-    assert_eq!(session.lock_screen(), (true, true));
+    assert_eq!(session.lock_screen(), (true, SHOWN));
     unlock(&session, locker);
     assert!(!is_black(&socket), "the desktop is back");
     session.crash(compositor);
     let (_compositor, socket) = session.start();
-    assert_eq!(session.lock_screen(), (false, false));
+    assert_eq!(session.lock_screen(), (false, ABSENT));
     assert!(!is_black(&socket));
 }
 
@@ -175,7 +203,7 @@ fn a_crash_while_locking_leaves_it_locked() {
     wait_for("the request", || session.lock_screen().0.then_some(()));
     session.crash(compositor);
     let (_compositor, socket) = session.start();
-    assert_eq!(session.lock_screen(), (true, false));
+    assert_eq!(session.lock_screen(), (true, ABSENT));
     assert!(is_black(&socket));
 }
 
@@ -186,7 +214,7 @@ fn a_record_that_is_damaged_means_locked() {
     };
     std::fs::write(session.unit_dir.path().join("session-lock"), "?").expect("write");
     let (_compositor, socket) = session.start();
-    assert_eq!(session.lock_screen(), (true, false));
+    assert_eq!(session.lock_screen(), (true, ABSENT));
     assert!(is_black(&socket));
 }
 
@@ -239,8 +267,69 @@ fn sockets(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A crashed locker leaves the screen black. If no other comes, it says why, and
-/// lets the user log out; before that, and with a lock screen, it does not.
+/// Whether the notice is on the screen, by the color of its text.
+fn has_notice(socket: &str) -> bool {
+    let frame = ScreencopyClient::spawn(socket).capture();
+    let mut pixels = frame.bytes.as_chunks::<4>().0.iter();
+    pixels.any(|pixel| pixel[..3] == [0xe0; 3])
+}
+
+fn notice_shows(socket: &str) {
+    wait_for("the notice", || has_notice(socket).then_some(()));
+}
+
+fn notice_is_gone(socket: &str) {
+    wait_for("the notice to go", || (!has_notice(socket)).then_some(()));
+}
+
+/// Whatever the lock screen is doing, the user gets out. A locker that hangs with
+/// its lock screen up looks just like one that works.
+#[test]
+fn ctrl_alt_delete_always_leads_out() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (mut compositor, socket) = session.start();
+    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut locker = locked_by_a_locker(&socket);
+    keyboard.key_press(KEY_A);
+    wait_for("the key", || (locker.key_events() > 0).then_some(()));
+
+    assert!(!has_notice(&socket), "control");
+
+    // Esc goes back, and so does any key: what is typed is for the lock screen.
+    for key in [KEY_ESC, KEY_A] {
+        press_ctrl_alt_delete(&mut keyboard);
+        notice_shows(&socket);
+        assert_eq!(session.lock_screen(), (true, SHOWN), "it is as it was");
+        let before = locker.key_events();
+        keyboard.key_press(key);
+        notice_is_gone(&socket);
+        wait_for("the key", || (locker.key_events() > before).then_some(()));
+    }
+    // One press of anything loses nothing.
+    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(session.lock_screen(), (true, SHOWN));
+
+    // The second press has it replaced, which takes the notice away.
+    press_ctrl_alt_delete(&mut keyboard);
+    press_ctrl_alt_delete(&mut keyboard);
+    session.wait_for_lock_screen(BROKEN);
+    notice_shows(&socket);
+    drop(locker);
+    session.wait_for_lock_screen(ABSENT);
+    let locker = locked_by_a_locker(&socket);
+    assert_eq!(session.lock_screen(), (true, SHOWN));
+    notice_is_gone(&socket);
+
+    press_ctrl_alt_delete(&mut keyboard);
+    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
+    assert_eq!(exit(&mut compositor).code(), Some(0), "logged out");
+    drop(locker);
+}
+
+/// A crashed locker leaves the screen black. If no other comes, it says so.
 #[test]
 fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
     let Some(session) = Session::new() else {
@@ -248,32 +337,134 @@ fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
     };
     let (mut compositor, socket) = session.start();
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
-    let locker = locked_by_a_locker(&socket);
-    std::thread::sleep(Duration::from_secs(5));
-    press_ctrl_alt_delete(&mut keyboard);
-    assert_eq!(session.lock_screen(), (true, true), "it has a lock screen");
-
-    drop(locker);
-    wait_for("the locker to be missed", || {
-        (session.lock_screen() == (true, false)).then_some(())
-    });
-    press_ctrl_alt_delete(&mut keyboard);
+    drop(locked_by_a_locker(&socket));
+    session.wait_for_lock_screen(ABSENT);
     assert!(is_black(&socket), "too early to complain");
-    assert_eq!(session.lock_screen(), (true, false), "or to log out");
-    wait_for("the notice", || (!is_black(&socket)).then_some(()));
+    notice_shows(&socket);
 
     // A locker that comes after all takes it away.
     let locker = locked_by_a_locker(&socket);
-    press_ctrl_alt_delete(&mut keyboard);
-    assert_eq!(session.lock_screen(), (true, true));
+    notice_is_gone(&socket);
     drop(locker);
-    wait_for("the locker to be missed", || {
-        (session.lock_screen() == (true, false)).then_some(())
-    });
+    session.wait_for_lock_screen(ABSENT);
     assert!(is_black(&socket), "the old notice is gone");
-    wait_for("the notice, again", || (!is_black(&socket)).then_some(()));
+    notice_shows(&socket);
+    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
     press_ctrl_alt_delete(&mut keyboard);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(session.lock_screen(), (true, ABSENT), "still there");
+    press_ctrl_alt(&mut keyboard, KEY_BACKSPACE);
     assert_eq!(exit(&mut compositor).code(), Some(0), "logged out");
+}
+
+/// `wlr` 0.20.39 gives the keys to the first lock surface, and to no other when
+/// that one goes with its output.
+#[test]
+fn a_lock_screen_that_lost_the_keyboard_is_broken() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    let mut locker = locked_by_a_locker(&socket);
+    locker.uncover_first();
+    session.wait_for_lock_screen(BROKEN);
+    drop(locker);
+    session.wait_for_lock_screen(ABSENT);
+    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut locker = locked_by_a_locker(&socket);
+    assert_eq!(session.lock_screen(), (true, SHOWN));
+    let before = locker.key_events();
+    keyboard.key_press(KEY_A);
+    wait_for("the key", || (locker.key_events() > before).then_some(()));
+}
+
+/// Volume, brightness and sleep are for whoever is there. All else is not.
+#[test]
+fn only_safe_key_bindings_work_while_locked() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let tools = session.unit_dir.path().join("bin");
+    std::fs::create_dir(&tools).expect("mkdir");
+    let ran = tools.join("ran");
+    for tool in ["wpctl", "foot"] {
+        let script = format!("#!/bin/sh\necho {tool} >> {}\n", ran.display());
+        std::fs::write(tools.join(tool), script).expect("write");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(tools.join(tool), executable).expect("chmod");
+    }
+    let registry = session.unit_dir.path().join("registry.redb");
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    for (action, key) in [
+        ("spawn:wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", "KEY_F1"),
+        ("spawn:foot", "KEY_F2"),
+    ] {
+        let combo = icedtea_registry_schema::keybindings::KeyCombo {
+            modifiers: vec!["SUPER".to_string()],
+            key: key.to_string(),
+        };
+        let path = icedtea_registry_schema::keybindings::path_for(action);
+        let combo = icedtea_registry::Value::Record(combo.record());
+        store.set(&path, &combo).expect("set");
+    }
+    drop(store);
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").expect("PATH")
+    );
+    let (_compositor, socket) = session.start_with(|compositor| {
+        compositor
+            .env("ICEDTEA_REGISTRY_DB", &registry)
+            .env("PATH", &path);
+    });
+    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let mut press = |key| {
+        keyboard.key_down(KEY_LEFTMETA);
+        keyboard.key_press(key);
+        keyboard.key_up(KEY_LEFTMETA);
+        keyboard.pump();
+    };
+    let ran = || std::fs::read_to_string(&ran).unwrap_or_default();
+    press(KEY_F2);
+    wait_for("the control", || (ran() == "foot\n").then_some(()));
+    let _locker = locked_by_a_locker(&socket);
+    press(KEY_F2);
+    press(KEY_F1);
+    wait_for("the volume", || (ran() == "foot\nwpctl\n").then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ran(), "foot\nwpctl\n");
+}
+
+/// What the session daemon gets for its locker is a connection that this
+/// compositor made: the other end sees its process.
+#[test]
+fn the_connection_for_the_locker_is_the_compositors_own() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, _) = session.start();
+    let fd: zbus::zvariant::OwnedFd = session.call("LockerConnection").expect("a connection");
+    let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(fd));
+    let mut locker = SessionLockClient::connected(stream);
+    locker.lock();
+    assert!(locker.wait_locked());
+    assert_eq!(session.lock_screen(), (true, SHOWN));
+    unlock(&session, locker);
+}
+
+/// Without a record, a crash would unlock.
+#[test]
+fn it_does_not_start_where_it_cannot_record_the_lock() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    std::fs::create_dir(session.unit_dir.path().join("session-lock")).expect("mkdir");
+    let mut compositor = command(runtime_dir(), "headless", &session.address);
+    compositor.env("RUNTIME_DIRECTORY", session.unit_dir.path());
+    let mut compositor = Killed(compositor.spawn().expect("spawn"));
+    assert_ne!(exit(&mut compositor).code(), Some(0));
 }
 
 /// Whether an output shows any of the desktop, which has colors. The notice and
@@ -320,7 +511,7 @@ fn outputs_that_change_while_locked_show_nothing() {
         let shows = desktop_shows(&socket);
         assert!(!shows.contains(&true), "{name} {change:?}: {shows:?}");
     }
-    assert_eq!(session.lock_screen(), (true, true));
+    assert_eq!(session.lock_screen(), (true, SHOWN));
     drop(locker);
     // A new locker, that is there for both.
     let locker = locked_by_a_locker(&socket);
@@ -410,6 +601,7 @@ fn an_output_that_is_off_does_not_keep_the_locker_waiting() {
     drop(locker);
     as_before("after a crash");
     let idler = SessionLockClient::spawn(&socket).lock_without_covering();
+    session.wait_for_lock_screen(BLANK);
     assert!(!desktop_shows(&socket).contains(&true));
     assert_eq!(OutputManagerClient::outputs(&socket), before, "unannounced");
     as_before("after waiting for long enough");
@@ -478,7 +670,7 @@ fn it_is_not_locked_while_an_output_still_shows_the_desktop() {
         // There is no desktop to hide for the next one.
         drop(locker);
         wait_for("the locker to be missed", || {
-            (session.lock_screen() == (true, false)).then_some(())
+            (session.lock_screen() == (true, ABSENT)).then_some(())
         });
         let locker = locked_by_a_locker(&socket);
         assert!(is_locked());
@@ -505,7 +697,150 @@ fn without_an_output_no_lock_screen_is_missing() {
     let (_compositor, socket) = session.start_with_outputs(0);
     let _locker = SessionLockClient::spawn(&socket).lock_without_covering();
     wait_for("the lock", || {
-        (session.lock_screen() == (true, true)).then_some(())
+        (session.lock_screen() == (true, SHOWN)).then_some(())
     });
     assert_eq!(session.call::<bool>("IsLocked"), Some(true));
+}
+
+/// An idle tool switches on every output that it knows. One that the user
+/// disabled stays off, but for the user: also if it was so from the start, and
+/// though they name no mode.
+#[test]
+fn an_output_that_the_user_disabled_is_not_powered_on() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let registry = session.unit_dir.path().join("registry.redb");
+    let disabled = icedtea_registry_schema::displays::DisplayConfig {
+        name: "HEADLESS-1".to_string(),
+        enabled: false,
+        width: 0,
+        height: 0,
+        refresh_mhz: 0,
+        x: 0,
+        y: 0,
+        scale: 2.0,
+        transform: 0,
+    };
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    for (path, value) in disabled.entries() {
+        store.set(&path, &value).expect("set");
+    }
+    drop(store);
+    let (_compositor, socket) = session.start_with(|compositor| {
+        compositor
+            .env("ICEDTEA_REGISTRY_DB", &registry)
+            .env("WLR_HEADLESS_OUTPUTS", "2");
+    });
+    let first = || {
+        let outputs = OutputManagerClient::outputs(&socket);
+        let found = outputs
+            .into_iter()
+            .find(|output| output.name == "HEADLESS-1");
+        found.expect("it is known")
+    };
+    assert!(!first().enabled, "control");
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-1");
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    power.ask(true);
+    assert!(!first().enabled, "by a power request");
+    // There is one per output.
+    drop(power);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
+    assert!(first().enabled, "by the user");
+    // From here on it is powered off and on, with all that it had.
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Scale(1.5));
+    let before = first();
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-1");
+    for _ in 0..2 {
+        power.set(false);
+        assert!(!first().enabled);
+        power.set(true);
+        assert_eq!(first(), before);
+    }
+}
+
+/// logind, as far as whoever holds up sleep needs it.
+struct Logind {
+    held: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.login1.Manager")]
+impl Logind {
+    #[zbus(name = "Inhibit")]
+    fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> zbus::zvariant::OwnedFd {
+        assert_eq!((what, mode), ("sleep", "delay"));
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+        self.held.lock().expect("held").push(ours);
+        std::os::fd::OwnedFd::from(theirs).into()
+    }
+}
+
+/// The session daemon is down, or its locker is slow, when the machine is to
+/// sleep. The compositor holds it up and locks, and lets another locker take over.
+#[test]
+fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let held = std::sync::Arc::<std::sync::Mutex<Vec<_>>>::default();
+    let logind = Logind {
+        held: std::sync::Arc::clone(&held),
+    };
+    // The session's bus is the system's as well, in these tests.
+    let system = zbus::blocking::connection::Builder::address(session.address.as_str())
+        .and_then(|builder| builder.serve_at("/org/freedesktop/login1", logind))
+        .and_then(|builder| builder.name("org.freedesktop.login1"))
+        .and_then(|builder| builder.build())
+        .expect("serve logind");
+    let registry = session.unit_dir.path().join("registry.redb");
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    let locker = icedtea_registry::Value::Str("true".to_string());
+    store
+        .set("/org/icedtea/power/locker_command", &locker)
+        .expect("set");
+    drop(store);
+    let (_compositor, socket) = session.start_with(|compositor| {
+        compositor.env("ICEDTEA_REGISTRY_DB", &registry);
+    });
+    let is_held = || {
+        let mut held = held.lock().expect("held");
+        let mut last = held.pop()?;
+        last.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0];
+        let is_open = std::io::Read::read(&mut last, &mut byte).is_err();
+        held.push(last);
+        Some(is_open)
+    };
+    let prepare = |from: &Connection, sleep: bool| {
+        from.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &sleep,
+        )
+        .expect("emit");
+    };
+    wait_for("the hold", || (is_held() == Some(true)).then_some(()));
+    // Anyone can say that, but nobody else is logind.
+    prepare(&session.conn, true);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(is_held(), Some(true));
+    assert_eq!(session.lock_screen(), (false, ABSENT));
+
+    prepare(&system, true);
+    wait_for("the release", || (is_held() == Some(false)).then_some(()));
+    assert_eq!(session.call("IsLocked"), Some(true));
+    assert_eq!(session.lock_screen(), (true, ABSENT));
+    assert!(is_black(&socket));
+    prepare(&system, false);
+    wait_for("the hold, again", || {
+        (is_held() == Some(true)).then_some(())
+    });
+    let locker = locked_by_a_locker(&socket);
+    unlock(&session, locker);
 }

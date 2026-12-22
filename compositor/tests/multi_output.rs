@@ -1058,28 +1058,13 @@ fn output_request_state_roundtrip_records_staged_mask() {
     );
 }
 
-/// Task 8 step 2 (wlr 0.20.34 wire-up): powering an output Off drops it from
-/// the active set and powering it back On rehydrates it -- the
-/// `output_power_mode_requested` disable/enable round trip.
+/// Powering an output off drops it from the active set.
 ///
-/// Driven by direct handler invocation on `State` after the loop stops
-/// (same shape as the `output_configuration_applied` disable/re-enable
-/// test above): the `wlr` crate exposes no synthetic emission path for the
-/// power signal -- `Output::send_request_state` proves the request path
-/// needs no client, but there is no `send_power_mode` analogue; the signal
-/// behind `output_power_mode_requested` (`on_output_power_set_mode` in the
-/// crate's `backend.rs`) fires only on a real
-/// `zwlr_output_power_v1.set_mode` client request. The e2e remainder is a
-/// protocol-client `set_mode` round trip -- e2e-only (icedtea harness -- no
-/// wlr milestone, the gap is environmental, not API). What this pins is the
-/// handler code itself, with a live runtime so layout-box lookup and the
-/// settle sequence run for real.
-///
-/// `disabled_outputs` is private, so the externally observable proxy stands
-/// in: 2 active -> Off one -> exactly 1 active (the victim's connector name
-/// gone) -> On the same id -> 2 active with the name set restored.
+/// Driven by direct handler invocation on `State` after the loop stops, where no
+/// output can be reached to be lit again. `lock_survives.rs` has the whole cycle,
+/// by a client.
 #[test]
-fn output_power_cycle_disables_then_reenables() {
+fn an_output_that_is_powered_off_leaves_the_active_set() {
     let boot = boot_lock();
     let display = wlr::Display::new().expect("display");
     let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
@@ -1160,23 +1145,6 @@ fn output_power_cycle_disables_then_reenables() {
     assert!(
         names_after_off.iter().all(|n| names_before.contains(n)),
         "the survivor keeps its connector name, got {names_after_off:?}"
-    );
-
-    // Power On the same id: mirrors the re-enable path via
-    // `take_disabled_output` by connector name.
-    state.output_power_mode_requested(victim, wlr::PowerMode::On);
-    assert_eq!(
-        state.outputs.len(),
-        2,
-        "the powered-on output rejoined the active set"
-    );
-    let mut names_after_on: Vec<String> = state.outputs.values().map(|o| o.name.clone()).collect();
-    names_after_on.sort();
-    let mut names_sorted = names_before.clone();
-    names_sorted.sort();
-    assert_eq!(
-        names_after_on, names_sorted,
-        "the connector-name set is restored after the power cycle"
     );
 }
 
