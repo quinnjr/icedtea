@@ -213,7 +213,9 @@ pub struct PanelModel {
     /// is how the toggle reaches it. `None` wherever no supervisor runs
     /// (unit tests, the panel-only integration harness) — the bit still
     /// folds, only the surface boot is skipped.
-    pub launcher_ctl: Option<std::sync::mpsc::Sender<bool>>,
+    pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
+    /// The number of the last [`LauncherCtl::Open`].
+    pub launcher_opened: u64,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
@@ -255,10 +257,20 @@ impl PanelModel {
             clock: None,
             launcher_open: false,
             launcher_ctl: None,
+            launcher_opened: 0,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
         }
     }
+}
+
+/// What the panel asks of the launcher's supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherCtl {
+    /// Open the menu. Its number comes back with [`Msg::LauncherClosed`].
+    Open(u64),
+    /// Close the menu that is open.
+    Close,
 }
 
 /// Ask for the icons of every app the bar shows; call when the windows or
@@ -303,8 +315,9 @@ pub enum Msg {
     PinnedAppClicked(String),
     /// The launcher surface closed itself (B1 Task 5: Escape, successful
     /// launch), reported back by the supervisor thread through
-    /// the panel inbox. Clears `launcher_open` so `#start` drops `active`.
-    LauncherClosed,
+    /// the panel inbox, with the number it was opened by. Clears `launcher_open` so
+    /// `#start` drops `active`, unless there is another menu by then.
+    LauncherClosed(u64),
     /// The launcher's taskbar pins changed during the session (a pin/unpin
     /// from the Start menu, reported on close through the supervisor's panel
     /// channel). Replaces the bar's pinned prefix without a restart.
@@ -431,20 +444,30 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::WindowPointerUp { .. } => Cmd::None,
         Msg::StartClicked => {
             m.launcher_open = !m.launcher_open;
+            let ctl = if m.launcher_open {
+                m.launcher_opened += 1;
+                LauncherCtl::Open(m.launcher_opened)
+            } else {
+                LauncherCtl::Close
+            };
             // Report the new state to the supervisor thread that owns the
             // launcher surface (B1 Task 5). `None` means no supervisor runs
             // — the bit still folds, only the surface boot is skipped. A
             // dead receiver means the supervisor thread died; the menu
             // simply never opens, and the warning is the diagnosis.
             if let Some(tx) = &m.launcher_ctl
-                && tx.send(m.launcher_open).is_err()
+                && tx.send(ctl).is_err()
             {
                 tracing::warn!("the launcher supervisor is gone; Start does nothing");
             }
             Cmd::None
         }
-        Msg::LauncherClosed => {
-            m.launcher_open = false;
+        Msg::LauncherClosed(number) => {
+            // One that was open before takes its time to go, and says so when there is
+            // another already.
+            if number == m.launcher_opened {
+                m.launcher_open = false;
+            }
             Cmd::None
         }
         Msg::TaskbarPinsChanged(pins) => {
@@ -2661,14 +2684,14 @@ mod tests {
     #[test]
     fn start_click_reports_the_new_state_to_the_launcher_supervisor() {
         let (mut m, _, _) = panel();
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (tx, rx) = std::sync::mpsc::channel();
         m.launcher_ctl = Some(tx);
         let _ = update(&mut m, Msg::StartClicked);
         assert!(m.launcher_open);
-        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
-        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
     }
 
     /// B1 Task 5 (RED): without a supervisor (the integration harness, unit
@@ -2689,7 +2712,22 @@ mod tests {
         let (mut m, _, _) = panel();
         let _ = update(&mut m, Msg::StartClicked);
         assert!(m.launcher_open);
-        let _ = update(&mut m, Msg::LauncherClosed);
+        let _ = update(&mut m, Msg::LauncherClosed(1));
+        assert!(!m.launcher_open);
+    }
+
+    /// The menu is closed and opened again before the first one is gone. That one says
+    /// so while the second is on the screen, and Start must go on closing it.
+    // Mutation check: take in the close whatever its number.
+    #[test]
+    fn a_close_of_an_earlier_menu_does_not_count() {
+        let (mut m, _, _) = panel();
+        for _ in 0..3 {
+            let _ = update(&mut m, Msg::StartClicked);
+        }
+        let _ = update(&mut m, Msg::LauncherClosed(1));
+        assert!(m.launcher_open, "the second menu is still open");
+        let _ = update(&mut m, Msg::LauncherClosed(2));
         assert!(!m.launcher_open);
     }
 

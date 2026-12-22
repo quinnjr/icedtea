@@ -47,7 +47,7 @@ use crate::launcher::{
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
     power_argv, power_error_message, rank_results, run_power_command as core_run_power_command,
 };
-use crate::panel::clamp_label;
+use crate::panel::{LauncherCtl, clamp_label};
 
 /// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
@@ -2890,18 +2890,18 @@ fn reap(running: &mut Option<LiveMenu>) {
 /// lifecycle on its own thread, beside the panel's loop.
 ///
 /// The panel's `Msg::StartClicked` arm sends the new `launcher_open` bit
-/// down `rx`; this thread opens one surface per `true` (a child thread
-/// running [`run_surface`]) and dismisses it per `false`. The child's own
+/// down `rx`; this thread opens one surface per [`LauncherCtl::Open`] (a child
+/// thread running [`run_surface`]) and dismisses it per [`LauncherCtl::Close`]. The child's own
 /// close paths (Escape, successful launch) report back through the panel
 /// inbox as `panel::Msg::LauncherClosed`, which clears the bit — so a
-/// `false` that arrives with no live menu is simply late news, never an
+/// `Close` that arrives with no live menu is simply late news, never an
 /// error. Dropping the sender (panel teardown) ends this thread.
 ///
 /// Every failure here degrades to "the menu never opens", never a panic
 /// and never the panel: this runs on a foreign thread, so no
 /// `unwrap`/`expect` anywhere below — errors log and notify the panel shut.
 pub fn supervise(
-    rx: std::sync::mpsc::Receiver<bool>,
+    rx: std::sync::mpsc::Receiver<LauncherCtl>,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: String,
     icons: IconWorker,
@@ -2910,21 +2910,21 @@ pub fn supervise(
     use std::time::Duration;
 
     // The reap tick: a reopen that arrives while the old menu is still
-    // tearing down (a `true` during shutdown) cannot spawn yet — the slot
+    // tearing down (an `Open` during shutdown) cannot spawn yet — the slot
     // is held — so the intent waits in `pending_open` until a tick's reap
-    // frees the slot, then spawns. A `false` clears it: an explicit close
+    // frees the slot, then spawns. A `Close` clears it: an explicit close
     // cancels the reopen. Without the tick the intent could only fire on
     // the next message, and a reopen sent during shutdown would drop.
     const REAP_TICK: Duration = Duration::from_millis(50);
     let mut running: Option<LiveMenu> = None;
-    let mut pending_open = false;
+    let mut pending_open = None;
 
     loop {
         match rx.recv_timeout(REAP_TICK) {
-            Ok(want_open) => {
+            Ok(ctl) => {
                 reap(&mut running);
-                if !want_open {
-                    pending_open = false;
+                let LauncherCtl::Open(number) = ctl else {
+                    pending_open = None;
                     if let Some(menu) = &running {
                         // Ask the live menu to dismiss itself through its
                         // own close path: it notifies the panel and quits
@@ -2933,20 +2933,21 @@ pub fn supervise(
                         let _ = menu.stop.send(LauncherMsg::Close);
                     }
                     continue;
-                }
+                };
                 if running.is_some() {
-                    pending_open = true;
+                    pending_open = Some(number);
                     continue;
                 }
-                // This spawn consumes a fresh `true` or a waiting reopen.
-                pending_open = false;
-                spawn_menu(&panel_tx, &bar_position, &icons, &mut running);
+                // This spawn consumes a fresh `Open` or a waiting reopen.
+                pending_open = None;
+                spawn_menu(number, &panel_tx, &bar_position, &icons, &mut running);
             }
             Err(RecvTimeoutError::Timeout) => {
                 reap(&mut running);
-                if pending_open && running.is_none() {
-                    pending_open = false;
-                    spawn_menu(&panel_tx, &bar_position, &icons, &mut running);
+                if running.is_none()
+                    && let Some(number) = pending_open.take()
+                {
+                    spawn_menu(number, &panel_tx, &bar_position, &icons, &mut running);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -2961,12 +2962,13 @@ pub fn supervise(
 }
 
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
-/// step, shared by fresh `true`s and waiting reopens. Every failure here
+/// step, shared by fresh `Open`s and waiting reopens. Every failure here
 /// degrades to "the menu never opens", never a panic and never the panel:
 ///
 /// this runs on a foreign thread, so no `unwrap`/`expect` below — errors
 /// log and notify the panel shut.
 fn spawn_menu(
+    number: u64,
     panel_tx: &icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: &str,
     icons: &IconWorker,
@@ -2976,7 +2978,7 @@ fn spawn_menu(
         Ok(pair) => pair,
         Err(err) => {
             tracing::warn!(%err, "the launcher inbox failed; Start does nothing");
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
             return;
         }
     };
@@ -2986,7 +2988,7 @@ fn spawn_menu(
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     match std::thread::Builder::new()
         .name("launcher-surface".into())
-        .spawn(move || run_surface(&position, &icons, closed, inbox, done_tx))
+        .spawn(move || run_surface(number, &position, &icons, closed, inbox, done_tx))
     {
         Ok(handle) => {
             *running = Some(LiveMenu {
@@ -2997,7 +2999,7 @@ fn spawn_menu(
         }
         Err(err) => {
             tracing::warn!(%err, "the launcher thread failed to spawn");
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
         }
     }
 }
@@ -3030,6 +3032,7 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
 /// the notification is idempotent, so the error exits and the post-`run`
 /// one can safely overlap.
 fn run_surface(
+    number: u64,
     bar_position: &str,
     icons: &IconWorker,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
@@ -3042,7 +3045,7 @@ fn run_surface(
     let notify = {
         let panel_tx = panel_tx.clone();
         Rc::new(move || {
-            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed);
+            let _ = panel_tx.send(crate::panel::Msg::LauncherClosed(number));
         })
     };
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
@@ -3089,11 +3092,11 @@ fn run_surface(
     // registry must degrade to "the menu never persists", never a panic on
     // this foreign thread, and never the panel.
     let pins_tx = panel_tx.clone();
+    let opened = model.snapshot();
     model.on_persist = Some(Rc::new(move |launcher| {
         if let Some(registry) = &registry
             && let Err(err) = persist_launcher_config(registry, &opened, &launcher)
         {
-    let opened = model.snapshot();
             tracing::warn!(
                 %err,
                 "launcher write-back failed; reopen may show stale pins/recency"
@@ -5473,7 +5476,7 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (tx, rx) = std::sync::mpsc::channel();
         let handle =
             std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         drop(tx);
@@ -5493,10 +5496,10 @@ mod tests {
 
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (tx, rx) = std::sync::mpsc::channel();
         let handle =
             std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
-        tx.send(false).expect("control channel");
+        tx.send(LauncherCtl::Close).expect("control channel");
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             !handle.is_finished(),
