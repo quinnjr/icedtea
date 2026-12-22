@@ -12676,9 +12676,9 @@ mod tests {
         let unknown = windows.add_window("no.such.app", "b", 1, geometry);
         let draw = |state: &mut State, id: WindowId| {
             let focused = state.window_manager.get(id).expect("a window").focused;
-            let fg = state.title_fg(focused);
+            let fg = state.button_fg(id, focused);
             state.ensure_title_raster(id, "t".into(), bar, focused);
-            state.ensure_button_glyphs(width, height, [fg; 3], false);
+            state.ensure_button_glyphs(width, height, fg, false);
         };
         let stale = |state: &mut State| [named, unknown].map(|id| state.title_bar_is_stale(id));
         assert_eq!(stale(&mut state), [false; 2], "never drawn");
@@ -12692,8 +12692,8 @@ mod tests {
         state.title_icons.settle();
         draw(&mut state, unknown);
         for focused in [true, false] {
-            let fg = state.title_fg(focused);
-            state.ensure_button_glyphs(width, height, [fg; 3], false);
+            let fg = state.button_fg(named, focused);
+            state.ensure_button_glyphs(width, height, fg, false);
         }
         assert_eq!(stale(&mut state), [true, false], "and one app's icon");
         draw(&mut state, named);

@@ -851,7 +851,7 @@ pub fn sample(kind: Kind, model: &GalleryModel) -> Sample {
         ),
         Kind::HeaderBar => Sample::Own(
             w::PackExt::pack_start(
-                w::HeaderBarExt::subtitle(w::HeaderBarExt::title(w::header_bar(), "Header"), "bar"),
+                w::HeaderBarExt::title(w::header_bar(), "Header"),
                 w::button("Back").on_click(GalleryMsg::Clicked(Kind::HeaderBar)),
             )
             .width_request(280),
