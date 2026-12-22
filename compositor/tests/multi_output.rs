@@ -55,6 +55,8 @@ const CAP_GUARD_RUN_MS: u64 = 1000;
 fn ensure_headless_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        // Where its clients look for a socket. It asks for one output.
+        icedtea_harness::runtime_dir();
         // SAFETY (icedtea unsafe exception (c)): `Once::call_once` above
         // guarantees this closure runs on exactly one thread and that every
         // other thread calling `ensure_headless_env` blocks until it
@@ -1225,4 +1227,58 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
         "damage_log must stay capped at 64 entries, got {}",
         state.damage_log.len()
     );
+}
+
+/// The model has the scale that the output is lit with again, for X11 clients and
+/// titles.
+#[test]
+fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
+    let boot = boot_lock();
+    let display = wlr::Display::new().expect("display");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
+    runtime.create_seat(&display, "seat0").expect("seat0");
+    runtime.create_power_manager(&display).expect("power");
+    let socket = display.add_socket_auto().expect("socket");
+    drop(boot);
+
+    let mut config = icedtea_registry_schema::default_config();
+    config.displays = vec![icedtea_registry_schema::displays::DisplayConfig {
+        name: "HEADLESS-1".to_string(),
+        enabled: true,
+        width: 0,
+        height: 0,
+        refresh_mhz: 0,
+        x: 0,
+        y: 0,
+        scale: 2.0,
+        transform: 0,
+    }];
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(config, tx);
+    state.wayland.attach(runtime.clone());
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    state.set_command_receiver(cmd_rx);
+    let (cmd_wake_write, cmd_wake_id) =
+        icedtea_compositor::backend::wake_source(&runtime).expect("cmd wake source");
+    state.set_cmd_wake_source(cmd_wake_id);
+    let client = std::thread::spawn(move || {
+        let switched = std::panic::catch_unwind(|| {
+            let mut power = icedtea_harness::OutputPowerClient::spawn(&socket, "HEADLESS-1");
+            power.set(false);
+            power.set(true);
+        });
+        let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit);
+        icedtea_compositor::backend::wake(&cmd_wake_write);
+        switched.is_ok()
+    });
+    backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Stop)
+        .expect("run_all");
+    assert!(client.join().expect("client"), "it was switched off and on");
+    let mut outputs = state.outputs.values();
+    let output = outputs.find(|output| output.name == "HEADLESS-1");
+    assert_eq!(output.expect("it is back").scale, 2.0);
 }

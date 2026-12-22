@@ -286,6 +286,20 @@ fn what_the_compositor_says_decides_whether_a_locker_unlocked() {
     assert_eq!(session.unlocks(), 1, "it went into the background");
 }
 
+/// The locker has unlocked and is on its way out when the next lock is asked for.
+#[test]
+fn a_lock_that_is_asked_for_while_the_old_locker_ends_is_kept() {
+    let session = Session::new(LOCKED, "exec sleep 60");
+    let first = session.wait_for_lockers(1);
+    session.wm.set(SHOWN);
+    session.flow.on_session_lock_changed(true);
+    session.wm.set(LockScreen::Unlocked);
+    session.flow.on_lock();
+    session.no_more_lockers_than(1);
+    kill("-TERM", &first[0].1);
+    session.wait_for_lockers(2);
+}
+
 /// logind hears of an unlock by a locker that nobody waits for.
 #[test]
 fn an_unlock_by_a_locker_in_the_background_is_passed_on_once() {
@@ -321,7 +335,10 @@ fn a_lock_waits_for_the_policy_and_the_user_is_told() {
             flow.on_lock();
             assert_eq!(*told.lock().unwrap(), [Trouble::NoPolicy]);
         }
+        std::thread::sleep(Duration::from_secs(1));
         assert!(!flow.locker_running());
+        let told = told.lock().unwrap().clone();
+        assert!(!told.contains(&Trouble::NoLocker), "nobody knows that");
         flow.set_policy(session.policy("wayland-1"));
         session.wait_for_lockers(1 + usize::from(is_locked));
         session.wm.set(LockScreen::Unlocked);

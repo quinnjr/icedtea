@@ -1002,6 +1002,9 @@ mod tests {
         std::fs::remove_file(dir.path().join(RECORD)).expect("remove");
         record.set(true);
         assert!(reopened(dir.path()));
+        std::fs::remove_file(dir.path().join(RECORD)).expect("remove");
+        record.set(false);
+        assert!(!reopened(dir.path()), "it says so, and is not just there");
     }
 
     #[test]

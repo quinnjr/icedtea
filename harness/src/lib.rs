@@ -5512,6 +5512,16 @@ impl SessionLockClient {
         self
     }
 
+    /// Create a lock surface for the output that was announced first, only.
+    pub fn cover_one(&mut self) {
+        let others = self.state.outputs.split_off(1);
+        self.cover_outputs();
+        for _ in 0..3 {
+            self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        }
+        self.state.outputs = others;
+    }
+
     /// Create a lock surface for every output that has none yet.
     fn cover_outputs(&mut self) {
         let lock = self.lock.clone().expect("not locked");

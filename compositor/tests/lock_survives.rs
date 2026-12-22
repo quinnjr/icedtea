@@ -378,6 +378,26 @@ fn a_lock_screen_that_lost_the_keyboard_is_broken() {
     wait_for("the key", || (locker.key_events() > before).then_some(()));
 }
 
+/// `wlr` tells a locker of its lock once every output is covered, also one that
+/// could not be lit for it. Until it is told it takes no password.
+#[test]
+fn a_lock_screen_that_is_never_told_of_its_lock_is_broken() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    for is_off in [false, true] {
+        let mut locker = SessionLockClient::spawn(&socket).lock_without_covering();
+        if is_off {
+            OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+        }
+        locker.cover_one();
+        session.wait_for_lock_screen(BROKEN);
+        drop(locker);
+        session.wait_for_lock_screen(ABSENT);
+    }
+}
+
 /// Volume, brightness and sleep are for whoever is there. All else is not.
 #[test]
 fn only_safe_key_bindings_work_while_locked() {
@@ -765,12 +785,22 @@ fn an_output_that_the_user_disabled_is_not_powered_on() {
 /// logind, as far as whoever holds up sleep needs it.
 struct Logind {
     held: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    /// Who asked.
+    holder: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
     #[zbus(name = "Inhibit")]
-    fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> zbus::zvariant::OwnedFd {
+    fn inhibit(
+        &self,
+        what: &str,
+        _who: &str,
+        _why: &str,
+        mode: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::zvariant::OwnedFd {
+        *self.holder.lock().expect("holder") = header.sender().expect("sender").to_string();
         assert_eq!((what, mode), ("sleep", "delay"));
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
         self.held.lock().expect("held").push(ours);
@@ -786,8 +816,10 @@ fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
         return;
     };
     let held = std::sync::Arc::<std::sync::Mutex<Vec<_>>>::default();
+    let holder = std::sync::Arc::<std::sync::Mutex<String>>::default();
     let logind = Logind {
         held: std::sync::Arc::clone(&held),
+        holder: std::sync::Arc::clone(&holder),
     };
     // The session's bus is the system's as well, in these tests.
     let system = zbus::blocking::connection::Builder::address(session.address.as_str())
@@ -815,9 +847,9 @@ fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
         held.push(last);
         Some(is_open)
     };
-    let prepare = |from: &Connection, sleep: bool| {
+    let prepare = |from: &Connection, to: Option<&str>, sleep: bool| {
         from.emit_signal(
-            None::<&str>,
+            to,
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
             "PrepareForSleep",
@@ -826,18 +858,20 @@ fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
         .expect("emit");
     };
     wait_for("the hold", || (is_held() == Some(true)).then_some(()));
-    // Anyone can say that, but nobody else is logind.
-    prepare(&session.conn, true);
+    // Anyone can say that, to all or to one, but nobody else is logind.
+    let compositor = holder.lock().expect("holder").clone();
+    prepare(&session.conn, None, true);
+    prepare(&session.conn, Some(&compositor), true);
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(is_held(), Some(true));
     assert_eq!(session.lock_screen(), (false, ABSENT));
 
-    prepare(&system, true);
+    prepare(&system, None, true);
     wait_for("the release", || (is_held() == Some(false)).then_some(()));
     assert_eq!(session.call("IsLocked"), Some(true));
     assert_eq!(session.lock_screen(), (true, ABSENT));
     assert!(is_black(&socket));
-    prepare(&system, false);
+    prepare(&system, None, false);
     wait_for("the hold, again", || {
         (is_held() == Some(true)).then_some(())
     });
