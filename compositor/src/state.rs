@@ -378,14 +378,17 @@ enum LowerStep {
 }
 
 /// Why an output is off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// In the order in which they are tried when no output is on, see
+/// [`State::settle_stand_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum OffReason {
-    /// The user disabled it in the settings. Only they enable it again.
-    Disabled,
     /// It was powered off, and is powered on again.
     PoweredOff,
     /// It could not be switched on.
     Failed,
+    /// The user disabled it in the settings. Only they enable it again.
+    Disabled,
 }
 
 /// An output that is off.
@@ -952,13 +955,19 @@ pub struct State {
     stand_in: Option<wlr::OutputId>,
     /// Whether outputs came or went since that was looked at.
     outputs_changed: bool,
-    /// Whether an output got another mode in this turn of the loop. wlroots drops
-    /// from a commit what is so already.
-    got_mode: bool,
+    /// The outputs that got another mode or transform in this turn of the loop.
+    /// wlroots drops from a commit what is so already.
+    reshaped: Vec<wlr::OutputId>,
+    /// Whether the saved displays are known. Until then `config.displays` has only
+    /// what was changed since the start, and none of it is saved.
+    pub(crate) displays_loaded: bool,
     /// Whether [`Self::light_output`] is to fail, which it does for no headless
     /// output by itself.
     #[doc(hidden)]
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What a test does from inside the loop: there are no outputs outside of it.
+    #[cfg(test)]
+    in_loop: Option<Box<dyn FnOnce(&mut State)>>,
     /// The scene rect painted behind everything, once boot has made one.
     background: Option<wlr::RectId>,
     /// The fd source SIGINT/SIGTERM write to. Compared in `fd_ready` so that
@@ -1673,7 +1682,10 @@ impl State {
             off_outputs: HashMap::new(),
             stand_in: None,
             outputs_changed: false,
-            got_mode: false,
+            reshaped: Vec::new(),
+            #[cfg(test)]
+            in_loop: None,
+            displays_loaded: true,
             cannot_light_for_test: Default::default(),
             background: None,
             shutdown_source: None,
@@ -4345,7 +4357,18 @@ impl State {
     /// some unrelated later mutation to flush the queue. Returns the same
     /// events, for callers (like `reload_config_from_disk`'s test) that want
     /// to inspect what was produced.
-    pub fn apply_reloaded_config(&mut self, cfg: Config) -> Vec<Event> {
+    ///
+    /// The first config that could be read brings the saved displays. They apply to
+    /// the outputs that are on, but for those that were changed before.
+    pub fn apply_reloaded_config(&mut self, mut cfg: Config) -> Vec<Event> {
+        let changed = match std::mem::replace(&mut self.displays_loaded, true) {
+            true => None,
+            false => Some(std::mem::take(&mut self.config.displays)),
+        };
+        if let Some(changed) = &changed {
+            Self::keep_changed_displays(&mut cfg.displays, changed);
+        }
+
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
         // than merely being reapplied. Resolved through the same fallback the
@@ -4397,7 +4420,76 @@ impl State {
         self.sync_scene();
 
         self.emit_pending();
+        if let Some(changed) = changed {
+            self.apply_saved_displays(&changed);
+            if !changed.is_empty() {
+                self.spawn_config_save();
+            }
+        }
         events
+    }
+
+    /// Put what was `changed` before `saved` was known over it.
+    fn keep_changed_displays(
+        saved: &mut Vec<icedtea_registry_schema::DisplayConfig>,
+        changed: &[icedtea_registry_schema::DisplayConfig],
+    ) {
+        for change in changed {
+            match saved.iter_mut().find(|saved| saved.name == change.name) {
+                // It was disabled, and nothing else was said of it.
+                Some(saved) if !change.enabled && change.width <= 0 => saved.enabled = false,
+                Some(saved) => *saved = change.clone(),
+                None => saved.push(change.clone()),
+            }
+        }
+    }
+
+    /// Have the outputs be as they were saved, but for those that were `changed`.
+    /// One that is off stays off.
+    fn apply_saved_displays(&mut self, changed: &[icedtea_registry_schema::DisplayConfig]) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let displays = self.config.displays.iter();
+        let saved: HashMap<String, bool> = displays
+            .filter(|saved| !changed.iter().any(|change| change.name == saved.name))
+            .map(|saved| (saved.name.clone(), saved.enabled))
+            .collect();
+        for off in self.off_outputs.values_mut() {
+            if saved.get(&off.name) == Some(&false) {
+                off.why = OffReason::Disabled;
+            }
+        }
+        let mut lit: Vec<(String, wlr::OutputId, u32, bool)> = self
+            .output_ids
+            .iter()
+            .filter_map(|(id, index)| {
+                let name = &self.outputs.get(index)?.name;
+                Some((name.clone(), *id, *index, *saved.get(name)?))
+            })
+            .collect();
+        if lit.is_empty() {
+            return;
+        }
+        // The first one stands in if all are disabled, as in `settle_stand_in`.
+        lit.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, id, index, is_enabled) in lit {
+            if !is_enabled && self.outputs.len() > 1 {
+                match runtime.output(id).map(|output| output.disable()) {
+                    Some(Ok(())) => self.output_went_off(id, name, OffReason::Disabled),
+                    Some(Err(err)) => {
+                        tracing::error!(%err, %name, "cannot switch off the disabled output");
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if !is_enabled {
+                self.stand_in = Some(id);
+            }
+            self.relight_output(&runtime, index, &name);
+        }
+        self.settle_outputs(&runtime);
     }
 
     /// Spawn the off-loop worker thread shared by both async reload
@@ -4427,22 +4519,29 @@ impl State {
             .config_reload_wake
             .as_ref()
             .and_then(|w| w.try_clone().ok());
+        let is_first = !self.displays_loaded;
         std::thread::spawn(move || {
             // A failed load (the registry is unreachable) sends nothing so the
             // render loop keeps its current `self.config`; only a real result is
-            // shipped and woken on. There is no file lock to retry against — the
-            // daemon serializes writers — so the old `LoadOutcome::Locked`
-            // backoff is gone.
-            match Config::load(&registry) {
-                Ok(cfg) => {
-                    let _ = tx.send(cfg);
-                    if let Some(wake) = wake {
-                        crate::backend::wake(&wake);
+            // shipped and woken on. The first one is tried until it succeeds:
+            // nobody else asks for it again, and no display is saved without it.
+            loop {
+                match Config::load(&registry) {
+                    Ok(cfg) => {
+                        let _ = tx.send(cfg);
+                        if let Some(wake) = wake {
+                            crate::backend::wake(&wake);
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "config reload failed; keeping current config");
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(%err, "config reload failed; keeping current config");
+                if !is_first {
+                    return;
                 }
+                std::thread::sleep(std::time::Duration::from_secs(5));
             }
         });
     }
@@ -4460,7 +4559,13 @@ impl State {
     /// render loop consumes the result. `config_path` `None` (the default
     /// boot) resolves to `icedtea_registry_schema::default_db_path`, exactly as
     /// `spawn_config_reload` does.
+    ///
+    /// Before the saved displays are known this does nothing: the changes are saved
+    /// once they are, see [`Self::apply_reloaded_config`].
     fn spawn_config_save(&self) {
+        if !self.displays_loaded {
+            return;
+        }
         let config = self.config.clone();
         let Some(registry) = self.registry.clone() else {
             return;
@@ -4675,9 +4780,10 @@ impl State {
         self.damage_log.retain(|(oid, _)| *oid != id);
     }
 
-    /// Light an output that the user disabled while there is no other, as on a
-    /// laptop that was undocked, and switch it off again once there is one. What is
-    /// saved for it stays as it is.
+    /// Light an output that is off while there is no other, as on a laptop that was
+    /// undocked: one that was powered off, or else one that could not be switched on
+    /// before, or else one that the user disabled. That last one goes off again once
+    /// there is another. What is saved for it stays as it is.
     ///
     /// Nothing tells when all outputs were announced. But those that are there at
     /// the start, or that come or go together, do so in one turn of the loop, and
@@ -4705,19 +4811,17 @@ impl State {
                 _ => {}
             }
         } else if self.outputs.is_empty() {
-            let mut disabled: Vec<(wlr::OutputId, String)> = self
+            let mut off: Vec<(OffReason, String, wlr::OutputId)> = self
                 .off_outputs
                 .iter()
-                .filter(|(_, off)| off.why == OffReason::Disabled)
-                .map(|(id, off)| (*id, off.name.clone()))
+                .map(|(id, off)| (off.why, off.name.clone(), *id))
                 .collect();
-            disabled.sort_by(|a, b| a.1.cmp(&b.1));
-            for (id, name) in disabled {
+            off.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            for (why, name, id) in off {
                 match self.light_and_adopt(&runtime, id, &name) {
                     Some(Ok(())) => {
-                        tracing::warn!(%name, "no other output is on; using the one that is disabled");
-                        self.stand_in = Some(id);
-                        self.fit_background();
+                        tracing::warn!(%name, ?why, "no other output is on; switching this one on");
+                        self.stand_in = (why == OffReason::Disabled).then_some(id);
                         self.settle_outputs(&runtime);
                         break;
                     }
@@ -4783,10 +4887,6 @@ impl State {
     /// Whether `heads` say anything of an output that is on, or is to be, that is
     /// not so already.
     fn is_news(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> bool {
-        // The model has learned of that already.
-        if self.got_mode {
-            return true;
-        }
         heads.iter().any(|head| {
             let Some(name) = head.name.as_deref() else {
                 return false;
@@ -4795,6 +4895,10 @@ impl State {
                 return head.enabled;
             };
             let id = self.output_ids.iter().find(|(_, i)| *i == index);
+            // The model has learned of that already.
+            if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
+                return true;
+            }
             let is_placed = id
                 .and_then(|(id, _)| runtime.output_layout_box(*id))
                 .is_none_or(|(x, y, width, height)| {
@@ -4912,11 +5016,14 @@ impl State {
                 saved.enabled = false;
                 continue;
             }
+            // What it has now is not the user's choice if theirs is yet to be read: see
+            // `keep_changed_displays`.
+            let has_mode = head.enabled || self.displays_loaded;
             let entry = icedtea_registry_schema::DisplayConfig {
                 name: name.to_string(),
                 enabled: head.enabled,
-                width: head.width,
-                height: head.height,
+                width: if has_mode { head.width } else { 0 },
+                height: if has_mode { head.height } else { 0 },
                 refresh_mhz: head.refresh_mhz,
                 x: head.x,
                 y: head.y,
@@ -7091,6 +7198,7 @@ impl wlr::OutputHandler for State {
         self.sync_wallpaper_nodes();
 
         self.fit_background();
+        self.place_lock_notice();
 
         // Existing windows (there are none at boot, but a hotplugged output
         // is the same code path) need their geometry pushed at the new size.
@@ -7323,7 +7431,17 @@ impl wlr::OutputHandler for State {
         // Connector names that this leaves as they were: off already, or the last
         // one on, which is not disabled (review finding #6). What such a head
         // says -- disabled, and no mode -- must not replace what is saved.
-        let mut unchanged: Vec<String> = Vec::new();
+        //
+        // Nor must what is only repeated of an output replace what is saved for it, if
+        // that is yet to be read.
+        let mut unchanged: Vec<String> = heads
+            .iter()
+            .filter(|head| {
+                let is_repeated = || !self.is_news(&runtime, std::slice::from_ref(head));
+                !self.displays_loaded && head.enabled && is_repeated()
+            })
+            .filter_map(|head| head.name.clone())
+            .collect();
         // Where those were that are disabled now.
         let mut places: Vec<(String, i32, i32)> = Vec::new();
 
@@ -7591,7 +7709,11 @@ impl wlr::OutputHandler for State {
         if fields.contains(wlr::CommittedFields::BUFFER) {
             self.output_has_committed(output.id());
         }
-        self.got_mode |= fields.contains(wlr::CommittedFields::MODE);
+        if fields.contains(wlr::CommittedFields::MODE)
+            || fields.contains(wlr::CommittedFields::TRANSFORM)
+        {
+            self.reshaped.push(output.id());
+        }
         if !fields.contains(wlr::CommittedFields::MODE) {
             return;
         }
@@ -7749,7 +7871,13 @@ impl wlr::LoopHandler for State {
         if self.lock_is_missing() {
             return true;
         }
-        self.got_mode = false;
+        #[cfg(test)]
+        if !self.output_ids.is_empty()
+            && let Some(then) = self.in_loop.take()
+        {
+            then(self);
+        }
+        self.reshaped.clear();
         self.settle_stand_in();
         self.settle_lock_screen();
         // Not called from C — this is the one handler that may panic safely —
@@ -9691,6 +9819,45 @@ impl wlr::SeatHandler for State {
     fn input_method_deactivated(&mut self) {
         self.hide_preedit_overlay();
     }
+}
+
+/// Run `then` on a compositor that has announced this many headless outputs, and
+/// `before` when it is about to.
+#[cfg(test)]
+pub(crate) fn with_headless_outputs(
+    outputs: u32,
+    before: impl FnOnce(&mut State),
+    then: impl FnOnce(&mut State, &wlr::Runtime) + 'static,
+) {
+    static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = ENVIRONMENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+    // SAFETY: whoever else sets these in a test does so with the lock held.
+    unsafe {
+        std::env::set_var("WLR_BACKENDS", "headless");
+        std::env::set_var("WLR_RENDERER", "pixman");
+        std::env::set_var("WLR_HEADLESS_OUTPUTS", outputs.to_string());
+        std::env::set_var("XDG_RUNTIME_DIR", runtime_dir.path());
+    }
+    let display = wlr::Display::new().expect("display");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_xdg_shell(&display, 6).expect("xdg_wm_base");
+    runtime.create_seat(&display, "seat0").expect("seat0");
+    drop(guard);
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+    state.wayland.attach(runtime.clone());
+    before(&mut state);
+    let within = runtime.clone();
+    state.in_loop = Some(Box::new(move |state| then(state, &within)));
+    backend
+        .run_all(&display, &mut state, &runtime, wlr::Until::Turns(3))
+        .expect("run_all");
+    assert!(state.in_loop.is_none(), "it was not run");
 }
 
 #[cfg(test)]
@@ -16130,6 +16297,115 @@ mod tests {
         let dp1 = &state.config.displays[0];
         assert_eq!((dp1.enabled, dp1.width, dp1.height), (true, 2560, 1440));
         assert_eq!((dp1.scale, dp1.transform), (2.0, 3));
+    }
+
+    #[test]
+    fn what_was_changed_before_the_saved_displays_were_known_is_kept() {
+        let display = |name: &str, enabled, width, scale| icedtea_registry_schema::DisplayConfig {
+            name: name.to_string(),
+            enabled,
+            width,
+            height: width,
+            refresh_mhz: 60_000,
+            x: 7,
+            y: 7,
+            scale,
+            transform: 0,
+        };
+        let mut saved = vec![
+            display("DP-1", true, 100, 2.0),
+            display("DP-2", true, 100, 2.0),
+            display("DP-3", true, 100, 2.0),
+        ];
+        State::keep_changed_displays(
+            &mut saved,
+            &[
+                display("DP-1", true, 200, 3.0),
+                display("DP-2", false, 0, 1.0),
+                display("DP-4", true, 200, 1.0),
+            ],
+        );
+        assert_eq!(
+            saved,
+            [
+                display("DP-1", true, 200, 3.0),
+                // With what it is to have once it is enabled again.
+                display("DP-2", false, 100, 2.0),
+                display("DP-3", true, 100, 2.0),
+                display("DP-4", true, 200, 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_saved_before_the_saved_displays_are_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = direct_registry(&dir.path().join("registry.redb"));
+        let saved = || {
+            // The worker thread has it done by then.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            icedtea_registry_schema::DisplayConfig::load_all(&registry)
+                .expect("load")
+                .len()
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(registry.clone());
+        state.displays_loaded = false;
+        state.upsert_displays_from_heads(&[head("DP-1", true)]);
+        state.spawn_config_save();
+        assert_eq!(saved(), 0);
+        state.reload_config_from_disk();
+        assert_eq!(saved(), 1, "and it is saved once they are");
+        assert_eq!(state.config.displays.len(), 1);
+    }
+
+    /// There is no unplugging a headless output: the compositor is told that one is
+    /// gone.
+    #[test]
+    fn any_output_is_lit_when_the_last_one_is_unplugged() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        for (why, stands_in) in [
+            (OffReason::PoweredOff, false),
+            (OffReason::Failed, false),
+            (OffReason::Disabled, true),
+        ] {
+            with_headless_outputs(
+                3,
+                |_| {},
+                move |state, runtime| {
+                    let mut ids: Vec<(String, wlr::OutputId)> = state
+                        .output_ids
+                        .iter()
+                        .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                        .collect();
+                    ids.sort_by(|a, b| a.0.cmp(&b.0));
+                    assert_eq!(ids.len(), 3);
+                    let switch_off = |state: &mut State, at: usize, why| {
+                        let (name, id) = ids[at].clone();
+                        let output = runtime.output(id).expect("it is there");
+                        output.disable().expect("off");
+                        state.output_went_off(id, name, why);
+                    };
+                    // By its name the disabled one would be first.
+                    switch_off(state, 0, OffReason::Disabled);
+                    switch_off(state, 1, why);
+                    state.should_stop();
+                    assert_eq!(state.outputs.len(), 1, "control");
+                    state.destroyed(ids[2].1);
+                    assert!(state.outputs.is_empty(), "control");
+                    state.should_stop();
+                    let lit = match stands_in {
+                        true => ids[0].1,
+                        false => ids[1].1,
+                    };
+                    assert!(state.output_ids.contains_key(&lit), "{why:?}");
+                    assert_eq!(state.outputs.len(), 1);
+                    assert!(runtime.output_layout_box(lit).is_some(), "it is on");
+                    assert_eq!(state.stand_in, stands_in.then_some(lit));
+                },
+            );
+        }
     }
 
     #[test]

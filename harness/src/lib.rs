@@ -5634,6 +5634,8 @@ pub enum OutputChange {
     Resize(i32, i32),
     Scale(f64),
     Move(i32, i32),
+    /// Upside down, which changes neither its size nor its place.
+    TurnAround,
 }
 
 /// How an output is, by [`OutputManagerClient::outputs`].
@@ -5805,6 +5807,9 @@ impl OutputManagerClient {
                 OutputChange::Slow => head.set_custom_mode(800, 600, 1000),
                 OutputChange::Scale(scale) => head.set_scale(scale),
                 OutputChange::Move(x, y) => head.set_position(x, y),
+                OutputChange::TurnAround => {
+                    head.set_transform(wayland_client::protocol::wl_output::Transform::_180);
+                }
             }
         }
         assert!(found, "no output {name}: {:?}", state.heads);

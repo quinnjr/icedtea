@@ -31,7 +31,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use icedtea_registry_schema::Power;
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, kill_process_group, waitid,
+    waitpid,
+};
 
 use crate::keeper::{Bell, Keeper, Next};
 use crate::logind::{InhibitMode, Logind, LogindEvents, PowerKeyInhibitor, SleepInhibitor};
@@ -79,6 +82,8 @@ const LOCKER_REAP_BUDGET: Duration = Duration::from_secs(2);
 /// real process. Implemented for [`Child`]; production is unchanged.
 trait LockerChild: Send {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    /// Whether it has ended, without reaping it: its pid stays its own.
+    fn has_ended(&self) -> io::Result<bool>;
     fn wait(&mut self) -> io::Result<ExitStatus>;
     fn kill(&mut self) -> io::Result<()>;
     fn id(&self) -> u32;
@@ -87,6 +92,12 @@ trait LockerChild: Send {
 impl LockerChild for Child {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         Child::try_wait(self)
+    }
+
+    fn has_ended(&self) -> io::Result<bool> {
+        let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let ended = waitid(WaitId::Pid(Pid::from_child(self)), look)?;
+        Ok(ended.is_some())
     }
 
     fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -282,8 +293,10 @@ pub struct LockFlow {
     tell: OnceLock<Arc<Tell>>,
     /// Whether the user was told that this policy locks nothing.
     told_no_locker: AtomicBool,
-    /// Held from the start of a locker until it is known as one, and while those
-    /// are looked for that are not.
+    /// Held from the start of a locker until it is known as one, from when it is no
+    /// longer known until it is reaped, and while those are looked for, and reaped,
+    /// that are not. So each has one owner that reaps it, and nobody signals a pid
+    /// that is somebody else's by then.
     children: Mutex<()>,
     /// See [`Self::adopt_lockers`].
     adopts: AtomicBool,
@@ -741,11 +754,7 @@ impl LockFlow {
                 tracing::warn!("asked to unlock from outside; only the lock screen can do that");
                 return;
             }
-            let slot = self.state().locker.take();
-            if let Some(mut slot) = slot {
-                tracing::info!("external unlock; terminating the running locker");
-                self.terminate_locker(&mut *slot.child);
-            }
+            self.end_locker(self.running(), "external unlock");
             return;
         };
         match guard.locker.as_ref().map(|slot| slot.generation) {
@@ -806,11 +815,30 @@ impl LockFlow {
             }
             return;
         }
-        let slot = self.state().locker.take();
+        self.end_locker(
+            self.running(),
+            "the compositor reports unlocked and no self-unlock is in flight",
+        );
+    }
+
+    /// The generation of the locker that is running.
+    fn running(&self) -> Option<u64> {
+        self.state().locker.as_ref().map(|slot| slot.generation)
+    }
+
+    /// End the locker of this generation, if it still runs.
+    fn end_locker(&self, generation: Option<u64>, why: &str) {
+        let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = {
+            let mut state = self.state();
+            let current = state.locker.as_ref().map(|slot| slot.generation);
+            match current == generation {
+                true => state.locker.take(),
+                false => None,
+            }
+        };
         if let Some(mut slot) = slot {
-            tracing::info!(
-                "compositor reports unlocked and no self-unlock is in flight; terminating the running locker"
-            );
+            tracing::info!(why, "terminating the running locker");
             self.terminate_locker(&mut *slot.child);
         }
     }
@@ -830,11 +858,11 @@ impl LockFlow {
             if !guard.self_unlock_gens.is_empty() {
                 return false;
             }
-            match guard.locker.as_mut() {
+            match guard.locker.as_ref() {
                 None => return false,
-                Some(slot) => match slot.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return false,
-                    Ok(None) => {}
+                Some(slot) => match slot.child.has_ended() {
+                    Ok(true) | Err(_) => return false,
+                    Ok(false) => {}
                 },
             }
         }
@@ -881,10 +909,7 @@ impl LockFlow {
             Next::Wait(Some(timeout)) if in_background => Some(timeout.min(BACKGROUND_POLL)),
             Next::Wait(timeout) => timeout,
             Next::End => {
-                let slot = self.state().locker.take();
-                if let Some(mut slot) = slot {
-                    self.terminate_locker(&mut *slot.child);
-                }
+                self.end_locker(self.running(), "the lock screen does not work");
                 self.clear_adopted(true);
                 Some(Duration::ZERO)
             }
@@ -1022,6 +1047,9 @@ impl LockFlow {
     /// `child.kill()` and a bounded `try_wait` reap ([`Self::reap_terminated`])
     /// run even when the group signal fails, so no zombie is left behind in
     /// the ordinary case and a wedged locker cannot hang this thread.
+    ///
+    /// Call this with [`Self::children`] held, since before the locker was taken out
+    /// of the state.
     fn terminate_locker(&self, child: &mut (dyn LockerChild + Send)) {
         let pid = child.id();
         match i32::try_from(pid).ok().and_then(Pid::from_raw) {
@@ -1792,6 +1820,10 @@ mod tests {
     impl LockerChild for FaultyChild {
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             Err(io::Error::other("try_wait failed"))
+        }
+
+        fn has_ended(&self) -> io::Result<bool> {
+            Err(io::Error::other("has_ended failed"))
         }
 
         fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -2734,6 +2766,77 @@ mod tests {
             "an unknown exit must not look like a clean unlock: {:?}",
             logind.calls()
         );
+    }
+
+    /// A locker that takes a while to end, and notes whether it kept its pid.
+    struct SlowChild(Child, Arc<AtomicBool>);
+
+    impl LockerChild for SlowChild {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Child::try_wait(&mut self.0)
+        }
+
+        fn has_ended(&self) -> io::Result<bool> {
+            LockerChild::has_ended(&self.0)
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            Child::wait(&mut self.0)
+        }
+
+        fn kill(&mut self) -> io::Result<()> {
+            Child::kill(&mut self.0)?;
+            std::thread::sleep(Duration::from_millis(300));
+            self.1.store(pid_alive(self.id()), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn id(&self) -> u32 {
+            Child::id(&self.0)
+        }
+    }
+
+    /// The keeper reaps what nobody else waits for. Were it to reap a locker that is
+    /// being ended, the signals for that would go to whoever has its pid by then.
+    #[test]
+    fn a_locker_that_is_being_ended_is_not_reaped_by_the_keeper() {
+        let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
+        type End = fn(&LockFlow);
+        let ends: [End; 2] = [LockFlow::on_unlock, LockFlow::on_compositor_unlock];
+        for end in ends {
+            let flow = test_flow(logind.clone());
+            flow.adopts.store(true, Ordering::Relaxed);
+            let kept = Arc::new(AtomicBool::new(false));
+            flow.state().locker = Some(LockerSlot {
+                generation: 1,
+                child: Box::new(SlowChild(sleeping_child(), Arc::clone(&kept))),
+            });
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        flow.clear_adopted(false);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                end(&flow);
+                done.store(true, Ordering::SeqCst);
+            });
+            assert!(!flow.locker_running());
+            assert!(kept.load(Ordering::SeqCst), "its pid was free");
+        }
+    }
+
+    #[test]
+    fn to_look_whether_a_locker_has_ended_leaves_it_its_pid() {
+        let mut child = sleeping_child();
+        assert!(!LockerChild::has_ended(&child).expect("look"));
+        child.kill().expect("kill");
+        let ended = || LockerChild::has_ended(&child).expect("look");
+        assert!(wait_until(ended, Duration::from_secs(5)));
+        assert!(pid_alive(child.id()));
+        child.wait().expect("reap");
+        assert!(!pid_alive(child.id()), "control");
     }
 
     #[test]

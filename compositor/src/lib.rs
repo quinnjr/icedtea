@@ -289,6 +289,7 @@ pub fn run() -> wlr::Result<()> {
 
     let (dbus_tx, dbus_events_rx) = crossbeam_channel::unbounded::<SeqEvent>();
     let mut state = State::new(config.unwrap_or_default(), dbus_tx);
+    state.displays_loaded = has_config;
     state.registry = registry;
     state.socket = Some(socket.clone());
     state.wayland.attach(runtime.clone());

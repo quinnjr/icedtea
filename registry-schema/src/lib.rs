@@ -221,7 +221,8 @@ impl Config {
             .map_err(|e| e.to_string())
     }
 
-    /// Persist only the displays section (the compositor's scoped write).
+    /// Persist only these displays, and leave any other that is saved (the
+    /// compositor's scoped write).
     pub fn save_displays(&self, reg: &Registry) -> Result<(), String> {
         DisplayConfig::save_all(reg, &self.displays)
             .map(|_| ())

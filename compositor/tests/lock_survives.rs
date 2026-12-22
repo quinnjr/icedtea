@@ -904,6 +904,118 @@ fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
     assert_eq!(enabled(&socket), ["HEADLESS-2"], "after the next login");
 }
 
+/// The registry may come after the compositor. Until then the outputs are as they
+/// come, and what the user changes about them must neither replace what is saved nor
+/// be undone.
+#[test]
+fn displays_that_are_read_late_are_applied_and_not_overwritten() {
+    use icedtea_registry_schema::displays::DisplayConfig;
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let display = |name: &str, enabled, scale, x| DisplayConfig {
+        name: name.to_string(),
+        enabled,
+        width: 1000,
+        height: 700,
+        refresh_mhz: 0,
+        x,
+        y: 0,
+        scale,
+        transform: 0,
+    };
+    let undocked = display("DP-9", true, 2.0, 0);
+    let store = icedtea_registry::store::Store::open(
+        &session.unit_dir.path().join("registry.redb"),
+        icedtea_registry_schema::schema(),
+    )
+    .expect("registry");
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+    let registry = icedtea_registry::Registry::direct(std::sync::Arc::clone(&store));
+    let saved = [
+        display("HEADLESS-1", true, 2.0, 0),
+        display("HEADLESS-2", false, 2.0, 3000),
+        display("HEADLESS-3", true, 1.25, 5000),
+        display("HEADLESS-4", true, 1.5, 7000),
+        display("HEADLESS-6", true, 1.5, 9000),
+        display("HEADLESS-7", true, 1.5, 11000),
+        undocked.clone(),
+    ];
+    DisplayConfig::save_all(&registry, &saved).expect("save");
+
+    let (_compositor, socket) = session.start_with(|compositor| {
+        compositor
+            .env_remove("ICEDTEA_REGISTRY_DB")
+            .env("WLR_HEADLESS_OUTPUTS", "7");
+    });
+    let find = |name: &str| {
+        let outputs = OutputManagerClient::outputs(&socket).into_iter();
+        let mut found = outputs.filter(|output| output.name == name);
+        found.next().expect("it is known")
+    };
+    assert_eq!(enabled(&socket).len(), 7, "control");
+    OutputManagerClient::apply(&socket, "HEADLESS-7", OutputChange::TurnAround);
+    OutputManagerClient::apply(&socket, "HEADLESS-6", OutputChange::Disable);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Scale(3.0));
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-4");
+    power.set(false);
+    std::thread::sleep(Duration::from_secs(1));
+    let read = || DisplayConfig::load_all(&registry).expect("the settings");
+    assert_eq!(read().len(), saved.len());
+
+    // SAFETY: nothing else in this test reads or writes the environment now.
+    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &session.address) };
+    let serve = |store| {
+        let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
+        icedtea_registry::service::spawn(store, changes_rx, changes_tx).expect("serve it")
+    };
+    // One that goes away again before all was read: it has the locker's settings only.
+    let partial = icedtea_registry::Schema::new(icedtea_registry_schema::power::specs());
+    let partial = icedtea_registry::Store::in_memory(partial.expect("schema")).expect("store");
+    let first = serve(std::sync::Arc::new(std::sync::Mutex::new(partial)));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(enabled(&socket).len(), 5, "control");
+    first.close().expect("close");
+    let _registry = serve(store);
+    wait_for("the displays to be applied", || {
+        (enabled(&socket) == ["HEADLESS-1", "HEADLESS-3", "HEADLESS-5", "HEADLESS-7"]).then_some(())
+    });
+    assert_eq!(find("HEADLESS-1").scale, 3.0, "the user changed that");
+    assert_eq!(find("HEADLESS-7").scale, 1.0, "and that");
+    let third = find("HEADLESS-3");
+    assert_eq!((third.scale, third.position), (1.25, (5000, 0)));
+    power.set(true);
+    let fourth = find("HEADLESS-4");
+    assert_eq!((fourth.scale, fourth.position), (1.5, (7000, 0)));
+
+    // And what was changed is saved, without what is not connected going.
+    let now = wait_for("the change to be saved", || {
+        let now = read();
+        now.iter()
+            .any(|d| d.name == "HEADLESS-1" && d.scale == 3.0)
+            .then_some(now)
+    });
+    assert_eq!(now.len(), saved.len(), "{now:?}");
+    let turned = now.iter().find(|d| d.name == "HEADLESS-7");
+    assert_eq!(turned.expect("it is saved").transform, 2);
+    for display in &saved[1..] {
+        if display.name == "HEADLESS-7" {
+            continue;
+        }
+        let expected = DisplayConfig {
+            enabled: display.enabled && display.name != "HEADLESS-6",
+            ..display.clone()
+        };
+        assert!(now.contains(&expected), "{expected:?} is not in {now:?}");
+    }
+    OutputManagerClient::apply(&socket, "HEADLESS-5", OutputChange::Scale(1.75));
+    let now = wait_for("the next change to be saved", || {
+        let now = read();
+        now.iter().any(|d| d.name == "HEADLESS-5").then_some(now)
+    });
+    assert!(now.contains(&undocked), "{now:?}");
+}
+
 /// `wlr` does as the client says, which would leave nothing to undo it on.
 #[test]
 fn the_last_output_is_not_disabled() {

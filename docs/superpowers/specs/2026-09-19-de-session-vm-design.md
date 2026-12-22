@@ -196,7 +196,8 @@ that but the person in front of it. So what the user can do does not depend on i
   have left a process in the background that is yet to lock, and has the same 60 s
   for it. Lockers that put themselves in
   the background stay its children, so that it can end them too. One that it did
-  not start it cannot end: there the ways out are that program and logging out.
+  not start it cannot end: there the ways out are that program and logging out,
+  which the notice says.
 - *One daemon per session.* A daemon locks nothing, adopts nothing and holds no
   inhibitor before it knows who has the bus name. If the owner runs the very same
   executable, it is another session daemon and does all this, so this one exits
@@ -268,8 +269,19 @@ one on or off is told to the clients that arrange outputs.
 - Disabling one that is powered off is saved like any other. A client that changes
   one output has to repeat the state of all of them, so an output that is only
   repeated as off, along with a change to another, stays powered off.
-- One disabled output stands in while there is no other, and goes off again when
-  there is. That is not saved. The last output that is on cannot be disabled.
+- When no output is on, as after the last one that was is unplugged, one that is off
+  is switched on: one that was powered off, or else one that could not be switched on
+  before, or else one that is disabled. The last kind only stands in: it goes off again
+  once there is another, and that is not saved. The last output that is on cannot be
+  disabled or powered off. The compositor does not know of a laptop's lid, so it may
+  light the panel of a closed one.
+- What is saved is read once at the start, or once the registry is there. Until then
+  nothing is saved. What the user or a tool changes about an output in the meantime
+  stays as it is and is saved afterwards; all others then become what was saved for
+  them, but for one that is off, which only gets it once it is switched on. To save
+  never removes a display that is not connected.
+- The settings app does not apply over settings that it could not read, and the shell,
+  which reads its own only once, tries for 5 s.
 
 *For `wlr` to take over.* 0.20.39 has no way to start out locked, hence the
 private client. Each of these goes once `wlr` does it:
