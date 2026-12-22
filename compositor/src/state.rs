@@ -3814,13 +3814,12 @@ impl State {
     /// Put the title bars back into the windows' stacking order, after more
     /// than one was synced.
     fn restack(&mut self) {
-        // Review finding #1: a managed X11 window's SSD nodes are `Band::Toplevel`
-        // siblings that `sync_ssd` rebuilds at the *top* of the band on every
-        // sync (unlike an xdg toplevel, whose decoration rides its own per-window
-        // scene tree). Re-syncing every window therefore leaves whichever window
-        // was synced last with its title bar above the others — including above
-        // the focused window, whose own sync ran earlier in MRU order. Restack
-        // the band to the model's stacking order once all nodes exist: raise each
+        // Review finding #1: a managed X11 window's SSD nodes are siblings of
+        // its content in `Band::Toplevel` (unlike an xdg toplevel, whose
+        // decoration rides its own per-window scene tree). `sync_ssd` keeps
+        // them, and puts a new one right above that content, but a window that
+        // is shown, raised or decorated on its own may leave the band in an
+        // order that is not the model's. Restack it once all nodes exist: raise each
         // visible window bottom-to-top (reverse MRU), which lifts its content and
         // decoration nodes together, so the focused window (MRU top) ends up on
         // top with its decoration intact and no window's title bar floats over a
@@ -13069,8 +13068,8 @@ mod tests {
 
     /// A palette reload reads the icon theme again; any other reload keeps
     /// what is drawn.
-    // Mutation check: drop the `refresh` or the `icon_generation` bump from
-    // `apply_config` and the title keeps the old icon.
+    // Mutation check: drop the `refresh` from `apply_config` and the title
+    // keeps the old icon.
     #[test]
     fn a_palette_reload_redraws_the_icons() {
         let dir = tempfile::tempdir().expect("tempdir");
