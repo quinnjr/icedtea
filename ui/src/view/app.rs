@@ -29,6 +29,8 @@ use crate::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use crate::window::selection::Clipboard;
 use crate::window::{InputEvent, SurfaceError, SurfaceTarget};
 
+mod tooltip;
+
 /// The borrows one dispatch pass needs, minus the per-node ones.
 pub struct Dispatch<'a, Msg> {
     /// Computed styles, for a controller that hit-tests inside itself.
@@ -675,6 +677,8 @@ struct Runtime<Msg> {
     /// where that payload is built and kept: without it the command opened a
     /// surface and dropped the view (contract §10 P5-D34).
     popups: Vec<PopupSurface<Msg>>,
+    /// The hover tooltip.
+    tip: tooltip::Tip<Msg>,
     /// The next offscreen [`PopupKey`] to mint. A windowed run takes its keys
     /// from `Window::open_popup` instead.
     next_popup_key: u64,
@@ -1209,6 +1213,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
             autofocus_id: self.autofocus_id.clone(),
@@ -1254,6 +1259,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 ScriptStep::Capture => capture = true,
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
+                    rt.tip.on_input(&ev);
                     if let InputEvent::PopupDone(key) = &ev {
                         close_popup(&mut rt, *key);
                         if let Some(msg) = popup_msg(&self, PopupEvent::Dismissed(*key)) {
@@ -1325,6 +1331,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         positioner,
                         view,
                     } => {
+                        rt.tip.hide();
                         let key = PopupKey(rt.next_popup_key);
                         rt.next_popup_key += 1;
                         let root = Node::with_classes("popup", &["background"]);
@@ -1392,6 +1399,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &dyn_clock,
                 &mut surface,
             )?;
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &dyn_clock,
+            };
+            tooltip::update_offscreen(&mut rt, &mut surface, size, theme)?;
 
             if capture {
                 frames.frames.push(read_rgba(&surface, size));
@@ -1615,6 +1629,35 @@ fn open_popup<Msg: Clone + 'static>(
             .allocation(node)
             .map_or(positioner.anchor_rect, |a| a.border_box),
     };
+    // The compositor places the real surface from the positioner's gravity;
+    // offscreen there is no compositor, so this is the one placement a menu
+    // positioner always means -- under the anchor's bottom-left corner.
+    let origin = (anchor_rect.x, anchor_rect.y + anchor_rect.height);
+    let size = positioner.size;
+    let env = &rt.env;
+    let surface = popup_surface(
+        key, root, origin, size, view, env, sheet, fonts, icons, clock,
+    );
+    rt.popups.push(surface);
+}
+
+/// The retained tree of one popup surface, `view` built into it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the build's five borrows, and what `open_popup` was given"
+)]
+fn popup_surface<Msg: Clone + 'static>(
+    key: PopupKey,
+    root: Node,
+    origin: (f32, f32),
+    size: (u32, u32),
+    view: &Rc<dyn Fn() -> View<Msg>>,
+    env: &ResolveEnv,
+    sheet: &CompiledSheet,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clock: &Rc<dyn Clock>,
+) -> PopupSurface<Msg> {
     let mut surface = PopupSurface {
         key,
         root,
@@ -1623,12 +1666,8 @@ fn open_popup<Msg: Clone + 'static>(
         anims: Animations::new(),
         containers: HashMap::new(),
         layout: LayoutTree::new(),
-        // The compositor places the real surface from the positioner's
-        // gravity; offscreen there is no compositor, so this is the one
-        // placement a menu positioner always means -- under the anchor's
-        // bottom-left corner.
-        origin: (anchor_rect.x, anchor_rect.y + anchor_rect.height),
-        size: positioner.size,
+        origin,
+        size,
         view: Rc::clone(view),
     };
     let described = view();
@@ -1637,7 +1676,7 @@ fn open_popup<Msg: Clone + 'static>(
         fonts,
         icons,
         clock,
-        env: &rt.env,
+        env,
     };
     reconcile(
         &surface.root,
@@ -1652,7 +1691,7 @@ fn open_popup<Msg: Clone + 'static>(
         },
     );
     containers_of(&surface.instances, &mut surface.containers);
-    rt.popups.push(surface);
+    surface
 }
 
 /// The longest input that arrived together puts off a paint.
@@ -2935,6 +2974,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
             autofocus_id: self.autofocus_id.clone(),
@@ -2987,7 +3027,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
             let mut wait = frame_deadline(
-                window.next_deadline(),
+                [window.next_deadline(), rt.tip.deadline(now)]
+                    .into_iter()
+                    .flatten()
+                    .min(),
                 rt.anims.next_deadline(now),
                 &rt.timers,
                 std::iter::once(&rt.instances)
@@ -3025,6 +3068,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 // HiDPI: the output scale is what icons rasterise at.
                 if let InputEvent::ScaleChanged(factor) = event {
                     icons.set_scale(u32::try_from(*factor).unwrap_or(1));
+                }
+                if let Some(key) = rt.tip.on_input(event) {
+                    window.close_popup(key);
+                }
+                if let InputEvent::PopupDone(key) = event
+                    && rt.tip.is(*key)
+                {
+                    rt.tip.hide();
+                    window.close_popup(*key);
+                    continue;
                 }
                 if let InputEvent::PopupDone(key) = event {
                     // The compositor has already destroyed the surface; drop
@@ -3110,36 +3163,42 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         anchor,
                         positioner,
                         view,
-                    } => match window.open_popup(anchor.clone(), positioner) {
-                        Ok(key) => {
-                            // The payload builds into the popup surface's own
-                            // root, which `Window` created and owns.
-                            if let Some(root) = window.popup_root(key) {
-                                open_popup(
-                                    &mut rt,
-                                    key,
-                                    root,
-                                    &anchor,
-                                    &positioner,
-                                    &view,
-                                    &sheet,
-                                    &mut fonts,
-                                    &mut icons,
-                                    &clock,
-                                );
-                                window.popup_mark_dirty(key);
+                    } => {
+                        // It would be the new popup's parent.
+                        if let Some(key) = rt.tip.hide() {
+                            window.close_popup(key);
+                        }
+                        match window.open_popup(anchor.clone(), positioner) {
+                            Ok(key) => {
+                                // The payload builds into the popup surface's own
+                                // root, which `Window` created and owns.
+                                if let Some(root) = window.popup_root(key) {
+                                    open_popup(
+                                        &mut rt,
+                                        key,
+                                        root,
+                                        &anchor,
+                                        &positioner,
+                                        &view,
+                                        &sheet,
+                                        &mut fonts,
+                                        &mut icons,
+                                        &clock,
+                                    );
+                                    window.popup_mark_dirty(key);
+                                }
+                                if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
-                            if let Some(msg) = popup_msg(&self, PopupEvent::Opened(key)) {
-                                rt.queue.push_back(msg);
+                            Err(error) => {
+                                tracing::warn!(?error, "opening a popup failed");
+                                if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
+                                    rt.queue.push_back(msg);
+                                }
                             }
                         }
-                        Err(error) => {
-                            tracing::warn!(?error, "opening a popup failed");
-                            if let Some(msg) = popup_msg(&self, PopupEvent::OpenFailed) {
-                                rt.queue.push_back(msg);
-                            }
-                        }
-                    },
+                    }
                     Cmd::ClosePopup(key) => {
                         close_popup(&mut rt, key);
                         window.close_popup(key);
@@ -3311,6 +3370,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     );
                 })?;
             }
+
+            let theme = tooltip::Theme {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+            };
+            tooltip::update(&mut rt, &mut window, theme)?;
 
             last_paint = clock.now();
 
@@ -3684,6 +3751,7 @@ mod tests {
             env: ResolveEnv::default(),
             quit: false,
             popups: Vec::new(),
+            tip: tooltip::Tip::default(),
             next_popup_key: 0,
             autofocus_first: false,
             autofocus_id: None,

@@ -2136,14 +2136,39 @@ impl Window {
     pub fn open_popup(
         &mut self,
         parent: PopupAnchorPoint,
-        mut positioner: Positioner,
+        positioner: Positioner,
     ) -> Result<PopupKey, SurfaceError> {
-        if let PopupAnchorPoint::Node(node) = &parent {
+        self.open_popup_surface(&parent, positioner, None)
+    }
+
+    /// Open a popup for `root` that only shows something: it takes no grab,
+    /// and no pointer input, which goes to what is beneath it.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_popup`](Self::open_popup).
+    pub(crate) fn open_tooltip(
+        &mut self,
+        positioner: Positioner,
+        root: Node,
+    ) -> Result<PopupKey, SurfaceError> {
+        let anchor = PopupAnchorPoint::Rect(positioner.anchor_rect);
+        self.open_popup_surface(&anchor, positioner, Some(root))
+    }
+
+    /// `tooltip` is the root of one, `None` for a menu.
+    fn open_popup_surface(
+        &mut self,
+        parent: &PopupAnchorPoint,
+        mut positioner: Positioner,
+        tooltip: Option<Node>,
+    ) -> Result<PopupKey, SurfaceError> {
+        if let PopupAnchorPoint::Node(node) = parent {
             let alloc = self.layout.allocation(node).ok_or(SurfaceError::Protocol(
                 "the popup's anchor node is not laid out",
             ))?;
             positioner.anchor_rect = alloc.border_box;
-        } else if let PopupAnchorPoint::Rect(rect) = &parent {
+        } else if let PopupAnchorPoint::Rect(rect) = parent {
             positioner.anchor_rect = *rect;
         }
         positioner.validate()?;
@@ -2203,7 +2228,13 @@ impl Window {
                 Surface::Popup(p) => p.cursor.clone(),
             },
         };
-        if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
+        if tooltip.is_some() {
+            if let Some(compositor) = &self.state.compositor {
+                let nothing = compositor.create_region(&self.qh, ());
+                wl_surface.set_input_region(Some(&nothing));
+                nothing.destroy();
+            }
+        } else if let (Some(seat), Some(serial)) = (&self.state.seat, self.state.seat_serial) {
             // A menu takes the seat: a click outside dismisses the whole chain
             // and keyboard focus returns to the parent, which is the
             // compositor's job once the grab exists.
@@ -2223,7 +2254,7 @@ impl Window {
         self.popups.push(PopupWindow {
             key,
             surface: Surface::Popup(popup),
-            root: Node::with_classes("popup", &["background"]),
+            root: tooltip.unwrap_or_else(|| Node::with_classes("popup", &["background"])),
             layout: crate::layout::LayoutTree::new(),
             styles: StyleMap::new(),
             anim: AnimationState::new(),
