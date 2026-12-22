@@ -501,7 +501,8 @@ fn a_focused_spin_button_steps_once_for_each_notch() {
     };
     let enter = || ScriptStep::Event(InputEvent::pointer_enter(20.0, 60.0, 1));
     let parts = |count: usize| (0..count).map(|_| wheel(60.0 / count as f32)).collect();
-    let cases: Vec<(&str, Vec<ScriptStep<Msg>>, &[usize])> = vec![
+    type Case = (&'static str, Vec<ScriptStep<Msg>>, &'static [usize]);
+    let cases: Vec<Case> = vec![
         ("a notch", vec![wheel(60.0)], &[49]),
         ("up", vec![wheel(-60.0)], &[51]),
         ("three at once", vec![wheel(180.0)], &[47]),

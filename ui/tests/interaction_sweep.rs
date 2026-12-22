@@ -19,7 +19,7 @@ use icedtea_ui::widgets::Orientation;
 use icedtea_ui::widgets::types::{ItemFactory, StackPageInfo};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::layer::BTN_LEFT;
-use icedtea_ui::window::pointer::{Scroll, ScrollSource};
+use icedtea_ui::window::pointer::{Scroll, ScrollSource, WHEEL_STEP};
 use icedtea_ui::window::{InputEvent, SurfaceTarget};
 use xkbcommon::xkb::{self, keysyms};
 
@@ -814,14 +814,14 @@ fn spot(of: Rect, across: f32, up: f32) -> (f64, f64) {
     (f64::from(x.floor()), f64::from(y.floor()))
 }
 
-/// The four things the pointer does at `at`. A scroll by nothing is part of the last: the
-/// end of a gesture on a touchpad is one.
+/// The four things the pointer does at `at`, the last of them a notch of the wheel. A
+/// scroll by nothing is part of that: the end of a gesture on a touchpad is one.
 fn pointer((x, y): (f64, f64)) -> Vec<Do> {
     let there = Do::Move(x, y);
     let mut all = vec![there, Do::RightClick, Do::Next];
     all.extend([Do::Left(true), Do::Move(x + FAR, y + FAR), Do::Left(false)]);
     all.extend([Do::Next, there, Do::Left(true), Do::Left(false)]);
-    all.extend([Do::Next, Do::Wheel(0.0), Do::Wheel(30.0)]);
+    all.extend([Do::Next, Do::Wheel(0.0), Do::Wheel(WHEEL_STEP)]);
     all
 }
 
