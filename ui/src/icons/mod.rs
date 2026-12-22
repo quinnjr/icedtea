@@ -29,6 +29,11 @@ pub mod theme;
 
 use std::rc::Rc;
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
+use skia_rs_safe::svg::{SvgNode, SvgNodeKind};
+
+use crate::decode::{Bounds, codec_may_decode};
 use crate::text::markup_attributes;
 
 // This line grows as items land; see the re-export table in Task 1's
@@ -170,6 +175,37 @@ fn settle_view_box(dom: &mut skia_rs_safe::svg::SvgDom, text: &str) {
     }
 }
 
+/// Empty every `<image>` whose data [`codec_may_decode`] has something
+/// against: the renderer hands it to the codec as it is, whatever size it
+/// declares. The rest of the document is drawn without it.
+fn drop_oversized_images(root: &mut SvgNode) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let SvgNodeKind::Image(image) = &mut node.kind {
+            let fine =
+                image_data(&image.href).is_some_and(|bytes| codec_may_decode(&bytes, Bounds::ICON));
+            if !fine {
+                image.href.clear();
+            }
+        }
+        stack.extend(&mut node.children);
+    }
+}
+
+/// What the renderer makes of an `<image>`'s `href`: the data in a `data:`
+/// URI, and nothing for any other.
+fn image_data(href: &str) -> Option<Vec<u8>> {
+    let (kind, data) = href.strip_prefix("data:")?.split_once(',')?;
+    if !kind.contains(";base64") {
+        return Some(data.into());
+    }
+    let digits: Vec<u8> = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    BASE64_STANDARD.decode(digits).ok()
+}
+
 /// `parse_svg`, with the failure logged once per path.
 ///
 /// A document that exceeds [`symbolic::MAX_SVG_DEPTH`]/[`symbolic::MAX_SVG_NODES`]
@@ -194,6 +230,7 @@ pub(crate) fn svg_parse_logged(
                 return None;
             }
             settle_view_box(&mut dom, text);
+            drop_oversized_images(&mut dom.root);
             Some(dom)
         }
         Err(_) => {
@@ -498,6 +535,38 @@ mod mod_tests {
             )
             .is_some()
         );
+    }
+
+    // The renderer decodes an embedded image whatever size it declares.
+    // Mutation check: drop `drop_oversized_images`, or have it drop them all.
+    #[test]
+    fn an_svgs_embedded_images_are_kept_unless_they_declare_too_much() {
+        use base64::Engine as _;
+        use skia_rs_safe::svg::SvgNodeKind;
+
+        let png = |side: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+            png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            let data = base64::prelude::BASE64_STANDARD.encode(png);
+            // With a line break in it, as editors write them.
+            format!("data:image/png;base64,\n{}\n{}", &data[..8], &data[8..])
+        };
+        // A WBMP, a format that has no bounds here: 2 Gi pixels wide.
+        let wbmp = "data:image/vnd.wap.wbmp;base64,AACH////fwEAAAAA".to_owned();
+        let hrefs = [png(256), png(60_000), wbmp, "file:///x.png".into()];
+        let images: String = hrefs
+            .iter()
+            .map(|href| format!("<g><image width='8' height='8' href='{href}'/></g>"))
+            .collect();
+        let text = format!("<svg xmlns='http://www.w3.org/2000/svg'>{images}</svg>");
+        let path = std::path::Path::new("/t/embedded.svg");
+        let dom = super::svg_parse_logged(path, &text).expect("parses");
+        let kept = dom.root.children.iter().map(|g| match &g.children[0].kind {
+            SvgNodeKind::Image(image) => !image.href.is_empty(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), [true, false, false, false]);
     }
 
     // The PNGs must really decode, and `broken.png` must really not: two

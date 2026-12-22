@@ -22,6 +22,9 @@ skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "svg",
 ] }
 bitflags = "2"
+# The images embedded in an SVG icon, looked at before the renderer decodes
+# them (`icons/mod.rs`).
+base64 = "0.23.1"
 # WebP pictures (`decode.rs`): pure Rust, for files from other
 # processes, where the codec's alternative is a bundled C libwebp.
 image-webp = "0.2.5"
