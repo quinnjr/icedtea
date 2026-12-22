@@ -175,6 +175,8 @@ pub struct BarIcons {
     pins: HashSet<String>,
     apps: HashSet<String>,
     logo: bool,
+    /// Whether anything was asked yet.
+    started: bool,
     /// Whether an answer is still to come. One question is out at a time,
     /// however often a window changes its app id.
     asked: bool,
@@ -202,7 +204,8 @@ impl BarIcons {
 
     /// Keep exactly the icons of the apps of `windows` (by window id) and of
     /// the pinned `pins`. A new window or pin is also when to look for apps
-    /// and icons installed or updated since.
+    /// and icons installed or updated since. The first call always asks: an
+    /// empty bar has the Start logo to know about.
     pub fn sync<'a>(
         &mut self,
         windows: impl Iterator<Item = (u32, &'a str)> + Clone,
@@ -228,7 +231,8 @@ impl BarIcons {
                 self.resolved.insert(app.clone(), icon);
             }
         }
-        if appeared || self.resolved.len() < self.apps.len() {
+        if !self.started || appeared || self.resolved.len() < self.apps.len() {
+            self.started = true;
             self.ask(appeared);
         }
     }
@@ -413,6 +417,26 @@ mod tests {
         assert!(bar.resolved.contains_key("named"), "known already");
         bar.take(&answer());
         assert_eq!(bar.resolved["absent"], AppIcon::Named("themed".into()));
+    }
+
+    /// A bar without windows or pins finds out too that there is no logo.
+    // Mutation check: drop `started` from `sync` and no answer comes.
+    #[test]
+    fn an_empty_bar_asks_for_the_logo_once() {
+        let (client, answer) = test_client(|| {
+            AppIcons::new(
+                vec![],
+                icedtea_ui::icons::IconTheme::with_name_and_roots("none", vec![]),
+            )
+        });
+        let mut bar = BarIcons::new(client);
+        assert!(bar.has_logo(), "taken to be there until then");
+        bar.sync(std::iter::empty(), std::iter::empty());
+        assert!(bar.asked);
+        bar.take(&answer());
+        assert!(!bar.has_logo());
+        bar.sync(std::iter::empty(), std::iter::empty());
+        assert!(!bar.asked, "once");
     }
 
     /// However often a window changes its app id, one question is out.
