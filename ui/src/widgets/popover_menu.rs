@@ -58,15 +58,15 @@
 
 use std::rc::Rc;
 
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
-use crate::layout::LayoutTree;
+use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::local_rect;
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
+use crate::widgets::{focus_on_press, local_rect, set_container};
 use crate::window::popup::PopupKey;
 
 /// A `GtkPopoverMenu` over `items` (each a [`popover_menu_item`]).
@@ -168,6 +168,16 @@ pub struct PopoverMenuC {
     hint: DisplayHint,
 }
 
+/// `label` as it is shown: the `_` before a mnemonic is not, and `__` is one.
+fn without_mnemonic(label: &str) -> String {
+    let mut shown = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        shown.extend(if c == '_' { chars.next() } else { Some(c) });
+    }
+    shown
+}
+
 impl PopoverMenuC {
     /// The item a mnemonic character selects: the first item whose label
     /// carries `_<ch>`, ASCII-case-insensitively.
@@ -237,10 +247,18 @@ impl PopoverMenuC {
             classes.push(extra);
         }
         let section_box = Node::with_classes("box", &classes);
+        let direction = if self.hint == DisplayHint::Normal {
+            BoxDirection::Column
+        } else {
+            BoxDirection::Row
+        };
+        set_container(&section_box, Container::Box { direction });
         self.popover.contents.append_child(&section_box);
-        for _ in &self.labels {
+        for text in &self.labels {
             let item = Node::with_classes("button", &["model"]);
-            item.append_child(&Node::new("label"));
+            let label = Node::new("label");
+            crate::widgets::set_text(&label, &without_mnemonic(text));
+            item.append_child(&label);
             section_box.append_child(&item);
             self.items.push(item);
         }
@@ -249,6 +267,13 @@ impl PopoverMenuC {
     }
 
     /// The item a point (in this controller's own root-node space) lands in.
+    fn go_to(&mut self, item: Option<usize>) {
+        self.cursor = item;
+        for (at, node) in self.items.iter().enumerate() {
+            node.set_state(PseudoStates::FOCUS, item == Some(at));
+        }
+    }
+
     fn item_at(&self, tree: &LayoutTree, root: &Node, point: (f32, f32)) -> Option<usize> {
         self.items.iter().position(|item| {
             local_rect(tree, root, item).is_some_and(|r| {
@@ -311,7 +336,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
         match ev {
+            Event::FocusIn { .. } => {
+                self.go_to(self.cursor.or((!self.items.is_empty()).then_some(0)));
+                Vec::new()
+            }
+            Event::FocusOut => {
+                self.go_to(None);
+                Vec::new()
+            }
             Event::PopupDone => {
                 self.popover.open = false;
                 self.popover.popup = None;
@@ -330,15 +364,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                 let count = self.items.len();
                 match u32::from(key.keysym) {
                     keysyms::KEY_Down => {
-                        self.cursor = Some(
+                        self.go_to(Some(
                             self.cursor
                                 .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        );
+                        ));
                         cx.handled = true;
+                        cx.focus.note_moved_within();
                     }
                     keysyms::KEY_Up => {
-                        self.cursor = Some(self.cursor.map_or(0, |c| c.saturating_sub(1)));
+                        self.go_to(Some(self.cursor.map_or(0, |c| c.saturating_sub(1))));
                         cx.handled = true;
+                        cx.focus.note_moved_within();
                     }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
                         if let Some(cursor) = self.cursor {
@@ -372,6 +408,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The arrow and the contents are this controller's own, ahead of any view
+    /// child; without this the reconciler takes the items away.
+    fn child_index(&self, view_index: usize) -> usize {
+        view_index + 1 + usize::from(self.popover.arrow.parent().is_some())
+    }
+
+    fn reserved_total(&self, view_count: usize) -> usize {
+        view_count + 1 + usize::from(self.popover.arrow.parent().is_some())
     }
 }
 

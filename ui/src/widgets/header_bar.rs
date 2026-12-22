@@ -52,6 +52,8 @@ pub(crate) const DEFAULT_LAYOUT: &str = "icon:minimize,maximize,close";
 
 /// `GtkHeaderBar`.
 pub struct HeaderBarC {
+    /// The `label` that shows the title.
+    caption: Node,
     /// `box.start`.
     pub start: Node,
     /// `box.end`.
@@ -255,6 +257,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
         let mut me = Self {
             start,
             end,
+            caption: title.clone(),
             title: RefCell::new(title),
             controls: [None, None],
             layout,
@@ -273,7 +276,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match name {
             // See the "Chrome subnodes" note in `build`.
-            PropName::Title | PropName::Subtitle => {}
+            // Shown until a widget takes its place.
+            PropName::Title => crate::widgets::set_text(&self.caption, prop_str(value)),
+            PropName::Subtitle => {}
             PropName::Decoration => {
                 self.layout = Rc::from(prop_str(value));
                 if self.controls[0].is_some() || self.controls[1].is_some() {

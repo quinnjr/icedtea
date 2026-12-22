@@ -24,10 +24,13 @@ use std::rc::Rc;
 
 use crate::css::node::Node;
 use crate::css::value::Rgba;
-use crate::layout::Rect;
+use crate::layout::{ChildLayout, Rect};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{ColorDialogSpec, PointerState, local_rect, shift_event};
+use crate::widgets::{
+    ColorDialogSpec, PointerState, focus_on_press, local_rect, mirror_focus, shift_event,
+};
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// One palette cell, in px. Adwaita's `colorswatch` minimum.
 const SWATCH_PX: f32 = 24.0;
@@ -38,10 +41,8 @@ const SWATCH_COLUMNS: usize = 9;
 
 /// A `ColorDialogButton`'s minimum size, in px (P0-D10).
 ///
-/// Wider than Adwaita's own `button.color` minimum of 48x32: `ColorDialogButtonC`
-/// fills `node`'s box with the colour and the `button` subnode's real Adwaita
-/// gradient chrome paints over the centre of that fill afterwards, so the extra
-/// 16px is the margin that stays visible. `build`'s `set_size_request` and
+/// Wider than Adwaita's own `button.color` minimum of 48x32, for the padding and
+/// the border of the button around the colour. `build`'s `set_size_request` and
 /// `measure` both read this one pair, so what layout honours and what a caller
 /// measuring a detached instance is told can never drift apart.
 const SWATCH_BUTTON_MIN: (f32, f32) = (64.0, 32.0);
@@ -119,7 +120,7 @@ pub struct ColorDialogButtonC {
     pub dialog_open: bool,
     /// The `button.color` subnode.
     pub button: Node,
-    /// The `content` subnode painted with `rgba`.
+    /// The `content` subnode, filled with `rgba`.
     pub swatch: Node,
     /// A detached, never-attached sink: `ColorDialogButton` takes no
     /// application children, so `child_slot` routes the reconciler's
@@ -148,26 +149,23 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogButtonC {
         // this side-table request — `Controller::measure` stays for the
         // trait's contract and for `BuildCx`-only callers.
         //
-        // The width is wider than Adwaita's own `button.color` (48px):
-        // `button` centres inside `node` at its *own* CSS width (real
-        // `adwaita-light.css` gives `button.color` a 26px content+padding+
-        // border footprint), and `paint` below fills `node`'s box, painted
-        // *before* `button`'s own background — a real, opaque `button`
-        // element rule (`adwaita-light.css`'s unconditioned `button {
-        // background-image: linear-gradient(...) }`) — paints over the
-        // centre of that fill afterwards (`paint`'s doc: "before
-        // children"). Real GTK avoids this because its `colorswatch` is a
-        // distinct widget that paints its own snapshot on top of the
-        // button's background, i.e. *after* it, in the child's own right;
-        // reaching that here would mean giving `content` a controller of
-        // its own, well past this task's two-controller scope. Padding the
-        // width out to a margin `button` cannot cover keeps the swatch
-        // legible without one — recorded as a contract amendment (P0-D10),
-        // not hidden in a constant, and read by `measure` too so the two
-        // cannot disagree.
+        // The button fills that box and the swatch fills the button, so that
+        // the colour is drawn on the button, as GTK does, not behind it.
         crate::widgets::set_size_request(node, SWATCH_BUTTON_MIN.0, SWATCH_BUTTON_MIN.1);
+        for part in [&button, &swatch] {
+            crate::widgets::set_child_layout(
+                part,
+                ChildLayout {
+                    hexpand: true,
+                    vexpand: true,
+                    ..ChildLayout::default()
+                },
+            );
+        }
+        let rgba = ColorDialogC::unpack(props.float(PropName::Value, 0.0));
+        crate::widgets::set_fill(&swatch, rgba);
         ColorDialogButtonC {
-            rgba: ColorDialogC::unpack(props.float(PropName::Value, 0.0)),
+            rgba,
             dialog_open: false,
             button,
             swatch,
@@ -179,6 +177,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogButtonC {
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         if let (PropName::Value, Prop::Float(packed)) = (name, value) {
             self.rgba = ColorDialogC::unpack(*packed);
+            crate::widgets::set_fill(&self.swatch, self.rgba);
         }
     }
 
@@ -186,16 +185,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogButtonC {
         let Some(rect) = local_rect(cx.tree, cx.node, &self.button) else {
             return Vec::new();
         };
+        focus_on_press(ev, cx);
+        mirror_focus(ev, cx, &self.button);
         let shifted = shift_event(ev, rect);
-        if self.pointer.observe(
+        let clicked = self.pointer.observe(
             &self.button,
             &shifted,
             Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
-        ) {
-            self.dialog_open = !self.dialog_open;
-            cx.handled = true;
+        );
+        if !clicked && !matches!(ev, Event::Activate) {
+            return Vec::new();
         }
-        Vec::new()
+        self.dialog_open = !self.dialog_open;
+        cx.handled = true;
+        // Nothing in the toolkit shows the dialog; the application does.
+        cx.handlers
+            .fire_unit(EventKind::Click)
+            .into_iter()
+            .collect()
     }
 
     /// The same floor `build` puts on the node: `SWATCH_BUTTON_MIN`.
@@ -215,21 +222,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogButtonC {
         _cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
         Some(SWATCH_BUTTON_MIN)
-    }
-
-    fn paint(
-        &mut self,
-        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
-        alloc: &crate::layout::Allocation,
-        _style: &crate::css::computed::ComputedStyle,
-        _cx: &mut crate::view::controller::PaintCx<'_>,
-    ) -> bool {
-        let rect = alloc.content_box;
-        if rect.is_empty() {
-            return false;
-        }
-        canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(self.rgba));
-        true
     }
 }
 
@@ -251,9 +243,24 @@ pub struct ColorDialogC {
     swatch_pointers: Vec<PointerState>,
     /// A detached, never-attached sink: see `ColorDialogButtonC::sink`.
     pub sink: Node,
+    /// The swatch the keyboard is at.
+    cursor: usize,
 }
 
 impl ColorDialogC {
+    /// The swatch `dir` of the one the keyboard is at, or that one at the edge.
+    fn beside(&self, dir: FocusDirection) -> usize {
+        let at = self.cursor;
+        let next = match dir {
+            FocusDirection::Left => at.checked_sub(1),
+            FocusDirection::Right => Some(at + 1),
+            FocusDirection::Up => at.checked_sub(SWATCH_COLUMNS),
+            FocusDirection::Down => Some(at + SWATCH_COLUMNS),
+            FocusDirection::TabForward | FocusDirection::TabBackward => None,
+        };
+        next.filter(|next| *next < self.palette.len()).unwrap_or(at)
+    }
+
     /// GTK's own default palette, one row per hue plus a greyscale row.
     #[must_use]
     pub fn default_palette() -> Vec<Rgba> {
@@ -405,6 +412,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
             swatches,
             swatch_pointers,
             sink: Node::new("sink"),
+            cursor: 0,
         };
         // See `ColorDialogButtonC::build`: `chooser`/`swatches` are real
         // taffy children of `node` (needed for `on_event`'s swatch
@@ -434,7 +442,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
             return Vec::new();
         };
         let cells = self.grid(content);
-        let mut picked = None;
+        focus_on_press(ev, cx);
+        let mut picked = matches!(ev, Event::Activate).then_some(self.cursor);
+        if let Event::Key(key) = ev
+            && let Some(Binding::Move(dir)) = window_binding(key)
+        {
+            self.cursor = self.beside(dir);
+            cx.handled = true;
+            cx.focus.note_moved_within();
+            return Vec::new();
+        }
         for (index, (_, rect)) in cells.iter().enumerate().take(self.swatches.len()) {
             if !Self::cell_is_painted(content, *rect) {
                 continue;
@@ -453,7 +470,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
                 picked = Some(index);
             }
         }
-        if let Some(rgba) = picked.and_then(|index| self.palette.get(index).copied()) {
+        if let Some((at, rgba)) =
+            picked.and_then(|index| Some((index, self.palette.get(index).copied()?)))
+        {
+            self.cursor = at;
             self.rgba = rgba;
             self.custom = Some(rgba);
             // `custom` just grew the grid by one row (`intrinsic`'s
@@ -468,6 +488,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
                 .map_or_else(Vec::new, |m| vec![m]);
         }
         Vec::new()
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        let (_, cell) = *self.grid(alloc.content_box).get(self.cursor)?;
+        // In the gap around it: on the colours it could look like any of them.
+        Some(Rect::new(
+            cell.x - 2.0,
+            cell.y - 2.0,
+            cell.width + 4.0,
+            cell.height + 4.0,
+        ))
     }
 
     /// Never actually taffy's leaf-measure closure for the reason `build`'s
@@ -702,6 +733,7 @@ mod tests {
             swatches: Vec::new(),
             swatch_pointers: Vec::new(),
             sink: Node::new("sink"),
+            cursor: 0,
         };
         let cells = controller.grid(content);
         assert!(

@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! button.toggle
+//! ├── [image]
+//! ╰── [label]
 //! ```
 //!
 //! Grouping is recorded, not enforced. `GtkToggleButton` in a group behaves
@@ -18,7 +20,8 @@ use std::rc::Rc;
 use crate::css::node::{Node, PseudoStates};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, Universal};
+use crate::widgets::button::Face;
+use crate::widgets::{PointerState, Universal, focus_on_press};
 
 /// A `GtkToggleButton` labelled `label`.
 #[must_use]
@@ -54,8 +57,8 @@ pub struct ToggleButtonC {
     pub active: bool,
     /// The group name, when grouped.
     pub group: Option<Rc<str>>,
-    /// The `label` subnode.
-    pub label: Option<Node>,
+    /// The icon and the caption.
+    pub face: Face,
     pointer: PointerState,
     universal: Universal,
 }
@@ -73,15 +76,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
     }
 
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
-        let label = props.str(PropName::Label).map(|_| {
-            let label = Node::new("label");
-            node.append_child(&label);
-            label
-        });
         let this = ToggleButtonC {
             active: props.bool(PropName::Active, false),
             group: props.str(PropName::Group).map(Rc::from),
-            label,
+            face: Face::build(node, props),
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::ToggleButton),
         };
@@ -90,12 +88,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
+        if self.face.set_prop(node, name, value) {
+            return;
+        }
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
-            (PropName::Label, _) => {
-                let wanted = matches!(value, Prop::Str(_));
-                crate::widgets::keep_node(&mut self.label, wanted, node, 0, || Node::new("label"));
-            }
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
             (PropName::Group, _) => self.group = None,
             _ => {
@@ -106,7 +103,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         self.apply(node);
     }
 
+    fn child_index(&self, view_index: usize) -> usize {
+        view_index + self.face.count()
+    }
+
+    fn reserved_total(&self, view_count: usize) -> usize {
+        view_count + self.face.count()
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        focus_on_press(ev, cx);
         let bounds = cx
             .tree
             .allocation(cx.node)

@@ -73,9 +73,9 @@ use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::local_rect;
 use crate::widgets::popover_menu::PopoverMenuC;
 use crate::widgets::set_container;
+use crate::widgets::{focus_on_press, local_rect};
 use crate::window::layer::BTN_LEFT;
 use crate::window::popup::PopupAnchorPoint;
 
@@ -272,6 +272,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use xkbcommon::xkb::keysyms;
 
+        focus_on_press(ev, cx);
         match ev {
             Event::PopupDone => {
                 self.close(cx);
@@ -297,6 +298,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
             Event::Key(key) if key.pressed => {
                 let count = self.items.len();
                 match u32::from(key.keysym) {
+                    keysyms::KEY_Down
+                    | keysyms::KEY_Return
+                    | keysyms::KEY_KP_Enter
+                    | keysyms::KEY_space
+                        if self.open.is_none() && count > 0 =>
+                    {
+                        cx.handled = true;
+                        self.open(0, cx.tree, cx.node, cx);
+                    }
                     keysyms::KEY_Right
                         if let Some(open) = self.open
                             && count > 0 =>
@@ -330,6 +340,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        Some(alloc.border_box)
     }
 }
 

@@ -16,13 +16,8 @@
 //! its embedded `PopoverC` — `label.title` (the bold heading), an optional
 //! detail `label` and the button `box` are this controller's own chrome,
 //! built once in [`Controller::build`] the way `PopoverMenuC::rebuild_items`
-//! builds its `button.model` row. Their text is never painted, the same
-//! trade `PopoverMenuC`'s own `button.model > label` subnodes already make
-//! (that controller stores the raw labels and never wires a `paint`
-//! override either) — GTK's own `.title`/detail labels *would* paint text
-//! were this a real `GtkLabel` subtree, but a bare `Node` carries none of
-//! `LabelC`'s shaping state, and a real per-label controller is out of this
-//! task's scope.
+//! builds its `button.model` row. Their text, and that of the buttons, is bound
+//! to them ([`crate::widgets::set_text`]).
 //!
 //! `default_button`/`cancel_button` come straight from the application
 //! model (`PropName::DefaultButton`/`CancelButton`, plain integers), so an
@@ -34,12 +29,15 @@
 
 use std::rc::Rc;
 
-use crate::css::node::Node;
-use crate::layout::Rect;
+use crate::css::node::{Node, PseudoStates};
+use crate::layout::{BoxDirection, Container, Rect};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::window::WindowC;
-use crate::widgets::{PointerState, local_rect, prop_i64, shift_event};
+use crate::widgets::{
+    PointerState, focus_on_press, local_rect, prop_i64, prop_str, set_container, shift_event,
+};
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// A `GtkAlertDialog`/`GtkMessageDialog` showing `message` as its bold
 /// heading.
@@ -108,6 +106,8 @@ pub struct AlertDialogC {
     detail: Option<Node>,
     /// The `box` of `buttons`.
     button_box: Node,
+    /// The button the arrow keys went to.
+    cursor: Option<usize>,
     /// The default and the cancel button asked for, there or not.
     wanted: (i64, i64),
 }
@@ -121,10 +121,11 @@ impl AlertDialogC {
 
     /// Have as many buttons as `labels`.
     fn place_buttons(&mut self, labels: Option<&Prop>) {
-        let count = match labels {
-            Some(Prop::Classes(list)) => list.len(),
-            _ => 0,
+        let labels: &[Rc<str>] = match labels {
+            Some(Prop::Classes(list)) => list,
+            _ => &[],
         };
+        let count = labels.len();
         for extra in self.buttons.drain(count.min(self.buttons.len())..) {
             extra.detach();
         }
@@ -133,9 +134,20 @@ impl AlertDialogC {
             self.button_box.append_child(&button);
             self.buttons.push(button);
         }
+        for (button, label) in self.buttons.iter().zip(labels) {
+            crate::widgets::set_text(button, label);
+        }
+        self.cursor = None;
         self.button_pointers
             .resize_with(count, PointerState::default);
         self.pick_buttons();
+    }
+
+    /// The button the keyboard is at: the default one until an arrow key goes
+    /// to another.
+    fn current(&self) -> Option<usize> {
+        let first = (!self.buttons.is_empty()).then_some(0);
+        self.cursor.or(self.default_button).or(first)
     }
 
     fn pick_buttons(&mut self) {
@@ -170,6 +182,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
         node.append_child(&title);
         let button_box = Node::new("box");
         node.append_child(&button_box);
+        set_container(
+            &button_box,
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
         let mut this = AlertDialogC {
             window,
             title,
@@ -181,6 +199,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
             ),
             default_button: None,
             cancel_button: None,
+            cursor: None,
             button_pointers: Vec::new(),
             buttons: Vec::new(),
         };
@@ -200,15 +219,47 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
                 self.pick_buttons();
             }
             // The title's node is there with or without a message.
-            PropName::Message => {}
-            PropName::Detail => self.show_detail(matches!(value, Prop::Str(_)), node),
+            PropName::Message => crate::widgets::set_text(&self.title, prop_str(value)),
+            PropName::Detail => {
+                self.show_detail(matches!(value, Prop::Str(_)), node);
+                if let Some(detail) = &self.detail {
+                    crate::widgets::set_text(detail, prop_str(value));
+                }
+            }
             PropName::Buttons => self.place_buttons(Some(value)),
+            // A window's own default is not to take the focus.
+            PropName::Focusable => {}
             _ => <WindowC as Controller<Msg>>::set_prop(&mut self.window, node, name, value, cx),
         }
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut msgs = <WindowC as Controller<Msg>>::on_event(&mut self.window, ev, cx);
+        focus_on_press(ev, cx);
+        if matches!(ev, Event::Activate)
+            && let Some(at) = self.current()
+        {
+            cx.handled = true;
+            msgs.extend(cx.handlers.fire_index(EventKind::Response, at));
+        }
+        if let Event::Key(key) = ev
+            && let Some(at) = self.current()
+            && let Some(Binding::Move(dir @ (FocusDirection::Left | FocusDirection::Right))) =
+                window_binding(key)
+        {
+            cx.handled = true;
+            cx.focus.note_moved_within();
+            self.cursor = Some(match dir {
+                FocusDirection::Left => at.saturating_sub(1),
+                _ => (at + 1).min(self.buttons.len() - 1),
+            });
+        }
+        let at = self
+            .current()
+            .filter(|_| cx.node.states().contains(PseudoStates::FOCUS));
+        for (index, button) in self.buttons.iter().enumerate() {
+            button.set_state(PseudoStates::FOCUS, at == Some(index));
+        }
         for (index, button) in self.buttons.iter().enumerate() {
             let Some(rect) = local_rect(cx.tree, cx.node, button) else {
                 continue;
@@ -238,7 +289,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
                     || s == keysyms::KEY_KP_Enter
                     || s == keysyms::KEY_ISO_Enter
             ) {
-                Some(self.default_button)
+                Some(self.cursor.or(self.default_button))
             } else {
                 None
             };
@@ -252,6 +303,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
             }
         }
         msgs
+    }
+
+    /// The labels and the button row come first; without this the reconciler
+    /// takes them away, and the dialog is an empty box.
+    fn child_index(&self, view_index: usize) -> usize {
+        view_index + 2 + usize::from(self.detail.is_some())
+    }
+
+    fn reserved_total(&self, view_count: usize) -> usize {
+        view_count + 2 + usize::from(self.detail.is_some())
     }
 }
 

@@ -437,6 +437,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         self.repeat.as_ref().map(RepeatTimer::deadline)
     }
 
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        // A horizontal one has its ring from the theme; of a vertical one that
+        // is on the text, which has no box here.
+        (self.orientation == Orientation::Vertical).then_some(alloc.border_box)
+    }
+
     fn measure(
         &mut self,
         _available: (Option<f32>, Option<f32>),

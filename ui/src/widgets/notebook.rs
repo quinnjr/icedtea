@@ -51,10 +51,13 @@
 use std::cell::{Cell, RefCell};
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::{BoxDirection, Container};
+use crate::layout::{BoxDirection, Container, LayoutTree};
+use crate::view::controller::Phase;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::Position;
-use crate::widgets::{Universal, WidgetEnum as _, prop_bool, prop_i64, prop_u16};
+use crate::widgets::{
+    Universal, WidgetEnum as _, focus_on_press, local_rect, prop_bool, prop_i64, prop_u16,
+};
 
 /// A tab strip is laid out in nominal, fixed-width columns rather than off
 /// real layout allocations.
@@ -75,6 +78,7 @@ fn set_visible(node: &Node, visible: bool) {
     } else {
         node.add_class("hidden");
     }
+    crate::widgets::set_displayed(node, visible);
 }
 
 /// `GtkNotebook`.
@@ -156,7 +160,18 @@ impl NotebookC {
 
     /// The tab index a strip-local x falls in. See [`TAB_WIDTH`]'s doc
     /// comment for why this is a fixed partition, not a hit-test.
-    fn tab_at(&self, x: f32) -> Option<usize> {
+    fn tab_at(&self, cx: &LayoutTree, root: &Node, at: (f32, f32)) -> Option<usize> {
+        let tabs = self.tabs.borrow();
+        let boxes: Vec<_> = tabs.iter().map(|tab| local_rect(cx, root, tab)).collect();
+        if boxes.iter().any(Option::is_some) {
+            return boxes.iter().position(|rect| {
+                rect.is_some_and(|r| {
+                    at.0 >= r.x && at.0 < r.right() && at.1 >= r.y && at.1 < r.bottom()
+                })
+            });
+        }
+        drop(tabs);
+        let x = at.0;
         let count = self.tabs.borrow().len();
         if count == 0 {
             return None;
@@ -433,7 +448,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                if let Some(index) = self.tab_at(local.0) {
+                if let Some(index) = self.tab_at(cx.tree, cx.node, *local) {
                     if self.goto(index)
                         && let Some(msg) = cx.handlers.fire_index(EventKind::PageChanged, index)
                     {
@@ -443,6 +458,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                         self.drag = Some((index, local.0));
                         self.tabs.borrow()[index].add_class("dragging");
                     }
+                    focus_on_press(ev, cx);
                     cx.handled = true;
                 }
             }
@@ -461,7 +477,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((from, _)) = self.drag.take() {
                     self.tabs.borrow()[from].remove_class("dragging");
-                    if let Some(to) = self.tab_at(local.0)
+                    if let Some(to) = self.tab_at(cx.tree, cx.node, *local)
                         && to != from
                         && let Some(msg) = cx.handlers.fire_indices(EventKind::Reordered, from, to)
                     {
@@ -475,7 +491,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 let sym = u32::from(key.keysym);
                 let ctrl = key.mods.contains(Mods::CTRL);
                 let alt = key.mods.contains(Mods::ALT);
-                let target = if ctrl && sym == keysyms::KEY_Next {
+                // Without Ctrl only while the tabs have the focus.
+                let on_tabs = cx.phase == Phase::Target && !ctrl && !alt;
+                let target = if on_tabs && sym == keysyms::KEY_Right {
+                    Some(self.page.get().saturating_add(1))
+                } else if on_tabs && sym == keysyms::KEY_Left {
+                    Some(self.page.get().saturating_sub(1))
+                } else if ctrl && sym == keysyms::KEY_Next {
                     Some(self.page.get().saturating_add(1))
                 } else if ctrl && sym == keysyms::KEY_Prior {
                     Some(self.page.get().saturating_sub(1))
@@ -486,15 +508,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 };
                 // Alt+9 on a three-page notebook selects nothing at all --
                 // GTK clamps to the *last* page only for Ctrl+PageDown.
-                if let Some(target) = target
-                    && target < self.tabs.borrow().len()
-                    && self.goto(target)
-                    && let Some(msg) = cx
-                        .handlers
-                        .fire_index(EventKind::PageChanged, self.page.get())
-                {
-                    out.push(msg);
+                if let Some(target) = target.filter(|at| *at < self.tabs.borrow().len()) {
                     cx.handled = true;
+                    if on_tabs {
+                        cx.focus.note_moved_within();
+                    }
+                    if self.goto(target) {
+                        out.extend(
+                            cx.handlers
+                                .fire_index(EventKind::PageChanged, self.page.get()),
+                        );
+                    }
                 }
             }
             _ => {}

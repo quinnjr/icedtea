@@ -217,7 +217,10 @@ fn a_scale_builds_a_trough_with_a_highlight_and_one_mark_node_per_mark() {
     );
     let rendered = node_tree_of(Kind::Scale, &props);
     assert_eq!(rendered.matches("mark\n").count(), 2, "{rendered}");
-    assert!(rendered.starts_with("scale.marks-before"), "{rendered}");
+    assert!(
+        rendered.starts_with("scale.focusable.marks-before"),
+        "{rendered}"
+    );
     check(Kind::Scale, "scale", &props);
 }
 
@@ -343,7 +346,7 @@ fn a_check_button_names_its_indicator_check_and_switches_builtin_when_grouped() 
     check(Kind::CheckButton, "check_button", &props);
     let rendered = node_tree_of(Kind::CheckButton, &props);
     assert!(
-        rendered.starts_with("checkbutton.text-button"),
+        rendered.starts_with("checkbutton.focusable.text-button"),
         "{rendered}"
     );
     assert!(rendered.contains("check"), "{rendered}");
@@ -351,7 +354,7 @@ fn a_check_button_names_its_indicator_check_and_switches_builtin_when_grouped() 
     props.set(PropName::Group, Prop::Str("mode".into()));
     let grouped = node_tree_of(Kind::CheckButton, &props);
     assert!(
-        grouped.contains("checkbutton.text-button.grouped"),
+        grouped.contains("checkbutton.focusable.text-button.grouped"),
         "{grouped}"
     );
     // GTK keeps the node named `check` and swaps the *builtin* to a radio.

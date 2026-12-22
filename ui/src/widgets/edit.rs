@@ -796,6 +796,18 @@ impl TextEditState {
     }
 }
 
+/// What the selection is filled with, below the text: the theme's selection
+/// colour, thin enough to read the text's own colour on. (In the text's colour
+/// the selected text could not be seen.)
+#[must_use]
+pub fn selection_paint(
+    style: &ComputedStyle,
+    cx: &crate::paint::PaintCx<'_>,
+) -> skia_rs_safe::paint::Paint {
+    let color = crate::paint::outline::selection_color(style, cx);
+    crate::paint::fill_paint(crate::css::value::Rgba { a: 0.4, ..color })
+}
+
 /// Paint one preedit run at `caret` (line-local), scrolled by `scroll`.
 ///
 /// The shared tail of [`TextEditState::paint_preedit`] for controllers that

@@ -48,7 +48,8 @@ use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
-use crate::widgets::{Universal, local_rect, prop_i64};
+use crate::widgets::{Universal, focus_on_press, local_rect, mirror_focus, prop_i64};
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// Is page `index` (of `total`) flagged in `mask`? See the module doc for
 /// the bit orientation. Shared with [`crate::widgets::stack_sidebar`], whose
@@ -116,13 +117,24 @@ impl StackSwitcherC {
             // controller has no `Measure` and no `paint` (contract §11's
             // standing note, and `ExpanderC`'s own `label`).
             button.add_class("text-button");
-            button.set_state(PseudoStates::CHECKED, i == self.selected);
-            button.append_child(&Node::new("label"));
+            let label = Node::new("label");
+            crate::widgets::set_text(&label, &self.titles[i]);
+            button.append_child(&label);
             self.node.append_child(&button);
             self.buttons.push(button);
         }
         if total > 0 {
             self.selected = self.selected.min(total - 1);
+        }
+        self.mark();
+    }
+
+    /// Show which page is the current one, and the focus on its button.
+    fn mark(&self) {
+        let focused = self.node.states().contains(PseudoStates::FOCUS);
+        for (i, button) in self.buttons.iter().enumerate() {
+            button.set_state(PseudoStates::CHECKED, i == self.selected);
+            button.set_state(PseudoStates::FOCUS, focused && i == self.selected);
         }
     }
 }
@@ -199,27 +211,46 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        let Event::PointerDown { button, local, .. } = ev else {
-            return Vec::new();
-        };
-        if *button != crate::window::layer::BTN_LEFT {
-            return Vec::new();
+        focus_on_press(ev, cx);
+        if let Some(button) = self.buttons.get(self.selected) {
+            mirror_focus(ev, cx, button);
         }
-        let Some(index) = self.buttons.iter().position(|b| {
-            local_rect(cx.tree, &self.node, b).is_some_and(|r| {
-                local.0 >= r.x && local.0 < r.right() && local.1 >= r.y && local.1 < r.bottom()
-            })
-        }) else {
+        let index = match ev {
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
+                self.buttons.iter().position(|b| {
+                    local_rect(cx.tree, &self.node, b).is_some_and(|r| {
+                        local.0 >= r.x
+                            && local.0 < r.right()
+                            && local.1 >= r.y
+                            && local.1 < r.bottom()
+                    })
+                })
+            }
+            // The page itself is switched, not only the focus moved: there is
+            // no other way to see what a button of it leads to.
+            Event::Key(key) if !self.buttons.is_empty() => match window_binding(key) {
+                Some(Binding::Move(FocusDirection::Left)) => Some(self.selected.saturating_sub(1)),
+                Some(Binding::Move(FocusDirection::Right)) => {
+                    Some((self.selected + 1).min(self.buttons.len() - 1))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(index) = index else {
             return Vec::new();
         };
         cx.handled = true;
+        if matches!(ev, Event::Key(_)) {
+            cx.focus.note_moved_within();
+        }
         if index == self.selected {
             return Vec::new();
         }
         self.selected = index;
-        for (i, button) in self.buttons.iter().enumerate() {
-            button.set_state(PseudoStates::CHECKED, i == index);
-        }
+        self.mark();
         cx.handlers
             .fire_index(EventKind::Selected, index)
             .into_iter()

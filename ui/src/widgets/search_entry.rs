@@ -251,7 +251,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.edit.layout.draw(
             canvas,

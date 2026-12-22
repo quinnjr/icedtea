@@ -64,7 +64,7 @@ use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::list_view::ListViewC;
 use crate::widgets::types::{ItemFactory, SortOrder, Sorter};
-use crate::widgets::{Universal, local_rect, props_of};
+use crate::widgets::{Universal, focus_on_press, local_rect, props_of};
 
 /// One column's identity, geometry and behaviour.
 pub struct ColumnState {
@@ -302,19 +302,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
                 let column = self.sort.map_or(0, |(c, _)| c);
                 self.sort = Some((column, order));
             }
-            PropName::Model | PropName::ItemFactory => {
-                // The embedded list owns `Model`; its own `ItemFactory`
-                // stays `label_only` (module doc), so only `Model` forwards.
-                if name == PropName::Model {
-                    <ListViewC as Controller<Msg>>::set_prop(
-                        &mut self.list,
-                        &self.list_node,
-                        PropName::Model,
-                        value,
-                        cx,
-                    );
-                }
+            // The embedded list has the rows. Its `ItemFactory` stays
+            // `label_only` (module doc).
+            PropName::Model | PropName::SelectionMode => {
+                <ListViewC as Controller<Msg>>::set_prop(
+                    &mut self.list,
+                    &self.list_node,
+                    name,
+                    value,
+                    cx,
+                );
             }
+            PropName::ItemFactory => {}
             other => {
                 self.universal.apply(node, Kind::ColumnView, other, value);
             }
@@ -327,6 +326,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         const EDGE: f32 = 4.0;
+        focus_on_press(ev, cx);
         let mut out = Vec::new();
         match ev {
             Event::PointerDown { button, local, .. }
@@ -382,6 +382,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
 
     fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         <ListViewC as Controller<Msg>>::tick(&mut self.list, now, cx)
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        <ListViewC as Controller<Msg>>::focus_ring(&self.list, alloc)
     }
 
     fn next_deadline(&self, now: Duration) -> Option<Duration> {

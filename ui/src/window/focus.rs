@@ -216,6 +216,15 @@ impl FocusRing {
         self.apply_visible();
     }
 
+    /// The keyboard went from one part to another of the widget that has the
+    /// focus: a day of a calendar, a page of a switcher. To GTK those are
+    /// widgets, and the focus moved, so the ring is as visible as if it had.
+    pub fn note_moved_within(&mut self) {
+        self.key_focus = Some(None);
+        self.focus_visible = true;
+        self.apply_visible();
+    }
+
     pub fn set_default(&mut self, node: Option<&Node>) {
         self.default = node.cloned();
     }

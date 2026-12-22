@@ -314,6 +314,17 @@ pub trait Controller<Msg>: std::any::Any {
         view_index
     }
 
+    /// Where to draw the focus ring, in the space of `alloc`, for a widget
+    /// whose ring no rule of the theme reaches: Adwaita has it on a part that
+    /// this widget paints itself and that has no box, or has none at all.
+    ///
+    /// Asked only while the widget has the focus and shows it. The default is
+    /// `None`: the theme's rules draw it.
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        let _ = alloc;
+        None
+    }
+
     /// The total number of node children expected once `view_count` view
     /// children have been reconciled at this level, chrome subnodes
     /// included. Reconcile's trim step -- the one that detaches whatever a
@@ -538,8 +549,9 @@ impl DndState {
 pub struct GenericC {
     kind: Kind,
     text: Option<String>,
-    /// The `Label` and the `Text` prop: `text` is the label, or else the text.
-    says: [Option<String>; 2],
+    /// The props of [`SAID`]: `text` is the first there is, a column's title
+    /// before them.
+    says: [Option<String>; 3],
     style: Option<crate::text::TextStyle>,
     shaped: Option<Rc<crate::text::ShapedText>>,
     pressed: bool,
@@ -564,6 +576,9 @@ impl std::fmt::Debug for GenericC {
             .finish_non_exhaustive()
     }
 }
+
+/// The properties a [`GenericC`] takes its text from.
+const SAID: [PropName; 3] = [PropName::Label, PropName::Text, PropName::Title];
 
 impl GenericC {
     /// The label or text this controller renders, if any.
@@ -590,10 +605,20 @@ impl GenericC {
         self.hovered
     }
 
+    /// Whether this is in a list that selects and activates it. The list has to
+    /// hear of the press as well, so it is not over when the row has seen it.
+    fn is_list_item(&self) -> bool {
+        matches!(self.kind, Kind::ListBoxRow | Kind::FlowBoxChild)
+    }
+
     /// Take the text from the props, and reshape it.
     fn say(&mut self, node: &Node, cx: &mut BuildCx<'_>) {
-        let [label, text] = &self.says;
-        self.text = label.as_ref().or(text.as_ref()).cloned();
+        let [label, text, title] = &self.says;
+        // What a column is called is what its header shows.
+        let title = title
+            .as_ref()
+            .filter(|_| self.kind == Kind::ColumnViewColumn);
+        self.text = title.or(label.as_ref()).or(text.as_ref()).cloned();
         self.reshape(node, cx);
     }
 
@@ -712,7 +737,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
         let mut me = GenericC {
             kind: Kind::Box,
             text: None,
-            says: [PropName::Label, PropName::Text].map(|name| props.str(name).map(str::to_owned)),
+            says: SAID.map(|name| props.str(name).map(str::to_owned)),
             style: None,
             shaped: None,
             pressed: false,
@@ -734,8 +759,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             self.sync_classes(node);
             return;
         }
-        if matches!(name, PropName::Label | PropName::Text) {
-            self.says[usize::from(name == PropName::Text)] = match value {
+        if let Some(at) = SAID.iter().position(|said| *said == name) {
+            self.says[at] = match value {
                 Prop::Str(s) => Some((**s).to_owned()),
                 _ => None,
             };
@@ -790,7 +815,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 self.hovered = true;
                 cx.node.set_state(PseudoStates::ACTIVE, true);
                 cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-                cx.handled = true;
+                cx.handled = !self.is_list_item();
                 Vec::new()
             }
             Event::PointerCancel => {
@@ -804,7 +829,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 if !was_pressed || !self.hovered {
                     return Vec::new();
                 }
-                cx.handled = true;
+                cx.handled = !self.is_list_item();
                 let mut out = Vec::new();
                 out.extend(cx.handlers.fire_unit(EventKind::Click));
                 out.extend(cx.handlers.fire_unit(EventKind::Activate));

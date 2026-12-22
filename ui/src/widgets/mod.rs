@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Align, Rect};
-use crate::view::controller::{Controller, Event};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
-use crate::window::focus::FOCUSABLE_CLASS;
+use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
 
 #[doc(inline)]
 pub use crate::view::ListItem;
@@ -879,10 +879,10 @@ pub use headless::{BuiltWidget, Headless, build_widget};
 pub use state::flush_layout;
 pub(crate) use state::{
     apply_universal, child_layout_of, child_layout_or_centred, container_of, forget_subtree,
-    mark_grid_children, mark_overlay_children, measure_row, paint_row, props_of, record_props,
-    row_index_of, row_text_height, set_aligned, set_child_layout, set_container, set_displayed,
-    set_gap, set_homogeneous, set_icon, set_row_classes, set_row_index, set_size_request, set_text,
-    set_transition_progress, set_viewport, size_request_of, text_of,
+    mark_grid_children, mark_overlay_children, measure_row, paint_row, pooled_extent, props_of,
+    record_props, row_index_of, set_aligned, set_child_layout, set_container, set_displayed,
+    set_fill, set_gap, set_homogeneous, set_icon, set_row_classes, set_row_index, set_size_request,
+    set_text, set_transition_progress, set_viewport, size_request_of, text_of,
 };
 
 /// The `:hover`/`:active` bookkeeping every pointer-reactive widget shares.
@@ -951,6 +951,89 @@ impl PointerState {
         }
         false
     }
+}
+
+/// Give a widget the focus when it is pressed, as GTK does for one that can
+/// take it; [`View::focusable`](crate::view::View::focusable) says otherwise.
+///
+/// Not on the way back up: what was pressed in it may have taken the focus.
+pub(crate) fn focus_on_press<Msg>(ev: &Event, cx: &mut EventCx<'_, Msg>) {
+    let pressed = matches!(
+        ev,
+        Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT
+    );
+    if pressed && cx.phase != Phase::Bubble && can_focus(cx.node) {
+        cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+    }
+}
+
+/// Whether `node` takes the focus.
+pub(crate) fn can_focus(node: &Node) -> bool {
+    node.classes()
+        .iter()
+        .any(|class| class.as_str() == FOCUSABLE_CLASS)
+}
+
+/// Show the focus of a widget on `part`, one of its own subnodes.
+///
+/// The focus is always on the widget itself, the only node events can be sent
+/// to. But the theme has the ring of a `menubutton` or a `dropdown` on the
+/// button in it.
+pub(crate) fn mirror_focus<Msg>(ev: &Event, cx: &EventCx<'_, Msg>, part: &Node) {
+    if cx.phase == Phase::Target {
+        match ev {
+            Event::FocusIn { .. } => part.set_state(PseudoStates::FOCUS, true),
+            Event::FocusOut => part.set_state(PseudoStates::FOCUS, false),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `point`, in the space of `root`, is on something in `child` that
+/// has a use for a press itself: a button, an entry, unless it is insensitive. GTK's lists leave such a
+/// press alone.
+pub(crate) fn pressed_inside(
+    tree: &crate::layout::LayoutTree,
+    root: &Node,
+    child: &Node,
+    point: (f32, f32),
+) -> bool {
+    child.children().iter().any(|part| {
+        let here = local_rect(tree, root, part).is_some_and(|r| {
+            point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()
+        });
+        let usable = can_focus(part) && !part.states().contains(PseudoStates::DISABLED);
+        here && usable || pressed_inside(tree, root, part, point)
+    })
+}
+
+/// Which of `children` the focus is in, and whether it is on the child itself
+/// rather than on something inside.
+pub(crate) fn focused_child(
+    children: &[Node],
+    focus: &crate::window::focus::FocusRing,
+) -> Option<(usize, bool)> {
+    let focus = focus.focus()?;
+    children.iter().enumerate().find_map(|(index, child)| {
+        let own = child.ptr_eq(&focus);
+        (own || child.is_ancestor_of(&focus)).then_some((index, own))
+    })
+}
+
+/// The sensitive one of `children` that the keyboard goes to from `from`: the
+/// first one from nowhere, and `from` again at the end.
+pub(crate) fn beside(children: &[Node], from: Option<usize>, forward: bool) -> Option<usize> {
+    let usable = |at: &usize| {
+        !children[*at]
+            .states()
+            .contains(crate::css::node::PseudoStates::DISABLED)
+    };
+    let next = match from {
+        Some(at) if forward => (at + 1..children.len()).find(usable),
+        Some(at) => (0..at.min(children.len())).rev().find(usable),
+        None => (0..children.len()).find(usable),
+    };
+    next.or(from.filter(|at| *at < children.len()))
 }
 
 /// Have `slot` hold a subnode of `parent` exactly when `wanted`: `make` makes
@@ -1179,6 +1262,11 @@ pub fn build_controller<Msg: Clone + 'static>(
         )),
         _ => crate::view::controller::generic_controller(kind, node, props, cx),
     };
+    // Here for every kind alike: not all controllers have a [`Universal`].
+    // Before the properties, `Focusable` among them.
+    if kind.is_focusable_by_default() {
+        node.add_class(FOCUSABLE_CLASS);
+    }
     for (name, value) in props.iter() {
         apply_universal(node, kind, name, value);
         boxed.set_prop(node, name, value, cx);

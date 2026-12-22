@@ -9,11 +9,12 @@
 //! (`gtk/gtkpaned.c:92`)
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::{Align, BoxDirection, ChildLayout, Container};
+use crate::layout::{Align, BoxDirection, Container, LayoutTree};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::Orientation;
 use crate::widgets::{
-    Universal, WidgetEnum as _, prop_bool, prop_i64, set_child_layout, set_container,
+    Universal, WidgetEnum as _, child_layout_or_centred, local_rect, prop_bool, prop_i64,
+    set_child_layout, set_container, set_size_request, size_request_of,
 };
 use crate::window::keyboard::Mods;
 
@@ -35,6 +36,8 @@ pub struct PanedC {
     pub resize: (bool, bool),
     /// `shrink-start-child` / `shrink-end-child`.
     pub shrink: (bool, bool),
+    /// Where the separator was last laid out.
+    handle: f32,
     /// The separator has keyboard focus, so arrows move it.
     pub handle_focused: bool,
     universal: Universal,
@@ -74,27 +77,73 @@ impl PanedC {
         }
     }
 
-    /// Clamp and record a new divider offset, and realign the leading
-    /// child.
+    /// Clamp and record a new divider offset, and move the separator there.
     fn set_position(&mut self, value: f32) {
         self.position = if value.is_finite() {
             value.max(0.0)
         } else {
             0.0
         };
-        if let Some(child) = self.separator.parent().and_then(|p| p.child(0)) {
-            set_child_layout(
-                &child,
-                ChildLayout {
-                    hexpand: false,
-                    vexpand: false,
-                    halign: Align::Fill,
-                    valign: Align::Fill,
-                    margin: [0.0; 4],
-                    ..ChildLayout::default()
-                },
-            );
+        self.place();
+    }
+
+    /// Lay the two children out for the position: the first is as long as that
+    /// (or as its content, which is not cut off), the second has the rest.
+    /// Without a position both keep their own size.
+    fn place(&self) {
+        // The separator is the first until the children are there.
+        let ready = self.position_set && self.separator.index_in_parent() == Some(1);
+        let Some(node) = self.separator.parent().filter(|_| ready) else {
+            return;
+        };
+        let horizontal = self.orientation == Orientation::Horizontal;
+        for (index, expand) in [(0, false), (2, true)] {
+            let Some(child) = node.child(index) else {
+                continue;
+            };
+            let mut layout = child_layout_or_centred(&child);
+            if horizontal {
+                layout.halign = Align::Fill;
+                layout.hexpand = expand;
+            } else {
+                layout.valign = Align::Fill;
+                layout.vexpand = expand;
+            }
+            set_child_layout(&child, layout);
+            if index == 0 {
+                let (width, height) = size_request_of(&child);
+                if horizontal {
+                    set_size_request(&child, self.position, height);
+                } else {
+                    set_size_request(&child, width, self.position);
+                }
+            }
         }
+    }
+
+    /// Where the separator is, and the furthest it can go.
+    fn span(&self, tree: &LayoutTree, node: &Node) -> Option<(f32, f32)> {
+        let handle = local_rect(tree, node, &self.separator)?;
+        let all = tree.allocation(node)?.border_box;
+        Some(if self.orientation == Orientation::Horizontal {
+            (handle.x, all.width - handle.width)
+        } else {
+            (handle.y, all.height - handle.height)
+        })
+    }
+
+    /// The user moved the separator to `value`.
+    fn go_to<Msg: Clone + 'static>(
+        &mut self,
+        value: f32,
+        cx: &mut EventCx<'_, Msg>,
+    ) -> Option<Msg> {
+        cx.handled = true;
+        let end = self.span(cx.tree, cx.node).map_or(f32::MAX, |(_, end)| end);
+        self.position_set = true;
+        self.set_position(value.min(end));
+        cx.handlers
+            .fire_float(EventKind::ValueChanged, f64::from(self.position))
     }
 }
 
@@ -134,6 +183,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 props.bool(PropName::ShrinkStart, true),
                 props.bool(PropName::ShrinkEnd, true),
             ),
+            handle: 0.0,
             handle_focused: false,
             universal: Universal::new(node, Kind::Paned),
         };
@@ -154,7 +204,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 self.position_set = true;
                 self.set_position(prop_i64(value, 0).max(0) as f32);
             }
-            PropName::PositionSet => self.position_set = prop_bool(value, false),
+            PropName::PositionSet => {
+                self.position_set = prop_bool(value, false);
+                self.place();
+            }
             PropName::WideHandle => {
                 self.wide = prop_bool(value, false);
                 if self.wide {
@@ -166,6 +219,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
             PropName::Orientation => {
                 self.orientation = Orientation::from_prop(Some(value), Orientation::Horizontal);
                 set_direction(node, self.orientation);
+                self.place();
             }
             PropName::ResizeStart => self.resize.0 = prop_bool(value, true),
             PropName::ResizeEnd => self.resize.1 = prop_bool(value, true),
@@ -175,6 +229,26 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 self.universal.apply(node, Kind::Paned, other, value);
             }
         }
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<crate::layout::Rect> {
+        // Around the separator, which is what the keys move.
+        let (at, all) = (self.handle, alloc.border_box);
+        Some(match self.orientation {
+            Orientation::Horizontal => {
+                crate::layout::Rect::new(all.x + at - 4.0, all.y, 9.0, all.height)
+            }
+            Orientation::Vertical => {
+                crate::layout::Rect::new(all.x, all.y + at - 4.0, all.width, 9.0)
+            }
+        })
+    }
+
+    fn tick(&mut self, _now: std::time::Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if let Some((at, _)) = self.span(cx.tree, cx.node) {
+            self.handle = at;
+        }
+        Vec::new()
     }
 
     fn is_dragging(&self) -> bool {
@@ -187,20 +261,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                self.drag = Some(self.axis_of(*local) - self.position);
+                let at = self.axis_of(*local);
+                if let Some((handle, _)) = self.span(cx.tree, cx.node) {
+                    // On the separator, or as good as.
+                    if (at - handle).abs() > 8.0 {
+                        return out;
+                    }
+                    self.position = handle;
+                }
+                self.drag = Some(at - self.position);
                 self.separator.set_state(PseudoStates::ACTIVE, true);
                 cx.handled = true;
             }
             Event::PointerMotion { local } => {
                 if let Some(offset) = self.drag {
-                    self.set_position(self.axis_of(*local) - offset);
-                    if let Some(msg) = cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, f64::from(self.position))
-                    {
-                        out.push(msg);
-                    }
-                    cx.handled = true;
+                    out.extend(self.go_to(self.axis_of(*local) - offset, cx));
                 }
             }
             Event::PointerUp {
@@ -220,6 +295,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 } else {
                     1.0
                 };
+                // From where it is seen to be: the content of the first child may
+                // not let it go further back.
+                if let Some((handle, _)) = self.span(cx.tree, cx.node) {
+                    self.position = handle;
+                }
                 let moved = match u32::from(key.keysym) {
                     keysyms::KEY_Left | keysyms::KEY_Up => Some(self.position - step),
                     keysyms::KEY_Right | keysyms::KEY_Down => Some(self.position + step),
@@ -228,14 +308,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                     _ => None,
                 };
                 if let Some(value) = moved {
-                    self.set_position(value);
-                    if let Some(msg) = cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, f64::from(self.position))
-                    {
-                        out.push(msg);
-                    }
-                    cx.handled = true;
+                    out.extend(self.go_to(value, cx));
                 }
             }
             _ => {}
@@ -256,6 +329,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
         // step must never treat it as a leftover node past the view's own
         // children, including on the frame the paned has zero of them
         // (`child_index` alone has nothing to index chrome placed after).
+        self.place();
         view_count + 1
     }
 }

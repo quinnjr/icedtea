@@ -8,11 +8,12 @@
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::path::{DashEffect, PathEffectRef};
 
+use crate::css::computed::ComputedStyle;
 use crate::css::value::{Keyword, Rgba};
 use crate::layout::{Allocation, Rect};
 use crate::paint::border::is_visible_border_style;
-use crate::paint::fill_paint;
 use crate::paint::geometry::{inner_radii, rounded_rect_path, rounded_ring_path};
+use crate::paint::{PaintCx, fill_paint};
 
 /// The smallest rectangle containing `border_box` and the outline this
 /// `width`, `offset`, `color` and `style` would paint.
@@ -38,6 +39,46 @@ pub fn outline_ink_rect(
         border_box.width + grow * 2.0,
         border_box.height + grow * 2.0,
     )
+}
+
+/// The theme's selection colour; without one, the text colour of `style`.
+#[must_use]
+pub fn selection_color(style: &ComputedStyle, cx: &PaintCx<'_>) -> Rgba {
+    let own = style.color();
+    cx.colors
+        .get("theme_selected_bg_color")
+        .and_then(|color| color.resolve(&cx.color_ctx(own)))
+        .unwrap_or(own)
+}
+
+/// Paint the focus ring of a widget the theme's own rules draw none for, just
+/// inside `rect`: Adwaita's, in the theme's selection colour.
+pub fn paint_focus_ring(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    style: &ComputedStyle,
+    cx: &PaintCx<'_>,
+) {
+    let selection = selection_color(style, cx);
+    let alloc = Allocation {
+        border_box: rect,
+        content_box: rect,
+        border: [0.0; 4],
+        padding: [0.0; 4],
+    };
+    let color = Rgba {
+        a: 0.7,
+        ..selection
+    };
+    paint_outline(
+        canvas,
+        &alloc,
+        2.0,
+        -2.0,
+        color,
+        Keyword::Solid,
+        &[[0.0; 2]; 4],
+    );
 }
 
 /// Paint one outline around `alloc`.

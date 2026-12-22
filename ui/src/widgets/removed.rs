@@ -93,21 +93,6 @@ pub(crate) fn default_prop(kind: Kind, name: PropName) -> Prop {
             Kind::Window | Kind::AlertDialog | Kind::AboutDialog | Kind::ShortcutsWindow,
             PropName::Decoration,
         ) => Prop::Enum(Decoration::default() as u16),
-        // These can take the focus, but their controllers do not say so when
-        // they are built.
-        (
-            Kind::Calendar
-            | Kind::CheckButton
-            | Kind::ColorDialogButton
-            | Kind::DropDown
-            | Kind::EditableLabel
-            | Kind::FontDialogButton
-            | Kind::MenuButton
-            | Kind::Scale
-            | Kind::SpinButton
-            | Kind::Switch,
-            PropName::Focusable,
-        ) => Prop::Bool(false),
         _ => Prop::None,
     }
 }

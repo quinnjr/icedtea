@@ -34,7 +34,11 @@ use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::controller::{DndState, Phase};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
-use crate::widgets::{Universal, local_rect, prop_bool, prop_u16, set_container};
+use crate::widgets::{
+    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_u16,
+    set_container,
+};
+use crate::window::focus::FocusCause;
 
 /// Put a row's own `Activatable` on it, as the class that says so.
 fn mark_activatable(row: &Node) {
@@ -208,7 +212,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                if let Some(index) = self.row_at(cx.tree, *local) {
+                if let Some(index) = self
+                    .row_at(cx.tree, *local)
+                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.rows[at], *local))
+                {
                     self.cursor = Some(index);
                     changed = self.selection.select(index);
                     self.pressed_row = Some(index);
@@ -236,25 +243,52 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                 let count = self.rows.len();
                 let sym = u32::from(key.keysym);
                 let ctrl = key.mods.contains(Mods::CTRL);
+                // The keyboard is at the child that has the focus. On something
+                // inside it, Return and Space are for that.
+                let focused = focused_child(&self.rows, cx.focus);
+                if let Some((index, own)) = focused {
+                    self.cursor = Some(index);
+                    let press = matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    );
+                    if press && !own {
+                        return out;
+                    }
+                }
                 match sym {
                     // Under `Multiple`, arrow keys move the keyboard cursor
                     // only -- GTK reserves actually changing the selection
                     // there for Space/click/Ctrl+A, so a plain Down never
                     // grows a multi-selection on its own.
                     keysyms::KEY_Down => {
-                        self.cursor = Some(
-                            self.cursor
-                                .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        );
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.rows, self.cursor, true);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
                     keysyms::KEY_Up => {
-                        self.cursor = Some(self.cursor.map_or(0, |c| c.saturating_sub(1)));
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.rows, self.cursor, false);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
+                        }
+                        cx.handled = true;
+                    }
+                    keysyms::KEY_Home | keysyms::KEY_End if count > 0 => {
+                        self.cursor = if sym == keysyms::KEY_Home {
+                            beside(&self.rows, None, true)
+                        } else {
+                            beside(&self.rows, Some(count), false)
+                        };
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
@@ -278,6 +312,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                         }
                     }
                     _ => {}
+                }
+                if let Some((from, _)) = focused
+                    && let Some(at) = self.cursor.filter(|at| *at != from)
+                    && let Some(child) = self.rows.get(at).filter(|child| can_focus(child))
+                {
+                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
                 }
             }
             _ => {}

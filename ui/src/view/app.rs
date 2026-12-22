@@ -814,7 +814,22 @@ impl<Msg: Clone + 'static> NodePainter for ControllerPainter<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.paint(canvas, alloc, style, cx),
+            Some(instance) => {
+                let drew = instance.controller.paint(canvas, alloc, style, cx);
+                let shown = node
+                    .states()
+                    .contains(crate::css::node::PseudoStates::FOCUS)
+                    && node.tree_focus_visible();
+                let ring = if shown {
+                    instance.controller.focus_ring(alloc)
+                } else {
+                    None
+                };
+                if let Some(ring) = ring {
+                    crate::paint::outline::paint_focus_ring(canvas, ring, style, cx);
+                }
+                drew || ring.is_some()
+            }
             // A pooled row, for `ControllerMeasure::measure`'s reason.
             None => crate::widgets::paint_row(node, canvas, alloc, style, cx),
         }

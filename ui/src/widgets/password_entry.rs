@@ -308,7 +308,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.edit
             .layout
@@ -318,6 +321,23 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         self.edit
             .paint_placeholder(canvas, &content, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
+        if self.peek_node.is_some() {
+            let size = 16.0_f32.min(content.height).min(PEEK_WIDTH_PX);
+            let icon = Rect::new(
+                content.right() - PEEK_WIDTH_PX + (PEEK_WIDTH_PX - size) / 2.0,
+                content.y + (content.height - size) / 2.0,
+                size,
+                size,
+            );
+            let name = if self.peek {
+                "view-conceal-symbolic"
+            } else {
+                "view-reveal-symbolic"
+            };
+            let name = std::rc::Rc::from(name);
+            let shown = crate::css::value::image::IconRef::Theme { name };
+            crate::paint::icon::paint_icon(canvas, &shown, icon, style, cx);
+        }
         let caret = self.edit.layout.caret_rect(self.edit.cursor);
         let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
         canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));

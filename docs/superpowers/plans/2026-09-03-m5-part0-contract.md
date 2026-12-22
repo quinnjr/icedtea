@@ -2225,12 +2225,20 @@ that was never supposed to touch it. `color_dialog` joins `drawing_area`,
 are there. The list is closed at four; a fifth needs its own amendment.
 Carried out by P0 (whole-part fix wave).
 
+Amended 2026-12-22: `color_dialog_button` is the fifth. The swatch used to be
+painted behind the button, whose gradient covered the centre; now it lies on the
+button, as in GTK, and the centres of the widget, the button and the swatch are
+all the colour. The button's edge, which is the theme's, is looked at by
+`widget_pixels::a_color_dialog_button_paints_its_swatch_at_rest`. The list is
+closed at five.
+
 ### P0-D10 — `ColorDialogButton`'s floor is 64x32 in `build` *and* in `measure`
 
 `ColorDialogButtonC::build` calls `set_size_request(node, 64.0, 32.0)` — wider
 than Adwaita's own `button.color` minimum, because the button's real Adwaita
 gradient chrome paints over the centre of the swatch fill afterwards and the
-extra width is the margin that stays legible. `measure` returned
+extra width is the margin that stays legible (until 2026-12-22, see P0-D9; it
+stays for the button's own padding). `measure` returned
 `Some((48.0, 32.0))`, Adwaita's bare minimum, so the two disagreed by 16px with
 neither number written down anywhere; a later page sizing a row from
 `measure()` would have been wrong by that much.

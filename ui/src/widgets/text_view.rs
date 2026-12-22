@@ -123,6 +123,8 @@ pub struct TextViewC {
     pub buffer: String,
     /// The wrapped paragraph over `buffer`.
     pub layout: TextLayout,
+    /// Whether it has the focus, and so shows the cursor.
+    focused: bool,
     /// Cursor byte offset.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -400,6 +402,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 WrapMode::None,
                 Ellipsize::None,
             ),
+            focused: false,
             cursor: 0,
             anchor: None,
             scroll: (0.0, 0.0),
@@ -499,11 +502,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         // re-syncs the new surrounding text back to the IME).
         match ev {
             Event::FocusIn { .. } | Event::TextInputEnter => {
+                self.focused = true;
                 let tree = cx.tree;
                 let node = cx.node;
                 cx.cmds.extend(self.ime_enable_cmds(tree, node));
             }
             Event::FocusOut => {
+                self.focused = false;
                 self.preedit = None;
                 cx.cmds.push(Cmd::ImeDisable);
             }
@@ -575,7 +580,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 rect.width,
                 rect.height,
             );
-            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+            canvas.draw_rect(
+                &placed.to_skia(),
+                &crate::widgets::edit::selection_paint(style, cx),
+            );
         }
         self.layout.draw(
             canvas,
@@ -595,6 +603,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 &preedit.text,
                 cx,
             );
+        }
+        if self.focused {
+            let caret = self.layout.caret_rect(self.cursor);
+            let placed = Rect::new(
+                content.x + caret.x - self.scroll.0,
+                content.y + caret.y - self.scroll.1,
+                1.0,
+                caret.height,
+            );
+            canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
         }
         true
     }

@@ -285,6 +285,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverC {
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let arrow = Node::new("arrow");
         node.append_child(&arrow);
+        // GTK draws a triangle in the popover's margin. No widget here draws
+        // one, and as a box in the layout the node would be an empty square
+        // beside the contents.
+        crate::widgets::set_displayed(&arrow, false);
         let contents = Node::new("contents");
         node.append_child(&contents);
         let offset = match props.get(PropName::Offset) {

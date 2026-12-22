@@ -19,10 +19,11 @@
 use std::time::Duration;
 
 use crate::css::node::Node;
+use crate::layout::Rect;
 use crate::view::{
     BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props, View,
 };
-use crate::widgets::{Revealer, Universal, prop_bool};
+use crate::widgets::{PointerState, Revealer, Universal, local_rect, prop_bool, shift_event};
 
 /// `GtkSearchBar`'s own setters, chained after
 /// [`crate::view::builders::search_bar`].
@@ -76,6 +77,8 @@ pub struct SearchBarC {
     pub(crate) contents: Node,
     /// The `button.close` subnode, when `show-close-button`.
     close: Option<Node>,
+    /// A press on it.
+    pointer: PointerState,
     key_capture: bool,
     universal: Universal,
 }
@@ -101,6 +104,12 @@ impl SearchBarC {
             (true, Some(existing)) => self.close = Some(existing),
             (true, None) => {
                 let button = Node::with_classes("button", &["close"]);
+                crate::widgets::set_icon(
+                    &button,
+                    crate::css::value::image::IconRef::Theme {
+                        name: std::rc::Rc::from("window-close-symbolic"),
+                    },
+                );
                 self.contents.append_child(&button);
                 self.close = Some(button);
             }
@@ -123,6 +132,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchBarC {
             revealer,
             contents,
             close: None,
+            pointer: PointerState::default(),
             key_capture: props.bool(PropName::KeyCapture, false),
             universal: Universal::new(node, Kind::SearchBar),
         };
@@ -145,7 +155,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchBarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        let closed = self.close.as_ref().is_some_and(|close| {
+            local_rect(cx.tree, cx.node, close).is_some_and(|rect| {
+                self.pointer.observe(
+                    close,
+                    &shift_event(ev, rect),
+                    Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
+                )
+            })
+        });
         match ev {
+            _ if closed && self.revealer.revealed => {
+                self.revealer.set_revealed(false, cx.clock.now());
+                cx.handled = true;
+                cx.handlers
+                    .fire_bool(EventKind::Toggle, false)
+                    .into_iter()
+                    .collect()
+            }
             Event::Key(key) if key.pressed && is_escape(key) && self.revealer.revealed => {
                 self.revealer.set_revealed(false, cx.clock.now());
                 cx.handled = true;

@@ -32,8 +32,10 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, keep_node, shift_event,
+    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, focus_on_press, keep_node,
+    shift_event,
 };
+use crate::window::focus::{Binding, FocusDirection, window_binding};
 use crate::window::keyboard::Mods;
 
 /// A `GtkScale` over `lower..=upper`.
@@ -196,6 +198,36 @@ impl ScaleC {
             fraction = base + (fraction - base) * 0.1;
         }
         self.adj.value_at_fraction(fraction)
+    }
+
+    /// The value a key goes to, as in GTK: up and right are more, but on a
+    /// vertical scale, where the highest value is at the bottom, up is less;
+    /// and an inverted one has its own direction the other way round.
+    fn key_value(&self, key: &crate::window::keyboard::KeyEvent) -> Option<f64> {
+        use xkbcommon::xkb::keysyms;
+        if !key.pressed {
+            return None;
+        }
+        let horizontal = self.orientation == Orientation::Horizontal;
+        let along = if self.inverted { -1.0 } else { 1.0 };
+        let right = if horizontal { along } else { 1.0 };
+        let up = if horizontal { 1.0 } else { -along };
+        let step = self.adj.step_increment;
+        let page = self.adj.page_increment;
+        let by = match window_binding(key) {
+            Some(Binding::Move(FocusDirection::Right)) => right * step,
+            Some(Binding::Move(FocusDirection::Left)) => -right * step,
+            Some(Binding::Move(FocusDirection::Up)) => up * step,
+            Some(Binding::Move(FocusDirection::Down)) => -up * step,
+            _ => match u32::from(key.keysym) {
+                keysyms::KEY_Prior | keysyms::KEY_KP_Prior => up * page,
+                keysyms::KEY_Next | keysyms::KEY_KP_Next => -up * page,
+                keysyms::KEY_Home | keysyms::KEY_KP_Home => return Some(self.adj.lower),
+                keysyms::KEY_End | keysyms::KEY_KP_End => return Some(self.adj.upper),
+                _ => return None,
+            },
+        };
+        Some(self.value + by)
     }
 
     /// Show or hide the value, which comes first.
@@ -399,7 +431,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
         let bounds = Rect::new(0.0, 0.0, offset.width, offset.height);
         self.pointer.observe(&self.slider, &local_ev, Some(bounds));
 
+        focus_on_press(ev, cx);
         let mut emitted = None;
+        if let Event::Key(key) = ev
+            && let Some(value) = self.key_value(key)
+        {
+            cx.handled = true;
+            if self.adj.set_value(value) {
+                self.value = self.adj.value;
+                emitted = cx.handlers.fire_float(EventKind::ValueChanged, self.value);
+            }
+        }
         let mut commit = |this: &mut Self, local: (f32, f32), cx: &mut EventCx<'_, Msg>| {
             let value = this.value_for(local, bounds);
             if this.adj.set_value(value) {
@@ -432,6 +474,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             _ => {}
         }
         emitted.map_or_else(Vec::new, |msg| vec![msg])
+    }
+
+    fn focus_ring(&self, alloc: &crate::layout::Allocation) -> Option<Rect> {
+        Some(alloc.border_box)
     }
 
     fn measure(

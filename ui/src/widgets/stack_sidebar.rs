@@ -35,20 +35,21 @@
 
 use std::rc::Rc;
 
-use crate::css::node::Node;
+use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::list_box::ListBoxC;
 use crate::widgets::stack_switcher::needs_attention_bit;
-use crate::widgets::{Universal, local_rect, prop_i64, shift_event};
+use crate::widgets::{Universal, focus_on_press, local_rect, prop_i64, shift_event};
 
 /// A fresh sidebar `row`. Navigation-sidebar rows are activatable; the rows
 /// present at [`StackSidebarC::build`] pick that class up from
 /// [`ListBoxC::build`], so a row a later reconcile adds must carry it too or
 /// an added page would render differently from a page that was there at
 /// build.
-fn new_row() -> Node {
+fn new_row(title: &str) -> Node {
     let row = Node::new("row");
     row.add_class("activatable");
+    crate::widgets::set_text(&row, title);
     row
 }
 
@@ -61,8 +62,8 @@ fn build_rows(list_node: &Node, titles: &[Rc<str>], needs_attention: i64) {
         old.detach();
     }
     let total = titles.len();
-    for i in 0..total {
-        let row = new_row();
+    for (i, title) in titles.iter().enumerate() {
+        let row = new_row(title);
         if needs_attention_bit(needs_attention, i, total) {
             row.add_class("needs-attention");
         }
@@ -95,6 +96,7 @@ impl StackSidebarC {
     fn apply_selected(&mut self) {
         self.list.selection.select(self.selected);
         self.list.apply_selection();
+        self.list.cursor = Some(self.selected);
     }
 
     /// Reconcile the `list`'s rows against `new_titles` IN PLACE. Every title
@@ -142,7 +144,7 @@ impl StackSidebarC {
                     used[i] = true;
                     new_rows.push(pool[i].1.clone());
                 }
-                None => new_rows.push(new_row()),
+                None => new_rows.push(new_row(title)),
             }
         }
         // Detach the rows of pages that went away.
@@ -269,10 +271,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSidebarC {
         let Some(rect) = local_rect(cx.tree, &self.node, &self.list_node) else {
             return Vec::new();
         };
+        focus_on_press(ev, cx);
         let shifted = shift_event(ev, rect);
         let out = <ListBoxC as Controller<Msg>>::on_event(&mut self.list, &shifted, cx);
         if let Some(index) = self.list.selection.first() {
             self.selected = index;
+        }
+        if cx.handled && matches!(ev, Event::Key(_)) {
+            cx.focus.note_moved_within();
+        }
+        // The theme has the ring on the row.
+        let focused = self.node.states().contains(PseudoStates::FOCUS);
+        for (index, row) in self.list.rows.iter().enumerate() {
+            row.set_state(PseudoStates::FOCUS, focused && index == self.selected);
         }
         out
     }

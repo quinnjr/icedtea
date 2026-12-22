@@ -33,12 +33,14 @@ use std::rc::Rc;
 use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
 use crate::layout::Rect;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::{
-    ArrowDirection, PointerState, WidgetEnum, keep_node, local_rect, shift_event,
+    ArrowDirection, PointerState, WidgetEnum, can_focus, focus_on_press, keep_node, local_rect,
+    mirror_focus, shift_event,
 };
+use crate::window::focus::{Binding, FocusCause, window_binding};
 use crate::window::popup::PopupAnchorPoint;
 
 /// A `GtkMenuButton` labelled `label`. Children become the popover content.
@@ -98,7 +100,8 @@ pub struct MenuButtonC {
 }
 
 impl MenuButtonC {
-    /// Give the button what its properties ask for: label, image, arrow.
+    /// Give the button what its properties ask for: label, image, arrow. What
+    /// is on the first two is bound to them by the caller.
     fn fill(&mut self, has_label: bool, has_image: bool) {
         let button = &self.button;
         let mut index = 0;
@@ -121,6 +124,46 @@ impl MenuButtonC {
         if let Some(arrow) = self.arrow.as_ref() {
             arrow.set_classes(&[direction.css_class()]);
         }
+    }
+
+    /// Take the button's label or icon to `value`.
+    fn show(&mut self, name: PropName, value: &Prop) {
+        if name == PropName::Label {
+            self.fill(matches!(value, Prop::Str(_)), self.image.is_some());
+        } else {
+            self.fill(self.label.is_some(), matches!(value, Prop::Icon(_)));
+        }
+        match (name, value, &self.label, &self.image) {
+            (PropName::Label, Prop::Str(text), Some(label), _) => {
+                crate::widgets::set_text(label, text);
+            }
+            (PropName::Icon, Prop::Icon(icon), _, Some(image)) => {
+                crate::widgets::set_icon(image, icon.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Open the menu, or close it.
+    fn toggle<Msg: Clone + 'static>(&mut self, cx: &mut EventCx<'_, Msg>) {
+        cx.handled = true;
+        if self.open {
+            self.popover.close(cx);
+        } else {
+            let width = local_rect(cx.tree, cx.node, &self.button).map_or(0.0, |r| r.width);
+            self.popover.open(
+                PopupAnchorPoint::Node(self.button.clone()),
+                (width.max(1.0) as u32, 200),
+                // The menu's contents are the `MenuButton`'s own
+                // children, already retained in the parent tree.
+                None,
+                cx,
+            );
+        }
+        // `open`/`close` have already moved the popover's own state and
+        // visibility; this keeps this controller's copy and the toggle's
+        // `:checked` in step with them.
+        self.set_expanded(self.popover.open);
     }
 
     /// Show or hide the menu, and paint the toggle to match.
@@ -175,10 +218,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
                 ArrowDirection::Down,
             ),
         };
-        this.fill(
-            props.str(PropName::Label).is_some(),
-            props.get(PropName::Icon).is_some(),
-        );
+        for name in [PropName::Label, PropName::Icon] {
+            this.show(name, props.get(name).unwrap_or(&Prop::None));
+        }
         // `GtkMenuButton` has no "popover shown" property of its own; this
         // reuses `Expanded`, the name every other disclosure widget in the
         // crate already carries (`DropDownC` included), so a caller — and
@@ -194,12 +236,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
                 self.direction = ArrowDirection::from_prop(Some(value), ArrowDirection::Down);
                 self.fill(self.label.is_some(), self.image.is_some());
             }
-            (PropName::Label, _) => {
-                self.fill(matches!(value, Prop::Str(_)), self.image.is_some());
-            }
-            (PropName::Icon, _) => {
-                self.fill(self.label.is_some(), !matches!(value, Prop::None));
-            }
+            (PropName::Label | PropName::Icon, _) => self.show(name, value),
             (PropName::ShowArrow, _) => {
                 self.always_arrow = !matches!(value, Prop::Bool(false));
                 self.fill(self.label.is_some(), self.image.is_some());
@@ -218,6 +255,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
             self.set_expanded(false);
             return Vec::new();
         }
+        focus_on_press(ev, cx);
+        mirror_focus(ev, cx, &self.button);
+        match ev {
+            Event::Activate => {
+                self.toggle(cx);
+                return Vec::new();
+            }
+            // From inside the menu too, whose focus would go with it.
+            Event::Key(key)
+                if self.open
+                    && cx.phase != Phase::Capture
+                    && window_binding(key) == Some(Binding::Dismiss) =>
+            {
+                self.toggle(cx);
+                if can_focus(cx.node) {
+                    cx.focus.set_focus(Some(cx.node), FocusCause::Keyboard);
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
         let Some(rect) = local_rect(cx.tree, cx.node, &self.button) else {
             return Vec::new();
         };
@@ -227,23 +285,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
             &shifted,
             Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
         ) {
-            cx.handled = true;
-            if self.open {
-                self.popover.close(cx);
-            } else {
-                self.popover.open(
-                    PopupAnchorPoint::Node(self.button.clone()),
-                    (rect.width.max(1.0) as u32, 200),
-                    // The menu's contents are the `MenuButton`'s own
-                    // children, already retained in the parent tree.
-                    None,
-                    cx,
-                );
-            }
-            // `open`/`close` have already moved the popover's own state and
-            // visibility; this keeps this controller's copy and the toggle's
-            // `:checked` in step with them.
-            self.set_expanded(self.popover.open);
+            self.toggle(cx);
         }
         Vec::new()
     }

@@ -64,11 +64,14 @@
 //!   interaction tests bypass the placeholder.
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Container, LayoutTree, Rect};
+use crate::view::controller::Phase;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
-    Universal, local_rect, prop_bool, prop_f64, prop_i64, prop_u16, set_container,
+    Universal, beside, can_focus, focused_child, local_rect, pressed_inside, prop_bool, prop_f64,
+    prop_i64, prop_u16, set_container,
 };
+use crate::window::focus::FocusCause;
 
 /// `GtkFlowBox`.
 pub struct FlowBoxC {
@@ -297,6 +300,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 
+        // What is in a child comes first: a button there is pressed, not the
+        // child.
+        if cx.phase == Phase::Capture {
+            return Vec::new();
+        }
         if self.rubberband.is_none() {
             // The children come and go without a word to this controller.
             self.children = self.node.children();
@@ -312,7 +320,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 // on top of a child (see the module doc), so whether this
                 // becomes a click-select or a rubberband is decided later.
                 self.press_origin = Some(*local);
-                self.press_hit = self.child_at(cx.tree, *local);
+                self.press_hit = self
+                    .child_at(cx.tree, *local)
+                    .filter(|&at| !pressed_inside(cx.tree, cx.node, &self.children[at], *local));
                 cx.handled = true;
             }
             Event::PointerMotion { local } if self.rubberband_enabled => {
@@ -357,21 +367,48 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                 let count = self.children.len();
                 let sym = u32::from(key.keysym);
                 let ctrl = key.mods.contains(Mods::CTRL);
+                // The keyboard is at the child that has the focus. On something
+                // inside it, Return and Space are for that.
+                let focused = focused_child(&self.children, cx.focus);
+                if let Some((index, own)) = focused {
+                    self.cursor = Some(index);
+                    let press = matches!(
+                        sym,
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                    );
+                    if press && !own {
+                        return out;
+                    }
+                }
                 match sym {
                     keysyms::KEY_Right | keysyms::KEY_Down => {
-                        self.cursor = Some(
-                            self.cursor
-                                .map_or(0, |c| (c + 1).min(count.saturating_sub(1))),
-                        );
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.children, self.cursor, true);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
                     keysyms::KEY_Left | keysyms::KEY_Up => {
-                        self.cursor = Some(self.cursor.map_or(0, |c| c.saturating_sub(1)));
-                        if self.mode != SelectionMode::Multiple {
-                            changed = self.selection.select(self.cursor.unwrap_or(0));
+                        self.cursor = beside(&self.children, self.cursor, false);
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
+                        }
+                        cx.handled = true;
+                    }
+                    keysyms::KEY_Home | keysyms::KEY_End if count > 0 => {
+                        self.cursor = if sym == keysyms::KEY_Home {
+                            beside(&self.children, None, true)
+                        } else {
+                            beside(&self.children, Some(count), false)
+                        };
+                        if self.mode != SelectionMode::Multiple
+                            && let Some(cursor) = self.cursor
+                        {
+                            changed = self.selection.select(cursor);
                         }
                         cx.handled = true;
                     }
@@ -394,6 +431,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
                         }
                     }
                     _ => {}
+                }
+                if let Some((from, _)) = focused
+                    && let Some(at) = self.cursor.filter(|at| *at != from)
+                    && let Some(child) = self.children.get(at).filter(|child| can_focus(child))
+                {
+                    cx.focus.set_focus(Some(child), FocusCause::Keyboard);
                 }
             }
             _ => {}

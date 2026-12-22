@@ -478,6 +478,8 @@ struct RowBinding {
     /// `image` child with no controller of its own, and this is what makes it
     /// draw.
     icon: Option<crate::css::value::image::IconRef>,
+    /// A colour that fills the node, over its own background.
+    fill: Option<crate::css::value::Rgba>,
 }
 
 impl Default for RowBinding {
@@ -487,6 +489,7 @@ impl Default for RowBinding {
             index: 0,
             classes: Rc::from(&[][..]),
             icon: None,
+            fill: None,
         }
     }
 }
@@ -502,6 +505,16 @@ pub(crate) fn set_icon(node: &Node, icon: crate::css::value::image::IconRef) {
         m.borrow_mut().entry_mut(node).icon = Some(icon);
     });
 }
+
+/// Fill a controllerless node with `color`: a colour button's swatch.
+pub(crate) fn set_fill(node: &Node, color: crate::css::value::Rgba) {
+    ROW_BINDING.with(|m| {
+        m.borrow_mut().entry_mut(node).fill = Some(color);
+    });
+}
+
+/// The side of a bound icon: GTK's normal icon size.
+const ICON_PX: f32 = 16.0;
 
 /// The icon last bound to `node`, if any.
 fn icon_of(node: &Node) -> Option<crate::css::value::image::IconRef> {
@@ -543,22 +556,28 @@ fn shaped_row(
     Some((style, shaped))
 }
 
-/// The line box a pooled row's bound text occupies, in `node`'s own resolved
-/// style. `None` when the row is unbound or the sheet's family resolves to no
-/// usable face.
+/// The border box of a pooled row, from the sheet and the font: the larger of
+/// `min-width`/`min-height` and its bound text's own line box, with the padding
+/// and the border. `None` before the row has a style.
 ///
-/// This is a *content* height, a pure function of the sheet and the font — it
-/// never reads an allocation — so a caller sizing rows by it (see
-/// `ListViewC::css_row_height`) still has a fixed point rather than a
-/// pool-size feedback loop.
-pub(crate) fn row_text_height(
+/// It never reads an allocation, so a caller sizing rows by it (see
+/// `ListViewC::css_row_height`) has a fixed point rather than a pool-size
+/// feedback loop.
+pub(crate) fn pooled_extent(
     node: &Node,
-    computed: &crate::css::computed::ComputedStyle,
+    styles: &crate::view::StyleMap,
     fonts: &mut crate::text::FontDatabase,
-) -> Option<f32> {
-    let (style, shaped) = shaped_row(node, computed, fonts)?;
-    let height = style.line_height_px(&shaped.metrics);
-    (height.is_finite() && height > 0.0).then_some(height)
+) -> Option<(f32, f32)> {
+    let style = styles.get(&crate::view::node_addr(node))?;
+    let min = style.min_size((0.0, 0.0));
+    let text = shaped_row(node, style, fonts).map_or((0.0, 0.0), |(font, shaped)| {
+        (shaped.metrics.width, font.line_height_px(&shaped.metrics))
+    });
+    let [pad_top, pad_right, pad_bottom, pad_left] = style.padding(0.0);
+    let [top, right, bottom, left] = style.border_widths();
+    let width = min.0.max(text.0) + pad_left + pad_right + left + right;
+    let height = min.1.max(text.1) + pad_top + pad_bottom + top + bottom;
+    (width.is_finite() && height.is_finite() && height > 0.0).then_some((width, height))
 }
 
 /// Measure a pooled row's bound text, or `None` when `node` is not a bound
@@ -588,7 +607,12 @@ pub(crate) fn measure_row(
     // in the tree — and a full `resolve_chain` per leaf per layout pass is
     // not a price a row-binding lookup should make them pay.
     if text_of(node).is_empty() {
-        return None;
+        return icon_of(node).map(|_| {
+            (
+                available.0.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+                available.1.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
+            )
+        });
     }
     let mut match_cx = crate::css::select::MatchCx::new();
     let computed =
@@ -613,13 +637,21 @@ pub(crate) fn paint_row(
     cx: &mut crate::paint::PaintCx<'_>,
 ) -> bool {
     let mut drew = false;
+    let fill = ROW_BINDING.with(|m| m.borrow().get(node).and_then(|b| b.fill));
+    if let Some(fill) = fill.filter(|_| !alloc.content_box.is_empty()) {
+        canvas.draw_rect(
+            &alloc.content_box.to_skia(),
+            &crate::paint::fill_paint(fill),
+        );
+        drew = true;
+    }
     // A bound icon (see [`set_icon`]) draws centred in the content box at
     // GTK's 16px normal icon size, clamped to the box — the same fit
     // `ImageC::paint` uses. Symbolic names follow the node's `color`, so a
     // title button's glyph tracks the theme.
     if let Some(icon) = icon_of(node) {
         let content = alloc.content_box;
-        let size = 16.0_f32.min(content.width).min(content.height);
+        let size = ICON_PX.min(content.width).min(content.height);
         if size.is_finite() && size > 0.0 {
             let rect = crate::layout::Rect::new(
                 content.x + (content.width - size) / 2.0,
