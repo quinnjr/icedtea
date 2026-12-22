@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use icedtea_registry::RegistryError;
+use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::LockFlow;
 use icedtea_session::idle;
@@ -66,7 +66,8 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
 /// rejected call — is a non-zero exit and a log line, never a panic. The
 /// method's reply (if any) is ignored; the side effect is the point.
 fn call_session(member: &str) -> ExitCode {
-    let conn = match zbus::blocking::Connection::session() {
+    let bus = zbus::connection::Builder::session();
+    let conn = match bus.and_then(|bus| bus::connect(bus, bus::PATIENCE)) {
         Ok(conn) => conn,
         Err(err) => {
             tracing::error!(%err, "session bus unavailable; cannot reach org.icedtea.Session");
@@ -141,7 +142,8 @@ fn run_daemon() -> ExitCode {
         }
     };
     // Before anything that locks: two daemons would each start a locker.
-    let service = match service::claim(flow.logind(), Arc::clone(&wm)) {
+    let claim = || service::claim(flow.logind(), Arc::clone(&wm));
+    let service = match ask_for_name(claim, CLAIM_BUDGET) {
         Ok(Claim::OtherDaemon) => return leave(),
         claim => claim,
     };
@@ -217,6 +219,26 @@ fn run_daemon() -> ExitCode {
                 "logind signal thread panicked; exiting so the service manager restarts it"
             );
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// How long to ask again who has the bus name if the bus does not say in time. Then it is
+/// worse not to lock than to do so along with another daemon.
+const CLAIM_BUDGET: Duration = Duration::from_secs(20);
+
+/// `claim` until there is an answer, or none for so long.
+fn ask_for_name(
+    mut claim: impl FnMut() -> zbus::Result<Claim>,
+    budget: Duration,
+) -> zbus::Result<Claim> {
+    let started = Instant::now();
+    loop {
+        match claim() {
+            Err(err) if bus::is_timeout(&err) && started.elapsed() < budget => {
+                tracing::warn!(%err, "the bus does not say who has org.icedtea.Session; asking again");
+            }
+            claimed => return claimed,
         }
     }
 }
@@ -324,7 +346,43 @@ mod tests {
     use icedtea_session::notice::Trouble;
     use icedtea_session::wm_client::RecordingWm;
 
-    use super::{POLICY_BUDGET, call_outcome, go_by, parse_subcommand};
+    use super::{POLICY_BUDGET, ask_for_name, call_outcome, go_by, parse_subcommand};
+
+    /// Nothing locks along with another daemon only because the bus is slow, but a bus that
+    /// never says does not keep everything from locking.
+    // Mutation check: take the first answer, or ask for ever.
+    #[test]
+    fn who_has_the_name_is_asked_until_the_bus_says_or_the_time_is_over() {
+        use icedtea_session::service::Claim;
+        use std::time::Duration;
+        let late = || {
+            Err(zbus::Error::from(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )))
+        };
+        let long = Duration::from_secs(60);
+        let mut answers = vec![Ok(Claim::OtherDaemon), late(), late()];
+        let claimed = ask_for_name(|| answers.pop().expect("an answer"), long);
+        assert!(matches!(claimed, Ok(Claim::OtherDaemon)));
+
+        let mut asked = 0;
+        let claimed = ask_for_name(
+            || {
+                asked += 1;
+                Err(zbus::Error::NameTaken)
+            },
+            long,
+        );
+        assert!(claimed.is_err() && asked == 1, "{asked}");
+
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(20));
+            late()
+        };
+        let started = Instant::now();
+        assert!(ask_for_name(slow, Duration::from_millis(100)).is_err());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
 
     /// The user hears of each trouble that is new, whatever they were told before, and
     /// not again of one that is still there.

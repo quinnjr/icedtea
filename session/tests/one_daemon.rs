@@ -1,6 +1,8 @@
 //! There is one session daemon: a second one leaves the locking to the first. But a
 //! program that only takes its name does not end the locking.
 
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,7 +111,12 @@ impl Login {
     }
 
     fn start_logging(&self, log: Stdio) -> Daemon {
-        let daemon = Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
+        Daemon(self.command(log).spawn().expect("the daemon"))
+    }
+
+    fn command(&self, log: Stdio) -> Command {
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_icedtea-session"));
+        daemon
             .env("DBUS_SESSION_BUS_ADDRESS", &self.bus.address)
             .env("DBUS_SYSTEM_BUS_ADDRESS", &self.bus.address)
             .env("XDG_SESSION_ID", "c1")
@@ -119,10 +126,32 @@ impl Login {
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
             .stdout(log)
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the daemon");
-        Daemon(daemon)
+            .stderr(Stdio::null());
+        daemon
+    }
+
+    /// The daemon on a session bus where each answer takes this long.
+    fn start_on_slow_bus(&self, delay: Duration) -> Daemon {
+        let path = self.dir.path().join("slow-bus");
+        let _ = std::fs::remove_file(&path);
+        let slow = UnixListener::bind(&path).expect("a socket");
+        let address = self.bus.address.strip_prefix("unix:path=").expect("a path");
+        let bus = address.split(',').next().expect("a path").to_string();
+        std::thread::spawn(move || {
+            for client in slow.incoming().map_while(Result::ok) {
+                let bus = UnixStream::connect(&bus).expect("the bus");
+                let (from, to) = (client.try_clone(), bus.try_clone());
+                let (from, to) = (from.expect("clone"), to.expect("clone"));
+                std::thread::spawn(move || pass_on(from, to, Duration::ZERO));
+                std::thread::spawn(move || pass_on(bus, client, delay));
+            }
+        });
+        let mut daemon = self.command(Stdio::null());
+        daemon.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", path.display()),
+        );
+        Daemon(daemon.spawn().expect("the daemon"))
     }
 
     fn notifications(&self) -> Notifications {
@@ -139,6 +168,24 @@ impl Login {
     fn inhibits(&self) -> usize {
         self.inhibited.0.lock().expect("lock").len()
     }
+}
+
+/// What is read from `from`, but later.
+fn pass_on(mut from: UnixStream, mut to: UnixStream, delay: Duration) {
+    let mut bytes = [0; 4096];
+    while let Ok(count @ 1..) = from.read(&mut bytes) {
+        std::thread::sleep(delay);
+        let bytes = &mut bytes[..count];
+        // No file descriptors get through here, so the bus is not to send any.
+        let ask = b"NEGOTIATE_UNIX_FD";
+        if let Some(at) = bytes.windows(ask.len()).position(|part| part == ask) {
+            bytes[at] = b'X';
+        }
+        if to.write_all(bytes).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
 }
 
 fn wait_for(what: &str, mut is_so: impl FnMut() -> bool) {
@@ -168,6 +215,67 @@ fn a_second_daemon_leaves_the_locking_to_the_first() {
     drop(first);
     let _third = login.start();
     wait_for("other daemon to take over", || login.inhibits() == 4);
+}
+
+/// A slow bus is not one without another daemon, nor is each caller on it a stranger.
+// Mutation check: give the claim, or the look at who calls, the limit of the compositor.
+#[test]
+fn a_slow_bus_is_waited_for() {
+    const SLOW: Duration = Duration::from_millis(900);
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let first = login.start();
+    wait_for("inhibitors", || login.inhibits() == 2);
+    let mut second = login.start_on_slow_bus(SLOW);
+    let mut status = None;
+    wait_for("end of the second", || {
+        status = second.0.try_wait().expect("wait");
+        status.is_some()
+    });
+    assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    assert_eq!(login.inhibits(), 2, "it held something");
+    drop(first);
+
+    let _slow = login.start_on_slow_bus(SLOW);
+    wait_for("inhibitors", || login.inhibits() == 4);
+    use icedtea_session::service::{SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
+    let name = Some(SESSION_BUS_NAME);
+    let (path, interface) = (SESSION_PATH, Some(SESSION_IFACE));
+    let called = login
+        .conn
+        .call_method(name, path, interface, "Suspend", &());
+    // The logind here cannot, but it was asked.
+    let Err(zbus::Error::MethodError(error, text, _)) = called else {
+        panic!("{called:?}");
+    };
+    assert_eq!(
+        error.as_str(),
+        "org.freedesktop.DBus.Error.Failed",
+        "{text:?}"
+    );
+}
+
+/// A registry daemon that hangs is one that cannot be read.
+// Mutation check: connect to the registry without a limit for the calls.
+#[test]
+fn a_registry_that_hangs_is_told_of() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let told = login.notifications();
+    let _hung = zbus::blocking::connection::Builder::address(login.bus.address.as_str())
+        .and_then(|builder| builder.name(icedtea_registry::REGISTRY_BUS_NAME))
+        .and_then(|builder| builder.build())
+        .expect("one that takes calls and answers none");
+    let mut daemon = login.command(Stdio::null());
+    daemon.env_remove("ICEDTEA_REGISTRY_DB");
+    let _daemon = Daemon(daemon.spawn().expect("the daemon"));
+    wait_for("notice", || {
+        *told.0.lock().expect("lock") == ["This computer is not locked"]
+    });
 }
 
 #[test]

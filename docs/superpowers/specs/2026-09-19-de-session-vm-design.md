@@ -203,8 +203,18 @@ that but the person in front of it. So what the user can do does not depend on i
   executable, it is another session daemon and does all this, so this one exits
   cleanly, and systemd starts it again to look. Any other owner is a program that
   took the name. That must not switch locking off, so the daemon goes on without the
-  name, tells the user, and takes the name once it is free. If the bus does not
-  answer, it goes on as well.
+  name, tells the user, and takes the name once it is free. A bus that is slow to say
+  who has it is asked again for 20 s, and what is asked of the daemon meanwhile is kept.
+  If it has not said by then, which with the last question takes a minute at most, the
+  daemon goes on as well: two lockers are not as bad as none.
+- *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
+  one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
+  or sleep would be held up. No answer in time is not a no: what locking needs is asked
+  for again, with a growing delay. The compositor does not wait for logind at all, but
+  hears its answer along with the news of sleep, however late. How long logind waits is
+  what it said last. A registry daemon that hangs is one that cannot be read. What it was
+  to write may be written all the same, which Settings then says. A caller that the bus
+  does not name in time is refused.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or

@@ -276,6 +276,8 @@ impl Drop for PowerKeyInhibitor {
 pub struct ZbusLogind {
     conn: Connection,
     session_path: OwnedObjectPath,
+    /// What it said last.
+    delay_max: Mutex<Duration>,
 }
 
 impl ZbusLogind {
@@ -283,9 +285,8 @@ impl ZbusLogind {
     /// `Err` if the bus is unavailable or no session can be resolved — the
     /// binary treats that as fatal.
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
-        let conn = zbus::blocking::connection::Builder::system()?
-            .method_timeout(LOGIND_CALL_TIMEOUT)
-            .build()?;
+        let bus = zbus::connection::Builder::system()?;
+        let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
         Self::with_connection(conn, xdg_session_id, pid)
     }
 
@@ -296,7 +297,11 @@ impl ZbusLogind {
         pid: u32,
     ) -> zbus::Result<Self> {
         let session_path = resolve_session(&conn, xdg_session_id, pid)?;
-        Ok(Self { conn, session_path })
+        Ok(Self {
+            conn,
+            session_path,
+            delay_max: Mutex::new(INHIBIT_DELAY_MAX),
+        })
     }
 
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
@@ -329,10 +334,12 @@ impl Logind for ZbusLogind {
 
     fn inhibit_delay_max(&self) -> Duration {
         let max = self.manager().and_then(|it| it.inhibit_delay_max_usec());
-        max.map(Duration::from_micros).unwrap_or_else(|err| {
-            tracing::warn!(%err, "logind does not say how long it waits before sleep");
-            INHIBIT_DELAY_MAX
-        })
+        let mut known = self.delay_max.lock().unwrap_or_else(|e| e.into_inner());
+        match max {
+            Ok(max) => *known = Duration::from_micros(max),
+            Err(err) => tracing::warn!(%err, "logind does not say how long it waits before sleep"),
+        }
+        *known
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -756,9 +763,8 @@ fn supervise_signal_loop(
     supervise_with(
         SUPERVISE_POLICY,
         || {
-            let conn = zbus::blocking::connection::Builder::system()?
-                .method_timeout(LOGIND_CALL_TIMEOUT)
-                .build()?;
+            let bus = zbus::connection::Builder::system()?;
+            let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
             let stream = zbus::block_on(subscribe(conn.inner()))?;
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());

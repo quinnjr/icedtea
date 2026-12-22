@@ -15,6 +15,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::LockScreenState;
+pub(crate) use icedtea_registry_schema::power::backoff;
 
 use crate::wm_client::LockScreen;
 
@@ -23,8 +24,6 @@ const RECONNECT_POLL: Duration = Duration::from_secs(1);
 /// How often to look after a lock screen. One that is not our child, like one
 /// that put itself in the background, may end, and any may stop to show.
 const SHOWN_POLL: Duration = Duration::from_secs(5);
-const BACKOFF_MIN: Duration = Duration::from_millis(500);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A lock screen that lasted this long did start.
 const STARTED: Duration = Duration::from_secs(10);
 /// A locker that ended sooner has failed. Later the user may have ended it, who came
@@ -42,11 +41,6 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const PATIENCE_MAX: Duration = Duration::from_secs(40);
 /// How long somebody else's locker gets to ask for the lock that it took.
 const GRACE: Duration = Duration::from_secs(1);
-
-/// How long to wait after this many failures in a row before the next one.
-pub(crate) fn backoff(failures: u32) -> Duration {
-    (BACKOFF_MIN * 2u32.pow(failures.min(6))).min(BACKOFF_MAX)
-}
 
 /// A locker that ended.
 #[derive(Debug, Clone)]
@@ -527,6 +521,8 @@ impl Keeper {
 
 #[cfg(test)]
 mod tests {
+    use icedtea_registry_schema::power::{BACKOFF_MAX, BACKOFF_MIN};
+
     use super::*;
 
     const LOCKED: LockScreen = LockScreen::Locked(LockScreenState::Absent);
