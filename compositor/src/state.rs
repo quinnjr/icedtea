@@ -691,6 +691,13 @@ enum TestAction {
     },
 }
 
+/// What a toplevel that has yet to map was told it will open as.
+struct Opening {
+    frame: icedtea_contract::Rectangle,
+    app_id: String,
+    fullscreen: bool,
+}
+
 pub struct State {
     pub window_manager: WindowManager,
     pub config: Config,
@@ -1051,9 +1058,9 @@ pub struct State {
     /// dies unmapped (`forget_toplevel`), so this never outgrows the set of
     /// unmapped toplevels.
     pending_decorations: HashMap<crate::wayland::ToplevelKey, Option<bool>>,
-    /// The toplevels between their initial commit and their mapping: the only
-    /// unmapped ones that may be sent a configure.
-    opening: HashSet<crate::wayland::ToplevelKey>,
+    /// The toplevels between their initial commit and their mapping, with what
+    /// each was last told: the only unmapped ones that may be sent a configure.
+    opening: HashMap<crate::wayland::ToplevelKey, Opening>,
     /// Every live wlr-layer-shell surface's model-side bookkeeping, keyed
     /// by the library's own id. Populated at `new_layer_surface`, kept
     /// current on every `layer_surface_commit`, and removed only at
@@ -1489,7 +1496,7 @@ impl State {
             icon_wake_source: None,
             next_title_generation: 0,
             pending_decorations: HashMap::new(),
-            opening: HashSet::new(),
+            opening: HashMap::new(),
             layers: HashMap::new(),
             layer_focus: None,
             next_layer_sequence: 0,
@@ -6339,10 +6346,7 @@ impl State {
     /// mapped, and its window's if it was.
     ///
     /// The size is that of the content, not of the frame.
-    fn stage_opening(&self, toplevel: &wlr::Toplevel<'_>) {
-        let Some(runtime) = self.wayland.runtime() else {
-            return;
-        };
+    fn stage_opening(&mut self, toplevel: &wlr::Toplevel<'_>) {
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
         let window = self
             .wayland
@@ -6377,20 +6381,35 @@ impl State {
                 )
             }
         };
-        let app_id = toplevel.app_id().unwrap_or_default();
-        let ssd = crate::decoration::has_ssd(&app_id, self.opening_decorations(key), fullscreen);
-        let content = crate::decoration::content_rect(frame, ssd);
-        let id = toplevel.id();
-        runtime.set_toplevel_size(id, content.width, content.height);
-        runtime.set_toplevel_maximized(id, maximized);
-        runtime.set_toplevel_fullscreen(id, fullscreen);
+        let opening = Opening {
+            frame,
+            app_id: toplevel.app_id().unwrap_or_default(),
+            fullscreen,
+        };
+        self.stage_opening_size(key, &opening);
+        if let Some(runtime) = self.wayland.runtime() {
+            runtime.set_toplevel_maximized(toplevel.id(), maximized);
+            runtime.set_toplevel_fullscreen(toplevel.id(), fullscreen);
+        }
+        self.opening.insert(key, opening);
+    }
+
+    /// Stage the size of what `opening` leaves for the content, which is less
+    /// under a title bar.
+    fn stage_opening_size(&self, key: crate::wayland::ToplevelKey, opening: &Opening) {
+        let requested = self.opening_decorations(key);
+        let ssd = crate::decoration::has_ssd(&opening.app_id, requested, opening.fullscreen);
+        let content = crate::decoration::content_rect(opening.frame, ssd);
+        if let Some(runtime) = self.wayland.runtime() {
+            runtime.set_toplevel_size(key.0, content.width, content.height);
+        }
     }
 
     /// [`Self::stage_opening`] again, for a client that changes its mind
     /// before it maps. Not before its initial commit, when wlroots aborts on a
     /// configure and `initial_commit` is still to come.
-    fn restage_opening(&self, key: crate::wayland::ToplevelKey, toplevel: &wlr::Toplevel<'_>) {
-        if self.opening.contains(&key) {
+    fn restage_opening(&mut self, key: crate::wayland::ToplevelKey, toplevel: &wlr::Toplevel<'_>) {
+        if self.opening.contains_key(&key) {
             self.stage_opening(toplevel);
         }
     }
@@ -7700,7 +7719,6 @@ impl wlr::ToplevelHandler for State {
                 wlr::DecorationMode::ClientSide
             },
         );
-        self.opening.insert(key);
         self.stage_opening(toplevel);
     }
 
@@ -7896,12 +7914,13 @@ impl wlr::ToplevelHandler for State {
     /// run -- has its preference parked in `pending_decorations` and is
     /// still answered here, because a request must never be left unanswered
     /// (the dispatch layer would otherwise impose its own blanket
-    /// server-side default). That answer is made from the preference alone:
-    /// there is no app-id to read from a bare `ToplevelId`. It is only
-    /// provisional, and it is *staged* rather than sent while the surface is
-    /// uninitialized, so `initial_commit` -- which has both the app-id and
-    /// the parked preference -- overwrites it before anything reaches the
-    /// client (review finding L1).
+    /// server-side default). Before the initial commit that answer is made
+    /// from the preference alone: there is no app-id to read from a bare
+    /// `ToplevelId`. It is only provisional, and it is *staged* rather than
+    /// sent while the surface is uninitialized, so `initial_commit` -- which
+    /// has both the app-id and the parked preference -- overwrites it before
+    /// anything reaches the client (review finding L1). After it, `opening`
+    /// has the app-id, and the size goes with the answer.
     fn request_decoration_mode(
         &mut self,
         id: wlr::ToplevelId,
@@ -7917,9 +7936,13 @@ impl wlr::ToplevelHandler for State {
         };
         let key = crate::wayland::ToplevelKey::new(id);
         let window = self.wayland.window_for(key);
-        let (app_id, fullscreen) = match window.and_then(|w| self.window_manager.get(w)) {
-            Some(w) => (w.app_id.clone(), w.fullscreen),
-            None => (String::new(), false),
+        let app_id = match window.and_then(|w| self.window_manager.get(w)) {
+            Some(w) => w.app_id.clone(),
+            None => self
+                .opening
+                .get(&key)
+                .map(|opening| opening.app_id.clone())
+                .unwrap_or_default(),
         };
         match window {
             Some(window) => {
@@ -7931,13 +7954,20 @@ impl wlr::ToplevelHandler for State {
             }
         }
 
-        let ssd = crate::decoration::has_ssd(&app_id, requested, fullscreen);
+        // Whether it is fullscreen is left out, as in `initial_commit`: nobody
+        // draws a title bar then, and the client is not asked again when it no
+        // longer is.
+        let ssd = crate::decoration::has_ssd(&app_id, requested, false);
         let mode = if ssd {
             wlr::DecorationMode::ServerSide
         } else {
             wlr::DecorationMode::ClientSide
         };
         self.wayland.set_decoration_mode(key, mode);
+        // Its first frame has a title bar over it, or none, by this answer.
+        if let Some(opening) = self.opening.get(&key) {
+            self.stage_opening_size(key, opening);
+        }
 
         // The band may have to appear or vanish, and the client's content
         // rect changes with it. A window that isn't in the model yet has

@@ -121,6 +121,10 @@ gets until then already have the size and state it asked for last, and the
 window takes them when it is registered, maximized before fullscreen. It goes
 back to the size and place it would have opened with.
 
+So does a change of who draws the title bar: the size leaves room for ours, or
+no longer does. The mode a client is told never depends on whether it is
+fullscreen, as it is not told again when it stops being so.
+
 ### Slice 4 — SSD proper decorations (`wlr` 0.20.8: xdg-decoration)
 
 `wlr` addition: `zxdg_decoration_manager_v1` negotiation surfaced as

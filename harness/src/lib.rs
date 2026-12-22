@@ -2789,15 +2789,31 @@ impl PopupHandles {
 pub enum Ask {
     Maximize(bool),
     Fullscreen(bool),
+    /// A title bar drawn by the compositor, by the client itself, or by
+    /// whichever of them the compositor likes.
+    TitleBar(Option<bool>),
 }
 
 impl Ask {
-    fn send(self, toplevel: &xdg_toplevel::XdgToplevel) {
+    fn send(
+        self,
+        toplevel: &xdg_toplevel::XdgToplevel,
+        decoration: Option<&zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    ) {
+        use zxdg_toplevel_decoration_v1::Mode;
         match self {
             Ask::Maximize(true) => toplevel.set_maximized(),
             Ask::Maximize(false) => toplevel.unset_maximized(),
             Ask::Fullscreen(true) => toplevel.set_fullscreen(None),
             Ask::Fullscreen(false) => toplevel.unset_fullscreen(),
+            Ask::TitleBar(on) => {
+                let decoration = decoration.expect("a decorated client");
+                match on {
+                    Some(true) => decoration.set_mode(Mode::ServerSide),
+                    Some(false) => decoration.set_mode(Mode::ClientSide),
+                    None => decoration.unset_mode(),
+                }
+            }
         }
     }
 }
@@ -2942,7 +2958,7 @@ fn map_empty_toplevel(
         manager.get_toplevel_decoration(&toplevel, qh, ())
     });
     for &ask in &state.asks {
-        ask.send(&toplevel);
+        ask.send(&toplevel, decoration.as_ref());
     }
     // The initial-commit handshake: an empty commit, then wait for the
     // compositor's first configure (acked inside the `Dispatch` impl).
@@ -2968,7 +2984,7 @@ fn map_empty_toplevel(
     }
     for ask in std::mem::take(&mut state.second_thoughts) {
         let before = state.configures;
-        ask.send(&toplevel);
+        ask.send(&toplevel, decoration.as_ref());
         while state.configures == before {
             assert!(Instant::now() < deadline, "no answer to {ask:?}");
             queue.roundtrip(state).expect("ask roundtrip");
@@ -3392,7 +3408,11 @@ impl TestClient {
         asks: &[Ask],
         second_thoughts: &[Ask],
     ) -> TestClient {
-        Self::map_with(socket, app_id, app_id, false, |state, _| {
+        let decorated = asks
+            .iter()
+            .chain(second_thoughts)
+            .any(|ask| matches!(ask, Ask::TitleBar(_)));
+        Self::map_with(socket, app_id, app_id, decorated, |state, _| {
             state.asks = asks.to_vec();
             state.second_thoughts = second_thoughts.to_vec();
         })

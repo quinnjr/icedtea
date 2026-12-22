@@ -1023,6 +1023,42 @@ fn a_client_that_takes_its_request_back_before_it_maps_opens_as_any_other() {
     }
 }
 
+/// A client that changes who draws its title bar once it is configured has the
+/// size for that from its first frame, and is told the same mode as it gets.
+///
+/// Mutation check: do not stage the size anew in `request_decoration_mode`, or
+/// answer with the mode for a fullscreen window there.
+#[test]
+fn a_client_that_changes_its_title_bar_before_it_maps_opens_at_the_right_size() {
+    let whole = (640, 400);
+    let output = (1280, 720);
+    let (bar, none) = (Ask::TitleBar(Some(true)), Ask::TitleBar(Some(false)));
+    let either = Ask::TitleBar(None);
+    let (large, normal) = (Ask::Fullscreen(true), Ask::Fullscreen(false));
+    for (first, then, size, mode) in [
+        (&[][..], &[none][..], whole, 1),
+        (&[bar], &[none], whole, 1),
+        (&[none], &[bar], NORMAL_CONTENT, 2),
+        (&[none], &[bar, none], whole, 1),
+        // Which is no title bar for an app of this name.
+        (&[bar], &[either], whole, 1),
+        // No title bar over what fills the screen, whoever would draw it.
+        (&[none, large], &[bar], output, 2),
+        (&[none, large], &[bar, normal], NORMAL_CONTENT, 2),
+        (&[bar, large], &[none, normal], whole, 1),
+    ] {
+        let what = format!("{first:?}, then {then:?}");
+        let comp = Compositor::spawn();
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "org.gtk.App", first, then);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{what}");
+        assert_eq!(client.last_configure(), Some(size), "{what}");
+        assert_eq!(client.decoration_mode(), Some(mode), "{what}");
+        client.detach();
+    }
+}
+
 /// A window that was unmapped comes back as it stands by then, whether that
 /// was decided before or after it went, from its first frame.
 ///
