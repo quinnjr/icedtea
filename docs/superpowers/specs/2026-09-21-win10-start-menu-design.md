@@ -222,6 +222,9 @@ closes it, and every action closes it. The menus:
 line: the entry's program and arguments follow it as separate arguments, so a
 terminal that needs an option for that gets it there (`alacritty -e`). No shell
 reads any of it. When that terminal is not installed the menu says so.
+Super+Return (the `spawn:terminal` action, whatever key it is bound to) opens
+the same terminal, without a trailing `-e`, `-x` or `--`. Settings has the
+command on its Behavior page.
 
 Right-click plumbing: the launcher's rows and tiles already receive pointer
 events; a right-button press opens the menu at the click point. No new event

@@ -1,4 +1,4 @@
-//! The Behavior page: three boolean switches and the snap gap.
+//! The Behavior page: three boolean switches, the snap gap and the terminal.
 //!
 //! Every control is a pure function of `model.working`; there is no populate
 //! pass and therefore no populate-vs-write-back guard (contract §2.2). The
@@ -8,7 +8,7 @@
 
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{self as w, GridExt, SpinButtonExt};
+use icedtea_ui::view::builders::{self as w, EntryExt, GridExt, SpinButtonExt};
 
 use crate::app::{Msg, SettingsModel};
 use crate::pages::appearance::SPIN_MAX_PX;
@@ -55,6 +55,19 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             .step(1.0)
             .id("behavior_snap_gap")
             .on_value_changed(Msg::SnapGapChanged),
+        ),
+        labeled_row(
+            4,
+            "Terminal",
+            w::entry(&b.terminal)
+                .placeholder("alacritty -e")
+                .tooltip(
+                    "Opened by Super+Return, and by apps that need a terminal. An app's command \
+                     is added at the end, after an option that takes one, if yours needs it.",
+                )
+                .id("behavior_terminal")
+                .hexpand(true)
+                .on_change(|command| Msg::TerminalEdited(command.to_string())),
         ),
     ];
 
@@ -103,12 +116,37 @@ mod tests {
             "behavior_hide_bar_on_fullscreen",
             "behavior_snap_enabled",
             "behavior_snap_gap",
+            "behavior_terminal",
         ] {
             assert!(
                 ids.contains(&id.to_string()),
                 "{id} is missing from {ids:?}"
             );
         }
+    }
+
+    /// The Terminal field shows the setting, and what is typed there is it.
+    // Mutation check: give the entry other text, or drop its `on_change` or
+    // the message's arm, and an assertion fails.
+    #[test]
+    fn the_terminal_field_edits_the_setting() {
+        use icedtea_ui::view::{EventKind, PropName};
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.model.working.behavior.terminal = "kitty".into();
+        let page = view(&m);
+        let entry = page
+            .children
+            .iter()
+            .find(|v| v.props.str(PropName::Id) == Some("behavior_terminal"))
+            .expect("the field");
+        assert_eq!(entry.props.str(PropName::Text), Some("kitty"));
+        let msg = entry
+            .handlers
+            .fire_text(EventKind::Change, "alacritty -e")
+            .expect("a message");
+        let _ = crate::app::update(&mut m, msg);
+        assert_eq!(m.model.working.behavior.terminal, "alacritty -e");
+        assert!(m.model.is_dirty());
     }
 
     #[test]

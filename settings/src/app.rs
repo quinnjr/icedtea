@@ -180,6 +180,7 @@ pub enum Msg {
     RaiseOnFocusToggled(bool),
     HideBarOnFullscreenToggled(bool),
     SnapEnabledToggled(bool),
+    TerminalEdited(String),
 
     /// One protocol message from the outputs connection, via `App::on_fd`.
     /// `Arc`, not `Rc`: `Msg` is `Send` (M5-D2).
@@ -455,6 +456,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.model.working.behavior.snap_enabled = on;
             Cmd::None
         }
+        Msg::TerminalEdited(command) => {
+            m.model.working.behavior.terminal = command;
+            Cmd::None
+        }
         Msg::Outputs(update) => {
             // The socket going dead needs one thing `on_outputs` (which only
             // ever touches the model) cannot express: a dead fd is
@@ -654,6 +659,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::RaiseOnFocusToggled(_)
         | Msg::HideBarOnFullscreenToggled(_)
         | Msg::SnapEnabledToggled(_)
+        | Msg::TerminalEdited(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
         | Msg::WorkspaceRenamed(..)
