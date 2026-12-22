@@ -76,6 +76,10 @@ struct Drawn {
     symbolic: bool,
 }
 
+/// How many colors of one icon to keep, stale ones included: the focused and
+/// the other title bars', now and before a palette change.
+const MAX_COLORS: usize = 4;
+
 /// One icon in one color, as last answered.
 #[derive(Clone)]
 struct Slot {
@@ -310,13 +314,21 @@ impl TitleIcons {
                 .iter()
                 .find(|slot| slot.fg == fg && slot.pixels == pixels)
                 .map(|slot| slot.serial);
-            slots.retain(|slot| !slot.stale && fg.is_some() && slot.fg != fg && slot.fg.is_some());
+            // The other colors stay, stale or not: until they are answered
+            // too, they are nearer to it than this one.
+            slots.retain(|slot| fg.is_some() && slot.fg != fg && slot.fg.is_some());
             slots.push(Slot {
                 fg,
                 pixels,
                 serial: known.unwrap_or(self.serial),
                 stale: false,
             });
+            // Those of a palette that is gone are not asked for again.
+            while slots.len() > MAX_COLORS
+                && let Some(old) = slots.iter().position(|slot| slot.stale)
+            {
+                slots.remove(old);
+            }
         }
         // Also when its window has changed its app since: it asks again then.
         true
@@ -557,6 +569,50 @@ mod tests {
         // And the same app's next window asks even though its icon is known.
         icons.app_icon(WindowId(3), "absent", FG);
         assert_eq!(icons.waiting.len(), 1);
+    }
+
+    /// A symbolic icon that is being asked for again shows in its own color,
+    /// whichever color is answered first; and old palettes do not pile up.
+    // Mutation check: drop stale slots in `take`, or the `MAX_COLORS` loop, and
+    // an assertion fails.
+    #[test]
+    fn a_stale_color_stands_in_for_itself() {
+        const FAINT: [u8; 4] = [255, 255, 0, 100];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut icons, _) = table(dir.path());
+        let symbolic = "icedtea-test-symbolic";
+        let answer = |icons: &TitleIcons, fg: [u8; 4]| Answer {
+            asker: Asker::All(symbolic, fg),
+            name: Name::Icon(symbolic),
+            fg,
+            epoch: icons.epoch,
+            drawn: Some(Drawn {
+                pixels: vec![fg[3]; 4],
+                symbolic: true,
+            }),
+            changed: false,
+        };
+        let pixels = |icons: &TitleIcons, fg| match icons.shown(&Name::Icon(symbolic), fg) {
+            Shown::Icon(pixels, _) => pixels[0],
+            other => panic!("{other:?}"),
+        };
+        for fg in [FAINT, FG] {
+            let answer = answer(&icons, fg);
+            icons.take(answer);
+        }
+        for first in [FG, FAINT] {
+            icons.refresh();
+            let answer = answer(&icons, first);
+            icons.take(answer);
+            assert_eq!(pixels(&icons, FG), 255);
+            assert_eq!(pixels(&icons, FAINT), 100);
+        }
+        for palette in 0..20 {
+            icons.refresh();
+            let answer = answer(&icons, [palette, 0, 0, 255]);
+            icons.take(answer);
+        }
+        assert_eq!(icons.slots[&Name::Icon(symbolic)].len(), MAX_COLORS);
     }
 
     /// The worker wakes the loop, and only when it has something to say.
