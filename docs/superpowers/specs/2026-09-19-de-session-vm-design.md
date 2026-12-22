@@ -258,6 +258,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
 | The output whose lock screen has the keyboard is unplugged or powered off | the lock screen on another output has it |
 | An output was off when the session was locked, or cannot be lit | it stays so, and the locker does not wait for it |
+| No frame gets to an output that is on | not told of as locked; after 4 s a notice with its name, over the lock screen, until it works, is off or is unplugged |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
@@ -289,33 +290,43 @@ one on or off is told to the clients that arrange outputs.
   which reads its own only once, tries for 5 s.
 
 *What is left to `wlr`.* It has no way to start out locked, hence the private
-client.
+client. Nothing is painted before that has the lock.
 
-*Who may lock.* The compositor refuses a lock that it does not want. What tells the
-session's own locker from another client is not its process id, which a client that
-connected earlier may have had, but its connection: the session daemon asks the
-compositor for one (`LockerConnection()`), and the compositor connects to its own
-socket and hands that over. The process at the other end of it is then the
-compositor itself, for good, and no other client can have that. The locks that the
-compositor takes itself are made the same way. The rule:
+*Who may lock.* Whoever holds the lock can end it without a password, so the
+compositor refuses a lock that it does not want. The rule:
 
-- A client with a security context, a sandboxed app, may never lock.
+- An app in a sandbox, which is a client with a security context, may never lock.
 - A session that is not locked may be locked by any other client. So `swaylock`
   from a key binding or a terminal works as before, and can unlock what it locked.
-- A session that is locked already may only be taken over through a connection that
-  the compositor made. A locker that was started by hand and crashed is replaced by
-  the configured one, and not by another that is started by hand.
+- A session that is locked already is only given to the compositor itself, which
+  locks before sleep and after a crash, and to a client that comes through the socket
+  for lockers. A locker that was started by hand and crashed is replaced by the
+  configured one, and not by another that is started by hand.
 
-This does not keep out a program that runs as the user outside of any sandbox: that
-could as well change `locker_command`.
+The socket for lockers is a second one, `icedtea-locker-wayland-0` for `wayland-0`,
+which the compositor opens when the session daemon asks for it (`LockerDisplay()`). It
+has a security context of its own by which the compositor knows who came through it,
+with a random number in it, as anyone can give theirs any name. `locker_command` finds
+it as its `WAYLAND_DISPLAY`. So it may be a script, or `chayang -d 10 && swaylock`:
+each program in it comes through that socket. Only a command that has something else
+start the locker, like `systemd-run` or the bus, does not get there. That one can lock
+an open session, but not take over after a crash or the compositor's own lock.
 
-The locker gets the connection as `WAYLAND_SOCKET` if `locker_command` runs one
-program that is no script. A connection serves one client only, and what a script or
-a list of commands starts first, to dim the screen or to take a picture of it, would
-use it up. These find it in `ICEDTEA_LOCKER_SOCKET`, for the locker alone:
-`chayang -d 10 && WAYLAND_SOCKET=$ICEDTEA_LOCKER_SOCKET swaylock`. Without that they
-lock through the common socket, which works for the first lock and not for replacing
-a locker that crashed.
+**This does not keep out a program that runs as the user outside of any sandbox.** Such
+a one can ask for the socket as well, or connect to it, and so take over a lock whose
+locker has died and unlock. It could also change `locker_command`. The same goes for
+whatever the locker itself starts, and for an app in a sandbox that may talk to
+`org.icedtea.Compositor` and also gets to see the runtime directory.
+
+A sandboxed app is refused the lock and nothing else. It finds the same protocols as
+any other client, also those to take pictures of the screen, to read the clipboard, to
+type and point, to draw over everything, and to arrange the outputs: `wlr` offers no
+filter for them yet.
+
+*A display that does not show the lock.* As long as one that is on has not shown a
+frame without the desktop, the session does not count as locked for anyone who asks,
+and no locker is told that it is, and one that is not may not unlock. After 4 s a
+notice says so and names the display. To switch it off or to unplug it helps.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why

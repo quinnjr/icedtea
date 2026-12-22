@@ -6,8 +6,6 @@
 //! adapter over `zbus::blocking::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
-use std::os::fd::OwnedFd;
-
 use icedtea_contract::LockScreenState;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -47,7 +45,7 @@ const QUIT_MEMBER: &str = "Quit";
 /// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
 const LOCK_SCREEN_MEMBER: &str = "LockScreen";
 const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
-const LOCKER_CONNECTION_MEMBER: &str = "LockerConnection";
+const LOCKER_DISPLAY_MEMBER: &str = "LockerDisplay";
 const LOCK_COUNT_MEMBER: &str = "LockCount";
 
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
@@ -118,8 +116,8 @@ pub trait WmClient {
     fn wayland_display(&self) -> Option<String> {
         None
     }
-    /// A connection to it that it knows for its session daemon's, for a locker.
-    fn locker_connection(&self) -> Option<OwnedFd> {
+    /// The socket by which it knows this daemon's lockers, for them alone.
+    fn locker_display(&self) -> Option<String> {
         None
     }
     /// How often it was locked since that compositor started. `None` if it does not
@@ -290,14 +288,12 @@ impl WmClient for ZbusWmClient {
             .ok()
     }
 
-    fn locker_connection(&self) -> Option<OwnedFd> {
-        let connection = self
-            .call(LOCKER_CONNECTION_MEMBER)
-            .and_then(|reply| reply.body().deserialize::<zbus::zvariant::OwnedFd>());
-        connection
-            .inspect_err(|err| tracing::warn!(%err, "no connection for the locker"))
+    fn locker_display(&self) -> Option<String> {
+        let path = self
+            .call(LOCKER_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        path.inspect_err(|err| tracing::warn!(%err, "no socket for the locker"))
             .ok()
-            .map(Into::into)
     }
 
     fn lock_count(&self) -> Option<u32> {

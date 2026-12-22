@@ -439,6 +439,11 @@ pub fn create_compat_globals(
     display: &wlr::Display,
     backend: &wlr::Backend,
 ) {
+    // Lets a sandbox say which clients are in it. `State::may_lock` goes by that, and
+    // so do the lockers of the session daemon, which have a context of their own.
+    if let Err(err) = runtime.create_security_context_manager(display) {
+        tracing::error!(%err, "security contexts are unavailable; a locker that dies is not replaced");
+    }
     // A2 batch-1 passive protocols: none of these change client-visible
     // behavior on their own, they just let clients discover/opt into finer
     // scaling, buffer, and geometry hints. Non-fatal, same tone as every

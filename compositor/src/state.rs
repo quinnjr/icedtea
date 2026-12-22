@@ -972,6 +972,9 @@ pub struct State {
     /// output by itself.
     #[doc(hidden)]
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The name of an output that gets no frame, as one whose commits all fail.
+    #[doc(hidden)]
+    pub stuck_output_for_test: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// What a test does from inside the loop: there are no outputs outside of it.
     #[cfg(test)]
     in_loop: Option<InLoop>,
@@ -1714,6 +1717,7 @@ impl State {
             displays_loaded: true,
             first_load: None,
             cannot_light_for_test: Default::default(),
+            stuck_output_for_test: Default::default(),
             background: None,
             shutdown_source: None,
             cmd_rx: None,
@@ -7412,13 +7416,23 @@ impl wlr::OutputHandler for State {
                 }
             }
         }
+        // It would show what is not to be seen. It is asked for again once locked.
+        if self.lock_is_missing() {
+            return;
+        }
         let Some(runtime) = self.wayland.runtime() else {
             return;
         };
+        let stuck = self.stuck_output_for_test.lock();
+        if stuck.is_ok_and(|stuck| stuck.is_some() && stuck.as_deref() == output.name().as_deref())
+        {
+            return;
+        }
         // A rejected commit is routine — wlroots rejects one when nothing
         // changed — so it is logged at debug and never escalated.
-        if let Err(err) = runtime.commit_output(output) {
-            tracing::debug!(?err, "scene commit rejected");
+        match runtime.commit_output(output) {
+            Ok(_) => self.output_painted(output.id()),
+            Err(err) => tracing::debug!(?err, "scene commit rejected"),
         }
     }
 
@@ -9537,10 +9551,10 @@ impl wlr::SeatHandler for State {
     }
 
     fn session_lock_requested(&mut self, request: &wlr::SessionLockRequest) -> bool {
-        let is_sandboxed = request.security_context().is_some();
-        let may = self.may_lock(request.pid(), is_sandboxed);
+        let asker = crate::lock::Asker::of(request);
+        let may = self.may_lock(asker);
         if !may {
-            tracing::warn!(pid = ?request.pid(), is_sandboxed, "refusing to let a client lock");
+            tracing::warn!(pid = ?request.pid(), ?asker, "refusing to let a client lock");
         }
         may
     }
