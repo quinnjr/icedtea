@@ -7,8 +7,6 @@
 use std::time::Duration;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
-use icedtea_registry::Registry;
-use icedtea_registry_schema::Config;
 
 /// How long [`ReloadClient::on_bus`] waits for a session bus to hand it a
 /// connection.
@@ -125,21 +123,6 @@ fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
         .ok()
         .flatten()
         .ok_or(())
-}
-
-/// Persist what differs in `cfg` from `since` to the registry (via
-/// [`crate::model::apply`]) then ask the
-/// compositor to reload. The write is unconditional; the reload is
-/// best-effort and never turns a successful write into an `Err`. With the
-/// outcome come the paths that [`crate::model::apply`] did not write.
-pub fn apply_and_reload(
-    cfg: &Config,
-    since: &[&Config],
-    registry: &Registry,
-    client: &ReloadClient,
-) -> Result<(ReloadOutcome, Vec<String>), String> {
-    let left = crate::model::apply(cfg, since, registry)?;
-    Ok((client.reload(), left))
 }
 
 #[cfg(test)]

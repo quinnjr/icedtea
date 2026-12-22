@@ -172,7 +172,7 @@ pub struct Workers {
 
 /// How long [`Workers::shutdown`] waits for a worker to finish what it is
 /// doing. The long case is an Apply that waits behind a blocking `ReloadConfig`, which has
-/// 20 s.
+/// 20 s. The reload after those that wait may be cut short: they are saved by then.
 pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl Workers {

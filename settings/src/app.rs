@@ -1308,14 +1308,11 @@ pub(crate) mod tests {
         m.model.working.keybindings.remove("close").expect("bound");
 
         let shipped = std::sync::Arc::new(m.model.working.clone());
-        let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus");
-        let client = crate::compositor_reload::ReloadClient::on_bus(nowhere);
-        let result = crate::compositor_reload::apply_and_reload(
-            &shipped,
-            &[&m.model.saved],
-            &registry,
-            &client,
-        );
+        let apply = |cfg: &Config, saved: &Config| {
+            let left = crate::model::apply(cfg, &[saved], &registry)?;
+            Ok((ReloadOutcome::CompositorAbsent, left))
+        };
+        let result = apply(&shipped, &m.model.saved);
         update(&mut m, Msg::Applied { shipped, result });
 
         assert!(m.is_dirty(), "the terminal is not saved");
@@ -1343,9 +1340,7 @@ pub(crate) mod tests {
         registry.unset(behavior::TERMINAL).expect("unset");
         assert!(m.is_dirty());
         let shipped = std::sync::Arc::new(m.model.working.clone());
-        let since = [&m.model.saved];
-        let result =
-            crate::compositor_reload::apply_and_reload(&shipped, &since, &registry, &client);
+        let result = apply(&shipped, &m.model.saved);
         update(&mut m, Msg::Applied { shipped, result });
         assert!(!m.is_dirty());
         let stored = Config::load(&registry).expect("it loads");

@@ -6,13 +6,14 @@
 //! arrives here as a [`ReloadRequest`] and every answer leaves as a
 //! `Msg::Applied` on the inbox.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use icedtea_contract::COMPOSITOR_IFACE;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
-use crate::compositor_reload::{ReloadClient, ReloadOutcome, apply_and_reload};
+use crate::compositor_reload::{ReloadClient, ReloadOutcome};
 
 /// What the loop thread asks the worker for.
 pub enum ReloadRequest {
@@ -152,22 +153,44 @@ pub fn spawn_worker_on_bus(
         .name("settings-reload".to_string())
         .spawn(move || {
             let client = ReloadClient::on_bus(address.as_deref());
-            while let Ok(request) = rx.recv() {
-                let ReloadRequest::Apply {
-                    cfg,
-                    since,
-                    registry,
-                    mut answer,
-                } = request
-                else {
-                    return;
+            let mut queue = VecDeque::new();
+            while let Some(first) = queue.pop_front().or_else(|| rx.recv().ok()) {
+                queue.push_front(first);
+                queue.extend(rx.try_iter());
+                // The app waits for us, but not for a reload after each: all is saved
+                // first then.
+                let is_last = |request: &ReloadRequest| matches!(request, ReloadRequest::Shutdown);
+                let is_closing = queue.iter().any(is_last);
+                let count = if is_closing { queue.len() } else { 1 };
+                let mut written = Vec::new();
+                for request in queue.drain(..count) {
+                    let ReloadRequest::Apply {
+                        cfg,
+                        since,
+                        registry,
+                        mut answer,
+                    } = request
+                    else {
+                        break;
+                    };
+                    let since: Vec<_> = since.iter().collect();
+                    answer.may_be_stored = true;
+                    written.push((answer, crate::model::apply(&cfg, &since, &registry)));
+                }
+                let is_any_saved = written.iter().any(|(_, result)| result.is_ok());
+                let outcome = match is_any_saved {
+                    true => client.reload(),
+                    false => ReloadOutcome::CompositorAbsent,
                 };
-                let since: Vec<_> = since.iter().collect();
-                answer.may_be_stored = true;
                 // The snapshot travels back with the answer: `update`
                 // re-baselines `saved` from *this* config, not from whatever
                 // the working copy has become while the write was in flight.
-                answer.give(apply_and_reload(&cfg, &since, &registry, &client));
+                for (answer, result) in written {
+                    answer.give(result.map(|left| (outcome, left)));
+                }
+                if is_closing {
+                    return;
+                }
             }
         })
         // Fix wave: `.expect` here panicked the whole app at boot under
