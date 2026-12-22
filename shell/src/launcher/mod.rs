@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use icedtea_ui::icons::desktop::AppIcon;
-use icedtea_ui::icons::entry::{desktop_paths, read_entry, scan};
+use icedtea_ui::icons::entry::{find, scan};
 
 use icedtea_registry_schema::{TileGroup, default_tile_size};
 
@@ -330,14 +330,10 @@ impl From<&str> for TaskbarPin {
 /// left out: its button could not do anything. The saved list keeps it, so the
 /// pin is back when the app is.
 pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin> {
-    let paths = desktop_paths(dirs);
     ids.iter()
         .filter_map(|id| {
-            let entry = paths
-                .iter()
-                .filter(|path| path.file_stem().is_some_and(|stem| stem == id.as_str()))
-                .filter_map(|path| read_entry(id, path))
-                .find(|entry| entry.shown() && entry.launchable())?;
+            let (_, entry) =
+                find(id, dirs).filter(|(_, entry)| entry.shown() && entry.launchable())?;
             Some(TaskbarPin {
                 id: id.clone(),
                 wm_class: entry.wm_class,

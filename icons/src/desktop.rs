@@ -167,8 +167,8 @@ impl Probe {
 }
 
 impl AppIcons {
-    /// A resolver over `dirs`, in precedence order (the first dir's copy of
-    /// a desktop id that shows wins), and `theme`. Nothing is read until the first
+    /// A resolver over `dirs`, in precedence order ([`entry::scan`] says which copy of
+    /// a desktop id wins), and `theme`. Nothing is read until the first
     /// lookup.
     #[must_use]
     pub fn new(dirs: Vec<PathBuf>, theme: IconTheme) -> AppIcons {
@@ -487,9 +487,9 @@ mod tests {
     }
 
     // The user's copy counts though it names no icon, as in the Start menu;
-    // one that is hidden from menus does not hide the system's.
-    // Mutation check: skip entries without an `Icon=` in `entry::scan`, or
-    // keep the first copy whether it shows or not.
+    // one that hides the app is still the last word on it.
+    // Mutation check: skip entries without an `Icon=` in `entry::counting`, or
+    // go on to the next copy after a hidden one.
     #[test]
     fn the_entry_that_counts_is_the_one_the_start_menu_shows() {
         let user = tempfile::tempdir().expect("tempdir");
@@ -512,8 +512,8 @@ mod tests {
         let mut icons = AppIcons::new(dirs, theme());
         for (app, icon) in [
             ("plain", GENERIC_APP_ICON),
-            ("off", "document-open"),
-            ("gone", "document-open"),
+            ("off", "dual"),
+            ("gone", GENERIC_APP_ICON),
             ("helper", "dual"),
         ] {
             assert_eq!(icons.icon_for(app), AppIcon::Named(icon.into()), "{app}");

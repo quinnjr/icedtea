@@ -1460,15 +1460,36 @@ fn strip_exec_field_codes(raw: &str) -> String {
     stripped.replace(ESCAPED, "%")
 }
 
-/// Parse one `.desktop` file's text down to what launching it takes, mirroring
-/// the Task 1 entry rules (`icons/src/entry.rs`): requires a
-/// `[Desktop Entry]` group with a non-empty `Name` (any `Name[locale]`
-/// variant counts) and a non-empty `Exec` (first occurrence of each plain
-/// key wins); honors `NoDisplay=true`, `Hidden=true` and the `OnlyShowIn`/`NotShowIn`
-/// gating against [`SHOW_IN_ENV`]. Returns `None` for anything hidden or
-/// malformed -- the `SpawnApp` caller must then spawn nothing.
-/// `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
+/// What one copy of an app's `.desktop` entry says about launching the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesktopCopy {
+    /// Nothing: it is no entry, or lacks a name or program. A copy in a later
+    /// dir may do.
+    Broken,
+    /// Not to: it is hidden, not for this desktop, or not installed. Copies in
+    /// later dirs are not to be looked at.
+    Refused,
+    /// With this. Later copies are not looked at here either.
+    Launch(LaunchEntry),
+}
+
+/// Parse one `.desktop` file's text down to what launching it takes; `None`
+/// for anything hidden or malformed, which the `SpawnApp` caller must not
+/// spawn. `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
 pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
+    match parse_desktop_copy(text) {
+        DesktopCopy::Launch(entry) => Some(entry),
+        DesktopCopy::Broken | DesktopCopy::Refused => None,
+    }
+}
+
+/// Parse one `.desktop` file's text, mirroring the entry rules of
+/// `icons/src/entry.rs`: requires a `[Desktop Entry]` group with a non-empty
+/// `Name` (any `Name[locale]` variant counts) and a non-empty `Exec` (first
+/// occurrence of each plain key wins); honors `TryExec`, `NoDisplay=true`,
+/// `Hidden=true` and the `OnlyShowIn`/`NotShowIn` gating against
+/// [`SHOW_IN_ENV`].
+fn parse_desktop_copy(text: &str) -> DesktopCopy {
     let mut in_entry_group = false;
     let mut seen_entry_group = false;
     let mut locale_name: Option<String> = None;
@@ -1506,23 +1527,22 @@ pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
             .or_insert_with(|| value.to_string());
     }
     if !seen_entry_group {
-        return None;
+        return DesktopCopy::Broken;
     }
-    locale_name
-        .or_else(|| values.get("Name").cloned())
-        .filter(|name| !name.is_empty())?;
-    let exec = values
-        .get("Exec")
-        .cloned()
-        .filter(|exec| !exec.is_empty())?;
+    // Before the rest: a copy that only hides the app needs no more.
     let hidden = ["NoDisplay", "Hidden"].into_iter().any(|key| {
         values
             .get(key)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     });
     if hidden {
-        return None;
+        return DesktopCopy::Refused;
     }
+    let named = locale_name.is_some() || values.get("Name").is_some_and(|name| !name.is_empty());
+    let exec = values.get("Exec").filter(|exec| !exec.is_empty()).cloned();
+    let (true, Some(exec)) = (named, exec) else {
+        return DesktopCopy::Broken;
+    };
     let listed = |key: &str| -> Vec<&str> {
         values
             .get(key)
@@ -1536,10 +1556,10 @@ pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
     };
     let only_show_in = listed("OnlyShowIn");
     if !only_show_in.is_empty() && !only_show_in.contains(&SHOW_IN_ENV) {
-        return None;
+        return DesktopCopy::Refused;
     }
     if listed("NotShowIn").contains(&SHOW_IN_ENV) {
-        return None;
+        return DesktopCopy::Refused;
     }
     // A `TryExec` binary that is not installed means the entry is stale --
     // skip it (silently: stale files are routine, not suspicious) rather
@@ -1548,12 +1568,12 @@ pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
         .get("TryExec")
         .is_some_and(|prog| !try_exec_resolves(prog))
     {
-        return None;
+        return DesktopCopy::Refused;
     }
     let terminal = values
         .get("Terminal")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    Some(LaunchEntry { exec, terminal })
+    DesktopCopy::Launch(LaunchEntry { exec, terminal })
 }
 
 /// What launching one `.desktop` entry takes.
@@ -5132,26 +5152,34 @@ impl State {
             // accepted: swapping a real file for a link in the gap still
             // requires write access to the root, which is already the
             // trusted-writer boundary `default_app_dirs` documents.)
-            let is_link = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta.is_symlink(),
-                Err(_) => continue,
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
             };
-            if is_link {
+            if meta.is_symlink() {
                 tracing::warn!(%app_id, "SpawnApp: refusing symlinked desktop file");
+                continue;
+            }
+            // Not a pipe, say, which would block the loop.
+            if !meta.is_file() {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            // First readable hit wins: `app_dirs` order is the shadowing
-            // order, and a hit that parses to hidden/malformed keeps
-            // looking -- a user overlay shadows a system file only when it
-            // itself resolves.
-            if let Some(entry) = parse_desktop_exec(&text) {
-                return Some(LaunchEntry {
-                    exec: strip_exec_field_codes(&entry.exec),
-                    ..entry
-                });
+            // `app_dirs` order is the shadowing order, and the first copy that
+            // says anything has the last word: the user's may hide the app, or
+            // delete it, and the system's is then not launched instead.
+            // SYNC: `counting` in icons/src/entry.rs; launcher_parity test is
+            // the sync gate.
+            match parse_desktop_copy(&text) {
+                DesktopCopy::Broken => {}
+                DesktopCopy::Refused => return None,
+                DesktopCopy::Launch(entry) => {
+                    return Some(LaunchEntry {
+                        exec: strip_exec_field_codes(&entry.exec),
+                        ..entry
+                    });
+                }
             }
         }
         None

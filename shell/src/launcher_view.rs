@@ -37,7 +37,7 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
-use icedtea_ui::icons::entry::{desktop_paths, read_entry, try_exec_resolves};
+use icedtea_ui::icons::entry::{self, desktop_paths, try_exec_resolves};
 
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image};
 use crate::compositor_client::CompositorCommands;
@@ -1033,16 +1033,11 @@ impl LauncherModel {
     /// exactly as it opens a file). An unknown id is a status line, never a
     /// panic, and never a silent no-op.
     ///
-    /// The match mirrors [`DesktopIndex::scan`]'s predicate and first-dir
-    /// precedence: a `NoDisplay`/filtered user-dir copy is skipped so the
-    /// visible system copy the menu actually shows is the one opened. An id
-    /// whose every copy is filtered is not in the index, and reports like
-    /// an unknown id.
+    /// It is the copy the menu shows. An app that is hidden is not in the
+    /// index, and reports like an unknown id.
     fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
-        let Some(path) = desktop_paths(&self.dirs).into_iter().find(|path| {
-            path.file_stem().is_some_and(|stem| stem == id)
-                && read_entry(id, path).is_some_and(|entry| entry.shown())
-        }) else {
+        let found = entry::find(id, &self.dirs).filter(|(_, entry)| entry.shown());
+        let Some((path, _)) = found else {
             self.status = Some(format!("No .desktop file for {id}"));
             return Cmd::None;
         };
@@ -5312,7 +5307,7 @@ mod tests {
     }
 
     #[test]
-    fn open_file_location_skips_a_hidden_user_copy_for_the_visible_system_copy() {
+    fn open_file_location_opens_the_copy_the_menu_shows() {
         let base = std::env::temp_dir().join(format!(
             "icedtea-launcher-locate-shadow-{}",
             std::process::id()
@@ -5324,7 +5319,7 @@ mod tests {
         std::fs::create_dir_all(&system).expect("system dir");
         std::fs::write(
             user.join("browser.desktop"),
-            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+            "[Desktop Entry]\nName=Browser (user)\n",
         )
         .expect("user fixture");
         std::fs::write(
@@ -5341,8 +5336,7 @@ mod tests {
             sink.borrow_mut().push(path.to_string());
             Ok(())
         });
-        // Sanity: the index shows the visible system copy, not the hidden
-        // user copy, so that is the file the menu's icon belongs to.
+        // The user's copy names no program, so the menu has the system's.
         assert!(
             DesktopIndex::scan(&m.dirs)
                 .iter()
@@ -5352,8 +5346,17 @@ mod tests {
         assert_eq!(
             opened.borrow().as_slice(),
             [system.to_string_lossy().into_owned()],
-            "the visible system copy's directory opens, not the hidden user copy"
+            "the system copy's directory opens"
         );
+        // One that hides the app is not passed over.
+        std::fs::write(
+            user.join("browser.desktop"),
+            "[Desktop Entry]\nName=Browser (user)\nExec=browser\nNoDisplay=true\n",
+        )
+        .expect("user fixture");
+        let _ = update(&mut m, LauncherMsg::OpenFileLocation("browser".into()));
+        assert_eq!(opened.borrow().len(), 1);
+        assert!(m.status.is_some(), "no such app in the menu");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

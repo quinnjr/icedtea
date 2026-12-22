@@ -6,9 +6,9 @@
 //! restructuring into a shared crate (explicitly out of scope) -- update
 //! both copies and keep this file green.
 //!
-//! Also covers the shadowing parity: a hidden/malformed user overlay falls
-//! through to the system entry on the compositor side (`lookup_app_exec`)
-//! and the launcher-side index resolves the same entry (`DesktopIndex`).
+//! Also covers the shadowing parity: which copy counts of an app that has an
+//! entry in several dirs, on the compositor side (`lookup_app_exec`) and in
+//! the launcher-side index (`DesktopIndex`).
 
 use icedtea_compositor::state::{self, LaunchEntry, State};
 use icedtea_registry_schema::default_config;
@@ -158,117 +158,123 @@ fn default_app_dirs_agree_on_both_sides() {
     );
 }
 
-/// A hidden/malformed overlay in one root falls through to the other
-/// root's entry on BOTH sides (compositor `lookup_app_exec` keeps looking;
-/// the launcher index drops hidden/unparseable files so `find` lands on
-/// the same surviving entry).
+/// What the user's copy of an entry makes of the system's, on BOTH sides: the
+/// first copy that says anything has the last word, so an app the user hid or
+/// deleted is neither listed nor launched, and one that is no entry at all is
+/// passed over.
+// Mutation check: go on after a hidden copy in `entry::counting` or in
+// `lookup_app_exec`, or stop at an unreadable one, and a case fails.
 #[test]
-fn shadowing_fall_through_agrees_on_both_sides() {
+fn the_same_copy_counts_on_both_sides() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let root = tmpdir("shadow");
-    let sys = root.join("sys");
-    let user = root.join("user");
+    let (sys, user) = (root.join("sys"), root.join("user"));
     std::fs::create_dir_all(&sys).expect("sys dir");
     std::fs::create_dir_all(&user).expect("user dir");
+    let ran = |id: &str, whose: &str| root.join(format!("{id}.{whose}"));
+    let full = |id: &str, whose: &str, keys: &str| {
+        let sentinel = ran(id, whose);
+        format!(
+            "[Desktop Entry]\nName={whose}\nExec=touch \"{}\"\n{keys}",
+            sentinel.display()
+        )
+    };
+    // The user's copy, whether the menu lists the app, and whose copy runs.
+    let cases = [
+        ("plain", full("plain", "user", ""), true, Some("user")),
+        (
+            "deleted",
+            full("deleted", "user", "Hidden=true\n"),
+            false,
+            None,
+        ),
+        (
+            "masked",
+            "[Desktop Entry]\nHidden=true\n".into(),
+            false,
+            None,
+        ),
+        ("off", full("off", "user", "NoDisplay=true\n"), false, None),
+        (
+            "bareoff",
+            "[Desktop Entry]\nNoDisplay=true\n".into(),
+            false,
+            None,
+        ),
+        (
+            "only",
+            full("only", "user", "OnlyShowIn=GNOME;\n"),
+            false,
+            None,
+        ),
+        (
+            "not",
+            full("not", "user", "NotShowIn=icedtea;\n"),
+            false,
+            None,
+        ),
+        // Listed, as any app whose program is gone, but the system's is not
+        // launched in its name.
+        (
+            "tried",
+            full("tried", "user", "TryExec=icedtea-no-such-binary\n"),
+            true,
+            None,
+        ),
+        (
+            "noexec",
+            "[Desktop Entry]\nName=user\n".into(),
+            true,
+            Some("sys"),
+        ),
+        ("noise", "not a desktop file".into(), true, Some("sys")),
+    ];
+    for (id, text, ..) in &cases {
+        write_entry(&user, id, text);
+        write_entry(&sys, id, &full(id, "sys", ""));
+    }
+    // Copies that are not there to be read: a directory, bytes that are no
+    // text, a link, and a file with no permission (which root reads anyway).
+    for id in ["dir", "bytes", "link", "locked"] {
+        write_entry(&sys, id, &full(id, "sys", ""));
+    }
+    std::fs::create_dir(user.join("dir.desktop")).expect("a directory");
+    std::fs::write(
+        user.join("bytes.desktop"),
+        b"[Desktop Entry]\nName=\xff\nHidden=true\n",
+    )
+    .expect("no text");
+    write_entry(&root, "target", &full("link", "user", ""));
+    std::os::unix::fs::symlink(root.join("target.desktop"), user.join("link.desktop"))
+        .expect("a link");
+    write_entry(&user, "locked", &full("locked", "sys", ""));
+    std::fs::set_permissions(
+        user.join("locked.desktop"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("chmod");
+    let unreadable = ["dir", "bytes", "link", "locked"].map(|id| (id, true, Some("sys")));
 
-    // Case A: hidden system entry, visible user overlay -- both resolve user.
-    let user_sentinel = user.join("foo.user");
-    write_entry(
-        &sys,
-        "foo",
-        "[Desktop Entry]\nName=Foo\nExec=touch /nonexistent-sys-foo\nNoDisplay=true\n",
-    );
-    write_entry(
-        &user,
-        "foo",
-        &format!(
-            "[Desktop Entry]\nName=Foo\nExec=touch \"{}\"\n",
-            user_sentinel.display()
-        ),
-    );
-    // Case B: malformed system entry (no Exec), visible user overlay --
-    // both resolve user.
-    let user_sentinel_b = user.join("bar.user");
-    write_entry(&sys, "bar", "[Desktop Entry]\nName=Bar\n");
-    write_entry(
-        &user,
-        "bar",
-        &format!(
-            "[Desktop Entry]\nName=Bar\nExec=touch \"{}\"\n",
-            user_sentinel_b.display()
-        ),
-    );
-    // Case C: visible on both sides -- first hit (system root) wins both.
-    let sys_sentinel_c = sys.join("baz.sys");
-    let user_sentinel_c = user.join("baz.user");
-    write_entry(
-        &sys,
-        "baz",
-        &format!(
-            "[Desktop Entry]\nName=Baz\nExec=touch \"{}\"\n",
-            sys_sentinel_c.display()
-        ),
-    );
-    write_entry(
-        &user,
-        "baz",
-        &format!(
-            "[Desktop Entry]\nName=Baz\nExec=touch \"{}\"\n",
-            user_sentinel_c.display()
-        ),
-    );
-
-    // Compositor side: order is sys-then-user, fall-through on hidden.
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut state = State::new(default_config(), tx);
-    state.set_app_dirs(vec![sys.clone(), user.clone()]);
-    assert!(
-        spawn_app(&mut state, "foo"),
-        "foo resolves via user overlay"
-    );
-    assert!(
-        spawn_app(&mut state, "bar"),
-        "bar resolves via user overlay"
-    );
-    assert!(
-        spawn_app(&mut state, "baz"),
-        "baz resolves via system entry"
-    );
-    wait_for(&user_sentinel);
-    wait_for(&user_sentinel_b);
-    wait_for(&sys_sentinel_c);
-
-    // Launcher side: the index drops the hidden files, `find` lands same.
-    let apps = icedtea_shell::launcher::DesktopIndex::scan(&[sys, user]);
-    let foo = apps
+    let dirs = vec![user, sys];
+    state.set_app_dirs(dirs.clone());
+    let apps = icedtea_shell::launcher::DesktopIndex::scan(&dirs);
+    let cases = cases
         .iter()
-        .find(|entry| entry.id == "foo")
-        .expect("foo survives filtering");
-    assert!(
-        foo.exec.contains("foo.user"),
-        "launcher resolves foo via user overlay, got {:?}",
-        foo.exec
-    );
-    let bar = apps
-        .iter()
-        .find(|entry| entry.id == "bar")
-        .expect("bar survives filtering");
-    assert!(
-        bar.exec.contains("bar.user"),
-        "launcher resolves bar via user overlay, got {:?}",
-        bar.exec
-    );
-    let baz = apps
-        .iter()
-        .find(|entry| entry.id == "baz")
-        .expect("baz survives filtering");
-    assert!(
-        baz.exec.contains("baz.sys"),
-        "launcher resolves baz via system entry, got {:?}",
-        baz.exec
-    );
-    assert_quiescent("system first-hit must shadow the user overlay", || {
-        !user_sentinel_c.exists()
+        .map(|(id, _, listed, runs)| (*id, *listed, *runs));
+    for (id, listed, runs) in cases.chain(unreadable) {
+        let entry = apps.iter().find(|entry| entry.id == id);
+        assert_eq!(entry.is_some(), listed, "{id}: listed");
+        assert_eq!(spawn_app(&mut state, id), runs.is_some(), "{id}: launched");
+        if let (Some(whose), Some(entry)) = (runs, entry) {
+            assert_eq!(entry.name, whose, "{id}: the copy listed");
+            wait_for(&ran(id, whose));
+        }
+    }
+    assert_quiescent("only the copy that counts runs", || {
+        !ran("plain", "sys").exists() && !ran("tried", "sys").exists()
     });
-
     let _ = std::fs::remove_dir_all(&root);
 }

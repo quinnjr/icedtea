@@ -61,39 +61,59 @@ pub fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Every app under `dirs`, once each, in the order they are found.
-///
-/// An app may have an entry in several dirs. The one that counts is the first
-/// that shows in this desktop (what the compositor launches), or, when none
-/// does, the first of all: an app that is hidden from menus has windows too.
+/// Every app under `dirs`, once each, in the order they are found, by the copy
+/// that [counts](counting) where several dirs have one.
 #[must_use]
 pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-    let mut apps: Vec<DesktopEntry> = Vec::new();
+    let mut apps: Vec<(String, Vec<PathBuf>)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     for path in desktop_paths(dirs) {
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let known = at.get(id).copied();
-        if known.is_some_and(|known| apps[known].shown()) {
-            continue;
-        }
-        // A `Hidden` one counts as deleted.
-        let Some(entry) = read_entry(id, &path).filter(|entry| !entry.hidden) else {
+        let at = *at.entry(id.to_owned()).or_insert_with(|| {
+            apps.push((id.to_owned(), Vec::new()));
+            apps.len() - 1
+        });
+        apps[at].1.push(path);
+    }
+    apps.into_iter()
+        .filter_map(|(id, paths)| Some(counting(&id, paths)?.1))
+        .collect()
+}
+
+/// The file and entry of the app `id` under `dirs`: the copy [`scan`] has.
+#[must_use]
+pub fn find(id: &str, dirs: &[PathBuf]) -> Option<(PathBuf, DesktopEntry)> {
+    if id.contains('/') {
+        return None;
+    }
+    let file = format!("{id}.desktop");
+    counting(id, dirs.iter().map(|dir| dir.join(&file)))
+}
+
+/// Which of the copies of the app `id`'s entry counts, given their paths in
+/// the order of their dirs: the first that [claims](DesktopEntry::claims) the
+/// id, whether this desktop shows it or not. The user's copy is thereby the
+/// last word, also when all it does is hide the app. `Hidden=true` means the
+/// app is deleted, so then there is none.
+///
+/// Where no copy claims the id, the first that can be read stands for it: the
+/// app cannot be launched, but it may have windows.
+// SYNC: `lookup_app_exec` in compositor/src/state.rs has the same rule; the
+// launcher_parity test is the sync gate.
+fn counting(id: &str, paths: impl IntoIterator<Item = PathBuf>) -> Option<(PathBuf, DesktopEntry)> {
+    let mut first = None;
+    for path in paths {
+        let Some(entry) = read_entry(id, &path) else {
             continue;
         };
-        match known {
-            Some(known) if entry.shown() => {
-                apps[known] = entry;
-            }
-            Some(_) => {}
-            None => {
-                at.insert(id.to_owned(), apps.len());
-                apps.push(entry);
-            }
+        if entry.claims() {
+            return (!entry.hidden).then_some((path, entry));
         }
+        first.get_or_insert((path, entry));
     }
-    apps
+    first
 }
 
 /// Read and parse one `.desktop` file, which may lack what a launchable one
@@ -219,6 +239,14 @@ impl DesktopEntry {
 
     fn is_complete(&self) -> bool {
         !self.name.is_empty() && !self.exec.is_empty()
+    }
+
+    /// Whether copies of this entry in later dirs are to be ignored: it says
+    /// all there is to say, or that the app is not to be seen, which needs no
+    /// name or program. Not when it is a symlink, which is never launched
+    /// from.
+    fn claims(&self) -> bool {
+        !self.symlink && (self.is_complete() || self.hidden || self.nodisplay)
     }
 
     /// Visibility of this entry in the desktop named `env`
