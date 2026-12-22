@@ -3278,6 +3278,14 @@ mod tests {
             update(&mut m, arrived(9));
             assert_eq!(shown_ids(&m), [7]);
         }
+        // A critical card's update that is less urgent, so that DND hides it at
+        // once: the card stays closed.
+        let (mut m, mock) = closed(Urgency::Critical);
+        update(&mut m, seed(true, vec![], vec![key(6)]));
+        assert_eq!(mock.clicked(), [key(5), key(5)]);
+        update(&mut m, NotifMsg::Dnd(false));
+        update(&mut m, arrived(6));
+        assert!(shown_ids(&m).is_empty());
         // The card had ended with 6, and no one heard: 7 is news.
         let (mut m, _) = closed(Urgency::Normal);
         update(&mut m, seed(false, vec![version(7)], vec![]));
@@ -3300,7 +3308,7 @@ mod tests {
     /// card says now.
     ///
     /// Mutation check: have `action_lost` go by the card's own version, or the
-    /// card of an action pop up with an update.
+    /// card of an action pop up with an update; or never set `outdated`.
     #[test]
     fn an_action_lost_on_an_updated_card_brings_that_back() {
         let (mut m, mock) = view_with(Vec::new());
@@ -3314,6 +3322,34 @@ mod tests {
         update(&mut m, NotifMsg::ActionLost(k(7)));
         assert_eq!(m.shown(), [&card]);
         assert!(mock.dismissed().is_empty());
+
+        // What it says now is hidden by DND, and it was critical: it is not back
+        // as it was, but once DND lifts.
+        for by_signal in [true, false] {
+            let (mut m, mock) = view_with(Vec::new());
+            let mut card = mk("power", 7);
+            card.urgency = Urgency::Critical;
+            reseed(&mut m, &mock, vec![card.clone()]);
+            update(&mut m, NotifMsg::Activate(k(7), None));
+            card.key.seq += 1;
+            card.urgency = Urgency::Normal;
+            update(&mut m, NotifMsg::Dnd(true));
+            if by_signal {
+                update(&mut m, NotifMsg::Suppressed(k(7)));
+            } else {
+                let hidden = Snapshot {
+                    dnd: true,
+                    hidden: vec![card.key],
+                    ..Snapshot::default()
+                };
+                update(&mut m, NotifMsg::Seed(Arc::new(hidden)));
+            }
+            update(&mut m, NotifMsg::ActionLost(k(7)));
+            assert!(shown_ids(&m).is_empty());
+            update(&mut m, NotifMsg::Dnd(false));
+            update(&mut m, NotifMsg::Arrived(Arc::new(card)));
+            assert_eq!(shown_ids(&m), [7]);
+        }
     }
 
     #[test]
@@ -4621,7 +4657,8 @@ mod tests {
                     (world.failing, world.toggle) = (0, false);
                     world.link(true);
                 }
-                loop {
+                for round in 0.. {
+                    assert!(round < 10_000, "it never settles; seed {seed}: {log:#?}");
                     if let Ok(next) = rx.try_recv() {
                         f.deliver(next);
                     } else if f.retry_after().is_some() {
