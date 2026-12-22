@@ -200,10 +200,11 @@ impl From<&zbus::Error> for ReadError {
 /// Every method takes its arguments as plain arguments crossing D-Bus directly;
 /// nothing here ever builds an argv (B1 hardening rationale applies).
 ///
-/// Reads return `None` when the bus is unreachable — deliberately distinct
-/// from an empty `Vec` / `false`, so the caller retains its last-known model
-/// instead of reconciling against a phantom empty set (a transient bus error
-/// must not wipe the stack or flip DND off).
+/// A read that failed is deliberately distinct from an empty answer, so the
+/// caller keeps its last-known model instead of reconciling against a phantom
+/// empty set (a transient bus error must not wipe the stack or flip DND off).
+/// It is a [`ReadError`], which says whether asking again can help;
+/// `get_history` has only `None` for it.
 pub trait NotifierCommands {
     /// Everything the stack is seeded from, as of one moment.
     ///
