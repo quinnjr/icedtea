@@ -716,11 +716,6 @@ pub fn apply_text_transform(text: &str, transform: Keyword) -> Cow<'_, str> {
 /// so one at a word start does not consume the word-start slot. `'tis`
 /// capitalises to `'Tis`, not to `'tis`.
 fn capitalize(text: &str) -> String {
-    /// Whether `ch` continues the word it is in rather than ending it.
-    fn continues_word(ch: char) -> bool {
-        ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}'
-    }
-
     let mut out = String::with_capacity(text.len());
     let mut at_word_start = true;
     for ch in text.chars() {
@@ -735,6 +730,20 @@ fn capitalize(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `ch` continues the word it is in rather than ending it.
+fn continues_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}'
+}
+
+/// Whether what follows `text` is in a word whose first letter `text` has, so
+/// that [`capitalize`] has nothing to do there until the word is over.
+fn ends_in_a_word(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .take_while(|ch| continues_word(*ch))
+        .any(char::is_alphanumeric)
 }
 
 /// ASCII → the Halfwidth and Fullwidth Forms block; space → ideographic space.
@@ -1069,6 +1078,7 @@ pub enum WrapMode {
 
 /// How a stretch of a paragraph looks: the paragraph's own style, or that with
 /// one [`MarkupSpan`] applied.
+#[derive(Clone)]
 struct Look {
     style: TextStyle,
     /// `None` when no face loaded.
@@ -1091,6 +1101,10 @@ struct Styled<'a> {
     /// where the one before ends, and the last ends with the text. At least
     /// one, however short the text.
     looks: Vec<(usize, Look)>,
+    /// Under `text-transform: capitalize`, each look without it: for the rest
+    /// of a word that starts in the piece or on the line before. Empty under
+    /// any other.
+    mid_word: Vec<Look>,
 }
 
 impl<'a> Styled<'a> {
@@ -1127,7 +1141,15 @@ impl<'a> Styled<'a> {
         if at < text.len() || looks.is_empty() {
             looks.push((text.len(), own()));
         }
-        Styled { text, looks }
+        let mid_word = match style.transform {
+            Keyword::Capitalize => looks.iter().map(|(_, look)| look.uncapitalized()).collect(),
+            _ => Vec::new(),
+        };
+        Styled {
+            text,
+            looks,
+            mid_word,
+        }
     }
 
     /// The look of the character at `byte`; past the end, of the last one.
@@ -1140,10 +1162,22 @@ impl<'a> Styled<'a> {
     /// piece of no text, whose look still says how tall a line it makes.
     fn pieces(&self, range: std::ops::Range<usize>) -> Vec<(&'a str, &Look)> {
         let first = self.looks.partition_point(|(end, _)| *end <= range.start);
+        let first = first.min(self.looks.len() - 1);
         let mut out = Vec::new();
         let mut at = range.start;
-        for (end, look) in &self.looks[first.min(self.looks.len() - 1)..] {
+        for (index, (end, look)) in self.looks.iter().enumerate().skip(first) {
             let end = (*end).min(range.end);
+            if end > at
+                && let Some(plain) = self.mid_word.get(index)
+                && ends_in_a_word(&self.text[..at])
+            {
+                let rest = &self.text[at..end];
+                let word = rest.find(|ch| !continues_word(ch)).unwrap_or(rest.len());
+                if word > 0 {
+                    out.push((&rest[..word], plain));
+                    at += word;
+                }
+            }
             if end > at {
                 out.push((&self.text[at..end], look));
                 at = end;
@@ -1199,6 +1233,13 @@ impl Look {
             color: span.color,
             underline: span.underline,
         }
+    }
+
+    /// This look with the letters as they are.
+    fn uncapitalized(&self) -> Self {
+        let mut look = self.clone();
+        look.style.transform = Keyword::None;
+        look
     }
 
     /// Shape `text`, or an empty run if no face loaded.
@@ -1303,9 +1344,9 @@ pub struct Fit {
     pub wrap: WrapMode,
     pub ellipsize: Ellipsize,
     /// The most lines (`GtkLabel:lines`): when the text breaks into more, the
-    /// last allowed line takes the rest of its paragraph and is ellipsized (at
-    /// the end, unless `ellipsize` names another place). `None` or `Some(0)`:
-    /// no limit.
+    /// last allowed line takes the rest of its paragraph and is ellipsized, at
+    /// its end whatever `ellipsize` says, as that is where the text goes on.
+    /// `None` or `Some(0)`: no limit.
     pub max_lines: Option<usize>,
 }
 
@@ -4350,5 +4391,47 @@ mod tests {
         let under: Vec<bool> = layout.lines[0].runs.iter().map(|r| r.underline).collect();
         assert_eq!(under, [false, true, false]);
         assert_eq!(layout.line_display, [text]);
+    }
+
+    /// Mutation check: drop `mid_word`, or leave the rest of the piece behind
+    /// the word uncapitalized with it.
+    #[test]
+    fn capitalize_takes_no_letter_inside_a_word_for_its_first() {
+        let mut fonts = FontDatabase::new();
+        let mut width = |markup: &str, css: &str, max: Option<f32>| {
+            let (text, spans) = super::parse_markup(markup);
+            let fit = super::Fit {
+                width: max,
+                wrap: super::WrapMode::Char,
+                ellipsize: super::Ellipsize::None,
+                max_lines: None,
+            };
+            let style = ui_style(css);
+            let layout = super::TextLayout::build_marked(&text, &spans, &style, &mut fonts, fit);
+            let widths: Vec<f32> = layout.lines.iter().map(|line| line.width).collect();
+            let ends = layout
+                .lines
+                .iter()
+                .map(|line| line.carets.last().map(|c| c.1));
+            assert!(ends.eq(widths.iter().map(|w| Some(*w))), "carets agree");
+            widths
+        };
+        let capitalize = "label { text-transform: capitalize; }";
+        for (markup, shown) in [
+            ("m<u>mmm mm</u> m'<u>m</u>", "M<u>mmm Mm</u> M'<u>m</u>"),
+            ("'<u>mm</u>", "'<u>Mm</u>"),
+            ("mm-<u>mm</u>", "Mm-<u>Mm</u>"),
+        ] {
+            let (got, want) = (width(markup, capitalize, None), width(shown, "", None));
+            assert!(
+                (got[0] - want[0]).abs() < 0.01,
+                "{markup}: {got:?} {want:?}"
+            );
+        }
+        // Nor on the next line of a word that has more than one.
+        let lines = width("wwwwwwww", capitalize, Some(40.0));
+        let plain = width("wwwwwwww", "", Some(40.0));
+        assert!(lines.len() > 1 && lines[0] != plain[0]);
+        assert_eq!(lines[1], plain[1]);
     }
 }
