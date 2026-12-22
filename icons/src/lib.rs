@@ -63,38 +63,50 @@ pub const MAX_ICON_PX: u32 = 4096;
 /// over-approximation of the nesting the parser is about to recurse into.
 /// Over-approximating costs at worst an `image-missing`, which is what an
 /// unrenderable icon draws anyway.
-fn text_within_budget(text: &str) -> bool {
-    let bytes = text.as_bytes();
+///
+/// The bytes go by once, so that this guard is not what a hostile file keeps
+/// busy: looking ahead for the end of each tag would be, when none ends.
+fn within_budget(bytes: impl Iterator<Item = u8>) -> bool {
     let mut depth = 0usize;
     let mut elements = 0usize;
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'<' {
-            continue;
-        }
-        match bytes.get(index + 1) {
-            Some(b'/') => depth = depth.saturating_sub(1),
+    // The elements opened since the last `>`: whether they nest anything is
+    // known at the next one.
+    let mut open = 0usize;
+    let mut last = 0;
+    for byte in bytes {
+        match (last, byte) {
+            (b'<', b'/') => depth = depth.saturating_sub(1),
             // Comments, CDATA sections, doctypes and processing instructions
             // open no element and nest nothing.
-            Some(b'!' | b'?') | None => {}
-            Some(_) => {
+            (b'<', b'!' | b'?') => {}
+            (b'<', _) => {
                 elements += 1;
+                open += 1;
                 if elements > symbolic::MAX_SVG_NODES {
                     return false;
                 }
-                // `<g/>` opens and closes in one go; `<g>` does not.
-                let end = bytes[index..].iter().position(|b| *b == b'>');
-                let self_closing = end.is_some_and(|offset| bytes[index + offset - 1] == b'/');
-                if !self_closing {
-                    depth += 1;
-                    if depth > symbolic::MAX_SVG_DEPTH {
-                        return false;
-                    }
-                }
+            }
+            _ => {}
+        }
+        if byte == b'>' {
+            // `<g/>` opens and closes in one go; `<g>` does not.
+            if last != b'/' {
+                depth += open;
+            }
+            open = 0;
+            if depth > symbolic::MAX_SVG_DEPTH {
+                return false;
             }
         }
+        last = byte;
     }
-    true
+    depth + open <= symbolic::MAX_SVG_DEPTH
 }
+
+/// The most that is read of an `rgb(…)`, up to its `)`. A colour with every
+/// digit an `f32` has is shorter, and a file full of `rgb(` without a `)` must
+/// not be read to its end for each.
+const MAX_COLOUR_BYTES: usize = 64;
 
 /// `text` with every `rgb(…)` whose channels are percentages in hex.
 ///
@@ -105,8 +117,9 @@ fn hex_percent_colours(text: &str) -> std::borrow::Cow<'_, str> {
     let mut copied = 0;
     for (start, open) in text.match_indices("rgb(") {
         let args = &text[start + open.len()..];
-        let Some(end) = args.find(')') else {
-            break;
+        let mut args_bytes = args.bytes().take(MAX_COLOUR_BYTES);
+        let Some(end) = args_bytes.position(|byte| byte == b')') else {
+            continue;
         };
         let channels: Option<Vec<u8>> = args[..end]
             .split(',')
@@ -200,7 +213,7 @@ fn svg_view_box(text: &str, dom: &skia_rs_safe::svg::SvgDom) -> Option<skia_rs_s
 /// Refusing at the parse makes it a miss, so the caller falls through to
 /// `image-missing` exactly as it does for a corrupt PNG.
 pub fn svg_parse_logged(path: &std::path::Path, text: &str) -> Option<skia_rs_safe::svg::SvgDom> {
-    if !text_within_budget(text) {
+    if !within_budget(text.bytes()) {
         render::log_once(path, "icon SVG exceeds the depth or node budget");
         return None;
     }
@@ -413,6 +426,49 @@ mod mod_tests {
         let image = super::render::render_dom(&dom.expect("parsed"), 8, false, &palette);
         let pixels = super::render::premultiplied_rgba(&image.expect("rendered"));
         assert_eq!(pixels.expect("pixels")[..4], [255, 128, 0, 255]);
+    }
+
+    /// How much is read for one `rgb(` does not depend on the file, also
+    /// where no `)` follows. The ones after it still count.
+    ///
+    /// Mutation check: search for the `)` without a limit, or stop at the
+    /// first `rgb(` that has none.
+    #[test]
+    fn a_colour_is_only_looked_for_nearby() {
+        let padded = |len: usize| format!("rgb({:len$})", "100%,0%,0%");
+        let longest = super::MAX_COLOUR_BYTES - 1;
+        assert_eq!(super::hex_percent_colours(&padded(longest)), "#ff0000");
+        let too_long = padded(longest + 1);
+        assert_eq!(super::hex_percent_colours(&too_long), too_long);
+        assert_eq!(
+            super::hex_percent_colours(&format!("{too_long} rgb(0%,100%,0%) rgb(")),
+            format!("{too_long} #00ff00 rgb(")
+        );
+    }
+
+    /// The budget is that of the parser's nesting, tag by tag. It is counted
+    /// in one pass, as what it is given can only be gone through once.
+    ///
+    /// Mutation check: take every tag for one that nests, forget what a `>`
+    /// closed, or let a file that ends within its tags pass.
+    #[test]
+    fn only_what_nests_counts_as_depth() {
+        use super::symbolic::{MAX_SVG_DEPTH, MAX_SVG_NODES};
+        let fits = |text: &str| super::within_budget(text.bytes());
+        let at = |tag: &str, count: usize| tag.repeat(count);
+        assert!(fits(&at("<g>", MAX_SVG_DEPTH)));
+        assert!(!fits(&at("<g>", MAX_SVG_DEPTH + 1)));
+        assert!(!fits(&at("<g><b/>", MAX_SVG_DEPTH + 1)));
+        for flat in ["<g/>", "<g></g>", "<!g>", "<?g>", "<g a='/'></g>"] {
+            assert!(fits(&at(flat, MAX_SVG_DEPTH * 3)), "{flat}");
+        }
+        assert!(fits(&at("<g/>", MAX_SVG_NODES)));
+        assert!(!fits(&at("<g/>", MAX_SVG_NODES + 1)));
+        // No tag here ends.
+        assert!(!fits(&at("<g ", MAX_SVG_DEPTH + 1)));
+        assert!(!fits(&at("<g ", MAX_SVG_NODES * 2)));
+        assert!(fits(""));
+        assert!(fits("<"));
     }
 
     /// Mutation check: read the attributes of the first `<` there is, or past

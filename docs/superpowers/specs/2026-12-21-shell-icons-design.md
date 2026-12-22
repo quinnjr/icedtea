@@ -120,6 +120,9 @@ For an `Icon=` value:
 - An SVG is scaled by its `viewBox`, or without one by its `width` and
   `height` if both are there in absolute units. Any other (one missing, in
   percent or in `em`) is as large as the box it is drawn in.
+- What is done with an SVG's text before it is parsed takes one pass over it,
+  whatever is in it: its depth is counted tag by tag, and a colour written in
+  percentages is only looked for in the 64 bytes after `rgb(`.
 - "Can be drawn" means it was: the file is decoded once and the answer kept. An
   icon with one broken size is drawn from another.
 
