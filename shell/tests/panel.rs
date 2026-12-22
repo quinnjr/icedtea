@@ -563,6 +563,50 @@ fn a_notch_of_the_wheel_scrolls_by_a_step() {
     );
 }
 
+/// The bar is out of the way of a fullscreen window, to the eye and to the pointer,
+/// and is back when that leaves fullscreen, or is on another workspace, or is closed.
+// Mutation check: never hide it, or do not show it again.
+#[test]
+fn a_fullscreen_window_covers_the_bar() {
+    use icedtea_harness::DbCommand;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let window = TestClient::map_toplevel(&panel.compositor.socket, "video", "video");
+    let id = panel.compositor.snapshot().windows[0].id;
+    let (x, y, _, h) = panel.allocation("bar");
+    let at = ((x + 10) as u32, (y + h / 2) as u32);
+    let bar = panel.background();
+    let shows = |panel: &mut Panel, bar_shows: bool, what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = support::pixel(&panel.capture(), at.0, at.1);
+            if found.is_some_and(|found| support::same(found, bar)) == bar_shows {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let fullscreen = |panel: &Panel, on| panel.compositor.send(DbCommand::Fullscreen(id, on));
+    let workspace = |panel: &Panel, n| panel.compositor.send(DbCommand::SetWorkspace(n));
+    shows(&mut panel, true, "the bar, to begin with");
+    fullscreen(&panel, true);
+    shows(&mut panel, false, "hidden");
+    let clicks = panel.wm_calls().len();
+    let (sx, sy) = panel.point("clip");
+    panel.click(sx, sy);
+    assert_eq!(panel.wm_calls().len(), clicks, "the pointer finds it too");
+    workspace(&panel, 1);
+    shows(&mut panel, true, "back on another workspace");
+    workspace(&panel, 0);
+    shows(&mut panel, false, "hidden again");
+    fullscreen(&panel, false);
+    shows(&mut panel, true, "back out of fullscreen");
+    fullscreen(&panel, true);
+    shows(&mut panel, false, "hidden once more");
+    drop(window);
+    shows(&mut panel, true, "back when the window is gone");
+}
+
 /// The tooltip of a button is whole, on an output of any scale: as much room below its
 /// text as above.
 // Mutation check: floor a root with padding at the size of its surface.

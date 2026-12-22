@@ -464,6 +464,9 @@ fn wallpaper_lower_plan(created: usize, has_background: bool) -> Vec<LowerStep> 
     plan
 }
 
+/// Where a hidden bar is: off every output there can be.
+const NOWHERE: (i32, i32) = (-1_000_000, -1_000_000);
+
 /// One axis of a layer surface's placement: its size along that axis and
 /// its position, from the two anchors on that axis, the client's
 /// `desired` size (0 = "compositor decides"), and the usable box's
@@ -1142,6 +1145,9 @@ pub struct State {
     /// (see `layer_surface_unmapped`'s doc, mirroring the toplevel
     /// unmapped/mapped distinction `Window::mapped` already draws).
     pub layers: HashMap<wlr::LayerSurfaceId, LayerEntry>,
+    /// The bars that are out of sight under a fullscreen window
+    /// ([`State::sync_hidden_bars`]).
+    hidden_bars: HashSet<wlr::LayerSurfaceId>,
     /// The keyboard-interactive layer surface currently holding seat
     /// keyboard focus, if any. Tracked separately from the model's own
     /// window focus because a layer surface has no `WindowId` at all --
@@ -1646,6 +1652,7 @@ impl State {
             pending_decorations: HashMap::new(),
             opening: HashMap::new(),
             layers: HashMap::new(),
+            hidden_bars: HashSet::new(),
             layer_focus: None,
             next_layer_sequence: 0,
             popups: HashMap::new(),
@@ -2870,7 +2877,64 @@ impl State {
             return;
         };
         runtime.configure_layer_surface(id, w, h);
-        runtime.set_layer_surface_position(id, x, y);
+        if !self.hidden_bars.contains(&id) {
+            runtime.set_layer_surface_position(id, x, y);
+        }
+    }
+
+    /// The bars to hide: those on an output that a fullscreen window is on, as
+    /// far as `behavior.hide_bar_on_fullscreen` says so.
+    ///
+    /// A bar is a surface of the top layer that windows make room for. So
+    /// neither a notification nor a menu is one, and whatever is on the overlay
+    /// layer stays over everything.
+    fn bars_to_hide(&self) -> HashSet<wlr::LayerSurfaceId> {
+        if !self.config.behavior.hide_bar_on_fullscreen {
+            return HashSet::new();
+        }
+        let covered: HashSet<u32> = self
+            .window_manager
+            .windows()
+            .filter(|w| w.fullscreen && self.window_manager.is_visible(w))
+            .filter_map(|w| self.output_for_window(w.geometry))
+            .collect();
+        self.layers
+            .iter()
+            .filter(|(_, e)| e.mapped && e.layer == wlr::Layer::Top && e.exclusive > 0)
+            .filter(|(_, e)| covered.contains(&e.output))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Hide and show the bars after whatever has changed.
+    ///
+    /// A hidden one is put where there is no output, which takes the pointer off
+    /// it too and stops its frames. It keeps its room, so that no window is laid
+    /// out anew for it.
+    fn sync_hidden_bars(&mut self) {
+        let hide = self.bars_to_hide();
+        if hide == self.hidden_bars {
+            return;
+        }
+        let changed: Vec<_> = hide
+            .symmetric_difference(&self.hidden_bars)
+            .copied()
+            .collect();
+        self.hidden_bars = hide;
+        for id in changed {
+            let hidden = self.hidden_bars.contains(&id);
+            let placed = self.layers.get(&id).and_then(|e| e.last_configured);
+            if let (Some((_, _, x, y)), Some(rt)) = (placed, self.wayland.runtime()) {
+                let (x, y) = if hidden { NOWHERE } else { (x, y) };
+                rt.set_layer_surface_position(id, x, y);
+            }
+            if hidden {
+                // Its menus went with it, and may hold the keyboard.
+                for popup in self.popup_chain(PopupRoot::Layer(id)) {
+                    self.popups_dismissed += self.wayland.dismiss_popup(popup);
+                }
+            }
+        }
     }
 
     /// Re-home every [`LayerEntry`] whose `output` no longer names a live
@@ -3137,7 +3201,11 @@ impl State {
     /// produced (review finding I2); `apply_reloaded_config` pushes
     /// `apply_config`'s events through `WindowManager::push_event` for the
     /// same reason, so there is exactly one queue and one counter.
+    ///
+    /// Whatever has changed the windows ends here, so the bars follow them
+    /// from here as well.
     pub fn emit_pending(&mut self) {
+        self.sync_hidden_bars();
         for ev in self.window_manager.pending_events.drain(..) {
             let _ = self.dbus_tx.send(ev);
         }
@@ -8701,6 +8769,7 @@ impl wlr::ToplevelHandler for State {
             self.sync_seat_focus();
         }
         self.layers.remove(&id);
+        self.hidden_bars.remove(&id);
         self.arrange_layers();
     }
 
@@ -8961,6 +9030,13 @@ impl wlr::ToplevelHandler for State {
         // a resize while an interactive grab owns the window, so a client
         // configure cannot fight a drag/resize in progress.
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
+            // Not mapped yet. It gets what it asks for, where it asks for it, and
+            // is placed when it maps, with the size it then has. Without an answer
+            // it would neither have that size nor be told so, and a client that
+            // waits for the answer before it maps waits in vain (xterm: 5 s).
+            if let Some(rt) = self.wayland.runtime() {
+                rt.configure_xwayland_surface(id, geometry);
+            }
             return;
         };
         if self.drag.window_id() == Some(window_id) || self.resize.window_id() == Some(window_id) {
@@ -9030,13 +9106,6 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
-            // Not mapped yet. It gets what it asks for, where it asks for it, and
-            // is placed when it maps, with the size it then has. Without an answer
-            // it would neither have that size nor be told so, and a client that
-            // waits for the answer before it maps waits in vain (xterm: 5 s).
-            if let Some(rt) = self.wayland.runtime() {
-                rt.configure_xwayland_surface(id, geometry);
-            }
         self.set_fullscreen_target(window_id, fullscreen);
     }
 
@@ -16435,6 +16504,79 @@ mod tests {
             },
             "ANCHOR_RIGHT alone with a positive exclusive_zone must reserve at the right"
         );
+    }
+
+    /// The bar is gone while a fullscreen window is on its output and to be seen,
+    /// if that is wanted; nothing but the bar.
+    // Mutation check: ignore the setting, the output, the layer or the room it takes,
+    // or the workspace.
+    #[test]
+    fn a_fullscreen_window_hides_the_bar_of_its_output() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        let output = |x| Rectangle {
+            x,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        state.create_output(0, output(0));
+        state.create_output(1, output(800));
+        let bar = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(bar, top_panel_entry(30, true));
+        state.arrange_layers();
+        let shown = HashSet::new();
+        let hidden = HashSet::from([bar]);
+        let window = Rectangle {
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        let first = state.window_manager.add_window("a", "a", 1, window);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown);
+
+        state.apply_action("fullscreen").unwrap();
+        assert_eq!(state.hidden_bars, hidden);
+        type Change = fn(&mut LayerEntry);
+        let others: [(&str, Change); 3] = [
+            ("another output's", |entry| entry.output = 1),
+            ("above the windows", |entry| {
+                entry.layer = wlr::Layer::Overlay
+            }),
+            ("takes no room", |entry| entry.exclusive = 0),
+        ];
+        for (what, change) in others {
+            change(state.layers.get_mut(&bar).unwrap());
+            state.emit_pending();
+            assert_eq!(state.hidden_bars, shown, "{what}");
+            state.layers.insert(bar, top_panel_entry(30, true));
+            state.emit_pending();
+            assert_eq!(state.hidden_bars, hidden);
+        }
+        state.apply_action("fullscreen").unwrap();
+        assert_eq!(state.hidden_bars, shown, "it left fullscreen");
+
+        state.apply_action("fullscreen").unwrap();
+        state.apply_action("workspace:2").unwrap();
+        assert_eq!(state.hidden_bars, shown, "another workspace");
+        state.apply_action("workspace:1").unwrap();
+        assert_eq!(state.hidden_bars, hidden);
+
+        let mut config = state.config.clone();
+        config.behavior.hide_bar_on_fullscreen = false;
+        state.apply_reloaded_config(config.clone());
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "not wanted");
+        config.behavior.hide_bar_on_fullscreen = true;
+        state.apply_reloaded_config(config);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, hidden);
+
+        state.forget_window(first);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "the window is gone");
     }
 
     /// N11: `arrange_layers`' maximized re-sync loop must skip a maximized
