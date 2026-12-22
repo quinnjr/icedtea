@@ -23,20 +23,27 @@
 //! therefore call it *before* building their `EventCx` (which borrows
 //! `Headless` for as long as it lives), not after, since an `EventCx`
 //! already in scope holds `Headless` mutably borrowed and a second
-//! `place_rows` call on it would not compile. Finally, `build_widget`
-//! (used directly by the fixture test) never attaches real children to the
-//! node it builds -- unlike a real `list_box(rows)` view, whose rows are
-//! always real `Kind::ListBoxRow` children in place before `Controller::
-//! build` ever runs -- so `build` appends one placeholder `row` itself
-//! when it finds none, the same accommodation `NotebookC::resize_pages`
-//! makes (there via `PropName::Pages`) for its own bare-controller fixture
-//! test; this is dead code for every real widget instance.
+//! `place_rows` call on it would not compile. Finally, a
+//! controller is built before its children are attached, so the rows are read
+//! when they are needed and marked in `reserved_total`; `build` appends one
+//! placeholder `row` when it finds none, for the bare-controller fixture test
+//! (`NotebookC::resize_pages` does the same), and the first reconcile detaches
+//! it again.
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, LayoutTree};
-use crate::view::controller::DndState;
+use crate::view::controller::{DndState, Phase};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{Universal, local_rect, prop_bool, prop_u16, set_container};
+
+/// Put a row's own `Activatable` on it, as the class that says so.
+fn mark_activatable(row: &Node) {
+    if crate::widgets::props_of(row).bool(PropName::Activatable, true) {
+        row.add_class("activatable");
+    } else {
+        row.remove_class("activatable");
+    }
+}
 
 /// `GtkListBox`.
 pub struct ListBoxC {
@@ -117,9 +124,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
             rows.push(row);
         }
         for row in &rows {
-            if crate::widgets::props_of(row).bool(PropName::Activatable, true) {
-                row.add_class("activatable");
-            }
+            mark_activatable(row);
         }
         Self {
             node: node.clone(),
@@ -171,6 +176,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         self.selection.retain_below(self.rows.len());
     }
 
+    /// Reserves nothing. The reconciler has just attached the rows, which are
+    /// not there yet when the list is built, and changed what changed on them.
+    fn reserved_total(&self, view_count: usize) -> usize {
+        for row in self.node.children().iter().take(view_count) {
+            mark_activatable(row);
+        }
+        view_count
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
@@ -178,6 +192,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
+        // What is in a row comes first: a button there is pressed, not the row.
+        if cx.phase == Phase::Capture {
+            return Vec::new();
+        }
+        // Rows come and go without a word to this controller.
+        self.rows = self.node.children();
+        self.selection.retain_below(self.rows.len());
+        let activatable = |row: Option<&Node>| {
+            row.is_some_and(|row| crate::widgets::props_of(row).bool(PropName::Activatable, true))
+        };
         let mut out = Vec::new();
         let mut changed = false;
         match ev {
@@ -201,6 +225,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                 {
                     cx.handled = true;
                     if self.activate_single
+                        && activatable(self.rows.get(index))
                         && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, index)
                     {
                         out.push(msg);
@@ -245,6 +270,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
                     }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         if let Some(cursor) = self.cursor
+                            && activatable(self.rows.get(cursor))
                             && let Some(msg) = cx.handlers.fire_index(EventKind::Activate, cursor)
                         {
                             out.push(msg);

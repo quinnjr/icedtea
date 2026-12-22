@@ -36,7 +36,9 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
-use crate::widgets::{ArrowDirection, PointerState, WidgetEnum, local_rect, shift_event};
+use crate::widgets::{
+    ArrowDirection, PointerState, WidgetEnum, keep_node, local_rect, shift_event,
+};
 use crate::window::popup::PopupAnchorPoint;
 
 /// A `GtkMenuButton` labelled `label`. Children become the popover content.
@@ -88,9 +90,39 @@ pub struct MenuButtonC {
     /// The embedded popover.
     pub popover: PopoverC,
     pointer: PointerState,
+    label: Option<Node>,
+    image: Option<Node>,
+    /// `always-show-arrow`: without it, only a button with nothing else has one.
+    always_arrow: bool,
+    direction: ArrowDirection,
 }
 
 impl MenuButtonC {
+    /// Give the button what its properties ask for: label, image, arrow.
+    fn fill(&mut self, has_label: bool, has_image: bool) {
+        let button = &self.button;
+        let mut index = 0;
+        let direction = self.direction;
+        let has_arrow = self.always_arrow || !(has_label || has_image);
+        let parts = [
+            (&mut self.label, has_label, "label", "text-button"),
+            (&mut self.image, has_image, "image", "image-button"),
+            (&mut self.arrow, has_arrow, "arrow", "arrow-button"),
+        ];
+        for (slot, wanted, name, class) in parts {
+            keep_node(slot, wanted, button, index, || Node::new(name));
+            index += usize::from(wanted);
+            if wanted {
+                button.add_class(class);
+            } else {
+                button.remove_class(class);
+            }
+        }
+        if let Some(arrow) = self.arrow.as_ref() {
+            arrow.set_classes(&[direction.css_class()]);
+        }
+    }
+
     /// Show or hide the menu, and paint the toggle to match.
     ///
     /// The pointer path and the property path have to agree about what "open"
@@ -112,25 +144,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let button = Node::with_classes("button", &["toggle"]);
         node.append_child(&button);
-        let has_label = props.str(PropName::Label).is_some();
-        let has_icon = props.get(PropName::Icon).is_some();
-        if has_label {
-            button.append_child(&Node::new("label"));
-            button.add_class("text-button");
-        }
-        if has_icon {
-            button.append_child(&Node::new("image"));
-            button.add_class("image-button");
-        }
-        let direction =
-            ArrowDirection::from_prop(props.get(PropName::Gravity), ArrowDirection::Down);
-        let arrow =
-            (props.bool(PropName::ShowArrow, true) || !(has_label || has_icon)).then(|| {
-                let arrow = Node::with_classes("arrow", &[direction.css_class()]);
-                button.append_child(&arrow);
-                button.add_class("arrow-button");
-                arrow
-            });
         // A real, tree-attached popover node — `DropDownC::build`'s shape.
         // Until P8-D72's close-out this was `PopoverC::for_test`, whose root
         // is a local `Node` dropped at the end of the call: the `arrow` and
@@ -151,10 +164,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
         let mut this = MenuButtonC {
             open: false,
             button,
-            arrow,
+            arrow: None,
             popover,
             pointer: PointerState::default(),
+            label: None,
+            image: None,
+            always_arrow: props.bool(PropName::ShowArrow, true),
+            direction: ArrowDirection::from_prop(
+                props.get(PropName::Gravity),
+                ArrowDirection::Down,
+            ),
         };
+        this.fill(
+            props.str(PropName::Label).is_some(),
+            props.get(PropName::Icon).is_some(),
+        );
         // `GtkMenuButton` has no "popover shown" property of its own; this
         // reuses `Expanded`, the name every other disclosure widget in the
         // crate already carries (`DropDownC` included), so a caller — and
@@ -167,10 +191,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
     fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Gravity, Prop::Enum(_)) => {
-                let direction = ArrowDirection::from_prop(Some(value), ArrowDirection::Down);
-                if let Some(arrow) = self.arrow.as_ref() {
-                    arrow.set_classes(&[direction.css_class()]);
-                }
+                self.direction = ArrowDirection::from_prop(Some(value), ArrowDirection::Down);
+                self.fill(self.label.is_some(), self.image.is_some());
+            }
+            (PropName::Label, _) => {
+                self.fill(matches!(value, Prop::Str(_)), self.image.is_some());
+            }
+            (PropName::Icon, _) => {
+                self.fill(self.label.is_some(), !matches!(value, Prop::None));
+            }
+            (PropName::ShowArrow, _) => {
+                self.always_arrow = !matches!(value, Prop::Bool(false));
+                self.fill(self.label.is_some(), self.image.is_some());
             }
             (PropName::Expanded, Prop::Bool(on)) => self.set_expanded(*on),
             _ => {}

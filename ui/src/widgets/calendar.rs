@@ -109,6 +109,8 @@ pub struct CalendarC {
     pub grid: Node,
     /// One `label` per day cell, ascending.
     pub day_nodes: Vec<Node>,
+    /// The year and month those are of.
+    laid_out: Option<(i32, u32)>,
     /// One press/hover latch per day cell, parallel to `day_nodes`.
     ///
     /// One shared [`PointerState`] cannot work here: `on_event` walks every
@@ -199,26 +201,33 @@ impl CalendarC {
         ))
     }
 
-    /// Rebuild the day grid for `shown`.
+    /// Bring the day grid up to date: new days only for another month.
     fn rebuild(&mut self) {
-        for node in self.day_nodes.drain(..) {
-            node.detach();
-        }
-        self.pointers.clear();
         let days = Self::days_in_month(self.shown.0, self.shown.1);
-        for day in 1..=days {
-            let mut classes: Vec<&str> = vec!["day-number"];
-            if (self.marks >> day) & 1 == 1 {
-                classes.push("today");
+        if self.laid_out != Some(self.shown) {
+            self.laid_out = Some(self.shown);
+            for node in self.day_nodes.drain(..) {
+                node.detach();
             }
-            let node = Node::with_classes("label", &classes);
+            self.pointers.clear();
+            for _ in 1..=days {
+                let node = Node::new("label");
+                self.grid.append_child(&node);
+                self.day_nodes.push(node);
+                self.pointers.push(PointerState::default());
+            }
+        }
+        for (day, node) in (1..=days).zip(&self.day_nodes) {
+            let marked = (self.marks >> day) & 1 == 1;
+            node.set_classes(if marked {
+                &["day-number", "today"]
+            } else {
+                &["day-number"]
+            });
             node.set_state(
                 PseudoStates::SELECTED,
                 self.selected == (self.shown.0, self.shown.1, day),
             );
-            self.grid.append_child(&node);
-            self.day_nodes.push(node);
-            self.pointers.push(PointerState::default());
         }
     }
 }
@@ -255,6 +264,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
             header,
             grid,
             day_nodes: Vec::new(),
+            laid_out: None,
             pointers: Vec::new(),
         };
         this.rebuild();

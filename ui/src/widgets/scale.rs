@@ -32,7 +32,7 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, shift_event,
+    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, keep_node, shift_event,
 };
 use crate::window::keyboard::Mods;
 
@@ -154,6 +154,10 @@ pub struct ScaleC {
     pub value_node: Option<Node>,
     /// One node per mark, in `marks` order.
     pub mark_nodes: Vec<Node>,
+    /// The `marks` subnodes those are in.
+    mark_groups: Vec<Node>,
+    /// Which side the value is on.
+    value_position: Position,
     orientation: Orientation,
     inverted: bool,
     pointer: PointerState,
@@ -194,6 +198,58 @@ impl ScaleC {
         self.adj.value_at_fraction(fraction)
     }
 
+    /// Show or hide the value, which comes first.
+    fn show_value(&mut self, on: bool, node: &Node) {
+        keep_node(&mut self.value_node, on, node, 0, || Node::new("value"));
+        if let Some(value) = self.value_node.as_ref() {
+            value.set_classes(&[self.value_position.css_class()]);
+        }
+    }
+
+    /// Show or hide the fill level, under the highlight.
+    fn show_fill(&mut self, on: bool) {
+        keep_node(&mut self.fill, on, &self.trough, 0, || Node::new("fill"));
+    }
+
+    /// Make the nodes of `marks`, between the value and the trough.
+    fn place_marks(&mut self, node: &Node) {
+        for group in self.mark_groups.drain(..) {
+            group.detach();
+        }
+        self.mark_nodes.clear();
+        let mut index = usize::from(self.value_node.is_some());
+        for group in [Position::Top, Position::Bottom] {
+            let in_group: Vec<&Mark> = self.marks.iter().filter(|m| m.position == group).collect();
+            if in_group.is_empty() {
+                continue;
+            }
+            let marks_node = Node::with_classes("marks", &[group.css_class()]);
+            node.insert_child(index, &marks_node);
+            index += 1;
+            for mark in in_group {
+                let mark_node = Node::new("mark");
+                marks_node.append_child(&mark_node);
+                // Label first when the mark is above or left, indicator first
+                // otherwise — GTK's own ordering rule.
+                let label_first = matches!(group, Position::Top | Position::Left);
+                let indicator = Node::new("indicator");
+                if label_first {
+                    if mark.label.is_some() {
+                        mark_node.append_child(&Node::new("label"));
+                    }
+                    mark_node.append_child(&indicator);
+                } else {
+                    mark_node.append_child(&indicator);
+                    if mark.label.is_some() {
+                        mark_node.append_child(&Node::new("label"));
+                    }
+                }
+                self.mark_nodes.push(mark_node);
+            }
+            self.mark_groups.push(marks_node);
+        }
+    }
+
     fn apply(&self, node: &Node) {
         node.remove_class("fine-tune");
         if self.fine_tune {
@@ -224,55 +280,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
     }
 
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
-        let value_node = props.bool(PropName::ShowText, false).then(|| {
-            let position = Position::from_prop(props.get(PropName::Position), Position::Top);
-            let value = Node::with_classes("value", &[position.css_class()]);
-            node.append_child(&value);
-            value
-        });
-
-        let mut marks = decode_marks(props.get(PropName::MarksTop), Position::Top);
-        marks.extend(decode_marks(
-            props.get(PropName::MarksBottom),
-            Position::Bottom,
-        ));
-        let mut mark_nodes = Vec::new();
-        for group in [Position::Top, Position::Bottom] {
-            let in_group: Vec<&Mark> = marks.iter().filter(|m| m.position == group).collect();
-            if in_group.is_empty() {
-                continue;
-            }
-            let marks_node = Node::with_classes("marks", &[group.css_class()]);
-            node.append_child(&marks_node);
-            for mark in in_group {
-                let mark_node = Node::new("mark");
-                marks_node.append_child(&mark_node);
-                // Label first when the mark is above or left, indicator first
-                // otherwise — GTK's own ordering rule.
-                let label_first = matches!(group, Position::Top | Position::Left);
-                let indicator = Node::new("indicator");
-                if label_first {
-                    if mark.label.is_some() {
-                        mark_node.append_child(&Node::new("label"));
-                    }
-                    mark_node.append_child(&indicator);
-                } else {
-                    mark_node.append_child(&indicator);
-                    if mark.label.is_some() {
-                        mark_node.append_child(&Node::new("label"));
-                    }
-                }
-                mark_nodes.push(mark_node);
-            }
-        }
-
         let trough = Node::new("trough");
         node.append_child(&trough);
-        let fill = props.bool(PropName::FillLevel, false).then(|| {
-            let fill = Node::new("fill");
-            trough.append_child(&fill);
-            fill
-        });
         let highlight = Node::new("highlight");
         trough.append_child(&highlight);
         let slider = Node::new("slider");
@@ -288,7 +297,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
         }
         .sanitized();
 
-        let this = ScaleC {
+        let mut marks = decode_marks(props.get(PropName::MarksTop), Position::Top);
+        marks.extend(decode_marks(
+            props.get(PropName::MarksBottom),
+            Position::Bottom,
+        ));
+        let mut this = ScaleC {
             value: adj.value,
             adj,
             marks,
@@ -297,9 +311,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             trough,
             slider,
             highlight,
-            fill,
-            value_node,
-            mark_nodes,
+            fill: None,
+            value_node: None,
+            mark_nodes: Vec::new(),
+            mark_groups: Vec::new(),
+            value_position: Position::from_prop(props.get(PropName::Position), Position::Top),
             orientation: Orientation::from_prop(
                 props.get(PropName::Orientation),
                 Orientation::Horizontal,
@@ -307,6 +323,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             inverted: props.bool(PropName::Inverted, false),
             pointer: PointerState::default(),
         };
+        this.show_value(props.bool(PropName::ShowText, false), node);
+        this.show_fill(props.bool(PropName::FillLevel, false));
+        this.place_marks(node);
         this.apply(node);
         this
     }
@@ -319,7 +338,31 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
             }
             (PropName::Lower, Prop::Float(v)) => self.adj.lower = *v,
             (PropName::Upper, Prop::Float(v)) => self.adj.upper = *v,
+            (PropName::StepIncrement, Prop::Float(v)) => self.adj.step_increment = *v,
+            (PropName::PageIncrement, Prop::Float(v)) => self.adj.page_increment = *v,
             (PropName::Inverted, Prop::Bool(on)) => self.inverted = *on,
+            (PropName::Orientation, _) => {
+                self.orientation = Orientation::from_prop(Some(value), Orientation::Horizontal);
+            }
+            (PropName::ShowText, _) => self.show_value(matches!(value, Prop::Bool(true)), node),
+            (PropName::Position, _) => {
+                self.value_position = Position::from_prop(Some(value), Position::Top);
+                self.show_value(self.value_node.is_some(), node);
+            }
+            (PropName::FillLevel, _) => self.show_fill(matches!(value, Prop::Bool(true))),
+            (PropName::MarksTop | PropName::MarksBottom, _) => {
+                let side = if name == PropName::MarksTop {
+                    Position::Top
+                } else {
+                    Position::Bottom
+                };
+                self.marks.retain(|mark| mark.position != side);
+                self.marks.extend(decode_marks(Some(value), side));
+                // Top first, as they are built.
+                self.marks
+                    .sort_by_key(|mark| mark.position != Position::Top);
+                self.place_marks(node);
+            }
             _ => return,
         }
         self.adj = self.adj.sanitized();

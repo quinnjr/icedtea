@@ -296,7 +296,7 @@ fn purge_tables() {
 /// `MeasureOverlay`/`ClipOverlay` (`Prop::Bool`) -- all four cheap, and all
 /// four re-derive a child's placement from the child's own node rather than
 /// owning that child's `Instance`.
-const RECORDED_PROP_NAMES: [PropName; 18] = [
+const RECORDED_PROP_NAMES: [PropName; 19] = [
     PropName::Column,
     PropName::Row,
     PropName::ColumnSpan,
@@ -328,6 +328,8 @@ const RECORDED_PROP_NAMES: [PropName; 18] = [
     PropName::Resizable,
     PropName::Expand,
     PropName::Sorter,
+    // `list_box::ListBoxC::reserved_total`'s: whether a row can be activated.
+    PropName::Activatable,
 ];
 
 /// Record the subset of `props` a container controller can re-derive a

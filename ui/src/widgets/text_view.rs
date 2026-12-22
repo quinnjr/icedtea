@@ -107,6 +107,16 @@ impl<Msg: Clone + 'static> TextViewExt<Msg> for View<Msg> {
     }
 }
 
+/// `GtkTextView:wrap-mode`, as [`TextViewExt::wrap_mode`] sets it.
+fn wrap_from(prop: Option<&Prop>) -> WrapMode {
+    match prop {
+        Some(Prop::Enum(1)) => WrapMode::Word,
+        Some(Prop::Enum(2)) => WrapMode::Char,
+        Some(Prop::Enum(3)) => WrapMode::WordChar,
+        _ => WrapMode::None,
+    }
+}
+
 /// `Kind::TextView`'s controller.
 pub struct TextViewC {
     /// The plain-text buffer.
@@ -399,12 +409,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             preedit: None,
             undo: UndoStack::new(props.bool(PropName::EnableUndo, true)),
             editable: props.bool(PropName::Editable, true),
-            wrap: match props.get(PropName::Wrap) {
-                Some(Prop::Enum(1)) => WrapMode::Word,
-                Some(Prop::Enum(2)) => WrapMode::Char,
-                Some(Prop::Enum(3)) => WrapMode::WordChar,
-                _ => WrapMode::None,
-            },
+            wrap: wrap_from(props.get(PropName::Wrap)),
             pointer: PointerState::default(),
         };
         this.reshape(cx, None);
@@ -430,6 +435,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 } else {
                     self.text_node.add_class("readonly");
                 }
+            }
+            (PropName::EnableUndo, _) => {
+                self.undo.set_enabled(!matches!(value, Prop::Bool(false)));
+            }
+            (PropName::Wrap, _) => {
+                self.wrap = wrap_from(Some(value));
+                self.reshape(cx, None);
             }
             _ => {}
         }

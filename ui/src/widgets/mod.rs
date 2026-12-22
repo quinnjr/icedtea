@@ -953,6 +953,61 @@ impl PointerState {
     }
 }
 
+/// Have `slot` hold a subnode of `parent` exactly when `wanted`: `make` makes
+/// it, to go at `index`. One that is there already is left alone.
+pub(crate) fn keep_node(
+    slot: &mut Option<Node>,
+    wanted: bool,
+    parent: &Node,
+    index: usize,
+    make: impl FnOnce() -> Node,
+) {
+    if !wanted {
+        if let Some(node) = slot.take() {
+            node.detach();
+        }
+    } else if slot.is_none() {
+        let node = make();
+        parent.insert_child(index, &node);
+        *slot = Some(node);
+    }
+}
+
+/// Take the property `name` of a built widget to `value`, or away for `None`.
+///
+/// It must end up as one built that way does, so a controller's `set_prop`
+/// handles whatever its `build` reads. Nothing is ever rebuilt for it: the
+/// text, caret, pressed state and drags of a widget are in its controller.
+pub(crate) fn change_prop<Msg: Clone + 'static>(
+    kind: Kind,
+    node: &Node,
+    controller: &mut dyn Controller<Msg>,
+    name: PropName,
+    value: Option<&Prop>,
+    cx: &mut BuildCx<'_>,
+) {
+    let default = removed::default_prop(kind, name);
+    let value = match (value, &default) {
+        // A whole number does for any (`Props::float`).
+        #[allow(clippy::cast_precision_loss, reason = "widget props never reach 2^53")]
+        (Some(Prop::Int(n)), like) if name == PropName::Value || matches!(like, Prop::Float(_)) => {
+            Prop::Float(*n as f64)
+        }
+        (Some(value), _) => value.clone(),
+        (None, _) if name == PropName::Focusable => default.clone(),
+        (None, _) => Prop::None,
+    };
+    // The universal half first, for every kind alike: a controller that owns
+    // no `Universal` of its own would otherwise drop `Classes`/`Id`/
+    // `Sensitive`/`Focusable` and both size requests on the floor.
+    apply_universal(node, kind, name, &value);
+    let own = match value {
+        Prop::None => default,
+        set => set,
+    };
+    controller.set_prop(node, name, &own, cx);
+}
+
 /// Build the controller for `kind`, and apply `props` to it.
 ///
 /// [`Controller::build`] is `Self: Sized`, so the reconciler cannot go from a

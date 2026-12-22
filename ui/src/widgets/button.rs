@@ -207,6 +207,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
                     label.detach();
                 }
             }
+            (PropName::Icon, _) => {
+                let wanted = !matches!(value, Prop::None);
+                crate::widgets::keep_node(&mut self.image, wanted, node, 0, || Node::new("image"));
+            }
             (PropName::ShowArrow, Prop::Bool(on)) => {
                 if *on {
                     node.remove_class("flat");

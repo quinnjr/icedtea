@@ -92,6 +92,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => self.active = *on,
+            (PropName::Label, _) => {
+                let wanted = matches!(value, Prop::Str(_));
+                crate::widgets::keep_node(&mut self.label, wanted, node, 0, || Node::new("label"));
+            }
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
             (PropName::Group, _) => self.group = None,
             _ => {

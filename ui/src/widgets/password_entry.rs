@@ -121,11 +121,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
         }
     }
 
-    fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Text, Prop::Str(text)) => self.edit.set_text(text, cx),
             (PropName::Placeholder, Prop::Str(text)) => {
                 self.edit.placeholder = text.to_string();
+            }
+            (PropName::ShowArrow, _) => {
+                let wanted = matches!(value, Prop::Bool(true));
+                let end = node.child_count();
+                crate::widgets::keep_node(&mut self.peek_node, wanted, node, end, || {
+                    Node::with_classes("image", &["peek"])
+                });
+                // Without the icon nothing could hide the password again.
+                if !wanted && self.peek {
+                    self.peek = false;
+                    self.edit.visibility = false;
+                    self.edit.reshape(cx);
+                }
             }
             _ => {}
         }

@@ -84,7 +84,7 @@ use crate::css::node::Node;
 use crate::layout::Container;
 use crate::view::controller::{Controller, build_controller};
 use crate::view::render::{NodeAddr, container_for, node_addr};
-use crate::view::{Handlers, Key, Kind, Prop, Props, View};
+use crate::view::{Handlers, Key, Kind, Props, View};
 
 /// One retained widget: the node it owns, the props it was last built from,
 /// this frame's handlers, its controller, and its children.
@@ -314,17 +314,14 @@ fn reconcile_reserved<Msg: Clone + 'static>(
             Some((from, mut instance)) => {
                 let changed = view.props.diff(&instance.props);
                 for name in changed {
-                    let value = view.props.get(name).cloned().unwrap_or(Prop::None);
-                    // The universal half first, for every kind alike: a
-                    // controller that owns no `Universal` of its own would
-                    // otherwise drop `Classes`/`Id`/`Sensitive`/`Focusable`
-                    // and both size requests on the floor.
-                    crate::widgets::apply_universal(&instance.node, instance.kind, name, &value);
-                    let own = match value {
-                        Prop::None => crate::widgets::removed::default_prop(instance.kind, name),
-                        set => set,
-                    };
-                    instance.controller.set_prop(&instance.node, name, &own, cx);
+                    crate::widgets::change_prop(
+                        instance.kind,
+                        &instance.node,
+                        &mut *instance.controller,
+                        name,
+                        view.props.get(name),
+                        cx,
+                    );
                     ops.push(Op::SetProp { index, name });
                 }
                 instance.props = view.props;

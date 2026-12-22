@@ -149,6 +149,14 @@ animations finish per `fill-mode`); reordered → `move_child`; unkeyed children
 match positionally by kind. Identity survives: animations, focus, caches,
 tree ids, attached popups.
 
+A property changed later does what it does in a widget built with it, and one
+taken away what it does in a widget built without, unless the user changes it
+too (text, a value, a selection). Whatever a controller's `build` reads, its
+`set_prop` handles. The reconciler never rebuilds a widget for a property: the
+text, caret, drag, press and open popup are the controller's, and a new one
+would have to be handed each of them. So a change costs the subnodes it adds or
+removes, and an ordinary update (text, a value, a flag) makes none.
+
 **Controllers.** One per `Kind`, owning behaviour state the model shouldn't:
 press state, entry cursor/selection/undo, scroll offset, expander animation,
 dropdown open state, spin repeat timer. They emit `Msg`s; the app's

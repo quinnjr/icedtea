@@ -538,6 +538,8 @@ impl DndState {
 pub struct GenericC {
     kind: Kind,
     text: Option<String>,
+    /// The `Label` and the `Text` prop: `text` is the label, or else the text.
+    says: [Option<String>; 2],
     style: Option<crate::text::TextStyle>,
     shaped: Option<Rc<crate::text::ShapedText>>,
     pressed: bool,
@@ -586,6 +588,13 @@ impl GenericC {
     #[must_use]
     pub fn is_hovered(&self) -> bool {
         self.hovered
+    }
+
+    /// Take the text from the props, and reshape it.
+    fn say(&mut self, node: &Node, cx: &mut BuildCx<'_>) {
+        let [label, text] = &self.says;
+        self.text = label.as_ref().or(text.as_ref()).cloned();
+        self.reshape(node, cx);
     }
 
     /// Reshape after the text or the style changed.
@@ -702,10 +711,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
         // `Kind::Box` is the neutral placeholder for the two lines between.
         let mut me = GenericC {
             kind: Kind::Box,
-            text: props
-                .str(PropName::Label)
-                .or_else(|| props.str(PropName::Text))
-                .map(str::to_owned),
+            text: None,
+            says: [PropName::Label, PropName::Text].map(|name| props.str(name).map(str::to_owned)),
             style: None,
             shaped: None,
             pressed: false,
@@ -715,7 +722,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             extra_classes: Vec::new(),
             dnd: DndState::default(),
         };
-        me.reshape(node, cx);
+        me.say(node, cx);
         me
     }
 
@@ -728,11 +735,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
             return;
         }
         if matches!(name, PropName::Label | PropName::Text) {
-            self.text = match value {
+            self.says[usize::from(name == PropName::Text)] = match value {
                 Prop::Str(s) => Some((**s).to_owned()),
                 _ => None,
             };
-            self.reshape(node, cx);
+            self.say(node, cx);
         }
     }
 

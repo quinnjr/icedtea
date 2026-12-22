@@ -67,6 +67,7 @@ pub struct InfoBarC {
     /// The `button.close` subnode, when `show-close-button`.
     pub close_button: Option<Node>,
     kind: MessageType,
+    sensitive: bool,
     pointer: PointerState,
 }
 
@@ -112,7 +113,7 @@ impl InfoBarC {
         }
         // An unrevealed info bar is not in the tree's paint at all: GTK unmaps
         // it. `visibility: hidden` is the retained-tree equivalent M2 honours.
-        node.set_state(PseudoStates::DISABLED, !self.revealed);
+        node.set_state(PseudoStates::DISABLED, !(self.revealed && self.sensitive));
     }
 }
 
@@ -136,6 +137,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for InfoBarC {
             },
             close_button,
             kind: MessageType::from_prop(props.get(PropName::MessageType), MessageType::Info),
+            sensitive: props.bool(PropName::Sensitive, true),
             pointer: PointerState::default(),
         };
         this.apply(node);
@@ -150,6 +152,20 @@ impl<Msg: Clone + 'static> Controller<Msg> for InfoBarC {
             }
             (PropName::MessageType, Prop::Enum(_)) => {
                 self.kind = MessageType::from_prop(Some(value), self.kind);
+            }
+            (PropName::Sensitive, _) => {
+                self.sensitive = !matches!(value, Prop::Bool(false));
+            }
+            (PropName::Buttons, _) => {
+                let wanted = matches!(value, Prop::Bool(true));
+                if !wanted {
+                    // A press on it is over: the next one starts anew.
+                    self.pointer = PointerState::default();
+                }
+                let end = node.child_count();
+                crate::widgets::keep_node(&mut self.close_button, wanted, node, end, || {
+                    Node::with_classes("button", &["close"])
+                });
             }
             _ => return,
         }

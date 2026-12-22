@@ -34,7 +34,8 @@ use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::{
-    ListItem, MatchMode, PointerState, WidgetEnum, local_rect, set_size_request, shift_event,
+    ListItem, MatchMode, PointerState, WidgetEnum, keep_node, local_rect, set_size_request,
+    shift_event,
 };
 use crate::window::popup::PopupAnchorPoint;
 
@@ -119,6 +120,10 @@ pub struct DropDownC {
     /// reconciler's "no application children" cleanup off `button` and
     /// `popover`, which it would otherwise detach on every reconcile.
     pub sink: Node,
+    /// The button's `arrow`, with `show-arrow`.
+    arrow: Option<Node>,
+    /// The popover's search `entry`, with `enable-search`.
+    entry: Option<Node>,
     mode: MatchMode,
     pointer: PointerState,
 }
@@ -159,6 +164,26 @@ impl DropDownC {
         self.popover.open = on;
         self.popover.reveal(on);
         self.button.set_state(PseudoStates::CHECKED, on);
+    }
+
+    /// The button's arrow, after its label.
+    fn show_arrow(&mut self, on: bool) {
+        keep_node(&mut self.arrow, on, &self.button, 1, || {
+            Node::with_classes("arrow", &["down"])
+        });
+    }
+
+    /// The search entry, before the list.
+    fn show_search(&mut self, on: bool) {
+        keep_node(&mut self.entry, on, &self.popover.contents, 0, || {
+            Node::with_classes("entry", &["search"])
+        });
+    }
+
+    /// Name the list after the drop-down's own `id`: see `build`.
+    fn name_list(&self, id: Option<&str>) {
+        let id = id.map(|id| format!("{id}_list"));
+        self.popover.contents.set_id(id.as_deref());
     }
 
     /// Rebuild the row nodes from `filtered`.
@@ -215,20 +240,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
         let button = Node::with_classes("button", &["toggle"]);
         node.append_child(&button);
         button.append_child(&Node::new("label"));
-        // `GtkDropDown:show-arrow` defaults to `TRUE`.
-        if props.bool(PropName::ShowArrow, true) {
-            button.append_child(&Node::with_classes("arrow", &["down"]));
-        }
         let popover_node = Node::with_classes("popover", &["background", "menu"]);
         node.append_child(&popover_node);
         let mut popover_props = Props::default();
         popover_props.set(PropName::ShowArrow, Prop::Bool(false));
         let popover = <PopoverC as Controller<Msg>>::build(&popover_node, &popover_props, cx);
-        if props.bool(PropName::EnableSearch, false) {
-            popover
-                .contents
-                .append_child(&Node::with_classes("entry", &["search"]));
-        }
         let list = Node::new("listview");
         // Labelled `<id>_list` when the caller gave the drop-down itself an
         // id, so a probe-report gate can read the embedded list body's own
@@ -243,9 +259,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
         // is not yet set at this point in `build` (the universal `Id` prop is
         // applied to `node` after the controller builds it), so this reads
         // straight off `props`, the full set the widget is being built with.
-        if let Some(id) = props.str(PropName::Id) {
-            popover.contents.set_id(Some(&format!("{id}_list")));
-        }
+        // (`name_list`, below.)
         popover.contents.append_child(&list);
 
         let items: Rc<[ListItem]> = match props.get(PropName::Model) {
@@ -268,9 +282,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             rows: Vec::new(),
             row_pointers: Vec::new(),
             sink: Node::new("sink"),
+            arrow: None,
+            entry: None,
             mode,
             pointer: PointerState::default(),
         };
+        // `GtkDropDown:show-arrow` defaults to `TRUE`.
+        this.show_arrow(props.bool(PropName::ShowArrow, true));
+        this.show_search(props.bool(PropName::EnableSearch, false));
+        this.name_list(props.str(PropName::Id));
         this.rebuild_rows();
         // A closed drop-down shows no list: the popover node leaves the tree
         // until a click opens it. Before this, `dropdown`'s own border box
@@ -301,6 +321,29 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
             (PropName::Expanded, Prop::Bool(on)) => {
                 self.set_expanded(*on);
                 return;
+            }
+            (PropName::ShowArrow, _) => {
+                self.show_arrow(!matches!(value, Prop::Bool(false)));
+                return;
+            }
+            (PropName::EnableSearch, _) => {
+                self.show_search(matches!(value, Prop::Bool(true)));
+                return;
+            }
+            (PropName::Id, _) => {
+                self.name_list(match value {
+                    Prop::Str(id) => Some(id),
+                    _ => None,
+                });
+                return;
+            }
+            (PropName::SelectionMode, _) => {
+                self.mode = MatchMode::from_prop(Some(value), MatchMode::Substring);
+                let filtered = Self::filter(&self.items, &self.search, self.mode);
+                if filtered == self.filtered {
+                    return;
+                }
+                self.filtered = filtered;
             }
             _ => return,
         }

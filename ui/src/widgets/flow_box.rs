@@ -297,6 +297,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 
+        if self.rubberband.is_none() {
+            // The children come and go without a word to this controller.
+            self.children = self.node.children();
+            self.selection.retain_below(self.children.len());
+        }
         let mut out = Vec::new();
         let mut changed = false;
         match ev {

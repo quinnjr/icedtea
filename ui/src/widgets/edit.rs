@@ -98,6 +98,14 @@ impl UndoStack {
         }
     }
 
+    /// Turn it on or off. What it held is dropped, as GTK does: the text goes
+    /// on changing while it is off, and those steps would bring back an old one.
+    pub fn set_enabled(&mut self, on: bool) {
+        if self.enabled != on {
+            *self = UndoStack::new(on);
+        }
+    }
+
     /// Record the transition from `before` to `after`.
     pub fn record(&mut self, before: &str, after: &str, cursor: usize, now: Duration) {
         if !self.enabled || before == after {

@@ -106,7 +106,7 @@ pub struct SpinButtonC {
     pub up: Node,
     /// The `button.down` subnode.
     pub down: Node,
-    climb: f64,
+    pub(super) climb: f64,
     /// `+1` while the up stepper is held, `-1` for down.
     direction: i32,
     pointer: PointerState,
@@ -168,6 +168,22 @@ impl SpinButtonC {
         self.adj.value
     }
 
+    /// Put the parts in the order the orientation has them.
+    fn arrange(&self, node: &Node) {
+        for other in Orientation::all() {
+            node.remove_class(other.css_class());
+        }
+        node.add_class(self.orientation.css_class());
+        let text = &self.edit.text_node;
+        let order = match self.orientation {
+            Orientation::Horizontal => [text, &self.down, &self.up],
+            Orientation::Vertical => [&self.up, text, &self.down],
+        };
+        for part in order {
+            node.append_child(part);
+        }
+    }
+
     fn sync_text(&mut self, cx: &mut BuildCx<'_>) {
         let text = Self::format(self.adj.value, self.digits);
         self.edit.set_text(&text, cx);
@@ -213,7 +229,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let orientation =
             Orientation::from_prop(props.get(PropName::Orientation), Orientation::Horizontal);
-        node.add_class(orientation.css_class());
         let adj = Adjustment {
             value: props.float(PropName::Value, 0.0),
             lower: props.float(PropName::Lower, 0.0),
@@ -228,22 +243,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             .min(20);
         let up = Node::with_classes("button", &["up"]);
         let down = Node::with_classes("button", &["down"]);
-        // Horizontal: text, button.down, button.up. Vertical: up, text, down.
-        let edit = match orientation {
-            Orientation::Horizontal => {
-                let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
-                node.append_child(&down);
-                node.append_child(&up);
-                edit
-            }
-            Orientation::Vertical => {
-                node.append_child(&up);
-                let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
-                node.append_child(&down);
-                edit
-            }
-        };
-        SpinButtonC {
+        let edit = TextEditState::build(node, &Self::format(adj.value, digits), cx);
+        let this = SpinButtonC {
             edit,
             adj,
             digits,
@@ -255,21 +256,49 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             direction: 0,
             pointer: PointerState::default(),
             orientation,
-        }
+        };
+        this.arrange(node);
+        this
     }
 
-    fn set_prop(&mut self, _node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Value, Prop::Float(v)) => {
                 self.adj.set_value(*v);
             }
             (PropName::Lower, Prop::Float(v)) => self.adj.lower = *v,
             (PropName::Upper, Prop::Float(v)) => self.adj.upper = *v,
-            (PropName::StepIncrement, Prop::Float(v)) => self.adj.step_increment = *v,
             (PropName::Digits, Prop::Int(n)) => {
                 self.digits = u32::try_from(*n).unwrap_or(0).min(20);
             }
-            (PropName::Wrap, Prop::Bool(on)) => self.wrap = *on,
+            // The rest is not about the text, and what the user is typing there
+            // stays.
+            (PropName::StepIncrement, Prop::Float(v)) => {
+                self.adj.step_increment = *v;
+                self.adj = self.adj.sanitized();
+                return;
+            }
+            (PropName::PageIncrement, Prop::Float(v)) => {
+                self.adj.page_increment = *v;
+                self.adj = self.adj.sanitized();
+                return;
+            }
+            (PropName::Wrap, Prop::Bool(on)) => {
+                self.wrap = *on;
+                return;
+            }
+            (PropName::Ratio, Prop::Float(v)) => {
+                self.climb = *v;
+                return;
+            }
+            (PropName::Orientation, _) => {
+                let next = Orientation::from_prop(Some(value), Orientation::Horizontal);
+                if next != self.orientation {
+                    self.orientation = next;
+                    self.arrange(node);
+                }
+                return;
+            }
             _ => return,
         }
         self.adj = self.adj.sanitized();

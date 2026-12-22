@@ -82,9 +82,28 @@ pub struct ProgressBarC {
     pulse_step: f64,
     forward: bool,
     label: Option<LabelC>,
+    /// What `text` says while there is one.
+    caption: Rc<str>,
 }
 
 impl ProgressBarC {
+    /// Show the caption as it is now, above the trough, or none.
+    fn show_text<Msg: Clone + 'static>(&mut self, on: bool, node: &Node, cx: &mut BuildCx<'_>) {
+        crate::widgets::keep_node(&mut self.text, on, node, 0, || Node::new("text"));
+        let Some(text) = self.text.as_ref() else {
+            self.label = None;
+            return;
+        };
+        let caption = Prop::Str(Rc::clone(&self.caption));
+        if let Some(label) = self.label.as_mut() {
+            Controller::<Msg>::set_prop(label, text, PropName::Label, &caption, cx);
+        } else {
+            let mut props = Props::default();
+            props.set(PropName::Label, caption);
+            self.label = Some(<LabelC as Controller<Msg>>::build(text, &props, cx));
+        }
+    }
+
     /// The used fraction: clamped, and 0 while pulsing.
     fn used(&self) -> f64 {
         if self.pulsing || !self.fraction.is_finite() {
@@ -121,11 +140,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let fraction = props.float(PropName::Fraction, 0.0);
-        let text = props.bool(PropName::ShowText, false).then(|| {
-            let text = Node::new("text");
-            node.append_child(&text);
-            text
-        });
         // `GtkProgressBar` implements `GtkOrientable`; this task exposes no
         // setter for it, so the node always carries the horizontal class
         // Adwaita's `progressbar.horizontal > trough` sizing rules key off —
@@ -136,14 +150,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         node.append_child(&trough);
         let progress = Node::new("progress");
         trough.append_child(&progress);
-        let label = text.as_ref().map(|node| {
-            let mut label_props = Props::default();
-            label_props.set(
-                PropName::Label,
-                Prop::Str(Rc::from(props.str(PropName::Text).unwrap_or(""))),
-            );
-            <LabelC as Controller<Msg>>::build(node, &label_props, cx)
-        });
         let mut this = ProgressBarC {
             pulsing: !fraction.is_finite(),
             fraction,
@@ -152,14 +158,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
             forward: true,
             trough,
             progress,
-            text,
-            label,
+            text: None,
+            label: None,
+            caption: Rc::from(props.str(PropName::Text).unwrap_or("")),
         };
+        this.show_text::<Msg>(props.bool(PropName::ShowText, false), node, cx);
         this.apply(node);
         this
     }
 
-    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
+    fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Fraction, Prop::Float(v)) => {
                 self.fraction = *v;
@@ -167,6 +175,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
             }
             (PropName::Pulse, Prop::Float(v)) => {
                 self.pulse_step = v.abs().clamp(0.01, 1.0);
+            }
+            (PropName::ShowText, _) => {
+                self.show_text::<Msg>(matches!(value, Prop::Bool(true)), node, cx);
+            }
+            (PropName::Text, _) => {
+                self.caption = match value {
+                    Prop::Str(text) => Rc::clone(text),
+                    _ => Rc::from(""),
+                };
+                self.show_text::<Msg>(self.text.is_some(), node, cx);
             }
             _ => return,
         }

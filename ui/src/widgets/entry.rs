@@ -216,6 +216,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.placeholder = text.to_string();
             }
             (PropName::Editable, Prop::Bool(on)) => self.editable = *on,
+            (PropName::EnableUndo, _) => {
+                self.edit
+                    .undo
+                    .set_enabled(!matches!(value, Prop::Bool(false)));
+            }
+            (PropName::Fraction, _) => {
+                let wanted = !matches!(value, Prop::None);
+                let end = node.child_count();
+                crate::widgets::keep_node(&mut self.progress, wanted, node, end, || {
+                    Node::new("progress")
+                });
+            }
             (PropName::Visibility, Prop::Bool(on)) => {
                 self.edit.visibility = *on;
                 self.edit.reshape(cx);

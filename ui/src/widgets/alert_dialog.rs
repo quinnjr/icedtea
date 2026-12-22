@@ -103,9 +103,47 @@ pub struct AlertDialogC {
     /// `swatch_pointers` doc gives the same reason a per-event scratch state
     /// cannot report a full press-then-release gesture.
     button_pointers: Vec<PointerState>,
+    title: Node,
+    /// The second `label`, with `detail`.
+    detail: Option<Node>,
+    /// The `box` of `buttons`.
+    button_box: Node,
+    /// The default and the cancel button asked for, there or not.
+    wanted: (i64, i64),
 }
 
 impl AlertDialogC {
+    /// Show or hide the detail, below the title.
+    fn show_detail(&mut self, on: bool, node: &Node) {
+        let index = self.title.index_in_parent().map_or(0, |title| title + 1);
+        crate::widgets::keep_node(&mut self.detail, on, node, index, || Node::new("label"));
+    }
+
+    /// Have as many buttons as `labels`.
+    fn place_buttons(&mut self, labels: Option<&Prop>) {
+        let count = match labels {
+            Some(Prop::Classes(list)) => list.len(),
+            _ => 0,
+        };
+        for extra in self.buttons.drain(count.min(self.buttons.len())..) {
+            extra.detach();
+        }
+        while self.buttons.len() < count {
+            let button = Node::new("button");
+            self.button_box.append_child(&button);
+            self.buttons.push(button);
+        }
+        self.button_pointers
+            .resize_with(count, PointerState::default);
+        self.pick_buttons();
+    }
+
+    fn pick_buttons(&mut self) {
+        let count = self.buttons.len();
+        self.default_button = button_index_raw(self.wanted.0, count);
+        self.cancel_button = button_index_raw(self.wanted.1, count);
+    }
+
     /// Test hook: `default_button`, through a `&dyn Controller<Msg>`.
     #[must_use]
     pub fn default_of<Msg: 'static>(c: &dyn Controller<Msg>) -> Option<usize> {
@@ -130,45 +168,41 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
         let window = <WindowC as Controller<Msg>>::build(node, props, cx);
         let title = Node::with_classes("label", &["title"]);
         node.append_child(&title);
-        if props.str(PropName::Detail).is_some() {
-            node.append_child(&Node::new("label"));
-        }
         let button_box = Node::new("box");
         node.append_child(&button_box);
-        let labels: Vec<Rc<str>> = match props.get(PropName::Buttons) {
-            Some(Prop::Classes(list)) => list.to_vec(),
-            _ => Vec::new(),
-        };
-        let mut buttons = Vec::with_capacity(labels.len());
-        for _ in &labels {
-            let button = Node::new("button");
-            button_box.append_child(&button);
-            buttons.push(button);
-        }
-        let count = buttons.len();
-        AlertDialogC {
+        let mut this = AlertDialogC {
             window,
-            default_button: button_index_raw(props.int(PropName::DefaultButton, -1), count),
-            cancel_button: button_index_raw(props.int(PropName::CancelButton, -1), count),
-            button_pointers: buttons.iter().map(|_| PointerState::default()).collect(),
-            buttons,
-        }
+            title,
+            detail: None,
+            button_box,
+            wanted: (
+                props.int(PropName::DefaultButton, -1),
+                props.int(PropName::CancelButton, -1),
+            ),
+            default_button: None,
+            cancel_button: None,
+            button_pointers: Vec::new(),
+            buttons: Vec::new(),
+        };
+        this.show_detail(props.str(PropName::Detail).is_some(), node);
+        this.place_buttons(props.get(PropName::Buttons));
+        this
     }
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match name {
             PropName::DefaultButton => {
-                self.default_button = button_index_raw(prop_i64(value, -1), self.buttons.len());
+                self.wanted.0 = prop_i64(value, -1);
+                self.pick_buttons();
             }
             PropName::CancelButton => {
-                self.cancel_button = button_index_raw(prop_i64(value, -1), self.buttons.len());
+                self.wanted.1 = prop_i64(value, -1);
+                self.pick_buttons();
             }
-            PropName::Message | PropName::Detail | PropName::Buttons => {
-                // Rebuilding the chrome from a later prop change is out of
-                // this task's scope (`AlertDialog` is built once from a
-                // fixed message the application does not usually mutate in
-                // place); the initial value `build` already read stands.
-            }
+            // The title's node is there with or without a message.
+            PropName::Message => {}
+            PropName::Detail => self.show_detail(matches!(value, Prop::Str(_)), node),
+            PropName::Buttons => self.place_buttons(Some(value)),
             _ => <WindowC as Controller<Msg>>::set_prop(&mut self.window, node, name, value, cx),
         }
     }

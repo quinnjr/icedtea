@@ -115,6 +115,9 @@ impl StackSidebarC {
     /// is read as the *old* order and overwritten here.
     fn reconcile_pages(&mut self, new_titles: Vec<Rc<str>>) {
         let old_rows = self.list_node.children();
+        // The first pages there are have the one selected that would be if the
+        // sidebar had been built with them.
+        let first = self.titles.is_empty().then_some(self.selected);
         // `self.selected` doubles `0` as both a real index and its "nothing
         // selected" value, so only trust it while the selection is non-empty;
         // otherwise a later reconcile would read `old_rows.get(0)` back and
@@ -177,6 +180,10 @@ impl StackSidebarC {
                 self.list.selection.clear();
             }
         }
+        if let Some(selected) = first {
+            self.selected = selected;
+            self.list.selection.select(selected);
+        }
         self.list.selection.retain_below(self.list.rows.len());
         self.list.apply_selection();
     }
@@ -196,7 +203,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSidebarC {
         let titles = Self::titles_from(props);
         let needs_attention = props.int(PropName::NeedsAttention, 0);
         build_rows(&list_node, &titles, needs_attention);
-        let list = <ListBoxC as Controller<Msg>>::build(&list_node, &Props::default(), cx);
+        let mut list = <ListBoxC as Controller<Msg>>::build(&list_node, &Props::default(), cx);
+        if titles.is_empty() {
+            // The placeholder an empty `ListBoxC` makes is no page.
+            for row in list.rows.drain(..) {
+                row.detach();
+            }
+        }
         let selected = usize::try_from(props.int(PropName::Selected, 0).max(0)).unwrap_or(0);
 
         let mut me = Self {
