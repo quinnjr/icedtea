@@ -164,13 +164,7 @@ pub fn run() -> wlr::Result<()> {
     // Secure screen locking (loginctl lock-session, swaylock, etc.).
     // Non-fatal: the crate enforces the security invariants internally, so a
     // failure here just means no client can lock this session.
-    //
-    // `wlr` TODO: any client may take over a lock whose locker is gone, and
-    // unlock it. Once there is `SeatHandler::session_lock_requested`, refuse
-    // there whoever has a security context, and, for a session that is locked
-    // already, every client but those whose process is this one: these are the
-    // connections made by `BootLock`, by `lock::take`, and by
-    // `dbus::CompositorInterface::locker_connection` for the session daemon.
+    // Who may is up to `State::may_lock`.
     if let Err(err) = runtime.create_session_lock_manager(&display) {
         tracing::error!(%err, "session locking is unavailable");
     }

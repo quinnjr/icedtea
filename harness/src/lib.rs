@@ -5555,11 +5555,15 @@ impl SessionLockClient {
         self.queue.roundtrip(&mut self.state).expect("roundtrip");
     }
 
-    /// Pump until the `locked` event arrives, bounded by `TIMEOUT`. Returns
-    /// whether it did.
+    /// Pump until the `locked` event arrives and every lock surface is drawn, bounded
+    /// by `TIMEOUT`. Returns whether that was so.
     pub fn wait_locked(&mut self) -> bool {
         let deadline = Instant::now() + timeout();
-        while !self.state.session_locked {
+        let is_drawn = |state: &ClientState| {
+            let mut surfaces = state.lock_surfaces.iter();
+            surfaces.all(|surface| surface._buffer_keepalive.is_some())
+        };
+        while !self.state.session_locked || !is_drawn(&self.state) {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -5567,6 +5571,8 @@ impl SessionLockClient {
             let _ = self.queue.roundtrip(&mut self.state);
             std::thread::sleep(Duration::from_millis(5));
         }
+        // What it drew last has arrived.
+        let _ = self.queue.roundtrip(&mut self.state);
         true
     }
 

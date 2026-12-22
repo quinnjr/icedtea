@@ -154,7 +154,7 @@ with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
 | locked, *absent* | the locker is gone, or none asked for this lock | the compositor: no lock surface | black; the session daemon starts one, or gives the one that is starting its 60 s |
 | locked, *blank* | a locker asked for the lock, and shows nothing yet | the compositor: asked, no lock surface | black; the daemon replaces its locker after 5 s, longer each time |
 | locked, *shown* | there is a lock surface, or no output for one | the compositor: a mapped lock surface | left alone |
-| locked, *broken* | there is one, but it cannot be used | the compositor when it knows: the locker was not told of its lock within 4 s of its last lock surface, or the keyboard's lock surface went away. The user otherwise | the daemon replaces its locker at once, then with a backoff |
+| locked, *broken* | there is one, but it cannot be used | the user | the daemon replaces its locker at once, then with a backoff |
 
 That a lock screen is there does not show that it works, and nothing can judge
 that but the person in front of it. So what the user can do does not depend on it:
@@ -181,12 +181,12 @@ that but the person in front of it. So what the user can do does not depend on i
   counts as locked. A compositor that cannot write one does not start, and one
   that finds the session locked takes the lock itself, through a private socket,
   before it opens the one for clients.
-- While locked it draws no part of the desktop, on any output, rather than cover
-  it.
+- While locked no part of the desktop is drawn, on any output, rather than covered:
+  `wlr` sees to that.
 - `IsLocked` and `SessionLockChanged` tell of the lock once every output that is
-  on has presented a frame without the desktop, or after 2 s, for one that
-  presents nothing. An output in front of which another console is does not count:
-  wlroots takes it away.
+  on has presented a frame without the desktop, which is also when the locker is
+  told. An output in front of which another console is does not count: wlroots
+  takes it away.
 - *The session daemon* has a locker started whenever the session is locked and
   its lock screen is absent, on the socket of the compositor that runs now. One
   that somebody else started gets a second to show. It takes the compositor's word
@@ -256,9 +256,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
-| The output whose lock screen has the keyboard is unplugged or powered off | the locker is replaced |
-| An output was off when the session was locked | lit until the locker is told that it is locked, a few seconds at most, then off as before; no window or saved layout moves |
-| One of those cannot be lit | the lock screen stays, as another would do no better. It is not told that it is locked, so it may not unlock: the notice says to unplug that display, which helps at once. Ctrl+Alt+Delete works as ever |
+| The output whose lock screen has the keyboard is unplugged or powered off | the lock screen on another output has it |
+| An output was off when the session was locked, or cannot be lit | it stays so, and the locker does not wait for it |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
@@ -289,30 +288,16 @@ one on or off is told to the clients that arrange outputs.
 - The settings app does not apply over settings that it could not read, and the shell,
   which reads its own only once, tries for 5 s.
 
-*For `wlr` to take over.* 0.20.39 has no way to start out locked, hence the
-private client. Each of these goes once `wlr` does it:
+*What is left to `wlr`.* It has no way to start out locked, hence the private
+client.
 
-- It tells a locker that the session is locked only when every output is covered,
-  those that are off included, hence the lighting, and what happens if one cannot be
-  lit. With the next `wlr` only those that are on count. It never tells one that asked
-  while there was no output, as when another console is in front, which hence
-  hangs.
-- It does not pass on when a frame is presented: the compositor takes that from an
-  output asking for the next one.
-- Only the first lock surface gets the keyboard, and no other when that one goes,
-  hence *broken*. Which one is the first is taken from the order in which they map.
-- It draws every lock surface at the origin of the layout and in physical pixels:
-  with several outputs, or a scale, the lock screen works but is misplaced.
-- Any client of the session may take over a lock whose locker is gone, and unlock.
-  See below.
-
-*Who may lock.* The next `wlr` lets the compositor refuse a lock. What tells the
+*Who may lock.* The compositor refuses a lock that it does not want. What tells the
 session's own locker from another client is not its process id, which a client that
 connected earlier may have had, but its connection: the session daemon asks the
 compositor for one (`LockerConnection()`), and the compositor connects to its own
 socket and hands that over. The process at the other end of it is then the
 compositor itself, for good, and no other client can have that. The locks that the
-compositor takes itself are made the same way. The rule, once it can be kept:
+compositor takes itself are made the same way. The rule:
 
 - A client with a security context, a sandboxed app, may never lock.
 - A session that is not locked may be locked by any other client. So `swaylock`
@@ -329,8 +314,8 @@ program that is no script. A connection serves one client only, and what a scrip
 a list of commands starts first, to dim the screen or to take a picture of it, would
 use it up. These find it in `ICEDTEA_LOCKER_SOCKET`, for the locker alone:
 `chayang -d 10 && WAYLAND_SOCKET=$ICEDTEA_LOCKER_SOCKET swaylock`. Without that they
-lock through the common socket, which works until locks can be refused; from then on
-it works for the first lock and not for replacing a locker that crashed.
+lock through the common socket, which works for the first lock and not for replacing
+a locker that crashed.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why
