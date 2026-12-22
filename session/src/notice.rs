@@ -33,6 +33,18 @@ pub enum Trouble {
 }
 
 impl Trouble {
+    /// All there are, in their order.
+    pub const ALL: [Trouble; 8] = [
+        Self::PolicyDamaged,
+        Self::LockerRemembered,
+        Self::NameTaken,
+        Self::SleptUnlocked,
+        Self::NotLocking,
+        Self::NoPolicy,
+        Self::LockerDamaged,
+        Self::NoLocker,
+    ];
+
     /// Whether it is about the policy, of which there is one, so that no two of these
     /// are true at once.
     pub(crate) fn is_with_policy(self) -> bool {
@@ -46,7 +58,8 @@ impl Trouble {
         }
     }
 
-    fn title(self) -> &'static str {
+    #[must_use]
+    pub fn title(self) -> &'static str {
         match self {
             Self::NameTaken => "Locking may not work",
             Self::LockerRemembered | Self::PolicyDamaged => "A lock setting is damaged",
@@ -54,31 +67,34 @@ impl Trouble {
         }
     }
 
-    fn text(self) -> &'static str {
+    /// What to do about it comes first. It has to fit on a notification, which cuts off
+    /// what is more than four lines.
+    #[must_use]
+    pub fn text(self) -> &'static str {
         match self {
             Self::NoLocker => {
-                "No lock screen is set up. Set a lock command in the power settings to lock this computer."
+                "Set a lock command in the power settings to lock this computer. There is none."
             }
             Self::NoPolicy => {
-                "The settings cannot be read, so it is not known how to lock this computer. It is locked as soon as they can be."
+                "It is locked as soon as the settings can be read. Until then it is not known how to."
             }
             Self::LockerDamaged => {
-                "The lock command that is set is damaged, so it is not known how to lock this computer. Running “registry unset /org/icedtea/power/locker_command” clears it, so that it can be set again."
+                "Run “registry unset /org/icedtea/power/locker_command”, then set the lock command again. It is damaged."
             }
             Self::LockerRemembered => {
-                "The lock command that is set is damaged. The one from before still locks this computer, but not after the next login. Running “registry unset /org/icedtea/power/locker_command” clears it, so that it can be set again."
+                "Run “registry unset /org/icedtea/power/locker_command”, then set it again. The old one works until you log out."
             }
             Self::PolicyDamaged => {
-                "When to lock this computer cannot be read in full. What cannot be is taken for yes: it is locked before sleep, or when idle for as long as was set before, or else ten minutes. Running “registry reset /org/icedtea/power” clears the lock settings, the lock command too."
+                "Run “registry reset /org/icedtea/power”, then set all lock settings again. Until then it locks when idle and before sleep."
             }
             Self::NotLocking => {
-                "The lock screen was started several times and did not lock this computer. Check the lock command in the power settings."
+                "Check the lock command in the power settings. The lock screen was started several times and did not lock."
             }
             Self::SleptUnlocked => {
-                "The computer went to sleep before its screen was locked. Anyone who woke it up could use it."
+                "It went to sleep before its screen was locked. Anyone who woke it up could use it."
             }
             Self::NameTaken => {
-                "Another program answers in place of the one that locks this computer, so locking it by a key or a menu may do nothing. It is still locked when idle and before sleep, if that is set."
+                "A key or a menu may not lock it, as another program answers to them. It still locks when idle and before sleep, if set."
             }
         }
     }
@@ -262,17 +278,8 @@ mod tests {
     // notice away with the first one that ends.
     #[test]
     fn the_most_serious_trouble_that_there_is_is_shown() {
-        use Trouble::*;
-        let all = [
-            PolicyDamaged,
-            LockerRemembered,
-            NameTaken,
-            SleptUnlocked,
-            NotLocking,
-            NoPolicy,
-            LockerDamaged,
-            NoLocker,
-        ];
+        let all = Trouble::ALL;
+        assert!(all.is_sorted());
         for (i, first) in all.into_iter().enumerate() {
             for (j, second) in all.into_iter().enumerate().filter(|(j, _)| *j != i) {
                 for over in [[first, second], [second, first]] {
