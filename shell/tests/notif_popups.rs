@@ -792,7 +792,14 @@ fn a_press_counts_if_what_was_pressed_is_still_there_at_the_release() {
             card.summary = "Another".into();
             card.body = "50%".into();
             card.key.seq = seq + 2;
-            stack.show(with((!goes).then_some(&card)));
+            if goes {
+                // Said by the daemon: a card that a snapshot merely lacks stays
+                // under the pointer.
+                stack.mock.set_active(with(None));
+                stack.forwarder.deliver(NotifUpdate::Removed(card.key));
+            } else {
+                stack.show(with(Some(&card)));
+            }
             stack.wait(
                 |s| (frames(s) > before).then_some(()),
                 &format!("a frame with the change ({what}, {part})"),
