@@ -502,9 +502,10 @@ mod tests {
         assert!(stamps.len() >= 4, "the loop ran its sessions: {stamps:?}");
         let gaps: Vec<Duration> = stamps.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.len() >= 3, "enough gaps to see growth: {gaps:?}");
-        assert!(gaps[1] >= gaps[0], "backoff must not shrink: {gaps:?}");
-        assert!(gaps[2] >= gaps[1], "backoff must not shrink: {gaps:?}");
-        assert!(gaps[2] > gaps[0], "backoff must grow: {gaps:?}");
+        // A busy machine may add to a wait, but not take from it.
+        for (gap, wait) in gaps.iter().zip([5, 10, 20]) {
+            assert!(*gap >= Duration::from_millis(wait), "no backoff: {gaps:?}");
+        }
     }
 
     /// An initial connect failure still enters the reconnect loop (this is the
