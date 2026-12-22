@@ -3279,3 +3279,68 @@ fn a_press_on_a_scale_is_measured_along_the_trough_and_not_along_its_value() {
         "at {quarter}, and it is at {end}"
     );
 }
+
+/// A switch has a track that the slider moves along, and on is another colour than
+/// off, in every bundled theme.
+// Mutation check: give the switch no room beside its slider, or leave the slider at
+// one end.
+#[test]
+fn a_switch_shows_its_track_and_whether_it_is_on() {
+    use icedtea_ui::view::builders::switch;
+    use icedtea_ui::{BUNDLED_ADWAITA_DARK, BUNDLED_ADWAITA_HC};
+
+    let size = (100, 60);
+    let far = |a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)| {
+        let part = |a: u8, b: u8| u32::from(a.abs_diff(b));
+        part(a.0, b.0) + part(a.1, b.1) + part(a.2, b.2)
+    };
+    for (name, theme) in [
+        ("light", BUNDLED_ADWAITA_LIGHT),
+        ("dark", BUNDLED_ADWAITA_DARK),
+        ("high contrast", BUNDLED_ADWAITA_HC),
+    ] {
+        let draw = |on: bool| {
+            App::new(
+                on,
+                |_: &mut bool, (): ()| Cmd::None,
+                |on| switch(*on).halign(icedtea_ui::layout::Align::Center),
+            )
+            .with_sheet(CompiledSheet::compile(theme))
+            .run_offscreen(size, Rc::new(ManualClock::new()), vec![ScriptStep::Capture])
+            .expect("offscreen run")
+        };
+        let (off, on) = (draw(false), draw(true));
+        // 50 x 26, in the middle: the two ends of the slider's way.
+        let at = |frames: &Frames, x: u32| frames.pixel(0, x, 30).expect("inside");
+        let page = at(&off, 2);
+        let (left, right) = (38, 62);
+        assert!(
+            far(at(&off, right), page) >= 12,
+            "{name}: no track when off"
+        );
+        assert!(far(at(&on, left), page) > 60, "{name}: no track when on");
+        assert!(
+            far(at(&on, left), at(&off, right)) > 60,
+            "{name}: on is off"
+        );
+        assert!(
+            far(at(&off, left), at(&off, right)) >= 12,
+            "{name}: no slider"
+        );
+        assert!(
+            far(at(&on, left), at(&on, right)) > 60,
+            "{name}: no slider when on"
+        );
+        let reach = |frames: &Frames| {
+            let drawn: Vec<u32> = (0..size.0).filter(|&x| at(frames, x) != page).collect();
+            (drawn[0], drawn[drawn.len() - 1])
+        };
+        // The slider's shadow may stand out by a pixel at its end.
+        let ((from, to), other) = (reach(&on), reach(&off));
+        assert!(
+            from.abs_diff(other.0) <= 1 && to.abs_diff(other.1) <= 1,
+            "{name}"
+        );
+        assert!((48..=52).contains(&(to - from + 1)), "{name}: {from}..{to}");
+    }
+}

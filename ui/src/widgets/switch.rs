@@ -15,13 +15,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::css::node::{Node, PseudoStates};
-use crate::layout::Rect;
+use crate::layout::{Align, BoxDirection, ChildLayout, Container, Rect};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::PointerState;
+use crate::widgets::{PointerState, set_child_layout, set_container, set_size_request};
 
 /// How long the slider takes to cross, matching Adwaita's own switch timing.
 const SLIDE: Duration = Duration::from_millis(200);
+
+/// The room for each image, `(width, height)`: that of Adwaita's slider, which
+/// is over one of the two at either end of its way. They make the switch as
+/// large as it is; the slider is out of the flow.
+const IMAGE: (f32, f32) = (24.0, 24.0);
 
 /// A `GtkSwitch` in `active`.
 #[must_use]
@@ -73,6 +78,20 @@ impl SwitchC {
         node.set_state(PseudoStates::CHECKED, self.active);
         self.target = if self.active { 1.0 } else { 0.0 };
     }
+
+    /// Put the slider at `slide`.
+    fn slide_to(&mut self, slide: f32) {
+        self.slide = slide.clamp(0.0, 1.0);
+        set_child_layout(
+            &self.slider,
+            ChildLayout {
+                valign: Align::Center,
+                absolute: true,
+                along: Some(self.slide),
+                ..ChildLayout::default()
+            },
+        );
+    }
 }
 
 impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
@@ -100,7 +119,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             last_tick: None,
             pointer: PointerState::default(),
         };
+        set_container(
+            node,
+            Container::Box {
+                direction: BoxDirection::Row,
+            },
+        );
+        for image in [&this.on_image, &this.off_image] {
+            set_size_request(image, IMAGE.0, IMAGE.1);
+        }
         this.apply(node);
+        this.slide_to(this.slide);
         this
     }
 
@@ -144,7 +173,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             // The slider only goes sideways; a click may slip up or down.
             self.dragging |= crate::dnd::beyond_threshold(press, (local.0, press.1));
             if self.dragging && rect.width > 0.0 {
-                self.slide = (local.0 / rect.width).clamp(0.0, 1.0);
+                self.slide_to(local.0 / rect.width);
             }
             return Vec::new();
         }
@@ -220,11 +249,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         self.last_tick = Some(now);
         let step = elapsed.as_secs_f32() / SLIDE.as_secs_f32();
         if (self.target - self.slide).abs() <= step {
-            self.slide = self.target;
+            self.slide_to(self.target);
         } else if self.target > self.slide {
-            self.slide += step;
+            self.slide_to(self.slide + step);
         } else {
-            self.slide -= step;
+            self.slide_to(self.slide - step);
         }
         Vec::new()
     }
@@ -232,38 +261,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     fn next_deadline(&self, _now: Duration) -> Option<Duration> {
         (!self.dragging && (self.target - self.slide).abs() > f32::EPSILON)
             .then_some(Duration::ZERO)
-    }
-
-    fn measure(
-        &mut self,
-        _available: (Option<f32>, Option<f32>),
-        _cx: &mut BuildCx<'_>,
-    ) -> Option<(f32, f32)> {
-        // `image`/`slider` are subnodes this controller owns directly rather
-        // than `View` children (like `ProgressBarC`'s `trough`/`progress`
-        // above), so they never get a taffy box of their own for Adwaita's
-        // `switch > slider { min-width: 24px; min-height: 24px }` to reach.
-        // GTK's own `GtkSwitch` requests room for the slider at both ends of
-        // its travel; report that directly.
-        Some((48.0, 24.0))
-    }
-
-    fn paint(
-        &mut self,
-        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
-        alloc: &crate::layout::Allocation,
-        style: &crate::css::computed::ComputedStyle,
-        _cx: &mut crate::view::controller::PaintCx<'_>,
-    ) -> bool {
-        let content = alloc.content_box;
-        let knob = content.height.min(content.width / 2.0);
-        if knob <= 0.0 {
-            return false;
-        }
-        let x = content.x + (content.width - knob) * self.slide.clamp(0.0, 1.0);
-        let rect = Rect::new(x, content.y, knob, content.height);
-        canvas.draw_rect(&rect.to_skia(), &crate::paint::fill_paint(style.color()));
-        true
     }
 }
 
