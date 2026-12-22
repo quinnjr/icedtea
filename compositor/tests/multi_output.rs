@@ -1352,6 +1352,45 @@ fn a_lock_screen_is_not_replaced_for_an_output_that_cannot_be_lit() {
     locker.unlock();
 }
 
+/// The compositor was about to lock before sleep, and a locker came first. That is
+/// told of its lock only once it covers the output that is off, which has to be on for
+/// that. (A headless one could be covered without.)
+#[test]
+fn a_locker_that_comes_before_the_compositors_own_lock_can_be_unlocked() {
+    use icedtea_compositor::dbus::DbCommand;
+    let guard = boot_lock();
+    let compositor = icedtea_harness::Compositor::spawn_with(|state| {
+        let runtime = state.wayland.runtime().expect("a runtime").clone();
+        let (record, _) = icedtea_compositor::lock::LockRecord::open(None).expect("no record");
+        state.attach_lock_record(&runtime, record);
+    });
+    drop(guard);
+    let outputs = icedtea_harness::OutputManagerClient::outputs(&compositor.socket);
+    assert!(outputs.len() > 1, "{outputs:?}");
+    icedtea_harness::OutputManagerClient::apply(
+        &compositor.socket,
+        &outputs[0].name,
+        icedtea_harness::OutputChange::Disable,
+    );
+    let (reply, answer) = crossbeam_channel::bounded(1);
+    compositor.send(DbCommand::OwnLock {
+        expected: true,
+        reply,
+    });
+    answer
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("an answer");
+    let lit = || {
+        let mut client = icedtea_harness::ScreencopyClient::spawn(&compositor.socket);
+        client.capture_all().len()
+    };
+    let locker = icedtea_harness::SessionLockClient::spawn(&compositor.socket);
+    let mut locker = locker.lock_without_covering();
+    assert_eq!(lit(), outputs.len() - 1, "it is taken for the compositor's");
+    locker.cover_one();
+    assert_eq!(lit(), outputs.len());
+}
+
 /// The user disabled both outputs. One is on for as long as there is no other, and
 /// no longer, unless they change something of it.
 #[test]

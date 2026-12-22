@@ -8,7 +8,7 @@
 //! `org.freedesktop.login1` on it with a `#[zbus::interface]` mock, and points
 //! `ZbusLogind` at that bus through its existing `with_connection` seam (and
 //! [`run_signal_loop_on`] for the signal path). The production
-//! `ZbusLogind::connect` / `run_signal_loop` still use the real system bus.
+//! `ZbusLogind::connect` / `spawn_signal_loop` still use the real system bus.
 //!
 //! Tests skip visibly (a greppable `LEXSKIP:` marker), the same posture
 //! `settings/tests/interaction.rs` takes, when no `dbus-daemon` binary exists

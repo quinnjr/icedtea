@@ -790,6 +790,12 @@ impl State {
             }
             self.lock_screen.surfaces.insert(id, output);
             self.lock_screen.covered_more = true;
+            // The compositor makes no surface, so a locker was first where that was
+            // about to lock.
+            if !self.lock_screen.asked && !self.lock_screen.announced {
+                self.lock_screen.asked = true;
+                self.wake_outputs();
+            }
             // It came out on top.
             self.remove_notice_nodes();
             self.place_lock_notice();
