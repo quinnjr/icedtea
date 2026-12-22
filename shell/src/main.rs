@@ -47,11 +47,9 @@ fn main() {
 const COMPOSITOR_GONE: i32 = 75;
 
 fn is_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
-    let surface = match err.downcast_ref::<AppError>() {
-        Some(AppError::Surface(err)) => Some(err),
-        _ => err.downcast_ref::<SurfaceError>(),
-    };
-    surface.is_some_and(SurfaceError::is_disconnect)
+    let app = err.downcast_ref::<AppError>();
+    let surface = err.downcast_ref::<SurfaceError>();
+    app.is_some_and(AppError::is_disconnect) || surface.is_some_and(SurfaceError::is_disconnect)
 }
 
 /// Drain `rx` on its own thread, wrapping each value into a `Msg` for the

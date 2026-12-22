@@ -1556,7 +1556,7 @@ fn run_surface(bridge: &Bridge) {
     ) {
         Ok(window) => window,
         Err(err) => {
-            tracing::error!(%err, "the notification stack could not open its layer surface");
+            crate::note_end("opening the notification stack", &err.into());
             bridge.detach(surface);
             return;
         }
@@ -1575,7 +1575,7 @@ fn run_surface(bridge: &Bridge) {
         app = app.with_probe_report(path);
     }
     if let Err(err) = app.run(window) {
-        tracing::error!(%err, "the notification stack's event loop failed");
+        crate::note_end("the notification stack", &err);
     }
     bridge.detach(surface);
 }
@@ -1583,6 +1583,53 @@ fn run_surface(bridge: &Bridge) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the session daemon warns of is read in full: each title fits on a line, and
+    /// each text leaves one of its lines for a font that is wider than ours.
+    // Mutation check: make one of them longer by a line.
+    #[test]
+    fn the_warnings_of_the_session_fit_on_a_card() {
+        use icedtea_session::notice::Trouble;
+        use icedtea_ui::anim::ManualClock;
+        let heights = |title: &str, text: &str| {
+            let mut n = mk("icedtea", 1);
+            (n.summary, n.body, n.actions) = (title.into(), text.into(), Vec::new());
+            n.urgency = Urgency::Critical;
+            let key = n.key;
+            let (mut model, mock) = view_with(vec![n]);
+            let _ = feed(&mut model, &mock, NotifUpdate::Added(key));
+            let probe = App::new(model, update, view)
+                .with_root_width_capped(true)
+                .probe(
+                    SURFACE_SIZE,
+                    crate::style::notif_sheet_for(icedtea_ui::gallery::Theme::Dark),
+                    icedtea_ui::text::FontDatabase::new(),
+                    icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                    Rc::new(ManualClock::new()),
+                )
+                .expect("it lays out");
+            let height = |of: &dyn Fn(&icedtea_ui::css::node::Node) -> bool| {
+                let node = probe.root().descendants().find(|node| of(node));
+                let node = node.expect("a label");
+                probe.allocation(&node).expect("laid out").border_box.height
+            };
+            (
+                height(&|node| {
+                    node.classes()
+                        .iter()
+                        .any(|class| class.as_str() == "summary")
+                }),
+                height(&|node| node.id().is_some_and(|id| id.as_str() == "notif_text_1")),
+            )
+        };
+        let (line, _) = heights("word", "word");
+        let (_, lines) = heights("word", &"word ".repeat(200));
+        for trouble in Trouble::ALL {
+            let (title, text) = heights(trouble.title(), trouble.text());
+            assert_eq!(title, line, "{trouble:?}: {}", trouble.title());
+            assert!(text < lines, "{trouble:?}: {}", trouble.text());
+        }
+    }
     use crate::notif_client::{MockNotifier, mk_test_notification, test_key as k};
     use crate::notif_icons::LATE_PAUSES;
     use icedtea_contract::{Icon, Pixels};

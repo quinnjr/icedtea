@@ -3124,7 +3124,7 @@ fn run_surface(
             window
         }
         Err(err) => {
-            tracing::error!(%err, "the launcher could not open its layer surface");
+            crate::note_end("opening the launcher", &err.into());
             let _ = done.send(());
             notify();
             return;
@@ -3168,7 +3168,7 @@ fn run_surface(
         app = app.with_probe_report(path);
     }
     if let Err(err) = app.run(window) {
-        tracing::error!(%err, "the launcher event loop failed");
+        crate::note_end("the launcher", &err);
     }
     // Completion first: the supervisor may open the next menu off this,
     // and it must never see a stale slot. Then the panel notification.
