@@ -42,6 +42,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   `SessionLockChanged(bool)` signal. Both shipped additively at revision
 ///   `6` (which deliberately did not bump for them); this revision only
 ///   records them in the ledger so a client can discover the surface.
+/// * `8` -- `LockScreen()->(bb)` (locked, and a lock screen is shown) and
+///   `WaylandDisplay()->(s)`, for a session daemon that outlives a compositor.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -49,7 +51,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 7;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 8;
 
 pub use clipboard::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind};
 pub use event::{Event, SeqEvent};

@@ -122,7 +122,7 @@ enum SessionEnd {
 /// Blocks; callers run it on a thread.
 ///
 /// On a dropped connection (a compositor restart or crash) this reconnects to
-/// the ambient Wayland display with capped exponential backoff and re-arms the
+/// the compositor that is running then with capped exponential backoff and re-arms the
 /// timer, rather than leaving idle-lock off for the daemon's whole life. A
 /// compositor that does not advertise the idle protocol is retried a bounded
 /// number of times (the globals may simply not have been advertised yet), then
@@ -130,7 +130,7 @@ enum SessionEnd {
 pub fn run(conn: Connection, timeout_ms: u32, flow: Arc<LockFlow>) {
     run_reconnecting(
         Ok(conn),
-        connect_with_retry,
+        || connect_with_retry(&flow),
         |conn| run_session(conn, timeout_ms, &flow),
         BackoffPolicy::PRODUCTION,
     );
@@ -295,15 +295,29 @@ impl BackoffPolicy {
     }
 }
 
-/// Connect to the ambient Wayland display, retrying briefly.
+/// Connect to the Wayland display that is named, or else the ambient one. The
+/// ambient one is what there was when this daemon was started: after a crash of
+/// the compositor the display may have another name.
+fn connect(display: Option<String>) -> io::Result<Connection> {
+    let Some(display) = display else {
+        return Connection::connect_to_env().map_err(io::Error::other);
+    };
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
+    let socket = std::path::Path::new(&runtime_dir).join(display);
+    let stream = std::os::unix::net::UnixStream::connect(socket)?;
+    Connection::from_socket(stream).map_err(io::Error::other)
+}
+
+/// Connect to the compositor that is running, retrying briefly.
 ///
 /// `icedtea-session` and the compositor are independent session units with no
 /// ordering between them, so the compositor's socket may not exist yet when
 /// the daemon starts. Without a retry that transient becomes permanent:
 /// idle-lock would stay off for the daemon's whole life.
-fn connect_with_retry() -> io::Result<Connection> {
+fn connect_with_retry(flow: &LockFlow) -> io::Result<Connection> {
     retry_connect(
-        Connection::connect_to_env,
+        || connect(flow.wayland_display()),
         CONNECT_ATTEMPTS,
         CONNECT_RETRY_DELAY,
     )
@@ -344,7 +358,11 @@ where
 /// milliseconds, clamped to the protocol's `u32`; the thread reconnects with
 /// backoff if that connection later drops.
 pub fn spawn(flow: Arc<LockFlow>, timeout_ms: Option<u64>) -> io::Result<Option<JoinHandle<()>>> {
-    spawn_with_connect(flow, timeout_ms, connect_with_retry)
+    let connect = {
+        let flow = Arc::clone(&flow);
+        move || connect_with_retry(&flow)
+    };
+    spawn_with_connect(flow, timeout_ms, connect)
 }
 
 /// [`spawn`] with an injectable connect seam.

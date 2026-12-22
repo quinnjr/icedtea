@@ -1,67 +1,16 @@
 //! What the real binary exits with. The session's unit restarts a compositor
 //! that failed, and takes a clean exit for a logout.
 
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+#[path = "support/binary.rs"]
+mod binary;
 
-struct Killed(Child);
+use binary::{compositor, exit, wait_for};
 
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(found) = poll() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Start a compositor on a bus and in a runtime directory of its own. `None`
-/// without a `dbus-daemon`.
-fn compositor(dir: &Path, backends: &str) -> Option<(Killed, Killed, String)> {
-    let bus = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(bus) = bus else {
-        eprintln!("LEXSKIP: no dbus-daemon on PATH");
-        return None;
-    };
-    let mut bus = Killed(bus);
-    let mut address = String::new();
-    BufReader::new(bus.0.stdout.take().expect("piped"))
-        .read_line(&mut address)
-        .expect("the bus address");
-    let address = address.trim().to_string();
-    let compositor = Command::new(env!("CARGO_BIN_EXE_icedtea-compositor"))
-        .env("XDG_RUNTIME_DIR", dir)
-        .env("DBUS_SESSION_BUS_ADDRESS", &address)
-        .env("ICEDTEA_REGISTRY_DB", dir.join("registry.redb"))
-        .env("WLR_BACKENDS", backends)
-        .env("WLR_RENDERER", "pixman")
-        .env("LIBSEAT_BACKEND", "noop")
-        .env_remove("WLR_LIBINPUT_NO_DEVICES")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DISPLAY")
-        .spawn()
-        .expect("spawn the compositor");
-    Some((Killed(compositor), bus, address))
-}
-
-fn exit(compositor: &mut Killed) -> ExitStatus {
-    wait_for("the compositor to exit", || {
-        compositor.0.try_wait().expect("wait")
+fn input_devices_can_be_opened() -> bool {
+    let devices = std::fs::read_dir("/dev/input").into_iter().flatten();
+    devices.flatten().any(|device| {
+        device.file_name().to_string_lossy().starts_with("event")
+            && std::fs::File::open(device.path()).is_ok()
     })
 }
 
@@ -69,6 +18,12 @@ fn exit(compositor: &mut Killed) -> ExitStatus {
 /// that the user may not open anyway, which is all of them.
 #[test]
 fn a_backend_that_does_not_start_is_a_failure() {
+    // Someone who may open one, like root or the group `input`, has a backend
+    // that starts.
+    if input_devices_can_be_opened() {
+        eprintln!("LEXSKIP: this user may open input devices");
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     if let Some((mut compositor, _bus, _)) = compositor(dir.path(), "headless,libinput") {
         assert_eq!(exit(&mut compositor).code(), Some(1));

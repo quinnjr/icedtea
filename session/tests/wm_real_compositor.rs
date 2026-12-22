@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use icedtea_harness::{Compositor, SessionLockClient};
-use icedtea_session::wm_client::{LockState, WmClient, ZbusWmClient};
+use icedtea_session::wm_client::{LockScreen, LockState, WmClient, ZbusWmClient};
 
 /// Point every `zbus` `Connection::session()` in this process at `address`.
 ///
@@ -165,6 +165,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         "the real compositor starts unlocked"
     );
     assert!(!wm.is_locked());
+    assert_eq!(wm.lock_screen(), LockScreen::Unlocked);
 
     // Subscribe before the transition. The subscription's async `AddMatch`
     // lands on the same ordered connection; a blocking call on it (plus a
@@ -208,6 +209,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             "IsLocked must follow the real lock"
         );
         assert!(wm.is_locked());
+        assert_eq!(wm.lock_screen(), LockScreen::Locked { shown: true });
 
         // Clear first so the release assertion can only see this cycle's
         // `SessionLockChanged(false)`.

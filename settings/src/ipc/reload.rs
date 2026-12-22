@@ -48,7 +48,7 @@ const WATCH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// or the request channel closes.
 ///
 /// Unlike shell's worker it does **not** `process::exit` on a D-Bus failure:
-/// settings is a foreground app with no `Restart=always` unit, and a dead
+/// settings is a foreground app with no unit that would restart it, and a dead
 /// reload worker must leave the window usable.
 pub fn spawn(
     rx: crossbeam_channel::Receiver<ReloadRequest>,

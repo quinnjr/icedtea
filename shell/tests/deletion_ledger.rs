@@ -266,7 +266,7 @@ fn launcher_launch_reaches_spawn_app() {
 
 /// Contract §3.5, verbatim and non-negotiable: a post-connect D-Bus error in
 /// the compositor worker calls `std::process::exit(1)` so systemd's
-/// `Restart=always` replaces the process with a matching build. Logging and
+/// `Restart=on-failure` replaces the process with a matching build. Logging and
 /// continuing would leave a permanently stale taskbar systemd never restarts.
 /// P5 asserts the behaviour; this asserts nobody quietly softened the source.
 ///
@@ -282,10 +282,10 @@ fn the_fatal_dbus_path_still_exits_the_process() {
         "compositor_client.rs no longer exits on a fatal D-Bus error -- \
          contract §3.5 forbids softening this into a log line"
     );
-    let unit = std::fs::read_to_string(workspace_dir().join("shell/systemd/icedtea-shell.service"))
-        .expect("read the systemd unit");
+    let unit = workspace_dir().join("session/launch/units/icedtea-shell.service");
+    let unit = std::fs::read_to_string(unit).expect("read the systemd unit");
     assert!(
-        unit.contains("Restart=always"),
+        unit.contains("Restart=on-failure"),
         "the systemd unit no longer restarts the shell, which is the other \
          half of the process::exit(1) contract"
     );

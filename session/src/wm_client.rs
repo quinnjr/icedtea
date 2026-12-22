@@ -40,6 +40,11 @@ const IS_LOCKED_MEMBER: &str = "IsLocked";
 /// `compositor/src/dbus.rs`'s `Quit` introspection test.
 const QUIT_MEMBER: &str = "Quit";
 
+/// Wire members for [`WmClient::lock_screen`] and
+/// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
+const LOCK_SCREEN_MEMBER: &str = "LockScreen";
+const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
+
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
 /// (`(seq, locked)` on the wire, `compositor/src/dbus.rs`'s emitter arm).
 /// Named so the subscription's match rule and the pin test below agree; the
@@ -62,6 +67,19 @@ pub enum LockState {
     Unreachable,
 }
 
+/// Whether the session is locked, and has a lock screen to unlock it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockScreen {
+    Unlocked,
+    Locked {
+        /// Whether a lock screen is on it, whoever started that.
+        shown: bool,
+    },
+    /// The compositor did not answer. It says nothing about the lock: a
+    /// compositor that is started again comes back locked.
+    Unreachable,
+}
+
 /// The compositor operations the session daemon needs, abstracted so the
 /// service depends on behavior a test can record rather than a live session
 /// bus.
@@ -81,6 +99,21 @@ pub trait WmClient {
         } else {
             LockState::Unlocked
         }
+    }
+    /// [`Self::lock_state`], and whether there is a lock screen. A double that
+    /// does not model one has it.
+    fn lock_screen(&self) -> LockScreen {
+        match self.lock_state() {
+            LockState::Locked => LockScreen::Locked { shown: true },
+            LockState::Unlocked => LockScreen::Unlocked,
+            LockState::Unreachable => LockScreen::Unreachable,
+        }
+    }
+    /// The Wayland socket of the compositor that is running now. This daemon
+    /// outlives a compositor that crashes, and the next one may have found the
+    /// old name still taken.
+    fn wayland_display(&self) -> Option<String> {
+        None
     }
     /// End the session through the compositor's `Quit` path. Returns whether
     /// the call was issued: a dead bus means the session is already going away
@@ -218,6 +251,28 @@ impl WmClient for ZbusWmClient {
                 LockState::Unreachable
             }
         }
+    }
+
+    fn lock_screen(&self) -> LockScreen {
+        let state = self
+            .call(LOCK_SCREEN_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<(bool, bool)>());
+        match state {
+            Ok((false, _)) => LockScreen::Unlocked,
+            Ok((true, shown)) => LockScreen::Locked { shown },
+            Err(err) => {
+                tracing::debug!(%err, "the compositor does not tell whether it is locked");
+                LockScreen::Unreachable
+            }
+        }
+    }
+
+    fn wayland_display(&self) -> Option<String> {
+        let name = self
+            .call(WAYLAND_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        name.inspect_err(|err| tracing::warn!(%err, "the compositor does not tell its socket"))
+            .ok()
     }
 
     fn quit(&self) -> bool {

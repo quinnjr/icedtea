@@ -393,7 +393,7 @@ enum DisabledLookup<K> {
 /// `created` wallpaper nodes it just made, plus the background rect.
 ///
 /// **The contract: the background rect is lowered LAST.** `lower_*_to_bottom`
-/// moves its target to the very bottom of the root's children, so the last
+/// moves its target to the very bottom of the band's children, so the last
 /// call wins the bottom. Lowering a wallpaper node last (what the code did
 /// before finding C1) buried it under the opaque background rect and the
 /// wallpaper was never visible; lowering the background last leaves it at
@@ -781,6 +781,10 @@ pub struct State {
     /// worst a race the moment the lock is released. `session_lock_changed`
     /// clears it and restores focus to the MRU toplevel.
     pub session_locked: bool,
+    /// What this compositor does itself about a lock: see [`crate::lock`].
+    pub(crate) lock_screen: crate::lock::LockScreen,
+    /// The name of the Wayland socket, for clients that outlive a compositor.
+    pub(crate) socket: Option<String>,
     /// Last known pointer position in output logical coordinates. Task 5's
     /// input plumbing updates this on every pointer-motion event;
     /// button-only events (which carry no position of their own) read it
@@ -850,7 +854,7 @@ pub struct State {
     ///
     /// Kept because `OutputHandler::destroyed` is given only an id, and the
     /// model's geometry map is keyed by index.
-    output_ids: HashMap<wlr::OutputId, u32>,
+    pub(crate) output_ids: HashMap<wlr::OutputId, u32>,
     /// The last commit observed per live output: the staged-field mask plus
     /// wlroots' commit timestamp, written by both
     /// `OutputHandler::output_committed` (applied) and
@@ -932,7 +936,7 @@ pub struct State {
     /// rather than by name. Two unnamed disabled outputs both key under `""`
     /// under the old name-keyed map, so the second insert dropped the first
     /// id and it could never be rehydrated; a unique id key keeps both.
-    disabled_outputs: HashMap<wlr::OutputId, String>,
+    pub(crate) disabled_outputs: HashMap<wlr::OutputId, String>,
     /// The scene rect painted behind everything, once boot has made one.
     background: Option<wlr::RectId>,
     /// The fd source SIGINT/SIGTERM write to. Compared in `fd_ready` so that
@@ -1008,7 +1012,7 @@ pub struct State {
     /// rather than an eager field because the overwhelming majority of this
     /// crate's `State`s -- every unit test -- never rasterize anything at
     /// all, and must not pay for a font scan to construct a model.
-    fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    pub(crate) fonts: std::cell::OnceCell<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
     /// Per-window memo of the last title raster: the inputs it was made
     /// from, the pixels that came out, and the generation that names them.
     ///
@@ -1550,6 +1554,8 @@ impl State {
             resize: input::ResizeMachine::new(),
             quitting: false,
             session_locked: false,
+            lock_screen: Default::default(),
+            socket: None,
             pointer_location: (0, 0),
             pointer_pressed: false,
             // M7 input mirrors, feeding `Snapshot.cursor_visible` /
@@ -1764,8 +1770,10 @@ impl State {
                 runtime.set_buffer_position(node, dest.x, dest.y);
                 runtime.set_buffer_dest_size(node, dest.width, dest.height);
             } else {
-                match runtime.add_buffer(width, height, rgba) {
-                    Ok(node) => {
+                // In a band, not at the scene's root: a locked session hides the
+                // bands.
+                match runtime.add_buffer_in_band(wlr::Band::Background, width, height, rgba) {
+                    Some(node) => {
                         runtime.set_buffer_position(node, dest.x, dest.y);
                         runtime.set_buffer_dest_size(node, dest.width, dest.height);
                         created.push(node);
@@ -1776,10 +1784,9 @@ impl State {
                     // and no trace of why -- named with the output index so
                     // a multi-output setup's log points at the one output
                     // actually missing its wallpaper.
-                    Err(err) => {
+                    None => {
                         tracing::warn!(
                             output = index,
-                            ?err,
                             "failed to create wallpaper buffer node for output"
                         );
                     }
@@ -1789,7 +1796,7 @@ impl State {
         // Review finding C1: every wallpaper node used to be lowered inline
         // right here, *after* `lib.rs::run()` had already lowered the
         // opaque background rect at boot -- and `lower_*_to_bottom` moves
-        // its target to the very bottom of the root's children, so the
+        // its target to the very bottom of the band's children, so the
         // most recently lowered node wins the bottom. That put every
         // wallpaper node *underneath* the full-output opaque rect and the
         // wallpaper was never visible at all. The background rect goes
@@ -2002,6 +2009,8 @@ impl State {
     /// broadly, so mutating `window_manager` while still mid-iteration
     /// over it would not borrow-check.
     pub fn arrange_layers(&mut self) {
+        self.fit_background();
+        self.place_lock_notice();
         for output in self.outputs.values_mut() {
             output.usable = output.geometry;
         }
@@ -5224,6 +5233,14 @@ impl State {
                 let _ = reply.send(locked);
                 return Some(());
             }
+            DbCommand::LockScreen { reply } => {
+                let _ = reply.send((self.session_locked, self.lock_screen.is_shown()));
+                return Some(());
+            }
+            DbCommand::WaylandDisplay { reply } => {
+                let _ = reply.send(self.socket.clone());
+                return Some(());
+            }
             DbCommand::InputMethodActive { reply } => {
                 let active = self
                     .wayland
@@ -6402,6 +6419,21 @@ impl State {
         self.window_manager.window_at(point).map(|w| w.id)
     }
 
+    /// Have the background cover all outputs, which is known once they have a
+    /// mode and changes with them.
+    fn fit_background(&self) {
+        let (Some(rect), Some(rt)) = (self.background, self.wayland.runtime()) else {
+            return;
+        };
+        let areas = || self.outputs.values().map(|output| output.geometry);
+        let left = areas().map(|area| area.x).min().unwrap_or(0);
+        let top = areas().map(|area| area.y).min().unwrap_or(0);
+        let right = areas().map(|area| area.x + area.width).max().unwrap_or(0);
+        let bottom = areas().map(|area| area.y + area.height).max().unwrap_or(0);
+        rt.set_rect_size(rect, right - left, bottom - top);
+        rt.set_rect_position(rect, left, top);
+    }
+
     pub fn set_background(&mut self, rect: wlr::RectId) {
         self.background = Some(rect);
     }
@@ -6704,6 +6736,8 @@ impl wlr::OutputHandler for State {
         // client and this lookup share; `None` (an unnamed output) matches
         // no persisted entry and takes the default preferred-mode path.
         let name = output.name().unwrap_or_default();
+        // Off until it is known to be on: what cannot be switched on stays so.
+        self.disabled_outputs.insert(output.id(), name.clone());
         let display_cfg = self
             .config
             .displays
@@ -6775,13 +6809,12 @@ impl wlr::OutputHandler for State {
                     }
                     // fall through (no return): treat as an enabled output.
                 } else {
-                    // Record the id (keyed by the unique `OutputId`, value = its
-                    // connector name) so a later re-enable
+                    // Its id is in `disabled_outputs`, by the unique `OutputId`,
+                    // with its connector name, so a later re-enable
                     // (`output_configuration_applied`, which is handed no id) can
                     // recover it and rehydrate the output into the active set. Do
                     // NOT create a surface / add to `self.outputs` -- it stays out
                     // of the active set exactly as the doc above requires.
-                    self.disabled_outputs.insert(output.id(), name.clone());
                     runtime.update_output_manager_state();
                     return;
                 }
@@ -6852,18 +6885,14 @@ impl wlr::OutputHandler for State {
             surface.name = name;
             surface.scale = applied_scale;
         }
+        self.disabled_outputs.remove(&output.id());
         self.output_ids.insert(output.id(), index);
         // A new output needs its own wallpaper node (if a decode has
         // already landed) at this output's own size -- nothing else calls
         // `sync_wallpaper_nodes` when the output set grows.
         self.sync_wallpaper_nodes();
 
-        // The background covers the whole output. Sized here rather than at
-        // creation because the mode is not known until now.
-        if let Some(rect) = self.background {
-            runtime.set_rect_size(rect, width, height);
-            runtime.set_rect_position(rect, 0, 0);
-        }
+        self.fit_background();
 
         // Existing windows (there are none at boot, but a hotplugged output
         // is the same code path) need their geometry pushed at the new size.
@@ -7073,6 +7102,7 @@ impl wlr::OutputHandler for State {
             // undocked external display keeps being configured instead of
             // going silent forever.
             self.resolve_orphaned_layers();
+            self.place_lock_notice();
         }
         // Re-advertise even when the id was unknown-to-us: the output is gone
         // from wlroots' layout regardless, and a bound manager client must
@@ -7342,6 +7372,11 @@ impl wlr::OutputHandler for State {
                     );
                     return;
                 }
+                // `wlr` only passes the request on.
+                if let Some(Err(err)) = runtime.output(output).map(|out| out.disable()) {
+                    tracing::error!(%err, %head_name, "cannot power off the output");
+                    return;
+                }
                 self.outputs.remove(&index);
                 self.disabled_outputs.insert(output, head_name);
                 self.output_ids.remove(&output);
@@ -7383,6 +7418,17 @@ impl wlr::OutputHandler for State {
                 let Some(oid) = self.take_disabled_output(&head_name) else {
                     return;
                 };
+                let saved = self.config.displays.iter().find(|d| d.name == head_name);
+                let saved = saved.filter(|d| d.enabled).cloned();
+                let powered = runtime.output(oid).map(|out| match saved {
+                    Some(cfg) => Self::apply_display_config(&runtime, &out, &cfg.into()),
+                    None => out.enable_with_preferred_mode(),
+                });
+                if let Some(Err(err)) = powered {
+                    tracing::error!(%err, %head_name, "cannot power on the output");
+                    self.disabled_outputs.insert(oid, head_name);
+                    return;
+                }
                 let index = self.next_output_index;
                 self.next_output_index += 1;
                 // No `AppliedHead` here, so the head-dims middle fallback the
@@ -7583,13 +7629,31 @@ impl wlr::FdHandler for State {
         if Some(source) == self.wallpaper_wake_source {
             let _ = rustix::io::read(fd, &mut buf);
             self.drain_wallpaper();
+            return;
         }
+        if self.lock_screen.is_timer(source) {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.show_lock_notice();
+        }
+    }
+}
+
+impl State {
+    /// Whether this compositor was to come up locked and did not.
+    pub(crate) fn lock_is_missing(&self) -> bool {
+        self.lock_screen.boot_lock_is_missing()
     }
 }
 
 impl wlr::LoopHandler for State {
     fn should_stop(&mut self) -> bool {
         self.turns += 1;
+        // The request was the first thing the loop had to serve. No client got
+        // to do anything yet, and none may.
+        if self.lock_is_missing() {
+            return true;
+        }
+        self.settle_lock_screen();
         // Not called from C — this is the one handler that may panic safely —
         // but it is still not a place to. `fd_ready`'s `cmd_wake_source` and
         // `config_reload_wake_source` arms above are what actually pull the
@@ -7610,6 +7674,18 @@ impl wlr::LoopHandler for State {
 }
 
 impl wlr::ToplevelHandler for State {
+    fn surface_mapped(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_mapped(id);
+    }
+
+    fn surface_unmapped(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_gone(id);
+    }
+
+    fn surface_destroyed(&mut self, id: wlr::SurfaceId) {
+        self.lock_surface_gone(id);
+    }
+
     fn new_toplevel(&mut self, toplevel: &wlr::Toplevel<'_>) {
         // Nothing is created in the model yet: at this point the client has
         // sent no buffer and no size, and it may never map at all. The model
@@ -8917,6 +8993,17 @@ impl wlr::SeatHandler for State {
             return false;
         }
 
+        // The keys are the lock screen's. A binding would act on the desktop
+        // behind it.
+        if self.session_locked {
+            if self.logs_out_of_lock(mods, event.keysym()) {
+                tracing::info!("logging out of a locked session without a lock screen");
+                self.quitting = true;
+                return true;
+            }
+            return false;
+        }
+
         // M8: while a shortcuts inhibitor is active the compositor's own
         // bindings are skipped entirely -- every key goes to the focused
         // client, which is what inhibition promises. Polled, not event-gated
@@ -9169,6 +9256,13 @@ impl wlr::SeatHandler for State {
     /// changed it while locked, since the crate refused it) back out to
     /// the seat and scene in one go.
     fn session_lock_changed(&mut self, locked: bool) {
+        if locked {
+            self.enter_lock();
+            self.boot_lock_arrived();
+            self.end_alt_tab();
+        } else {
+            self.leave_lock();
+        }
         self.session_locked = locked;
         self.emit(Event::SessionLockChanged(locked));
         // Findings F5/F15, still needed after `wlr` 0.20.26: the crate drops

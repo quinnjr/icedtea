@@ -16,6 +16,11 @@ StartLimitIntervalSec=180
 # With a display in its environment wlroots opens a window on it. After a crash
 # that is the published name of this very compositor, and nobody is there.
 UnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY
+# Where the compositor records that the session is locked, for the one that is
+# started after a crash. It is kept for that one, and goes with the session.
+RuntimeDirectory=icedtea-compositor
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 Type=simple
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-compositor

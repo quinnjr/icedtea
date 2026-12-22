@@ -143,7 +143,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // starts no worker at all. Spawning a worker anyway would run a
     // `Connection::session()` that fails the very same way — and the compositor
     // worker's `process::exit(1)` (finding F7) would then crash-loop the whole
-    // panel under systemd `Restart=always`, taking the working clipboard half
+    // panel under systemd `Restart=on-failure`, taking the working clipboard half
     // down with it, instead of degrading gracefully behind `Offline`.
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
         Ok(proxy) => {
@@ -265,7 +265,7 @@ mod tests {
     /// Finding F7 is an architectural invariant, not a style preference: the
     /// shell and compositor marshal the contract types independently, so a
     /// `SignatureMismatch` on `GetState` must take the process down —
-    /// `Restart=always` in `shell/systemd/icedtea-shell.service` is what then
+    /// `Restart=on-failure` in `session/launch/units/icedtea-shell.service` then
     /// replaces the stale binary with a matching build. Logging and continuing
     /// would leave a permanently stale taskbar that systemd never restarts.
     /// A source-level assertion because the call path needs a live session bus

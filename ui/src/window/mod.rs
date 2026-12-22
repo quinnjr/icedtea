@@ -667,8 +667,10 @@ pub enum InputEvent {
         states: SurfaceStates,
     },
     ScaleChanged(i32),
+    /// The compositor is ready for the next frame of `target`.
     Frame {
         now: Duration,
+        target: SurfaceTarget,
     },
     Close,
     PopupDone(PopupKey),
@@ -2601,7 +2603,7 @@ pub(crate) fn next_deadline_of(
 /// from [`Window::pump`] for the same reason as [`next_deadline_of`].
 pub(crate) fn stamp_frames(batch: &mut [InputEvent], now: Duration) {
     for event in batch {
-        if let InputEvent::Frame { now: slot } = event {
+        if let InputEvent::Frame { now: slot, .. } = event {
             *slot = now;
         }
     }
@@ -3060,13 +3062,14 @@ impl Dispatch<wl_callback::WlCallback, SurfaceTarget> for WindowState {
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &SurfaceTarget,
+        target: &SurfaceTarget,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.events.push(InputEvent::Frame {
                 now: Duration::ZERO,
+                target: *target,
             });
         }
     }
@@ -4192,17 +4195,19 @@ mod tests {
         let mut batch = vec![
             InputEvent::Frame {
                 now: Duration::ZERO,
+                target: super::SurfaceTarget::Window,
             },
             InputEvent::PointerLeave,
             InputEvent::Frame {
                 now: Duration::ZERO,
+                target: super::SurfaceTarget::Window,
             },
         ];
         stamp_frames(&mut batch, now);
         let stamped: Vec<Duration> = batch
             .iter()
             .filter_map(|e| match e {
-                InputEvent::Frame { now } => Some(*now),
+                InputEvent::Frame { now, .. } => Some(*now),
                 _ => None,
             })
             .collect();

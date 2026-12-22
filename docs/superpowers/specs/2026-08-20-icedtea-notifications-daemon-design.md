@@ -26,7 +26,7 @@ daemon crate that owns a pure, no-I/O history model
 snapshot and pushes commands into the model's owning thread
 (`clipboard/src/service.rs`, `clipboard/src/manager.rs`), a `main.rs` that
 wires them together (`clipboard/src/main.rs`), and a systemd user unit
-(`clipboard/systemd/icedtea-clipboard.service`) matching
+(`session/launch/units/icedtea-clipboard.service`) matching
 `PartOf=graphical-session.target` / `WantedBy=graphical-session.target`. The
 `org.icedtea.Clipboard` IPC vocabulary lives in the shared `contract` crate
 (`contract/src/clipboard.rs`), not in the daemon crate, so the future
@@ -112,8 +112,8 @@ concurrency shape is simpler than clipboard's, not a copy of it.
    animation** — that is entirely Track-B state once the toolkit exists. The
    daemon's only opinion is data: what exists, what's active, what's DND-
    suppressed, and when something auto-expired.
-8. **systemd user unit**, `notifications/systemd/icedtea-notifications.service`,
-   identical shape to `clipboard/systemd/icedtea-clipboard.service`
+8. **systemd user unit**, `session/launch/units/icedtea-notifications.service`,
+   identical shape to `session/launch/units/icedtea-clipboard.service`
    (`Type=simple`, `PartOf=graphical-session.target`,
    `After=graphical-session.target`, `Restart=always`, `RestartSec=1`,
    `WantedBy=graphical-session.target`) — this daemon has no Wayland

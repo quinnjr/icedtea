@@ -103,7 +103,8 @@ fn a_second_headless_output_is_tracked_with_a_layout_box() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -191,7 +192,8 @@ fn sync_wallpaper_nodes_removes_a_node_for_an_output_that_is_gone() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -305,7 +307,8 @@ fn a_disabled_output_can_be_re_enabled_within_a_session() {
     state.registry = Some(direct_registry(&tmp));
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -411,7 +414,8 @@ fn output_commit_and_precommit_are_observed_per_output() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -510,7 +514,8 @@ fn disabling_every_output_keeps_at_least_one_active() {
     state.registry = Some(direct_registry(&tmp));
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -655,7 +660,8 @@ fn output_commit_order_precommit_precedes_commit() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -795,7 +801,8 @@ fn output_damage_roundtrip_frame_commits_after_damage() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -952,7 +959,8 @@ fn output_request_state_roundtrip_records_staged_mask() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -1086,7 +1094,8 @@ fn output_power_cycle_disables_then_reenables() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -1200,7 +1209,8 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),

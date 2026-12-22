@@ -203,6 +203,16 @@ pub enum DbCommand {
     SessionLocked {
         reply: Sender<bool>,
     },
+    /// Whether the session is locked, and whether a lock screen is on it. Backs
+    /// `CompositorInterface::lock_screen`.
+    LockScreen {
+        reply: Sender<(bool, bool)>,
+    },
+    /// The name of the Wayland socket. Backs
+    /// `CompositorInterface::wayland_display`.
+    WaylandDisplay {
+        reply: Sender<Option<String>>,
+    },
     /// Test-only: read `wlr::Runtime::input_method_active` via `wayland`'s
     /// runtime handle. Not reachable from `CompositorInterface` -- only the
     /// test harness sends this, same reasoning as `SessionLocked`.
@@ -464,6 +474,15 @@ impl CompositorInterface {
         crate::backend::wake(&self.wake);
     }
 
+    /// Have the loop answer a command, within the budget.
+    fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> DbCommand) -> zbus::fdo::Result<T> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.send(command(reply_tx));
+        reply_rx
+            .recv_timeout(self.reply_budget)
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
+    }
+
     /// The `SessionLocked` round-trip body used by the `IsLocked` wire
     /// method: forward the command, then wait at most `budget` for the loop's
     /// answer, treating a timeout or a dropped reply as `false`. The production
@@ -636,6 +655,20 @@ impl CompositorInterface {
     /// same-user-trust and do not put anything more sensitive on this interface.
     fn is_locked(&self) -> bool {
         self.is_locked_within(self.reply_budget)
+    }
+    /// Whether the session is locked, and whether a lock screen is there to
+    /// unlock it. One that is locked without is waiting for the session daemon
+    /// to start one. Unlike `is_locked`, no answer from the loop is an error:
+    /// who starts lock screens must not take it for unlocked. Open to the
+    /// session for the same reasons.
+    fn lock_screen(&self) -> zbus::fdo::Result<(bool, bool)> {
+        self.ask(|reply| DbCommand::LockScreen { reply })
+    }
+    /// The Wayland socket to connect to. A client that outlives a crash of the
+    /// compositor may find the next one at another name.
+    fn wayland_display(&self) -> zbus::fdo::Result<String> {
+        self.ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| zbus::fdo::Error::Failed("no Wayland socket".into()))
     }
     fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         if !caller_is_self(&header) {

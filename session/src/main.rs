@@ -99,7 +99,7 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
 /// `org.icedtea.Session`, arm the idle-lock client and the compositor
 /// lock-change cross-check, then join the supervised logind signal thread.
 /// That thread runs for the daemon's lifetime and only returns if it panicked,
-/// so this returns `FAILURE` and lets systemd's `Restart=always` recover the
+/// so this returns `FAILURE` and lets systemd's `Restart=on-failure` recover the
 /// service rather than keep running with a dead lock funnel.
 fn run_daemon() -> ExitCode {
     let config = match icedtea_registry_schema::connect() {
@@ -185,6 +185,13 @@ fn run_daemon() -> ExitCode {
         ),
     }
 
+    // A locked session needs a locker, whoever locked it and whichever process
+    // was restarted since, this one included.
+    if let Err(err) = flow.keep_locked() {
+        tracing::error!(%err, "could not start the thread that keeps a locker running; exiting");
+        return ExitCode::FAILURE;
+    }
+
     let _service = match service::spawn(logind, wm) {
         Ok(conn) => conn,
         Err(err) => {
@@ -201,7 +208,7 @@ fn run_daemon() -> ExitCode {
     // longer stay subscribed, so `join` only returns if that thread panicked.
     // Either way the daemon must not keep running with a dead logind loop (the
     // lock funnel would never fire); a non-zero exit hands recovery to systemd
-    // `Restart=always`.
+    // `Restart=on-failure`.
     match signal.join() {
         Ok(()) => {
             tracing::error!("logind signal loop ended; exiting so the service manager restarts it");
