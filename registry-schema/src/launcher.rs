@@ -193,6 +193,26 @@ mod tests {
         assert_eq!(back, group);
     }
 
+    /// A daemon from before the key existed has no default for it.
+    #[test]
+    fn a_daemon_without_the_taskbar_key_still_loads_the_rest() {
+        let old = icedtea_registry::Schema::new(
+            crate::first_party_schema()
+                .into_iter()
+                .filter(|spec| spec.path != TASKBAR_PINNED)
+                .collect(),
+        )
+        .unwrap();
+        let store = icedtea_registry::Store::in_memory(old).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert!(
+            LauncherConfig::load(&reg)
+                .unwrap()
+                .taskbar_pinned
+                .is_empty()
+        );
+    }
+
     #[test]
     fn an_unreadable_row_costs_only_itself() {
         let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
