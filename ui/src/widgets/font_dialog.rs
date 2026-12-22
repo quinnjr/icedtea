@@ -204,7 +204,6 @@ impl FontDialogC {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 11.0,
             };
             if let Some(face) = cx.fonts.match_face(&query) {
                 let name: Rc<str> = Rc::from(face.family.as_str());

@@ -1234,7 +1234,6 @@ fn a_drawing_area_can_shape_text_through_its_paint_cx() {
                     weight: 400.0,
                     style: FontStyle::Normal,
                     stretch: 100.0,
-                    size_px: 24.0,
                 };
                 let Some(face) = cx.fonts.match_face(&query) else {
                     return;

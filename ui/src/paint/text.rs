@@ -265,7 +265,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("no system font found; install dejavu/liberation/noto sans");
         db.shape(&ShapeKey {
@@ -408,7 +407,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("face");
         let empty = db.shape(&ShapeKey {

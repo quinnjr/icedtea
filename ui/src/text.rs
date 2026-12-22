@@ -69,7 +69,8 @@ pub struct FontFace {
     pub family: String,
 }
 
-/// What the cascade asks the database for.
+/// What the cascade asks the database for: a face, which is the same at any
+/// size, so the size is no part of it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FontQuery<'a> {
     /// `font-family`, in priority order.
@@ -80,8 +81,6 @@ pub struct FontQuery<'a> {
     pub style: FontStyle,
     /// CSS `font-stretch` as a percentage; 100.0 is normal.
     pub stretch: f32,
-    /// Used `font-size` in px.
-    pub size_px: f32,
 }
 
 /// Everything that changes a shaped run.
@@ -538,11 +537,10 @@ fn match_cache_key(query: &FontQuery<'_>) -> String {
     }
     let _ = write!(
         key,
-        "\u{2}{}\u{2}{}\u{2}{}\u{2}{}",
+        "\u{2}{}\u{2}{}\u{2}{}",
         query.weight.to_bits(),
         css_style_to_fc_slant(query.style),
-        query.stretch.to_bits(),
-        query.size_px.to_bits()
+        query.stretch.to_bits()
     );
     key
 }
@@ -563,8 +561,7 @@ fn family_names(family: &FontFamily) -> Vec<&str> {
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
-/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`/`FC_PIXEL_SIZE`, then `FcFontMatch` — the
-/// same path `fc-match` takes, so aliases, generic families and user rules in
+/// `FC_WEIGHT`/`FC_SLANT`/`FC_WIDTH`, then `FcFontMatch` — the same path `fc-match` takes, so aliases, generic families and user rules in
 /// `~/.config/fontconfig` are honoured without any special-casing here.
 #[cfg(feature = "fontconfig")]
 fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFace> {
@@ -586,12 +583,6 @@ fn fc_match(fc: &fontconfig::Fontconfig, query: &FontQuery<'_>) -> Option<FontFa
     let _ = pattern.add_integer(fontconfig::FC_WEIGHT, css_weight_to_fc(query.weight));
     let _ = pattern.add_integer(fontconfig::FC_SLANT, css_style_to_fc_slant(query.style));
     let _ = pattern.add_integer(fontconfig::FC_WIDTH, css_stretch_to_fc(query.stretch));
-    if query.size_px.is_finite() && query.size_px > 0.0 {
-        let _ = pattern.add_integer(
-            fontconfig::FC_PIXEL_SIZE,
-            query.size_px.round().clamp(1.0, 4096.0) as i32,
-        );
-    }
 
     // `font_match` runs FcConfigSubstitute + FcDefaultSubstitute itself, and
     // the pattern it returns borrows this one -- copy everything out here.
@@ -958,7 +949,6 @@ impl TextStyle {
             weight: self.weight,
             style: self.style,
             stretch: self.stretch,
-            size_px: self.size_px,
         }
     }
 
@@ -1188,7 +1178,10 @@ impl Look {
         let mut style = style.clone();
         let own = (style.weight, style.style);
         if let Some(weight) = span.weight {
-            style.weight = weight;
+            // To the hundred, the steps fonts come in: each weight and slope
+            // is a font match (a tenth of a millisecond) and an entry of a
+            // small cache, and the markup, which may be anyone's, picks them.
+            style.weight = (weight / 100.0).round().clamp(1.0, 10.0) * 100.0;
         }
         if span.italic {
             style.style = FontStyle::Italic;
@@ -2596,7 +2589,6 @@ mod tests {
             weight: 400.0,
             style: FontStyle::Normal,
             stretch: 100.0,
-            size_px: 14.0,
         }
     }
 
@@ -2612,7 +2604,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("no system font found; install dejavu/liberation/noto sans");
         assert!(face.path.exists(), "the matched face must be a real file");
@@ -2935,7 +2926,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect(
                 "no font found among FONT_CANDIDATES; install adwaita-fonts/dejavu/liberation/noto",
@@ -2964,7 +2954,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("system font");
         let first = db.typeface(&face).expect("typeface");
@@ -2997,7 +2986,6 @@ mod tests {
                 weight: 400.0,
                 style: FontStyle::Normal,
                 stretch: 100.0,
-                size_px: 14.0,
             })
             .expect("system font");
         let font = db.font(&face, 28.0).expect("font");
@@ -3166,8 +3154,7 @@ mod tests {
             eprintln!("fontconfig unavailable; parity check skipped");
             return;
         }
-        let Some(expected) = fc_match_file("sans-serif:weight=200:slant=0:width=100:pixelsize=14")
-        else {
+        let Some(expected) = fc_match_file("sans-serif:weight=200:slant=0:width=100") else {
             eprintln!("fc-match unavailable; parity check skipped");
             return;
         };
@@ -3177,7 +3164,6 @@ mod tests {
             weight: 700.0,
             style: FontStyle::Normal,
             stretch: 100.0,
-            size_px: 14.0,
         };
         let face = db.match_face(&bold).expect("bold sans-serif");
         assert_eq!(
@@ -3229,6 +3215,22 @@ mod tests {
             2,
             "the weight is not part of the cache key"
         );
+    }
+
+    /// What a body asks of fontconfig is bounded by the weights and slopes
+    /// there are, however many of its runs differ.
+    ///
+    /// Mutation check: put the size back in the query, or take a span's
+    /// weight as it is.
+    #[test]
+    fn the_looks_of_a_body_are_few_font_matches() {
+        let mut db = FontDatabase::new();
+        let markup: String = (0..64)
+            .map(|i| format!("<span size='{}.5' weight='{}'>a</span>b", 6 + i, 1 + i * 15))
+            .collect();
+        let _ = marked(&markup, &mut db, None, super::Ellipsize::None);
+        let weights = 10;
+        assert!(db.match_cache_len() <= weights, "{}", db.match_cache_len());
     }
 
     use super::apply_text_transform;
