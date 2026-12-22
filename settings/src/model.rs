@@ -522,10 +522,10 @@ mod tests {
     #[test]
     fn a_model_knows_whether_it_was_read() {
         assert!(Model::load(&direct()).is_loaded);
-        // A registry that has none of it.
-        let schema = icedtea_registry::Schema::new(Vec::new()).unwrap();
-        let store = icedtea_registry::Store::in_memory(schema).unwrap();
-        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        // A registry that does not answer.
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = Registry::direct_failing(store, |_, _| true);
         assert!(!Model::load(&registry).is_loaded);
     }
 

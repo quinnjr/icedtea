@@ -1137,10 +1137,11 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
         let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
         icedtea_registry::service::spawn(store, changes_rx, changes_tx).expect("serve it")
     };
-    // One that goes away again before all was read: it has the locker's settings only.
-    let partial = icedtea_registry::Schema::new(icedtea_registry_schema::power::specs());
-    let partial = icedtea_registry::Store::in_memory(partial.expect("schema")).expect("store");
-    let first = serve(std::sync::Arc::new(std::sync::Mutex::new(partial)));
+    // One that is there, and goes away again without having told any setting.
+    let first = zbus::blocking::connection::Builder::address(session.address.as_str())
+        .and_then(|builder| builder.name(icedtea_registry::REGISTRY_BUS_NAME))
+        .and_then(|builder| builder.build())
+        .expect("take its name");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(enabled(&socket).len(), 5, "control");
     first.close().expect("close");

@@ -337,21 +337,17 @@ mod tests {
 
 #[cfg(test)]
 mod config_tests {
-    use icedtea_registry::{Registry, Schema, Store};
-
-    /// A registry of a schema that a test chooses.
-    fn registry(specs: Vec<icedtea_registry::KeySpec>) -> Registry {
-        let store = Store::in_memory(Schema::new(specs).expect("schema")).expect("store");
-        Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
-    }
+    use icedtea_registry::{Registry, Store};
 
     #[test]
     fn settings_that_cannot_be_read_are_tried_again_for_a_while() {
+        let store = Store::in_memory(icedtea_registry_schema::schema()).expect("store");
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
         let start = std::time::Instant::now();
-        super::load_config(&registry(icedtea_registry_schema::first_party_schema()));
+        super::load_config(&Registry::direct(store.clone()));
         assert!(start.elapsed() < super::CONFIG_BUDGET, "control");
         let start = std::time::Instant::now();
-        let config = super::load_config(&registry(Vec::new()));
+        let config = super::load_config(&Registry::direct_failing(store, |_, _| true));
         assert!(start.elapsed() >= super::CONFIG_BUDGET);
         assert_eq!(config, icedtea_registry_schema::default_config());
     }

@@ -11,6 +11,7 @@ use icedtea_registry::{RegistryError, Store, Value};
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
 const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
+const SNAP_GAP: &str = "/org/icedtea/appearance/snap_gap";
 const NAMES: &str = "/org/icedtea/workspaces/names";
 
 struct Killed(Child);
@@ -296,7 +297,7 @@ fn an_import_leaves_what_it_cannot_read() {
     assert_eq!(store.get(&close).unwrap(), None);
     assert_eq!(store.list(root, true).unwrap().len(), 1);
     assert!(
-        store.get(CORNER_RADIUS).unwrap().is_some(),
+        store.get(SNAP_GAP).unwrap().is_some(),
         "the rest is taken over"
     );
 }

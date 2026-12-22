@@ -454,12 +454,19 @@ fn a_scale_can_be_typed_and_reverted() {
             driver.state("displays.scale")
         );
     }
-    let typed = text(&mut driver);
+    // The model answers before the window shows it.
+    let deadline = std::time::Instant::now() + REACT;
+    while text(&mut driver) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "what was typed never showed"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let revert = driver.alloc("displays_revert");
     driver.click(revert.x + revert.w / 2, revert.y + revert.h / 2);
     assert!(driver.wait_state("displays.scale", "1", REACT));
     let deadline = std::time::Instant::now() + REACT;
-    assert_ne!(typed, before);
     while text(&mut driver) != before {
         assert!(
             std::time::Instant::now() < deadline,

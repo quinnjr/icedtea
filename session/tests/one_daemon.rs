@@ -104,6 +104,10 @@ impl Login {
     }
 
     fn start(&self) -> Daemon {
+        self.start_logging(Stdio::null())
+    }
+
+    fn start_logging(&self, log: Stdio) -> Daemon {
         let daemon = Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
             .env("DBUS_SESSION_BUS_ADDRESS", &self.bus.address)
             .env("DBUS_SYSTEM_BUS_ADDRESS", &self.bus.address)
@@ -111,7 +115,9 @@ impl Login {
             .env("XDG_RUNTIME_DIR", self.dir.path())
             .env("ICEDTEA_REGISTRY_DB", self.dir.path().join("registry.redb"))
             .env_remove("WAYLAND_DISPLAY")
-            .stdout(Stdio::null())
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(log)
             .stderr(Stdio::null())
             .spawn()
             .expect("the daemon");
@@ -203,4 +209,40 @@ fn a_lock_that_is_asked_for_while_the_daemon_starts_is_not_lost() {
         assert!(Instant::now() < deadline, "the lock was lost");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The daemon keeps the locker that is set, whatever else in the registry is
+/// damaged: without one the session never locks.
+// Mutation check: fail the load on a row that does not decode.
+#[test]
+fn a_damaged_setting_does_not_cost_the_daemon_its_locker() {
+    use icedtea_registry_schema::{behavior, displays, keybindings, launcher, power};
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    {
+        let db = login.dir.path().join("registry.redb");
+        let store = icedtea_registry::Store::open(&db, icedtea_registry_schema::schema())
+            .expect("a test store");
+        let locker = icedtea_registry::Value::Str("my-own-locker --now".into());
+        store
+            .set(power::LOCKER_COMMAND, &locker)
+            .expect("set the locker");
+        for path in [
+            behavior::TERMINAL.to_string(),
+            keybindings::path_for("close"),
+            format!("{}/DP-1", displays::ROOT),
+            launcher::recency_path("foot"),
+        ] {
+            store.set_raw(&path, &[250, 1]).expect("a damaged value");
+        }
+    }
+    let log = login.dir.path().join("log");
+    let file = std::fs::File::create(&log).expect("a log");
+    let _daemon = login.start_logging(file.into());
+    wait_for("locker", || {
+        let said = std::fs::read_to_string(&log).expect("the log");
+        said.contains("my-own-locker --now")
+    });
 }
