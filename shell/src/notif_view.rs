@@ -69,7 +69,7 @@ use icedtea_contract::{
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::icons::{IconTheme, Palette};
 use icedtea_ui::layout::{Align, Rect};
-use icedtea_ui::text::Ellipsize;
+use icedtea_ui::text::{Ellipsize, MarkupRuns, MarkupSpan, decode_entity, markup_attributes};
 use icedtea_ui::view::builders::{BoxExt as _, LabelExt as _, box_, button, button_from, label};
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
 use icedtea_ui::widgets::Orientation;
@@ -518,6 +518,10 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
 fn card(up: &Card) -> View<NotifMsg> {
     let (n, key) = (&up.n, up.n.key);
     let id = key.id;
+    // A press is on the notification that was there when it began. A new one
+    // in its place (`replaces_id`) keeps the card, and the pointer's hold on
+    // it, but its rows are new ones, that nobody has pressed.
+    let row = |name: &str| format!("{name} {} {}", key.instance, key.seq);
     let header = box_(
         Orientation::Horizontal,
         [
@@ -534,6 +538,7 @@ fn card(up: &Card) -> View<NotifMsg> {
                 .on_click(NotifMsg::Dismiss(key)),
         ],
     )
+    .key(row("header"))
     .halign(Align::Fill);
     let mut text = vec![
         label(&clamp_line(&n.summary))
@@ -544,7 +549,7 @@ fn card(up: &Card) -> View<NotifMsg> {
             .ellipsize(Ellipsize::End)
             .halign(Align::Fill),
     ];
-    let body = clamp_body(&n.body);
+    let (body, looks) = read_body(&n.body, MAX_BODY_CHARS);
     if !body.is_empty() {
         text.push(
             label(&body)
@@ -554,7 +559,7 @@ fn card(up: &Card) -> View<NotifMsg> {
                 .wrap(true)
                 .lines(BODY_LINES)
                 .ellipsize(Ellipsize::End)
-                .markup(true)
+                .spans(looks)
                 .halign(Align::Fill)
                 // A link takes its own click (the label handles it before the
                 // card's button sees it): make it the card's click too, so
@@ -567,6 +572,7 @@ fn card(up: &Card) -> View<NotifMsg> {
     // and a text's own width is its whole length on one line, so anything
     // left centred would wrap nowhere and push the card past the surface.
     let content = button_from(box_(Orientation::Vertical, text).halign(Align::Fill))
+        .key(row("content"))
         .halign(Align::Fill)
         .id(&format!("notif_body_{id}"))
         .class("notification-content")
@@ -602,6 +608,7 @@ fn card(up: &Card) -> View<NotifMsg> {
                     })
                     .collect::<Vec<_>>(),
             )
+            .key(row("actions"))
             .class("actions")
             .sensitive(!up.is_closed())
             .halign(Align::Fill),
@@ -678,101 +685,79 @@ fn clamp_line(s: &str) -> String {
         .collect()
 }
 
-/// A body from another process, bounded, keeping its line breaks.
-fn clamp_body(s: &str) -> String {
-    // Line breaks stay (a CRLF one too); any other control character, a tab
-    // say, is a space.
-    let filtered: String = s
-        .replace("\r\n", "\n")
-        .chars()
-        .map(|c| if c != '\n' && c.is_control() { ' ' } else { c })
-        .collect();
-    plain_markup(&filtered, MAX_BODY_CHARS).trim().to_string()
-}
-
-/// The start of a `body`, up to `chars` characters of the text it shows, as
-/// markup that the toolkit shows in full.
+/// What a body from another process shows: up to `chars` characters, and how
+/// the runs of them look. Empty if there is nothing to see in it.
 ///
 /// Apps send plain text as well as markup, and markup the toolkit does not
-/// have, all of which it would drop without a trace. So only what is a tag of
-/// the spec's stays one ([`tag_at`]); any other `<` is the character. A line
-/// break or a paragraph's end is a new line, and an image its description.
+/// have. So only what is a tag of the spec's is one ([`tag_at`]); any other
+/// `<` is the character. A line break or a paragraph's end is a new line, and
+/// an image its description. A control character is a space, written out or
+/// as an entity, but for a line break.
 ///
-/// Tags count for nothing (a long link address must not use up the text
-/// behind it) and an entity counts as the one character it is; a cut never
-/// lands inside either. What is not shown is bounded on its own: no more than
-/// [`MAX_TAGS`] are opened, and one longer than [`MAX_TAG_LEN`] loses its
-/// attributes (a link stays one, without its address: a click on it is the
-/// card's). A closing tag is kept if the one it closes was.
-fn plain_markup(body: &str, chars: usize) -> String {
-    /// Move `rest`'s first character, or entity, to `out`.
-    fn show(out: &mut String, rest: &mut &str) {
-        let first = rest.chars().next().map_or(0, char::len_utf8);
-        let (one, more) = rest.split_at(entity_len(rest).unwrap_or(first));
-        out.push_str(one);
-        *rest = more;
-    }
-    let mut out = String::new();
-    let (mut shown, mut opened) = (0, 0);
-    // Every tag still open, and whether it was kept.
-    let mut open: Vec<(&str, bool)> = Vec::new();
+/// Only the text counts for `chars`: a long link address does not use up what
+/// is behind it, and an entity is the one character it stands for.
+fn read_body(body: &str, chars: usize) -> (String, Vec<MarkupSpan>) {
+    let mut runs = MarkupRuns::default();
+    let mut left = chars;
     let mut rest = body;
-    while !rest.is_empty() {
+    while left > 0 && !rest.is_empty() {
         let Some((tag, len)) = tag_at(rest) else {
-            if shown == chars {
-                break;
-            }
-            shown += 1;
-            if let Some(more) = rest.strip_prefix('<') {
-                out.push_str("&lt;");
-                rest = more;
-            } else {
-                show(&mut out, &mut rest);
-            }
+            show_one(&mut runs, &mut left, &mut rest);
             continue;
         };
-        let source = &rest[..len];
         rest = &rest[len..];
         match tag {
-            Tag::Open(name) => {
-                let keep = opened < MAX_TAGS;
-                if keep && len <= MAX_TAG_LEN {
-                    out.push_str(source);
-                } else if keep && name == "a" {
-                    out.push_str("<a href=\"\">");
-                } else if keep {
-                    out.push_str(&format!("<{name}>"));
-                }
-                opened += usize::from(keep);
-                open.push((name, keep));
+            Tag::Open(name, attributes) => {
+                runs.open(name, attributes);
             }
             Tag::Close(name) => {
-                if let Some(at) = open.iter().rposition(|(opened, _)| *opened == name)
-                    && open.remove(at).1
-                {
-                    out.push_str(&format!("</{name}>"));
-                }
+                runs.close(name);
             }
-            Tag::Break if shown < chars => {
-                out.push('\n');
-                shown += 1;
-            }
+            Tag::Break => show_one(&mut runs, &mut left, &mut "\n"),
             Tag::Image(mut description) => {
-                while shown < chars && !description.is_empty() {
-                    show(&mut out, &mut description);
-                    shown += 1;
+                while left > 0 && !description.is_empty() {
+                    show_one(&mut runs, &mut left, &mut description);
                 }
             }
-            Tag::Break | Tag::Nothing => {}
+            Tag::Nothing => {}
         }
     }
-    out
+    let (mut text, mut looks) = runs.finish();
+    text.truncate(text.trim_end().len());
+    looks.retain(|look| look.range.start < text.len());
+    looks.truncate(MAX_RUNS);
+    if let Some(last) = looks.last_mut() {
+        last.range.end = last.range.end.min(text.len());
+    }
+    (text, looks)
+}
+
+/// Move the character, or entity, that `rest` starts with to `runs`.
+fn show_one(runs: &mut MarkupRuns, left: &mut usize, rest: &mut &str) {
+    let Some(first) = rest.chars().next() else {
+        return;
+    };
+    let (shown, len) = decode_entity(rest).unwrap_or((first, first.len_utf8()));
+    *rest = &rest[len..];
+    if first == '\r' && rest.starts_with('\n') {
+        return;
+    }
+    let shown = match shown {
+        '\n' => '\n',
+        c if c.is_control() => ' ',
+        c => c,
+    };
+    // Nothing leads the text but text.
+    if !(runs.text().is_empty() && shown.is_whitespace()) {
+        runs.push(shown);
+        *left -= 1;
+    }
 }
 
 /// A tag a body may have, by what it does there.
 enum Tag<'a> {
-    /// Text that looks different: the toolkit's own tags.
-    Open(&'static str),
+    /// Text that looks different: the toolkit's own tags, with attributes.
+    Open(&'static str, &'a str),
     Close(&'static str),
     Break,
     /// `<img alt="…">`.
@@ -787,10 +772,7 @@ const TAG_NAMES: [&str; 8] = ["b", "i", "u", "a", "span", "p", "br", "img"];
 /// one: `x < 5 and y > 3`, `<ann@example.org>`, `if a <b and c> d`.
 fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
     let inside = s.strip_prefix('<')?;
-    let end = inside.find(['<', '>'])?;
-    if !inside[end..].starts_with('>') {
-        return None;
-    }
+    let end = tag_end(inside)?;
     let (closing, tag) = match inside[..end].strip_prefix('/') {
         Some(tag) => (true, tag),
         None => (false, &inside[..end]),
@@ -798,7 +780,9 @@ fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
     let name = tag.bytes().take_while(u8::is_ascii_alphabetic).count();
     let (name, attributes) = tag.split_at(name);
     let name = TAG_NAMES.iter().find(|n| n.eq_ignore_ascii_case(name))?;
-    if !attributes.is_empty() && !attributes.starts_with([' ', '\n', '/']) {
+    if !attributes.is_empty()
+        && !attributes.starts_with(|c: char| c == '/' || c.is_ascii_whitespace())
+    {
         return None;
     }
     let bare = attributes.trim_end_matches('/').trim().is_empty();
@@ -807,61 +791,43 @@ fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
     let empty = !closing && bare && attributes.ends_with('/');
     let tag = match (*name, closing) {
         ("b" | "i" | "u" | "a" | "span" | "p", false) if fits && empty => Tag::Nothing,
-        ("b" | "i" | "u", false) if bare => Tag::Open(name),
-        ("a" | "span", false) if fits => Tag::Open(name),
+        ("b" | "i" | "u", false) if bare => Tag::Open(name, ""),
+        ("a" | "span", false) if fits => Tag::Open(name, attributes),
         ("b" | "i" | "u" | "a" | "span", true) if bare => Tag::Close(name),
         ("br", _) | ("p", true) if bare => Tag::Break,
         ("p", false) if fits => Tag::Nothing,
-        ("img", false) if fits => Tag::Image(attribute(attributes, "alt").unwrap_or("")),
+        ("img", false) if fits => Tag::Image(
+            markup_attributes(attributes)
+                .find(|(name, _)| name.eq_ignore_ascii_case("alt"))
+                .map_or("", |(_, description)| description),
+        ),
         _ => return None,
     };
     Some((tag, end + 2))
 }
 
-/// The value of the attribute `name`.
-fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = attributes;
-    loop {
-        let (found, value) = rest.split_once('=')?;
-        let value = value.trim_start();
-        let quote = value.chars().next().filter(|c| ['"', '\''].contains(c))?;
-        let (value, more) = value[1..].split_once(quote)?;
-        if found.trim().eq_ignore_ascii_case(name) {
-            return Some(value);
+/// Where the `>` is that ends the tag `inside` is the rest of: one in a quoted
+/// value does not. There is no `<` in a tag, quoted or not, so looking for the
+/// end of each never reads the same text twice.
+fn tag_end(inside: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut value = false;
+    for (at, byte) in inside.bytes().enumerate() {
+        match byte {
+            b'<' => return None,
+            b'>' if quote.is_none() => return Some(at),
+            b'"' | b'\'' if quote == Some(byte) => quote = None,
+            b'"' | b'\'' if quote.is_none() && value => quote = Some(byte),
+            _ => {}
         }
-        rest = more;
+        value = byte == b'=' || (value && byte.is_ascii_whitespace());
     }
+    None
 }
 
-/// The length of the markup entity `s` starts with, if it does: one the
-/// parser shows as a single character.
-fn entity_len(s: &str) -> Option<usize> {
-    let body = s.strip_prefix('&')?;
-    let end = body.bytes().take(MAX_ENTITY_LEN).position(|b| b == b';')?;
-    let name = &body[..end];
-    let known = match name.strip_prefix('#') {
-        Some(number) => {
-            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => (hex, 16),
-                None => (number, 10),
-            };
-            u32::from_str_radix(digits, radix)
-                .ok()
-                .and_then(char::from_u32)
-                .is_some()
-        }
-        None => ["amp", "lt", "gt", "quot", "apos"].contains(&name),
-    };
-    known.then_some(end + 2)
-}
-
-/// The most tags opened in a body, and the longest one kept whole.
-const MAX_TAGS: usize = 64;
-const MAX_TAG_LEN: usize = 256;
-
-/// The longest entity the markup parser takes, without its `&`
-/// (`#x10FFFF;`, and one to spare).
-const MAX_ENTITY_LEN: usize = 10;
+/// The most runs of a body that have a look of their own: each is laid out by
+/// itself. The text after them is plain.
+const MAX_RUNS: usize = 64;
 
 /// The surface's input region for a laid-out stack: each card's own border
 /// box, so the gaps between cards (the stack's spacing, and any CSS margin
@@ -1979,48 +1945,293 @@ mod tests {
         );
     }
 
+    /// The text a body shows.
+    fn shown_text(body: &str) -> String {
+        read_body(body, MAX_BODY_CHARS).0
+    }
+
+    /// Each run of a body that has a look: its text, and whether that is
+    /// bold, italic and underlined.
+    fn shown_looks(body: &str) -> Vec<(String, [bool; 3])> {
+        let (text, looks) = read_body(body, MAX_BODY_CHARS);
+        looks
+            .iter()
+            .map(|l| {
+                let flags = [l.weight == Some(700.0), l.italic, l.underline];
+                (text[l.range.clone()].to_string(), flags)
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_clamped_body_never_ends_inside_markup() {
+    fn a_cut_body_never_ends_inside_markup() {
         // A tag shows nothing, so it is never what the cut falls in.
         let pad = "x".repeat(MAX_BODY_CHARS - 2);
+        let body = format!("{pad}<i>long</i>");
+        assert_eq!(shown_text(&body), format!("{pad}lo"));
         assert_eq!(
-            clamp_body(&format!("{pad}<i>long</i>")),
-            format!("{pad}<i>lo")
+            shown_looks(&body),
+            [("lo".to_string(), [false, true, false])]
         );
         // An entity is one character: whole, or not there.
-        let pad = "x".repeat(MAX_BODY_CHARS - 2);
-        assert_eq!(clamp_body(&format!("{pad}a&amp;b")), format!("{pad}a&amp;"));
-        assert_eq!(clamp_body(&format!("{pad}ab&amp;c")), format!("{pad}ab"));
-        let short = "<b>kept</b> &amp; whole";
-        assert_eq!(clamp_body(short), short);
+        assert_eq!(shown_text(&format!("{pad}a&amp;b")), format!("{pad}a&"));
+        assert_eq!(shown_text(&format!("{pad}ab&amp;c")), format!("{pad}ab"));
     }
 
     /// What does not show is bounded too: tags without end, tags of any
     /// length, and what only looks like an entity.
+    ///
+    /// Mutation check: drop the `truncate(MAX_RUNS)`.
     #[test]
     fn hidden_markup_cannot_grow_a_body() {
         let tags = format!("{}text", "<b>".repeat(100_000));
         assert_eq!(
-            plain_markup(&tags, 400),
-            format!("{}text", "<b>".repeat(MAX_TAGS))
+            shown_looks(&tags),
+            [("text".to_string(), [true, false, false])]
         );
         let long = format!("<span x='{}'>text</span>", "x".repeat(100_000));
-        assert_eq!(plain_markup(&long, 400), "<span>text</span>");
-        // No more tags are opened, and none runs on for that.
-        let words = "<b>w</b> ".repeat(2 * MAX_TAGS);
-        let (shown, spans) = icedtea_ui::text::parse_markup(&plain_markup(&words, 400));
-        assert_eq!(spans.len(), MAX_TAGS);
-        let last = spans.last().expect("some are bold");
-        assert!(
-            last.range.end < shown.len() / 2 + 2,
-            "bold runs on: {last:?}"
+        assert_eq!(
+            read_body(&long, MAX_BODY_CHARS),
+            ("text".to_string(), Vec::new())
         );
-        // One dropped does not have its closing tag close another.
-        let inner = format!("<b>{}<i>x</i></b>", "<u></u>".repeat(MAX_TAGS - 1));
-        assert!(plain_markup(&inner, 400).ends_with("</u>x</b>"));
+        // No more runs are styled, and none runs on for that.
+        let looks = shown_looks(&"<b>w</b> ".repeat(2 * MAX_RUNS));
+        assert_eq!(looks.len(), MAX_RUNS);
+        assert!(looks.iter().all(|(text, _)| text == "w"));
         let fake = "&bogus1;".repeat(1000);
-        assert_eq!(plain_markup(&fake, 400).len(), 400);
-        assert_eq!(plain_markup(&"<".repeat(100_000), 400), "&lt;".repeat(400));
+        assert_eq!(shown_text(&fake), fake[..MAX_BODY_CHARS]);
+        assert_eq!(shown_text(&"<".repeat(100_000)), "<".repeat(MAX_BODY_CHARS));
+    }
+
+    /// Mutation check: have `MarkupRuns::close` take the innermost tag
+    /// whatever its name.
+    #[test]
+    fn a_closing_tag_ends_the_tag_of_its_name() {
+        assert_eq!(
+            shown_looks("<b>x<i>y</b>z</i>w"),
+            [
+                ("x".to_string(), [true, false, false]),
+                ("y".to_string(), [true, true, false]),
+                ("z".to_string(), [false, true, false]),
+            ]
+        );
+    }
+
+    /// Mutation check: push `decoded` as it is in `show_one`.
+    #[test]
+    fn an_entity_cannot_bring_in_a_control_character() {
+        assert_eq!(shown_text("a&#0;b&#27;c&#x9;d&#133;e"), "a b c d e");
+        assert_eq!(shown_text("a&#10;b"), "a\nb");
+        assert_eq!(shown_text("<img alt='a&#7;b'>"), "a b");
+    }
+
+    /// Mutation check: have `markup_attributes` end at a value without
+    /// quotes, or `tag_end` at any `>`.
+    #[test]
+    fn an_images_description_is_found_among_its_attributes() {
+        for image in [
+            r#"<img src=cat.png alt="A cat">"#,
+            r#"<img src=x?a=b width = 3 ALT = 'A cat' />"#,
+            r#"<img hidden alt="A cat">"#,
+            "<img\tsrc=x\nalt='A cat'>",
+        ] {
+            assert_eq!(shown_text(image), "A cat", "{image}");
+        }
+        assert_eq!(shown_text("<img alt=cat src=x>s"), "cats");
+        assert_eq!(shown_text(r#"<img alt="a > b">, c"#), "a > b, c");
+        // A quote without an end takes nothing with it.
+        assert_eq!(
+            shown_text(r#"<a href="x>one</a> "two""#),
+            r#"<a href="x>one "two""#
+        );
+    }
+
+    /// Mutation check: drop the `trim_end`, or let `show_one` start with a
+    /// space.
+    #[test]
+    fn a_body_with_nothing_to_see_has_no_label() {
+        for body in [
+            "",
+            "  ",
+            "<b></b>",
+            "<i> </i>",
+            "<br>&#10;<p> </p>",
+            "<img src='x'>",
+        ] {
+            let mut card = mk("mail", 7);
+            card.body = body.into();
+            let (mut m, mock) = view_with(vec![card]);
+            feed(&mut m, &mock, NotifUpdate::Added(k(7)));
+            assert!(by_id(&view(&m), "notif_text_7").is_none(), "{body:?}");
+        }
+        assert_eq!(
+            shown_looks(" <b> x </b> "),
+            [("x".to_string(), [true, false, false])]
+        );
+    }
+
+    /// Bodies put together at random from text, tags, and what is nearly
+    /// either, against a plain count of the tags open at each character.
+    #[test]
+    fn any_body_shows_its_text_in_its_looks() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut pick = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        const TEXT: [(&str, &str); 15] = [
+            ("word", "word"),
+            ("\u{e9}\u{1f600}", "\u{e9}\u{1f600}"),
+            ("&amp;", "&"),
+            ("&lt;b&gt;", "<b>"),
+            ("&#27;.", " ."),
+            ("&#99999999;", "&#99999999;"),
+            ("&#+65;", "&#+65;"),
+            ("&nbsp", "&nbsp"),
+            ("a < 5", "a < 5"),
+            ("<ann@x.org>", "<ann@x.org>"),
+            ("\u{0}.", " ."),
+            ("\r\n.", "\n."),
+            ("<br/>.", "\n."),
+            ("<img src=x alt='a > b'>", "a > b"),
+            ("<b", "<b"),
+        ];
+        const OPEN: [&str; 4] = ["b", "i", "u", "a"];
+        for _ in 0..5_000 {
+            // A first character, so that nothing is trimmed off the front.
+            let mut body = "|".to_string();
+            let mut expected = vec![('|', [false; 3])];
+            let mut open = [0usize; 4];
+            for _ in 0..pick(60) {
+                match pick(3) {
+                    0 => {
+                        let (source, text) = TEXT[pick(TEXT.len())];
+                        body.push_str(source);
+                        // So that what comes next is no part of it.
+                        body.push('|');
+                        let look = [open[0] > 0, open[1] > 0, open[2] + open[3] > 0];
+                        expected.extend(text.chars().chain(['|']).map(|c| (c, look)));
+                    }
+                    1 if open.iter().sum::<usize>() < 64 => {
+                        let tag = pick(OPEN.len());
+                        open[tag] += 1;
+                        body.push_str(&format!("<{}>", OPEN[tag]));
+                    }
+                    _ => {
+                        let tag = pick(OPEN.len());
+                        open[tag] = open[tag].saturating_sub(1);
+                        body.push_str(&format!("</{}>", OPEN[tag].to_uppercase()));
+                    }
+                }
+            }
+            expected.truncate(MAX_BODY_CHARS);
+            while expected.last().is_some_and(|(c, _)| c.is_whitespace()) {
+                expected.pop();
+            }
+            let (text, looks) = read_body(&body, MAX_BODY_CHARS);
+            let mut plain_from = 0;
+            let mut got: Vec<(char, [bool; 3])> = Vec::new();
+            for look in &looks {
+                assert!(plain_from <= look.range.start && !look.range.is_empty());
+                got.extend(
+                    text[plain_from..look.range.start]
+                        .chars()
+                        .map(|c| (c, [false; 3])),
+                );
+                let flags = [look.weight.is_some(), look.italic, look.underline];
+                got.extend(text[look.range.clone()].chars().map(|c| (c, flags)));
+                plain_from = look.range.end;
+            }
+            got.extend(text[plain_from..].chars().map(|c| (c, [false; 3])));
+            assert!(looks.len() < MAX_RUNS, "the count below is of every run");
+            assert_eq!(got, expected, "{body}");
+        }
+    }
+
+    /// Bytes at random, mostly of the kind markup is made of; and long runs of
+    /// one thing, which take minutes if any of it is read again and again.
+    ///
+    /// Mutation check: have `tag_end` read on past a `<`.
+    #[test]
+    fn no_body_breaks_or_stalls_the_reader() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        const PARTS: [&str; 24] = [
+            "<", ">", "/", "&", "#", ";", "x", "=", "'", "\"", " ", "\n", "\r", "\t", "\u{0}",
+            "\u{20ac}", "b", "a", "img", "alt", "span", "size", "27", "\u{3000}",
+        ];
+        for _ in 0..50_000 {
+            let mut body = String::new();
+            for _ in 0..24 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                body.push_str(PARTS[(state % PARTS.len() as u64) as usize]);
+            }
+            let (text, looks) = read_body(&body, 12);
+            assert!(text.chars().count() <= 12);
+            assert!(
+                !text.chars().any(|c| c != '\n' && c.is_control()),
+                "{body:?}"
+            );
+            assert_eq!(text, text.trim());
+            for look in looks {
+                assert!(!text[look.range].is_empty(), "{body:?}");
+            }
+        }
+        let started = Instant::now();
+        for part in [
+            "<",
+            "&",
+            "<b>",
+            "</b>",
+            "<b></b>",
+            "<a x='",
+            "<p x='>'>",
+            " ",
+            "&#32;",
+            "\r",
+        ] {
+            read_body(&part.repeat((1 << 20) / part.len()), usize::MAX);
+        }
+        read_body(&format!("<a {}>", "x=y ".repeat(1 << 18)), usize::MAX);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A press on a card is not one on the notification that takes its place:
+    /// every part that can be clicked is made anew, and the card is not.
+    ///
+    /// Mutation check: drop any one of the three `.key(row(…))`.
+    #[test]
+    fn a_replaced_card_keeps_no_part_that_can_be_pressed() {
+        let mut card = mk("mail", 7);
+        card.body = "<a href='x'>link</a>".into();
+        card.actions = vec![icedtea_contract::NotificationAction {
+            key: "reply".into(),
+            label: "Reply".into(),
+        }];
+        let keys = |n: &Notification| {
+            let (mut m, mock) = view_with(vec![n.clone()]);
+            feed(&mut m, &mock, NotifUpdate::Added(n.key));
+            let v = view(&m);
+            let card = by_id(&v, "notif_7").expect("shown");
+            let rows: Vec<_> = card.children.iter().map(|row| row.key.clone()).collect();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(Option::is_some));
+            (card.key.clone(), rows)
+        };
+        let (card_key, rows) = keys(&card);
+        assert_eq!(keys(&card), (card_key.clone(), rows.clone()));
+        let mut replaced = card.clone();
+        replaced.key.seq += 1;
+        let mut restarted = card.clone();
+        restarted.key.instance += 1;
+        for other in [replaced, restarted] {
+            let (other_card, other_rows) = keys(&other);
+            assert_eq!(other_card, card_key, "the hover stays");
+            assert!(rows.iter().all(|row| !other_rows.contains(row)));
+        }
     }
 
     #[test]
@@ -2040,8 +2251,8 @@ mod tests {
         let long = "x".repeat(10_000);
         assert_eq!(clamp_line(&long).chars().count(), MAX_LINE_CHARS);
         assert_eq!(clamp_line("a\nb\u{7}c"), "a b c");
-        assert_eq!(clamp_body(&long).chars().count(), MAX_BODY_CHARS);
-        assert_eq!(clamp_body("  one\ntwo\u{7}  "), "one\ntwo");
+        assert_eq!(shown_text(&long).chars().count(), MAX_BODY_CHARS);
+        assert_eq!(shown_text("  one\ntwo\u{7}  "), "one\ntwo");
     }
 
     #[test]
@@ -2143,11 +2354,10 @@ mod tests {
     #[test]
     fn plain_ampersands_and_angles_survive_the_clamp() {
         let tail = "y".repeat(MAX_BODY_CHARS);
-        let clamped = clamp_body(&format!("Q&A: a < b {tail}"));
-        let (clamped, _) = icedtea_ui::text::parse_markup(&clamped);
+        let clamped = shown_text(&format!("Q&A: a < b {tail}"));
         assert_eq!(clamped.chars().count(), MAX_BODY_CHARS);
         assert!(clamped.starts_with("Q&A: a < b "), "{clamped}");
-        assert!(clamp_body(&format!("Q&amp;A {tail}")).starts_with("Q&amp;A "));
+        assert!(shown_text(&format!("Q&amp;A {tail}")).starts_with("Q&A "));
     }
 
     #[test]
@@ -2775,8 +2985,8 @@ mod tests {
             "Build failed project-x"
         );
         assert_eq!(clamp_line("a\tb"), "a b");
-        assert_eq!(clamp_body("Name:\tValue"), "Name: Value");
-        assert_eq!(clamp_body("one\r\ntwo\rthree"), "one\ntwo three");
+        assert_eq!(shown_text("Name:\tValue"), "Name: Value");
+        assert_eq!(shown_text("one\r\ntwo\rthree"), "one\ntwo three");
     }
 
     #[test]
@@ -2814,7 +3024,7 @@ mod tests {
         ] {
             let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
             let body = format!("{pad}{tail} and more text past the cut");
-            let (shown, _) = icedtea_ui::text::parse_markup(&clamp_body(&body));
+            let shown = shown_text(&body);
             assert_eq!(shown, format!("{pad}{tail}").trim(), "{tail:?}");
         }
     }
@@ -2842,13 +3052,12 @@ mod tests {
             ("<b/>plain", "plain"),
             ("5 &lt; 6 &amp;&amp; <i>7</i>", "5 < 6 && 7"),
         ] {
-            let (shown, _) = icedtea_ui::text::parse_markup(&clamp_body(body));
+            let shown = shown_text(body);
             assert_eq!(shown, text, "{body}");
         }
-        let (_, spans) = icedtea_ui::text::parse_markup(&clamp_body(
-            "<B>b</B><i>i</i><u>u</u><a href='x'>a</a><span weight='bold'>s</span>",
-        ));
-        assert_eq!(spans.len(), 5, "what is markup still is");
+        let looks =
+            shown_looks("<B>b</B><i>i</i><u>u</u> <a href='x'>a</a><span weight='bold'>s</span>");
+        assert_eq!(looks.len(), 5, "what is markup still is");
     }
 
     #[test]
@@ -2937,7 +3146,7 @@ mod tests {
         assert!(m.stack.card(7).is_none(), "no leave will come for it");
     }
 
-    /// Mutation check: count every character of `body` in `plain_markup` and the
+    /// Mutation check: take each tag's length from `left` in `read_body` and the
     /// text behind the address is lost.
     #[test]
     fn a_long_link_address_does_not_use_up_the_text() {
@@ -2947,15 +3156,14 @@ mod tests {
             for quote in ['"', '\''] {
                 let mut card = mk("ci", 7);
                 card.body = format!("<a href={quote}{address}{quote}>The build</a> failed");
-                let body = clamp_body(&card.body);
-                let (shown, _) = icedtea_ui::text::parse_markup(&body);
+                let (shown, looks) = read_body(&card.body, MAX_BODY_CHARS);
                 assert_eq!(shown, "The build failed", "{len}");
-                assert!(body.starts_with("<a "), "still a link: {body}");
+                assert!(looks[0].link.is_some(), "still a link");
             }
         }
         // Plain text after a `<` is still text.
         let text = format!("x <b and {}", "y = z ".repeat(100));
-        let (shown, _) = icedtea_ui::text::parse_markup(&clamp_body(&text));
+        let shown = shown_text(&text);
         assert!(shown.starts_with("x <b and y = z"));
     }
 

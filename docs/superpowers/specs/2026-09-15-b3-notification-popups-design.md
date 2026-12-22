@@ -20,7 +20,7 @@ center closes one of the roadmap's four hardest daily-driver blockers.
 One new surface in the existing shell process (the launcher-surface
 pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
 
-- **Surface:** `Layer::Top`, top-right anchor, no exclusive zone
+- **Surface:** `Layer::Top`, top-right anchor, 8 px in, no exclusive zone
   (overlay — never pushes windows), no keyboard (pointer-only
   dismissal; actions are buttons). Own `App` with stack/center states
   and its own rest gates; the bar is untouched.
@@ -68,6 +68,12 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   over it), of which there is one per id: word that a notification ended also
   takes down the one it had replaced, should its own card never have been read.
   `created_at_ms` is wall-clock time, to be read and not compared.
+- **A press belongs to the notification it began on.** The card's node is keyed
+  by id and so outlives a replacement; its rows (close button, content with its
+  links, actions) are keyed by `NotificationKey` and are made anew. A button
+  held down while the notification is replaced is gone at the release, which
+  then does nothing. The toolkit needs no rule of its own for this: a press
+  ends with its node, and a key says when a node is another one.
 - **Which icon:** the daemon passes on every picture the app gave, in the
   spec's order (`image-data`, `image-path`, `app_icon`, `icon_data`, with 1.1's
   `image_data` and `image_path`). The shell takes the first that turns out to be
@@ -87,7 +93,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   picture's edges, are redrawn as paths; dashes are drawn solid. What is left
   is added up at the size it will be drawn (`<use>`, transforms, strokes,
   gradients, clips and layers included), and refused past a fixed amount of
-  work. One without a `viewBox` is scaled from the size it says it is. A card
+  work. A symbolic file is recoloured before that, as its new colours fill
+  shapes that had no fill. Only the measuring makes the type that can be drawn
+  (`Tamed`), and nothing changes one. One without a `viewBox` is scaled from the size it says it is. A card
   whose image is refused shows its glyph. An image larger than its box is
   averaged down to it, so thin strokes stay.
 - **Budget:** everything an app controls has a limit, enforced where it comes in
@@ -132,7 +140,12 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   `<span foreground|weight|size>`, which can make text smaller but not larger
   (a card's height is bounded by its lines). `<br>` and a paragraph's end are
   line breaks, and `<img>` is its `alt` text. Anything else between angle
-  brackets is text (`<ann@example.org>`, `x < 5 and y > 3`), and shown. The layout
+  brackets is text (`<ann@example.org>`, `x < 5 and y > 3`), and shown. A closing
+  tag ends the innermost open one of its name, so tags may overlap. An entity
+  for a control character other than a line break is a space, like the character
+  itself. A body with nothing to see in it (`<b></b>`) takes no line. The body is
+  read once, from markup to the text and its runs (`read_body`, on the toolkit's
+  `MarkupRuns`), and the label is given those (`LabelExt::spans`). The layout
   (`ui/src/text.rs`, `Styled`) measures, wraps and cuts text in the font it is
   drawn in; where the font has no bold or italic of its own, the regular one is
   drawn heavier or slanted.
@@ -155,7 +168,7 @@ what the owner of the daemon's name sends.
 | What | Each | In all | Enforced in |
 |---|---|---|---|
 | App name, summary, category, action label | 1 KiB | | `bound` (cut) |
-| Body | 16 KiB; a card lays out 400 characters and 64 tags | | `bound` (cut, never inside a tag); `plain_markup` |
+| Body | 16 KiB; a card lays out 400 characters, the first 64 styled runs of them as such | | `bound` (cut, never inside a tag); `read_body` |
 | Actions | 16 and `default`; key 1 KiB; a card shows 3 | | `bound` (dropped) |
 | Icon names | 3 of 4 KiB | | `bound` (dropped) |
 | Other hints | nothing kept, nor built while reading | | `hints.rs` |

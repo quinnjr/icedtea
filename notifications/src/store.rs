@@ -201,10 +201,10 @@ impl Store {
             } else {
                 self.next_id + 1
             };
-            // Skip 0 (spec requires nonzero), any still-live id, and any id
-            // still in closed_history — after a `u32::MAX` wrap a reused id
-            // that collided with a closed-history entry would let two
-            // distinct notifications share an id in the same session.
+            // Not 0 (the spec's "none"), nor one that is live. One in the
+            // history is avoided too, but that is a courtesy to whoever reads
+            // a log: an app can name a closed id in `replaces_id` and get it
+            // again, so only the whole key tells two notifications apart.
             if id != 0
                 && !self.items.iter().any(|live| live.n.key.id == id)
                 && !self.closed_history.iter().any(|n| n.key.id == id)

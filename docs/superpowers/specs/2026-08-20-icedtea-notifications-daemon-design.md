@@ -205,7 +205,8 @@ Pure, no I/O — the `history.rs` analogue. Owns the live notifications
 (nonzero; wraps past `u32::MAX` back to 1, skipping any id still in use; its
 start depends on the daemon's instance, so an app that goes on using an id from
 before a restart is unlikely to hit another app's notification) and
-`dnd: bool`.
+`dnd: bool`. Ids can repeat in the history: `replaces_id` may name a closed one,
+which is then used again. Only the key is one notification's own.
 
 ```rust
 pub enum Change {

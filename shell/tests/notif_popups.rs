@@ -25,11 +25,6 @@ use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{Inbox, InboxSender};
 use support::TempDir;
 
-/// Whether the compositor insets a layer surface by its requested margin
-/// (see [`Stack::origin`]). When it starts to, flip this: the gap and
-/// pass-through clicks aim by it.
-const COMPOSITOR_APPLIES_LAYER_MARGINS: bool = false;
-
 fn timeout() -> Duration {
     let secs = std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
         .ok()
@@ -173,19 +168,11 @@ impl Stack {
     }
 
     /// The surface's top-left corner in output coordinates, where the
-    /// compositor puts it: flush top-right. The stack asks for an
-    /// `EDGE_MARGIN` inset, but the compositor applies no layer-shell margin
-    /// yet (`LayerEntry::margin` in `compositor/src/state.rs`: the `wlr`
-    /// crate has no accessor to read one), so the inset is not on screen.
+    /// compositor puts it: [`EDGE_MARGIN`] in from the top right.
     fn origin(&self) -> (i32, i32) {
-        let margin = if COMPOSITOR_APPLIES_LAYER_MARGINS {
-            EDGE_MARGIN
-        } else {
-            0
-        };
         (
-            self.output.0 as i32 - margin - SURFACE_SIZE.0 as i32,
-            margin,
+            self.output.0 as i32 - EDGE_MARGIN - SURFACE_SIZE.0 as i32,
+            EDGE_MARGIN,
         )
     }
 
@@ -667,6 +654,85 @@ fn clicks_pass_through_everywhere_but_the_cards() {
         "a click between two cards never reached the surface beneath: cards {top:?} {bottom:?}, covered {:?}, origin {:?}",
         stack.region_for.lock().unwrap(),
         stack.origin()
+    );
+}
+
+/// The stack keeps its distance from the output's corner, by what is drawn:
+/// the first pixels of a card, from the top and from the right, are
+/// [`EDGE_MARGIN`] in.
+///
+/// Mutation check: ask for no margin in `notif_view::spec`.
+#[test]
+fn the_stack_stands_off_the_outputs_edges() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    stack.show(vec![mk_test_notification("Mail", 7)]);
+    let (x, y, w, h) = stack.wait_for_alloc("notif_7");
+    stack.wait_for_paint("notif_7");
+    let frame = stack.capture_settled();
+    let (width, _) = stack.output;
+    let clear =
+        |x: u32, y: u32| support::pixel(&frame, x, y).is_some_and(|p| support::same(p, BACKDROP));
+    let above = (0..stack.output.1)
+        .take_while(|&down| clear((x + w / 2) as u32, down))
+        .count();
+    let beside = (0..width)
+        .take_while(|&across| clear(width - 1 - across, (y + h / 2) as u32))
+        .count();
+    assert_eq!(
+        (above, beside),
+        (EDGE_MARGIN as usize, EDGE_MARGIN as usize)
+    );
+}
+
+/// A press on a card's button is over when another notification takes the
+/// card: the release does what neither of them asked for, nothing.
+///
+/// Mutation check: drop any one of the `.key(row(…))` in `notif_view`.
+#[test]
+fn a_press_does_not_carry_over_to_a_replacement() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let mut old = with_reply("Mail", 9);
+    let mut new = old.clone();
+    new.summary = "Another".into();
+    new.actions[1].key = "delete".into();
+    new.actions[1].label = "Delete the whole mailbox".into();
+    for id in ["notif_action_9_0", "notif_body_9", "notif_close_9"] {
+        // Never one that was up before: that is no news to the stack.
+        old.key.seq = new.key.seq + 1;
+        new.key.seq = old.key.seq + 1;
+        stack.show(vec![old.clone()]);
+        let (x, y, w, h) = stack.wait_for_alloc(id);
+        stack.point_at(x + w / 2, y + h / 2);
+        stack.button(true);
+        let frames = |s: &Stack| {
+            let lines = s.report();
+            lines.iter().filter(|l| l.starts_with("frame ")).count()
+        };
+        let before = frames(&stack);
+        stack.show(vec![new.clone()]);
+        stack.wait(
+            |s| (frames(s) > before).then_some(()),
+            "a frame with the replacement",
+        );
+        stack.button(false);
+        // Away from the card: the release is dealt with before this is.
+        stack.point_at(20, stack.output.1 as i32 - 20);
+        assert_eq!(stack.mock.invoked(), vec![], "{id}");
+        assert!(stack.mock.dismissed().is_empty(), "{id}");
+        stack.show(Vec::new());
+        stack.wait(
+            |s| s.alloc("notif_9").is_none().then_some(()),
+            "the card going",
+        );
+    }
+    // A whole click on the replacement is its own.
+    new.key.seq += 1;
+    stack.show(vec![new]);
+    let (x, y, w, h) = stack.wait_for_alloc("notif_action_9_0");
+    stack.click(x + w / 2, y + h / 2);
+    stack.wait(
+        |s| (s.mock.invoked() == [(9, "delete".to_string())]).then_some(()),
+        "the replacement's own action",
     );
 }
 
