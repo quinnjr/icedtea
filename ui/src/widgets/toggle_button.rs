@@ -59,6 +59,8 @@ pub struct ToggleButtonC {
     pointer: PointerState,
     universal: Universal,
     node: Node,
+    /// It was turned off by its group, and is yet to say so.
+    untold: bool,
 }
 
 impl ToggleButtonC {
@@ -70,7 +72,10 @@ impl ToggleButtonC {
 
     /// Take that in.
     fn sync(&mut self) {
-        self.active &= !self.was_cleared();
+        if self.was_cleared() {
+            self.active = false;
+            self.untold = true;
+        }
     }
 
     /// Turn the others of the group in this window off: `node` is on.
@@ -108,6 +113,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
             pointer: PointerState::default(),
             universal: Universal::new(node, Kind::ToggleButton),
             node: node.clone(),
+            untold: false,
         };
         this.apply(node);
         this
@@ -121,6 +127,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         match (name, value) {
             (PropName::Active, Prop::Bool(on)) => {
                 self.active = *on;
+                // Whoever says what it is need not be told what it was.
+                self.untold = false;
                 self.clear_group(node);
             }
             (PropName::Group, Prop::Str(name)) => self.group = Some(Rc::clone(name)),
@@ -164,6 +172,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
             return Vec::new();
         }
         self.active = next;
+        self.untold = false;
         self.clear_group(cx.node);
         self.apply(cx.node);
         cx.handlers
@@ -172,17 +181,17 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
     }
 
     fn tick(&mut self, _now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        if !self.was_cleared() {
+        self.sync();
+        if !std::mem::take(&mut self.untold) {
             return Vec::new();
         }
-        self.sync();
         cx.handlers
             .fire_bool(EventKind::Toggle, false)
             .map_or_else(Vec::new, |m| vec![m])
     }
 
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.was_cleared().then_some(now)
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        (self.untold || self.was_cleared()).then_some(Duration::ZERO)
     }
 }
 
@@ -191,23 +200,38 @@ mod tests {
     use super::*;
     use crate::widgets::headless::{Headless, build_widget};
 
-    /// One that was turned off by its group says so, soon and once.
+    /// One that was turned off by its group says so, at once and once, also when
+    /// something else about it changes before that.
     ///
-    /// Mutation check: have no deadline for it, or leave out `sync` in `tick`.
+    /// Mutation check: have no deadline for it, or `now`; leave out `sync` in
+    /// `tick`; or have `sync` keep nothing.
     #[test]
     fn one_that_its_group_turned_off_is_due() {
         let now = Duration::from_secs(1);
         let mut props = Props::default();
         props.set(PropName::Active, Prop::Bool(true));
         props.set(PropName::Group, Prop::Str("g".into()));
-        let mut built = build_widget::<()>(Kind::ToggleButton, &props);
+        let mut built = build_widget::<bool>(Kind::ToggleButton, &props);
         assert_eq!(built.controller.next_deadline(now), None);
-        // As `clear_group` of another does.
-        built.node.set_state(PseudoStates::CHECKED, false);
-        assert_eq!(built.controller.next_deadline(now), Some(now));
         let mut hx = Headless::new();
-        let mut cx = hx.event_cx(&built.node);
-        built.controller.tick(now, &mut cx);
-        assert_eq!(built.controller.next_deadline(now), None);
+        for is_changed in [false, true] {
+            let mut set = |name, value| {
+                let controller = &mut built.controller;
+                controller.set_prop(&built.node, name, &value, &mut hx.cx());
+            };
+            set(PropName::Active, Prop::Bool(true));
+            // As `clear_group` of another does.
+            built.node.set_state(PseudoStates::CHECKED, false);
+            if is_changed {
+                set(PropName::Group, Prop::Str("h".into()));
+            }
+            assert_eq!(built.controller.next_deadline(now), Some(Duration::ZERO));
+            let mut cx = hx.event_cx_with_handlers(&built.node, |handlers| {
+                handlers.set(EventKind::Toggle, Handler::Bool(Rc::new(|on| on)));
+            });
+            let told = built.controller.tick(now, &mut cx);
+            assert_eq!(told, [false], "{is_changed}");
+            assert_eq!(built.controller.next_deadline(now), None);
+        }
     }
 }
