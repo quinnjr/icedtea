@@ -93,6 +93,11 @@ passed over: one without a name or program (unless it hides the app), and one
 that cannot be read. If all are like that, the first that can be read gives the
 windows their icon.
 
+An entry may be in a directory below, up to four deep, and its id has a `-` for each
+`/` (`kde/foo.desktop` is `kde-foo`). Within one of the directories the file nearest
+to it counts. A link to a directory is not followed, so there are no loops, and
+nothing is trusted by way of one.
+
 The directories are XDG's, for all of these the same
 (`icedtea_desktop_entry::app_dirs`): `applications` in `$XDG_DATA_HOME`, then in
 each of `$XDG_DATA_DIRS`, with the spec's defaults, so `/usr/local/share` and

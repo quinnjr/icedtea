@@ -37,6 +37,12 @@ pub const MAX_ENTRY_BYTES: u64 = 1 << 20;
 /// The most `.desktop` files looked at across all dirs.
 pub const MAX_ENTRIES: usize = 8192;
 
+/// How far below an application dir its entries can be.
+const MAX_DEPTH: usize = 4;
+
+/// The most dirs below one application dir that are looked into.
+const MAX_SUBDIRS: usize = 1024;
+
 /// What stands for an app.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AppIcon {
@@ -114,7 +120,9 @@ fn data_dirs_from(
 /// those a system adds, such as Flatpak's `exports/share`.
 ///
 /// No dir is trusted for more than what is in it: a link in any of them is
-/// followed only to a file that none but its maker and root can write.
+/// followed only to a file that none but its maker and root can write. One to
+/// another dir is not followed at all: what is in there would each need that
+/// check, down to the last dir.
 #[must_use]
 pub fn app_dirs() -> Vec<PathBuf> {
     let dirs = data_dirs().into_iter();
@@ -149,25 +157,79 @@ pub fn fingerprint(dirs: &[PathBuf]) -> u64 {
     hasher.finish()
 }
 
-/// Every `*.desktop` path under `dirs`, in dir order and by name within one.
+/// Every `*.desktop` path under `dirs`, in dir order, and in each those of the
+/// dir itself by name and then those of each dir in it.
 /// Unreadable dirs are skipped, never fatal.
 #[must_use]
 pub fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let files = desktop_files(dirs, MAX_DEPTH).into_iter();
+    files.map(|(_, path)| path).collect()
+}
+
+/// [`desktop_paths`], down to `depth` dirs below each of `dirs`, with the id of
+/// each app: its path from there, with `-` for each `/`, as the specification has
+/// it (`applications/kde/foo.desktop` is `kde-foo`). `None` if that is not text.
+fn desktop_files(dirs: &[PathBuf], depth: usize) -> Vec<(Option<String>, PathBuf)> {
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "desktop"))
-            .collect();
-        paths.sort();
-        out.append(&mut paths);
+        let mut left = MAX_SUBDIRS;
+        add_files(dir, Some(""), depth, &mut left, &mut out);
     }
     out.truncate(MAX_ENTRIES);
     out
+}
+
+/// Add the files in `dir`, whose ids begin with `prefix`, to `out`, and then those
+/// in up to `left` dirs below it.
+fn add_files(
+    dir: &Path,
+    prefix: Option<&str>,
+    depth: usize,
+    left: &mut usize,
+    out: &mut Vec<(Option<String>, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut files, mut below) = (Vec::new(), Vec::new());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            below.push(path);
+        } else if path.extension().is_some_and(|ext| ext == "desktop") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    below.sort();
+    let id = |name: Option<&std::ffi::OsStr>| Some(format!("{}{}", prefix?, name?.to_str()?));
+    out.extend(files.into_iter().map(|path| (id(path.file_stem()), path)));
+    for dir in below {
+        if depth == 0 || *left == 0 || out.len() >= MAX_ENTRIES {
+            return;
+        }
+        *left -= 1;
+        let prefix = id(dir.file_name()).map(|id| id + "-");
+        add_files(&dir, prefix.as_deref(), depth - 1, left, out);
+    }
+}
+
+/// Where an app with this `id` can be in `dir`, in the order that [`desktop_files`]
+/// comes by them.
+fn places(dir: &Path, id: &str, depth: usize) -> Vec<PathBuf> {
+    let mut places = vec![dir.join(format!("{id}.desktop"))];
+    if depth == 0 {
+        return places;
+    }
+    for (at, _) in id.match_indices('-') {
+        let (name, rest) = (&id[..at], &id[at + 1..]);
+        let below = dir.join(name);
+        let is_dir = || std::fs::symlink_metadata(&below).is_ok_and(|meta| meta.is_dir());
+        if !["", ".", ".."].contains(&name) && is_dir() {
+            places.extend(self::places(&below, rest, depth - 1));
+        }
+    }
+    places
 }
 
 /// Every app under `dirs`, once each, in the order they are found, by the copy
@@ -182,36 +244,40 @@ pub fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// may have windows.
 #[must_use]
 pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
-    scan_by(dirs, locale_from_env().as_ref(), |entry| entry.nodisplay)
+    scan_by(dirs, MAX_DEPTH, locale_from_env().as_ref(), |entry| {
+        entry.nodisplay
+    })
 }
 
 /// [`scan`], with the names in `locale`, and of the autostart entries under
 /// `dirs`: these are turned off by `X-GNOME-Autostart-enabled=false`, while
-/// `NoDisplay` says nothing about them.
+/// `NoDisplay` says nothing about them. Those are in the dirs themselves, and
+/// what is below is none.
 #[must_use]
 pub fn scan_autostart(dirs: &[PathBuf], locale: Option<&Locale>) -> Vec<DesktopEntry> {
-    scan_by(dirs, locale, |entry| entry.autostart == Some(false))
+    scan_by(dirs, 0, locale, |entry| entry.autostart == Some(false))
 }
 
 /// [`scan`], with the names in `locale`.
 #[must_use]
 pub fn scan_in(dirs: &[PathBuf], locale: Option<&Locale>) -> Vec<DesktopEntry> {
-    scan_by(dirs, locale, |entry| entry.nodisplay)
+    scan_by(dirs, MAX_DEPTH, locale, |entry| entry.nodisplay)
 }
 
 fn scan_by(
     dirs: &[PathBuf],
+    depth: usize,
     locale: Option<&Locale>,
     off: impl Fn(&DesktopEntry) -> bool,
 ) -> Vec<DesktopEntry> {
     let mut apps: Vec<(String, Vec<PathBuf>)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for path in desktop_paths(dirs) {
-        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    for (id, path) in desktop_files(dirs, depth) {
+        let Some(id) = id else {
             continue;
         };
-        let at = *at.entry(id.to_owned()).or_insert_with(|| {
-            apps.push((id.to_owned(), Vec::new()));
+        let at = *at.entry(id.clone()).or_insert_with(|| {
+            apps.push((id, Vec::new()));
             apps.len() - 1
         });
         apps[at].1.push(path);
@@ -227,8 +293,7 @@ pub fn find(id: &str, dirs: &[PathBuf]) -> Option<(PathBuf, DesktopEntry)> {
     if id.contains('/') {
         return None;
     }
-    let file = format!("{id}.desktop");
-    let paths = dirs.iter().map(|dir| dir.join(&file));
+    let paths = dirs.iter().flat_map(|dir| places(dir, id, MAX_DEPTH));
     counting(id, paths, locale_from_env().as_ref(), &|entry| {
         entry.nodisplay
     })
@@ -925,6 +990,69 @@ mod tests {
         assert!(!is_private_group(passwd, &twice, 1000, 1000));
         assert!(!is_private_group(passwd, "", 1000, 1000));
         assert!(!is_private_group("", groups, 1000, 1000));
+    }
+
+    /// The specification's ids: `kde/foo.desktop` is `kde-foo`, whoever asks.
+    ///
+    /// Mutation check: have the files of a dir after those below it, or `places`
+    /// in another order; follow a link to a dir; leave out the depth or `..`.
+    #[test]
+    fn an_app_can_be_in_a_dir_below() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = ["own", "shared"].map(|dir| root.path().join(dir));
+        let add = |path: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a dir")).expect("made");
+            let text = format!("[Desktop Entry]\nName={}\nExec=x\n", path.display());
+            std::fs::write(path, text).expect("written");
+        };
+        for path in [
+            "own/z.desktop",
+            "own/kde/foo.desktop",
+            "own/a/b-c.desktop",
+            "own/a-b/c.desktop",
+            "own/a/b/c.desktop",
+            "own/1/2/3/4/deep.desktop",
+            "own/1/2/3/4/5/deeper.desktop",
+            "shared/kde-foo.desktop",
+            "shared/kde/foo.desktop",
+            "shared/kde/bar.desktop",
+            "elsewhere/app.desktop",
+            "out.desktop",
+        ] {
+            add(path);
+        }
+        let link = |to: &str, from: &str| {
+            std::os::unix::fs::symlink(root.path().join(to), root.path().join(from)).expect("link");
+        };
+        link("elsewhere", "own/linked");
+        link("own", "own/kde/again");
+
+        let found = scan(&dirs);
+        let name = |path: &str| root.path().join(path).display().to_string();
+        let ids: Vec<_> = found.iter().map(|app| (&*app.id, &*app.name)).collect();
+        let expected = [
+            ("z", name("own/z.desktop")),
+            ("1-2-3-4-deep", name("own/1/2/3/4/deep.desktop")),
+            ("a-b-c", name("own/a/b-c.desktop")),
+            ("kde-foo", name("own/kde/foo.desktop")),
+            ("kde-bar", name("shared/kde/bar.desktop")),
+        ];
+        assert_eq!(ids, expected.each_ref().map(|(id, name)| (*id, &**name)));
+        for app in &found {
+            let (_, same) = find(&app.id, &dirs).expect("found by its id");
+            assert_eq!(same.name, app.name);
+        }
+        let shared = find("kde-foo", &dirs[1..]).expect("found").1;
+        assert_eq!(shared.name, name("shared/kde-foo.desktop"), "the nearest");
+        for id in ["linked-app", "..-out", "1-2-3-4-5-deeper", "kde-again-z"] {
+            assert!(find(id, &dirs).is_none(), "{id}");
+        }
+        let started = scan_autostart(&dirs, None);
+        assert_eq!(started.len(), 2, "z and the one of shared");
+        let before = fingerprint(&dirs);
+        add("shared/kde/new.desktop");
+        assert_ne!(fingerprint(&dirs), before);
     }
 
     // Mutation check: drop the check for a slash in `find`.
