@@ -2882,9 +2882,9 @@ impl State {
         }
     }
 
-    /// The bars to hide: those on an output whose topmost window is fullscreen, as
-    /// far as `behavior.hide_bar_on_fullscreen` says so. A dialog of an X11 window
-    /// counts as that window. Which Wayland window one belongs to is not known here.
+    /// The bars to hide, as far as `behavior.hide_bar_on_fullscreen` says so: those on
+    /// an output where the topmost window is fullscreen, or is of the same process as
+    /// one there that is, as its dialogs are.
     ///
     /// A bar is a surface of the top layer that windows make room for. So
     /// neither a notification nor a menu is one, and whatever is on the overlay
@@ -2893,41 +2893,22 @@ impl State {
         if !self.config.behavior.hide_bar_on_fullscreen {
             return HashSet::new();
         }
-        let mut covered: HashMap<u32, bool> = HashMap::new();
-        for window in self.window_manager.visible_windows() {
+        // The process on top of each output, and whether a fullscreen window was seen of it.
+        let mut covered: HashMap<u32, (&crate::window::Window, bool)> = HashMap::new();
+        for window in self.window_manager.painted_windows() {
             if let Some(output) = self.output_for_window(window.geometry) {
-                covered
-                    .entry(output)
-                    .or_insert_with(|| self.is_of_fullscreen(window));
+                let (top, is_covered) = covered.entry(output).or_insert((window, false));
+                // One that does not say its process has 0.
+                let is_of_top = window.id == top.id || (window.pid == top.pid && top.pid != 0);
+                *is_covered |= window.fullscreen && is_of_top;
             }
         }
         self.layers
             .iter()
             .filter(|(_, e)| e.mapped && e.layer == wlr::Layer::Top && e.exclusive > 0)
-            .filter(|(_, e)| covered.get(&e.output) == Some(&true))
+            .filter(|(_, e)| covered.get(&e.output).is_some_and(|(_, is)| *is))
             .map(|(&id, _)| id)
             .collect()
-    }
-
-    /// Whether `window` is fullscreen, or a dialog, or one of a dialog, of an X11
-    /// window that is and can be seen.
-    fn is_of_fullscreen(&self, window: &crate::window::Window) -> bool {
-        // As deep as anyone nests them: clients may name each other as parents.
-        const DEEPEST: usize = 8;
-        let parent = |window: &&crate::window::Window| {
-            let (surface, _) = self
-                .xwayland_windows
-                .iter()
-                .find(|(_, id)| **id == window.id)?;
-            let parent = self.wayland.runtime()?.xwayland_surface_parent(*surface)?;
-            let parent = self
-                .window_manager
-                .get(*self.xwayland_windows.get(&parent)?)?;
-            self.window_manager.is_visible(parent).then_some(parent)
-        };
-        std::iter::successors(Some(window), parent)
-            .take(DEEPEST)
-            .any(|window| window.fullscreen)
     }
 
     /// Hide and show the bars after whatever has changed.
@@ -3361,7 +3342,8 @@ impl State {
             // would make the knob lie for drag-move, which is by far the most
             // common source of geometry changes.
             if focused && self.config.behavior.raise_on_focus {
-                self.wayland.raise(id);
+                self.raise(id);
+                self.sync_hidden_bars();
             }
         }
         self.wayland
@@ -3962,9 +3944,17 @@ impl State {
         // mode is the per-window-subtree follow-up).
         if self.config.behavior.raise_on_focus {
             for id in self.stacking_order_bottom_to_top() {
-                self.wayland.raise(id);
+                self.raise(id);
             }
+            self.sync_hidden_bars();
         }
+    }
+
+    /// Raise `id` above all other windows. Nothing else does, so that the model knows
+    /// the order they are painted in.
+    fn raise(&mut self, id: WindowId) {
+        self.wayland.raise(id);
+        self.window_manager.raise(id);
     }
 
     /// The visible windows in bottom-to-top stacking order — reverse focus-MRU,
@@ -4107,6 +4097,7 @@ impl State {
             .add_window(&app_id, &title, pid, geometry);
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
+        self.raise(window_id);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
@@ -7005,6 +6996,8 @@ impl State {
         let previous = self.focused_id();
         let id = self.window_manager.add_window(app_id, title, pid, geometry);
         self.wayland.bind(id, toplevel);
+        // It has its place since it was created, below those that were since.
+        self.raise(id);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -16547,7 +16540,7 @@ mod tests {
     /// The bar is gone while a fullscreen window is on its output and to be seen,
     /// if that is wanted; nothing but the bar.
     // Mutation check: ignore the setting, the output, the layer or the room it takes,
-    // or the workspace, or hide it for a fullscreen window that is not the topmost.
+    // or the workspace.
     #[test]
     fn a_fullscreen_window_hides_the_bar_of_its_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -16602,25 +16595,6 @@ mod tests {
         state.apply_action("workspace:1").unwrap();
         assert_eq!(state.hidden_bars, hidden);
 
-        let second = state.window_manager.add_window("b", "b", 1, window);
-        state.emit_pending();
-        assert_eq!(state.hidden_bars, shown, "a window over it");
-        state.window_manager.focus(first);
-        state.emit_pending();
-        assert_eq!(state.hidden_bars, hidden, "raised over that");
-        state.window_manager.focus(second);
-        state.emit_pending();
-        assert_eq!(state.hidden_bars, shown, "below again");
-        let aside = Rectangle { x: 900, ..window };
-        state.window_manager.set_geometry(second, aside);
-        state.emit_pending();
-        assert_eq!(state.hidden_bars, hidden, "that is on another output");
-        state.window_manager.set_geometry(second, window);
-        state.window_manager.set_minimized(second, true);
-        state.emit_pending();
-        assert_eq!(state.hidden_bars, hidden, "that is minimized");
-        state.window_manager.focus(first);
-
         let mut config = state.config.clone();
         config.behavior.hide_bar_on_fullscreen = false;
         state.apply_reloaded_config(config.clone());
@@ -16634,6 +16608,84 @@ mod tests {
         state.forget_window(first);
         state.emit_pending();
         assert_eq!(state.hidden_bars, shown, "the window is gone");
+    }
+
+    /// The topmost window of an output decides on its bar, as it is painted and not as
+    /// it has the focus, and one of the same process on that output stands for it.
+    // Mutation check: go by the focus, or by any fullscreen window, or leave out the
+    // process, the output or that a process is unknown.
+    #[test]
+    fn the_topmost_window_decides_on_the_bar() {
+        const LEFT: i32 = 100;
+        const RIGHT: i32 = 900;
+        // The process of the window over a fullscreen one of process 1 on the left, where
+        // it is, and whether it hides the bars of the left and the right.
+        let cases = [
+            ("another program's", 2, LEFT, [false, false]),
+            ("its own", 1, LEFT, [true, false]),
+            ("its own on the other output", 1, RIGHT, [true, false]),
+            ("another's on the other output", 2, RIGHT, [true, false]),
+            ("one that does not say", 0, LEFT, [false, false]),
+        ];
+        for raises in [true, false] {
+            for (what, pid, x, expected) in cases {
+                let what = format!("{what}, raises: {raises}");
+                let (tx, _rx) = crossbeam_channel::unbounded();
+                let mut config = icedtea_registry_schema::default_config();
+                config.behavior.raise_on_focus = raises;
+                let mut state = State::new(config, tx);
+                for output in [0, 1] {
+                    let area = Rectangle {
+                        x: output * 800,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    };
+                    state.create_output(output.unsigned_abs(), area);
+                }
+                // There is one id for tests, so the right bar is only asked about.
+                let bar = wlr::LayerSurfaceId::dangling_for_test();
+                state.layers.insert(bar, top_panel_entry(30, true));
+                state.arrange_layers();
+                let hides = |state: &mut State| {
+                    let left = state.hidden_bars.contains(&bar);
+                    state.layers.get_mut(&bar).unwrap().output = 1;
+                    let right = state.bars_to_hide().contains(&bar);
+                    state.layers.get_mut(&bar).unwrap().output = 0;
+                    [left, right]
+                };
+                let at = |x| Rectangle {
+                    x,
+                    y: 100,
+                    width: 300,
+                    height: 200,
+                };
+                let full = if pid == 0 { 0 } else { 1 };
+                let below = state.window_manager.add_window("a", "a", full, at(LEFT));
+                let key = crate::wayland::ToplevelKey::for_test;
+                state.wayland.bind(below, key(1));
+                state.apply_action("fullscreen").unwrap();
+                let above = state.window_manager.add_window("b", "b", pid, at(x));
+                state.wayland.bind(above, key(2));
+                state.sync_window_to_scene(above);
+                state.emit_pending();
+                assert_eq!(hides(&mut state), expected, "{what}");
+
+                // The one below gets the focus, and comes up only if that raises it.
+                let _ = state.window_manager.focus(below);
+                state.emit_pending();
+                state.sync_window_to_scene(below);
+                let is_up = if raises { [true, false] } else { expected };
+                assert_eq!(hides(&mut state), is_up, "{what}, focused below");
+                let _ = state.window_manager.focus(above);
+                state.sync_window_to_scene(above);
+                assert_eq!(hides(&mut state), expected, "{what}, focused again");
+
+                state.window_manager.set_minimized(above, true);
+                state.emit_pending();
+                assert_eq!(hides(&mut state), [true, false], "{what}, minimized");
+            }
+        }
     }
 
     /// N11: `arrange_layers`' maximized re-sync loop must skip a maximized

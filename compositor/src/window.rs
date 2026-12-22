@@ -61,6 +61,9 @@ pub struct WindowManager {
     /// Invariant: every WindowId in self.windows is in focus_mru (guaranteed because
     /// add_window always calls focus, and remove_window prunes from focus_mru).
     focus_mru: Vec<WindowId>,
+    /// All windows as they are painted, the topmost last. That is not the order of
+    /// focus where a focused window is not raised (`behavior.raise_on_focus`).
+    stack: Vec<WindowId>,
 }
 
 impl WindowManager {
@@ -93,6 +96,7 @@ impl WindowManager {
             seq: 0,
             pending_events: Vec::new(),
             focus_mru: Vec::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -138,6 +142,7 @@ impl WindowManager {
             attention: false,
         };
         self.windows.insert(id, window.clone());
+        self.stack.push(id);
         self.emit(Event::WindowOpened(self.to_info(&self.windows[&id])));
         self.focus(id);
         id
@@ -152,8 +157,27 @@ impl WindowManager {
         }
         // Prune from focus MRU to prevent unbounded growth.
         self.focus_mru.retain(|&wid| wid != id);
+        self.stack.retain(|&wid| wid != id);
         self.emit(Event::WindowClosed(id));
         Some(window)
+    }
+
+    /// Note that `id` is painted above all others now. See `State::raise`.
+    pub fn raise(&mut self, id: WindowId) {
+        if self.windows.contains_key(&id) {
+            self.stack.retain(|&other| other != id);
+            self.stack.push(id);
+        }
+    }
+
+    /// The windows that are visible, as they are painted, the topmost first.
+    pub fn painted_windows(&self) -> impl Iterator<Item = &Window> {
+        let windows = self
+            .stack
+            .iter()
+            .rev()
+            .filter_map(|id| self.windows.get(id));
+        windows.filter(|w| self.is_visible(w))
     }
 
     pub fn get(&self, id: WindowId) -> Option<&Window> {
