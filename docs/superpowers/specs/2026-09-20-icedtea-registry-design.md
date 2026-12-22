@@ -397,8 +397,8 @@ oversight. The daemon enforces well-formedness, never permission.
 
 What it does enforce:
 
-- `registry.redb` is created user-owned, mode `0600`; the daemon is the only
-  opener.
+- `registry.redb` is created user-owned, mode `0600`, and one that others may read is
+  given that mode when it is opened; the daemon is the only opener.
 - Path grammar, tag-vs-spec, `Choices`/`Range`, and the resource caps above. A
   runaway or malicious writer gets an error, not a full disk or an OOM'd daemon.
 - Hostile input on the way in: ingested `Exec` lines are parsed, never

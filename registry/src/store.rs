@@ -68,7 +68,9 @@ impl Store {
         let owned = db_path.to_path_buf();
         // The first use of the tables can find what opening the file did not.
         let opened = catch_unwind_silently(AssertUnwindSafe(move || {
-            let db = Database::create(&owned).map_err(storage_err)?;
+            let db = Database::builder()
+                .create_file(own_file(&owned).map_err(storage_err)?)
+                .map_err(storage_err)?;
             let store = Store { db, schema };
             store.ensure_tables()?;
             Ok(store)
@@ -439,6 +441,25 @@ impl Store {
     }
 }
 
+/// The file at `path`, made if there is none, for its owner alone. One that others may
+/// read or write, as those from before this were made by the umask, is taken from them.
+fn own_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0
+        && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    {
+        tracing::warn!(path = %path.display(), %err, "others may read the settings");
+    }
+    Ok(file)
+}
+
 type Row<'t> = (
     redb::AccessGuard<'t, &'static str>,
     redb::AccessGuard<'t, &'static [u8]>,
@@ -697,6 +718,25 @@ mod tests {
         assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
         assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
         store.get("/apps/x/newer").expect_err("still there");
+    }
+
+    /// The settings name programs that are run, and what the user does all day.
+    // Mutation check: leave the mode to the umask, or an old file as it is.
+    #[test]
+    fn the_store_is_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("registry.redb");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let kept = (String::from("/x/a"), Value::Int(1));
+        let store = Store::open(&path, schema()).unwrap();
+        store.set(&kept.0, &kept.1).unwrap();
+        assert_eq!(mode(), 0o600);
+        drop(store);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = Store::open(&path, schema()).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(store.get(&kept.0).unwrap(), Some(kept.1));
     }
 
     /// Mutation check: look at `since` after writing, or not at all, or remove what is
