@@ -75,19 +75,39 @@ For an app id:
    lower case (`foot`, `Gimp` for `gimp`).
 3. Otherwise `application-x-executable` (the theme's generic app icon).
 
-`icedtea_icons::entry` is the one parser of `.desktop` files for icons, the
-Start menu and the taskbar's pins, and it has the one rule for an app that has
-entries in several directories: the first counts, whatever it says. With
-`NoDisplay=true`, or an `OnlyShowIn` or `NotShowIn` that leaves this desktop
-out, the app is not in the menu and is not launched, though its windows still
-have that entry's icon; `Hidden=true` means there is no entry; with a `TryExec`
-that is not installed the app is not launched. In none of these is a later copy
-used instead. Only a copy that says nothing is passed over: one that cannot be
-read, one without a name or program (unless it hides the app), and a symlink,
-which is never launched from. If all are like that, the first that can be read
-gives the windows their icon. The Start menu's directories come first, the
-user's before the system's, then the rest of XDG's. The compositor's launch
-path keeps its own small parser, held to the same rules by `launcher_parity`.
+`icedtea-desktop-entry` is the one reader of `.desktop` files, for the icons
+(as `icedtea_icons::entry`), the Start menu, the taskbar's pins, the
+compositor's launch path and the registry's scan. It is a crate of its own
+because the registry has no use for the image decoders of `icedtea-icons`. The
+crate's own docs say what each of them does with an entry; `launcher_parity`
+runs one table of entries through the menu, the compositor and the registry.
+
+It has the one rule for an app that has entries in several directories: the
+first counts, whatever it says. With `NoDisplay=true`, or an `OnlyShowIn` or
+`NotShowIn` that leaves this desktop out, the app is not in the menu, not
+launched and not registered, though its windows still have that entry's icon.
+`Hidden=true`, or a `Type` other than `Application`, means there is no app.
+With a `TryExec` that is not installed the app is listed but not launched. In
+none of these is a later copy used instead. Only a copy that says nothing is
+passed over: one without a name or program (unless it hides the app), and one
+that cannot be read. If all are like that, the first that can be read gives the
+windows their icon. The Start menu's directories come first, the user's before
+the system's, then the rest of XDG's.
+
+Not read are:
+
+- a file over 1 MiB. It is skipped rather than cut short, as what is cut off
+  might be what hides the app;
+- anything but a regular file, or a link to one;
+- a link to a file that somebody else could have written. A link is followed
+  when its target belongs to whoever made the link or to root, and nobody
+  outside them and their own groups may write it. That keeps the links of
+  dotfile managers and Flatpak working, while no link hands the session to
+  another user.
+
+The name is the `Name[xx]` of the user's locale, else the plain `Name`, and
+only without one the first translation there is. The registry stores
+untranslated names, as it outlives a change of locale.
 
 For an `Icon=` value:
 

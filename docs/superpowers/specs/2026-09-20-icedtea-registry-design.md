@@ -295,13 +295,10 @@ default. It is idempotent: running it twice changes nothing. Exec lines are
 parsed, never shell-evaluated, and desktop-entry escaping is validated on the way
 in — this is the one genuinely hostile input in the design.
 
-Where several directories have an entry of one id, the first that says anything
-counts, as it does for the Start menu and the compositor's launcher: a complete
-one, or one that only hides the app (`Hidden`, `NoDisplay`). A hidden app has no
-record, and its `source=vendor` places in `handlers` go with it. A symlinked copy
-counts only for want of another. An autostart entry is likewise off if the first
-copy says `Hidden` or `X-GNOME-Autostart-enabled=false`; there `NoDisplay` means
-nothing and a symlink is as good as a file.
+The entries are read by `icedtea-desktop-entry`, as for the Start menu and the
+compositor, so the three agree on what an app is and on which of its entries
+counts (the shell icons spec has the rules). Registered is what they show and
+launch, with its untranslated name, if its `Exec` parses.
 
 ### List mutation
 

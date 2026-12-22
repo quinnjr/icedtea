@@ -45,8 +45,7 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_error_message, rank_results, resolve_taskbar_pins,
-    run_power_command as core_run_power_command,
+    power_argv, power_error_message, rank_results, run_power_command as core_run_power_command,
 };
 use crate::panel::clamp_label;
 
@@ -1711,11 +1710,7 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
                 bar_label: if bar_pinned {
                     Some("Unpin from taskbar")
                 } else {
-                    // The index has the first visible copy of the file; the
-                    // compositor goes on to another directory's when it would
-                    // refuse that one, and so does the pin.
-                    let launchable = m.index.find(id).is_none_or(DesktopEntry::launchable)
-                        || !resolve_taskbar_pins(std::slice::from_ref(id), &m.dirs).is_empty();
+                    let launchable = m.index.find(id).is_none_or(DesktopEntry::launchable);
                     launchable.then_some("Pin to taskbar")
                 },
                 logout_armed,
@@ -3326,7 +3321,9 @@ mod tests {
             wm_class: None,
             terminal: false,
             try_exec: None,
-            symlink: false,
+            application: true,
+            mime_types: Vec::new(),
+            autostart: None,
             image: None,
         }
     }
@@ -4877,20 +4874,12 @@ mod tests {
         );
         // An app the bar could not launch can only be taken off it.
         m.index = DesktopIndex::from_entries(vec![DesktopEntry {
-            symlink: true,
+            try_exec: Some("icedtea-no-such-binary".into()),
             ..entry("firefox", "Firefox")
         }]);
-        m.dirs = vec![std::env::temp_dir().join(format!("icedtea-menu-{}", std::process::id()))];
         assert!(by_id(&context_menu_view(&m), "menu_pin_taskbar").is_none());
-        // Unless another directory has a copy it could.
-        std::fs::create_dir_all(&m.dirs[0]).unwrap();
-        std::fs::write(
-            m.dirs[0].join("firefox.desktop"),
-            "[Desktop Entry]\nName=Firefox\nExec=firefox\n",
-        )
-        .unwrap();
+        m.index = DesktopIndex::from_entries(vec![entry("firefox", "Firefox")]);
         let v = context_menu_view(&m);
-        std::fs::remove_dir_all(&m.dirs[0]).unwrap();
         assert_eq!(
             label(&v, "menu_pin_taskbar").as_deref(),
             Some("Pin to taskbar")

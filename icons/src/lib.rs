@@ -24,13 +24,14 @@
 
 mod color;
 pub mod desktop;
-pub mod entry;
 pub mod lookup;
 pub mod render;
 pub mod symbolic;
 pub mod theme;
 
 use std::rc::Rc;
+
+pub use icedtea_desktop_entry as entry;
 
 pub use color::Rgba;
 pub use theme::{

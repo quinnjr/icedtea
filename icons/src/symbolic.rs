@@ -176,7 +176,7 @@ pub fn recolour(dom: &SvgDom, palette: &Palette) -> SvgDom {
 /// `true` for a `-symbolic.svg` name or a file under a `symbolic/` subdir.
 #[must_use]
 pub fn is_symbolic(file: &IconFile) -> bool {
-    file.symbolic || super::lookup::path_is_symbolic(&file.path)
+    file.symbolic || crate::entry::path_is_symbolic(&file.path)
 }
 
 #[cfg(test)]

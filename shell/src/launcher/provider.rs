@@ -686,7 +686,9 @@ mod tests {
                 wm_class: None,
                 terminal: false,
                 try_exec: None,
-                symlink: false,
+                application: true,
+                mime_types: Vec::new(),
+                autostart: None,
                 image: None,
             },
             DesktopEntry {
@@ -703,7 +705,9 @@ mod tests {
                 wm_class: None,
                 terminal: false,
                 try_exec: None,
-                symlink: false,
+                application: true,
+                mime_types: Vec::new(),
+                autostart: None,
                 image: None,
             },
         ]);

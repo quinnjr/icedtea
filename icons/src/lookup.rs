@@ -7,7 +7,8 @@
 //! would silently mix its own art with its parent's at every size it happens
 //! not to ship.
 
-use std::path::{Path, PathBuf};
+use crate::entry::path_is_symbolic;
+use std::path::PathBuf;
 
 use super::theme::{IconFile, IconTheme, SubDir, ThemeIndex};
 use super::{IconFormat, MAX_ICON_PX, SEARCH_EXTENSIONS};
@@ -32,19 +33,6 @@ pub(crate) fn is_safe_icon_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
-}
-
-/// `true` for a `-symbolic` file stem, or any path with a `symbolic`
-/// directory component.
-pub(crate) fn path_is_symbolic(path: &Path) -> bool {
-    let stem_symbolic = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.ends_with("-symbolic"));
-    let dir_symbolic = path
-        .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case("symbolic"));
-    stem_symbolic || dir_symbolic
 }
 
 /// The first existing `<root>/<theme>/<subdir>/<name>.<ext>`, in the spec's

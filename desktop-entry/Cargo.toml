@@ -1,0 +1,15 @@
+[package]
+name = "icedtea-desktop-entry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# The one reader of `.desktop` files. Apart from `icedtea-icons`, which has it
+# as `icedtea_icons::entry`, because the registry reads them too and has no use
+# for the image decoders that crate is there for.
+
+[dependencies]
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

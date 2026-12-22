@@ -595,7 +595,9 @@ mod tests {
             wm_class: None,
             terminal: false,
             try_exec: None,
-            symlink: false,
+            application: true,
+            mime_types: Vec::new(),
+            autostart: None,
             image: None,
         }
     }
@@ -648,9 +650,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_locale_name_wins_over_plain_name() {
-        let e = parse_entry("[Desktop Entry]\nName=Files\nName[de]=Dateien\nExec=files\n").unwrap();
-        assert_eq!(e.name, "Dateien");
+    fn parse_takes_a_name_from_either_key() {
+        let e = parse_entry("[Desktop Entry]\nName[de]=Dateien\nExec=files\n").unwrap();
+        assert_eq!(e.name, "Dateien", "for want of a plain one");
         let e = parse_entry("[Desktop Entry]\nName=Files\nExec=files\n").unwrap();
         assert_eq!(e.name, "Files");
     }
@@ -712,9 +714,9 @@ mod tests {
 
     #[test]
     fn locale_selection_follows_the_documented_precedence_table() {
-        // Rule (entry.rs): exact `$LANG` (full value, then without the
+        // Rule (desktop-entry): exact `$LANG` (full value, then without the
         // codeset/modifier, then the bare language) → each `$LANGUAGE`
-        // entry in order → first `Name[xx]` in file order → plain `Name`.
+        // entry in order → plain `Name` → first `Name[xx]` in file order.
         let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
         let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
         let locale = |lang: Option<&str>, language: &[&str]| Locale {
@@ -741,15 +743,16 @@ mod tests {
                 "Dateien",
             ),
             (
-                "no exact match anywhere falls back to the first variant",
+                "no exact match anywhere falls back to plain Name",
                 Some(locale(Some("es"), &[])),
                 text,
-                "Fichiers",
+                "Files",
             ),
+            ("no locale falls back to plain Name", None, text, "Files"),
             (
-                "no locale falls back to the first variant",
-                None,
-                text,
+                "an empty plain Name is none: the first variant that says one",
+                Some(locale(Some("es"), &[])),
+                "[Desktop Entry]\nName[it]=\nName=\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n",
                 "Fichiers",
             ),
             (
@@ -763,22 +766,6 @@ mod tests {
             let e = parse_entry_with_id_and_locale("files", input, loc.as_ref()).unwrap();
             assert_eq!(e.name, *expected, "{desc}");
         }
-    }
-
-    #[test]
-    fn locale_falls_back_to_first_variant_then_plain_name() {
-        let text = "[Desktop Entry]\nName=Files\nName[fr]=Fichiers\nName[de]=Dateien\nExec=files\n";
-        let es = Locale {
-            lang: Some("es".into()),
-            language: vec![],
-        };
-        let e = parse_entry_with_id_and_locale("files", text, Some(&es)).unwrap();
-        assert_eq!(e.name, "Fichiers", "no exact match: first variant wins");
-        let e = parse_entry_with_id_and_locale("files", text, None).unwrap();
-        assert_eq!(e.name, "Fichiers", "no locale: first variant wins");
-        let plain = "[Desktop Entry]\nName=Files\nExec=files\n";
-        let e = parse_entry_with_id_and_locale("files", plain, Some(&es)).unwrap();
-        assert_eq!(e.name, "Files");
     }
 
     #[test]
@@ -1274,7 +1261,11 @@ mod tests {
         write("missing", "TryExec=icedtea-no-such-binary\n");
         write("odd name", "");
         std::os::unix::fs::symlink(dir.join("plain.desktop"), dir.join("link.desktop")).unwrap();
-        let ids = ["plain", "terminal", "missing", "odd name", "link"].map(String::from);
+        write("other", "");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+        std::fs::set_permissions(dir.join("other.desktop"), mode).unwrap();
+        std::os::unix::fs::symlink(dir.join("other.desktop"), dir.join("bad.desktop")).unwrap();
+        let ids = ["plain", "terminal", "missing", "odd name", "link", "bad"].map(String::from);
         let pins = resolve_taskbar_pins(&ids, std::slice::from_ref(&dir));
         let index = DesktopIndex::from_entries(DesktopIndex::scan(std::slice::from_ref(&dir)));
         let launchable = ids
@@ -1283,7 +1274,11 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&dir).unwrap();
         let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
-        assert_eq!(pinned, ["plain", "terminal"]);
-        assert_eq!(launchable, ["plain", "terminal"], "the index agrees");
+        assert_eq!(pinned, ["plain", "terminal", "link"]);
+        assert_eq!(
+            launchable,
+            ["plain", "terminal", "link"],
+            "the index agrees"
+        );
     }
 }

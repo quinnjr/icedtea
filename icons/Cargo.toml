@@ -9,6 +9,7 @@ rust-version.workspace = true
 # title-bar icons without depending on the whole `icedtea-ui` toolkit.
 
 [dependencies]
+icedtea-desktop-entry = { path = "../desktop-entry" }
 skia-rs-safe = { version = "0.4.0", default-features = false, features = [
     "std",
     "codec",

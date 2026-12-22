@@ -1429,6 +1429,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "icedtea-desktop-entry"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "icedtea-harness"
 version = "0.1.0"
 dependencies = [
@@ -1450,6 +1458,7 @@ dependencies = [
 name = "icedtea-icons"
 version = "0.1.0"
 dependencies = [
+ "icedtea-desktop-entry",
  "skia-rs-safe",
  "tempfile",
  "tracing",
@@ -1494,6 +1503,7 @@ name = "icedtea-registry-schema"
 version = "0.1.0"
 dependencies = [
  "icedtea-contract",
+ "icedtea-desktop-entry",
  "icedtea-registry",
  "redb",
  "serde",

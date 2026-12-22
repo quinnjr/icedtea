@@ -34,31 +34,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::IconFormat;
+pub use crate::entry::AppIcon;
 use crate::entry::{self, MAX_ENTRIES};
 use crate::theme::{IconListing, IconTheme, PROBE_SIZE, Palette, mtime_of, note_change};
 
 /// The theme's generic application icon, the last resort.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
-
-/// What stands for an app.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum AppIcon {
-    /// A theme icon name, looked up through the [`IconTheme`].
-    Named(String),
-    /// An absolute path from an `Icon=` key, drawn as that file.
-    Path(PathBuf),
-}
-
-impl AppIcon {
-    /// Whether it is drawn in the text's color, not its own.
-    #[must_use]
-    pub fn is_symbolic(&self) -> bool {
-        match self {
-            AppIcon::Named(name) => name.ends_with("-symbolic"),
-            AppIcon::Path(path) => crate::lookup::path_is_symbolic(path),
-        }
-    }
-}
 
 /// Every application dir there is: the Start menu's ([`entry::launch_dirs`])
 /// first, so that an app has the same entry here as there, then the rest of
@@ -488,7 +469,7 @@ mod tests {
 
     // The user's copy counts though it names no icon, as in the Start menu;
     // one that hides the app is still the last word on it.
-    // Mutation check: skip entries without an `Icon=` in `entry::counting`, or
+    // Mutation check: pass over a hidden copy in `entry::counting`, or
     // go on to the next copy after a hidden one.
     #[test]
     fn the_entry_that_counts_is_the_one_the_start_menu_shows() {

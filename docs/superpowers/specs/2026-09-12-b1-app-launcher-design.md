@@ -53,7 +53,7 @@ never its own setting. One knob, two surfaces follow.
 ## Index + stores
 
 - **Index:** XDG `.desktop` scan (system + user dirs), honoring
-  `NoDisplay`, `OnlyShowIn`/`NotShowIn`, localized `Name`,   `Exec`
+  `NoDisplay`, `OnlyShowIn`/`NotShowIn`, `Hidden`, `Type`, localized `Name`, `Exec`
   (field codes stripped for display via the shell's `display_exec`;
   verified against the compositor lookup path — `lookup_app_exec`
   strips field codes via `strip_exec_field_codes` before spawn,

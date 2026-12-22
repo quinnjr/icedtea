@@ -1,36 +1,79 @@
-//! `.desktop` entry model, file parser, and which of an app's entries counts:
-//! the Start menu, the taskbar and the app icons ([`crate::desktop`]) all take
-//! them from here.
+//! The one reader of `.desktop` files, for every process there is: the Start
+//! menu, the taskbar and the app icons (as `icedtea_icons::entry`), the
+//! compositor, which launches from them, and the registry's scan.
+//!
+//! What a file says, and which of an app's files counts where several dirs
+//! have one, is decided here alone. What each of them does with the answer is
+//! its own affair:
+//!
+//! | who | takes an app when |
+//! |---|---|
+//! | Start menu | it is [shown](DesktopEntry::shown) |
+//! | compositor | it is shown and [launchable](DesktopEntry::launchable) |
+//! | registry | it is shown and its `Exec` parses |
+//! | app icons | it is there, shown or not: it may have windows |
 //!
 //! Every malformed input yields `None` (total parse, never panics), and every
 //! read is bounded: a hostile or huge file costs a skipped entry, not memory.
 //!
-//! Accepted keys inside the `[Desktop Entry]` group: `Name`, `Name[xx]`
-//! (an exact `$LANG`/`$LANGUAGE` match wins, else the first variant, else
-//! plain `Name`), `Exec`, `Icon`,
-//! `Categories`, `Keywords`, `NoDisplay`, `Hidden`, `OnlyShowIn`, `NotShowIn`,
-//! `StartupWMClass`, `Terminal`, `TryExec`.
-//! Everything else (including `Type`) is ignored leniently: an entry with a
-//! non-empty `Name` and `Exec` parses regardless of `Type`.
+//! Only the `[Desktop Entry]` group is read, and of a key that is there twice
+//! the first. An entry without a `Type` is taken for an application.
 
 use std::collections::HashMap;
+use std::fs::{File, Metadata};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::desktop::AppIcon;
-
 /// Desktop name this session shows up as for `OnlyShowIn`/`NotShowIn`.
-// SYNC: mirrored in compositor/src/state.rs; launcher_parity test is the sync gate.
 pub const SHOW_IN_ENV: &str = "icedtea";
 
-/// The most bytes read from one `.desktop` file. Real entries are a few KiB,
-/// even with every translation.
-const MAX_ENTRY_BYTES: u64 = 256 * 1024;
+/// The largest `.desktop` file read. Real entries are a few KiB, some tens
+/// with every translation. A larger one is skipped, not cut short: what is cut
+/// off might be what hides the app.
+pub const MAX_ENTRY_BYTES: u64 = 1 << 20;
 
 /// The most `.desktop` files looked at across all dirs.
-pub(crate) const MAX_ENTRIES: usize = 8192;
+pub const MAX_ENTRIES: usize = 8192;
 
-/// The application dirs the Start menu lists, and so the ones the compositor
-/// launches from, in precedence order: the user's, then the system's.
+/// What stands for an app.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AppIcon {
+    /// A theme icon name.
+    Named(String),
+    /// An absolute path from an `Icon=` key, drawn as that file.
+    Path(PathBuf),
+}
+
+impl AppIcon {
+    /// Whether it is drawn in the text's color, not its own.
+    #[must_use]
+    pub fn is_symbolic(&self) -> bool {
+        match self {
+            AppIcon::Named(name) => name.ends_with("-symbolic"),
+            AppIcon::Path(path) => path_is_symbolic(path),
+        }
+    }
+}
+
+/// Whether the icon file `path` is a symbolic one, by its name or by a dir it
+/// is in.
+#[must_use]
+pub fn path_is_symbolic(path: &Path) -> bool {
+    let stem_symbolic = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.ends_with("-symbolic"));
+    let dir_symbolic = path
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("symbolic"));
+    stem_symbolic || dir_symbolic
+}
+
+/// The application dirs the Start menu lists and the compositor launches from,
+/// in precedence order: the user's, then the system's.
+///
+/// Whoever can write to one can run code as this user. That is the trust XDG
+/// puts in them too: only the user and root can.
 #[must_use]
 pub fn launch_dirs() -> Vec<PathBuf> {
     let user = std::env::var_os("HOME")
@@ -62,9 +105,39 @@ pub fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Every app under `dirs`, once each, in the order they are found, by the copy
-/// that [counts](counting) where several dirs have one.
+/// that counts where several dirs have one: the first that says anything.
+///
+/// The user's copy thereby has the last word, also when all it does is hide
+/// the app. `Hidden=true` means that the app is deleted, and a `Type` other
+/// than `Application` that there is none, so those are left out. Passed over
+/// are copies that [cannot be read](read_entry) and those that have no name or
+/// no program and do not hide the app either. Where all are like that, the
+/// first that can be read stands for the app: it cannot be launched, but it
+/// may have windows.
 #[must_use]
 pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
+    scan_by(dirs, locale_from_env().as_ref(), |entry| entry.nodisplay)
+}
+
+/// [`scan`], with the names in `locale`, and of the autostart entries under
+/// `dirs`: these are turned off by `X-GNOME-Autostart-enabled=false`, while
+/// `NoDisplay` says nothing about them.
+#[must_use]
+pub fn scan_autostart(dirs: &[PathBuf], locale: Option<&Locale>) -> Vec<DesktopEntry> {
+    scan_by(dirs, locale, |entry| entry.autostart == Some(false))
+}
+
+/// [`scan`], with the names in `locale`.
+#[must_use]
+pub fn scan_in(dirs: &[PathBuf], locale: Option<&Locale>) -> Vec<DesktopEntry> {
+    scan_by(dirs, locale, |entry| entry.nodisplay)
+}
+
+fn scan_by(
+    dirs: &[PathBuf],
+    locale: Option<&Locale>,
+    off: impl Fn(&DesktopEntry) -> bool,
+) -> Vec<DesktopEntry> {
     let mut apps: Vec<(String, Vec<PathBuf>)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     for path in desktop_paths(dirs) {
@@ -78,7 +151,7 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
         apps[at].1.push(path);
     }
     apps.into_iter()
-        .filter_map(|(id, paths)| Some(counting(&id, paths)?.1))
+        .filter_map(|(id, paths)| Some(counting(&id, paths, locale, &off)?.1))
         .collect()
 }
 
@@ -89,27 +162,31 @@ pub fn find(id: &str, dirs: &[PathBuf]) -> Option<(PathBuf, DesktopEntry)> {
         return None;
     }
     let file = format!("{id}.desktop");
-    counting(id, dirs.iter().map(|dir| dir.join(&file)))
+    let paths = dirs.iter().map(|dir| dir.join(&file));
+    counting(id, paths, locale_from_env().as_ref(), &|entry| {
+        entry.nodisplay
+    })
 }
 
-/// Which of the copies of the app `id`'s entry counts, given their paths in
-/// the order of their dirs: the first that [claims](DesktopEntry::claims) the
-/// id, whether this desktop shows it or not. The user's copy is thereby the
-/// last word, also when all it does is hide the app. `Hidden=true` means the
-/// app is deleted, so then there is none.
-///
-/// Where no copy claims the id, the first that can be read stands for it: the
-/// app cannot be launched, but it may have windows.
-// SYNC: `lookup_app_exec` in compositor/src/state.rs has the same rule; the
-// launcher_parity test is the sync gate.
-fn counting(id: &str, paths: impl IntoIterator<Item = PathBuf>) -> Option<(PathBuf, DesktopEntry)> {
+/// Which of the copies of the app `id`'s entry counts ([`scan`] has the rule),
+/// given their paths in the order of their dirs. `off` finds that a copy turns
+/// the app off, which needs no name or program.
+fn counting(
+    id: &str,
+    paths: impl IntoIterator<Item = PathBuf>,
+    locale: Option<&Locale>,
+    off: &impl Fn(&DesktopEntry) -> bool,
+) -> Option<(PathBuf, DesktopEntry)> {
     let mut first = None;
     for path in paths {
-        let Some(entry) = read_entry(id, &path) else {
+        let Some(entry) = read_entry(id, &path, locale) else {
             continue;
         };
-        if entry.claims() {
-            return (!entry.hidden).then_some((path, entry));
+        if entry.hidden || !entry.application {
+            return None;
+        }
+        if entry.is_complete() || off(&entry) {
+            return Some((path, entry));
         }
         first.get_or_insert((path, entry));
     }
@@ -118,22 +195,56 @@ fn counting(id: &str, paths: impl IntoIterator<Item = PathBuf>) -> Option<(PathB
 
 /// Read and parse one `.desktop` file, which may lack what a launchable one
 /// needs ([`DesktopEntry::shown`]).
-#[must_use]
-pub fn read_entry(id: &str, path: &Path) -> Option<DesktopEntry> {
+///
+/// `None` for what is not a file of text with a `[Desktop Entry]` group, for
+/// one larger than [`MAX_ENTRY_BYTES`], and for a symlink to a file that
+/// somebody else could have written ([`link_is_safe`]).
+fn read_entry(id: &str, path: &Path, locale: Option<&Locale>) -> Option<DesktopEntry> {
     use std::io::Read;
     // Before it is opened: opening a pipe waits for its other end.
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
+    let file = File::open(path).ok()?;
+    // Of the file that is read, whatever `path` leads to by now.
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if !link_is_safe(&std::fs::symlink_metadata(path).ok()?, &meta) {
+        tracing::warn!(path = %path.display(), "skipping a link to a file others can write");
+        return None;
+    }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_ENTRY_BYTES)
+    file.take(MAX_ENTRY_BYTES + 1)
         .read_to_string(&mut text)
         .ok()?;
-    let mut entry = parse_any(id, &text, locale_from_env().as_ref())?;
-    entry.symlink = path.is_symlink();
-    Some(entry)
+    if text.len() as u64 > MAX_ENTRY_BYTES {
+        tracing::warn!(path = %path.display(), "skipping an oversized .desktop file");
+        return None;
+    }
+    parse_any(id, &text, locale)
+}
+
+/// Whether the program in `target` may be run, reached by `link`, which is the
+/// file itself where there is no link.
+///
+/// Dotfile managers and Flatpak put links into the application dirs, so not
+/// every link is refused. Whoever made this one could have written a file with
+/// any program in its place, and so could root; a link to a file only they can
+/// write gives nobody anything new. A link to anyone else's would hand them
+/// this session, so that is not followed.
+fn link_is_safe(link: &Metadata, target: &Metadata) -> bool {
+    let owners = |of: &Metadata| (of.uid(), of.gid());
+    !link.is_symlink() || only_theirs(owners(link), owners(target), target.mode())
+}
+
+/// Whether none but the user and group of `theirs`, and root, can write a file
+/// of the user and group `file` with this `mode`.
+fn only_theirs(theirs: (u32, u32), file: (u32, u32), mode: u32) -> bool {
+    let owned = [0, theirs.0].contains(&file.0);
+    let own_group = [0, theirs.1].contains(&file.1);
+    owned && mode & 0o002 == 0 && (own_group || mode & 0o020 == 0)
 }
 
 /// An application, as its `.desktop` file has it.
@@ -142,7 +253,7 @@ pub struct DesktopEntry {
     /// App id, normally the `.desktop` file stem (e.g. `"firefox"`).
     pub id: String,
     /// Display name (exact `$LANG`/`$LANGUAGE` `Name[xx]` match wins, else
-    /// the first variant, else plain `Name`).
+    /// plain `Name`, else the first variant).
     pub name: String,
     /// Raw `Exec` value, field codes included. Kept verbatim for launch;
     /// use [`DesktopEntry::display_exec`] for a human-readable form.
@@ -168,9 +279,12 @@ pub struct DesktopEntry {
     pub terminal: bool,
     /// `TryExec`: the program that must be installed for this entry to work.
     pub try_exec: Option<String>,
-    /// Whether the file is a symlink; the text cannot say, so whoever reads
-    /// the file sets it.
-    pub symlink: bool,
+    /// Whether the `Type` is `Application`, or there is none.
+    pub application: bool,
+    /// `MimeType` (`;`-separated in the file).
+    pub mime_types: Vec<String>,
+    /// `X-GNOME-Autostart-enabled`, if it is there.
+    pub autostart: Option<bool>,
     /// What `icon` stands for, once the launcher has resolved it.
     pub image: Option<AppIcon>,
 }
@@ -230,8 +344,8 @@ impl DesktopEntry {
             .to_string()
     }
 
-    /// Whether the Start menu lists this entry: it has a name and a program
-    /// ([`parse_entry`]'s condition) and is visible here.
+    /// Whether the Start menu lists this entry: it is an application with a
+    /// name and a program ([`parse_entry`]'s condition) and visible here.
     #[must_use]
     pub fn shown(&self) -> bool {
         self.is_complete() && self.visible_in(SHOW_IN_ENV)
@@ -241,21 +355,17 @@ impl DesktopEntry {
         !self.name.is_empty() && !self.exec.is_empty()
     }
 
-    /// Whether copies of this entry in later dirs are to be ignored: it says
-    /// all there is to say, or that the app is not to be seen, which needs no
-    /// name or program. Not when it is a symlink, which is never launched
-    /// from.
-    fn claims(&self) -> bool {
-        !self.symlink && (self.is_complete() || self.hidden || self.nodisplay)
+    /// Visibility of this entry in the desktop named `env`
+    /// (e.g. `"icedtea"`): false when `NoDisplay` or `Hidden`, when it is no
+    /// application, or when it is not [for](Self::is_for) `env`.
+    pub fn visible_in(&self, env: &str) -> bool {
+        !self.nodisplay && !self.hidden && self.application && self.is_for(env)
     }
 
-    /// Visibility of this entry in the desktop named `env`
-    /// (e.g. `"icedtea"`): false when `NoDisplay` or `Hidden`, when a non-empty
-    /// `OnlyShowIn` omits `env`, or when `NotShowIn` contains `env`.
-    pub fn visible_in(&self, env: &str) -> bool {
-        if self.nodisplay || self.hidden {
-            return false;
-        }
+    /// Whether `OnlyShowIn` and `NotShowIn` have this entry in the desktop
+    /// named `env`.
+    #[must_use]
+    pub fn is_for(&self, env: &str) -> bool {
         if !self.only_show_in.is_empty() && !self.only_show_in.iter().any(|e| e == env) {
             return false;
         }
@@ -265,24 +375,26 @@ impl DesktopEntry {
         true
     }
 
-    /// Whether the compositor would launch this entry. It refuses more than
-    /// [`visible_in`](Self::visible_in) hides: programs that are not
-    /// installed, symlinked files, and ids that are not plain file
-    /// names. Looks for `TryExec` on disk, so ask when it matters, not for
-    /// every row.
-    // SYNC: mirrors `parse_desktop_exec` and `lookup_app_exec` in
-    // compositor/src/state.rs; the launcher_parity test is the sync gate.
+    /// Whether the compositor launches this entry, given that it is
+    /// [shown](Self::shown): its id is a [plain](is_plain_id) one and its
+    /// `TryExec` is installed. Looks for that on disk, so ask when it matters,
+    /// not for every row.
+    #[must_use]
     pub fn launchable(&self) -> bool {
-        let plain_id = !self.id.is_empty()
-            && self.id.len() <= 255
-            && self.id != "."
-            && self.id != ".."
-            && self
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        plain_id && !self.symlink && self.try_exec.as_deref().is_none_or(try_exec_resolves)
+        is_plain_id(&self.id) && self.try_exec.as_deref().is_none_or(try_exec_resolves)
     }
+}
+
+/// Whether `id` can be a launchable app's: `A-Za-z0-9-_.` and short enough to
+/// be a file name, so that it names no file outside the application dirs.
+#[must_use]
+pub fn is_plain_id(id: &str) -> bool {
+    (1..=255).contains(&id.len())
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Whether a `TryExec` value names an executable: at that path when it has a
@@ -324,9 +436,8 @@ pub fn parse_entry_with_id(id: &str, text: &str) -> Option<DesktopEntry> {
 /// Localized-name rule: the first `Name[$candidate]` with an exact match
 /// wins, where the candidates are `$LANG` (full value, then without the
 /// codeset/modifier suffix, then the bare language) followed by each
-/// colon-separated `$LANGUAGE` entry in order; with no exact match the
-/// first `Name[xx]` variant in file order wins; with no variant at all the
-/// plain `Name` is used.
+/// colon-separated `$LANGUAGE` entry in order; with no exact match the plain
+/// `Name` is used, and only without one the first `Name[xx]` in file order.
 pub fn parse_entry_with_id_and_locale(
     id: &str,
     text: &str,
@@ -382,7 +493,8 @@ fn parse_any(id: &str, text: &str, locale: Option<&Locale>) -> Option<DesktopEnt
         return None;
     }
     let name = select_locale_name(&locale_names, locale)
-        .or_else(|| values.get("Name").cloned())
+        .or_else(|| values.get("Name").filter(|name| !name.is_empty()).cloned())
+        .or_else(|| locale_names.first().map(|(_, name)| name.clone()))
         .unwrap_or_default();
     let exec = values.get("Exec").cloned().unwrap_or_default();
     let icon = values.get("Icon").filter(|icon| !icon.is_empty()).cloned();
@@ -429,7 +541,14 @@ fn parse_any(id: &str, text: &str, locale: Option<&Locale>) -> Option<DesktopEnt
             .get("Terminal")
             .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         try_exec: values.get("TryExec").cloned(),
-        symlink: false,
+        application: values.get("Type").is_none_or(|kind| kind == "Application"),
+        mime_types: values
+            .get("MimeType")
+            .map(|value| split_list(value))
+            .unwrap_or_default(),
+        autostart: values
+            .get("X-GNOME-Autostart-enabled")
+            .map(|value| !value.eq_ignore_ascii_case("false")),
         image: None,
     })
 }
@@ -495,22 +614,18 @@ fn lang_candidates(lang: &str) -> Vec<&str> {
     out
 }
 
-/// Pick the display name from the file-order `Name[locale]` variants:
-/// first exact candidate match wins, else the first variant.
+/// The first of the `Name[locale]` variants that `locale` has a use for.
 fn select_locale_name(variants: &[(String, String)], locale: Option<&Locale>) -> Option<String> {
-    if let Some(locale) = locale {
-        let mut candidates: Vec<&str> = Vec::new();
-        if let Some(lang) = &locale.lang {
-            candidates.extend(lang_candidates(lang));
-        }
-        candidates.extend(locale.language.iter().map(String::as_str));
-        for candidate in candidates {
-            if let Some(hit) = variants.iter().find(|(tag, _)| tag == candidate) {
-                return Some(hit.1.clone());
-            }
-        }
+    let locale = locale?;
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(lang) = &locale.lang {
+        candidates.extend(lang_candidates(lang));
     }
-    variants.first().map(|(_, value)| value.clone())
+    candidates.extend(locale.language.iter().map(String::as_str));
+    candidates.into_iter().find_map(|candidate| {
+        let (_, name) = variants.iter().find(|(tag, _)| tag == candidate)?;
+        Some(name.clone())
+    })
 }
 
 /// Split a `;`-separated desktop list value, dropping empties.
@@ -521,4 +636,63 @@ fn split_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mutation check: drop any of the conditions.
+    #[test]
+    fn a_link_is_followed_to_what_only_its_maker_or_root_can_write() {
+        let me = (1000, 1000);
+        for (file, mode, follow) in [
+            (me, 0o100_644, true),
+            (me, 0o100_664, true),
+            (me, 0o100_646, false),
+            ((0, 0), 0o100_644, true),
+            ((0, 0), 0o100_664, true),
+            // A group others may be in.
+            ((1000, 100), 0o100_644, true),
+            ((1000, 100), 0o100_664, false),
+            ((1001, 1000), 0o100_644, false),
+        ] {
+            assert_eq!(only_theirs(me, file, mode), follow, "{file:?} {mode:o}");
+        }
+        // Root's link gives root's trust to nobody.
+        assert!(!only_theirs((0, 0), me, 0o100_644));
+    }
+
+    // Mutation check: drop the check for a slash in `find`.
+    #[test]
+    fn an_app_is_only_found_within_the_dirs() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("applications");
+        std::fs::create_dir(&dir).expect("applications dir");
+        for path in [root.path().join("out.desktop"), dir.join("in.desktop")] {
+            std::fs::write(path, "[Desktop Entry]\nName=App\nExec=app\n").expect("entry");
+        }
+        let dirs = [dir];
+        assert!(find("in", &dirs).is_some());
+        assert!(find("../out", &dirs).is_none());
+    }
+
+    #[test]
+    fn a_plain_id_is_a_file_name_of_few_characters() {
+        for id in ["foot", "org.gnome.Nautilus", "a-b_c", &"a".repeat(255)] {
+            assert!(is_plain_id(id), "{id}");
+        }
+        for id in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a b",
+            "\u{e9}",
+            &"a".repeat(256),
+        ] {
+            assert!(!is_plain_id(id), "{id}");
+        }
+    }
 }

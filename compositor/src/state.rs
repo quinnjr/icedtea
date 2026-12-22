@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
+use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
 use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
@@ -1371,59 +1372,6 @@ fn spawn_reaped(program: &str, args: &[String]) -> bool {
     }
 }
 
-/// The two XDG locations `State::app_dirs` defaults to, mirroring
-/// `icedtea-shell`'s `launcher::default_dirs` (duplicated, not shared: this
-/// crate must not depend on the shell crate). `pub` for the cross-crate
-/// parity test (`tests/launcher_parity.rs`), which pins the duplication
-/// against drift -- see that file.
-///
-/// Trusted-writer boundary: the `SpawnApp` path execs `Exec` lines read from
-/// these roots, so anyone who can write to either root can run code as this
-/// process's user. That is exactly the XDG installer's own trust model (both
-/// roots are writable only by the user and root), and `lookup_app_exec`
-/// additionally refuses symlinks so a planted link cannot smuggle in a file
-/// from outside the roots -- but nothing here re-verifies ownership or
-/// permissions at read time, so these roots must never be pointed at a
-/// world-writable or network-mounted dir.
-pub fn default_app_dirs() -> Vec<PathBuf> {
-    let user = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local/share/applications");
-    vec![user, PathBuf::from("/usr/share/applications")]
-}
-
-/// Desktop environment name the `SpawnApp` resolver shows up as for
-/// `OnlyShowIn`/`NotShowIn`, mirroring `icedtea-shell`'s
-/// `launcher::SHOW_IN_ENV`.
-// SYNC: mirrored in icons/src/entry.rs; launcher_parity test is the sync gate
-const SHOW_IN_ENV: &str = "icedtea";
-
-/// Whether a `.desktop` `TryExec` value names a binary that is actually
-/// present: a value containing `/` must be an executable file at that path,
-/// a bare name is searched on `PATH` (executable bit required either way).
-/// The freedesktop spec uses this to skip entries whose program is not
-/// installed; the `SpawnApp` path honors it the same way so a stale desktop
-/// file resolves to nothing instead of reaching `Command::spawn`. An empty
-/// value constrains nothing.
-fn try_exec_resolves(prog: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let is_executable_file = |path: &std::path::Path| -> bool {
-        std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
-    let prog = prog.trim();
-    if prog.is_empty() {
-        return true;
-    }
-    if prog.contains('/') {
-        return is_executable_file(std::path::Path::new(prog));
-    }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(prog)))
-    })
-}
-
 /// Field codes stripped from an `Exec` value before spawn: the freedesktop
 /// `%f %F %u %U %d %D %n %N %i %c %k %v %m` placeholders carry file/URL/icon
 /// arguments the v1 launcher never supplies, so exec'ing them literally
@@ -1461,122 +1409,6 @@ fn strip_exec_field_codes(raw: &str) -> String {
         }
     }
     stripped.replace(ESCAPED, "%")
-}
-
-/// What one copy of an app's `.desktop` entry says about launching the app.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DesktopCopy {
-    /// Nothing: it is no entry, or lacks a name or program. A copy in a later
-    /// dir may do.
-    Broken,
-    /// Not to: it is hidden, not for this desktop, or not installed. Copies in
-    /// later dirs are not to be looked at.
-    Refused,
-    /// With this. Later copies are not looked at here either.
-    Launch(LaunchEntry),
-}
-
-/// Parse one `.desktop` file's text down to what launching it takes; `None`
-/// for anything hidden or malformed, which the `SpawnApp` caller must not
-/// spawn. `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
-pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
-    match parse_desktop_copy(text) {
-        DesktopCopy::Launch(entry) => Some(entry),
-        DesktopCopy::Broken | DesktopCopy::Refused => None,
-    }
-}
-
-/// Parse one `.desktop` file's text, mirroring the entry rules of
-/// `icons/src/entry.rs`: requires a `[Desktop Entry]` group with a non-empty
-/// `Name` (any `Name[locale]` variant counts) and a non-empty `Exec` (first
-/// occurrence of each plain key wins); honors `TryExec`, `NoDisplay=true`,
-/// `Hidden=true` and the `OnlyShowIn`/`NotShowIn` gating against
-/// [`SHOW_IN_ENV`].
-fn parse_desktop_copy(text: &str) -> DesktopCopy {
-    let mut in_entry_group = false;
-    let mut seen_entry_group = false;
-    let mut locale_name: Option<String> = None;
-    let mut values: HashMap<String, String> = HashMap::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_entry_group = line == "[Desktop Entry]";
-            seen_entry_group = seen_entry_group || in_entry_group;
-            continue;
-        }
-        if !in_entry_group {
-            continue;
-        }
-        let (raw_key, value) = match line.split_once('=') {
-            Some(pair) => pair,
-            None => continue,
-        };
-        let key = raw_key.trim();
-        let value = value.trim();
-        if let Some(open) = key.find('[')
-            && key.ends_with(']')
-            && key[..open] == *"Name"
-            && locale_name.is_none()
-            && !value.is_empty()
-        {
-            locale_name = Some(value.to_string());
-            continue;
-        }
-        values
-            .entry(key.to_string())
-            .or_insert_with(|| value.to_string());
-    }
-    if !seen_entry_group {
-        return DesktopCopy::Broken;
-    }
-    // Before the rest: a copy that only hides the app needs no more.
-    let hidden = ["NoDisplay", "Hidden"].into_iter().any(|key| {
-        values
-            .get(key)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    });
-    if hidden {
-        return DesktopCopy::Refused;
-    }
-    let named = locale_name.is_some() || values.get("Name").is_some_and(|name| !name.is_empty());
-    let exec = values.get("Exec").filter(|exec| !exec.is_empty()).cloned();
-    let (true, Some(exec)) = (named, exec) else {
-        return DesktopCopy::Broken;
-    };
-    let listed = |key: &str| -> Vec<&str> {
-        values
-            .get(key)
-            .map(|v| {
-                v.split(';')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let only_show_in = listed("OnlyShowIn");
-    if !only_show_in.is_empty() && !only_show_in.contains(&SHOW_IN_ENV) {
-        return DesktopCopy::Refused;
-    }
-    if listed("NotShowIn").contains(&SHOW_IN_ENV) {
-        return DesktopCopy::Refused;
-    }
-    // A `TryExec` binary that is not installed means the entry is stale --
-    // skip it (silently: stale files are routine, not suspicious) rather
-    // than hand `Command::spawn` a program that is not there.
-    if values
-        .get("TryExec")
-        .is_some_and(|prog| !try_exec_resolves(prog))
-    {
-        return DesktopCopy::Refused;
-    }
-    let terminal = values
-        .get("Terminal")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    DesktopCopy::Launch(LaunchEntry { exec, terminal })
 }
 
 /// What launching one `.desktop` entry takes.
@@ -1629,7 +1461,7 @@ impl State {
             cursor_visible: false,
             cursor_pos: None,
             registry: None,
-            app_dirs: default_app_dirs(),
+            app_dirs: entry::launch_dirs(),
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),
@@ -5098,95 +4930,29 @@ impl State {
         self.app_dirs = dirs;
     }
 
-    /// Resolve `app_id` to its launch-ready `Exec` string via the server-side
-    /// index copy: the first `<root>/<app_id>.desktop` across `app_dirs`,
-    /// parsed with the Task 1 entry rules ([`parse_desktop_exec`]) and
-    /// stripped of freedesktop field codes ([`strip_exec_field_codes`]) so
-    /// the caller can hand it straight to `parse_spawn_argv`. Returns `None`
-    /// for an unknown, hidden, or malformed id -- the `SpawnApp` caller must
-    /// then spawn nothing and reply `false`.
+    /// What launching `app_id` takes, from the compositor's own look at the
+    /// `.desktop` files under `app_dirs`: [`entry::find`] says which counts,
+    /// and only one the Start menu shows and that is installed will do. The
+    /// field codes are [stripped](strip_exec_field_codes), so the `Exec` is
+    /// ready for `parse_spawn_argv`. `None` for any other id: the `SpawnApp`
+    /// caller must then spawn nothing and reply `false`.
     ///
-    /// `app_id` is restricted to file-stem characters (`A-Za-z0-9`, `-_.`),
-    /// so an untrusted D-Bus caller cannot smuggle a path (`../…`, absolute
-    /// paths, separators) into the join below and make the compositor read
-    /// -- and exec -- an arbitrary desktop file.
+    /// `app_id` comes from the bus. Only a [plain](entry::is_plain_id) one is
+    /// looked up, so it cannot name a file outside `app_dirs` (`../…`).
     ///
-    /// Main-loop cost note (review): this runs synchronously on the
-    /// `handle_command` path, but the work is bounded -- at most
-    /// `app_dirs.len()` (two in production) single-file reads of small
-    /// (~hundreds of bytes) `.desktop` files, with unreadable roots
-    /// skipped fast (`continue`, no retry/backoff) and an early return on
-    /// the first resolving hit. No directory scan, no recursion. IF
-    /// profiling ever shows this stalling the loop (e.g. a root on a hung
-    /// network FS), the follow-up is a cached id->exec index refreshed on
-    /// a worker thread -- do NOT inline more I/O here meanwhile.
-    /// Deliberately, failed lookups are uncached too: a negative-result
-    /// cache would need an invalidation story (installs/uninstalls land at
-    /// any time) that belongs to that same cached-index design, not to a
-    /// bolt-on here.
+    /// This runs on the main loop, but is bounded: one read per dir (two in
+    /// production) of a file of at most [`entry::MAX_ENTRY_BYTES`], and no
+    /// directory is listed. If a dir on a hung network file system ever stalls
+    /// it, the answer is an index read by a worker thread, not a cache here.
     fn lookup_app_exec(&self, app_id: &str) -> Option<LaunchEntry> {
-        // `NAME_MAX` (255) bound: `<app_id>.desktop` must fit in one path
-        // component, so anything longer can never resolve -- reject it
-        // before touching the filesystem rather than after a failed join.
-        if app_id.is_empty()
-            || app_id.len() > 255
-            || app_id == "."
-            || app_id == ".."
-            || !app_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
+        if !entry::is_plain_id(app_id) {
             return None;
         }
-        let file_name = format!("{app_id}.desktop");
-        for root in &self.app_dirs {
-            // Unreadable roots are skipped, never fatal -- same leniency as
-            // the launcher's own scan (`continue`, not `?`: one missing root
-            // must not veto the roots after it).
-            let path = root.join(&file_name);
-            // `O_NOFOLLOW`-style open: never resolve a symlink here.
-            // `symlink_metadata` does not follow the final component, so a
-            // planted `<app_id>.desktop` symlink pointing outside the
-            // trusted roots (at an attacker-chosen file whose `Exec` line
-            // this process would then run) is refused instead of read.
-            // Skips *every* symlink, not just escaping ones: a legitimate
-            // install is a real file, and distinguishing "escapes" from
-            // "points inside" buys nothing once the link itself is
-            // untrusted. (TOCTOU between this check and the read below is
-            // accepted: swapping a real file for a link in the gap still
-            // requires write access to the root, which is already the
-            // trusted-writer boundary `default_app_dirs` documents.)
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_symlink() {
-                tracing::warn!(%app_id, "SpawnApp: refusing symlinked desktop file");
-                continue;
-            }
-            // Not a pipe, say, which would block the loop.
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            // `app_dirs` order is the shadowing order, and the first copy that
-            // says anything has the last word: the user's may hide the app, or
-            // delete it, and the system's is then not launched instead.
-            // SYNC: `counting` in icons/src/entry.rs; launcher_parity test is
-            // the sync gate.
-            match parse_desktop_copy(&text) {
-                DesktopCopy::Broken => {}
-                DesktopCopy::Refused => return None,
-                DesktopCopy::Launch(entry) => {
-                    return Some(LaunchEntry {
-                        exec: strip_exec_field_codes(&entry.exec),
-                        ..entry
-                    });
-                }
-            }
-        }
-        None
+        let (_, entry) = entry::find(app_id, &self.app_dirs)?;
+        (entry.shown() && entry.launchable()).then(|| LaunchEntry {
+            exec: strip_exec_field_codes(&entry.exec),
+            terminal: entry.terminal,
+        })
     }
 
     /// The configured terminal's program and arguments: the default one's when
@@ -10106,21 +9872,6 @@ mod tests {
         assert_eq!(parse_spawn_argv(r#"""  """#), None);
     }
 
-    // Review: an empty `Name[xx]` variant must not shadow a valid plain
-    // `Name` -- before the `!value.is_empty()` guard the empty variant won
-    // (`Some("")`), failed the non-empty filter, and poisoned the entry.
-    #[test]
-    fn parse_desktop_exec_empty_locale_name_does_not_shadow_plain_name() {
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName[de]=\nName=Files\nExec=files\n"),
-            plain("files")
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName[de]=\nExec=files\n"),
-            None
-        );
-    }
-
     // Review: field codes must be stripped (not exec'd literally) and `%%`
     // unescaped, mirroring the shell's `display_exec` rule -- minus the
     // whitespace collapsing, which would corrupt quoted multi-space args.
@@ -10159,11 +9910,10 @@ mod tests {
     fn a_terminal_app_is_handed_to_the_terminal_word_by_word() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        let entry = parse_desktop_exec(
-            "[Desktop Entry]\nName=T\nExec=vim \"a b\" $HOME;x\nTerminal=TRUE\n",
-        )
-        .expect("an entry");
-        assert!(entry.terminal);
+        let entry = LaunchEntry {
+            exec: "vim \"a b\" $HOME;x".into(),
+            terminal: true,
+        };
         let argv = |state: &State| {
             let (program, args) = state.launch_argv(&entry)?;
             Some([vec![program], args].concat())
@@ -10178,10 +9928,6 @@ mod tests {
             state.config.behavior.terminal = blank.into();
             assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
         }
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n"),
-            plain("t")
-        );
     }
 
     /// Super+Return opens the configured terminal, from the binding every
@@ -10230,52 +9976,6 @@ mod tests {
         }
     }
 
-    // Review: `TryExec` gates on the binary being installed (absolute path
-    // or `PATH` search); a stale entry resolves to nothing.
-    #[test]
-    fn parse_desktop_exec_honors_try_exec() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("myapp");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let present = format!(
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec={}\n",
-            exe.display()
-        );
-        assert_eq!(
-            parse_desktop_exec(&present),
-            plain("a"),
-            "installed TryExec binary resolves"
-        );
-        assert_eq!(
-            parse_desktop_exec(
-                "[Desktop Entry]\nName=A\nExec=a\nTryExec=/nonexistent-icedtea-bin\n"
-            ),
-            None,
-            "missing absolute TryExec skips the entry"
-        );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=A\nExec=a\nTryExec=icedtea-no-such-binary\n"),
-            None,
-            "missing PATH TryExec skips the entry"
-        );
-        let not_exe = dir.path().join("notexe");
-        std::fs::write(&not_exe, "x").unwrap();
-        let present_not_exe = format!(
-            "[Desktop Entry]\nName=A\nExec=a\nTryExec={}\n",
-            not_exe.display()
-        );
-        assert_eq!(
-            parse_desktop_exec(&present_not_exe),
-            None,
-            "present-but-not-executable TryExec skips the entry"
-        );
-    }
-
     // Review: overlong ids can never resolve (`NAME_MAX`) and are rejected
     // before any filesystem touch.
     #[test]
@@ -10291,49 +9991,6 @@ mod tests {
         state.set_app_dirs(vec![dir.path().to_path_buf()]);
         assert_eq!(state.lookup_app_exec("ok"), plain("ok"));
         assert_eq!(state.lookup_app_exec(&"a".repeat(256)), None);
-    }
-
-    // Review: a symlinked `<app_id>.desktop` is refused, never followed --
-    // a planted link must not redirect the read (and the exec) outside the
-    // trusted roots. A real file next to it still resolves, stripped.
-    #[test]
-    #[cfg(unix)]
-    fn lookup_app_exec_refuses_symlinked_desktop_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("good.desktop"),
-            "[Desktop Entry]\nName=G\nExec=good %f %%\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("target.desktop"),
-            "[Desktop Entry]\nName=T\nExec=evil\n",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            dir.path().join("target.desktop"),
-            dir.path().join("link.desktop"),
-        )
-        .unwrap();
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(default_config(), tx);
-        state.set_app_dirs(vec![dir.path().to_path_buf()]);
-        assert_eq!(state.lookup_app_exec("link"), None);
-        assert_eq!(
-            state.lookup_app_exec("good"),
-            plain("good  %"),
-            "real file resolves with field codes stripped and %% unescaped"
-        );
-    }
-
-    // Cross-agent contract C6: user dir shadows system (user-first order,
-    // matching the shell side; the parity test pins the equality).
-    #[test]
-    fn default_app_dirs_lists_user_before_system() {
-        let dirs = default_app_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs[0].ends_with(".local/share/applications"));
-        assert!(dirs[1].ends_with("usr/share/applications"));
     }
 
     // Review finding (HIGH, lex-review testing): every test above drives
