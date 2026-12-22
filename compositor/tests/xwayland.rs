@@ -532,6 +532,66 @@ fn fullscreen_x11_window_fills_the_output_without_ssd() {
     conn.flush().expect("flush destroy");
 }
 
+/// What an X11 client asks for before its window is mapped it gets, and leaving it
+/// goes back the same way as for a Wayland window: from fullscreen to maximized, and
+/// from there to the size it was mapped with.
+// Mutation check: leave out either request in `add_managed_x11`, or read them only
+// after the window was synced.
+#[test]
+fn an_x11_window_starts_maximized_or_fullscreen_if_it_asks() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    const VERT: &[u8] = b"_NET_WM_STATE_MAXIMIZED_VERT";
+    const HORZ: &[u8] = b"_NET_WM_STATE_MAXIMIZED_HORZ";
+    const FULL: &[u8] = b"_NET_WM_STATE_FULLSCREEN";
+    const WAIT: Duration = Duration::from_secs(10);
+    for (asked, maximized, fullscreen) in [
+        (&[VERT, HORZ][..], true, false),
+        (&[FULL][..], false, true),
+        (&[VERT, HORZ, FULL][..], true, true),
+    ] {
+        let win = map_managed_x11_asking(&conn, &screen, 400, 300, asked);
+        let id = poll_for_window(&comp, map_timeout()).expect("mapped").id;
+        let is = |maximized: bool, fullscreen: bool| {
+            poll_snapshot_window(&comp, id, WAIT, |w| {
+                (w.maximized, w.fullscreen) == (maximized, fullscreen)
+            })
+            .unwrap_or_else(|| panic!("not ({maximized}, {fullscreen}), after {asked:?}"))
+        };
+        let large = is(maximized, fullscreen).geometry;
+        assert!(large.width > 800 && large.height > 500, "{large:?}");
+        let atom = intern(&conn, asked[asked.len() - 1]);
+        let state = intern(&conn, b"_NET_WM_STATE");
+        assert!(poll_net_wm_state(&conn, win, state, WAIT, |atoms| atoms.contains(&atom)));
+        if fullscreen {
+            comp.send(DbCommand::Fullscreen(id, false));
+            is(maximized, false);
+        }
+        if maximized {
+            comp.send(DbCommand::Maximize(id, false));
+        }
+        let small = is(false, false).geometry;
+        assert_eq!(
+            (small.width, small.height),
+            (400, 300 + TITLE_BAR_HEIGHT as i32)
+        );
+        assert!(poll_x_geometry(&conn, win, WAIT, |g| (g.width, g.height) == (400, 300)));
+        conn.destroy_window(win).expect("destroy X11 window");
+        conn.flush().expect("flush destroy");
+        assert!(poll_until(&comp, WAIT, |s| s.windows.is_empty()));
+    }
+}
+
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
 /// takes it out of the active/focused set in the model AND reaches the X
 /// surface as `_NET_WM_STATE_HIDDEN` (the EWMH iconified marker an X11 app
@@ -1808,6 +1868,18 @@ fn map_managed_x11(
     w: u16,
     h: u16,
 ) -> u32 {
+    map_managed_x11_asking(conn, screen, w, h, &[])
+}
+
+/// [`map_managed_x11`], of a window whose `_NET_WM_STATE` is `state` from before it
+/// is mapped: that is how an X11 client asks to start out maximized, say.
+fn map_managed_x11_asking(
+    conn: &impl Connection,
+    screen: &x11rb::protocol::xproto::Screen,
+    w: u16,
+    h: u16,
+    state: &[&[u8]],
+) -> u32 {
     let win = conn.generate_id().expect("generate X11 window id");
     conn.create_window(
         COPY_DEPTH_FROM_PARENT,
@@ -1840,6 +1912,12 @@ fn map_managed_x11(
         WINDOW_TITLE.as_bytes(),
     )
     .expect("set WM_NAME");
+    if !state.is_empty() {
+        let state: Vec<Atom> = state.iter().map(|name| intern(conn, name)).collect();
+        let property = intern(conn, b"_NET_WM_STATE");
+        conn.change_property32(PropMode::REPLACE, win, property, AtomEnum::ATOM, &state)
+            .expect("set _NET_WM_STATE");
+    }
     conn.map_window(win).expect("map X11 window");
     conn.flush().expect("flush");
     win

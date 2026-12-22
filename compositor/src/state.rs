@@ -3935,6 +3935,8 @@ impl State {
     /// transient-parent aware), not the plain cascade.
     fn add_managed_x11(&mut self, surface: &wlr::XwaylandSurface<'_>) {
         let sid = surface.id();
+        // Before the window is synced: that sets the same state to the window's.
+        let requested = surface.requested();
         let app_id = surface
             .class()
             .or_else(|| surface.instance())
@@ -3976,6 +3978,13 @@ impl State {
         self.wayland.bind_x11(window_id, sid);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
+        // What the client asked for before it was mapped, in `mapped`'s order.
+        if requested.maximized {
+            self.set_maximized_target(window_id, true);
+        }
+        if requested.fullscreen {
+            self.set_fullscreen_target(window_id, true);
+        }
         self.emit_pending();
     }
 
