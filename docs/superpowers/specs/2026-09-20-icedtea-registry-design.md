@@ -365,10 +365,14 @@ read. An import that fails is tried again at every start. `icedtea-registryd
 not import: when a daemon is already serving, or when the file is missing,
 corrupt or without settings. Neither overwrites a key that is set by then, if
 only to what cannot be read, nor one that was reset before the first import. An
-old shortcut or locker command that is there but cannot be read becomes a damaged
-row, of which the user hears, and not a missing one. What a start does, with
-`--import` or without, is decided in one place, `plan` in `registryd`. The mapping
-is mechanical:
+old shortcut, locker command or idle timeout that is there but cannot be read becomes
+a damaged row, of which the user hears, and not a missing one: shortcuts have their
+defaults only if the old file has none at all, readable or not. An earlier version
+took over the defaults in place of the old shortcuts. Those of the file beside the
+registry are due then, until they were taken over, or `--import` brought some from
+another file. What a start does, with `--import` or without, is decided in one place,
+`plan` in `registryd`, and nothing is written when nothing is due. The mapping is
+mechanical:
 
 | Today | Registry |
 |-------|----------|

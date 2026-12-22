@@ -43,15 +43,26 @@ const K_ACTION_PREFIX: &str = "action:";
 /// live version) is what makes the backfill one-time.
 const A3_SCHEMA_VERSION: u64 = 2;
 
-/// Read a whole `config.redb` into registry entries. They are never empty: a
-/// file that is missing, broken or without any settings is an error.
+/// What an old file holds.
+#[derive(Debug)]
+pub struct OldConfig {
+    /// As they are stored in the registry. Never empty.
+    pub entries: Vec<(String, Value)>,
+    /// Whether it has shortcuts, readable or not. Those of `entries` are the defaults
+    /// if not.
+    pub has_shortcuts: bool,
+}
+
+/// Read a whole `config.redb` into registry entries. A file that is missing, broken or
+/// without any settings is an error.
 ///
-/// A shortcut, or the locker, that is there and cannot be read has neither its default
-/// nor none: it is a record without anything in it, which is damaged at both places.
+/// What is there and cannot be read has neither its default nor none if that is a
+/// shortcut, the locker or the idle timeout, which would be no lock: it is a record
+/// without anything in it, which is damaged at each of these places.
 ///
 /// The file itself is only read. redb repairs one that was not closed properly,
 /// so it is given a copy to work on.
-pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryError> {
+pub fn import_config_db(path: &Path) -> Result<OldConfig, RegistryError> {
     let bytes = std::fs::read(path).map_err(storage_err)?;
     // redb asserts on some broken files, and not only while opening them.
     catch_unwind_silently(move || read_config(&bytes)).unwrap_or_else(|payload| {
@@ -62,7 +73,7 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
     })
 }
 
-fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
+fn read_config(bytes: &[u8]) -> Result<OldConfig, RegistryError> {
     let copy = InMemoryBackend::new();
     copy.set_len(bytes.len() as u64).map_err(storage_err)?;
     copy.write(0, bytes).map_err(storage_err)?;
@@ -81,7 +92,11 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
     }
     match read_section::<power::Power>(&read, T_POWER, "power")? {
         Some(Ok(p)) => entries.extend(p.entries()),
-        Some(Err(())) => entries.push((power::LOCKER_COMMAND.to_string(), damaged())),
+        // To lock before sleep is the default.
+        Some(Err(())) => entries.extend(
+            [power::LOCKER_COMMAND, power::LOCK_IDLE_TIMEOUT_MS]
+                .map(|path| (path.to_string(), damaged())),
+        ),
         None => {}
     }
     if let Some(names) = read_json::<Vec<String>>(&read, T_WORKSPACES, "workspaces")?
@@ -101,13 +116,13 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
     // Keybindings: the stored set replaces the defaults wholesale, exactly as
     // the old read path did; an absent/empty table means the defaults.
     let (mut bindings, unreadable) = read_keybindings(&read)?;
-    if entries.is_empty() && bindings.is_empty() {
+    let has_shortcuts = !bindings.is_empty() || !unreadable.is_empty();
+    if entries.is_empty() && !has_shortcuts {
         return Err(storage_err("it holds no settings"));
     }
-    if bindings.is_empty() {
+    if !has_shortcuts {
         bindings = keybindings::default_bindings();
     }
-    bindings.retain(|(action, _)| !unreadable.contains(action));
     backfill_power_keys(&read, &mut bindings, &unreadable)?;
     let mut rows: BTreeMap<String, Value> =
         keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
@@ -118,7 +133,10 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
     }
     entries.extend(rows);
 
-    Ok(entries)
+    Ok(OldConfig {
+        entries,
+        has_shortcuts,
+    })
 }
 
 /// The keybindings, and the actions of those that cannot be read. How many there are is
