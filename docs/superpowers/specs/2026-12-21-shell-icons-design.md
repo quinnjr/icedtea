@@ -127,8 +127,11 @@ Layout and behaviour follow the Win10 spec; the look changes:
 - **Power flyout.** Power opens a popup (the context menu's `Cmd::OpenPopup`
   path) listing Lock, Log out, Suspend, Restart and Shut down, each with its
   symbolic icon (`system-lock-screen-`, `system-log-out-`, `weather-clear-night-`,
-  `system-reboot-`, `system-shutdown-symbolic`). The existing logout-arm
-  confirmation stays. The old power row is removed.
+  `system-reboot-`, `system-shutdown-symbolic`). Log out needs a second press, and
+  its row asks for it: the first turns it into a red "Confirm log out", until
+  something else is done. (A status line would lie under the flyout with the
+  bar at the top.) An action that fails closes the flyout and says so in the
+  status line. The old power row is removed.
 - **Search.** A 38 px field, `#24242c`, with `edit-find-symbolic` leading and
   a 2 px accent underline (`#6b9bd8`) while focused.
 - **Header.** "Pinned" left-aligned (14 px, 600 weight); "All apps ›" a small

@@ -275,3 +275,9 @@ window.launcher-surface {
 #launcher_menu button:hover {
     background-color: #30303a;
 }
+
+/* Log out, once pressed: the next press does it. */
+#launcher_menu button.confirm {
+    background-color: #7a2e35;
+    color: #ffffff;
+}

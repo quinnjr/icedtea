@@ -433,10 +433,11 @@ pub struct LauncherModel {
     pub icons: Option<IconClient>,
     open: bool,
     status: Option<String>,
-    /// Logout needs a confirm press: the first `Power(Logout)` arms (with
-    /// an arming status), the second quits. Any other message or a fresh
-    /// [`LauncherModel::open`] disarms, so a stale arming never surprises.
-    logout_armed: bool,
+    /// Logout needs a confirm press: the first `Power(Logout)` arms, and the
+    /// flyout's row asks for the second, which quits. Any other message or a
+    /// fresh open disarms. Shared with the open flyout, whose view cannot
+    /// borrow the model.
+    logout_armed: Rc<Cell<bool>>,
     /// XDG dirs rescanned on [`LauncherModel::open`]. `pub` for the
     /// supervisor (production) and hermetic tmpdirs (tests).
     pub dirs: Vec<PathBuf>,
@@ -630,7 +631,7 @@ impl LauncherModel {
             icons: None,
             open: false,
             status: None,
-            logout_armed: false,
+            logout_armed: Rc::default(),
             dirs: default_dirs(),
             files: None,
             scanned: (0, None),
@@ -693,7 +694,7 @@ impl LauncherModel {
         self.mode = Mode::Pinned;
         self.selected = None;
         self.status = None;
-        self.logout_armed = false;
+        self.logout_armed.set(false);
         self.open = true;
     }
 
@@ -1151,7 +1152,7 @@ fn followed_by(first: Cmd<LauncherMsg>, second: Cmd<LauncherMsg>) -> Cmd<Launche
 /// never blocks longer than a local D-Bus round trip.
 pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // A logout press arms; anything else the user does disarms, so a stale
-    // arming can never surprise a later menu. The prompt goes with it. A moved
+    // arming can never surprise a later menu. A moved
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
         LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) | LauncherMsg::IconsResolved(_) => {
@@ -1160,9 +1161,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
     };
-    if m.logout_armed && !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
-        m.logout_armed = false;
-        m.status = None;
+    if !incidental && !matches!(&msg, LauncherMsg::Power(PowerAction::Logout)) {
+        m.logout_armed.set(false);
     }
     match msg {
         // The search box reports an edit twice, at once and debounced. The
@@ -1411,9 +1411,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
 /// One power action (extracted from [`update`]): the `icedtea-session` CLI
 /// route goes through [`power_argv`] and `power_run`, logout takes the
 /// compositor quit path.
-/// Logout needs a confirm press — the first arms with a status, the second
-/// quits — and a refused quit (`false`, a dead bus) is a logout-failed
-/// status, never a silent dismissal.
+/// Logout needs a confirm press — the first arms, which the flyout's row
+/// shows, the second quits — and a refused quit (`false`, a dead bus) is a
+/// logout-failed status, never a silent dismissal. A failure closes the
+/// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
     match power_argv(action) {
         // The `icedtea-session` CLI owns the org.icedtea.Session call;
@@ -1422,16 +1423,15 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
             Ok(()) => m.close(),
             Err(err) => {
                 m.status = Some(power_error_message(action, &err.to_string()));
-                Cmd::None
+                m.close_menu()
             }
         },
         // Logout: the compositor quit path, never a shell-out.
         None => {
-            if !m.logout_armed {
-                m.logout_armed = true;
-                m.status = Some("Press Log out again to confirm".to_string());
+            if !m.logout_armed.replace(true) {
                 return Cmd::None;
             }
+            m.logout_armed.set(false);
             if m.wm.quit() {
                 m.close()
             } else {
@@ -1439,7 +1439,7 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
                     action,
                     "the compositor did not respond",
                 ));
-                Cmd::None
+                m.close_menu()
             }
         }
     }
@@ -1629,6 +1629,8 @@ struct MenuSnapshot {
     /// "Pin to taskbar" / "Unpin from taskbar"; `None` for a tile, and for an
     /// app the compositor would not launch from there.
     bar_label: Option<&'static str>,
+    /// The model's own: whether the next press on Log out does it.
+    logout_armed: Rc<Cell<bool>>,
 }
 
 /// Lift a click point in a row's border-box-local space into window-frame
@@ -1698,6 +1700,7 @@ pub fn menu_frame_hook(
 
 fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
     let target = &m.menu()?.target;
+    let logout_armed = Rc::clone(&m.logout_armed);
     match target {
         MenuTarget::App { id } => {
             let bar_pinned = m.taskbar_pins().is_pinned(id);
@@ -1719,6 +1722,7 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
                         || !resolve_taskbar_pins(std::slice::from_ref(id), &m.dirs).is_empty();
                     launchable.then_some("Pin to taskbar")
                 },
+                logout_armed,
             })
         }
         MenuTarget::Tile { .. } => Some(MenuSnapshot {
@@ -1726,12 +1730,14 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
             pin_label: "Unpin from Start",
             bar_pinned: false,
             bar_label: None,
+            logout_armed,
         }),
         MenuTarget::Power => Some(MenuSnapshot {
             target: target.clone(),
             pin_label: "",
             bar_pinned: false,
             bar_label: None,
+            logout_armed,
         }),
     }
 }
@@ -1791,7 +1797,7 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
                     .on_click(LauncherMsg::UnpinFromStart(id.clone())),
             );
         }
-        MenuTarget::Power => rows.extend(power_rows()),
+        MenuTarget::Power => rows.extend(power_rows(snapshot.logout_armed.get())),
     }
     box_(Orientation::Vertical, rows)
         .id("launcher_menu")
@@ -2698,8 +2704,9 @@ fn menu_item(icon: Option<&str>, name: &str) -> View<LauncherMsg> {
 /// each an icon and a name. View-only: each folds `LauncherMsg::Power`,
 /// which [`update`] routes through [`power_argv`] (the `icedtea-session`
 /// CLI via `power_run`, logout via the compositor quit path with a confirm
-/// press); every failure surfaces as `status`, never silently.
-fn power_rows() -> Vec<View<LauncherMsg>> {
+/// press, which its own row asks for once `logout_armed`); every failure
+/// surfaces as `status`, never silently.
+fn power_rows(logout_armed: bool) -> Vec<View<LauncherMsg>> {
     [
         (
             "Lock",
@@ -2734,9 +2741,12 @@ fn power_rows() -> Vec<View<LauncherMsg>> {
     ]
     .into_iter()
     .map(|(name, id, icon, action)| {
-        menu_item(Some(icon), name)
+        let confirm = logout_armed && action == PowerAction::Logout;
+        let name = if confirm { "Confirm log out" } else { name };
+        let row = menu_item(Some(icon), name)
             .id(id)
-            .on_click(LauncherMsg::Power(action))
+            .on_click(LauncherMsg::Power(action));
+        if confirm { row.class("confirm") } else { row }
     })
     .collect()
 }
@@ -3934,7 +3944,12 @@ mod tests {
         let (mut m, _) = seeded();
         m.open = true;
         m.power_run = denied_power;
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Power,
+            anchor: (0.0, 0.0),
+        });
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        assert!(m.menu.is_none(), "the flyout is not in the status' way");
         assert!(m.open, "a failed power action keeps the menu open");
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
@@ -4065,17 +4080,12 @@ mod tests {
     fn power_logout_needs_a_confirm_press_then_quits_and_closes() {
         let (mut m, wm) = seeded();
         m.open = true;
-        // First press arms: no quit, menu stays open, arming status shows.
+        // First press arms: no quit, and the menu stays open.
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
         assert_eq!(wm.quits.get(), 0, "the first press only arms");
         assert!(m.open, "arming keeps the menu open");
         assert!(!quits(&cmd));
-        let status = m.status.clone().expect("an arming status");
-        assert!(
-            status.contains("again to confirm"),
-            "arming status: {status}"
-        );
-        assert!(by_id(&view(&m), "launcher_status").is_some());
+        assert!(m.logout_armed.get());
         // An intervening message disarms: the next press arms anew.
         let _ = update(&mut m, LauncherMsg::SearchChanged("x".into()));
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
@@ -4097,8 +4107,13 @@ mod tests {
         let failing = Rc::new(MockWm::failing());
         m.wm = failing.clone();
         m.open = true;
+        m.menu = Some(ContextMenu {
+            target: MenuTarget::Power,
+            anchor: (0.0, 0.0),
+        });
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
+        assert!(m.menu.is_none(), "the flyout is not in the status' way");
         assert_eq!(failing.quits.get(), 1, "the quit was attempted");
         assert!(m.open, "a refused logout keeps the menu open");
         assert!(!quits(&cmd));
@@ -6209,15 +6224,44 @@ mod tests {
         assert!(m.menu.is_some() && m.menu_open.get());
     }
 
-    /// The prompt says what the next press does: a click elsewhere moves the
-    /// focus and leaves both, anything else takes both away.
+    /// The flyout that is open asks for the second press, in the row that was
+    /// pressed. A click elsewhere moves the focus and leaves both, anything
+    /// else takes both away.
+    // Mutation check: give the popup the state of when it opened, or drop
+    // `power_rows`' relabelling, and the first press shows nothing.
     #[test]
-    fn the_logout_prompt_is_there_exactly_while_it_is_armed() {
+    fn the_flyout_asks_for_the_second_press_exactly_while_it_is_armed() {
         let (mut m, wm) = seeded();
         let logout = || LauncherMsg::Power(PowerAction::Logout);
+        let _ = update(
+            &mut m,
+            LauncherMsg::ContextMenuOpened {
+                target: MenuTarget::Power,
+                at: (0.0, 0.0),
+                node: "launcher_power".into(),
+            },
+        );
+        let Cmd::OpenPopup { view: flyout, .. } = update(&mut m, LauncherMsg::MenuAnchorReady)
+        else {
+            panic!("no flyout");
+        };
+        fn name_of(v: &View<LauncherMsg>) -> Option<&str> {
+            let own = v.props.str(PropName::Label);
+            own.or_else(|| v.children.iter().find_map(name_of))
+        }
+        let asks = || {
+            let flyout = flyout();
+            let row = by_id(&flyout, "power_logout").expect("the row");
+            let name = name_of(row).expect("its name");
+            let asks = classes(&flyout, "power_logout").contains(&"confirm".to_string());
+            assert_eq!(name, if asks { "Confirm log out" } else { "Log out" });
+            asks
+        };
+        assert!(!asks());
         let _ = update(&mut m, logout());
+        assert!(asks());
         let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert!(m.status.is_none(), "{:?}", m.status);
+        assert!(!asks());
         let _ = update(&mut m, logout());
         for msg in [
             LauncherMsg::FocusMoved,
@@ -6226,7 +6270,7 @@ mod tests {
         ] {
             let _ = update(&mut m, msg);
         }
-        assert!(m.status.is_some());
+        assert!(asks());
         assert_eq!(wm.quits.get(), 0);
         let _ = update(&mut m, logout());
         assert_eq!(wm.quits.get(), 1);

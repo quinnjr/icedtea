@@ -1889,8 +1889,7 @@ fn closing_the_menu_under_the_pointer_hovers_nothing_behind_it() {
     );
 }
 
-/// "Log out" asks for a second click, and its prompt is the status line.
-/// Nothing in the rail may move under the pointer meanwhile.
+/// Nothing in the rail may move under the pointer when a status comes.
 #[test]
 fn a_status_line_does_not_move_the_power_buttons() {
     let ids = [
@@ -2174,4 +2173,47 @@ fn typing_goes_on_at_the_end_of_the_search() {
         Some(r#"SearchChanged("abc")"#),
         "{log:?}"
     );
+}
+
+/// The power flyout itself asks for Log out's second press, wherever the bar
+/// is: it lies over the status line when that is at the top.
+#[test]
+fn the_flyout_shows_that_log_out_asks_again() {
+    use icedtea_shell::launcher::PowerAction;
+    for bar_top in [false, true] {
+        let mut model = pinned_model();
+        model.bar_top = bar_top;
+        let frames = App::new(model, launcher_view::update, launcher_view::view)
+            .on_popup(launcher_view::menu_popup_message)
+            .with_sheet(style::sheet_for(Theme::Dark))
+            .with_fonts(FontDatabase::new())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(
+                SURFACE_SIZE,
+                Rc::new(ManualClock::new()),
+                vec![
+                    ScriptStep::Message(LauncherMsg::ContextMenuOpened {
+                        target: launcher_view::MenuTarget::Power,
+                        at: (f64::from(RAIL_PX), 0.0),
+                        node: "launcher_power".into(),
+                    }),
+                    ScriptStep::Message(LauncherMsg::MenuAnchorReady),
+                    ScriptStep::Capture,
+                    ScriptStep::Message(LauncherMsg::Power(PowerAction::Logout)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the launcher runs offscreen");
+        let red = |frame| {
+            let (width, height) = frames.size();
+            (0..width * height)
+                .filter_map(|at| frames.pixel(frame, at % width, at / width))
+                .filter(|px| (px.0, px.1, px.2) == (0x7a, 0x2e, 0x35))
+                .count()
+        };
+        assert_eq!(red(0), 0, "bar_top {bar_top}: at rest");
+        // A row of the flyout, less its text.
+        let row = launcher_view::MENU_WIDTH as usize * 34;
+        assert!(red(1) > row / 2, "bar_top {bar_top}: {} px", red(1));
+    }
 }
