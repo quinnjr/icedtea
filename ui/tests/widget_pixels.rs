@@ -2941,3 +2941,162 @@ fn a_buttons_release_handler_fires_for_a_click_on_its_label() {
         assert_eq!(*seen.borrow(), vec![BTN_LEFT], "clicked at x={x}");
     }
 }
+
+/// The columns and rows of `size` that differ between two frames.
+fn changed(frames: &Frames, one: usize, other: usize, size: (u32, u32)) -> Vec<(u32, u32)> {
+    (0..size.1)
+        .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(one, x, y) != frames.pixel(other, x, y))
+        .collect()
+}
+
+#[test]
+fn a_check_buttons_label_is_drawn_beside_the_box_and_follows_the_model() {
+    use icedtea_ui::view::builders::check_button;
+
+    let size = (160, 40);
+    let frames = run(
+        "",
+        |model: &mut &'static str, text: &'static str| {
+            *model = text;
+            Cmd::None
+        },
+        |model: &&'static str| check_button(model),
+        size,
+        vec![
+            ScriptStep::Message("Remember"),
+            ScriptStep::Capture,
+            ScriptStep::Message("Remembir"),
+            ScriptStep::Capture,
+        ],
+    );
+    let ink = |frame: usize| {
+        let ground = frames.pixel(frame, 0, 0);
+        (0..size.0)
+            .filter(|&x| (0..size.1).any(|y| frames.pixel(frame, x, y) != ground))
+            .collect::<Vec<_>>()
+    };
+    let columns = ink(0);
+    let span = columns.last().unwrap() - columns[0];
+    assert!(span > 40, "a box and a word, not only a box: {span}");
+    let changed = changed(&frames, 0, 1, size);
+    assert!(!changed.is_empty(), "the label follows the model");
+    let box_end = columns[0] + 14;
+    assert!(!columns.contains(&(box_end + 4)), "and a gap: {columns:?}");
+    assert!(changed.iter().all(|&(x, _)| x > box_end), "beside the box");
+}
+
+#[test]
+fn a_scale_draws_its_value_and_its_marks_outside_the_trough() {
+    use icedtea_ui::view::builders::scale;
+    use icedtea_ui::widgets::Position;
+    use icedtea_ui::widgets::scale::ScaleExt;
+
+    let size = (220, 120);
+    let frames = run(
+        0,
+        |model: &mut i32, step: i32| {
+            *model = step;
+            Cmd::None
+        },
+        |model: &i32| {
+            let view = scale(0.0, 100.0).draw_value(true).digits(0).mark(
+                50.0,
+                Position::Bottom,
+                Some("half"),
+            );
+            match model {
+                0 => view.value(0.0),
+                1 => view.value(100.0),
+                _ => view.mark(100.0, Position::Bottom, Some("all")),
+            }
+        },
+        size,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(1),
+            ScriptStep::Capture,
+            ScriptStep::Message(2),
+            ScriptStep::Capture,
+        ],
+    );
+    let ground = frames.pixel(0, 0, 0);
+    let rows: Vec<u32> = (0..size.1)
+        .filter(|&y| (0..size.0).any(|x| frames.pixel(0, x, y) != ground))
+        .collect();
+    assert!(rows.len() > 25, "a value, a mark and its label: {rows:?}");
+    let moved = changed(&frames, 0, 1, size);
+    let top = rows[0];
+    assert!(
+        moved.iter().any(|&(x, y)| y < top + 12 && x > 150),
+        "the value goes with the slider"
+    );
+    let bottom = *rows.last().unwrap();
+    let marked = changed(&frames, 0, 2, size);
+    assert!(
+        marked.iter().any(|&(x, y)| y + 12 > bottom && x > 150),
+        "a mark can be added later"
+    );
+}
+
+#[test]
+fn a_press_on_a_scale_is_measured_along_the_trough_and_not_along_its_value() {
+    use icedtea_ui::view::builders::scale;
+    use icedtea_ui::widgets::Position;
+    use icedtea_ui::widgets::scale::ScaleExt;
+
+    let size = (240, 40);
+    let pressed_at = |x: u32| {
+        run(
+            500.0,
+            |model: &mut f64, value: f64| {
+                *model = value;
+                Cmd::None
+            },
+            |model: &f64| {
+                scale(0.0, 1000.0)
+                    .value(*model)
+                    .draw_value(true)
+                    .value_pos(Position::Left)
+                    .on_value_changed(|value| value)
+            },
+            size,
+            vec![
+                ScriptStep::Capture,
+                ScriptStep::Event(InputEvent::PointerEnter {
+                    x: f64::from(x),
+                    y: 20.0,
+                    serial: 1,
+                    target: icedtea_ui::window::SurfaceTarget::Window,
+                }),
+                ScriptStep::Event(InputEvent::PointerButton {
+                    button: 0x110,
+                    pressed: true,
+                    serial: 2,
+                    time_ms: 0,
+                }),
+                ScriptStep::Capture,
+            ],
+        )
+    };
+    // The highlight ends in the middle of the trough.
+    let highlight = |frames: &Frames, frame: usize| {
+        let row: Vec<_> = (0..size.0).map(|x| frames.pixel(frame, x, 20)).collect();
+        let runs = row.chunk_by(|a, b| a == b).scan(0, |start, run| {
+            *start += run.len() as u32;
+            Some((*start - run.len() as u32, *start, run[0]))
+        });
+        runs.filter(|&(_, _, pixel)| pixel != row[0])
+            .max_by_key(|(start, end, _)| end - start)
+            .map(|(start, end, _)| (start, end))
+            .expect("a highlight")
+    };
+    let (start, middle) = highlight(&pressed_at(0), 0);
+    assert!(middle - start > 60, "{start}..{middle}");
+    let quarter = (start + middle) / 2;
+    let (_, end) = highlight(&pressed_at(quarter), 1);
+    assert!(
+        end.abs_diff(quarter) <= 2,
+        "at {quarter}, and it is at {end}"
+    );
+}

@@ -1,7 +1,7 @@
 //! What a widget that lays text out keeps of it between two measures.
 
 use crate::css::computed::{ComputedStyle, ResolveEnv};
-use crate::text::{TextLayout, TextStyle};
+use crate::text::{Ellipsize, FontDatabase, TextLayout, TextStyle, WrapMode};
 
 /// How many layouts are kept besides the current one.
 const OTHER_WIDTHS: usize = 7;
@@ -91,6 +91,64 @@ impl Layouts {
             }
             self.others.push((last, was));
         }
+    }
+}
+
+/// A short text that a widget draws itself, in one line and its own font.
+pub struct Caption {
+    text: String,
+    style: TextStyle,
+    layout: Option<TextLayout>,
+}
+
+impl Caption {
+    /// `text`, in the initial font until the first [`Caption::restyle`].
+    #[must_use]
+    pub fn new(text: &str, env: &ResolveEnv) -> Self {
+        Caption {
+            text: text.to_owned(),
+            style: TextStyle::from_computed(&ComputedStyle::initial(env)),
+            layout: None,
+        }
+    }
+
+    /// Show `text` from now on.
+    pub fn set(&mut self, text: &str) {
+        if self.text != text {
+            text.clone_into(&mut self.text);
+            self.layout = None;
+        }
+    }
+
+    /// Take the font from the widget's computed style.
+    pub fn restyle(&mut self, style: &ComputedStyle) {
+        let style = TextStyle::from_computed(style);
+        if style != self.style {
+            self.style = style;
+            self.layout = None;
+        }
+    }
+
+    /// The text, laid out if it was not.
+    pub fn layout(&mut self, fonts: &mut FontDatabase) -> &TextLayout {
+        self.layout.get_or_insert_with(|| {
+            TextLayout::build(
+                &self.text,
+                &self.style,
+                fonts,
+                None,
+                WrapMode::None,
+                Ellipsize::None,
+            )
+        })
+    }
+
+    /// The size of the text, and nothing if there is no text.
+    pub fn size(&mut self, fonts: &mut FontDatabase) -> (f32, f32) {
+        if self.text.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.layout(fonts).size()
     }
 }
 

@@ -93,6 +93,8 @@ pub struct ProgressBarC {
     label: Option<LabelC>,
     /// `GtkProgressBar:text`; the percentage when there is none.
     shown: Option<Rc<str>>,
+    /// `GtkProgressBar:ellipsize`, for a label that is yet to be made.
+    ellipsize: Prop,
 }
 
 impl ProgressBarC {
@@ -100,6 +102,25 @@ impl ProgressBarC {
         match &self.shown {
             Some(text) => Rc::clone(text),
             None => Rc::from(format!("{:.0} %", self.used() * 100.0)),
+        }
+    }
+
+    /// `GtkProgressBar:show-text`: make the text, or take it away.
+    fn show_text<Msg: Clone + 'static>(&mut self, node: &Node, on: bool, cx: &mut BuildCx<'_>) {
+        if on == self.text.is_some() {
+            return;
+        }
+        self.label = None;
+        if let Some(text) = self.text.take() {
+            text.detach();
+        }
+        if on {
+            let text = Node::new("text");
+            node.insert_child(0, &text);
+            let mut props = Props::default();
+            props.set(PropName::Ellipsize, self.ellipsize.clone());
+            self.label = Some(<LabelC as Controller<Msg>>::build(&text, &props, cx));
+            self.text = Some(text);
         }
     }
 
@@ -164,11 +185,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let fraction = props.float(PropName::Fraction, 0.0);
-        let text = props.bool(PropName::ShowText, false).then(|| {
-            let text = Node::new("text");
-            node.append_child(&text);
-            text
-        });
         // `GtkProgressBar` implements `GtkOrientable`; this task exposes no
         // setter for it, so the node always carries the horizontal class
         // Adwaita's `progressbar.horizontal > trough` sizing rules key off —
@@ -179,13 +195,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         node.append_child(&trough);
         let progress = Node::new("progress");
         trough.append_child(&progress);
-        let label = text.as_ref().map(|node| {
-            let mut label_props = Props::default();
-            if let Some(mode) = props.get(PropName::Ellipsize) {
-                label_props.set(PropName::Ellipsize, mode.clone());
-            }
-            <LabelC as Controller<Msg>>::build(node, &label_props, cx)
-        });
         let mut this = ProgressBarC {
             pulsing: !fraction.is_finite(),
             fraction,
@@ -195,10 +204,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
             next_pulse: None,
             trough,
             progress,
-            text,
-            label,
+            text: None,
+            label: None,
             shown: props.str(PropName::Text).map(Rc::from),
+            ellipsize: props
+                .get(PropName::Ellipsize)
+                .cloned()
+                .unwrap_or(Prop::None),
         };
+        this.show_text::<Msg>(node, props.bool(PropName::ShowText, false), cx);
         this.apply(node);
         this.retext::<Msg>(cx);
         this
@@ -219,7 +233,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
                     _ => None,
                 };
             }
+            (PropName::ShowText, _) => {
+                self.show_text::<Msg>(node, matches!(value, Prop::Bool(true)), cx);
+            }
             (PropName::Ellipsize, _) => {
+                self.ellipsize = value.clone();
                 self.set_label::<Msg>(name, value, cx);
                 return;
             }
@@ -378,6 +396,34 @@ mod tests {
         props.set(PropName::Ellipsize, end);
         let mut c = <ProgressBarC as Controller<()>>::build(&node, &props, &mut hx.cx());
         assert!(width(&mut c, &mut hx) <= 60.0);
+    }
+
+    #[test]
+    fn the_text_comes_and_goes_with_show_text() {
+        let mut props = Props::default();
+        props.set(PropName::Fraction, Prop::Float(0.5));
+        let mut hx = Headless::new();
+        let node = crate::css::node::Node::new("progressbar");
+        let mut c = <ProgressBarC as Controller<()>>::build(&node, &props, &mut hx.cx());
+        let height = |c: &mut ProgressBarC, hx: &mut Headless| {
+            Controller::<()>::measure(c, (None, None), &mut hx.cx())
+                .unwrap()
+                .1
+        };
+        let bare = height(&mut c, &mut hx);
+        let set = |c: &mut ProgressBarC, hx: &mut Headless, value: Prop| {
+            Controller::<()>::set_prop(c, &node, PropName::ShowText, &value, &mut hx.cx());
+        };
+        for off in [Prop::Bool(false), Prop::None] {
+            set(&mut c, &mut hx, Prop::Bool(true));
+            assert_eq!(c.label.as_ref().unwrap().layout.text(), "50 %");
+            assert_eq!(&*node.child(0).unwrap().name(), "text");
+            assert!(height(&mut c, &mut hx) > bare);
+            set(&mut c, &mut hx, off);
+            assert!(c.label.is_none());
+            assert_eq!(node.child_count(), 1);
+            assert_eq!(height(&mut c, &mut hx), bare);
+        }
     }
 
     #[test]
