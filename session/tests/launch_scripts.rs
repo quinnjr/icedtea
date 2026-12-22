@@ -59,11 +59,9 @@ fn wayland_mode_succeeds_once_a_socket_exists() {
 #[test]
 fn wayland_mode_passes_over_a_socket_nobody_serves() {
     let runtime = tmpdir("wayland-stale");
-    let _stale = UnixListener::bind(runtime.join("wayland-0")).expect("bind socket");
-    fs::File::create(runtime.join("wayland-0.lock")).expect("the lock file left behind");
+    // Closed, but not unlinked.
+    drop(UnixListener::bind(runtime.join("wayland-0")).expect("bind socket"));
     let _live = UnixListener::bind(runtime.join("wayland-1")).expect("bind socket");
-    let lock = fs::File::create(runtime.join("wayland-1.lock")).expect("lock file");
-    lock.lock().expect("what libwayland does");
     let out = Command::new(wait_script())
         .arg("wayland")
         .env("XDG_RUNTIME_DIR", &runtime)
@@ -71,6 +69,34 @@ fn wayland_mode_passes_over_a_socket_nobody_serves() {
         .output()
         .expect("run");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "wayland-1");
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+/// libwayland gives up on a socket name whose lock somebody holds, for however
+/// short a time: the compositor would come back under another name.
+#[test]
+fn waiting_never_holds_the_lock_a_compositor_needs() {
+    let runtime = tmpdir("wayland-lock");
+    drop(UnixListener::bind(runtime.join("wayland-0")).expect("bind socket"));
+    let lock = fs::File::create(runtime.join("wayland-0.lock")).expect("lock file");
+    let mut waiters: Vec<_> = (0..3)
+        .map(|_| {
+            Command::new(wait_script())
+                .arg("wayland")
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("ICEDTEA_WAIT_TIMEOUT", "1")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("run")
+        })
+        .collect();
+    while waiters
+        .iter_mut()
+        .any(|waiter| waiter.try_wait().expect("wait").is_none())
+    {
+        lock.try_lock().expect("nobody else locks it");
+        lock.unlock().expect("unlock");
+    }
     let _ = fs::remove_dir_all(&runtime);
 }
 
@@ -282,5 +308,8 @@ fn session_start_imports_environment_then_starts_target() {
             && lines.contains(&"icedtea-session.target"),
         "systemctl argv was {argv:?}"
     );
+    // Before the start, or a compositor at its start limit is not even tried.
+    let at = |arg| lines.iter().position(|line| *line == arg);
+    assert!(at("reset-failed").is_some() && at("reset-failed") < at("start"));
     let _ = fs::remove_dir_all(&dir);
 }

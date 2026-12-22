@@ -4,7 +4,7 @@
 # The one command a login session runs: the session IS the systemd target.
 # `--wait` is load-bearing — whoever launched this command hands the display
 # over and only takes it back when the command exits, which is when the target
-# deactivates (it is bound to its compositor, which exits on logout).
+# deactivates (its compositor exiting, on logout, ends it).
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
@@ -12,5 +12,9 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 # import the graphical/session variables the DE reads before starting it. Best
 # effort: a minimal login with none of them set still starts the session.
 systemctl --user import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID || true
+
+# What the last session gave up on starts with a clean count: a compositor that
+# just reached its start limit would otherwise not be tried at all.
+systemctl --user reset-failed 'icedtea-*' || true
 
 exec systemctl --user start --wait icedtea-session.target
