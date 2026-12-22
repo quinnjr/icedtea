@@ -156,9 +156,32 @@ fn classify(msg: &zbus::message::Message) -> Option<NotifUpdate> {
         .ok()
 }
 
-/// The notification daemon could not be read (already logged).
+/// Why the notification daemon could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unreachable;
+pub enum ReadError {
+    /// No (usable) answer; worth another try. Already logged.
+    Unreachable,
+    /// Whoever owns the name does not have what was asked for: another
+    /// notification daemon. Asking it again gets the same answer.
+    Unsupported,
+}
+
+impl From<&zbus::Error> for ReadError {
+    fn from(err: &zbus::Error) -> Self {
+        const UNSUPPORTED: [&str; 3] = [
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ];
+        match err {
+            // (Our own daemon is all there before it takes the name.)
+            zbus::Error::MethodError(name, ..) if UNSUPPORTED.contains(&name.as_str()) => {
+                ReadError::Unsupported
+            }
+            _ => ReadError::Unreachable,
+        }
+    }
+}
 
 /// The notification command surface — abstracted so a test can inject a
 /// recording mock in place of the real D-Bus proxy.
@@ -174,8 +197,8 @@ pub trait NotifierCommands {
     /// Everything the stack is seeded from, as of one moment.
     ///
     /// # Errors
-    /// [`Unreachable`] when it could not be read; worth another try.
-    fn get_state(&self) -> Result<Snapshot, Unreachable>;
+    /// When it could not be read.
+    fn get_state(&self) -> Result<Snapshot, ReadError>;
     fn get_history(&self) -> Option<Vec<Notification>>;
     fn invoke_action(&self, key: NotificationKey, action: &str);
     /// Close `key` as the user's dismissal (reason 2), not a call's (3).
@@ -187,9 +210,8 @@ pub trait NotifierCommands {
     /// suppressed.
     ///
     /// # Errors
-    /// [`Unreachable`] when the daemon could not be read, which says nothing
-    /// about the card.
-    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, Unreachable>;
+    /// When the daemon could not be read, which says nothing about the card.
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError>;
     fn set_dnd(&self, on: bool);
 }
 
@@ -197,7 +219,7 @@ pub trait NotifierCommands {
 /// (a test's [`MockNotifier`]) serve the stack and the thread that resolves
 /// its cards at once.
 impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
-    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
         (**self).get_state()
     }
     fn get_history(&self) -> Option<Vec<Notification>> {
@@ -212,7 +234,7 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
     fn hold_expiry(&self, key: NotificationKey, hold: bool) {
         (**self).hold_expiry(key, hold);
     }
-    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, Unreachable> {
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
         (**self).get_notification(key)
     }
     fn set_dnd(&self, on: bool) {
@@ -263,14 +285,17 @@ impl NotifierProxy {
     }
 
     /// The one read behind them all, and its log line.
-    fn read<A, T>(&self, member: &str, args: &A) -> Result<T, Unreachable>
+    fn read<A, T>(&self, member: &str, args: &A) -> Result<T, ReadError>
     where
         A: serde::Serialize + zbus::zvariant::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
         self.link.read(ICEDTEA_IFACE, member, args).map_err(|err| {
-            tracing::warn!(?err, member, "a read failed");
-            Unreachable
+            let why = ReadError::from(&err);
+            if why == ReadError::Unreachable {
+                tracing::warn!(?err, member, "a read failed");
+            }
+            why
         })
     }
 
@@ -288,7 +313,7 @@ impl NotifierProxy {
 impl NotifierCommands for NotifierProxy {
     // zbus's #[interface] exposes Rust methods in PascalCase, so the wire
     // members are GetState/GetHistory/... .
-    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
         let (dnd, active, hidden, held) = self.read(GET_STATE_MEMBER, &())?;
         Ok(Snapshot {
             dnd,
@@ -306,7 +331,7 @@ impl NotifierCommands for NotifierProxy {
     fn dismiss(&self, key: NotificationKey) {
         self.fire(DISMISS_MEMBER, (key,));
     }
-    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, Unreachable> {
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
         let cards: Vec<Notification> = self.read(GET_NOTIFICATION_MEMBER, &(key,))?;
         Ok(cards.into_iter().next())
     }
@@ -407,7 +432,7 @@ fn record<T>(m: &Mutex<Vec<T>>, v: T) {
 }
 
 impl NotifierCommands for MockNotifier {
-    fn get_state(&self) -> Result<Snapshot, Unreachable> {
+    fn get_state(&self) -> Result<Snapshot, ReadError> {
         Ok(Snapshot {
             dnd: self.dnd(),
             active: snapshot(&self.active),
@@ -434,7 +459,7 @@ impl NotifierCommands for MockNotifier {
             }
         }
     }
-    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, Unreachable> {
+    fn get_notification(&self, key: NotificationKey) -> Result<Option<Notification>, ReadError> {
         Ok(self.active().into_iter().find(|n| n.key == key))
     }
     fn set_dnd(&self, on: bool) {
@@ -460,6 +485,10 @@ enum Popup {
     /// DND hides it. `seen` is whether it was [`Popup::Away`] before, which
     /// is where it returns to when DND lifts and the daemon re-announces it.
     Hidden { seen: bool },
+    /// The user closed it, and the daemon has yet to say so: it shows nowhere,
+    /// and what was read of the daemon before it heard does not bring it back.
+    /// It goes with the daemon's word, or a snapshot without it.
+    Dismissed,
 }
 
 /// One live card: what it says, and everything the stack knows about its
@@ -524,6 +553,9 @@ impl Card {
         if same && card.image.is_none() {
             card.image = was.image.clone();
         }
+        if same && was.is_dismissed() {
+            card.popup = Popup::Dismissed;
+        }
         (card, same && was.seen())
     }
 
@@ -539,6 +571,15 @@ impl Card {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    fn is_dismissed(&self) -> bool {
+        self.popup == Popup::Dismissed
+    }
+
+    /// Whether, for all the user knows, there still is such a notification.
+    pub(crate) fn is_live(&self) -> bool {
+        !self.closed && !self.is_dismissed()
     }
 
     /// Whether the user is done with this card's popup.
@@ -598,7 +639,7 @@ impl NotifModel {
     pub(crate) fn arrive(&mut self, n: Notification, image: Option<DecodedPicture>) {
         let was = self.take(n.key.id);
         let (mut card, seen) = Card::succeed(was, n, image);
-        card.go(self.place(card.n.urgency, seen));
+        card.go(self.place(&card, seen));
         self.insert(card);
         self.bound();
     }
@@ -614,14 +655,30 @@ impl NotifModel {
 
     /// Where a listed card's popup belongs, given whether the user is done
     /// with it.
-    fn place(&self, urgency: Urgency, seen: bool) -> Popup {
-        if self.dnd && urgency != Urgency::Critical {
+    fn place(&self, card: &Card, seen: bool) -> Popup {
+        if card.is_dismissed() {
+            Popup::Dismissed
+        } else if self.dnd && card.n.urgency != Urgency::Critical {
             Popup::Hidden { seen }
         } else if seen {
             Popup::Away
         } else {
             Popup::Up
         }
+    }
+
+    /// The user closed a card, which the daemon is being told: it is off the
+    /// stack and out of the center at once ([`Popup::Dismissed`]).
+    pub(crate) fn dismiss(&mut self, key: NotificationKey) {
+        if let Some(card) = self.find(key) {
+            card.go(Popup::Dismissed);
+        }
+    }
+
+    /// The cards the user closed that the daemon has not said it closed.
+    pub(crate) fn dismissed(&self) -> Vec<NotificationKey> {
+        let dismissed = self.cards.iter().filter(|card| card.is_dismissed());
+        dismissed.map(|card| card.n.key).collect()
     }
 
     /// The daemon closed a card: it is gone from the stack and the center.
@@ -644,7 +701,7 @@ impl NotifModel {
     /// Hide a DND-suppressed card's popup without closing it: the center
     /// entry survives. It rejoins via `Added` when DND lifts.
     pub fn apply_suppressed(&mut self, key: NotificationKey) {
-        if let Some(card) = self.outdated_by(key) {
+        if let Some(card) = self.outdated_by(key).filter(|card| !card.is_dismissed()) {
             let seen = card.seen();
             card.go(Popup::Hidden { seen });
         }
@@ -685,11 +742,14 @@ impl NotifModel {
         hidden: &[NotificationKey],
     ) {
         self.dnd = dnd;
+        let listed: BTreeSet<NotificationKey> = active.iter().map(|(n, _)| n.key).collect();
         self.reseed(active);
         // A hidden card the daemon does not list was closed, or replaced,
         // while no one was listening.
-        self.cards.retain(|card| {
-            !matches!(card.popup, Popup::Hidden { .. }) || hidden.contains(&card.n.key)
+        self.cards.retain(|card| match card.popup {
+            Popup::Hidden { .. } => hidden.contains(&card.n.key),
+            Popup::Dismissed => listed.contains(&card.n.key) || hidden.contains(&card.n.key),
+            Popup::Up | Popup::Away => true,
         });
     }
 
@@ -721,7 +781,7 @@ impl NotifModel {
             // A duplicate id in the set: the later one stands.
             self.take(n.key.id);
             let (mut card, seen) = Card::succeed(was, n, image);
-            card.go(self.place(card.n.urgency, seen));
+            card.go(self.place(&card, seen));
             self.insert(card);
         }
         for mut card in before {
@@ -729,8 +789,10 @@ impl NotifModel {
                 if !self.dnd || card.n.urgency == Urgency::Critical {
                     continue;
                 }
-                let seen = card.seen();
-                card.go(Popup::Hidden { seen });
+                if !card.is_dismissed() {
+                    let seen = card.seen();
+                    card.go(Popup::Hidden { seen });
+                }
             }
             self.insert(card);
         }
@@ -808,7 +870,7 @@ impl NotifModel {
     pub fn history(&self) -> Vec<&Notification> {
         self.cards
             .iter()
-            .filter(|card| !card.closed)
+            .filter(|card| card.is_live())
             .map(|card| &card.n)
             .collect()
     }
@@ -981,8 +1043,8 @@ mod tests {
     /// signals it, next to one that is given the whole set after each (as a
     /// reconnect would): whatever happens, both show the same cards.
     ///
-    /// Mutation check: have `arrive` push its card on top, or not go through
-    /// `Card::succeed`.
+    /// Mutation checks: have `arrive` push its card on top, or not go through
+    /// `Card::succeed`; forget there that a card was dismissed.
     #[test]
     fn a_stack_told_of_each_change_shows_what_a_reseeded_one_does() {
         use icedtea_notifications::store::{Change, Request, Store};
@@ -1033,6 +1095,26 @@ mod tests {
                         store.notify(request, replaces, now).1
                     }
                     (5, Some(key)) => {
+                        // By its app; or by the user, while what was read of
+                        // the daemon before that is still on its way.
+                        let card = told.card(key.id).filter(|card| card.is_up());
+                        if let Some(n) = card.map(|card| card.n.clone()) {
+                            log.push(format!("dismiss {key:?}"));
+                            told.dismiss(key);
+                            for _ in 0..pick(3) {
+                                if pick(2) == 0 {
+                                    let active = store.active().into_iter().map(|n| (n, None));
+                                    told.seed(store.dnd(), active.collect(), &store.suppressed());
+                                } else {
+                                    told.apply_added(n.clone());
+                                }
+                                let shows = |cards: Vec<&Notification>| {
+                                    cards.iter().any(|card| card.key == key)
+                                };
+                                let back = shows(told.visible()) || shows(told.history());
+                                assert!(!back, "seed {seed}: {log:#?}");
+                            }
+                        }
                         let closed = store.close(key, CloseReason::Dismissed);
                         closed.into_iter().collect()
                     }
@@ -1059,6 +1141,7 @@ mod tests {
                 };
                 reseed(&mut reseeded);
                 assert_eq!(told.visible(), reseeded.visible(), "seed {seed}: {log:#?}");
+                assert_eq!(told.dismissed(), [], "all confirmed; seed {seed}: {log:#?}");
                 // One that reconnects now and then is no different.
                 if pick(8) == 0 {
                     reseed(&mut told);

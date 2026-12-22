@@ -34,8 +34,11 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   re-announcing what DND hid pops them up again; the app notifying again
   does, unchanged content included). Each live card has one record holding
   its content and its popup's state: *up*, *away* (timed out, clicked away,
-  or pushed off by the per-app cap) or *hidden* by DND, which remembers
-  whether it was away before. The stack and the center are both read off
+  or pushed off by the per-app cap), *hidden* by DND, which remembers
+  whether it was away before, or *dismissed*: closed by the user, and shown
+  nowhere, until the daemon says it is closed too. A snapshot or a card read
+  before the daemon heard of the dismissal does not bring it back, and each
+  snapshot that still lists it has the daemon told again. The stack and the center are both read off
   those records. Each `Added` fetches its one card (`GetNotification`) and
   makes its icon off the stack's thread; the stack itself never waits on the
   bus or a file. The stack's commands and those reads share one connection, so
@@ -52,7 +55,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   the daemon's whole state is read (`GetState`: the active cards, DND, what DND
   hides, and the holds it has from us, all as of one moment) and handed to the
   surface as one message. A failed read is tried again after the same pauses,
-  without waiting for a signal. Until its first seed a surface lets go of no
+  without waiting for a signal. A daemon that does not have our interface
+  (another program's, on the same name) is asked once, and then left alone
+  until the name changes hands. Until its first seed a surface lets go of no
   hold and forgets no card. With each seed the holds it wants are compared with
   those the daemon has, so a lost hold is asked for again and a lost release
   repeated.
@@ -134,11 +139,15 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   notification is closed, and an action would reach no one.
 - The per-app cap passes over a card under the pointer, and puts it away
   shortly after the pointer leaves.
+- A word too long for a line goes on over the lines there are (`WordChar`), in
+  the summary as in the body.
 - A body is cut by the text it shows (400 characters), not by its markup, so
   a long link address never uses up the text behind it.
 - A body looks as its markup says: `<b>`, `<i>`, `<u>`, `<a>` (underlined) and
   `<span foreground|weight|size>`, which can make text smaller but not larger
-  (a card's height is bounded by its lines). `<br>` and a paragraph's end are
+  (a card's height is bounded by its lines), and whose weight counts to the
+  hundred: a font is matched by family, weight and slope alone, so no body asks
+  for more than twenty matches, whatever sizes it names. `<br>` and a paragraph's end are
   line breaks, and `<img>` is its `alt` text. Anything else between angle
   brackets is text (`<ann@example.org>`, `x < 5 and y > 3`), and shown. A closing
   tag ends the innermost open one of its name, so tags may overlap. An entity

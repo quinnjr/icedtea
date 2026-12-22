@@ -20,7 +20,7 @@ use icedtea_notifications::store::Store;
 use icedtea_notifications::{expiry, service};
 use icedtea_shell::bus_link::{Bus, CALL_TIMEOUT};
 use icedtea_shell::notif_client::{
-    NotifUpdate, NotifierCommands, NotifierProxy, Snapshot, Unreachable, mk_test_notification,
+    NotifUpdate, NotifierCommands, NotifierProxy, ReadError, Snapshot, mk_test_notification,
     test_key,
 };
 
@@ -274,6 +274,35 @@ fn listing(bus: &PrivateBus, id: u32) -> zbus::blocking::Connection {
         .expect("the daemon connects")
 }
 
+/// Another daemon on the name: its answer is told apart from none.
+///
+/// Mutation check: take every error for `Unreachable`.
+#[test]
+fn a_daemon_without_our_interface_is_known_for_one() {
+    /// The object is there, or not; the interface never is.
+    struct Other;
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Other {}
+    let Some(bus) = PrivateBus::new("foreign") else {
+        return;
+    };
+    let (proxy, updates) = connect(Bus::At(bus.address()));
+    for path in [icedtea_contract::NOTIF_PATH, "/elsewhere"] {
+        let other = bus
+            .builder()
+            .serve_at(path, Other)
+            .expect("serve")
+            .name(NOTIF_BUS_NAME)
+            .expect("name")
+            .build()
+            .expect("the daemon connects");
+        wait_for(&updates, &NotifUpdate::Up);
+        assert_eq!(proxy.get_state(), Err(ReadError::Unsupported), "{path}");
+        other.close().expect("leaves the bus");
+        wait_for(&updates, &NotifUpdate::Down);
+    }
+}
+
 /// One proxy through everything that can become of its daemon and its bus.
 /// While no one owns the name every read says so, instead of answering with an
 /// empty set (which would clear the stack).
@@ -296,10 +325,10 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
     assert_eq!(updates.try_recv().ok(), None, "nothing to say");
     assert_eq!(active(&proxy), None);
     assert_eq!(proxy.get_history(), None);
-    assert_eq!(proxy.get_state(), Err(Unreachable));
+    assert_eq!(proxy.get_state(), Err(ReadError::Unreachable));
     assert_eq!(
         proxy.get_notification(test_key(7)),
-        Err(Unreachable),
+        Err(ReadError::Unreachable),
         "not the same as a card that is gone"
     );
 

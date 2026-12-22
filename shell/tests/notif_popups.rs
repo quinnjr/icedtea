@@ -854,3 +854,31 @@ fn the_tallest_cards_fit_the_surface() {
         SURFACE_SIZE.1
     );
 }
+
+/// A word too long for a line goes on over the lines there are, as other text
+/// does, instead of ending at the first.
+///
+/// Mutation check: wrap the labels with `WrapMode::Word`.
+#[test]
+fn a_long_word_takes_the_lines_there_are() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let mut height = |id: u32, summary: &str, body: &str| {
+        let mut n = with_reply("app", id);
+        (n.summary, n.body) = (summary.into(), body.into());
+        stack.show(vec![n]);
+        stack.wait_for_alloc(&format!("notif_{id}"));
+        stack.wait(
+            |s| {
+                s.alloc(&format!("notif_{id}"))
+                    .filter(|r| r.3 > 0)
+                    .map(|r| r.3)
+            },
+            "laid out",
+        )
+    };
+    let words = height(1, &"word ".repeat(40), &"word ".repeat(70));
+    let one = height(2, &"w".repeat(200), &"w".repeat(350));
+    assert_eq!(one, words, "all the lines of both");
+    let short = height(3, "word", "word");
+    assert!(short < words, "{short} {words}");
+}
