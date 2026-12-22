@@ -5,15 +5,21 @@
 //! like the compositor's D-Bus service: the Wayland event loop runs on the main
 //! thread and the zbus service on its own, message-passing only.
 
+use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use icedtea_clipboard::{history, manager, service};
-use wayland_client::Connection;
+use wayland_client::backend::WaylandError;
+use wayland_client::{Connection, DispatchError};
 
 /// Max unpinned history entries kept.
 const HISTORY_MAX: usize = 50;
+
+/// The exit status if the compositor is gone, as it is after a logout. The unit does not
+/// take it for a failure.
+const COMPOSITOR_GONE: u8 = 75;
 
 fn main() -> ExitCode {
     let conn = Connection::connect_to_env().expect("no Wayland display (is WAYLAND_DISPLAY set?)");
@@ -27,9 +33,8 @@ fn main() -> ExitCode {
     let _dbus = service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx)
         .expect("failed to register org.icedtea.Clipboard (session bus? another daemon?)");
 
-    // Runs until the Wayland connection dies. That is a failure, whatever the
-    // compositor went away for: the unit restarts only what failed, and waits
-    // for the next compositor before it does.
+    // Runs until the Wayland connection dies. The unit starts it again then, and
+    // waits for the next compositor before it does.
     let ended = manager::run(
         conn,
         history::History::new(HISTORY_MAX),
@@ -40,7 +45,14 @@ fn main() -> ExitCode {
     );
     if let Err(err) = ended {
         eprintln!("icedtea-clipboard: the Wayland connection ended: {err}");
-        return ExitCode::FAILURE;
+        return match err {
+            DispatchError::Backend(WaylandError::Io(err))
+                if matches!(err.kind(), BrokenPipe | ConnectionReset) =>
+            {
+                ExitCode::from(COMPOSITOR_GONE)
+            }
+            _ => ExitCode::FAILURE,
+        };
     }
     ExitCode::SUCCESS
 }

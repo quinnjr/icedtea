@@ -1390,6 +1390,7 @@ dependencies = [
  "icedtea-contract",
  "icedtea-harness",
  "rustix 1.1.7",
+ "tempfile",
  "tracing",
  "wayland-client",
  "wayland-protocols-wlr",

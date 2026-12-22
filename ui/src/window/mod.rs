@@ -268,6 +268,21 @@ pub enum SurfaceError {
     Keymap,
 }
 
+impl SurfaceError {
+    /// Whether the compositor is gone, rather than anything wrong with this client.
+    #[must_use]
+    pub fn is_disconnect(&self) -> bool {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        use wayland_client::backend::WaylandError;
+        let (Self::Socket(err) | Self::Dispatch(DispatchError::Backend(WaylandError::Io(err)))) =
+            self
+        else {
+            return false;
+        };
+        matches!(err.kind(), BrokenPipe | ConnectionReset)
+    }
+}
+
 impl std::fmt::Display for SurfaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3751,6 +3766,27 @@ mod tests {
         let mut ragged = wire(&[4]);
         ragged.push(9);
         assert_eq!(SurfaceStates::from_wire(&ragged), SurfaceStates::ACTIVATED);
+    }
+
+    #[test]
+    fn only_a_dead_connection_is_a_disconnect() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, OutOfMemory};
+        use wayland_client::{DispatchError, backend::WaylandError};
+        for (kind, is_disconnect) in [
+            (BrokenPipe, true),
+            (ConnectionReset, true),
+            (OutOfMemory, false),
+        ] {
+            let backend = DispatchError::Backend(WaylandError::Io(kind.into()));
+            for err in [
+                SurfaceError::Socket(kind.into()),
+                SurfaceError::Dispatch(backend),
+            ] {
+                assert_eq!(err.is_disconnect(), is_disconnect, "{err:?}");
+            }
+        }
+        assert!(!SurfaceError::Closed.is_disconnect());
+        assert!(!SurfaceError::Shm(BrokenPipe.into()).is_disconnect());
     }
 
     #[test]
