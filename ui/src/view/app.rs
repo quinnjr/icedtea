@@ -2518,14 +2518,17 @@ fn route_surface<Msg: Clone + 'static>(
                             .as_ref()
                             .is_some_and(|drag| drag.session.is_dragging());
                     if !ends_drag {
-                        pending.push((
-                            node,
+                        // What was disabled while it was held does nothing.
+                        let release = if is_insensitive(&node) {
+                            Event::PointerCancel
+                        } else {
                             Event::PointerUp {
                                 button: *button,
                                 local,
                                 serial: *serial,
-                            },
-                        ));
+                            }
+                        };
+                        pending.push((node, release));
                     }
                     // M6: settling the drag slot. Armed-only is a click, so
                     // the slot just clears; a finished drag drops onto the
@@ -4587,6 +4590,54 @@ mod tests {
         let after = [To(10.0), Down, Show, Up, Down, Up];
         assert_eq!(run("replaced", &after), ["other"]);
         assert_eq!(run("without text", &[To(10.0), Down, Show, Up]), ["first"]);
+    }
+
+    /// A press on what is disabled before the release, itself or around it,
+    /// does nothing, and is over.
+    ///
+    /// Mutation check: have the release reach an insensitive node.
+    #[test]
+    fn a_press_ends_when_its_widget_is_disabled() {
+        use crate::view::builders::{box_, button, label, switch};
+        use crate::widgets::label::LabelExt as _;
+        use Step::{Down, Show, To, Up};
+        type Part = fn() -> View<Pressed>;
+        let parts: [Part; 3] = [
+            || button("WWWW").on_click(Pressed::Click("part")),
+            || {
+                switch(false)
+                    .width_request(40)
+                    .height_request(40)
+                    .on_toggle(|_| Pressed::Click("part"))
+            },
+            || {
+                label("<a href='a'>WWWW</a>")
+                    .markup(true)
+                    .valign(crate::layout::Align::Center)
+                    .on_activate_link(|_| Pressed::Click("part"))
+            },
+        ];
+        for part in parts {
+            for around in [false, true] {
+                let view = move |on: &bool| {
+                    let part = part();
+                    let filler = label("").hexpand(true);
+                    let part = if around { part } else { part.sensitive(*on) };
+                    let row = box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [part, filler],
+                    )
+                    .halign(crate::layout::Align::Fill)
+                    .vexpand(true);
+                    if around { row.sensitive(*on) } else { row }
+                };
+                let run = |script: &[Step]| pressed_through(true, view, |on| *on = !*on, script);
+                assert_eq!(run(&[To(10.0), Down, Up]), ["part"]);
+                assert!(run(&[To(10.0), Down, Show, Up]).is_empty());
+                let again = [To(10.0), Down, Show, Up, Show, Down, Up];
+                assert_eq!(run(&again), ["part"], "that press is over");
+            }
+        }
     }
 
     /// A link is opened by a press and a release on it, not by a release that
