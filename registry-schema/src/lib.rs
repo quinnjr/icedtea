@@ -200,8 +200,12 @@ impl Config {
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        let roots = [&[keybindings::ROOT], roots].concat();
-        replace(reg, &roots, &entries)
+        let roots: Vec<String> = [&[keybindings::ROOT], roots]
+            .concat()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        reg.replace(&roots, &entries)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -362,31 +366,6 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
     }
 }
 
-/// Write `entries`, and leave nothing else under the dynamic `roots`.
-///
-/// In this order, as they are two commits: whoever is saving may be killed in
-/// between, at a logout for one, and a row too many is better than none left.
-pub(crate) fn replace(
-    reg: &Registry,
-    roots: &[&str],
-    entries: &[(String, Value)],
-) -> Result<u64, RegistryError> {
-    let mut seq = if entries.is_empty() {
-        reg.seq()?
-    } else {
-        reg.set_many(entries)?
-    };
-    let mut stale = Vec::new();
-    for root in roots {
-        stale.extend(reg.list(root, true)?.into_iter().map(|(path, _)| path));
-    }
-    stale.retain(|path| !entries.iter().any(|(kept, _)| kept == path));
-    if !stale.is_empty() {
-        seq = reg.unset_many(&stale)?;
-    }
-    Ok(seq)
-}
-
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.
 ///
 /// Nothing type-checks these rows on the way in, so one that does not parse is
@@ -405,10 +384,15 @@ pub(crate) fn rows<T>(
         else {
             continue;
         };
-        let (value, _) = reg.get(&path)?;
-        let parsed = match value {
-            Value::Record(row) => parse(name, row, &path),
-            other => Err(RegistryError::TypeMismatch {
+        let parsed = match reg.get(&path) {
+            Ok((Value::Record(row), _)) => parse(name, row, &path),
+            // The row, or the registry? What is taken for missing here is
+            // removed by the next save, so only the row's own fault counts.
+            Err(err) => {
+                reg.seq()?;
+                Err(err)
+            }
+            Ok((other, _)) => Err(RegistryError::TypeMismatch {
                 path: path.clone(),
                 expected: icedtea_registry::Tag::Record,
                 got: other.tag(),
@@ -439,6 +423,51 @@ fn wrong(path: &str, expected: &str, got: Value) -> RegistryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row left by a newer build used to fail every load, which means
+    /// defaults, and then every save that would have repaired it.
+    #[test]
+    fn a_row_that_does_not_decode_costs_only_itself_and_the_next_save_drops_it() {
+        const KEYS: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("keys");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.redb");
+        let open = || {
+            let store = icedtea_registry::Store::open(&file, schema()).unwrap();
+            Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
+        };
+        let mut config = Config::default();
+        config.launcher.recency.insert("foot".into(), (3, 4));
+        config.save(&open()).unwrap();
+
+        let bad = [
+            (format!("{}/newer", launcher::RECENCY_ROOT), vec![250, 1]),
+            // A known type, cut short.
+            (
+                format!("{}/short", launcher::RECENCY_ROOT),
+                vec![icedtea_registry::Tag::Record.as_u8()],
+            ),
+            (format!("{}/empty", keybindings::ROOT), vec![]),
+        ];
+        let db = redb::Database::open(&file).unwrap();
+        let write = db.begin_write().unwrap();
+        for (path, bytes) in &bad {
+            write
+                .open_table(KEYS)
+                .unwrap()
+                .insert(path.as_str(), bytes.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+
+        let reg = open();
+        let loaded = Config::load(&reg).unwrap();
+        assert_eq!(loaded, config);
+        loaded.save(&reg).unwrap();
+        for (path, _) in &bad {
+            assert_eq!(reg.get_stored(path).unwrap(), None, "{path} is still there");
+        }
+    }
 
     #[test]
     fn the_first_party_schema_compiles_without_duplicates() {

@@ -200,6 +200,9 @@ D-Bus client can read a value it has no schema for.
   subtree.
 - `SetMany(changes: a(syv))` / `UnsetMany(paths: as)` — one transaction, one
   `seq`, one signal.
+- `Replace(roots: as, changes: a(syay))` — `SetMany` that also removes every
+  other key under `roots`, in the same transaction. Rows are found by key, so
+  one that no longer decodes is replaced or removed too.
 - `List(prefix, recurse) -> a(sy)` — paths and tags, cheap.
 - `Dump(prefix) -> a(syv)` — paths, tags and values.
 - `Spec(path) -> a{sv}` — description, type, default, and allowed range/enum for

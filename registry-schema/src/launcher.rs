@@ -183,7 +183,7 @@ impl LauncherConfig {
     /// the recency subtree is rewritten, so a removed app does not leave a
     /// dangling recency row.
     pub fn save(&self, reg: &Registry) -> Result<u64, RegistryError> {
-        crate::replace(reg, &[RECENCY_ROOT], &self.entries())
+        reg.replace(&[RECENCY_ROOT.to_string()], &self.entries())
     }
 }
 

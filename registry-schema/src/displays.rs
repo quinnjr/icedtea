@@ -152,7 +152,7 @@ impl DisplayConfig {
     /// leaves nothing behind.
     pub fn save_all(reg: &Registry, displays: &[DisplayConfig]) -> Result<u64, RegistryError> {
         let entries: Vec<(String, Value)> = displays.iter().flat_map(|d| d.entries()).collect();
-        crate::replace(reg, &[ROOT], &entries)
+        reg.replace(&[ROOT.to_string()], &entries)
     }
 }
 

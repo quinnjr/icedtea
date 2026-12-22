@@ -119,14 +119,24 @@ impl Registry {
         if let Some(store) = self.store() {
             return store.set_many(changes).map(|c| c.seq);
         }
-        let wire: Vec<(String, u8, Vec<u8>)> = changes
-            .iter()
-            .map(|(path, value)| {
-                let (tag, bytes) = encode_wire(value);
-                (path.clone(), tag, bytes)
-            })
-            .collect();
-        self.proxy().call("SetMany", &(wire,)).map_err(unavailable)
+        self.proxy()
+            .call("SetMany", &(encode_changes(changes),))
+            .map_err(unavailable)
+    }
+
+    /// Set `changes` and remove everything else under `roots`, as one commit
+    /// (see [`Store::replace`]).
+    pub fn replace(
+        &self,
+        roots: &[String],
+        changes: &[(String, Value)],
+    ) -> Result<u64, RegistryError> {
+        if let Some(store) = self.store() {
+            return store.replace(roots, changes).map(|(c, _)| c.seq);
+        }
+        self.proxy()
+            .call("Replace", &(roots, encode_changes(changes)))
+            .map_err(unavailable)
     }
 
     pub fn unset_many(&self, paths: &[String]) -> Result<u64, RegistryError> {
@@ -238,6 +248,16 @@ impl Registry {
             Backend::Direct(_) => unreachable!("direct handles never reach the proxy path"),
         }
     }
+}
+
+fn encode_changes(changes: &[(String, Value)]) -> Vec<(String, u8, Vec<u8>)> {
+    changes
+        .iter()
+        .map(|(path, value)| {
+            let (tag, bytes) = encode_wire(value);
+            (path.clone(), tag, bytes)
+        })
+        .collect()
 }
 
 fn encode_wire(value: &Value) -> (u8, Vec<u8>) {
