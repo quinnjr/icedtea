@@ -1868,11 +1868,19 @@ impl TextLayout {
         let Some(limit) = limit.filter(|_| end.ellipsize != Ellipsize::None) else {
             return whole;
         };
-        // Wrapping leaves the white space at the end of a paragraph out of its
-        // width too.
-        let seen = range.start + styled.text[range.clone()].trim_end().len();
-        if !end.force && styled.width(range.start..seen, fonts) <= limit {
-            return whole;
+        if !end.force {
+            if styled.width(range.clone(), fonts) <= limit {
+                return whole;
+            }
+            // Wrapping leaves the white space at the end of a paragraph out of
+            // its width too.
+            let seen = range.start..range.start + styled.text[range.clone()].trim_end().len();
+            if styled.width(seen.clone(), fonts) <= limit {
+                return Shown {
+                    head: seen,
+                    tail: None,
+                };
+            }
         }
 
         let (first, last) = (range.start, range.end);
@@ -3808,7 +3816,11 @@ mod tests {
         }
     }
 
-    /// Mutation check: have `ellipsize_line` measure the whole range.
+    /// Nor does it count for the width, which would push a right-to-left text
+    /// past the edge: its end is on the left.
+    ///
+    /// Mutation check: have `ellipsize_line` measure the whole range, or return
+    /// it.
     #[test]
     fn white_space_behind_a_line_that_fits_cuts_nothing() {
         let style = ui_style("label { font-size: 14px; }");
@@ -3816,12 +3828,17 @@ mod tests {
         let mut line = |source: &str, width, wrap| {
             super::TextLayout::build(source, &style, &mut db, width, wrap, super::Ellipsize::End)
         };
-        let limit = line("alpha bravo", None, super::WrapMode::None).size().0 + 1.0;
-        for wrap in [super::WrapMode::None, super::WrapMode::WordChar] {
-            for source in ["alpha bravo     ", "alpha bravo     \ntwo"] {
-                let shown = line(source, Some(limit), wrap);
-                let first = shown.display_line(0);
-                assert_eq!(first.trim_end(), "alpha bravo", "{source:?}");
+        for text in [
+            "alpha bravo",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+        ] {
+            let limit = line(text, None, super::WrapMode::None).size().0 + 1.0;
+            for wrap in [super::WrapMode::None, super::WrapMode::WordChar] {
+                for behind in ["     ", "     \ntwo"] {
+                    let shown = line(&format!("{text}{behind}"), Some(limit), wrap);
+                    assert_eq!(shown.display_line(0), text, "{behind:?}");
+                    assert!(shown.size().0 <= limit, "{text:?}, {behind:?}");
+                }
             }
         }
     }
