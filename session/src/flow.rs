@@ -292,8 +292,8 @@ pub struct LockFlow {
     budget: Duration,
     /// Shows the user what is wrong.
     tell: OnceLock<Arc<Tell>>,
-    /// Whether the user was told that this policy locks nothing.
-    told_no_locker: AtomicBool,
+    /// See [`Self::policy_trouble`].
+    policy_trouble: Mutex<Option<Trouble>>,
     /// Held from the start of a locker until it is known as one, from when it is no
     /// longer known until it is reaped, and while those are looked for, and reaped,
     /// that are not. So each has one owner that reaps it, and nobody signals a pid
@@ -387,7 +387,7 @@ impl LockFlow {
             poll_interval,
             budget,
             tell: OnceLock::new(),
-            told_no_locker: AtomicBool::new(false),
+            policy_trouble: Mutex::new(None),
             children: Mutex::new(()),
             adopts: AtomicBool::new(false),
             #[cfg(test)]
@@ -417,7 +417,6 @@ impl LockFlow {
     /// Go by this policy from now on. What was to be locked meanwhile, is.
     pub fn set_policy(&self, policy: Power) {
         *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = Ok(policy);
-        self.told_no_locker.store(false, Ordering::Relaxed);
         self.bell.retry_now();
     }
 
@@ -450,11 +449,16 @@ impl LockFlow {
         }
     }
 
-    /// Tell the user that there is no locker, though something was to lock by
-    /// itself: once, and not at each time.
-    pub fn tell_no_locker_once(&self) {
-        if !self.told_no_locker.swap(true, Ordering::Relaxed) {
-            self.tell(Trouble::NoLocker);
+    /// What is wrong with the policy now, if anything is. The user is told, but not
+    /// again of what they were told last, unless it was gone meanwhile.
+    pub fn policy_trouble(&self, trouble: Option<Trouble>) {
+        let mut last = self
+            .policy_trouble
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = std::mem::replace(&mut *last, trouble);
+        if let Some(trouble) = trouble.filter(|_| trouble != before) {
+            self.tell(trouble);
         }
     }
 
@@ -660,7 +664,7 @@ impl LockFlow {
             Decision::NoOp(why) => {
                 tracing::warn!(reason = ?reason, why, "not locking");
                 if !has_locker && (policy.lock_before_sleep || reason == LockReason::Idle) {
-                    self.tell_no_locker_once();
+                    self.policy_trouble(Some(Trouble::NoLocker));
                 }
                 false
             }

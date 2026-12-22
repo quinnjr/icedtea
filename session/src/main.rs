@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use icedtea_registry::RegistryError;
 use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::LockFlow;
 use icedtea_session::idle;
@@ -225,50 +226,53 @@ const POLICY_BUDGET: Duration = Duration::from_secs(10);
 
 /// Go by the policy that is set, and by each that is set later.
 fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<()> {
-    let started = Instant::now();
+    let set_timeout = move |timeout_ms| idle.set_timeout(timeout_ms);
+    power::follow(None, go_by(flow, set_timeout, Instant::now()))?;
+    Ok(())
+}
+
+/// What does so with what was read of it, since `started`.
+fn go_by(
+    flow: Arc<LockFlow>,
+    set_timeout: impl Fn(Option<u64>),
+    started: Instant,
+) -> impl FnMut(Result<Policy, RegistryError>) {
     let mut is_known = false;
-    let mut was_told = false;
-    let mut told_damaged = Vec::new();
-    power::follow(None, move |policy| match policy {
+    move |policy| match policy {
         Ok(Policy { power, damaged }) => {
             is_known = true;
             let locker = power.locker_command.as_deref().unwrap_or("(none)");
             tracing::info!(locker, "read the power policy");
-            let wants_idle_lock = power.lock_idle_timeout_ms.is_some();
-            let has_locker = power.locker_command.is_some();
-            idle.set_timeout(power.lock_idle_timeout_ms);
-            flow.set_policy(power);
             if !damaged.is_empty() {
                 tracing::error!(?damaged, "damaged lock settings; locking all the same");
-                if has_locker && damaged != told_damaged {
-                    flow.tell(Trouble::PolicyDamaged);
-                }
             }
-            told_damaged = damaged;
-            if wants_idle_lock && !has_locker {
-                flow.tell_no_locker_once();
-            }
+            let trouble = if power.locker_command.is_none() {
+                power.lock_idle_timeout_ms.map(|_| Trouble::NoLocker)
+            } else if damaged.contains(&power::LOCKER_COMMAND) {
+                Some(Trouble::LockerRemembered)
+            } else {
+                (!damaged.is_empty()).then_some(Trouble::PolicyDamaged)
+            };
+            set_timeout(power.lock_idle_timeout_ms);
+            flow.set_policy(power);
+            flow.policy_trouble(trouble);
         }
         // There may be a locker, so it does not count as there being none. Trying again
         // does not help, so the user hears of it at once.
         Err(err) if power::is_damage(&err) => {
             tracing::error!(%err, "the locker_command is damaged; trying again");
-            is_known = false;
+            is_known = true;
             flow.forget_policy(Trouble::LockerDamaged);
-            if !std::mem::replace(&mut was_told, true) {
-                flow.tell(Trouble::LockerDamaged);
-            }
+            flow.policy_trouble(Some(Trouble::LockerDamaged));
         }
         // What was known before still holds.
         Err(err) => {
             tracing::error!(%err, is_known, "cannot read the power policy; trying again");
-            if !is_known && !was_told && started.elapsed() >= POLICY_BUDGET {
-                was_told = true;
-                flow.tell(Trouble::NoPolicy);
+            if !is_known && started.elapsed() >= POLICY_BUDGET {
+                flow.policy_trouble(Some(Trouble::NoPolicy));
             }
         }
-    })?;
-    Ok(())
+    }
 }
 
 /// Another daemon is there and locks. The service manager starts this one again from
@@ -320,7 +324,79 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
 mod tests {
     use std::process::ExitCode;
 
-    use super::{call_outcome, parse_subcommand};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use icedtea_registry::{RegistryError, Tag};
+    use icedtea_registry_schema::power::{self, Policy, Power};
+    use icedtea_session::flow::LockFlow;
+    use icedtea_session::logind::RecordingLogind;
+    use icedtea_session::notice::Trouble;
+    use icedtea_session::wm_client::RecordingWm;
+
+    use super::{POLICY_BUDGET, call_outcome, go_by, parse_subcommand};
+
+    /// The user hears of each trouble that is new, whatever they were told before, and
+    /// not again of one that is still there.
+    // Mutation check: tell only the first, or do not forget the one that is gone.
+    #[test]
+    fn each_trouble_with_the_policy_is_told_once_until_it_is_gone() {
+        use Trouble::{LockerDamaged, LockerRemembered, NoLocker, NoPolicy, PolicyDamaged};
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let wm = Arc::new(RecordingWm::new(false));
+        let flow = Arc::new(LockFlow::without_policy(logind, wm));
+        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |trouble| sink.lock().unwrap().push(trouble)));
+        let started = Instant::now() - POLICY_BUDGET;
+        let mut hear = go_by(flow, |_| {}, started);
+        let policy = |locker: Option<&str>, idle, damaged: &[&'static str]| {
+            Ok(Policy {
+                power: Power {
+                    locker_command: locker.map(str::to_string),
+                    lock_idle_timeout_ms: idle,
+                    lock_before_sleep: true,
+                },
+                damaged: damaged.to_vec(),
+            })
+        };
+        let mine = Some("mine");
+        let away = || Err(RegistryError::Unavailable("away".to_string()));
+        let damaged = || {
+            Err(RegistryError::TypeMismatch {
+                path: power::LOCKER_COMMAND.to_string(),
+                expected: Tag::Str,
+                got: Tag::Bool,
+            })
+        };
+        let idle = power::LOCK_IDLE_TIMEOUT_MS;
+        for (heard, news) in [
+            (away(), Some(NoPolicy)),
+            (away(), None),
+            (damaged(), Some(LockerDamaged)),
+            (damaged(), None),
+            (away(), None),
+            (damaged(), None),
+            (policy(mine, None, &[]), None),
+            (damaged(), Some(LockerDamaged)),
+            (policy(mine, None, &[idle]), Some(PolicyDamaged)),
+            (policy(mine, Some(1), &[idle]), None),
+            (
+                policy(mine, None, &[power::LOCKER_COMMAND, idle]),
+                Some(LockerRemembered),
+            ),
+            (away(), None),
+            (policy(None, Some(1), &[]), Some(NoLocker)),
+            (policy(None, Some(2), &[]), None),
+            (policy(None, None, &[]), None),
+            (policy(None, Some(2), &[]), Some(NoLocker)),
+        ] {
+            let what = format!("{heard:?}");
+            hear(heard);
+            let new = std::mem::take(&mut *told.lock().unwrap());
+            assert_eq!(new, Vec::from_iter(news), "{what}");
+        }
+    }
 
     #[test]
     fn subcommands_map_to_their_session_wire_members() {

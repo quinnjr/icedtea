@@ -987,13 +987,13 @@ pub struct State {
     /// `output_configuration_applied`, which is handed no id. `destroyed` prunes
     /// this.
     pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
-    /// See [`Self::settle_stand_in`]: the output that the user disabled and that is
-    /// on all the same, as there is no other.
-    stand_in: Option<wlr::OutputId>,
+    /// See [`Self::settle_stand_in`]: the outputs that the user disabled and that are
+    /// on all the same, as there is no other or as they could not be switched off.
+    stand_in: Vec<wlr::OutputId>,
     /// Whether outputs came or went since that was looked at.
     outputs_changed: bool,
     /// When to try again to light an output, if none is on and none could be lit, or to
-    /// switch off the one that stood in, and how long that was waited for.
+    /// switch off one that is not to be on, and how long that was waited for.
     relight: Option<(std::time::Instant, std::time::Duration)>,
     /// The outputs that got another mode or transform in this turn of the loop.
     /// wlroots drops from a commit what is so already.
@@ -1011,7 +1011,7 @@ pub struct State {
     /// output by itself.
     #[doc(hidden)]
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether [`Self::settle_stand_in`] is to fail to switch off an output.
+    /// Whether [`Self::disable_output`] is to fail.
     cannot_disable_for_test: bool,
     /// The name of an output that gets no frame, as one whose commits all fail.
     #[doc(hidden)]
@@ -1621,7 +1621,7 @@ impl State {
             last_request: HashMap::new(),
             pending_test_action: None,
             off_outputs: HashMap::new(),
-            stand_in: None,
+            stand_in: Vec::new(),
             outputs_changed: false,
             relight: None,
             reshaped: Vec::new(),
@@ -4634,17 +4634,19 @@ impl State {
         lit.sort_by(|a, b| b.0.cmp(&a.0));
         for (name, id, index, is_enabled) in lit {
             if !is_enabled && self.outputs.len() > 1 {
-                match runtime.output(id).map(|output| output.disable()) {
+                match self.disable_output(&runtime, id) {
                     Some(Ok(())) => self.output_went_off(id, name, OffReason::Disabled),
                     Some(Err(err)) => {
                         tracing::error!(%err, %name, "cannot switch off the disabled output");
+                        self.stand_in.push(id);
+                        self.relight_later(std::time::Instant::now(), None);
                     }
                     None => {}
                 }
                 continue;
             }
             if !is_enabled {
-                self.stand_in = Some(id);
+                self.stand_in.push(id);
             }
             // If that fails it is on still, as it was.
             let _ = self.relight_output(&runtime, index, &name);
@@ -4919,9 +4921,7 @@ impl State {
         let index = self.output_ids.remove(&id);
         let dead = index.and_then(|index| self.outputs.remove(&index));
         self.off_outputs.insert(id, OffOutput { name, why });
-        if self.stand_in == Some(id) {
-            self.stand_in = None;
-        }
+        self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
         if let Some(dead) = dead {
             self.migrate_windows_from(dead.geometry);
@@ -4957,28 +4957,30 @@ impl State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
-        if let Some(id) = self.stand_in
-            && self.outputs.len() > 1
-        {
-            let index = self.output_ids.get(&id);
-            let name = index.and_then(|index| self.outputs.get(index).map(|o| o.name.clone()));
-            let output = runtime.output(id);
-            let disabled = output.map(|output| match self.cannot_disable_for_test {
-                true => Err(wlr::Error::Operation("not disabled, for a test")),
-                false => output.disable(),
-            });
-            match (disabled, name) {
-                (Some(Ok(())), Some(name)) => {
-                    tracing::info!(%name, "another output is on; switching off the disabled one");
-                    self.output_went_off(id, name, OffReason::Disabled);
-                    self.settle_outputs(&runtime);
+        if !self.stand_in.is_empty() && self.outputs.len() > 1 {
+            let mut has_failed = false;
+            for id in self.stand_in.clone() {
+                if self.outputs.len() < 2 {
+                    break;
                 }
-                // It is on, and still not to be.
-                (Some(Err(err)), _) => {
-                    tracing::error!(%err, "cannot switch off the output");
-                    self.relight_later(now, waited.map(|(_, delay)| delay));
+                let index = self.output_ids.get(&id);
+                let name = index.and_then(|index| self.outputs.get(index).map(|o| o.name.clone()));
+                match (self.disable_output(&runtime, id), name) {
+                    (Some(Ok(())), Some(name)) => {
+                        tracing::info!(%name, "another output is on; switching off the disabled one");
+                        self.output_went_off(id, name, OffReason::Disabled);
+                        self.settle_outputs(&runtime);
+                    }
+                    // It is on, and still not to be.
+                    (Some(Err(err)), _) => {
+                        tracing::error!(%err, "cannot switch off the output");
+                        has_failed = true;
+                    }
+                    _ => self.stand_in.retain(|other| *other != id),
                 }
-                _ => self.stand_in = None,
+            }
+            if has_failed {
+                self.relight_later(now, waited.map(|(_, delay)| delay));
             }
         } else if self.outputs.is_empty() {
             let mut off: Vec<(OffReason, String, wlr::OutputId)> = self
@@ -4991,7 +4993,8 @@ impl State {
                 match self.light_and_adopt(&runtime, id, &name) {
                     Some(Ok(())) => {
                         tracing::warn!(%name, ?why, "no other output is on; switching this one on");
-                        self.stand_in = (why == OffReason::Disabled).then_some(id);
+                        self.stand_in
+                            .extend((why == OffReason::Disabled).then_some(id));
                         self.settle_outputs(&runtime);
                         break;
                     }
@@ -5003,6 +5006,15 @@ impl State {
                 self.relight_later(now, waited.map(|(_, delay)| delay));
             }
         }
+    }
+
+    /// Switch off an output. `None` if it is gone.
+    fn disable_output(&self, runtime: &wlr::Runtime, id: wlr::OutputId) -> Option<wlr::Result<()>> {
+        let output = runtime.output(id)?;
+        Some(match self.cannot_disable_for_test {
+            true => Err(wlr::Error::Operation("not disabled, for a test")),
+            false => output.disable(),
+        })
     }
 
     /// Have [`Self::settle_stand_in`] try again, after twice as long as it `waited`.
@@ -7674,9 +7686,7 @@ impl wlr::OutputHandler for State {
         // same name must not find the dead id.
         self.off_outputs.remove(&id);
         self.outputs_changed = true;
-        if self.stand_in == Some(id) {
-            self.stand_in = None;
-        }
+        self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
         // `remove` on an unknown id, not indexing: this can name an output
         // this handler was never told about (see the library's own docs), and
@@ -7797,14 +7807,14 @@ impl wlr::OutputHandler for State {
             let old_geometry = self.outputs.get(&index).map(|o| o.geometry);
 
             if head.enabled {
-                let stand_in = self.stand_in.and_then(|id| self.output_ids.get(&id));
-                if stand_in == Some(&index) {
+                let mut stand_in = self.stand_in.iter().copied();
+                if let Some(id) = stand_in.find(|id| self.output_ids.get(id) == Some(&index)) {
                     if !self.is_news(&runtime, std::slice::from_ref(head)) {
                         unchanged.push(head_name.to_string());
                         continue;
                     }
                     // The user wants it like this, and so wants it.
-                    self.stand_in = None;
+                    self.stand_in.retain(|other| *other != id);
                 }
                 // Re-derive from the layout box wlroots just committed; fall
                 // back to the head's own reported mode/position, then to the
@@ -7863,7 +7873,7 @@ impl wlr::OutputHandler for State {
                     // transform/position on the next boot.
                     unchanged.push(head_name.to_string());
                     if let Some(id) = self.relight_output(&runtime, index, head_name) {
-                        let why = match self.stand_in == Some(id) {
+                        let why = match self.stand_in.contains(&id) {
                             true => OffReason::Disabled,
                             false => OffReason::Failed,
                         };
@@ -17271,7 +17281,7 @@ mod tests {
                     assert!(state.output_ids.contains_key(&lit), "{why:?}");
                     assert_eq!(state.outputs.len(), 1);
                     assert!(runtime.output_layout_box(lit).is_some(), "it is on");
-                    assert_eq!(state.stand_in, stands_in.then_some(lit));
+                    assert_eq!(state.stand_in, Vec::from_iter(stands_in.then_some(lit)));
                 },
             );
         }
@@ -17289,12 +17299,12 @@ mod tests {
                 let mut ids = state.output_ids.iter();
                 let (id, index) = ids.next().expect("one");
                 let (id, name) = (*id, state.outputs[index].name.clone());
-                state.stand_in = Some(id);
+                state.stand_in = vec![id];
                 state.cannot_disable_for_test = true;
                 state.outputs_changed = true;
                 state.should_stop();
                 assert!(state.output_ids.contains_key(&id), "control");
-                assert_eq!(state.stand_in, Some(id), "it is still not to be on");
+                assert_eq!(state.stand_in, [id], "it is still not to be on");
 
                 state.cannot_disable_for_test = false;
                 state.should_stop();
@@ -17304,7 +17314,39 @@ mod tests {
                 state.should_stop();
                 assert!(!state.output_ids.contains_key(&id));
                 assert_eq!(state.off_outputs[&id].name, name);
-                assert_eq!((state.stand_in, state.relight), (None, None));
+                assert!(state.stand_in.is_empty() && state.relight.is_none());
+            },
+        );
+    }
+
+    /// All but one are saved as disabled, and none of those goes off at first.
+    // Mutation check: only log that, or remember only one.
+    #[test]
+    fn saved_displays_that_cannot_be_switched_off_are_tried_again() {
+        use wlr::LoopHandler as _;
+        with_headless_outputs(
+            3,
+            |_| {},
+            move |state, _| {
+                let mut names: Vec<_> = state.outputs.values().map(|o| o.name.clone()).collect();
+                names.sort();
+                let heads: Vec<_> = names
+                    .iter()
+                    .map(|name| head(name, name == &names[0]))
+                    .collect();
+                state.upsert_displays_from_heads(&heads);
+                state.cannot_disable_for_test = true;
+                state.apply_saved_displays(&[]);
+                state.should_stop();
+                assert_eq!(state.outputs.len(), 3, "control");
+
+                state.cannot_disable_for_test = false;
+                let (at, _) = state.relight.as_mut().expect("it is tried again");
+                *at = std::time::Instant::now();
+                state.should_stop();
+                let on: Vec<_> = state.outputs.values().map(|o| o.name.clone()).collect();
+                assert_eq!(on, names[..1]);
+                assert!(state.stand_in.is_empty() && state.relight.is_none());
             },
         );
     }

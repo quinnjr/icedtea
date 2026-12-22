@@ -1,5 +1,5 @@
 //! A live D-Bus round-trip against the real `icedtea-notifications` binary
-//! spawned as a subprocess on the real session bus -- the same posture as
+//! spawned as a subprocess on a session bus of the test's own -- the same posture as
 //! `settings/tests/live_apply.rs` (spawns `icedtea-compositor`, not an
 //! in-process harness) and `shell/tests/live_dbus.rs` (proves the real wire
 //! members, not a mock). This is milestone N3's integration test: it drives
@@ -11,10 +11,10 @@
 //! `#[interface]` wiring (member names, signal shapes, bus-name-conflict
 //! exit) is otherwise only checked by hand with `busctl`.
 //!
-//! Skipped (visibly) only when the session bus is unavailable or
-//! `org.freedesktop.Notifications` is already owned (a real daemon --
-//! mako, dunst, a stray previous instance, or another test run -- is
-//! running).
+//! Skipped (visibly) only without a `dbus-daemon`.
+
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -233,19 +233,12 @@ const CRITICAL: (&str, Value<'static>) = ("urgency", Value::U8(2));
 
 #[test]
 fn full_notify_lifecycle_over_the_real_bus() {
-    let probe = match Connection::session() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("SKIP: no session bus available ({err})");
-            return;
-        }
-    };
-    if wait_for_name_owner(&probe, NOTIF_BUS_NAME, Duration::from_millis(1)) {
-        eprintln!(
-            "SKIP: {NOTIF_BUS_NAME} is already owned -- a real notification daemon is running"
-        );
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
         return;
-    }
+    };
+    private_bus::point_session_bus_at(&bus.address);
+    let probe = Connection::session().expect("the bus");
 
     let child = Command::new(daemon_binary())
         .stdin(Stdio::null())

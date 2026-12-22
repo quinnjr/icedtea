@@ -357,8 +357,11 @@ impl Shared {
         let (mut drawn, mut late) = (None, false);
         for name in &icon.names {
             let now = Instant::now();
-            let stuck = helper::stuck_helpers();
-            if now >= end || !self.queue().may_start(&app, &stuck) {
+            // Locked first: one that another card has just added is then on the list.
+            let mut queue = self.queue();
+            let may_start = now < end && queue.may_start(&app, &helper::stuck_helpers());
+            drop(queue);
+            if !may_start {
                 late = true;
                 break;
             }

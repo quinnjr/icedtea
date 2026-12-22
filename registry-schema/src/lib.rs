@@ -179,6 +179,33 @@ impl Config {
         commit(reg, batch).map_err(|e| e.to_string())
     }
 
+    /// These settings, but with those a user edits that are at `paths` as in `from`.
+    pub fn with_from(&self, paths: &[String], from: &Config) -> Config {
+        if paths.is_empty() {
+            return self.clone();
+        }
+        let is_kept = |(path, _): &(String, Value)| paths.contains(path);
+        let mut entries = self.user_entries();
+        entries.retain(|entry| !is_kept(entry));
+        entries.extend(from.user_entries().into_iter().filter(is_kept));
+        // What reads them is there for a registry.
+        let read = || {
+            let store = icedtea_registry::Store::in_memory(schema()).ok()?;
+            let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+            write(&reg, &[], entries).ok()?;
+            Config::load(&reg).ok()
+        };
+        // Taking too little for saved costs only another write.
+        read().map_or_else(
+            || from.clone(),
+            |read| Config {
+                launcher: self.launcher.clone(),
+                displays: self.displays.clone(),
+                ..read
+            },
+        )
+    }
+
     /// Write the settings sections, and `entries` in the same batch, which are
     /// all there is to be under `roots`.
     fn write_user_settings(
@@ -451,22 +478,44 @@ pub(crate) fn commit(reg: &Registry, mut batch: Batch) -> Result<Vec<String>, Re
     }
 }
 
-/// The paths of all settings, whosever they are, that are stored but cannot be read, for
-/// the user to hear of. Whoever loads them goes without, and saves around them.
+/// The paths of all settings, whosever they are, that are stored but cannot be read, or
+/// are not what belongs there, for the user to hear of. Whoever loads them goes without.
 pub fn damaged(reg: &Registry) -> Result<Vec<String>, RegistryError> {
     let mut paths = Vec::new();
     let listed = reg.list(ROOT, true)?;
-    let read = reg.dump(ROOT)?;
-    let read: BTreeSet<&str> = read.iter().map(|(path, _)| path.as_str()).collect();
+    let mut read: BTreeMap<String, Value> = reg.dump(ROOT)?.into_iter().collect();
+    let specs = first_party_schema();
     for (path, _) in listed {
-        // Or it was unset meanwhile.
-        if !read.contains(path.as_str())
-            && let Err(RegistryError::Corrupt { .. }) = reg.get_stored(&path)
-        {
+        let is_damaged = match read.remove(&path) {
+            Some(value) => is_misplaced(&specs, &path, value),
+            // Or it was unset meanwhile.
+            None => matches!(reg.get_stored(&path), Err(RegistryError::Corrupt { .. })),
+        };
+        if is_damaged {
             paths.push(path);
         }
     }
     Ok(paths)
+}
+
+/// Whether `value` is not of the type that is read at `path`, by [`fixed`] or [`rows`].
+fn is_misplaced(specs: &[KeySpec], path: &str, value: Value) -> bool {
+    if let Some(spec) = specs.iter().find(|spec| spec.path == path) {
+        return value.tag() != spec.tag && !(spec.nullable && value == Value::Null);
+    }
+    let Some((root, name)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let parse: fn(&str, BTreeMap<String, Value>, &str) -> bool = match root {
+        keybindings::ROOT => |_, row, path| KeyCombo::from_record(&row, path).is_ok(),
+        displays::ROOT => |name, row, _| DisplayConfig::from_record(name, row).is_ok(),
+        launcher::RECENCY_ROOT => |_, row, path| launcher::recency_of(&row, path).is_ok(),
+        _ => return false,
+    };
+    match value {
+        Value::Record(row) => !parse(name, row, path),
+        _ => true,
+    }
 }
 
 /// What all settings are under.
@@ -572,6 +621,51 @@ mod tests {
             let err = reg.get_stored(path).expect_err("still there");
             assert!(matches!(err, RegistryError::Corrupt { .. }), "{err}");
         }
+    }
+
+    /// Whoever loads them goes without in either case, so the user hears of both.
+    // Mutation check: list only what does not decode.
+    #[test]
+    fn a_value_that_does_not_belong_where_it_is_counts_as_damaged() {
+        let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let reg = Registry::direct(store.clone());
+        let mut config = unusual();
+        config.launcher.recency.insert("foot".into(), (3, 4));
+        config.displays.push(DisplayConfig {
+            name: "DP-1".into(),
+            enabled: true,
+            width: 1,
+            height: 1,
+            refresh_mhz: 1,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+        });
+        config.save(&reg).unwrap();
+        reg.set("/org/icedtea/unknown/thing", &Value::Bool(true))
+            .unwrap();
+        reg.set(power::LOCKER_COMMAND, &Value::Null).unwrap();
+        assert_eq!(damaged(&reg).unwrap(), [""; 0]);
+
+        let row = |field: &str| Value::Record([(field.to_string(), Value::Bool(true))].into());
+        let mut bad = [
+            (behavior::TERMINAL.to_string(), Value::Bool(true)),
+            (appearance::BAR_HEIGHT.to_string(), Value::Null),
+            (keybindings::path_for("close"), row("key")),
+            (keybindings::path_for("quit"), Value::Bool(true)),
+            (displays::output_root("DP-1"), row("scale")),
+            (launcher::recency_path("foot"), row("count")),
+        ];
+        for (path, value) in &bad {
+            let store = store.lock().unwrap();
+            let mut bytes = Vec::new();
+            value.encode(&mut bytes);
+            store.set_raw(path, &bytes).unwrap();
+        }
+        bad.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(damaged(&reg).unwrap(), bad.map(|(path, _)| path));
     }
 
     #[test]

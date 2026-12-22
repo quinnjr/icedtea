@@ -63,6 +63,9 @@ pub struct SettingsModel {
     pub browse_in_flight: bool,
     /// What was sent to be written and is not answered for yet, the oldest first.
     pub applying: Vec<icedtea_registry_schema::Config>,
+    /// What failed to be written, or seemed to: it may be saved all the same. It is
+    /// not known which until an Apply succeeds or the settings are read again.
+    pub maybe_applied: Vec<icedtea_registry_schema::Config>,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
@@ -88,7 +91,7 @@ fn damage_text(damaged: &[String]) -> String {
         return String::new();
     }
     format!(
-        "Damaged, and so neither used nor saved over: {} (`registry unset` clears it)",
+        "Damaged, and so not used: {} (`registry unset` clears it)",
         damaged.join(", ")
     )
 }
@@ -122,6 +125,7 @@ impl SettingsModel {
             portal_available: workers.portal_available(),
             browse_in_flight: false,
             applying: Vec::new(),
+            maybe_applied: Vec::new(),
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
@@ -135,7 +139,7 @@ impl SettingsModel {
     /// `working != saved`, the one dirty rule.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.model.is_dirty()
+        self.model.is_dirty() || !self.maybe_applied.is_empty()
     }
 
     /// Attach the outputs connection, if the window got one.
@@ -369,7 +373,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::Apply => {
             let cfg = m.model.working.clone();
             // What an earlier Apply has written by the time of this one is not known.
-            let mut since = m.applying.clone();
+            let mut since = [&m.maybe_applied[..], &m.applying].concat();
             since.push(m.model.saved.clone());
             m.applying.push(cfg.clone());
             let registry = m.registry.clone();
@@ -391,6 +395,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
             m.model.is_loaded = true;
+            m.maybe_applied.clear();
             m.wallpaper_text = m
                 .model
                 .working
@@ -425,7 +430,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 // wrote, not from the current working copy: an edit folded
                 // while the write was in flight stays dirty, because it is.
                 Ok((outcome, left)) => {
-                    m.model.saved = (*shipped).clone();
+                    // So does what was left out of it.
+                    m.model.saved = shipped.with_from(&left, &m.model.saved);
+                    m.maybe_applied.clear();
                     m.status = match outcome {
                         ReloadOutcome::Reloaded => "Applied",
                         ReloadOutcome::CompositorAbsent => {
@@ -441,8 +448,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                         );
                     }
                 }
-                // The write failed: the working copy stays dirty on purpose.
-                Err(err) => m.status = format!("Failed to save: {err}"),
+                // The write failed, or only its answer did: the model stays dirty on
+                // purpose, whatever the user puts back.
+                Err(err) => {
+                    m.maybe_applied.push((*shipped).clone());
+                    m.status = format!("Failed to save: {err}");
+                }
             }
             Cmd::None
         }
@@ -893,7 +904,7 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             // the reload worker.
             button("Revert")
                 .id("revert")
-                .sensitive(dirty && m.workers.fs_available())
+                .sensitive((dirty || !m.model.is_loaded) && m.workers.fs_available())
                 .on_click(Msg::Revert),
             button("Apply")
                 .id("apply")
@@ -1008,6 +1019,7 @@ pub(crate) mod tests {
             portal_available: true,
             browse_in_flight: false,
             applying: Vec::new(),
+            maybe_applied: Vec::new(),
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1254,7 +1266,10 @@ pub(crate) mod tests {
         );
         update(&mut m, Msg::Applied { shipped, result });
 
-        assert!(!m.is_dirty(), "there is nothing left to save");
+        assert!(m.is_dirty(), "the terminal is not saved");
+        let mut saved = m.model.working.clone();
+        saved.behavior.terminal = behavior::DEFAULT_TERMINAL.to_string();
+        assert_eq!(m.model.saved, saved, "and all else is");
         let status = footer_text(&m);
         assert!(status.starts_with("Saved; will apply"), "{status}");
         assert!(status.contains(&damaged[0]), "{status}");
@@ -1267,6 +1282,19 @@ pub(crate) mod tests {
         for path in &damaged {
             registry.get_stored(path).expect_err("left as it was");
         }
+
+        // The user does as they are told, and applies again.
+        m.model.working.behavior.terminal = "mine".to_string();
+        registry.unset(behavior::TERMINAL).expect("unset");
+        assert!(m.is_dirty());
+        let shipped = std::sync::Arc::new(m.model.working.clone());
+        let since = [&m.model.saved];
+        let result =
+            crate::compositor_reload::apply_and_reload(&shipped, &since, &registry, &client);
+        update(&mut m, Msg::Applied { shipped, result });
+        assert!(!m.is_dirty());
+        let stored = Config::load(&registry).expect("it loads");
+        assert_eq!(stored.behavior.terminal, "mine");
     }
 
     /// An edit made while an Apply is in flight is still unsaved when the
@@ -1360,6 +1388,45 @@ pub(crate) mod tests {
         assert_eq!(stored.power.locker_command.as_deref(), Some("their-locker"));
         assert_eq!(stored.appearance.palette.accent, "#111111");
         assert!(m.applying.is_empty() && !m.is_dirty());
+    }
+
+    /// The write went through, and only its answer was lost. What the user puts back
+    /// then is put back, and what they did not touch is left alone.
+    // Mutation check: forget what failed, or be clean once it is put back.
+    #[test]
+    fn what_is_put_back_after_an_apply_that_seemed_to_fail_is_saved() {
+        use icedtea_registry_schema::Config;
+        let (mut m, _dir, workers) = model();
+        let registry = m.registry.clone();
+        let next = |m: &mut SettingsModel| {
+            run_task(&update(m, Msg::Apply));
+            let Ok(crate::ipc::reload::ReloadRequest::Apply { cfg, since, .. }) =
+                workers.reload.try_recv()
+            else {
+                panic!("no Apply was queued");
+            };
+            let since: Vec<_> = since.iter().collect();
+            let left = crate::model::apply(&cfg, &since, &registry).expect("apply");
+            (std::sync::Arc::from(cfg), left)
+        };
+        let before = m.model.working.appearance.bar_height;
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        let (shipped, _) = next(&mut m);
+        let result = Err("no answer".to_string());
+        update(&mut m, Msg::Applied { shipped, result });
+        let locker = icedtea_registry::Value::Str("theirs".to_string());
+        let path = icedtea_registry_schema::power::LOCKER_COMMAND;
+        registry.set(path, &locker).expect("set");
+
+        update(&mut m, Msg::BarHeightChanged(f64::from(before)));
+        assert!(m.is_dirty(), "it is not known what is stored");
+        let (shipped, left) = next(&mut m);
+        let result = Ok((ReloadOutcome::Reloaded, left));
+        update(&mut m, Msg::Applied { shipped, result });
+        assert!(!m.is_dirty());
+        let stored = Config::load(&registry).expect("load");
+        assert_eq!(stored.appearance.bar_height, before);
+        assert_eq!(stored.power.locker_command.as_deref(), Some("theirs"));
     }
 
     /// The status line is what the app has to say, and it outranks the
@@ -1478,6 +1545,22 @@ pub(crate) mod tests {
             disabled("appearance_wallpaper_browse"),
             "Browse needs the portal worker"
         );
+    }
+
+    /// The status line says to press it then.
+    #[test]
+    fn revert_can_be_pressed_while_the_saved_settings_are_not_read() {
+        for is_loaded in [true, false] {
+            let (mut m, _dir, _workers) = model();
+            m.model.is_loaded = is_loaded;
+            assert!(!m.is_dirty(), "control");
+            let probe = probe_of(m);
+            let mut nodes = probe.root().descendants();
+            let revert = nodes.find(|node| node.id().is_some_and(|id| id.as_str() == "revert"));
+            let states = revert.expect("it is in the tree").states();
+            let is_disabled = states.contains(icedtea_ui::css::node::PseudoStates::DISABLED);
+            assert_eq!(is_disabled, is_loaded);
+        }
     }
 
     /// The page switcher is told which page the stack is showing.
