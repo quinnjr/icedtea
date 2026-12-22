@@ -701,6 +701,8 @@ impl Card {
 #[derive(Debug, Default)]
 pub struct NotifModel {
     cards: Vec<Card>,
+    /// The daemon the newest card is from. `seq` compares its own alone.
+    instance: u64,
     dnd: bool,
     /// What the daemon was asked to hold. Outlives a surface, as the
     /// cards waiting for the next one stay held.
@@ -716,6 +718,7 @@ impl NotifModel {
     /// The daemon announces a card as its app sends it, and once more when DND
     /// that hid it lifts; [`Card::succeed`] tells the two apart.
     pub fn apply_added(&mut self, n: Notification) {
+        self.instance = n.key.instance;
         let was = self.take(n.key.id);
         let (mut card, seen) = Card::succeed(was, n);
         card.go(self.place(&card, seen));
@@ -724,11 +727,13 @@ impl NotifModel {
     }
 
     /// List `card` in its place: in the order they were sent, whichever way
-    /// and in whatever order cards get here.
+    /// and in whatever order cards get here. What is left of a daemon that is
+    /// gone is older than all that the one there now has sent.
     fn insert(&mut self, card: Card) {
+        let sent = |card: &Card| (card.n.key.instance == self.instance, card.n.key.seq);
         let at = self
             .cards
-            .partition_point(|other| other.n.key.seq <= card.n.key.seq);
+            .partition_point(|other| sent(other) <= sent(&card));
         self.cards.insert(at, card);
     }
 
@@ -868,6 +873,9 @@ impl NotifModel {
     /// app has updated since is as new as the update.
     pub fn apply_snapshot(&mut self, mut active: Vec<Notification>) {
         active.sort_by_key(|n| n.key.seq);
+        if let Some(newest) = active.last() {
+            self.instance = newest.key.instance;
+        }
         // Bound the daemon-supplied set before anything is built from it.
         let skip = active.len().saturating_sub(MAX_NOTIFICATIONS);
         let mut before = std::mem::take(&mut self.cards);
@@ -1450,6 +1458,39 @@ mod tests {
         // Newest three survive, oldest two are center-only.
         let ids: Vec<u32> = m.visible().iter().map(|n| n.key.id).collect();
         assert_eq!(ids, vec![4, 3, 2]);
+    }
+
+    /// What the pointer or DND keeps of a daemon that is gone is older than
+    /// all that the next one sends, however far the old one had counted.
+    ///
+    /// Mutation check: have `insert` compare `seq` alone, or drop either
+    /// place that sets `instance`.
+    #[test]
+    fn a_restarted_daemons_cards_are_newer_than_the_old_ones() {
+        let sent = |instance, seq, id| {
+            let mut n = mk(&format!("app{id}"), id);
+            n.key = NotificationKey { instance, seq, id };
+            n
+        };
+        let ids = |m: &NotifModel| -> Vec<u32> { m.visible().iter().map(|n| n.key.id).collect() };
+        for restarted in [9, 1] {
+            let mut m = NotifModel::default();
+            m.apply_added(sent(5, 900, 1));
+            m.card_mut(1).expect("up").hovered = true;
+            m.apply_expired(sent(5, 900, 1).key);
+            m.apply_snapshot(vec![sent(restarted, 1, 2), sent(restarted, 2, 3)]);
+            assert_eq!(ids(&m), [3, 2, 1]);
+            m.apply_added(sent(restarted, 3, 4));
+            assert_eq!(ids(&m), [4, 3, 2, 1]);
+            // With nothing there at first.
+            let mut m = NotifModel::default();
+            m.apply_added(sent(5, 900, 1));
+            m.card_mut(1).expect("up").hovered = true;
+            m.apply_expired(sent(5, 900, 1).key);
+            m.apply_snapshot(Vec::new());
+            m.apply_added(sent(restarted, 1, 2));
+            assert_eq!(ids(&m), [2, 1]);
+        }
     }
 
     #[test]

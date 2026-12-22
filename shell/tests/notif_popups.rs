@@ -62,6 +62,9 @@ struct Stack {
     /// the report before its region is sent.
     region_for: Covered,
     output: (u32, u32),
+    /// The height of the bar above it.
+    bar: i32,
+    _bar: Option<LayerPanelClient>,
     _dir: TempDir,
     _thread: JoinHandle<()>,
     // Dropped last: the clients above hold connections to it.
@@ -70,8 +73,14 @@ struct Stack {
 
 impl Stack {
     fn spawn(theme: Theme) -> Stack {
+        Self::spawn_below(theme, 0)
+    }
+
+    /// Below a bar of that height.
+    fn spawn_below(theme: Theme, bar: i32) -> Stack {
         let compositor = Compositor::spawn();
         let socket = compositor.socket.clone();
+        let panel = (bar > 0).then(|| TestClient::map_layer_panel(&socket, bar));
         let socket_path = compositor.socket_path();
         let (ow, oh) = compositor.output_size();
         let backdrop = TestClient::map_layer_backdrop(&socket);
@@ -99,6 +108,7 @@ impl Stack {
                 Err(err) => panic!("the stack could not open its layer surface: {err}"),
             };
             let (inbox, tx) = Inbox::<NotifMsg>::new().expect("inbox");
+            let to_self = tx.clone();
             if handshake_tx.send(tx).is_err() {
                 return;
             }
@@ -110,7 +120,9 @@ impl Stack {
                 .with_icons(thread_bridge.icons());
             // The stack's own frame hook, recording which layout each run
             // covered.
-            let mut hook = notif_view::frame_hook(|_| ());
+            let mut hook = notif_view::frame_hook(move |laid| {
+                let _ = to_self.send(NotifMsg::Laid(laid));
+            });
             let _ = notif_view::build_app(model, inbox, |_| ())
                 .on_frame(move |w| {
                     hook(w);
@@ -118,7 +130,7 @@ impl Stack {
                     let covered = w.allocation("notifications").map(|_| {
                         notif_view::card_boxes(w)
                             .iter()
-                            .map(|b| (n(b.x), n(b.y), n(b.width), n(b.height)))
+                            .map(|(_, b)| (n(b.x), n(b.y), n(b.width), n(b.height)))
                             .collect::<Vec<Px>>()
                     });
                     if let Ok(mut slot) = thread_region_for.lock() {
@@ -143,6 +155,8 @@ impl Stack {
             report,
             region_for,
             output: (ow as u32, oh as u32),
+            bar,
+            _bar: panel,
             _dir: dir,
             _thread: thread,
             _compositor: compositor,
@@ -178,7 +192,7 @@ impl Stack {
     fn origin(&self) -> (i32, i32) {
         (
             self.output.0 as i32 - EDGE_MARGIN - SURFACE_SIZE.0 as i32,
-            EDGE_MARGIN,
+            self.bar + EDGE_MARGIN,
         )
     }
 
@@ -240,7 +254,7 @@ impl Stack {
                 let reported: Vec<Px> = s
                     .allocations()
                     .into_iter()
-                    .filter(|(id, _)| notif_view::is_card_id(id))
+                    .filter(|(id, _)| notif_view::card_id(id).is_some())
                     .map(|(_, (x, y, w, h))| (x - ox, y - oy, w, h))
                     .collect();
                 let covered = s.region_for.lock().ok()?.clone()?;
@@ -822,11 +836,14 @@ fn a_link_in_the_body_still_activates_the_card() {
     assert_eq!(stack.mock.dismissed(), vec![6]);
 }
 
-/// The longest cards the stack can be handed still fit the surface,
-/// [`MAX_SHOWN`] of them: a card that ran past the surface's edge would be
-/// cut off, its buttons unreachable.
+/// The longest cards the stack can be handed are as wide as the surface and
+/// whole, as many as fit: three where [`MAX_SHOWN`] with a line of text each
+/// do.
+///
+/// Mutation check: lay a capped root out for the height there is, in
+/// `layout_tree`.
 #[test]
-fn the_tallest_cards_fit_the_surface() {
+fn the_tallest_cards_are_whole() {
     let mut stack = Stack::spawn(Theme::Dark);
     let cards: Vec<Notification> = (1..=MAX_SHOWN as u32)
         .map(|id| {
@@ -843,18 +860,9 @@ fn the_tallest_cards_fit_the_surface() {
         })
         .collect();
     stack.show(cards);
-    let last = format!("notif_{}", 1);
-    stack.wait_for_alloc(&last);
-    let (_, sy, _, sh) = stack.wait(
-        |s| {
-            s.alloc("notifications")
-                .filter(|&(_, _, _, h)| h > 0)
-                .filter(|_| (1..=MAX_SHOWN).all(|id| s.alloc(&format!("notif_{id}")).is_some()))
-        },
-        "every tall card laid out",
-    );
+    let up = stack.wait_for_cards(&[4, 3, 2]);
     let (ox, oy) = stack.origin();
-    for id in 1..=MAX_SHOWN {
+    for id in 2..=MAX_SHOWN {
         let (cx, _, cw, _) = stack.alloc(&format!("notif_{id}")).expect("laid out");
         assert!(
             cx >= ox && cx + cw <= ox + SURFACE_SIZE.0 as i32,
@@ -868,23 +876,100 @@ fn the_tallest_cards_fit_the_surface() {
                 .collect::<Vec<_>>()
         );
     }
-    // Each card holds its own text: a stack squeezed into the surface would
+    // Each card holds all it has: a stack squeezed into the surface would
     // shrink its cards and spill their text over the next one instead.
-    for id in 1..=MAX_SHOWN {
-        let (_, cy, _, ch) = stack.alloc(&format!("notif_{id}")).expect("card");
-        let (_, ty, _, th) = stack.alloc(&format!("notif_text_{id}")).expect("body text");
+    for (&(_, cy, _, ch), id) in up.iter().zip([4, 3, 2]) {
+        assert!(cy + ch <= oy + SURFACE_SIZE.1 as i32, "{up:?}");
+        let (_, ty, _, th) = stack.wait_for_alloc(&format!("notif_text_{id}"));
+        let (_, by, _, bh) = stack.wait_for_alloc(&format!("notif_action_{id}_0"));
         assert!(
-            ty >= cy && ty + th <= cy + ch,
-            "card {id}'s text ({ty}..{}) spills out of the card ({cy}..{})",
+            cy < ty && ty + th <= by && by + bh <= cy + ch,
+            "card {id} ({cy}..{}): text {ty}..{}, button {by}..{}",
+            cy + ch,
             ty + th,
-            cy + ch
+            by + bh
         );
     }
+    let usual = |id| with_reply(&format!("app{id}"), id);
+    stack.show((11..=14).map(usual).collect());
+    stack.wait_for_cards(&[14, 13, 12, 11]);
+}
+
+/// A card with all the lines and the button there can be.
+fn tall(id: u32) -> Notification {
+    let mut n = with_reply(&format!("App{id}"), id);
+    n.summary = "A summary long enough to wrap onto more lines ".repeat(4);
+    n.body = "A body long enough to wrap many times over. ".repeat(20);
+    n
+}
+
+impl Stack {
+    /// Where the cards on screen are, once they are `ids`, newest first.
+    fn wait_for_cards(&self, ids: &[u32]) -> Vec<Px> {
+        let cards = |s: &Stack| -> Vec<(u32, Px)> {
+            let all = s.allocations().into_iter();
+            all.filter_map(|(id, r)| Some((notif_view::card_id(&id)?, r)))
+                .collect()
+        };
+        let what = format!("cards {ids:?} on screen");
+        self.wait(
+            |s| {
+                let (shown, boxes): (Vec<u32>, Vec<Px>) = cards(s).into_iter().unzip();
+                (shown == ids).then_some(boxes)
+            },
+            &what,
+        )
+    }
+}
+
+/// On an output with room for fewer cards only those are up, whole. The next
+/// comes up when one goes, and more do as the room grows.
+///
+/// Mutation check: have `NotifView::fitting` count to `MAX_SHOWN`.
+#[test]
+fn only_cards_that_fit_the_output_are_up() {
+    let probe = Compositor::spawn().output_size().1;
+    // Two of these fit what is left, and not a third.
+    let mut stack = Stack::spawn_below(Theme::Dark, probe - 430);
+    let bottom = stack.output.1 as i32;
+    stack.show((1..=4).map(tall).collect());
+    let up = stack.wait_for_cards(&[4, 3]);
     assert!(
-        sy + sh <= oy + SURFACE_SIZE.1 as i32,
-        "{MAX_SHOWN} of the tallest cards need {sh}px; the surface has {}",
-        SURFACE_SIZE.1
+        up.iter().all(|&(_, y, _, h)| h > 100 && y + h <= bottom),
+        "{up:?}"
     );
+    let (_, y, _, h) = up[1];
+    assert!(y + h + h > bottom, "there was no room for a third: {up:?}");
+    stack.wait_for_region();
+    let (x, y, w, h) = stack.wait_for_alloc("notif_close_4");
+    stack.click(x + w / 2, y + h / 2);
+    stack.wait(|s| (s.mock.dismissed() == [4]).then_some(()), "a dismissal");
+    stack.wait_for_cards(&[3, 2]);
+    let mut holds = stack.mock.holds();
+    holds.retain(|(id, _)| *id != 4);
+    assert_eq!(holds, [(1, true), (2, true), (2, false)]);
+    // The bar goes.
+    stack._bar = None;
+    stack.bar = 0;
+    stack.wait_for_cards(&[3, 2, 1]);
+}
+
+/// A card taller than the output is there by itself, and can be closed.
+///
+/// Mutation check: have `fitting` leave out a first card that does not fit.
+#[test]
+fn a_card_taller_than_the_output_can_still_be_closed() {
+    let probe = Compositor::spawn().output_size().1;
+    let mut stack = Stack::spawn_below(Theme::Dark, probe - 90);
+    let bottom = stack.output.1 as i32;
+    stack.show(vec![tall(1), tall(2)]);
+    let up = stack.wait_for_cards(&[2]);
+    assert!(up[0].1 + up[0].3 > bottom, "{up:?}");
+    stack.wait_for_region();
+    let (x, y, w, h) = stack.wait_for_alloc("notif_close_2");
+    assert!(y + h < bottom);
+    stack.click(x + w / 2, y + h / 2);
+    stack.wait_for_cards(&[1]);
 }
 
 /// A word too long for a line goes on over the lines there are, as other text

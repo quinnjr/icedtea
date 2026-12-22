@@ -82,17 +82,17 @@
 //! on, so what a hidden card names is never opened.
 //! One that was not ready in time is asked for again after a pause, twice.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::notifications::tag_end;
 use icedtea_contract::{DEFAULT_ACTION, MAX_NOTIFICATIONS, Notification, NotificationKey, Urgency};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::{
-    Ellipsize, MarkupRuns, MarkupSpan, WrapMode, decode_entity, markup_attributes,
+    Ellipsize, MarkupRuns, MarkupSpan, WrapMode, decode_entity, markup_attributes, read_tag,
 };
 use icedtea_ui::view::builders::{BoxExt as _, LabelExt as _, box_, button, button_from, label};
 use icedtea_ui::view::{App, Cmd, Inbox, InboxSender, View};
@@ -107,15 +107,16 @@ use crate::notif_icons::{
     Helper, ICON_SIZE, IconJob, IconLoader, LoadedIcon, MAX_SCALE, from_pixels,
 };
 
-/// The surface's committed size. The width is the stack's; the height fits
-/// [`MAX_SHOWN`] cards as tall as a card gets (`the_tallest_cards_fit_the_surface`
-/// in `notif_popups.rs` measures them), and costs nothing where it is empty:
-/// that part is transparent and takes no input.
+/// The size the surface asks for. The width is the stack's; the height fits
+/// [`MAX_SHOWN`] usual cards, or three as tall as a card gets
+/// (`the_tallest_cards_are_whole` in `notif_popups.rs` measures them). Where
+/// it is empty it is transparent and takes no input. On an output with less
+/// room than that the compositor makes it lower.
 pub const SURFACE_SIZE: (u32, u32) = (380, 640);
 
-/// The most cards on screen at once, newest first. Four full cards fit the
-/// surface's height; the rest wait their turn (and their timers wait with
-/// them, so none expires unseen).
+/// The most cards on screen at once, newest first, and only as many as fit
+/// ([`NotifView::fitting`]). The rest wait their turn (and their timers wait
+/// with them, so none expires unseen).
 pub const MAX_SHOWN: usize = 4;
 
 /// Most action buttons a card shows (GNOME shows three): the app picks how
@@ -134,8 +135,8 @@ pub const EDGE_MARGIN: i32 = 8;
 const MAX_LINE_CHARS: usize = 256;
 
 /// The most lines a card's summary and body take; longer text ends in an
-/// ellipsis. They bound a card's height, so [`MAX_SHOWN`] cards always fit
-/// the surface (gated by `notif_popups.rs`).
+/// ellipsis. They bound a card's height, so that one never takes the whole
+/// stack.
 const SUMMARY_LINES: i32 = 2;
 const BODY_LINES: i32 = 4;
 
@@ -221,8 +222,8 @@ pub enum NotifMsg {
     Gone,
     /// The action of this card that was clicked may have come to nothing.
     ActionLost(NotificationKey),
-    /// The output's scale.
-    Scale(u32),
+    /// What the last frame came out as.
+    Laid(Laid),
     /// A card's icon is ready, or there is none to be had, or not yet.
     Icon(LoadedIcon),
     /// This card's icon was late, and may be asked for again.
@@ -247,6 +248,17 @@ pub enum NotifMsg {
         key: NotificationKey,
         action: String,
     },
+}
+
+/// What a frame came out as ([`frame_hook`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Laid {
+    /// The scale of the output the surface is on.
+    pub scale: i32,
+    /// The surface's height, which is the compositor's to say.
+    pub room: f32,
+    /// The height of each card on screen, by its id.
+    pub cards: Vec<(u32, f32)>,
 }
 
 /// What a surface knows of the daemon.
@@ -280,6 +292,11 @@ pub struct NotifView {
     daemon: Daemon,
     /// The scale of the output the surface is on.
     scale: u32,
+    /// The surface's height.
+    room: f32,
+    /// How tall each card on the stack was when it was last on screen, by its
+    /// id. An updated one is taken to be as tall as it was until it is drawn.
+    heights: BTreeMap<u32, f32>,
     icons: Option<WantIcons>,
     /// The icons last asked for that have not come, by card and scale.
     wanted: Vec<(NotificationKey, u32)>,
@@ -298,6 +315,8 @@ impl NotifView {
             next_generation: 0,
             daemon: Daemon::Unread,
             scale: 1,
+            room: SURFACE_SIZE.1 as f32,
+            heights: BTreeMap::new(),
             icons: None,
             wanted: Vec::new(),
             kept: None,
@@ -336,12 +355,38 @@ impl NotifView {
         self
     }
 
-    /// The cards on screen: the newest [`MAX_SHOWN`] of the visible stack.
+    /// How many cards are on screen: the newest ones that fit, whole, at most
+    /// [`MAX_SHOWN`]. One that was never on screen is given a frame to say how
+    /// tall it is. The newest is there whatever its height: it is cut off at
+    /// the bottom, and its close button is at the top.
+    fn fitting(&self) -> usize {
+        let mut bottom = -(CARD_GAP as f32);
+        let cards = self.stack.up().take(MAX_SHOWN).enumerate();
+        cards
+            .take_while(|(at, card)| {
+                let height = self.heights.get(&card.n.key.id).copied();
+                bottom += CARD_GAP as f32 + height.unwrap_or(0.0);
+                *at == 0 || bottom <= self.room
+            })
+            .count()
+    }
+
+    /// Take in how the cards came out. What is known of one that waits is
+    /// kept, or it would be tried again with every frame.
+    fn laid(&mut self, laid: Laid) {
+        self.scale = u32::try_from(laid.scale).unwrap_or(1).clamp(1, MAX_SCALE);
+        self.room = laid.room;
+        self.heights
+            .retain(|id, _| self.stack.card(*id).is_some_and(Card::is_up));
+        self.heights.extend(laid.cards);
+    }
+
+    /// The cards on screen ([`NotifView::fitting`]).
     #[must_use]
     pub fn shown(&self) -> Vec<&Notification> {
         self.stack
             .up()
-            .take(MAX_SHOWN)
+            .take(self.fitting())
             .map(|card| &card.n)
             .collect()
     }
@@ -373,18 +418,19 @@ impl NotifView {
         if self.daemon == Daemon::Unread {
             return Cmd::None;
         }
-        self.stack.settle(MAX_SHOWN);
+        let shown = self.fitting();
+        self.stack.settle(shown);
         // One that is away holds nothing. What it held is settled with the
         // next seed.
         if self.daemon == Daemon::Here {
-            for (key, hold) in self.stack.holds(MAX_SHOWN, confirmed) {
+            for (key, hold) in self.stack.holds(shown, confirmed) {
                 self.cmds.hold_expiry(key, hold);
             }
         }
         let due: Vec<u32> = self
             .stack
             .up()
-            .take(MAX_SHOWN)
+            .take(shown)
             .filter(|card| card.timer.is_none() && !card.hovered)
             .map(|card| card.n.key.id)
             .collect();
@@ -395,9 +441,9 @@ impl NotifView {
     /// this output, if those are not the ones asked for already. Pixels are
     /// scaled here and now, a few thousand at most.
     fn sync_icons(&mut self) {
-        let scale = self.scale;
+        let (scale, shown) = (self.scale, self.fitting());
         let mut wanted = Vec::new();
-        for card in self.stack.shown_mut(MAX_SHOWN) {
+        for card in self.stack.shown_mut(shown) {
             if !card.wants_icon(scale) {
                 continue;
             }
@@ -411,8 +457,8 @@ impl NotifView {
             return;
         }
         if let Some(icons) = &self.icons {
-            let shown = self.stack.up().take(MAX_SHOWN);
-            let jobs = shown.filter(|card| wanted.contains(&(card.n.key, scale)));
+            let on_screen = self.stack.up().take(shown);
+            let jobs = on_screen.filter(|card| wanted.contains(&(card.n.key, scale)));
             icons(
                 jobs.map(|card| IconJob {
                     key: card.n.key,
@@ -442,7 +488,7 @@ impl Drop for NotifView {
         if self.daemon != Daemon::Unread {
             self.stack.pointer_gone();
             if self.daemon == Daemon::Here {
-                for (key, hold) in self.stack.holds(MAX_SHOWN, None) {
+                for (key, hold) in self.stack.holds(self.fitting(), None) {
                     self.cmds.hold_expiry(key, hold);
                 }
             }
@@ -507,9 +553,9 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.stack.action_lost(key);
             m.sync()
         }
-        NotifMsg::Scale(scale) => {
-            m.scale = scale.clamp(1, MAX_SCALE);
-            Cmd::None
+        NotifMsg::Laid(laid) => {
+            m.laid(laid);
+            m.sync()
         }
         NotifMsg::Icon(LoadedIcon {
             key,
@@ -634,7 +680,7 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
 #[must_use]
 pub fn view(m: &NotifView) -> View<NotifMsg> {
     let answered = m.daemon != Daemon::Away;
-    let cards = m.stack.up().take(MAX_SHOWN);
+    let cards = m.stack.up().take(m.fitting());
     let stack = box_(
         Orientation::Vertical,
         cards.map(|up| card(up, answered)).collect::<Vec<_>>(),
@@ -892,34 +938,20 @@ enum Tag<'a> {
 /// The names of the tags [`tag_at`] knows.
 const TAG_NAMES: [&str; 8] = ["b", "i", "u", "a", "span", "p", "br", "img"];
 
-/// The tag `s` starts with, and its length. `None` where it only looks like
-/// one: `x < 5 and y > 3`, `<ann@example.org>`, `if a <b and c> d`.
+/// The tag of a body that `s` starts with, and its length. `None` for any
+/// other ([`read_tag`]: `Vec<String>`) and where prose only looks like one:
+/// `if a <b and c> d`.
 fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
-    let inside = s.strip_prefix('<')?;
-    let end = tag_end(inside)?;
-    let (closing, tag) = match inside[..end].strip_prefix('/') {
-        Some(tag) => (true, tag),
-        None => (false, &inside[..end]),
-    };
-    let name = tag.bytes().take_while(u8::is_ascii_alphabetic).count();
-    let (name, attributes) = tag.split_at(name);
-    let name = TAG_NAMES.iter().find(|n| n.eq_ignore_ascii_case(name))?;
-    if !attributes.is_empty()
-        && !attributes.starts_with(|c: char| c == '/' || c.is_ascii_whitespace())
-    {
-        return None;
-    }
+    let (tag, len) = read_tag(s)?;
+    let (closing, attributes) = (tag.closing, tag.attributes);
+    let name = TAG_NAMES
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(tag.name))?;
     let bare = attributes.trim_end_matches('/').trim().is_empty();
     // A tag's attributes have values; prose rarely does.
     let fits = bare || (!closing && attributes.contains('='));
-    // `<a href="x"/>` has nothing in it. In `<a href=x/>` the slash is the
-    // value's, which has no quotes to end before it.
-    let empty = !closing
-        && attributes.strip_suffix('/').is_some_and(|before| {
-            bare || before.ends_with(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''))
-        });
     let tag = match (*name, closing) {
-        ("b" | "i" | "u" | "a" | "span" | "p", false) if fits && empty => Tag::Nothing,
+        ("b" | "i" | "u" | "a" | "span" | "p", false) if fits && tag.empty => Tag::Nothing,
         ("b" | "i" | "u", false) if bare => Tag::Open(name, ""),
         ("a" | "span", false) if fits => Tag::Open(name, attributes),
         ("b" | "i" | "u" | "a" | "span", true) if bare => Tag::Close(name),
@@ -932,7 +964,7 @@ fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
         ),
         _ => return None,
     };
-    Some((tag, end + 2))
+    Some((tag, len))
 }
 
 /// The most runs of a body that have a look of their own: each is laid out by
@@ -956,37 +988,49 @@ pub fn input_region(stack: Option<Rect>, cards: &[Rect]) -> Option<Vec<Rect>> {
     )
 }
 
-/// Whether `id` names a card (`notif_7`), not one of its parts
+/// The card that `id` names (`notif_7`); `None` for one of its parts
 /// (`notif_body_7`, `notif_close_7`, …).
 #[must_use]
-pub fn is_card_id(id: &str) -> bool {
-    id.strip_prefix("notif_")
-        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+pub fn card_id(id: &str) -> Option<u32> {
+    let id = id.strip_prefix("notif_")?;
+    id.parse().ok().filter(|_| !id.starts_with('+'))
 }
 
 /// The border box of every card the window has laid out, in stack order.
 #[must_use]
-pub fn card_boxes(w: &Window) -> Vec<Rect> {
+pub fn card_boxes(w: &Window) -> Vec<(u32, Rect)> {
     w.allocations()
         .into_iter()
-        .filter(|(id, _)| is_card_id(id))
-        .map(|(_, alloc)| alloc.border_box)
+        .filter_map(|(id, alloc)| Some((card_id(&id)?, alloc.border_box)))
         .collect()
 }
 
 /// The once-a-frame hook: keep the input region on the cards, so the
 /// transparent rest of the surface passes clicks through. It only sends a
-/// region when a card's box changed. `on_scale` hears the output's scale, as
-/// often as that.
-pub fn frame_hook(mut on_scale: impl FnMut(i32) + 'static) -> impl FnMut(&Window) + 'static {
+/// region when a card's box changed. `on_laid` hears how a frame came out
+/// when that differs from the one before.
+pub fn frame_hook(mut on_laid: impl FnMut(Laid) + 'static) -> impl FnMut(&Window) + 'static {
     // The pixels of the last region sent, so a settled stack sends none.
     let mut last: Option<Vec<(i32, i32, i32, i32)>> = None;
+    let mut last_laid = None;
     move |w: &Window| {
-        on_scale(w.surface().scale());
         let stack = w.allocation("notifications").map(|a| a.border_box);
-        let Some(region) = input_region(stack, &card_boxes(w)) else {
+        let (ids, boxes): (Vec<u32>, Vec<Rect>) = card_boxes(w).into_iter().unzip();
+        let Some(region) = input_region(stack, &boxes) else {
             return;
         };
+        let laid = Laid {
+            scale: w.surface().scale(),
+            room: w.size().1 as f32,
+            cards: ids
+                .into_iter()
+                .zip(boxes.iter().map(|b| b.height))
+                .collect(),
+        };
+        if last_laid.as_ref() != Some(&laid) {
+            on_laid(laid.clone());
+            last_laid = Some(laid);
+        }
         let pixels = region_pixels(&region);
         if last.as_ref() == Some(&pixels) {
             return;
@@ -1004,20 +1048,20 @@ fn region_pixels(region: &[Rect]) -> Vec<(i32, i32, i32, i32)> {
 }
 
 /// The stack's `App`, as both the shell and the integration harness run it:
-/// one factory, so the two cannot drift apart. `on_scale` is
+/// one factory, so the two cannot drift apart. `on_laid` is
 /// [`frame_hook`]'s.
 #[must_use]
 pub fn build_app(
     model: NotifView,
     inbox: Inbox<NotifMsg>,
-    on_scale: impl FnMut(i32) + 'static,
+    on_laid: impl FnMut(Laid) + 'static,
 ) -> App<NotifView, NotifMsg> {
     // Cards must fit the stack's width: a long summary ellipsizes and a
     // long body wraps inside it rather than widening the layout.
     App::new(model, update, view)
         .with_root_width_capped(true)
         .with_inbox(inbox)
-        .on_frame(frame_hook(on_scale))
+        .on_frame(frame_hook(on_laid))
 }
 
 /// What the stack's surfaces and the [`Forwarder`] that feeds them share:
@@ -1440,12 +1484,8 @@ fn run_surface(bridge: &Bridge) {
     let view = NotifView::new(cmds)
         .with_kept(bridge.kept())
         .with_icons(bridge.icons());
-    let mut last = 1;
-    let mut app = build_app(view, inbox, move |scale| {
-        if std::mem::replace(&mut last, scale) != scale {
-            let scale = u32::try_from(scale).unwrap_or(1);
-            let _ = to_self.send(NotifMsg::Scale(scale));
-        }
+    let mut app = build_app(view, inbox, move |laid| {
+        let _ = to_self.send(NotifMsg::Laid(laid));
     });
     // The stack's probe lines, beside `$ICEDTEA_PROBE_REPORT` (the panel's
     // own pattern in `main.rs`). Only a harness sets the env var.
@@ -1532,6 +1572,16 @@ mod tests {
         let seed = reader(mock.clone()).seed();
         let seed = seed.expect("the mock answers every read");
         update(m, NotifMsg::Seed(Arc::new(seed)))
+    }
+
+    /// A frame in a surface `room` px high with `cards` on it.
+    fn laid(scale: i32, room: f32, cards: &[(u32, f32)]) -> NotifMsg {
+        let cards = cards.to_vec();
+        NotifMsg::Laid(Laid { scale, room, cards })
+    }
+
+    fn at_scale(scale: i32) -> NotifMsg {
+        laid(scale, 640.0, &[])
     }
 
     fn image_of(m: &NotifView, id: u32) -> Option<&DecodedPicture> {
@@ -1817,7 +1867,7 @@ mod tests {
         assert_eq!(kept.map(|pixels| pixels.width()), Some(80));
         let mut widths = vec![icon_width(&m, 7)];
         for scale in [1, 2, 2, 100, 0] {
-            update(&mut m, NotifMsg::Scale(scale));
+            update(&mut m, at_scale(scale));
             widths.push(icon_width(&m, 7));
         }
         assert_eq!(widths, [20, 20, 40, 40, 80, 20].map(Some));
@@ -1852,7 +1902,7 @@ mod tests {
         update(&mut m, NotifMsg::Dismiss(k(5)));
         assert_eq!(asked.take(), [[(3, 1), (2, 1), (1, 1)]]);
         // Another output. What was made for the first is of no use.
-        update(&mut m, NotifMsg::Scale(2));
+        update(&mut m, at_scale(2));
         update(&mut m, loaded(k(3), 1, 9));
         assert_eq!(asked.take(), [[(4, 2), (3, 2), (2, 2), (1, 2)]]);
         assert_eq!(icon_width(&m, 3), None);
@@ -1957,7 +2007,7 @@ mod tests {
         update(&mut m, loaded(key, 1, 5));
         assert_eq!(icon_width(&m, 7), Some(5));
         // The file is gone when the output changes, and then for an update.
-        update(&mut m, NotifMsg::Scale(2));
+        update(&mut m, at_scale(2));
         update(&mut m, loaded(key, 2, 0));
         assert_eq!(icon_width(&m, 7), Some(5));
         reseed(&mut m, &mock, vec![named(2)]);
@@ -1994,6 +2044,66 @@ mod tests {
         let gone = m.shown()[0].key.id;
         let cmd = feed(&mut m, &mock, NotifUpdate::Removed(k(gone)));
         assert_eq!(armed(&cmd).len(), 1);
+    }
+
+    /// The ids of the cards on screen, newest first.
+    fn on_screen(m: &NotifView) -> Vec<u32> {
+        m.shown().iter().map(|n| n.key.id).collect()
+    }
+
+    /// Cards with room for fewer than four: the rest wait, unseen, untimed and
+    /// held, until there is room.
+    ///
+    /// Mutation check: have `fitting` count to `MAX_SHOWN`, leave the gap or
+    /// the first card's exception out of it, or forget in `laid` how tall a
+    /// card that waits is.
+    #[test]
+    fn a_card_that_does_not_fit_waits_like_a_fifth() {
+        let cards: Vec<Notification> = (1u32..=4).map(|id| mk(&format!("app{id}"), id)).collect();
+        let (mut m, mock) = view_with(Vec::new());
+        reseed(&mut m, &mock, cards.clone());
+        assert_eq!(
+            on_screen(&m),
+            [4, 3, 2, 1],
+            "a frame says how tall they are"
+        );
+        let four = [(4, 100.0), (3, 100.0), (2, 100.0), (1, 100.0)];
+        // Three and the gaps between them need 316 px.
+        let cmd = update(&mut m, laid(1, 316.0, &four));
+        assert_eq!(on_screen(&m), [4, 3, 2]);
+        assert!(armed(&cmd).is_empty());
+        assert_eq!(m.stack.card(1).expect("up").timer, None);
+        assert_eq!(mock.holds(), [(1, true)]);
+        assert!(by_id(&view(&m), "notif_1").is_none());
+        // The frame without it does not bring it back.
+        update(&mut m, laid(1, 316.0, &four[..3]));
+        assert_eq!(on_screen(&m), [4, 3, 2]);
+        // Another output, or a bar that comes: less room, and then more.
+        update(&mut m, laid(1, 315.0, &four[..3]));
+        assert_eq!(on_screen(&m), [4, 3]);
+        update(&mut m, laid(1, 99.0, &four[..2]));
+        assert_eq!(on_screen(&m), [4], "one, however tall");
+        let cmd = update(&mut m, laid(1, 424.0, &four[..1]));
+        assert_eq!(on_screen(&m), [4, 3, 2, 1]);
+        let mut timed: Vec<u32> = armed(&cmd).iter().map(|t| t.0).collect();
+        timed.sort_unstable();
+        assert_eq!(timed, [1, 2, 3], "their clocks start as they appear");
+        assert!(
+            mock.holds()
+                .ends_with(&[(1, false), (2, false), (3, false)])
+        );
+        // One grows as its app updates it.
+        let mut grown = cards[2].clone();
+        grown.key.seq = 9;
+        mock.set_active(vec![grown]);
+        feed(&mut m, &mock, NotifUpdate::Added(k(3)));
+        assert_eq!(on_screen(&m), [3, 4, 2, 1], "as tall as it was, so far");
+        let grown = [(3, 101.0), (4, 100.0), (2, 100.0), (1, 100.0)];
+        update(&mut m, laid(1, 424.0, &grown));
+        assert_eq!(on_screen(&m), [3, 4, 2]);
+        // One goes, and there is room again.
+        update(&mut m, NotifMsg::Dismiss(k(4)));
+        assert_eq!(on_screen(&m), [3, 2, 1]);
     }
 
     #[test]
@@ -2363,7 +2473,8 @@ mod tests {
         assert_eq!(input_region(Some(stack), &cards), Some(cards.to_vec()));
         let empty = [Rect::new(0.0, 0.0, 380.0, 0.0)];
         assert_eq!(input_region(Some(stack), &empty), Some(Vec::new()));
-        assert!(is_card_id("notif_7") && is_card_id("notif_4294967295"));
+        assert_eq!(card_id("notif_7"), Some(7));
+        assert_eq!(card_id("notif_4294967295"), Some(u32::MAX));
         for part in [
             "notif_body_7",
             "notif_close_7",
@@ -2371,7 +2482,7 @@ mod tests {
             "notifications",
             "notif_7x",
         ] {
-            assert!(!is_card_id(part), "{part}");
+            assert_eq!(card_id(part), None, "{part}");
         }
     }
 

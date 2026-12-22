@@ -116,6 +116,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   rounds had each found another way past it, a meter of what drawing an SVG
   costs.) Raw pixels stay in the shell: they are 128 a side at most, checked and
   scaled by the daemon as the call was read.
+- **What is an SVG:** a file named `.svg`, or one that is XML with an `<svg>` in
+  it, whatever its name. The helper process looks, not the shell.
 - **What an SVG is scaled from** (`settle_view_box` in `ui/src/icons/mod.rs`,
   for every icon): its `viewBox`; without a valid one its own size, if the root
   has both a `width` and a `height` that are lengths; else nothing. A missing
@@ -150,12 +152,20 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   report reason 3 to the app.) The daemon's default expiry is the normal
   popup time, 8 s. Whenever a popup's own clock is stopped, the shell has the
   daemon hold its own too (`HoldExpiry`): while the pointer is on the card,
-  and while it waits off screen behind the four shown. Both clocks start
+  and while it waits off screen behind those shown. Both clocks start
   afresh together, so no card is closed before it was seen or while it is
   being read. The pointer counts as gone once it has been off the card for
   150 ms: crossing from one part of a card to another is a leave and an enter.
   The holds of waiting cards carry over from one surface to the next (one held
   for the pointer is let go as its surface ends).
+- The newest cards that fit whole are on screen, four at most: as many as the
+  surface has room for, whose height the compositor sets (640 px, or what the
+  output and its bars leave), going by how tall each card came out in the last
+  frame. So the count follows a change of output, scale or bar, and a card that
+  grows as it is updated. One not drawn before gets a frame to be measured in.
+  The newest is there whatever its height, with its × at the top.
+- The cards of a daemon that is gone, kept for the pointer, are older than all
+  that the one there now has sent.
 - A card that expires as the pointer arrives, before the hold does, stays on
   screen until the pointer leaves, with its action buttons insensitive, and a click only puts it away: the
   notification is closed, and an action would reach no one.
@@ -177,7 +187,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   for a control character other than a line break is a space, like the character
   itself. A body with nothing to see in it (`<b></b>`) takes no line. The body is
   read once, from markup to the text and its runs (`read_body`, on the toolkit's
-  `MarkupRuns`), and the label is given those (`LabelExt::spans`). The layout
+  `read_tag` and `MarkupRuns`, as a label's markup is: a `>` in a quoted value
+  does not end the tag, and an address has its entities decoded), and the label is given those (`LabelExt::spans`). The layout
   (`ui/src/text.rs`, `Styled`) measures, wraps and cuts text in the font it is
   drawn in; where the font has no bold or italic of its own, the regular one is
   drawn heavier or slanted.
@@ -217,7 +228,7 @@ what the owner of the daemon's name sends.
 | Updates waiting for the forwarder | a key each | past 32, all are skipped for one read of the state | `catch_up` |
 | Commands waiting for the daemon | | 512; one more is dropped, and the state read again (an action's card comes back) | `bus_link.rs` |
 | Time on icons | 2 s a name | 3 s a card, which waits for none, and three times if that was too short | `notif_icons.rs` |
-| Icons waiting | | those of the 4 cards on screen | `IconLoader::want` |
+| Icons waiting | | those of the cards on screen, 4 at most | `IconLoader::want` |
 
 One `Notify` call can be as large as the bus lets it be (128 MiB); its
 image is scaled as it is read, its other hints are skipped in place, and its
