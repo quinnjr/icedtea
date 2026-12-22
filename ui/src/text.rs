@@ -1868,7 +1868,10 @@ impl TextLayout {
         let Some(limit) = limit.filter(|_| end.ellipsize != Ellipsize::None) else {
             return whole;
         };
-        if !end.force && styled.width(range.clone(), fonts) <= limit {
+        // Wrapping leaves the white space at the end of a paragraph out of its
+        // width too.
+        let seen = range.start + styled.text[range.clone()].trim_end().len();
+        if !end.force && styled.width(range.start..seen, fonts) <= limit {
             return whole;
         }
 
@@ -3802,6 +3805,24 @@ mod tests {
             );
             assert_eq!(blank_tail.line_count(), 2, "{source:?}");
             assert_eq!(blank_tail.display_line(1), "two", "{source:?}");
+        }
+    }
+
+    /// Mutation check: have `ellipsize_line` measure the whole range.
+    #[test]
+    fn white_space_behind_a_line_that_fits_cuts_nothing() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let mut line = |source: &str, width, wrap| {
+            super::TextLayout::build(source, &style, &mut db, width, wrap, super::Ellipsize::End)
+        };
+        let limit = line("alpha bravo", None, super::WrapMode::None).size().0 + 1.0;
+        for wrap in [super::WrapMode::None, super::WrapMode::WordChar] {
+            for source in ["alpha bravo     ", "alpha bravo     \ntwo"] {
+                let shown = line(source, Some(limit), wrap);
+                let first = shown.display_line(0);
+                assert_eq!(first.trim_end(), "alpha bravo", "{source:?}");
+            }
         }
     }
 
