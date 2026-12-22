@@ -24,9 +24,12 @@
 //!   command got no answer, so whether it was carried out is not known; or it
 //!   was dropped, behind too many others.
 //!
-//! A command goes to whoever owns the name when its turn comes, which may be
-//! another process than its caller had in mind. So what it says must hold for
-//! any: see `icedtea_contract::NotificationKey`.
+//! A call goes to the process that owns the name when its turn comes, by that
+//! process's own address on the bus. Not by the name: the bus may start a
+//! program to answer to that, and it need not be the one that has just gone.
+//! With no owner there is no call. The owner may still be another process than
+//! the caller had in mind, so what a command says must hold for any: see
+//! `icedtea_contract::NotificationKey`.
 //!
 //! What to do with an `Up` or a `Stale` (read the service's state again) is
 //! the owner's to decide; for notifications see `notif_view::Forwarder`.
@@ -110,7 +113,15 @@ pub struct Line {
     bus: Bus,
     service: Service,
     sink: Sink,
-    conn: Mutex<Option<zbus::blocking::Connection>>,
+    peer: Mutex<Option<Peer>>,
+}
+
+/// The process that owns the service's name, and the connection to it.
+#[derive(Clone)]
+struct Peer {
+    conn: zbus::blocking::Connection,
+    /// Its own name on the bus.
+    owner: String,
 }
 
 /// One command: what it calls, and whether that worked.
@@ -130,7 +141,7 @@ impl BusLink {
             bus,
             service,
             sink: Box::new(sink),
-            conn: Mutex::new(None),
+            peer: Mutex::new(None),
         });
         Ok(BusLink {
             commands: CommandQueue::spawn(Arc::clone(&line))?,
@@ -168,12 +179,12 @@ impl BusLink {
     /// Queue `command` and return at once. Commands run one at a time, in
     /// order, on a thread of their own; a failure is logged there, and one
     /// for want of an answer is a [`LinkEvent::Stale`]. So is one there is no
-    /// room for ([`MAX_COMMANDS`]), which is dropped.
+    /// room for ([`MAX_COMMANDS`]), which is dropped: `false`.
     pub fn command(
         &self,
         what: &'static str,
         command: impl FnOnce(&Line) -> zbus::Result<()> + Send + 'static,
-    ) {
+    ) -> bool {
         let queued = self.commands.push(Box::new(move |line| {
             let done = command(line);
             if let Err(err) = &done {
@@ -185,29 +196,39 @@ impl BusLink {
             tracing::warn!(what, "too many commands are waiting; dropped");
             self.line.tell(LinkEvent::Stale);
         }
+        queued
     }
 }
 
 impl Line {
-    /// Call a method of the service over the connection there is now.
+    /// Call a method of the process that owns the service's name now.
     ///
     /// # Errors
-    /// As [`BusLink::read`].
+    /// As [`BusLink::read`]; `NotConnected` when there is none.
     pub fn call<A>(&self, iface: &str, member: &str, args: &A) -> zbus::Result<Message>
     where
         A: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        let conn = self.slot().clone();
-        let Some(conn) = conn else {
+        let peer = self.peer().clone();
+        let Some(Peer { conn, owner }) = peer else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         };
-        let Service { name, path } = self.service;
-        conn.call_method(Some(name), path, Some(iface), member, args)
+        let path = self.service.path;
+        conn.call_method(Some(owner.as_str()), path, Some(iface), member, args)
     }
 
-    /// The connection's slot. Nothing panics with it locked.
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<zbus::blocking::Connection>> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The peer's slot. Nothing panics with it locked.
+    fn peer(&self) -> std::sync::MutexGuard<'_, Option<Peer>> {
+        self.peer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The name is `owner`'s now. Known to [`Line::call`] before anyone is told
+    /// ([`Line::tell`]), and may so call.
+    fn owned_by(&self, conn: &zbus::Connection, owner: Option<&str>) {
+        *self.peer() = owner.map(|owner| Peer {
+            conn: conn.clone().into(),
+            owner: owner.to_owned(),
+        });
     }
 
     /// Run `command`. An error reply is an answer; anything else leaves open
@@ -232,7 +253,7 @@ impl Line {
         loop {
             let began = Instant::now();
             let ended = zbus::block_on(self.listen());
-            *self.slot() = None;
+            *self.peer() = None;
             let Err(err) = ended else {
                 return;
             };
@@ -271,7 +292,7 @@ impl Line {
             Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
             Err(err) => return Err(err.into()),
         };
-        *self.slot() = Some(conn.into());
+        self.owned_by(&conn, owner.as_deref());
         if owner.is_some() && !self.tell(LinkEvent::Up) {
             return Ok(());
         }
@@ -281,6 +302,7 @@ impl Line {
                 Heard::Signal => LinkEvent::Signal(msg),
                 Heard::Owner(now) => {
                     owner = now;
+                    self.owned_by(&conn, owner.as_deref());
                     match owner {
                         Some(_) => LinkEvent::Up,
                         None => LinkEvent::Down,

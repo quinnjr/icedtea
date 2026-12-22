@@ -47,15 +47,16 @@ pub(crate) fn path_is_symbolic(path: &Path) -> bool {
     stem_symbolic || dir_symbolic
 }
 
-/// The first existing `<root>/<theme>/<subdir>/<name>.<ext>`, in the spec's
-/// extension order and the roots' own order.
+/// The first existing `<root>/<theme>/<subdir>/<name>.<ext>`, in the order of
+/// `formats` and the roots' own.
 fn first_existing(
     theme: &IconTheme,
     theme_name: &str,
     subdir: &SubDir,
     name: &str,
+    formats: &[IconFormat],
 ) -> Option<(PathBuf, IconFormat)> {
-    for format in SEARCH_EXTENSIONS {
+    for &format in formats {
         let file = format!("{name}.{}", format.extension());
         for path in theme.candidate_paths(theme_name, &subdir.path, &file) {
             if path.is_file() {
@@ -87,19 +88,20 @@ fn find_in_theme(
     name: &str,
     size: u32,
     scale: u32,
+    formats: &[IconFormat],
 ) -> Option<IconFile> {
     for subdir in &index.dirs {
         if !subdir.kind.matches(subdir.scale, size, scale) {
             continue;
         }
-        if let Some((path, format)) = first_existing(theme, theme_name, subdir, name) {
+        if let Some((path, format)) = first_existing(theme, theme_name, subdir, name, formats) {
             return Some(icon_file(subdir, path, format));
         }
     }
 
     let mut best: Option<(u32, IconFile)> = None;
     for subdir in &index.dirs {
-        let Some((path, format)) = first_existing(theme, theme_name, subdir, name) else {
+        let Some((path, format)) = first_existing(theme, theme_name, subdir, name, formats) else {
             continue;
         };
         let distance = subdir.kind.distance(subdir.scale, size, scale);
@@ -113,8 +115,13 @@ fn find_in_theme(
 }
 
 /// `<pixmaps>/<name>.<ext>`, the flat non-themed last resort.
-fn find_pixmap(theme: &IconTheme, name: &str, size: u32) -> Option<IconFile> {
-    for format in SEARCH_EXTENSIONS {
+fn find_pixmap(
+    theme: &IconTheme,
+    name: &str,
+    size: u32,
+    formats: &[IconFormat],
+) -> Option<IconFile> {
+    for &format in formats {
         let file = format!("{name}.{}", format.extension());
         for dir in theme.pixmap_dirs() {
             let path = dir.join(&file);
@@ -134,7 +141,13 @@ fn find_pixmap(theme: &IconTheme, name: &str, size: u32) -> Option<IconFile> {
 }
 
 /// One name, searched through the whole chain and then the pixmaps.
-fn find_one(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<IconFile> {
+fn find_one(
+    theme: &IconTheme,
+    name: &str,
+    size: u32,
+    scale: u32,
+    formats: &[IconFormat],
+) -> Option<IconFile> {
     if !is_safe_icon_name(name) {
         return None;
     }
@@ -142,18 +155,22 @@ fn find_one(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<Icon
         let Some(index) = theme.index(theme_name) else {
             continue;
         };
-        if let Some(file) = find_in_theme(theme, index, theme_name, name, size, scale) {
+        if let Some(file) = find_in_theme(theme, index, theme_name, name, size, scale, formats) {
             return Some(file);
         }
     }
-    find_pixmap(theme, name, size)
+    find_pixmap(theme, name, size, formats)
 }
 
-/// `name`, or `<name>-symbolic`, and no other: see [`IconTheme::find`].
+/// What [`super::render::render`] can draw.
+const DRAWABLE: [IconFormat; 2] = [IconFormat::Png, IconFormat::Svg];
+
+/// `name`, or `<name>-symbolic`, and no other: see [`IconTheme::find`]. An
+/// `.xpm` nearer in size does not hide a file that can be drawn.
 pub(crate) fn find(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<IconFile> {
     let (size, scale) = (size.clamp(1, MAX_ICON_PX), scale.clamp(1, 4));
-    find_one(theme, name, size, scale)
-        .or_else(|| find_one(theme, &format!("{name}-symbolic"), size, scale))
+    let find = |name: &str| find_one(theme, name, size, scale, &DRAWABLE);
+    find(name).or_else(|| find(&format!("{name}-symbolic")))
 }
 
 /// The spec's `FindIcon`, plus GTK's symbolic preference and the
@@ -188,7 +205,7 @@ pub(crate) fn lookup_uncached(
     }
 
     for candidate in &names {
-        if let Some(file) = find_one(theme, candidate, size, scale) {
+        if let Some(file) = find_one(theme, candidate, size, scale, &SEARCH_EXTENSIONS) {
             return Some(file);
         }
     }
@@ -462,5 +479,36 @@ mod tests {
             vec![dir.path().to_path_buf()],
         );
         assert_eq!(theme.installed_names(), ["both".to_string()].into());
+        assert!(find(&theme, "both", 16, 1).is_some());
+        assert!(lookup_uncached(&theme, "only", 16, 1, false).is_some());
+        assert!(find(&theme, "only", 16, 1).is_none());
+    }
+
+    /// Mutation check: have `find` look for every format.
+    #[test]
+    fn an_xpm_does_not_hide_an_icon_that_can_be_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("hicolor");
+        for (at, file) in [
+            ("16x16", "app.xpm"),
+            ("48x48", "app.png"),
+            ("16x16", "x.xpm"),
+        ] {
+            std::fs::create_dir_all(theme.join(at)).unwrap();
+            std::fs::write(theme.join(at).join(file), b"").unwrap();
+        }
+        std::fs::write(theme.join("16x16/x-symbolic.svg"), b"").unwrap();
+        std::fs::write(
+            theme.join("index.theme"),
+            "[Icon Theme]\nName=h\nDirectories=16x16,48x48\n\
+             [16x16]\nSize=16\nType=Fixed\n[48x48]\nSize=48\nType=Fixed\n",
+        )
+        .unwrap();
+        let theme = IconTheme::with_name_and_roots("hicolor", vec![dir.path().to_path_buf()]);
+        let format = |file: Option<crate::icons::IconFile>| file.map(|file| file.format);
+        let searched = lookup_uncached(&theme, "app", 16, 1, false);
+        assert_eq!(format(searched), Some(IconFormat::Xpm), "the nearest");
+        assert_eq!(format(find(&theme, "app", 16, 1)), Some(IconFormat::Png));
+        assert_eq!(format(find(&theme, "x", 16, 1)), Some(IconFormat::Svg));
     }
 }

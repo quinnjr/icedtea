@@ -69,7 +69,7 @@ pub const MAX_VISIBLE_PER_APP: usize = 3;
 
 /// What the link to the daemon has to say. Payloads are keys only: a card's
 /// contents are fetched from the daemon (`GetNotification`, off the UI
-/// thread — see `notif_view::Resolver`), so the daemon stays the source of
+/// thread — see `notif_view::Forwarder`), so the daemon stays the source of
 /// truth. The shell keeps no expiry heap: the daemon expires and closes
 /// notifications; a popup's own timeout only retires the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +100,9 @@ pub enum NotifUpdate {
     Suppressed(NotificationKey),
     /// `DoNotDisturbChanged(on)`.
     DndChanged(bool),
+    /// An action of this card's was not carried out, or may not have been: the
+    /// daemon was not there to be told, refused, or gave no answer.
+    ActionLost(NotificationKey),
 }
 
 /// The daemon's state as of one moment: what the popup stack is seeded from.
@@ -200,6 +203,8 @@ pub trait NotifierCommands {
     /// When it could not be read.
     fn get_state(&self) -> Result<Snapshot, ReadError>;
     fn get_history(&self) -> Option<Vec<Notification>>;
+    /// Invoke an action of `key`'s, for the user. One that may have come to
+    /// nothing is a [`NotifUpdate::ActionLost`].
     fn invoke_action(&self, key: NotificationKey, action: &str);
     /// Close `key` as the user's dismissal (reason 2), not a call's (3).
     fn dismiss(&self, key: NotificationKey);
@@ -255,6 +260,7 @@ impl<T: NotifierCommands + ?Sized> NotifierCommands for Arc<T> {
 /// thread.
 pub struct NotifierProxy {
     link: BusLink,
+    updates: Sender<NotifUpdate>,
 }
 
 impl NotifierProxy {
@@ -269,11 +275,12 @@ impl NotifierProxy {
             name: NOTIF_BUS_NAME,
             path: NOTIF_PATH,
         };
+        let updates = tx.clone();
         let sink = move |event| match update_for(&event) {
             Some(update) => tx.send(update).is_ok(),
             None => true,
         };
-        BusLink::new(bus, service, sink).map(|link| NotifierProxy { link })
+        BusLink::new(bus, service, sink).map(|link| NotifierProxy { link, updates })
     }
 
     /// Start connecting; see [`BusLink::connect`].
@@ -326,7 +333,17 @@ impl NotifierCommands for NotifierProxy {
         self.read(GET_HISTORY_MEMBER, &()).ok()
     }
     fn invoke_action(&self, key: NotificationKey, action: &str) {
-        self.fire(INVOKE_ACTION_MEMBER, (key, action.to_owned()));
+        let (updates, body) = (self.updates.clone(), (key, action.to_owned()));
+        let queued = self.link.command(INVOKE_ACTION_MEMBER, move |daemon| {
+            let done = daemon.call(ICEDTEA_IFACE, INVOKE_ACTION_MEMBER, &body);
+            if done.is_err() {
+                let _ = updates.send(NotifUpdate::ActionLost(key));
+            }
+            done.map(drop)
+        });
+        if !queued {
+            let _ = self.updates.send(NotifUpdate::ActionLost(key));
+        }
     }
     fn dismiss(&self, key: NotificationKey) {
         self.fire(DISMISS_MEMBER, (key,));
@@ -485,10 +502,12 @@ enum Popup {
     /// DND hides it. `seen` is whether it was [`Popup::Away`] before, which
     /// is where it returns to when DND lifts and the daemon re-announces it.
     Hidden { seen: bool },
-    /// The user closed it, and the daemon has yet to say so: it shows nowhere,
-    /// and what was read of the daemon before it heard does not bring it back.
-    /// It goes with the daemon's word, or a snapshot without it.
-    Dismissed,
+    /// The user closed it, or chose an action that does (`acted`), and the
+    /// daemon has yet to say so: it shows nowhere, and what was read of the
+    /// daemon before it heard does not bring it back. It goes with the
+    /// daemon's word, or a snapshot without it. An action that was lost brings
+    /// it back ([`NotifModel::action_lost`]).
+    Dismissed { acted: bool },
 }
 
 /// One live card: what it says, and everything the stack knows about its
@@ -509,12 +528,16 @@ pub(crate) struct Card {
     /// The running popup timer's generation; `None` when none runs (hovered,
     /// critical, off screen, or not armed yet).
     pub(crate) timer: Option<u64>,
-    /// Its decoded image, kept only while the popup is up.
+    /// The picture it shows, or its app's initial. Kept, as `n.icon` is, only
+    /// while there is a popup to show it on.
     pub(crate) image: Option<DecodedPicture>,
+    /// The output scale `n.icon` was last drawn for, whatever came of it. Until
+    /// then `image` is what the card had before the app updated it.
+    drawn_for: Option<u32>,
 }
 
 impl Card {
-    fn new(n: Notification, image: Option<DecodedPicture>) -> Self {
+    fn new(n: Notification) -> Self {
         Card {
             n,
             popup: Popup::Up,
@@ -522,22 +545,23 @@ impl Card {
             hovered: false,
             leaving: None,
             timer: None,
-            image,
+            image: None,
+            drawn_for: None,
         }
     }
 
     /// The card `n` makes, given the one its id had before, if any: the one
     /// place that decides what carries over, for a card announced on its own
-    /// ([`NotifModel::arrive`]) as for one in a whole set
-    /// ([`NotifModel::reseed`]).
+    /// ([`NotifModel::apply_added`]) as for one in a whole set
+    /// ([`NotifModel::apply_snapshot`]).
     ///
     /// It is the same notification if it has the same key: DND lifting
     /// announces it again, and an update can cross the seed that holds it. A
     /// popup the user is done with then stays away, and one still up keeps
     /// its clock. Otherwise the app notified again, or another daemon gave
     /// the id to another app: it pops up afresh.
-    fn succeed(was: Option<Card>, n: Notification, image: Option<DecodedPicture>) -> (Card, bool) {
-        let mut card = Card::new(n, image);
+    fn succeed(was: Option<Card>, n: Notification) -> (Card, bool) {
+        let mut card = Card::new(n);
         let Some(was) = was else {
             return (card, false);
         };
@@ -548,15 +572,17 @@ impl Card {
         card.hovered = was.hovered;
         card.leaving = was.leaving;
         card.timer = was.timer.filter(|_| same);
-        // A decode that failed this time (the file is gone, or a seed's budget
-        // was spent) takes nothing from a card already showing its image.
-        if same && card.image.is_none() {
-            card.image = was.image.clone();
-        }
+        let seen = same && was.seen();
         if same && was.is_dismissed() {
-            card.popup = Popup::Dismissed;
+            card.popup = was.popup;
         }
-        (card, same && was.seen())
+        // The same picture need not be drawn again. An update keeps the old
+        // one until its own is: else each step of a progress bar would blink.
+        if was.n.key.instance == card.n.key.instance && was.n.app_name == card.n.app_name {
+            card.image = was.image;
+        }
+        card.drawn_for = was.drawn_for.filter(|_| same);
+        (card, seen)
     }
 
     /// The pointer is not on this card, or can no longer be told to be.
@@ -574,7 +600,21 @@ impl Card {
     }
 
     fn is_dismissed(&self) -> bool {
-        self.popup == Popup::Dismissed
+        matches!(self.popup, Popup::Dismissed { .. })
+    }
+
+    /// Whether its icon has yet to be drawn for an output of this `scale`.
+    pub(crate) fn wants_icon(&self, scale: u32) -> bool {
+        self.drawn_for != Some(scale)
+    }
+
+    /// Its icon, drawn for `scale`. If that failed where it had worked before,
+    /// the picture there was stays: the file may be gone by now.
+    pub(crate) fn draw(&mut self, scale: u32, image: Option<DecodedPicture>) {
+        let first = self.drawn_for.replace(scale).is_none();
+        if first || image.is_some() {
+            self.image = image;
+        }
     }
 
     /// Whether, for all the user knows, there still is such a notification.
@@ -587,13 +627,19 @@ impl Card {
         matches!(self.popup, Popup::Away | Popup::Hidden { seen: true })
     }
 
-    /// Move to `popup`. Hover, timer and image belong to a popup that is up.
+    /// Move to `popup`. Hover and timer belong to a popup that is up, the icon
+    /// to one that may be again as it is: any other comes back only as the
+    /// daemon sends it anew.
     fn go(&mut self, popup: Popup) {
         self.popup = popup;
         if popup != Popup::Up {
             self.unhover();
             self.timer = None;
+        }
+        if matches!(popup, Popup::Away | Popup::Hidden { .. }) {
+            self.n.icon = Icon::default();
             self.image = None;
+            self.drawn_for = None;
         }
     }
 }
@@ -628,17 +674,12 @@ impl NotifModel {
     /// daemon updates in place on `replaces_id` and re-emits `Added` for the
     /// existing id). Its popup goes up, unless DND holds it back, in its
     /// place by the time it was sent: on top, as nothing is newer.
-    pub fn apply_added(&mut self, n: Notification) {
-        self.arrive(n, None);
-    }
-
-    /// [`NotifModel::apply_added`], with the card's decoded image.
     ///
     /// The daemon announces a card as its app sends it, and once more when DND
     /// that hid it lifts; [`Card::succeed`] tells the two apart.
-    pub(crate) fn arrive(&mut self, n: Notification, image: Option<DecodedPicture>) {
+    pub fn apply_added(&mut self, n: Notification) {
         let was = self.take(n.key.id);
-        let (mut card, seen) = Card::succeed(was, n, image);
+        let (mut card, seen) = Card::succeed(was, n);
         card.go(self.place(&card, seen));
         self.insert(card);
         self.bound();
@@ -657,7 +698,7 @@ impl NotifModel {
     /// with it.
     fn place(&self, card: &Card, seen: bool) -> Popup {
         if card.is_dismissed() {
-            Popup::Dismissed
+            card.popup
         } else if self.dnd && card.n.urgency != Urgency::Critical {
             Popup::Hidden { seen }
         } else if seen {
@@ -671,13 +712,37 @@ impl NotifModel {
     /// stack and out of the center at once ([`Popup::Dismissed`]).
     pub(crate) fn dismiss(&mut self, key: NotificationKey) {
         if let Some(card) = self.find(key) {
-            card.go(Popup::Dismissed);
+            card.go(Popup::Dismissed { acted: false });
         }
     }
 
-    /// The cards the user closed that the daemon has not said it closed.
+    /// The user chose an action of a card that closes with it, likewise.
+    pub(crate) fn acted(&mut self, key: NotificationKey) {
+        if let Some(card) = self.find(key) {
+            card.go(Popup::Dismissed { acted: true });
+        }
+    }
+
+    /// The action may have come to nothing, so its card is back where it was,
+    /// for the user to see and choose again.
+    pub(crate) fn action_lost(&mut self, key: NotificationKey) {
+        let (acted, dnd) = (Popup::Dismissed { acted: true }, self.dnd);
+        let Some(card) = self.find(key).filter(|card| card.popup == acted) else {
+            return;
+        };
+        card.popup = Popup::Up;
+        if dnd && card.n.urgency != Urgency::Critical {
+            card.go(Popup::Hidden { seen: false });
+        }
+        self.bound();
+    }
+
+    /// The cards the user closed that the daemon has not said it closed. (Not
+    /// those with an action: to dismiss one would tell its app that the user
+    /// wanted nothing of it.)
     pub(crate) fn dismissed(&self) -> Vec<NotificationKey> {
-        let dismissed = self.cards.iter().filter(|card| card.is_dismissed());
+        let closed = Popup::Dismissed { acted: false };
+        let dismissed = self.cards.iter().filter(|card| card.popup == closed);
         dismissed.map(|card| card.n.key).collect()
     }
 
@@ -732,34 +797,29 @@ impl NotifModel {
         }
     }
 
-    /// Take over the daemon's state as of one moment, each active card with
-    /// its decoded image. All of it at once: DND says what the cards missing
-    /// from the active set are (hidden, or gone), and `hidden` which.
+    /// Take over the daemon's state as of one moment. All of it at once: DND
+    /// says what the cards missing from the active set are (hidden, or gone),
+    /// and `hidden` which.
     pub(crate) fn seed(
         &mut self,
         dnd: bool,
-        active: Vec<(Notification, Option<DecodedPicture>)>,
+        active: Vec<Notification>,
         hidden: &[NotificationKey],
     ) {
         self.dnd = dnd;
-        let listed: BTreeSet<NotificationKey> = active.iter().map(|(n, _)| n.key).collect();
-        self.reseed(active);
+        let listed: BTreeSet<NotificationKey> = active.iter().map(|n| n.key).collect();
+        self.apply_snapshot(active);
         // A hidden card the daemon does not list was closed, or replaced,
         // while no one was listening.
         self.cards.retain(|card| match card.popup {
             Popup::Hidden { .. } => hidden.contains(&card.n.key),
-            Popup::Dismissed => listed.contains(&card.n.key) || hidden.contains(&card.n.key),
+            Popup::Dismissed { .. } => listed.contains(&card.n.key) || hidden.contains(&card.n.key),
             Popup::Up | Popup::Away => true,
         });
     }
 
     /// Replace the active set alone: the cards become what it lists, oldest
     /// first.
-    pub fn apply_snapshot(&mut self, active: Vec<Notification>) {
-        self.reseed(active.into_iter().map(|n| (n, None)).collect());
-    }
-
-    /// [`NotifModel::apply_snapshot`], with each card's decoded image.
     ///
     /// What a card already here carries over is [`Card::succeed`]'s to say. A
     /// card the set lacks is gone, with two exceptions: while DND is on the
@@ -768,19 +828,19 @@ impl NotifModel {
     ///
     /// The set comes in the order its ids were first given out; a card its
     /// app has updated since is as new as the update.
-    pub(crate) fn reseed(&mut self, mut active: Vec<(Notification, Option<DecodedPicture>)>) {
-        active.sort_by_key(|(n, _)| n.key.seq);
+    pub fn apply_snapshot(&mut self, mut active: Vec<Notification>) {
+        active.sort_by_key(|n| n.key.seq);
         // Bound the daemon-supplied set before anything is built from it.
         let skip = active.len().saturating_sub(MAX_NOTIFICATIONS);
         let mut before = std::mem::take(&mut self.cards);
-        for (n, image) in active.into_iter().skip(skip) {
+        for n in active.into_iter().skip(skip) {
             let was = before
                 .iter()
                 .position(|card| card.n.key.id == n.key.id)
                 .map(|at| before.remove(at));
             // A duplicate id in the set: the later one stands.
             self.take(n.key.id);
-            let (mut card, seen) = Card::succeed(was, n, image);
+            let (mut card, seen) = Card::succeed(was, n);
             card.go(self.place(&card, seen));
             self.insert(card);
         }
@@ -885,6 +945,12 @@ impl NotifModel {
         self.cards.iter().rev().filter(|card| card.is_up())
     }
 
+    /// The first `shown` of them, to change.
+    pub(crate) fn shown_mut(&mut self, shown: usize) -> impl Iterator<Item = &mut Card> {
+        let up = self.cards.iter_mut().rev().filter(|card| card.is_up());
+        up.take(shown)
+    }
+
     /// The card on the node `id`, whichever notification that shows by now.
     pub(crate) fn card(&self, id: u32) -> Option<&Card> {
         self.cards.iter().find(|card| card.n.key.id == id)
@@ -953,9 +1019,12 @@ impl NotifModel {
 
     /// The surface showing this stack ended; its successor seeds afresh. What
     /// was up pops up again with that seed, and what was put away or hidden
-    /// must be remembered, or it would too.
+    /// must be remembered, or it would too. So does what was acted on, if it is
+    /// still there: word of a lost action no longer finds its card.
     pub(crate) fn surface_ended(&mut self) {
-        self.cards.retain(|card| !card.is_up());
+        let acted = Popup::Dismissed { acted: true };
+        self.cards
+            .retain(|card| !card.is_up() && card.popup != acted);
     }
 
     /// Enforce both bounds: [`MAX_NOTIFICATIONS`] cards (oldest dropped first,
@@ -1043,7 +1112,7 @@ mod tests {
     /// signals it, next to one that is given the whole set after each (as a
     /// reconnect would): whatever happens, both show the same cards.
     ///
-    /// Mutation checks: have `arrive` push its card on top, or not go through
+    /// Mutation checks: have `apply_added` push its card on top, or not go through
     /// `Card::succeed`; forget there that a card was dismissed.
     #[test]
     fn a_stack_told_of_each_change_shows_what_a_reseeded_one_does() {
@@ -1103,8 +1172,8 @@ mod tests {
                             told.dismiss(key);
                             for _ in 0..pick(3) {
                                 if pick(2) == 0 {
-                                    let active = store.active().into_iter().map(|n| (n, None));
-                                    told.seed(store.dnd(), active.collect(), &store.suppressed());
+                                    let active = store.active();
+                                    told.seed(store.dnd(), active, &store.suppressed());
                                 } else {
                                     told.apply_added(n.clone());
                                 }
@@ -1136,8 +1205,7 @@ mod tests {
                     hear(&mut told, &store, change);
                 }
                 let reseed = |model: &mut NotifModel| {
-                    let active = store.active().into_iter().map(|n| (n, None)).collect();
-                    model.seed(store.dnd(), active, &store.suppressed());
+                    model.seed(store.dnd(), store.active(), &store.suppressed());
                 };
                 reseed(&mut reseeded);
                 assert_eq!(told.visible(), reseeded.visible(), "seed {seed}: {log:#?}");
@@ -1192,7 +1260,7 @@ mod tests {
     }
 
     /// Mutation check: have `bound` leave a pushed-off card up but unlisted
-    /// (or `reseed` ignore `seen`) and 1 and 2 pop up.
+    /// (or `apply_snapshot` ignore `seen`) and 1 and 2 pop up.
     #[test]
     fn a_popup_pushed_off_by_the_cap_does_not_resurface() {
         let mut m = NotifModel::default();

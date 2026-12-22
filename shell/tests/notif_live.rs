@@ -212,6 +212,8 @@ impl PrivateBus {
         let mut bus = std::process::Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .arg(format!("--address={}", self.address()))
+            // Where it looks for programs to start for a name.
+            .env("XDG_DATA_HOME", &self.dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()?;
@@ -298,9 +300,115 @@ fn a_daemon_without_our_interface_is_known_for_one() {
             .expect("the daemon connects");
         wait_for(&updates, &NotifUpdate::Up);
         assert_eq!(proxy.get_state(), Err(ReadError::Unsupported), "{path}");
+        proxy.invoke_action(test_key(7), "default");
+        wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
         other.close().expect("leaves the bus");
         wait_for(&updates, &NotifUpdate::Down);
     }
+}
+
+/// No click, and no read, has the bus start a daemon: it would be whichever is
+/// installed. A click that reaches no one is said to be lost.
+///
+/// Mutation check: have `invoke_action` keep its failure to itself.
+#[test]
+fn a_click_starts_no_daemon() {
+    let Some(bus) = PrivateBus::new("activation") else {
+        return;
+    };
+    let services = bus.dir.join("dbus-1/services");
+    std::fs::create_dir_all(&services).expect("a directory for it");
+    let started = bus.dir.join("started");
+    let service = format!(
+        "[D-BUS Service]\nName={NOTIF_BUS_NAME}\nExec=/usr/bin/touch {}\n",
+        started.display()
+    );
+    std::fs::write(services.join("other.service"), service).expect("written");
+    // (The bus would have a caller wait minutes for a program to take the name.)
+    let builder = bus.builder().method_timeout(Duration::from_secs(1));
+    let other = builder.build().expect("connects");
+    let reload = || {
+        let bus = Some("org.freedesktop.DBus");
+        let path = "/org/freedesktop/DBus";
+        other.call_method(bus, path, bus, "ReloadConfig", &())
+    };
+    reload().expect("the bus knows of it");
+    let (proxy, updates) = connect(Bus::At(bus.address()));
+    let daemon = listing(&bus, 7);
+    wait_for(&updates, &NotifUpdate::Up);
+    daemon.close().expect("leaves the bus");
+    wait_for(&updates, &NotifUpdate::Down);
+    proxy.invoke_action(test_key(7), "default");
+    wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
+    assert_eq!(proxy.get_state(), Err(ReadError::Unreachable));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!started.exists(), "the bus started another daemon");
+    // It would have, for the asking.
+    let _ = other.call_method(Some(NOTIF_BUS_NAME), "/", None::<&str>, "Nothing", &());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the service file is not used");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Who a call was sent to: a name, or the process it was meant for.
+struct Addressed(std::sync::mpsc::Sender<String>);
+
+#[zbus::interface(name = "org.icedtea.Notifications")]
+impl Addressed {
+    fn invoke_action(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        _key: NotificationKey,
+        _action: String,
+    ) {
+        let to = header.destination().map(ToString::to_string);
+        let _ = self.0.send(to.unwrap_or_default());
+    }
+}
+
+/// The daemon can go between a look at who it is and the call. So it is not
+/// the name that is called, which the bus would start a program for.
+///
+/// Mutation check: have `Line::call` address the name.
+#[test]
+fn a_call_is_for_the_daemon_that_is_there() {
+    let Some(bus) = PrivateBus::new("addressed") else {
+        return;
+    };
+    let (tx, to) = std::sync::mpsc::channel();
+    let daemon = bus
+        .builder()
+        .serve_at(icedtea_contract::NOTIF_PATH, Addressed(tx))
+        .expect("serve")
+        .name(NOTIF_BUS_NAME)
+        .expect("name")
+        .build()
+        .expect("connects");
+    let (proxy, updates) = connect(Bus::At(bus.address()));
+    wait_for(&updates, &NotifUpdate::Up);
+    proxy.invoke_action(test_key(7), "default");
+    let to = to.recv_timeout(Duration::from_secs(10)).expect("called");
+    assert_eq!(Some(to), daemon.unique_name().map(ToString::to_string));
+}
+
+/// Mutation check: have `BusLink::command` say nothing of one it dropped.
+#[test]
+fn an_action_there_is_no_room_for_is_lost_at_once() {
+    let Some(bus) = PrivateBus::new("full") else {
+        return;
+    };
+    let _daemon = stuck(&bus);
+    let (proxy, updates) = connect(Bus::At(bus.address()));
+    wait_for(&updates, &NotifUpdate::Up);
+    let started = Instant::now();
+    for _ in 0..1000 {
+        proxy.hold_expiry(test_key(8), true);
+    }
+    proxy.invoke_action(test_key(7), "default");
+    wait_for(&updates, &NotifUpdate::ActionLost(test_key(7)));
+    assert!(started.elapsed() < CALL_TIMEOUT, "it waited its turn");
 }
 
 /// One proxy through everything that can become of its daemon and its bus.
@@ -393,6 +501,16 @@ impl StuckDaemon {
     }
 }
 
+fn stuck(bus: &PrivateBus) -> zbus::blocking::Connection {
+    bus.builder()
+        .serve_at(icedtea_contract::NOTIF_PATH, StuckDaemon)
+        .expect("serve")
+        .name(NOTIF_BUS_NAME)
+        .expect("name")
+        .build()
+        .expect("stuck daemon connects")
+}
+
 /// A call to a daemon that never answers gives up after `CALL_TIMEOUT`;
 /// without one it would hold the calling thread for the rest of the session.
 /// Whether a command was carried out is then not known, and said to be.
@@ -404,14 +522,7 @@ fn calls_to_a_stuck_daemon_give_up() {
     let Some(bus) = PrivateBus::new("stuck") else {
         return;
     };
-    let _daemon = bus
-        .builder()
-        .serve_at(icedtea_contract::NOTIF_PATH, StuckDaemon)
-        .expect("serve")
-        .name(NOTIF_BUS_NAME)
-        .expect("name")
-        .build()
-        .expect("stuck daemon connects");
+    let _daemon = stuck(&bus);
     let (proxy, updates) = connect(Bus::At(bus.address()));
     wait_for(&updates, &NotifUpdate::Up);
     let started = Instant::now();

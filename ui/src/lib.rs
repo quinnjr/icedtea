@@ -21,7 +21,6 @@ pub mod paint;
 pub mod shm;
 pub mod text;
 pub mod text_input;
-pub(crate) mod untrusted_svg;
 pub mod view;
 pub mod wayland;
 pub mod widget;

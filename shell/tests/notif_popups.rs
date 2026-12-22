@@ -18,6 +18,7 @@ use icedtea_contract::{Icon, Notification, NotificationAction, Pixels, Urgency};
 use icedtea_harness::VirtualPointerClient;
 use icedtea_harness::{CapturedFrame, Compositor, LayerPanelClient, ScreencopyClient, TestClient};
 use icedtea_shell::notif_client::{MockNotifier, NotifUpdate, mk_test_notification};
+use icedtea_shell::notif_icons::Helper;
 use icedtea_shell::notif_view::{self, EDGE_MARGIN, MAX_SHOWN, NotifMsg, NotifView, SURFACE_SIZE};
 use icedtea_shell::style;
 use icedtea_ui::gallery::Theme;
@@ -48,7 +49,8 @@ type Covered = Arc<Mutex<Option<Vec<Px>>>>;
 struct Stack {
     mock: Arc<MockNotifier>,
     /// The real bridge, as `main` wires it: cards reach the stack resolved
-    /// (fetched and decoded) on the test's thread, as on the forward one.
+    /// on the test's thread, as on the forward one, and their icons from
+    /// helpers.
     forwarder: notif_view::Forwarder,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
@@ -81,6 +83,11 @@ impl Stack {
         let thread_report = report.clone();
         let region_for = Covered::default();
         let thread_region_for = region_for.clone();
+        // Nothing works off the queue: the test delivers by hand.
+        let (updates, _) = mpsc::channel();
+        let helper = Helper::new(env!("CARGO_BIN_EXE_icedtea-shell"));
+        let bridge = notif_view::Bridge::new(Arc::new(mock.clone()), updates).with_helper(helper);
+        let thread_bridge = bridge.clone();
         let thread = std::thread::spawn(move || {
             let window = match icedtea_ui::window::Window::open_at_path(
                 &socket_path,
@@ -98,7 +105,9 @@ impl Stack {
             // No popup timeouts: a loaded run must not lose a card to its
             // clock between showing it and clicking it (the unit tests
             // cover the timers).
-            let model = NotifView::new(Rc::new(thread_mock)).with_timeouts(|_| None);
+            let model = NotifView::new(Rc::new(thread_mock))
+                .with_timeouts(|_| None)
+                .with_icons(thread_bridge.icons());
             // The stack's own frame hook, recording which layout each run
             // covered.
             let mut hook = notif_view::frame_hook(|_| ());
@@ -122,9 +131,6 @@ impl Stack {
         let tx = handshake_rx
             .recv_timeout(timeout())
             .expect("the stack never opened its window");
-        // Nothing works off the queue: the test delivers by hand.
-        let (updates, _) = mpsc::channel();
-        let bridge = notif_view::Bridge::new(Arc::new(mock.clone()), updates);
         bridge
             .attach(tx)
             .expect("the bridge takes the stack's inbox");
@@ -379,10 +385,18 @@ fn with_pixels(app: &str, id: u32) -> Notification {
 /// gallery gate's rule (spec §7), applied to the stack.
 fn every_card_paints_at_rest(theme: Theme) {
     let mut stack = Stack::spawn(theme);
+    let file = stack.report.with_file_name("icon.svg");
+    std::fs::write(
+        &file,
+        r##"<svg xmlns="http://www.w3.org/2000/svg"><path fill="#2040e0" d="M0 0h99v99H0z"/></svg>"##,
+    )
+    .expect("written");
+    let mut from_a_file = plain("Updates", 3);
+    from_a_file.icon = Icon::named(&file.to_string_lossy());
     stack.show(vec![
         with_reply("Mail", 1),
         critical("Power", 2),
-        plain("Updates", 3),
+        from_a_file,
         with_pixels("Chat", 4),
     ]);
     for id in [
@@ -391,13 +405,25 @@ fn every_card_paints_at_rest(theme: Theme) {
         "notif_3",
         "notif_close_1",
         "notif_action_1_0",
+        "notif_icon_3",
         "notif_icon_4",
     ] {
         stack.wait_for_alloc(id);
     }
     // The report is written at layout, before the frame reaches the output:
     // wait for the cards themselves to show, then for the output to settle.
+    // (The icon from a file comes in a later one.)
     stack.wait_for_paint("notif_1");
+    let (ix, iy, iw, ih) = stack.alloc("notif_icon_3").expect("laid out");
+    let deadline = Instant::now() + timeout();
+    while Instant::now() < deadline {
+        let frame = stack.screencopy.capture();
+        let centre = support::pixel(&frame, (ix + iw / 2) as u32, (iy + ih / 2) as u32);
+        if centre.is_some_and(|centre| support::same(centre, (0x20, 0x40, 0xe0))) {
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
     let frame = stack.capture_settled();
     let background =
         support::pixel(&frame, 4, stack.output.1 - 4).expect("a backdrop pixel inside the frame");
@@ -434,15 +460,21 @@ fn every_card_paints_at_rest(theme: Theme) {
         theme.name()
     );
 
-    // The raw-pixel icon draws its own pixels, not just the card behind it.
-    let (ix, iy, iw, ih) = stack.alloc("notif_icon_4").expect("the pixel icon");
-    let centre = support::pixel(&frame, (ix + iw / 2) as u32, (iy + ih / 2) as u32)
-        .expect("inside the frame");
-    assert!(
-        support::same(centre, (0xe0, 0x20, 0x20)),
-        "{}: the image-data icon painted {centre:?}, not its red",
-        theme.name()
-    );
+    // An icon draws its own pixels, not just the card behind it, whether it
+    // came as pixels or through a helper from a file.
+    for (id, colour) in [
+        ("notif_icon_4", (0xe0, 0x20, 0x20)),
+        ("notif_icon_3", (0x20, 0x40, 0xe0)),
+    ] {
+        let (ix, iy, iw, ih) = stack.alloc(id).expect("laid out");
+        let centre = support::pixel(&frame, (ix + iw / 2) as u32, (iy + ih / 2) as u32)
+            .expect("inside the frame");
+        assert!(
+            support::same(centre, colour),
+            "{}: {id} painted {centre:?}, not {colour:?}",
+            theme.name()
+        );
+    }
 
     // The surface is transparent beyond the stack: a point inside the
     // surface but below the last card shows the backdrop.

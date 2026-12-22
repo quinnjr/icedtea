@@ -38,10 +38,11 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   whether it was away before, or *dismissed*: closed by the user, and shown
   nowhere, until the daemon says it is closed too. A snapshot or a card read
   before the daemon heard of the dismissal does not bring it back, and each
-  snapshot that still lists it has the daemon told again. The stack and the center are both read off
-  those records. Each `Added` fetches its one card (`GetNotification`) and
-  makes its icon off the stack's thread; the stack itself never waits on the
-  bus or a file. The stack's commands and those reads share one connection, so
+  snapshot that still lists it has the daemon told again. One closed by an
+  action it was given is never told of as dismissed (see "Clicks and the
+  daemon"). The stack and the center are both read off
+  those records. Each `Added` fetches its one card (`GetNotification`) off
+  the stack's thread; the stack itself never waits on the bus or a file. The stack's commands and those reads share one connection, so
   a read never overtakes a dismiss; every call on it gives up after 10 s. A read that
   fails is not taken for a card that is gone.
 - **Staying true to the daemon:** one connection carries the daemon's signals,
@@ -83,33 +84,47 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   spec's order (`image-data`, `image-path`, `app_icon`, `icon_data`, with 1.1's
   `image_data` and `image_path`). The shell takes the first that turns out to be
   an image: a path or `file://` URI, a name in the icon theme (with its
-  `-symbolic` variant, never a "missing" stand-in), raw pixels, and last the
-  app's initial. It is scaled there and then to the 20 px box at the output's
-  scale, so drawing it is a copy; when the output's scale changes the cards are
-  read again. A symbolic file is drawn in the card's text colour, whether it
-  came by name or by path.
-- **Images are untrusted input.** Every file goes through one entry point
-  (`ui/src/decode.rs`): an allowlist of formats, and every size a decoder
-  allocates from (nested images included) checked before it runs, at most
-  8192 px a side and 16 megapixels. An SVG goes through
-  `ui/src/untrusted_svg.rs`, which lists what each kind of drawing costs in
-  the renderer. One with an embedded image or a reference outside itself is
-  refused. Circles and lines, which the renderer draws without regard for the
-  picture's edges, are redrawn as paths; dashes are drawn solid. What is left
-  is added up at the size it will be drawn (`<use>`, transforms, strokes,
-  gradients, clips and layers included), and refused past a fixed amount of
-  work. A symbolic file is recoloured before that, as its new colours fill
-  shapes that had no fill. Only the measuring makes the type that can be drawn
-  (`Tamed`), and nothing changes one. One without a `viewBox` is scaled from the size it says it is. A card
-  whose image is refused shows its glyph. An image larger than its box is
-  averaged down to it, so thin strokes stay.
+  `-symbolic` variant, never a "missing" stand-in, nor an `.xpm`, which nothing
+  here can draw), raw pixels, and last the app's initial. A card does not wait
+  for its icon: it is up at once with the initial, and an update keeps the last
+  picture until it has its own. Only cards on screen ask for one, made for the
+  20 px box at the scale of the output they are on, and again when that changes.
+  A symbolic file is drawn in the card's text colour, whether it came by name or
+  by path. An image larger than its box is averaged down to it, so thin strokes
+  stay.
+- **Images are untrusted input**, and a decoder given one can run on, take all
+  the memory or crash. A thread that does so cannot be stopped; a process can.
+  So every file is found, opened, read and decoded in a process of its own
+  (`shell/src/notif_icons.rs`), which draws that one image and ends: the shell's
+  own binary, run again through `/proc/self/exe` with one argument, so there is
+  nothing more to install and it is always the same build. Before it is told
+  what to read it has a second of processor time, 512 MiB of address space, 16
+  descriptors, no core file and no file it could write; it can gain no
+  privileges, and has none of the shell's environment but what finds the icon
+  theme. All it can answer is the box's pixels, exactly as many bytes as that
+  takes. It has half a second, and is killed and reaped then or when it is done.
+  Two run at once at most, one for any one app, and the app that waited longest
+  is next. Only cheap checks remain in the decoders themselves: a regular file,
+  its size, and the size an image declares. (This replaced, after four review
+  rounds had each found another way past it, a meter of what drawing an SVG
+  costs.) Raw pixels stay in the shell: they are 128 a side at most, checked and
+  scaled by the daemon as the call was read.
+- **What an SVG is scaled from** (`settle_view_box` in `ui/src/icons/mod.rs`,
+  for every icon): its `viewBox`; without a valid one its own size, if the root
+  has both a `width` and a `height` that are lengths; else nothing. A missing
+  one, a percentage or `auto` means that it is as large as its box, a unit to a
+  pixel.
 - **Budget:** everything an app controls has a limit, enforced where it comes in
   (see "Resource budget").
-- **Stuck reads:** a file read past its deadline is left behind on its
-  thread. Four of those at once stop further file icons, but each counts for
-  a minute only, so a few dead files never cost every app its icons until the
-  shell restarts. The same file is not read twice at once, and 64 threads is
-  the most that are ever left behind.
+- **Clicks and the daemon:** a click is never sent to a daemon other than the
+  one that is running (calls go to its own bus address, so none starts another),
+  and an action the user chose is carried out or its card is there again. If the
+  call fails, gets no answer, or finds the queue full, the card comes back
+  (`ActionLost`); it is never dismissed instead, which would tell the app the
+  opposite. While the daemon is known to be gone its cards can be read, and only
+  their × does anything. After 5 s without it, or at once when the name is
+  another program's, they leave the screen, critical ones too. The module doc of
+  `notif_view.rs` has the table.
 - **Center + DND:** a bell icon joins the bar's right end (badge =
   active count). Clicking toggles the same surface into center mode: a
   scrollable `GetHistory` list with clear-all, and a DND toggle bound
@@ -147,10 +162,11 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   `<span foreground|weight|size>`, which can make text smaller but not larger
   (a card's height is bounded by its lines), and whose weight counts to the
   hundred: a font is matched by family, weight and slope alone, so no body asks
-  for more than twenty matches, whatever sizes it names. `<br>` and a paragraph's end are
-  line breaks, and `<img>` is its `alt` text. Anything else between angle
+  for more than twenty matches, whatever sizes it names. `<br>` is a
+  line break, a paragraph has lines of its own, and `<img>` is its `alt` text. Anything else between angle
   brackets is text (`<ann@example.org>`, `x < 5 and y > 3`), and shown. A closing
-  tag ends the innermost open one of its name, so tags may overlap. An entity
+  tag ends the innermost open one of its name, so tags may overlap, and one that
+  is empty (`<a href="x"/>`) has nothing in it. An entity
   for a control character other than a line break is a space, like the character
   itself. A body with nothing to see in it (`<b></b>`) takes no line. The body is
   read once, from markup to the text and its runs (`read_body`, on the toolkit's
@@ -182,8 +198,8 @@ what the owner of the daemon's name sends.
 | Icon names | 3 of 4 KiB | | `bound` (dropped) |
 | Other hints | nothing kept, nor built while reading | | `hints.rs` |
 | Pixels in the daemon | 128 x 128 (64 KiB) | | `hints.rs`, as the call is read |
-| Pixels in the shell | the icon's 20 px times the scale (at most 80 x 80, 25 KiB); raw ones not kept | | `Resolver::ready` |
-| Pixels decoded | 8 MiB file, 8192 px a side, 16 megapixels | one image at a time, but for those past their deadline | `picture.rs`, `decode.rs` |
+| Pixels in the shell | an icon's 20 px times the scale, and what an app sent, each at most 80 x 80 (25 KiB), while the popup is up | | `notif_view::ready`, `NotifView::sync_icons` |
+| Decoding a file | a process: 1 s of processor time, 512 MiB; an 8 MiB file | 2 at once, 1 an app | `notif_icons.rs` |
 | One notification | 130 KiB | | the rows above |
 | Live notifications | | 200; the oldest that is not critical makes room | `Store::notify` |
 | Closed notifications | | 200 | `Store::close` |
@@ -192,9 +208,9 @@ what the owner of the daemon's name sends.
 | Holds | 8 clients | | `Store::hold` (refused) |
 | Signals waiting to be sent | a key, and an action's (1 KiB) | no limit: one call makes few, and waiting for room could stall the thread that sends them | |
 | Updates waiting for the forwarder | a key each | past 32, all are skipped for one read of the state | `catch_up` |
-| Commands waiting for the daemon | | 512; one more is dropped, and the state read again | `bus_link.rs` |
-| Time on icons | 0.5 s a name | 1 s a card or seed | `IconDecoder` |
-| Icon reads left behind | | 4 younger than a minute, 64 in all | `IconDecoder::admit` |
+| Commands waiting for the daemon | | 512; one more is dropped, and the state read again (an action's card comes back) | `bus_link.rs` |
+| Time on icons | 0.5 s a name | 1 s a card, which waits for none | `notif_icons.rs` |
+| Icons waiting | | those of the 4 cards on screen | `IconLoader::want` |
 
 One `Notify` call can be as large as the bus lets it be (128 MiB); its
 image is scaled as it is read, its other hints are skipped in place, and its

@@ -20,9 +20,8 @@ use skia_rs_safe::paint::Paint;
 use crate::css::computed::ComputedStyle;
 use crate::css::node::Node;
 use crate::decode::{self, Bounds};
-use crate::icons::{self, IconFormat, IconTheme, Palette};
+use crate::icons::{self, IconTheme, Palette};
 use crate::layout::{Allocation, Rect};
-use crate::untrusted_svg;
 use crate::view::controller::{Controller, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::{ContentFit, PictureSource, WidgetEnum};
@@ -56,20 +55,17 @@ pub fn picture_from_bytes<Msg: Clone + 'static>(bytes: &'static [u8]) -> View<Ms
     )
 }
 
-/// The largest file [`DecodedPicture::from_file`] reads, in bytes.
+/// The largest file [`draw_file`] reads, in bytes.
 const MAX_PICTURE_FILE: u64 = 8 * 1024 * 1024;
 
 /// A small image from elsewhere (a notification's icon), made ready to draw
 /// by [`picture_sized`].
 ///
 /// [`picture`] decodes its file every time its node is built and lays out at
-/// the image's own size. This is decoded once, by whoever has the time, and
-/// scaled there and then to the pixels it will take on the screen: drawing it
-/// is a copy, and nothing larger is kept. `Send + Sync`: make it on a worker
-/// thread and hand it to the UI thread.
-///
-/// Every constructor takes that size, `px`: the longest side of the result.
-/// (A smaller image stays as it is, and is drawn larger.)
+/// the image's own size. This is scaled once, by whoever has the time, to the
+/// pixels it will take on the screen: drawing it is a copy, and nothing larger
+/// is kept. `Send + Sync`: make it on a worker thread and hand it to the UI
+/// thread.
 #[derive(Clone)]
 pub struct DecodedPicture(skia_rs_safe::codec::Image);
 
@@ -85,85 +81,14 @@ impl std::fmt::Debug for DecodedPicture {
 }
 
 impl DecodedPicture {
-    /// `None` for pixels that are not all there.
+    /// `pixels` with the longest side at most `px`. (A smaller image stays as
+    /// it is, and is drawn larger.) `None` for pixels that are not all there.
     #[must_use]
     pub fn from_pixels(pixels: Pixels, px: u32) -> Option<Self> {
         let pixels = pixels.fit(px)?;
         let info = rgba_info(pixels.width(), pixels.height())?;
         let row = pixels.width() as usize * 4;
         skia_rs_safe::codec::Image::from_raster_data(&info, pixels.rgba(), row).map(DecodedPicture)
-    }
-
-    /// `image`, scaled down to `px` if it is larger.
-    fn from_image(image: skia_rs_safe::codec::Image, px: u32) -> Option<Self> {
-        let width = u32::try_from(image.width()).ok()?;
-        let height = u32::try_from(image.height()).ok()?;
-        if width.max(height) <= px {
-            return Some(DecodedPicture(image));
-        }
-        let row = width as usize * 4;
-        let mut rgba = vec![0; row * height as usize];
-        if !image.read_pixels(&rgba_info(width, height)?, &mut rgba, row, 0, 0) {
-            return None;
-        }
-        DecodedPicture::from_pixels(Pixels::new(width, height, rgba)?, px)
-    }
-
-    /// An image file another process names: an SVG document by its extension,
-    /// else a PNG, JPEG, GIF, WebP, BMP or ICO.
-    ///
-    /// The path is untrusted, and so is what is there. The open is
-    /// non-blocking (a FIFO with no writer, or a device, would otherwise never
-    /// return), only a regular file of a few MiB is read, and the size an
-    /// image declares is checked before a single pixel is decoded (a small
-    /// file can declare a huge canvas). An SVG document is refused unless it
-    /// is plain vector work (no embedded image, no reference outside itself)
-    /// that costs a bounded amount to draw at `px`; a symbolic one
-    /// (`*-symbolic.svg`) is drawn in `palette`'s colours, as one from an
-    /// icon theme is.
-    ///
-    /// A regular file on a stalled filesystem (a hung network or FUSE mount)
-    /// can still block the read: call this off the UI thread, with a deadline
-    /// the caller enforces.
-    #[must_use]
-    pub fn from_file(path: &Path, px: u32, palette: &Palette) -> Option<Self> {
-        let bytes = read_bounded(path)?;
-        let svg = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        if !svg {
-            return DecodedPicture::from_image(decode::decode(&bytes, Bounds::UNTRUSTED)?, px);
-        }
-        let px = i32::try_from(px.clamp(1, icons::MAX_ICON_PX)).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        if !untrusted_svg::text_fits(&text) {
-            return None;
-        }
-        let recolour = icons::lookup::path_is_symbolic(path).then_some(palette);
-        untrusted_svg::tame(icons::svg_parse_logged(path, &text)?, px, recolour)?
-            .draw()
-            .map(DecodedPicture)
-    }
-
-    /// The icon `theme` has for `name`, for a box of `size` logical pixels at
-    /// the output's `scale`. `None` if it has none, or one that cannot be
-    /// drawn: there is no stand-in, unlike with [`IconTheme::lookup`].
-    ///
-    /// Reads files, as [`DecodedPicture::from_file`] does.
-    #[must_use]
-    pub fn from_theme(
-        theme: &IconTheme,
-        name: &str,
-        size: u32,
-        scale: u32,
-        palette: &Palette,
-    ) -> Option<Self> {
-        let file = theme.find(name, size, scale)?;
-        let px = size * scale;
-        if file.format == IconFormat::Png {
-            return DecodedPicture::from_file(&file.path, px, palette);
-        }
-        icons::render::render(&file, size, scale, palette).map(DecodedPicture)
     }
 
     #[must_use]
@@ -177,6 +102,85 @@ impl DecodedPicture {
     }
 }
 
+/// An image file, whole and centred in a box of `px` x `px`: an SVG document
+/// by its extension (a symbolic one in `palette`'s colours), else a PNG, JPEG,
+/// GIF, WebP, BMP or ICO.
+///
+/// This is for a file that another program names, and so is made for a
+/// process that decodes this one image and ends (the shell's
+/// `notif_icons`). A file can make a decoder take any amount of time or
+/// memory, or crash; the open and the read can hang, on a mount that does not
+/// answer. Limits on the process are what stops all of that. What is checked
+/// here is only what is cheaper refused at once: whatever is not a regular
+/// file, or is larger than a few MiB, and an image that declares too large a
+/// size.
+#[must_use]
+pub fn draw_file(path: &Path, px: u32, palette: &Palette) -> Option<Pixels> {
+    let px = px.clamp(1, icons::MAX_ICON_PX);
+    let bytes = read_bounded(path)?;
+    let svg = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+    if !svg {
+        return draw_boxed(decode::decode(&bytes, Bounds::CHOSEN)?, px);
+    }
+    let dom = icons::svg_parse_logged(path, &String::from_utf8_lossy(&bytes))?;
+    let symbolic = icons::lookup::path_is_symbolic(path);
+    let image = icons::render::render_dom(&dom, i32::try_from(px).ok()?, symbolic, palette)?;
+    pixels_of(&image)
+}
+
+/// The icon `theme` has for `name`, for a box of `size` logical pixels at the
+/// output's `scale`, as [`draw_file`] draws it. `None` if it has none, or one
+/// that cannot be drawn: there is no stand-in, unlike with
+/// [`IconTheme::lookup`].
+#[must_use]
+pub fn draw_icon(
+    theme: &IconTheme,
+    name: &str,
+    size: u32,
+    scale: u32,
+    palette: &Palette,
+) -> Option<Pixels> {
+    let file = theme.find(name, size, scale)?;
+    draw_file(&file.path, size.saturating_mul(scale), palette)
+}
+
+/// `image` scaled to fit a box of `px` x `px`.
+fn draw_boxed(image: skia_rs_safe::codec::Image, px: u32) -> Option<Pixels> {
+    // Scaled down by averaging, which drawing it smaller would not do.
+    let largest = u32::try_from(image.width().max(image.height())).ok()?;
+    let image = if largest > px {
+        let pixels = pixels_of(&image)?;
+        drop(image);
+        DecodedPicture::from_pixels(pixels, px)?.0
+    } else {
+        image
+    };
+    let side = i32::try_from(px).ok()?;
+    let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(side, side)?;
+    {
+        let mut canvas = surface.canvas();
+        canvas.clear(skia_rs_safe::core::Color::TRANSPARENT);
+        let whole = Rect::new(0.0, 0.0, px as f32, px as f32);
+        let dest = contain(whole, image.width() as f32, image.height() as f32);
+        canvas.draw_image_rect(&image, None, &dest.to_skia(), Some(&Paint::new()));
+    }
+    pixels_of(&surface.make_image_snapshot()?)
+}
+
+/// The pixels of `image`, all of them.
+fn pixels_of(image: &skia_rs_safe::codec::Image) -> Option<Pixels> {
+    let width = u32::try_from(image.width()).ok()?;
+    let height = u32::try_from(image.height()).ok()?;
+    let row = width as usize * 4;
+    let mut rgba = vec![0; row * height as usize];
+    if !image.read_pixels(&rgba_info(width, height)?, &mut rgba, row, 0, 0) {
+        return None;
+    }
+    Pixels::new(width, height, rgba)
+}
+
 /// Rows of [`Pixels`], as the renderer has it.
 fn rgba_info(width: u32, height: u32) -> Option<skia_rs_safe::codec::ImageInfo> {
     use skia_rs_safe::core::{AlphaType, ColorType};
@@ -188,9 +192,7 @@ fn rgba_info(width: u32, height: u32) -> Option<skia_rs_safe::codec::ImageInfo> 
     ))
 }
 
-/// A file's bytes, read with the bounds [`DecodedPicture::from_file`]
-/// documents: a regular file only, opened non-blocking, at most
-/// `MAX_PICTURE_FILE` bytes.
+/// The bytes of a regular file of at most [`MAX_PICTURE_FILE`].
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -205,18 +207,14 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
         .open(path)
         .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_PICTURE_FILE {
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return None;
     }
     let mut bytes = Vec::new();
     file.take(MAX_PICTURE_FILE + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_PICTURE_FILE {
-        return None;
-    }
-    Some(bytes)
+    (bytes.len() as u64 <= MAX_PICTURE_FILE).then_some(bytes)
 }
 
 /// A `width` x `height` box showing `picture` scaled to fit, aspect kept and
@@ -436,96 +434,59 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
 mod tests {
     use super::*;
 
-    /// A 24-bit BMP, white.
-    fn bmp(width: u32, height: u32) -> Vec<u8> {
-        let row = (width as usize * 3).next_multiple_of(4);
-        let pixels = row * height as usize;
-        let mut out = b"BM".to_vec();
-        out.extend((54 + pixels as u32).to_le_bytes());
-        out.extend([0; 4]);
-        out.extend(54u32.to_le_bytes());
-        out.extend(40u32.to_le_bytes());
-        out.extend((width as i32).to_le_bytes());
-        out.extend((height as i32).to_le_bytes());
-        out.extend([1, 0, 24, 0]);
-        out.extend([0; 4]);
-        out.extend((pixels as u32).to_le_bytes());
-        out.extend([0; 16]);
-        out.resize(54 + pixels, 0xff);
-        out
-    }
-
-    /// Mutation check: bound `PictureC::decode` by `Bounds::UNTRUSTED` and
-    /// the wide picture is blank.
-    #[test]
-    fn a_chosen_picture_is_not_held_to_the_bounds_of_an_untrusted_icon() {
-        let wide = bmp(decode::MAX_SOURCE_SIDE + 8, 2);
-        let dir = std::env::temp_dir().join(format!("icedtea-wide-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("wide.bmp");
-        std::fs::write(&path, &wide).expect("write");
-        let untrusted = DecodedPicture::from_file(&path, 40, &no_palette());
-        let chosen = PictureC::decode(&PictureSource::File(Rc::from(path.as_path())));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(untrusted.is_none(), "an icon this wide is refused");
-        assert_eq!(
-            chosen.map(|i| i.width()),
-            Some(decode::MAX_SOURCE_SIDE as i32 + 8)
-        );
-        // A 24 MP photo, an 8K wallpaper, a 108 MP phone photo.
-        for (w, h) in [(6000, 4000), (7680, 4320), (12_000, 9000)] {
-            assert!(
-                !Bounds::UNTRUSTED.fit(w, h) && Bounds::CHOSEN.fit(w, h),
-                "{w}x{h}"
-            );
-        }
-        assert!(!Bounds::CHOSEN.fit(65_535, 65_535), "a hostile header");
-    }
-
     fn no_palette() -> Palette {
         Palette::for_color(crate::css::value::Rgba::TRANSPARENT)
     }
 
-    /// The colour at `x`, `y`, straight alpha.
-    fn colour(picture: &DecodedPicture, x: i32, y: i32) -> [u8; 4] {
-        let mut rgba = [0; 4];
-        let one = rgba_info(1, 1).expect("small");
-        assert!(picture.0.read_pixels(&one, &mut rgba, 4, x, y));
-        rgba
+    /// The file `name` holding `bytes`, drawn into 40x40, and the directory it
+    /// is in.
+    fn drawn(name: &str, bytes: &[u8]) -> Option<Pixels> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        draw_file(&path, 40, &no_palette())
     }
 
-    /// Mutation check: have `from_image` keep the image as it is, or draw it
-    /// smaller by the nearest pixel.
+    fn png(pixels: Pixels) -> Vec<u8> {
+        use skia_rs_safe::codec::{ImageEncoder as _, PngEncoder};
+        let side = pixels.width().max(pixels.height());
+        let image = DecodedPicture::from_pixels(pixels, side).expect("whole");
+        PngEncoder::new().encode_bytes(&image.0).expect("encode")
+    }
+
+    /// The colour at `x`, `y`, straight alpha.
+    fn colour(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * pixels.width() + x) * 4) as usize;
+        pixels.rgba()[at..at + 4].try_into().expect("four bytes")
+    }
+
+    /// Mutation check: draw the image smaller without averaging, or at the top
+    /// left, or stretch it.
     #[test]
-    fn a_large_file_is_kept_at_the_size_asked_for_and_made_of_all_its_pixels() {
+    fn a_file_is_drawn_whole_and_centred_in_its_box() {
         // One white column in four, the rest black.
-        let columns = (0..64 * 48).flat_map(|at| match at % 4 {
+        let columns = (0..160 * 80).flat_map(|at| match at % 4 {
             0 => [255; 4],
             _ => [0, 0, 0, 255],
         });
-        let image =
-            DecodedPicture::from_pixels(Pixels::new(64, 48, columns.collect()).expect("whole"), 64);
-        let image = image.expect("as it is");
-        assert_eq!((image.width(), image.height()), (64, 48));
-        let dir = std::env::temp_dir().join(format!("icedtea-columns-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("columns.png");
-        let png = {
-            use skia_rs_safe::codec::{ImageEncoder as _, PngEncoder};
-            PngEncoder::new().encode_bytes(&image.0).expect("encode")
-        };
-        std::fs::write(&path, png).expect("write");
-        let small = DecodedPicture::from_file(&path, 16, &no_palette());
-        let _ = std::fs::remove_dir_all(&dir);
-        let small = small.expect("decodes");
-        assert_eq!((small.width(), small.height()), (16, 12));
-        for x in 0..16 {
-            assert_eq!(colour(&small, x, 5), [64, 64, 64, 255]);
+        let wide = png(Pixels::new(160, 80, columns.collect()).expect("whole"));
+        let small = png(Pixels::new(1, 2, [[9, 8, 7, 255]; 2].concat()).expect("whole"));
+        let wide = drawn("wide.png", &wide).expect("draws");
+        let small = drawn("small.png", &small).expect("draws");
+        for at in 0..40 {
+            assert_eq!(colour(&wide, at, 9), [0; 4]);
+            assert_eq!(colour(&wide, at, 10), [64, 64, 64, 255]);
+            assert_eq!(colour(&wide, at, 29), [64, 64, 64, 255]);
+            assert_eq!(colour(&wide, at, 30), [0; 4]);
+            assert_eq!(colour(&small, 9, at), [0; 4]);
+            assert_eq!(colour(&small, 10, at), [9, 8, 7, 255]);
+            assert_eq!(colour(&small, 29, at), [9, 8, 7, 255]);
+            assert_eq!(colour(&small, 30, at), [0; 4]);
         }
     }
 
     /// Mutation check: have `find` fall back to `image-missing`, or
-    /// `from_file` render every document as it is.
+    /// `draw_file` render every document as it is.
     #[test]
     fn a_themes_icon_is_found_or_not_and_a_symbolic_one_is_recoloured() {
         let theme = IconTheme::with_name_and_roots("MiniTheme", icons::test_support::roots());
@@ -535,16 +496,12 @@ mod tests {
             b: 0.0,
             a: 1.0,
         });
-        let get = |name: &str| DecodedPicture::from_theme(&theme, name, 16, 2, &red);
-        assert!(get("document-open").is_some_and(|p| p.width() <= 32));
+        let get = |name: &str| draw_icon(&theme, name, 16, 2, &red);
+        assert!(get("document-open").is_some_and(|p| p.width() == 32));
         assert!(get("no-such-icon").is_none());
         assert!(get("../document-open").is_none());
-        let file = theme.find("document-open-symbolic", 16, 1).expect("there");
-        assert!(file.symbolic);
-        let by_path = DecodedPicture::from_file(&file.path, 32, &red).expect("renders");
-        let recoloured =
-            (0..32 * 32).any(|at| colour(&by_path, at % 32, at / 32) == [255, 0, 0, 255]);
-        assert!(recoloured);
+        let symbolic = get("document-open-symbolic").expect("draws");
+        assert!((0..32 * 32).any(|at| colour(&symbolic, at % 32, at / 32) == [255, 0, 0, 255]));
     }
 
     /// A 1x1 GIF and a 1x1 lossless WebP.
@@ -557,140 +514,71 @@ mod tests {
 
     #[test]
     fn gif_and_webp_files_decode() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "icedtea-picture-formats-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
         for (name, bytes) in [("icon.gif", GIF_1X1), ("icon.webp", WEBP_1X1)] {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).expect("write");
-            let picture = DecodedPicture::from_file(&path, 40, &no_palette());
-            assert_eq!(
-                picture.map(|p| (p.width(), p.height())),
-                Some((1, 1)),
-                "{name} decodes"
-            );
+            assert!(drawn(name, bytes).is_some(), "{name} decodes");
             // The widget shows every format an icon may have: a WebP
             // wallpaper previews in Settings.
-            let shown = PictureC::decode(&PictureSource::File(Rc::from(path.as_path())));
+            let shown = PictureC::decode(&PictureSource::Bytes(Rc::from(bytes)));
             assert_eq!(shown.map(|i| i.width()), Some(1), "{name} shows");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Mutation check: leave `view_box` unset in `settle_view_box`, or take a
+    /// missing side for 100 px.
     #[test]
-    fn an_svg_file_renders_at_the_size_asked() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "icedtea-picture-svg-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let svg = dir.join("icon.svg");
-        std::fs::write(
-            &svg,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#3070c0"/></svg>"##,
-        )
-        .expect("write");
-        let picture = DecodedPicture::from_file(&svg, 40, &no_palette()).expect("an SVG renders");
-        assert_eq!((picture.width(), picture.height()), (40, 40));
-        // One without a `viewBox` is the size it says it is, larger or smaller
-        // than the box, and all of it shows.
-        // Mutation check: leave `view_box` unset in `svg_parse_logged`.
-        for side in [16.0, 40.0, 128.0] {
-            let at = |of: f32| side * of;
-            let body = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">
+    fn an_svg_fills_the_box_from_its_own_size_or_the_boxs() {
+        // `side` units, with a red middle.
+        let document = |size: &str, side: f32| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" {size}>
                      <rect width="{side}" height="{side}" fill="#c0c0c0"/>
                      <rect x="{0}" y="{0}" width="{1}" height="{1}" fill="#ff0000"/>
                    </svg>"##,
-                at(0.25),
-                at(0.5),
-            );
-            std::fs::write(&svg, body).expect("write");
-            let picture =
-                DecodedPicture::from_file(&svg, 40, &no_palette()).expect("an SVG renders");
-            let pixel = |x: i32, y: i32| colour(&picture, x, y);
+                side * 0.25,
+                side * 0.5,
+            )
+        };
+        let sized = |side: f32| format!(r#"width="{side}" height="{side}""#);
+        for (size, side) in [
+            (sized(16.0), 16.0),
+            (sized(40.0), 40.0),
+            (sized(128.0), 128.0),
+            (r#"viewBox="0 0 16 16""#.into(), 16.0),
+            (r#"viewBox="0 0 16 16" width="128""#.into(), 16.0),
+            // As large as the box: a unit is a pixel.
+            (String::new(), 40.0),
+            (r#"width="16""#.into(), 40.0),
+            (r#"height="16""#.into(), 40.0),
+            (r#"width="100%" height="100%""#.into(), 40.0),
+        ] {
+            let svg = drawn("icon.svg", document(&size, side).as_bytes()).expect("draws");
             for corner in [(4, 4), (35, 4), (4, 35), (35, 35)] {
-                assert_eq!(
-                    pixel(corner.0, corner.1),
-                    [0xC0, 0xC0, 0xC0, 0xFF],
-                    "{side}"
-                );
+                let grey = colour(&svg, corner.0, corner.1);
+                assert_eq!(grey, [0xC0, 0xC0, 0xC0, 0xFF], "{size}");
             }
-            let red = pixel(20, 20);
-            assert_eq!((red[1], red[3]), (0, 0xFF), "the middle of {side}");
+            assert_eq!(colour(&svg, 20, 20), [0xFF, 0, 0, 0xFF], "{size}");
         }
-        // One sized in percent is as large as the box, and a unit in it is a
-        // pixel.
-        // Mutation check: give it a `viewBox` too; one of 1x1 shows nothing
-        // but the grey, blown up.
-        std::fs::write(
-            &svg,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
-                 <rect width="40" height="40" fill="#c0c0c0"/>
-                 <rect x="10" y="10" width="20" height="20" fill="#ff0000"/>
-               </svg>"##,
-        )
-        .expect("write");
-        let picture = DecodedPicture::from_file(&svg, 40, &no_palette()).expect("an SVG renders");
-        assert_eq!(colour(&picture, 4, 4), [0xC0, 0xC0, 0xC0, 0xFF]);
-        assert_eq!(colour(&picture, 20, 20)[..2], [0xFF, 0]);
-        let png_named_svg = dir.join("junk.svg");
-        std::fs::write(&png_named_svg, b"not an svg").expect("write");
-        assert!(DecodedPicture::from_file(&png_named_svg, 40, &no_palette()).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Mutation check: leave out either check of `is_file`, or the size limit.
     #[test]
     fn a_missing_or_undecodable_file_is_none() {
-        assert!(
-            DecodedPicture::from_file(Path::new("/nonexistent/icon.png"), 40, &no_palette())
-                .is_none()
-        );
-        // Unique per run: a PID repeats across container runs, and a FIFO
-        // left by an earlier failed run would make `mkfifoat` fail.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("icedtea-picture-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let junk = dir.join("junk.png");
-        std::fs::write(&junk, b"not an image").expect("write");
-        assert!(DecodedPicture::from_file(&junk, 40, &no_palette()).is_none());
-
+        let none = |path: &Path| draw_file(path, 40, &no_palette()).is_none();
+        assert!(none(Path::new("/nonexistent/icon.png")));
+        assert!(none(Path::new("/dev/zero")));
+        assert!(drawn("junk.png", b"not an image").is_none());
+        assert!(drawn("junk.svg", b"not an svg").is_none());
+        let dir = tempfile::tempdir().expect("temp dir");
         // A FIFO with no writer must not block the caller.
-        let fifo = dir.join("fifo.png");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .expect("mkfifo");
-        assert!(DecodedPicture::from_file(&fifo, 40, &no_palette()).is_none());
-
-        // A small file declaring an oversized canvas is refused from its
-        // header alone.
-        let big = decode::MAX_SOURCE_SIDE + 1;
-        let image = skia_rs_safe::codec::Image::from_color(big as i32, 1, 0xff00_00ff)
-            .expect("an oversized image");
-        let png = {
-            use skia_rs_safe::codec::{ImageEncoder as _, PngEncoder};
-            PngEncoder::new().encode_bytes(&image).expect("encode")
-        };
-        let bomb = dir.join("wide.png");
-        std::fs::write(&bomb, png).expect("write");
-        assert!(DecodedPicture::from_file(&bomb, 40, &no_palette()).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let fifo = dir.path().join("fifo.png");
+        let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, mode).expect("mkfifo");
+        assert!(none(&fifo));
+        // A good image, but for its size.
+        let mut large = png(Pixels::new(1, 1, vec![255; 4]).expect("whole"));
+        assert!(drawn("large.png", &large).is_some());
+        large.resize(MAX_PICTURE_FILE as usize + 1, 0);
+        assert!(drawn("large.png", &large).is_none());
     }
 
     #[test]

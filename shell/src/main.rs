@@ -12,6 +12,7 @@ use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
 use icedtea_shell::launcher_view;
 use icedtea_shell::notif_client::{NotifUpdate, NotifierProxy};
+use icedtea_shell::notif_icons;
 use icedtea_shell::notif_view;
 use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
@@ -21,6 +22,11 @@ use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
 use icedtea_ui::window::Window;
 
 fn main() {
+    // Before anything else: this process may be a helper, for one icon.
+    if std::env::args_os().nth(1).as_deref() == Some(notif_icons::HELPER_ARG.as_ref()) {
+        notif_icons::run_helper();
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

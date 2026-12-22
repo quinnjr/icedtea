@@ -25,9 +25,6 @@ bitflags = "2"
 # WebP pictures (`decode.rs`): pure Rust, for files from other
 # processes, where the codec's alternative is a bundled C libwebp.
 image-webp = "0.2.5"
-# The codec's own JPEG decoder, to read a file's size with the very parser
-# that will decode it (`decode.rs`).
-jpeg-decoder = "0.3.2"
 # M6 accesskit slice: the in-process a11y tree (`ui/src/a11y.rs`) builds
 # `accesskit::TreeUpdate`s. Optional so `--no-default-features` keeps the
 # old tree; the AT-SPI bus adapter over it lives in `ui/src/a11y_bus.rs`
