@@ -475,7 +475,7 @@ pub struct CompositorInterface {
     /// a regression reverting `is_locked` to an unbounded `recv()` would not
     /// have caught). Production always builds this from the constant.
     reply_budget: Duration,
-    /// See [`Self::locker_display`]. From the first time that one is asked for.
+    /// See [`Self::locker_display`].
     locker_socket: std::sync::Mutex<Option<crate::lock::ContextSocket>>,
 }
 
@@ -492,6 +492,38 @@ impl CompositorInterface {
         reply_rx
             .recv_timeout(self.reply_budget)
             .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
+    }
+
+    /// The path of the socket for lockers, which is opened if it is not there.
+    fn open_locker_socket(&self) -> zbus::fdo::Result<String> {
+        let failed = |why: String| zbus::fdo::Error::Failed(why);
+        let name = self
+            .ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| failed("no Wayland socket".into()))?;
+        let mut opened = self
+            .locker_socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if opened
+            .as_ref()
+            .is_some_and(|socket| !socket.path().exists())
+        {
+            // Before there is another, whose file it would remove.
+            *opened = None;
+        }
+        let socket = match opened.take() {
+            Some(socket) => socket,
+            None => {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .ok_or_else(|| failed("no runtime directory".into()))?;
+                let common = std::path::Path::new(&dir).join(name);
+                crate::lock::open_locker_socket(&common).map_err(|err| failed(err.to_string()))?
+            }
+        };
+        let path = opened.insert(socket).path();
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| failed("a path that is no text".into()))
     }
 
     /// The `SessionLocked` round-trip body used by the `IsLocked` wire
@@ -696,35 +728,10 @@ impl CompositorInterface {
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<String> {
-        let failed = |why: String| zbus::fdo::Error::Failed(why);
         if !caller_is_self(&header) {
             return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
         }
-        let name = self.wayland_display()?;
-        let mut opened = self
-            .locker_socket
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if opened
-            .as_ref()
-            .is_some_and(|socket| !socket.path().exists())
-        {
-            // Before there is another, whose file it would remove.
-            *opened = None;
-        }
-        let socket = match opened.take() {
-            Some(socket) => socket,
-            None => {
-                let dir = std::env::var_os("XDG_RUNTIME_DIR")
-                    .ok_or_else(|| failed("no runtime directory".into()))?;
-                let common = std::path::Path::new(&dir).join(name);
-                crate::lock::open_locker_socket(&common).map_err(|err| failed(err.to_string()))?
-            }
-        };
-        let path = opened.insert(socket).path();
-        path.to_str()
-            .map(str::to_string)
-            .ok_or_else(|| failed("a path that is no text".into()))
+        self.open_locker_socket()
     }
     fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         if !caller_is_self(&header) {
@@ -930,6 +937,22 @@ pub fn spawn_service(
     });
 
     (conn, handle)
+}
+
+/// Open the socket for lockers without being asked, as soon as the loop runs: a
+/// locker that keeps trying since before a crash finds it again by itself.
+pub(crate) fn open_locker_socket(conn: &Connection) {
+    let conn = conn.clone();
+    std::thread::spawn(move || {
+        let opened = conn
+            .object_server()
+            .interface::<_, CompositorInterface>(COMPOSITOR_PATH)
+            .map_err(zbus::fdo::Error::from)
+            .and_then(|iface| iface.get().open_locker_socket());
+        if let Err(err) = opened {
+            tracing::warn!(%err, "no socket for lockers until one is asked for");
+        }
+    });
 }
 
 #[cfg(test)]

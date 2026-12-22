@@ -421,8 +421,8 @@ const ASKED: [&str; 4] = [
     "If that changes nothing, another program started it: only to end that, or to log out, helps then.",
     "To log out, press Ctrl+Alt+Backspace. That closes all apps, and unsaved work is lost.",
 ];
-/// What follows is the name of the display.
-const NOT_EVERYWHERE: &str = "This session cannot be locked on every display. Not working: ";
+/// What follows is which one, see [`State::displays_not_locked`].
+const NOT_EVERYWHERE: &str = "This session cannot be locked on every display. ";
 const WAY_OUT: [&str; 2] = [
     "It may still show your apps, and until it works or is gone you cannot unlock.",
     "Switch that display on, or unplug it. To log out, press Ctrl+Alt+Delete.",
@@ -637,9 +637,9 @@ impl State {
     pub(crate) fn lock_presented(&mut self) {
         if self.session_locked && std::mem::take(&mut self.lock_screen.unreported) {
             self.lock_screen.unreported_at = None;
-            if std::mem::take(&mut self.lock_screen.late)
-                && self.lock_screen.notice == Notice::NotEverywhere
-            {
+            self.lock_screen.late = false;
+            // Also one from before another locker took over.
+            if self.lock_screen.notice == Notice::NotEverywhere {
                 // One without a lock screen is told of when it is time for that.
                 let is_missing = !self.lock_screen.works() && self.lock_screen.missing_at.is_none();
                 self.set_notice(if is_missing {
@@ -660,8 +660,8 @@ impl State {
         }
     }
 
-    /// The displays that got no frame since the session was locked, or all of them
-    /// if each got one, and so it is not known which does not show it.
+    /// Which displays do not work: those that got no frame since the session was
+    /// locked. If each got one, it is not known which does not show it.
     fn displays_not_locked(&self) -> String {
         let name = |index| self.outputs.get(index).map(|output| output.name.as_str());
         let painted = &self.lock_screen.painted;
@@ -670,11 +670,16 @@ impl State {
             .iter()
             .filter(|(id, _)| !painted.contains(id));
         let mut names: Vec<_> = unpainted.filter_map(|(_, index)| name(index)).collect();
-        if names.is_empty() {
+        let is_known = !names.is_empty();
+        if !is_known {
             names = self.output_ids.values().filter_map(name).collect();
         }
         names.sort_unstable();
-        names.join(", ")
+        let what = match is_known || names.len() == 1 {
+            true => "Not working",
+            false => "At least one of these is not working",
+        };
+        format!("{what}: {}", names.join(", "))
     }
 
     /// Have whoever starts lock screens look at this one.
@@ -1037,21 +1042,46 @@ mod tests {
             |state, _| {
                 state.session_locked = true;
                 state.enter_lock();
-                assert_eq!(state.displays_not_locked(), "HEADLESS-1, HEADLESS-2");
+                let all = "Not working: HEADLESS-1, HEADLESS-2";
+                assert_eq!(state.displays_not_locked(), all);
                 let first = state.output_ids.iter().map(|(id, index)| (*index, *id));
                 let (index, first) = first.min_by_key(|(index, _)| *index).expect("one");
                 let first_name = state.outputs[&index].name.clone();
                 state.output_painted(first);
                 let left = state.displays_not_locked();
-                assert!(left != first_name && !left.contains(','), "{left}");
+                assert!(!left.contains(&first_name) && !left.contains(','), "{left}");
                 // Each has one, and one of them still is not on the screen.
                 for id in state.output_ids.clone().into_keys() {
                     state.output_painted(id);
                 }
-                assert_eq!(state.displays_not_locked(), "HEADLESS-1, HEADLESS-2");
+                let any = "At least one of these is not working: HEADLESS-1, HEADLESS-2";
+                assert_eq!(state.displays_not_locked(), any);
                 state.enter_lock();
                 state.output_painted(first);
                 assert_eq!(state.displays_not_locked(), left, "each lock anew");
+            },
+        );
+    }
+
+    /// Whoever holds the lock by then.
+    #[test]
+    fn the_notice_goes_once_every_display_shows_the_lock() {
+        crate::state::with_headless_outputs(
+            1,
+            |_| {},
+            |state, _| {
+                for has_other_locker in [false, true] {
+                    state.session_locked = true;
+                    state.enter_lock();
+                    state.miss_displays();
+                    assert_eq!(state.lock_screen.notice, Notice::NotEverywhere);
+                    if has_other_locker {
+                        state.enter_lock();
+                        assert_eq!(state.lock_screen.notice, Notice::NotEverywhere);
+                    }
+                    state.lock_presented();
+                    assert_eq!(state.lock_screen.notice, Notice::None);
+                }
             },
         );
     }
