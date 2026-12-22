@@ -26,6 +26,20 @@ const REFRESH: Duration = Duration::from_secs(30);
 /// When to lock an idle session if the setting is damaged.
 pub const IDLE_IF_DAMAGED_MS: u64 = 10 * 60 * 1000;
 
+/// How long logind waits for a `delay` inhibitor (`InhibitDelayMaxSec`), if it does not
+/// say. Then it sleeps all the same.
+pub const INHIBIT_DELAY_MAX: Duration = Duration::from_secs(5);
+/// How much sooner than that an inhibitor counts as of no use any more: logind began to
+/// count before we heard of the sleep.
+pub const INHIBIT_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long after a sleep was announced an inhibitor surely still holds it up, if logind
+/// waits for `delay_max`.
+#[must_use]
+pub fn inhibitor_holds_for(delay_max: Duration) -> Duration {
+    delay_max.saturating_sub(INHIBIT_MARGIN)
+}
+
 /// What to lock by. Unlike [`Power`], which is what Settings shows, it never takes
 /// a setting that is there but cannot be read for one that says not to lock.
 #[derive(Debug, Clone, PartialEq)]

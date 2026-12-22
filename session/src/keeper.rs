@@ -289,7 +289,12 @@ impl Keeper {
             // It does not take the place of a lock that is still insisted on.
             self.is_idle = !news.insisted && (self.attempts == 0 || self.is_idle);
             self.has_failed = false;
-            self.attempts = if is_over { 0 } else { LOCK_ATTEMPTS };
+            // The one that runs is no attempt of the locker that is set since.
+            let is_no_attempt = locker.is_none() && news.tried.is_none() && self.is_other;
+            self.attempts = match is_over {
+                true => 0,
+                false => LOCK_ATTEMPTS + u32::from(is_no_attempt),
+            };
             self.requested = locker;
             self.retry();
         }
@@ -363,6 +368,7 @@ impl Keeper {
             0
         };
         self.has_failed = false;
+        self.retry();
     }
 
     #[cfg(test)]
@@ -898,6 +904,43 @@ mod tests {
             now += BACKOFF_MAX;
         }
         assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::GiveUp);
+    }
+
+    /// The lock is asked for while one of before still runs, or before it is heard that
+    /// there is a new one. It is not put off for the failure of the old one either.
+    // Mutation check: count the old one as an attempt, or keep its backoff.
+    #[test]
+    fn a_new_locker_has_five_starts_of_its_own() {
+        for is_known in [true, false] {
+            let old = Some("old".to_string());
+            let mut now = Instant::now();
+            let mut keeper = Keeper::default();
+            keeper.go_by(old.as_deref());
+            if is_known {
+                keeper.go_by(Some("new"));
+            }
+            keeper.runs(&old);
+            keeper.hear(&request(None), now);
+            let news = News {
+                exited: Some(Exit {
+                    generation: 1,
+                    command: old,
+                    lived: Duration::ZERO,
+                    unlocked: false,
+                }),
+                ..News::default()
+            };
+            keeper.hear(&news, now);
+            keeper.go_by(Some("new"));
+            for start in 1..=5 {
+                let next = keeper.next(LockScreen::Unlocked, false, now);
+                assert_eq!(next, Next::Spawn, "{is_known}, {start}");
+                keeper.failed(now);
+                now += BACKOFF_MAX;
+            }
+            let next = keeper.next(LockScreen::Unlocked, false, now);
+            assert_eq!(next, Next::GiveUp, "{is_known}");
+        }
     }
 
     #[test]
