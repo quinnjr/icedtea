@@ -276,6 +276,10 @@ pub struct ChildLayout {
     /// siblings -- `GtkOverlay`'s overlay children, which must not widen a
     /// grid row/column the way an ordinary same-cell sibling would.
     pub absolute: bool,
+    /// How far along its container an [`absolute`](Self::absolute) child is,
+    /// from `0.0`, the left end, to `1.0`, the right one: a switch's slider.
+    /// It takes the place of `halign`.
+    pub along: Option<f32>,
 }
 
 /// One child's cell in a [`Container::Grid`], zero-based.
@@ -308,6 +312,10 @@ pub struct Viewport {
     /// (`Policy::Never`, `propagate-natural-*`) instead of being sized by the
     /// parent alone, which is GTK's default for a scrollable axis.
     pub propagate: (bool, bool),
+    /// Whether the content is never wider than the viewport: what cannot be
+    /// scrolled sideways (`Policy::Never`) has to shorten its text instead.
+    /// Its natural width is still asked of the parent.
+    pub fit_width: bool,
     /// `min-content-width`/`min-content-height`, px.
     pub min_content: (f32, f32),
     /// `max-content-width`/`max-content-height`, px: a cap on a propagating
@@ -349,6 +357,22 @@ fn plus_margin(css: LengthPercentageAuto, extra: f32) -> LengthPercentageAuto {
     match css.expand() {
         taffy::style::ExpandedLengthPercentageAuto::Length(px) => length(finite(px + extra)),
         _ => length(extra),
+    }
+}
+
+/// A length in px; a percentage is none.
+fn px(v: LengthPercentage) -> f32 {
+    match v.expand() {
+        taffy::style::ExpandedLengthPercentage::Length(px) => finite(px),
+        _ => 0.0,
+    }
+}
+
+/// [`px`], where `auto` is none either.
+fn px_auto(v: LengthPercentageAuto) -> f32 {
+    match v.expand() {
+        taffy::style::ExpandedLengthPercentageAuto::Length(px) => finite(px),
+        _ => 0.0,
     }
 }
 
@@ -451,6 +475,23 @@ struct NodeCtx {
     /// paints nothing, which is taffy's `Display::None` plus the skip in
     /// `view::render`'s paint walk.
     displayed: bool,
+}
+
+/// What a surface of size `surface` leaves inside the padding and border of
+/// its root, which has `style`: the surface is the root's border box, and the
+/// minimums and caps that hold the root to it are on its content box.
+pub(crate) fn room_inside(
+    style: &ComputedStyle,
+    surface: (Option<f32>, Option<f32>),
+) -> (Option<f32>, Option<f32>) {
+    let [top, right, bottom, left] = style.padding(surface.0.unwrap_or(0.0));
+    let border = style.border_widths();
+    let across = left + right + border[1] + border[3];
+    let down = top + bottom + border[0] + border[2];
+    (
+        surface.0.map(|w| (w - across).max(0.0)),
+        surface.1.map(|h| (h - down).max(0.0)),
+    )
 }
 
 /// A `taffy` tree that mirrors one `css::node::Node` subtree.
@@ -683,7 +724,8 @@ impl LayoutTree {
     }
 
     /// The anonymous frame: one grid cell that is the viewport's size or the
-    /// content's minimum, whichever is larger.
+    /// content's minimum, whichever is larger; no wider than the viewport if
+    /// it says so ([`Viewport::fit_width`]).
     ///
     /// What differs per axis is what the frame asks of its parent. An axis
     /// that propagates keeps the frame in flow, so the content's size reaches
@@ -697,7 +739,11 @@ impl LayoutTree {
         );
         let mut style = Style {
             display: Display::Grid,
-            grid_template_columns: vec![minmax(min_content(), fr(1.0))],
+            grid_template_columns: vec![if spec.fit_width {
+                minmax(length(0.0), fr(1.0))
+            } else {
+                minmax(min_content(), fr(1.0))
+            }],
             grid_template_rows: vec![minmax(min_content(), fr(1.0))],
             overflow: taffy::geometry::Point {
                 x: taffy::style::Overflow::Scroll,
@@ -1034,7 +1080,8 @@ impl LayoutTree {
     }
 
     /// The width cap [`LayoutTree::set_root_width_capped`] puts on the
-    /// root, for `available`: `None` when the tree has not opted in.
+    /// root, for the `available` room there is in it ([`room_inside`]):
+    /// `None` when the tree has not opted in.
     #[must_use]
     pub fn root_width_cap(&self, available: Option<f32>) -> Option<f32> {
         available.filter(|_| self.root_width_capped)
@@ -1244,6 +1291,26 @@ impl LayoutTree {
             out.position = Position::Absolute;
             out.align_self = to_self(child.valign);
             out.justify_self = to_self(child.halign);
+            if let Some(along) = child.along {
+                // The left edge is that share of the container along, less the
+                // same share of the child itself.
+                let along = finite(along).clamp(0.0, 1.0);
+                let own = px_auto(out.min_size.width)
+                    + [out.padding.left, out.padding.right]
+                        .map(px)
+                        .iter()
+                        .sum::<f32>()
+                    + [out.border.left, out.border.right]
+                        .map(px)
+                        .iter()
+                        .sum::<f32>()
+                    + [out.margin.left, out.margin.right]
+                        .map(px_auto)
+                        .iter()
+                        .sum::<f32>();
+                out.inset.left = percent(along);
+                out.margin.left = length(px_auto(out.margin.left) - along * own);
+            }
         } else if parent_is_grid {
             out.align_self = to_self(child.valign);
             out.justify_self = to_self(child.halign);

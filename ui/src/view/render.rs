@@ -312,7 +312,10 @@ pub fn layout_tree(
     // is an explicit 0, so a height cap would squeeze a too-tall column's
     // children to nothing instead of letting it overflow and clip. (So would
     // laying it out for a definite height, which a column fits itself into.)
-    let cap = tree.root_width_cap(available.0);
+    let room = styles.get(&node_addr(root)).map_or(available, |style| {
+        crate::layout::room_inside(style, available)
+    });
+    let cap = tree.root_width_cap(room.0);
     tree.set_size_cap(root, cap, None);
     let height = available.1.filter(|_| cap.is_none());
     let space = taffy::Size {
@@ -356,16 +359,20 @@ fn write_styles(
         // -- there is no `width`/`height` CSS property to express that
         // with, so it is floored the same way `window::restyle` does it: a
         // `min-width`/`min-height` override that `box_sizing: ContentBox`
-        // (an AUTO size) turns into "at least the available space".
+        // (an AUTO size) turns into "at least the available space". That is
+        // the content box, so what the root's padding and border take of the
+        // surface comes off it first: a tooltip with padding would otherwise
+        // be that much larger than its surface, and cut off at its edges.
         if depth == 0 {
+            let room = crate::layout::room_inside(style, available);
             let mut root_floor = crate::anim::Overrides::default();
-            if let Some(w) = available.0 {
+            if let Some(w) = room.0 {
                 root_floor.set(
                     crate::css::registry::Prop::MinWidth,
                     crate::css::value::Value::Length(crate::css::value::Length::px(w)),
                 );
             }
-            if let Some(h) = available.1 {
+            if let Some(h) = room.1 {
                 root_floor.set(
                     crate::css::registry::Prop::MinHeight,
                     crate::css::value::Value::Length(crate::css::value::Length::px(h)),

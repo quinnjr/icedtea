@@ -299,6 +299,8 @@ impl PinStore {
 pub struct TaskbarPin {
     /// The desktop file id, which is what launches it.
     pub id: String,
+    /// What the app calls itself, for the button's label.
+    pub name: String,
     /// The app id its windows report when that is not the desktop file id.
     pub wm_class: Option<String>,
 }
@@ -318,12 +320,13 @@ impl From<&str> for TaskbarPin {
     fn from(id: &str) -> Self {
         Self {
             id: id.to_string(),
+            name: id.to_string(),
             wm_class: None,
         }
     }
 }
 
-/// Pair each pinned id with its desktop file's `StartupWMClass`, reading only
+/// Pair each pinned id with its desktop file's `Name` and `StartupWMClass`, reading only
 /// the pinned apps' files.
 ///
 /// A pin whose app is gone, or that the compositor would refuse to launch, is
@@ -336,6 +339,7 @@ pub fn resolve_taskbar_pins(ids: &[String], dirs: &[PathBuf]) -> Vec<TaskbarPin>
                 find(id, dirs).filter(|(_, entry)| entry.shown() && entry.launchable())?;
             Some(TaskbarPin {
                 id: id.clone(),
+                name: entry.name,
                 wm_class: entry.wm_class,
             })
         })
@@ -1239,6 +1243,7 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(pins.len(), 1, "an uninstalled app has no button");
+        assert_eq!(pins[0].name, "Code", "not its id");
         for app_id in ["code", "Code", "Code-URL"] {
             assert!(pins[0].owns(app_id), "{app_id}");
         }

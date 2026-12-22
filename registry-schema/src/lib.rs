@@ -133,19 +133,10 @@ pub fn connect_within(budget: std::time::Duration) -> Result<Registry, RegistryE
 }
 
 impl Config {
-    /// Read every section from the registry. Keybindings and displays are
-    /// dynamic domains; an empty keybindings set means "the defaults", exactly
-    /// as the old read path treated an absent keybindings table.
+    /// Read every section from the registry.
     pub fn load(reg: &Registry) -> Result<Config, String> {
-        let mut keybindings: HashMap<String, KeyCombo> = keybindings::load_all(reg)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .collect();
-        if keybindings.is_empty() {
-            keybindings = keybindings::default_bindings().into_iter().collect();
-        }
         Ok(Config {
-            keybindings,
+            keybindings: keybindings::load(reg).map_err(|e| e.to_string())?,
             appearance: Appearance::load(reg).map_err(|e| e.to_string())?,
             launcher: LauncherConfig::load(reg).map_err(|e| e.to_string())?,
             behavior: Behavior::load(reg).map_err(|e| e.to_string())?,
@@ -185,33 +176,7 @@ impl Config {
         if batch == Batch::default() {
             return Ok(Vec::new());
         }
-
-        let bindings = format!("{}/", keybindings::ROOT);
-        let set = batch.set.iter().map(|(path, _)| path);
-        if !set.chain(&batch.unset).any(|p| p.starts_with(&bindings)) {
-            return commit(reg, batch).map_err(|e| e.to_string());
-        }
-        // Without any stored the defaults are what there is, and with the first one
-        // stored they are not. So that one takes the others along.
-        for _ in 0..MAX_TRIES {
-            let mut batch = batch.clone();
-            batch.since = Some(reg.seq().map_err(|e| e.to_string())?);
-            let stored = keybindings::load_all(reg).map_err(|e| e.to_string())?;
-            if stored.is_empty() {
-                for (action, combo) in keybindings::default_bindings() {
-                    let path = keybindings::path_for(&action);
-                    let is_set = batch.set.iter().any(|(set, _)| *set == path);
-                    if !is_set && !batch.unset.contains(&path) {
-                        batch.set.push((path, Value::Record(combo.record())));
-                    }
-                }
-            }
-            match commit(reg, batch) {
-                Err(RegistryError::Stale) => {}
-                result => return result.map_err(|e| e.to_string()),
-            }
-        }
-        Err(RegistryError::Stale.to_string())
+        commit(reg, batch).map_err(|e| e.to_string())
     }
 
     /// These settings, but with those a user edits that are at `paths` as in `from`.
@@ -263,9 +228,7 @@ impl Config {
             workspaces::NAMES.to_string(),
             Value::StrList(self.workspace_names.clone()),
         ));
-        for (action, combo) in &self.keybindings {
-            entries.push((keybindings::path_for(action), Value::Record(combo.record())));
-        }
+        entries.extend(keybindings::entries(&self.keybindings));
         entries
     }
 }
@@ -1058,8 +1021,7 @@ mod tests {
 
     /// The first keybinding that is changed does not cost the user the defaults, nor
     /// does one that is removed; also when someone resets them just then.
-    // Mutation check: write only the changed one, or do so whatever was committed
-    // meanwhile.
+    // Mutation check: load the defaults only while nothing is stored.
     #[test]
     fn the_first_changed_keybinding_keeps_the_defaults() {
         use std::sync::atomic::{AtomicBool, Ordering};

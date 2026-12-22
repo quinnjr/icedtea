@@ -72,6 +72,7 @@ pub fn match_action(
     mods: Modifiers,
     keysym: u32,
 ) -> Option<String> {
+    let mut found: Option<(bool, &String)> = None;
     for (action, combo) in bindings {
         let wanted = combo.modifiers.iter().fold(Modifiers::empty(), |acc, m| {
             acc | match m.as_str() {
@@ -121,10 +122,27 @@ pub fn match_action(
         // fix is resolving on the raw/latin keysym first, exactly as this
         // matcher already assumes.
         if wanted == mods && wanted_sym == keysym {
-            return Some(action.clone());
+            // A chord the user chose for one action may be the default of
+            // another, which gives way.
+            let is_default = defaults()
+                .get(action)
+                .is_some_and(|default| default == combo);
+            let candidate = (is_default, action);
+            found = Some(found.map_or(candidate, |best| best.min(candidate)));
         }
     }
-    None
+    found.map(|(_, action)| action.clone())
+}
+
+/// The default binding of each action.
+fn defaults() -> &'static HashMap<String, crate::config_combo::KeyCombo> {
+    static DEFAULTS: std::sync::OnceLock<HashMap<String, crate::config_combo::KeyCombo>> =
+        std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        icedtea_registry_schema::keybindings::default_bindings()
+            .into_iter()
+            .collect()
+    })
 }
 
 /// The model modifier flags a binding's modifier token list names.
@@ -515,6 +533,26 @@ mod tests {
             match_action(&m, Modifiers::SUPER, 0x61),
             Some("spawn:menu".into())
         );
+    }
+
+    /// Mutation check: take the first that matches.
+    #[test]
+    fn a_chosen_chord_beats_the_default_that_has_it_too() {
+        let mut bindings: HashMap<String, KeyCombo> =
+            icedtea_registry_schema::keybindings::default_bindings()
+                .into_iter()
+                .collect();
+        for mine in ["a:mine", "z:mine"] {
+            let chord = bindings["close"].clone();
+            bindings.insert(mine.into(), chord);
+            // The order in a map is another one each time.
+            for _ in 0..20 {
+                let bindings: HashMap<_, _> = bindings.clone().into_iter().collect();
+                let action = match_action(&bindings, Modifiers::SUPER, xkb::keysyms::KEY_q);
+                assert_eq!(action.as_deref(), Some(mine));
+            }
+            bindings.remove(mine);
+        }
     }
 
     /// I4: problems are reported once, by an explicit validation pass, not

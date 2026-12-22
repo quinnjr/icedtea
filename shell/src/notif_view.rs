@@ -826,8 +826,10 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     // Every row and every text stretches across the card (`Align::Fill`): a
     // box centres a child that asks for nothing at the child's own width,
     // and a text's own width is its whole length on one line, so anything
-    // left centred would wrap nowhere and push the card past the surface.
-    let content = button_from(box_(Orientation::Vertical, text).halign(Align::Fill))
+    // left centred would wrap nowhere and push the card past the surface. In a
+    // button, a row, it is `hexpand` that stretches: without it, the text is as
+    // wide as its longest line, in the middle of the card.
+    let content = button_from(box_(Orientation::Vertical, text).hexpand(true))
         .key(row(&format!("content {default:?}")))
         .halign(Align::Fill)
         .id(&format!("notif_body_{id}"))
@@ -899,7 +901,7 @@ fn card_icon(n: &Notification, image: Option<&DecodedPicture>) -> View<NotifMsg>
         .find(|c| !c.is_control() && !c.is_whitespace())
         .map(|c| c.to_uppercase().collect::<String>())
         .unwrap_or_else(|| "•".to_string());
-    label(&initial)
+    crate::app_icon::badge(&initial)
         .id(&format!("notif_glyph_{id}"))
         .class("icon")
 }

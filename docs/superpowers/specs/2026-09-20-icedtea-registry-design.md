@@ -200,9 +200,10 @@ say it.
 
 Whoever has only changed some of the settings saves only those. Settings writes what
 the user changed in its window, and removes the keybindings they removed there
-(`Config::save_changes`); whatever else was changed while it was open stays. The one
-exception is the first keybinding to be stored: as none stored means the defaults, the
-others go with it. The Start menu saves what changed while it was open, most times
+(`Config::save_changes`); whatever else was changed while it was open stays. Stored
+keybindings go over the defaults, action by action, so that a single one set with
+`registry set` leaves the others on, and `registry unset` brings a default back. A default
+that the user removed has a row with an empty key. The Start menu saves what changed while it was open, most times
 nothing: what is written counts as chosen, and the next try of an import that failed
 would leave it alone. Tile groups are one value, and those in it that cannot be read
 are written back where they were. The compositor saves the displays that changed, one
@@ -290,6 +291,11 @@ unreadable version means warn and do **not** migrate. Migrations are per-key Rus
 functions in the daemon. The A3 power-key backfill becomes registry migration #1.
 The never-panic/never-lose-data contract carries over: a corrupt file degrades to
 schema defaults with a warning, never a crash.
+
+Version 2 gave removed keybindings their row. Before, the defaults counted only while no
+keybinding was stored, and Settings stored all there were. So where at least half of the
+defaults are stored, the upgrade adds the row for each that is missing. Where fewer are,
+they were set one by one, and the defaults come back.
 
 ## Registrations
 

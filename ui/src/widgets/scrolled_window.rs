@@ -244,6 +244,7 @@ impl ScrolledWindowC {
                     propagate(self.policy.0, self.content.propagate_natural_width),
                     propagate(self.policy.1, self.content.propagate_natural_height),
                 ),
+                fit_width: self.policy.0 == Policy::Never,
                 min_content: (
                     self.content.min_width.unwrap_or(0.0),
                     self.content.min_height.unwrap_or(0.0),

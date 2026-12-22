@@ -62,6 +62,9 @@ fn main() {
         }
     };
 
+    if let Err(err) = upgrade(&store) {
+        tracing::warn!(%err, "could not bring the settings up to this version; the next start tries again");
+    }
     if let Some(config_db) = import_from.as_deref() {
         if let Err(err) = import(&store, config_db) {
             eprintln!(
@@ -127,6 +130,29 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
         }
     }
     Ok(import)
+}
+
+/// The version of the settings in which a keybinding that was removed has a row.
+/// Fixed, whatever version is current.
+const UNBOUND_VERSION: u64 = 2;
+
+/// Bring settings that an earlier version of the registry stored up to this one.
+/// Those that were never stamped, or not readably, are not touched.
+fn upgrade(store: &Store) -> Result<(), RegistryError> {
+    let Some(version) = store.schema_version()? else {
+        return Ok(());
+    };
+    if version >= UNBOUND_VERSION {
+        return Ok(());
+    }
+    let listed = store.list(keybindings::ROOT, true)?;
+    let stored: Vec<String> = listed.into_iter().map(|(path, _)| path).collect();
+    let removed = keybindings::removed_before_unbound(&stored);
+    if !removed.is_empty() {
+        store.set_many(&removed)?;
+        tracing::info!(count = removed.len(), "kept the removed keybindings off");
+    }
+    store.stamp_schema_version(UNBOUND_VERSION)
 }
 
 /// Take over the settings from before the registry, unless that is done. Whatever

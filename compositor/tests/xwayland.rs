@@ -592,6 +592,60 @@ fn an_x11_window_starts_maximized_or_fullscreen_if_it_asks() {
     }
 }
 
+/// An X11 window that asks for another size before it is mapped has it at once, and
+/// is told so: xterm maps only after that answer, and gives up on it after 5 s.
+// Mutation check: do not answer for a window that is not managed yet.
+#[test]
+fn an_x11_window_is_configured_before_it_is_mapped() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("generate X11 window id");
+    // With nothing drawn on it, it would have no buffer, and so never map.
+    let events = CreateWindowAux::new()
+        .background_pixel(screen.white_pixel)
+        .event_mask(EventMask::STRUCTURE_NOTIFY);
+    let (parent, class) = (screen.root, WindowClass::INPUT_OUTPUT);
+    let visual = screen.root_visual;
+    conn.create_window(0, win, parent, 0, 0, 10, 10, 0, class, visual, &events)
+        .expect("create X11 window");
+    let size = ConfigureWindowAux::new().width(484).height(316);
+    conn.configure_window(win, &size).expect("ask for a size");
+    conn.flush().expect("flush");
+
+    let told = Instant::now();
+    loop {
+        if let Some(Event::ConfigureNotify(e)) = conn.poll_for_event().expect("an X event")
+            && (e.width, e.height) == (484, 316)
+        {
+            break;
+        }
+        assert!(told.elapsed() < Duration::from_secs(3), "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    conn.map_window(win).expect("map X11 window");
+    conn.flush().expect("flush");
+    let mapped = poll_for_window(&comp, map_timeout())
+        .expect("mapped")
+        .geometry;
+    assert_eq!(
+        (mapped.width, mapped.height),
+        (484, 316 + i32::from(TITLE_BAR_HEIGHT))
+    );
+    let wait = Duration::from_secs(10);
+    assert!(poll_x_geometry(&conn, win, wait, |g| (g.width, g.height) == (484, 316)));
+}
+
 /// M2 arm — MINIMIZE write-back. Minimizing a managed X11 window through the WM
 /// takes it out of the active/focused set in the model AND reaches the X
 /// surface as `_NET_WM_STATE_HIDDEN` (the EWMH iconified marker an X11 app

@@ -251,6 +251,39 @@ pub struct Scroll {
     pub time_ms: u32,
 }
 
+/// How far one notch of a wheel scrolls, in px, in every scroller there is.
+///
+/// About three rows of a list. GTK takes the scroller's height to the power
+/// of 2/3, which is this for one of 460 px.
+pub const WHEEL_STEP: f32 = 60.0;
+
+/// What libinput, and so most compositors, report for a notch, where the
+/// compositor does not count them: 15 degrees.
+const NOTCH_DEGREES: f32 = 15.0;
+
+impl Scroll {
+    /// Take a wheel's distance to the px it scrolls, by the `notches` that the
+    /// compositor counted on each axis. A touchpad's is in px already.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "nobody turns a wheel by 2^24 notches in a frame"
+    )]
+    pub(crate) fn wheel_steps(&mut self, notches: (i32, i32)) {
+        if !matches!(self.source, ScrollSource::Wheel | ScrollSource::WheelTilt) {
+            return;
+        }
+        let px = |distance: f32, notches: i32| {
+            if notches == 0 {
+                distance / NOTCH_DEGREES * WHEEL_STEP
+            } else {
+                notches as f32 * WHEEL_STEP
+            }
+        };
+        self.dx = px(self.dx, notches.0);
+        self.dy = px(self.dy, notches.1);
+    }
+}
+
 /// `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollSource {
@@ -698,6 +731,35 @@ mod tests {
 
     const BTN_LEFT: u32 = 0x110;
     const BTN_RIGHT: u32 = 0x111;
+
+    /// Mutation check: leave the distance as it comes, or take a touchpad's for a
+    /// wheel's.
+    #[test]
+    fn a_notch_scrolls_the_same_whatever_a_compositor_calls_it() {
+        let scrolled = |source, dy, notches| {
+            let mut scroll = Scroll {
+                source,
+                ..finger(0.0, dy, false)
+            };
+            scroll.wheel_steps((0, notches));
+            (scroll.dx, scroll.dy)
+        };
+        for (distance, notches, steps) in [
+            (15.0, 1, 1.0),
+            (10.0, 1, 1.0),
+            (15.0, 0, 1.0),
+            (-7.5, 0, -0.5),
+            (45.0, 3, 3.0),
+        ] {
+            assert_eq!(
+                scrolled(ScrollSource::Wheel, distance, notches),
+                (0.0, steps * super::WHEEL_STEP)
+            );
+        }
+        for source in [ScrollSource::Finger, ScrollSource::Continuous] {
+            assert_eq!(scrolled(source, 15.0, 0), (0.0, 15.0));
+        }
+    }
 
     fn finger(dx: f32, dy: f32, stop: bool) -> Scroll {
         Scroll {

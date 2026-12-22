@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use icedtea_contract::ClipEntry;
 use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
-    BoxExt, ImageExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, center_box,
-    image_named, label, scrolled_window, search_entry,
+    BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
+    center_box, image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -527,7 +528,8 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::PopoverOpened(key) => {
             m.open_popover = Some(key);
             m.open_popover_cell.set(Some(key));
-            Cmd::None
+            // The popover has the keyboard: typing searches from the start.
+            Cmd::FocusId(CLIP_SEARCH.to_owned())
         }
         Msg::PopoverDismissed(key) => {
             // Only for the key that was dismissed: a stale `popup_done` for a
@@ -749,6 +751,9 @@ pub fn next_minute_wait(second: u8) -> u64 {
     }
 }
 
+/// The clipboard popover's search field.
+const CLIP_SEARCH: &str = "clip_search";
+
 /// The size of every icon on the bar, in px.
 const BAR_ICON_PX: i32 = 16;
 
@@ -797,7 +802,7 @@ fn shown_pins(m: &PanelModel) -> impl Iterator<Item = &TaskbarPin> {
 fn label_fit(m: &PanelModel) -> LabelFit {
     let cells = |s: &str| i32::try_from(text_cells(s).min(256)).unwrap_or(256);
     let widths: Vec<i32> = shown_pins(m)
-        .map(|pin| cells(&pin.id))
+        .map(|pin| cells(&pin.name))
         .chain(m.taskbar.windows.iter().map(|w| {
             cells(if w.title.is_empty() {
                 &w.app_id
@@ -865,11 +870,10 @@ fn windows(m: &PanelModel) -> View<Msg> {
     let fit = label_fit(m);
     for pin in shown_pins(m) {
         let id = &pin.id;
-        // The label is the app id itself, not a display name: the panel has no
-        // desktop index to resolve one. It is clamped like every other
-        // config/client string before text-shaping (see `clamp_label`).
+        // Clamped like every other string from outside before text-shaping (see
+        // `clamp_label`).
         buttons.push(
-            app_button(m, id, &clamp_label(id), fit)
+            app_button(m, id, &clamp_label(&pin.name), fit)
                 // Its own node, or a pin leaving the row mid-click hands its
                 // press to the next one.
                 .key(id.as_str())
@@ -1001,11 +1005,15 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             box_(
                 Orientation::Horizontal,
                 [
-                    button(&preview)
-                        .id(&format!("history_open_{id}"))
-                        .hexpand(true)
-                        .halign(Align::Start)
-                        .on_click(Msg::ClipActivated(id)),
+                    button_from(
+                        label(&preview)
+                            .ellipsize(Ellipsize::End)
+                            .xalign(0.0)
+                            .hexpand(true),
+                    )
+                    .id(&format!("history_open_{id}"))
+                    .hexpand(true)
+                    .on_click(Msg::ClipActivated(id)),
                     button(if pinned { "unpin" } else { "pin" })
                         .id(&format!("history_pin_{id}"))
                         .on_click(Msg::ClipPinToggled {
@@ -1019,26 +1027,33 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             )
             .key(id)
             .id(&format!("history_{id}"))
+            .halign(Align::Fill)
         })
         .collect();
     box_(
         Orientation::Vertical,
         [
             search_entry(query)
-                .id("clip_search")
+                .id(CLIP_SEARCH)
                 .placeholder("Search clipboard")
                 .on_change(|text: &str| Msg::ClipSearch(text.to_owned())),
-            scrolled_window(box_(Orientation::Vertical, rows).id("history"))
-                .id("history_scroller")
-                .hscrollbar_policy(Policy::Never)
-                .vscrollbar_policy(Policy::Automatic)
-                .scroll_reset(query)
-                .halign(Align::Fill)
-                .vexpand(true),
+            scrolled_window(
+                box_(Orientation::Vertical, rows)
+                    .id("history")
+                    .halign(Align::Fill)
+                    .valign(Align::Start),
+            )
+            .id("history_scroller")
+            .hscrollbar_policy(Policy::Never)
+            .vscrollbar_policy(Policy::Automatic)
+            .scroll_reset(query)
+            .halign(Align::Fill)
+            .vexpand(true),
             button("Clear").id("clip_clear").on_click(Msg::ClipCleared),
         ],
     )
     .id("popover")
+    .halign(Align::Fill)
     .vexpand(true)
 }
 
@@ -1403,6 +1418,19 @@ mod tests {
         );
     }
 
+    /// Mutation check: label it with the id.
+    #[test]
+    fn a_pin_is_labelled_with_the_apps_name() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec![TaskbarPin {
+            name: "Foot".into(),
+            ..TaskbarPin::from("foot")
+        }];
+        let view = windows(&m);
+        let pin = by_id(&view, "pinned_foot").expect("the pin");
+        assert_eq!(text(pin), Some("Foot"));
+    }
+
     #[test]
     fn a_pinned_label_is_clamped_like_every_other_client_string() {
         let (mut m, _wm, _clip) = panel();
@@ -1726,8 +1754,8 @@ mod tests {
         let (mut m, _, _) = panel();
         m.bar_width = 1280;
         let pin = |id: &str| TaskbarPin {
-            id: id.into(),
-            wm_class: None,
+            name: id.into(),
+            ..TaskbarPin::from(id)
         };
         m.taskbar.windows = (1..=2)
             .map(|id| win(id, "A fairly long window title"))
@@ -2191,10 +2219,7 @@ mod tests {
         assert!(by_id(&body, "history_10").is_some());
         assert!(by_id(&body, "history_11").is_some());
         assert_eq!(
-            by_id(&body, "history_open_10")
-                .expect("row 10's paste button")
-                .props
-                .str(PropName::Label),
+            text(by_id(&body, "history_open_10").expect("row 10's paste button")),
             Some("copied text")
         );
         assert_eq!(

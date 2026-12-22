@@ -105,9 +105,9 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
         stored_bindings
     };
     backfill_power_keys(&read, &mut bindings)?;
-    for (action, combo) in &bindings {
-        entries.push((keybindings::path_for(action), Value::Record(combo.record())));
-    }
+    entries.extend(keybindings::entries(
+        bindings.iter().map(|(action, combo)| (action, combo)),
+    ));
 
     Ok(entries)
 }

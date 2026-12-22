@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{
     ClipEntry, ClipKind, Rectangle, Snapshot, WindowId, WindowInfo, WorkspaceInfo,
 };
-use icedtea_harness::{CapturedFrame, Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{
+    CapturedFrame, Compositor, OutputChange, OutputManagerClient, ScreencopyClient,
+    VirtualPointerClient,
+};
 use icedtea_shell::clip_client::ClipCommands;
 use icedtea_shell::compositor_client::CompositorCommands;
 use icedtea_shell::panel::{self, Msg, PanelModel};
@@ -253,7 +256,23 @@ impl Panel {
     /// never publishes its first report.
     #[must_use]
     pub fn spawn(theme: Theme) -> Panel {
+        Self::spawn_scaled(theme, 1.0)
+    }
+
+    /// [`Self::spawn`], on an output of that scale.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::spawn`] does.
+    #[must_use]
+    pub fn spawn_scaled(theme: Theme, scale: f64) -> Panel {
         let compositor = Compositor::spawn();
+        let _ = compositor.output_size();
+        if scale != 1.0 {
+            let socket = &compositor.socket;
+            let name = &OutputManagerClient::outputs(socket)[0].name;
+            OutputManagerClient::apply(socket, name, OutputChange::Scale(scale));
+        }
         // The panel connects by the compositor's *absolute* socket path, not
         // by a bare `$WAYLAND_DISPLAY` name resolved against the process
         // environment. That path already lives under the harness's private
@@ -798,6 +817,24 @@ impl Panel {
         self.pointer.pump();
     }
 
+    /// Rest the pointer on a point of the output.
+    pub fn hover(&mut self, x: i32, y: i32) {
+        let (w, h) = self.output;
+        self.pointer
+            .motion_absolute(f64::from(x), f64::from(y), w, h);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
+    /// Turn the wheel by one notch, down, over a point of the output.
+    pub fn wheel(&mut self, x: i32, y: i32) {
+        self.hover(x, y);
+        std::thread::sleep(Duration::from_millis(100));
+        self.pointer.axis_discrete(0, 1);
+        self.pointer.frame();
+        self.pointer.pump();
+    }
+
     /// One screencopy frame of the whole output.
     pub fn capture(&mut self) -> CapturedFrame {
         self.screencopy.capture()
@@ -978,4 +1015,20 @@ pub fn clip_entry(id: u64, preview: &str) -> ClipEntry {
         pinned: false,
         source_app: None,
     }
+}
+
+/// Write `frame` to `path` as a picture that ImageMagick reads.
+///
+/// # Panics
+///
+/// If it cannot be written.
+pub fn write_ppm(frame: &CapturedFrame, path: &Path) {
+    let mut out = format!("P6 {} {} 255\n", frame.width, frame.height).into_bytes();
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let (r, g, b) = pixel(frame, x, y).unwrap_or_default();
+            out.extend([r, g, b]);
+        }
+    }
+    std::fs::write(path, out).expect("write the picture");
 }
