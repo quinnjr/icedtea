@@ -66,8 +66,7 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
 /// rejected call — is a non-zero exit and a log line, never a panic. The
 /// method's reply (if any) is ignored; the side effect is the point.
 fn call_session(member: &str) -> ExitCode {
-    let bus = zbus::connection::Builder::session();
-    let conn = match bus.and_then(|bus| bus::connect(bus, bus::PATIENCE)) {
+    let conn = match zbus::blocking::Connection::session() {
         Ok(conn) => conn,
         Err(err) => {
             tracing::error!(%err, "session bus unavailable; cannot reach org.icedtea.Session");
@@ -238,6 +237,10 @@ fn ask_for_name(
             Err(err) if bus::is_timeout(&err) && started.elapsed() < budget => {
                 tracing::warn!(%err, "the bus does not say who has org.icedtea.Session; asking again");
             }
+            // An earlier try of ours still has it (see `service::claim`), but not for long.
+            Err(zbus::Error::NameTaken) if started.elapsed() < budget => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             claimed => return claimed,
         }
     }
@@ -249,7 +252,8 @@ const POLICY_BUDGET: Duration = Duration::from_secs(10);
 /// Go by the policy that is set, and by each that is set later.
 fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<()> {
     let set_timeout = move |timeout_ms| idle.set_timeout(timeout_ms);
-    power::follow(None, go_by(flow, set_timeout, Instant::now()))?;
+    let connect = icedtea_registry_schema::connect_in_time;
+    power::follow(None, connect, go_by(flow, set_timeout, Instant::now()))?;
     Ok(())
 }
 
@@ -361,7 +365,8 @@ mod tests {
             )))
         };
         let long = Duration::from_secs(60);
-        let mut answers = vec![Ok(Claim::OtherDaemon), late(), late()];
+        let ours = || Err(zbus::Error::NameTaken);
+        let mut answers = vec![Ok(Claim::OtherDaemon), ours(), late(), ours(), late()];
         let claimed = ask_for_name(|| answers.pop().expect("an answer"), long);
         assert!(matches!(claimed, Ok(Claim::OtherDaemon)));
 
@@ -369,7 +374,7 @@ mod tests {
         let claimed = ask_for_name(
             || {
                 asked += 1;
-                Err(zbus::Error::NameTaken)
+                Err(zbus::Error::InvalidReply)
             },
             long,
         );
@@ -382,6 +387,7 @@ mod tests {
         let started = Instant::now();
         assert!(ask_for_name(slow, Duration::from_millis(100)).is_err());
         assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(ask_for_name(ours, Duration::from_millis(150)).is_err());
     }
 
     /// The user hears of each trouble that is new, whatever they were told before, and

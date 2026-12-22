@@ -257,6 +257,31 @@ fn a_slow_bus_is_waited_for() {
     );
 }
 
+/// A daemon that is slow to do what it is asked, as it may be on a slow bus, does it.
+// Mutation check: give the call a limit.
+#[test]
+fn the_command_waits_for_what_becomes_of_it() {
+    struct Slow;
+
+    #[zbus::interface(name = "org.icedtea.Session")]
+    impl Slow {
+        fn suspend(&self) {
+            std::thread::sleep(icedtea_registry::bus::PATIENCE + Duration::from_secs(1));
+        }
+    }
+
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    use icedtea_session::service::{SESSION_BUS_NAME, SESSION_PATH as PATH};
+    let served = login.conn.object_server().at(PATH, Slow);
+    assert!(served.expect("serve"));
+    login.conn.request_name(SESSION_BUS_NAME).expect("the name");
+    let status = login.command(Stdio::null()).arg("suspend").status();
+    assert!(status.is_ok_and(|status| status.success()));
+}
+
 /// A registry daemon that hangs is one that cannot be read.
 // Mutation check: connect to the registry without a limit for the calls.
 #[test]

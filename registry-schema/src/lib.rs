@@ -28,7 +28,6 @@ pub mod workspaces;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use icedtea_registry::client::NO_ANSWER;
 use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Schema, Value};
 
 pub use appearance::{Appearance, Palette};
@@ -113,13 +112,26 @@ pub fn default_db_path() -> PathBuf {
 ///
 /// When there is no session bus.
 pub fn connect() -> Result<Registry, RegistryError> {
+    open(Registry::connect)
+}
+
+/// [`connect`], but as [`Registry::connect_in_time`] does.
+///
+/// # Errors
+///
+/// When there is no session bus, or it does not answer in time.
+pub fn connect_in_time() -> Result<Registry, RegistryError> {
+    open(Registry::connect_in_time)
+}
+
+fn open(connect: fn() -> Result<Registry, RegistryError>) -> Result<Registry, RegistryError> {
     if let Some(path) = std::env::var_os("ICEDTEA_REGISTRY_DB") {
         let store = icedtea_registry::Store::open(Path::new(&path), schema())?;
         return Ok(Registry::direct(std::sync::Arc::new(
             std::sync::Mutex::new(store),
         )));
     }
-    Registry::connect()
+    connect()
 }
 
 /// [`connect`], and give a daemon that is not there, as it is being restarted, this long
@@ -381,8 +393,8 @@ pub(crate) fn as_opt_u64(value: Value, path: &str) -> Result<Option<u64>, Regist
 /// and is logged. That is one the daemon does not know (it still runs from
 /// before the key existed), or one whose value is damaged or of another type.
 /// Failing instead would make a caller fall back to defaults for everything,
-/// which it could then save over what is stored. Only failing to read the
-/// registry at all is an error.
+/// which it could then save over what is stored. Any other failure is an error,
+/// as the key may be as good as any.
 pub(crate) fn fixed<T>(
     reg: &Registry,
     path: &str,
@@ -392,16 +404,13 @@ pub(crate) fn fixed<T>(
     if let Ok(value) = read() {
         return Ok(value);
     }
-    // Tells a bad key from a registry that is not there, or was not for a
-    // moment: a default taken for that could be saved over a good value.
-    reg.seq()?;
+    // It may not have been there for a moment only.
     let err = match read() {
         Ok(value) => return Ok(value),
-        // The key may be as good as any.
-        Err(RegistryError::Unavailable(err)) if err == NO_ANSWER => {
-            return Err(RegistryError::Unavailable(err));
-        }
-        Err(err) => err,
+        Err(err @ RegistryError::NotFound(_)) => err,
+        Err(err) if power::is_damage(&err) => err,
+        // A default taken for this could be saved over a good value.
+        Err(err) => return Err(err),
     };
     tracing::warn!(%path, %err, "using the default of an unreadable registry key");
     let spec = first_party_schema()
@@ -787,10 +796,9 @@ mod tests {
 
     /// A registry that is not there for a moment costs nothing, whichever key
     /// is being read; one that stays away is an error, not the defaults, which
-    /// could then be saved over what is stored. A key that fails alone costs
-    /// itself.
-    // Mutation check: take the default without reading a second time, or
-    // without asking for `seq` first, and a round fails.
+    /// could then be saved over what is stored, also if the rest can be read.
+    // Mutation check: take the default without reading a second time, or for any
+    // error, and a round fails.
     #[test]
     fn a_registry_that_fails_for_a_moment_costs_nothing() {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -799,37 +807,31 @@ mod tests {
         let config = unusual();
         config.save(&Registry::direct(store.clone())).unwrap();
         for key in first_party_schema() {
-            // The key's reads that fail, and whether `seq` does.
-            let load = |failing: u32, seq_fails: bool| {
+            // The key's reads that fail.
+            let load = |failing: u32| {
                 let reads = std::sync::Arc::new(AtomicU32::new(0));
                 let seen = reads.clone();
                 let reg = Registry::direct_failing(store.clone(), move |call, path| match call {
                     "get" if path == key.path => seen.fetch_add(1, Ordering::SeqCst) < failing,
-                    "seq" => seq_fails,
                     _ => false,
                 });
                 (Config::load(&reg), reads.load(Ordering::SeqCst))
             };
-            let (loaded, reads) = load(0, true);
+            let (loaded, reads) = load(0);
             assert_eq!(
                 (loaded.unwrap(), reads),
                 (config.clone(), 1),
                 "{}",
                 key.path
             );
-            let (loaded, reads) = load(1, false);
+            let (loaded, reads) = load(1);
             assert_eq!(
                 (loaded.unwrap(), reads),
                 (config.clone(), 2),
                 "{}",
                 key.path
             );
-            let (loaded, _) = load(1, true);
-            assert!(loaded.is_err(), "{}", key.path);
-            let mut expected = fixed_entries(&config);
-            expected.insert(key.path.to_string(), key.default.clone());
-            let (loaded, _) = load(u32::MAX, false);
-            assert_eq!(fixed_entries(&loaded.unwrap()), expected, "{}", key.path);
+            assert!(load(2).0.is_err(), "{}", key.path);
         }
     }
 

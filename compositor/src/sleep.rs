@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use icedtea_registry::{Registry, RegistryError, bus};
-use icedtea_registry_schema::Power;
+use icedtea_registry_schema::{Power, connect};
 use icedtea_registry_schema::power::{
     INHIBIT_DELAY_MAX, Policy, backoff, inhibitor_holds_for, is_damage,
 };
@@ -79,7 +79,7 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
     let mut has_config = has_config;
     let reload = ask.commands.clone();
     let wake = ask.wake.try_clone();
-    let followed = icedtea_registry_schema::power::follow(registry, move |policy| {
+    let followed = icedtea_registry_schema::power::follow(registry, connect, move |policy| {
         if let Some(is_damaged) = is_locker_damaged(&policy) {
             let _ = reload.send(DbCommand::LockerDamaged(is_damaged));
             if let Ok(wake) = &wake {
