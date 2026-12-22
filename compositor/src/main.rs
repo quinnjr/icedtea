@@ -1,6 +1,10 @@
-fn main() {
+fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    icedtea_compositor::run();
+    match icedtea_compositor::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // Logged already.
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
 }

@@ -302,8 +302,11 @@ concurrent registrations cannot lose each other.
 
 **Importer.** `import_config(&Config) -> Vec<(path, Value)>` is a pure function
 in `icedtea-registry-schema` (unit-testable with no DB); the daemon invokes it on
-first boot when `registry.redb` is absent and `config.redb` is present.
-`config.redb` is renamed to `config.redb.migrated`, never deleted. The mapping is
+first boot, when nothing was ever written to `registry.redb` and `config.redb`
+is present next to it. `config.redb` is only ever read. `icedtea-registryd
+--import <config.redb>` does the same by hand and fails if it did not import:
+when a daemon is already serving, when the registry has settings, or when the
+file is missing, corrupt or without settings. The mapping is
 mechanical:
 
 | Today | Registry |

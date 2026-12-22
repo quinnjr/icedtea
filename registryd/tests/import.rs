@@ -1,0 +1,271 @@
+//! Taking over the settings from before the registry, by the real daemon on a
+//! bus of its own. Whatever happens, the old file stays as it was.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use icedtea_registry::{Store, Value};
+
+const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+const BAR_HEIGHT: &str = "/org/icedtea/appearance/bar_height";
+const CORNER_RADIUS: &str = "/org/icedtea/appearance/corner_radius";
+const NAMES: &str = "/org/icedtea/workspaces/names";
+
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A home with its own bus. `None` without a `dbus-daemon`.
+struct Desk {
+    home: tempfile::TempDir,
+    address: String,
+    _bus: Killed,
+}
+
+impl Desk {
+    fn new() -> Option<Desk> {
+        let bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(bus) = bus else {
+            eprintln!("LEXSKIP: no dbus-daemon on PATH");
+            return None;
+        };
+        let mut bus = Killed(bus);
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().expect("piped"))
+            .read_line(&mut address)
+            .expect("the bus address");
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(home.path().join("icedtea")).expect("config dir");
+        Some(Desk {
+            home,
+            address: address.trim().to_string(),
+            _bus: bus,
+        })
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.home.path().join("icedtea").join(file)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_icedtea-registryd"));
+        command
+            .args(args)
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.address);
+        command
+    }
+
+    /// Start the daemon, and return once it serves.
+    fn serve(&self, args: &[&str]) -> Killed {
+        let mut daemon = Killed(self.command(args).spawn().expect("spawn the daemon"));
+        let bus = zbus::blocking::connection::Builder::address(self.address.as_str())
+            .and_then(|builder| builder.build())
+            .expect("connect to the bus");
+        let bus = zbus::blocking::fdo::DBusProxy::new(&bus).expect("bus proxy");
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        while !bus
+            .name_has_owner(icedtea_registry::REGISTRY_BUS_NAME.try_into().unwrap())
+            .expect("ask the bus")
+        {
+            let ended = daemon.0.try_wait().expect("wait");
+            assert!(ended.is_none(), "the daemon left: {ended:?}");
+            assert!(Instant::now() < deadline, "the daemon never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    /// Run a daemon that is expected to give up.
+    fn fail(&self, args: &[&str]) -> Output {
+        let mut child = Killed(
+            self.command(args)
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn the daemon"),
+        );
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{args:?} went on to serve");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = Vec::new();
+        std::io::Read::read_to_end(&mut child.0.stderr.take().unwrap(), &mut stderr).unwrap();
+        Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        }
+    }
+
+    fn store(&self) -> Store {
+        Store::open(
+            &self.path("registry.redb"),
+            icedtea_registry_schema::schema(),
+        )
+        .expect("open the registry")
+    }
+
+    fn stored(&self, key: &str) -> Option<Value> {
+        self.store().get(key).expect("read")
+    }
+}
+
+/// An old file with these sections, each `(table, JSON)`.
+fn old_config(path: &Path, sections: &[(&str, &str)]) {
+    let db = redb::Database::create(path).expect("create");
+    let write = db.begin_write().expect("begin");
+    for (name, json) in sections {
+        let table = redb::TableDefinition::<&str, &[u8]>::new(name);
+        let mut table = write.open_table(table).expect("table");
+        table.insert(*name, json.as_bytes()).expect("insert");
+    }
+    write.commit().expect("commit");
+}
+
+/// With a corner radius that the registry does not take.
+fn appearance() -> String {
+    let mut appearance = icedtea_registry_schema::Config::default().appearance;
+    appearance.bar_height = 50;
+    let mut json = serde_json::to_value(&appearance).unwrap();
+    json["corner_radius"] = 100_000.into();
+    json.to_string()
+}
+
+fn old_settings(path: &Path) -> Vec<u8> {
+    old_config(
+        path,
+        &[
+            ("appearance", &appearance()),
+            ("workspaces", r#"["web","mail"]"#),
+            ("power", "not json"),
+        ],
+    );
+    std::fs::read(path).expect("read back")
+}
+
+fn files(desk: &Desk) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(desk.home.path().join("icedtea"))
+        .expect("list")
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_first_start_takes_over_the_old_settings_once() {
+    let Some(desk) = Desk::new() else { return };
+    let old = old_settings(&desk.path("config.redb"));
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(50)));
+    let names = Value::StrList(vec!["web".into(), "mail".into()]);
+    assert_eq!(desk.stored(NAMES), Some(names));
+    // One bad value does not cost the others.
+    assert_eq!(desk.stored(CORNER_RADIUS), None);
+    assert_eq!(std::fs::read(desk.path("config.redb")).unwrap(), old);
+    assert_eq!(files(&desk), ["config.redb", "registry.redb"]);
+
+    // Back to the defaults is not back to the old settings.
+    desk.store().reset("/org").expect("reset");
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(BAR_HEIGHT), None);
+}
+
+#[test]
+fn a_registry_in_use_is_left_alone() {
+    let Some(desk) = Desk::new() else { return };
+    let old = old_settings(&desk.path("config.redb"));
+    desk.store().set(BAR_HEIGHT, &Value::Uint(60)).expect("set");
+    drop(desk.serve(&[]));
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
+
+    // Asked for, that is a failure.
+    let config = desk.path("config.redb");
+    let out = desk.fail(&["--import", config.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(60)));
+    assert_eq!(std::fs::read(config).unwrap(), old);
+}
+
+/// Cut short, overwritten in the middle, empty, no database at all, and one
+/// without settings.
+#[test]
+fn a_broken_old_file_neither_stops_the_desktop_nor_counts_as_imported() {
+    let Some(desk) = Desk::new() else { return };
+    let config = desk.path("config.redb");
+    let good = old_settings(&config);
+    let mut holes = good.clone();
+    let len = holes.len();
+    holes[64..len / 2].fill(0xa5);
+    std::fs::remove_file(&config).unwrap();
+    old_config(&config, &[("keys", "{}")]);
+    let foreign = std::fs::read(&config).unwrap();
+    for broken in [&good[..len / 3], &holes, &[], b"hello", &foreign] {
+        std::fs::write(&config, broken).unwrap();
+        let out = desk.fail(&["--import", config.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        drop(desk.serve(&[]));
+        assert_eq!(desk.store().key_count().unwrap(), 0);
+        assert_eq!(std::fs::read(&config).unwrap(), broken);
+    }
+    let out = desk.fail(&["--import", "/nonexistent/config.redb"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+/// One that its program did not close is repaired, but not in place.
+#[test]
+fn an_old_file_left_open_by_a_crash_is_imported() {
+    let Some(desk) = Desk::new() else { return };
+    let config = desk.path("config.redb");
+    let settled = old_settings(&config);
+    let db = redb::Database::open(&config).unwrap();
+    let write = db.begin_write().unwrap();
+    write
+        .open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+        .unwrap()
+        .insert("schema_version", b"2".as_slice())
+        .unwrap();
+    write.commit().unwrap();
+    let crashed = std::fs::read(&config).unwrap();
+    drop(db);
+    assert_ne!(settled, crashed);
+    std::fs::write(&config, &crashed).unwrap();
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(&config),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+    drop(desk.serve(&["--import", config.to_str().unwrap()]));
+    assert_eq!(desk.stored(BAR_HEIGHT), Some(Value::Uint(50)));
+    assert_eq!(std::fs::read(&config).unwrap(), crashed);
+}
+
+#[test]
+fn an_import_next_to_a_running_daemon_fails() {
+    let Some(desk) = Desk::new() else { return };
+    let daemon = desk.serve(&[]);
+    let old = old_settings(&desk.path("other.redb"));
+    let other = desk.path("other.redb");
+    let out = desk.fail(&["--import", other.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("was not imported"));
+    // Nothing asked for, nothing wrong: systemd is not to restart it.
+    assert_eq!(desk.fail(&[]).status.code(), Some(0));
+    drop(daemon);
+    assert_eq!(desk.store().key_count().unwrap(), 0);
+    assert_eq!(std::fs::read(other).unwrap(), old);
+}

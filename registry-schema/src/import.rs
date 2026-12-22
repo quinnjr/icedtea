@@ -15,8 +15,10 @@
 
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::backends::InMemoryBackend;
+use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition, TableError};
 
+use icedtea_registry::store::{catch_unwind_silently, panic_message};
 use icedtea_registry::{RegistryError, Value};
 
 use crate::{appearance, behavior, displays, keybindings, launcher, power, workspaces};
@@ -41,13 +43,29 @@ const K_ACTION_PREFIX: &str = "action:";
 /// live version) is what makes the backfill one-time.
 const A3_SCHEMA_VERSION: u64 = 2;
 
-/// Read a whole `config.redb` into registry entries. A missing file is a fresh
-/// install and yields no entries; a present-but-broken file is an error.
+/// Read a whole `config.redb` into registry entries. They are never empty: a
+/// file that is missing, broken or without any settings is an error.
+///
+/// The file itself is only read. redb repairs one that was not closed properly,
+/// so it is given a copy to work on.
 pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryError> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let db = Database::open(path).map_err(storage_err)?;
+    let bytes = std::fs::read(path).map_err(storage_err)?;
+    // redb asserts on some broken files, and not only while opening them.
+    catch_unwind_silently(move || read_config(&bytes)).unwrap_or_else(|payload| {
+        Err(storage_err(format!(
+            "redb panicked: {}",
+            panic_message(&*payload)
+        )))
+    })
+}
+
+fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
+    let copy = InMemoryBackend::new();
+    copy.set_len(bytes.len() as u64).map_err(storage_err)?;
+    copy.write(0, bytes).map_err(storage_err)?;
+    let db = Database::builder()
+        .create_with_backend(copy)
+        .map_err(storage_err)?;
     let read = db.begin_read().map_err(storage_err)?;
 
     let mut entries = Vec::new();
@@ -78,6 +96,9 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
     // Keybindings: the stored set replaces the defaults wholesale, exactly as
     // the old read path did; an absent/empty table means the defaults.
     let stored_bindings = read_keybindings(&read)?;
+    if entries.is_empty() && stored_bindings.is_empty() {
+        return Err(storage_err("it holds no settings"));
+    }
     let mut bindings = if stored_bindings.is_empty() {
         keybindings::default_bindings()
     } else {
@@ -94,8 +115,10 @@ pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryErr
 fn read_keybindings(
     read: &redb::ReadTransaction,
 ) -> Result<Vec<(String, keybindings::KeyCombo)>, RegistryError> {
-    let Ok(table) = read.open_table(T_KEYBINDINGS) else {
-        return Ok(Vec::new());
+    let table = match read.open_table(T_KEYBINDINGS) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(storage_err(err)),
     };
     let count = table
         .get(K_ACTION_COUNT)
@@ -112,10 +135,10 @@ fn read_keybindings(
         let Some(action) = key.value().strip_prefix(K_ACTION_PREFIX) else {
             continue;
         };
-        let Ok(combo) = serde_json::from_slice::<keybindings::KeyCombo>(value.value()) else {
-            continue;
-        };
-        out.push((action.to_string(), combo));
+        match serde_json::from_slice::<keybindings::KeyCombo>(value.value()) {
+            Ok(combo) => out.push((action.to_string(), combo)),
+            Err(err) => tracing::warn!(%action, %err, "dropping an unreadable old keybinding"),
+        }
     }
     Ok(out)
 }
@@ -176,27 +199,23 @@ fn read_json<T: serde::de::DeserializeOwned>(
     table: TableDefinition<&'static str, &'static [u8]>,
     key: &'static str,
 ) -> Result<Option<T>, RegistryError> {
-    let Ok(table) = read.open_table(table) else {
+    let table = match read.open_table(table) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(err) => return Err(storage_err(err)),
+    };
+    let Some(bytes) = table.get(key).map_err(storage_err)? else {
         return Ok(None);
     };
-    match table.get(key).map_err(storage_err)? {
-        Some(bytes) => Ok(serde_json::from_slice(bytes.value()).ok()),
-        None => Ok(None),
+    match serde_json::from_slice(bytes.value()) {
+        Ok(section) => Ok(Some(section)),
+        Err(err) => {
+            tracing::warn!(section = key, %err, "dropping unreadable old settings");
+            Ok(None)
+        }
     }
 }
 
 fn storage_err<E: std::fmt::Display>(err: E) -> RegistryError {
     RegistryError::Storage(err.to_string())
-}
-
-/// Import and persist in one call, stamping the current schema version.
-pub fn import_into(
-    reg: &icedtea_registry::Registry,
-    config_db: &Path,
-) -> Result<usize, RegistryError> {
-    let entries = import_config_db(config_db)?;
-    if !entries.is_empty() {
-        reg.set_many(&entries)?;
-    }
-    Ok(entries.len())
 }

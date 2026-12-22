@@ -42,6 +42,19 @@ cargo test -p icedtea-compositor
 The compositor requires system wlroots 0.20 (with XWayland headers for X11
 support); the settings and shell apps require GTK4.
 
+### Running in a window
+
+For development the compositor runs in a window on another desktop, Wayland or
+X11, on a session bus of its own:
+
+```sh
+dbus-run-session -- cargo run -p icedtea-compositor
+```
+
+wlroots picks the backend from `WAYLAND_DISPLAY` or `DISPLAY`; `WLR_BACKENDS=x11`
+or `wayland` insists on one. The installed session is a Wayland session only:
+display managers do not offer it under X11.
+
 ## License
 
 See the workspace manifest.

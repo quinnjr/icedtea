@@ -81,7 +81,12 @@ pub(crate) fn resolve_wallpaper(
 ///    the wallpaper decode worker are spawned: the `set_var` below is
 ///    single-threaded-with-respect-to-the-environment only if nothing else
 ///    is running yet, so both of those threads start *after* it, not before.
-pub fn run() {
+///
+/// # Errors
+///
+/// When the backend does not start, or is lost while running. The session's
+/// unit restarts what failed; an exit without an error is a logout.
+pub fn run() -> wlr::Result<()> {
     let choice = backend::BackendChoice::from_args(std::env::args());
     backend::apply_backend_choice(choice);
 
@@ -311,7 +316,8 @@ pub fn run() {
     );
     state.spawn_wallpaper(wallpaper_path);
 
-    if let Err(err) = backend.run_all(&display, &mut state, &runtime, wlr::Until::Stop) {
+    let ended = backend.run_all(&display, &mut state, &runtime, wlr::Until::Stop);
+    if let Err(err) = &ended {
         tracing::error!(?err, "event loop ended with an error");
     }
 
@@ -330,6 +336,7 @@ pub fn run() {
 
     dbus_quit_signal.store(true, Ordering::Relaxed);
     let _ = dbus_emitter_thread.join();
+    ended
 }
 
 /// Advertise every A2 compatibility global, in the one order that satisfies

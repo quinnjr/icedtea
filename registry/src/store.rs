@@ -159,6 +159,14 @@ impl Store {
         self.replace(&[], changes).map(|(commit, _)| commit)
     }
 
+    /// Would [`Store::set`] take this? One value that it refuses fails a whole
+    /// [`Store::set_many`].
+    pub fn check(&self, path: &str, value: &Value) -> Result<(), RegistryError> {
+        validate_path(path)?;
+        limits::check_value(value)?;
+        self.schema.validate_write(path, value)
+    }
+
     /// Set `changes` and remove everything else under `roots`, in one
     /// transaction: nobody ever sees a kept key missing, not even after a
     /// crash. The removed paths are returned, for the caller to signal.
@@ -174,9 +182,7 @@ impl Store {
             validate_path(root)?;
         }
         for (path, value) in changes {
-            validate_path(path)?;
-            limits::check_value(value)?;
-            self.schema.validate_write(path, value)?;
+            self.check(path, value)?;
         }
         let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
         let mut removed = BTreeSet::new();
@@ -411,7 +417,7 @@ static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Run `f` with a no-op panic hook installed, restoring the previous hook
 /// before returning. Mirrors `icedtea-config`'s helper: an expected redb panic
 /// must not print a raw backtrace that reads like an unhandled crash.
-fn catch_unwind_silently<F, R>(f: F) -> std::thread::Result<R>
+pub fn catch_unwind_silently<F, R>(f: F) -> std::thread::Result<R>
 where
     F: FnOnce() -> R + panic::UnwindSafe,
 {
@@ -423,7 +429,7 @@ where
     result
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {

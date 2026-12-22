@@ -74,12 +74,13 @@ install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
 install -m 0644 /home/vagrant/icedtea-wm/session/assets/default-wallpaper.png /usr/share/icedtea/default-wallpaper.png
 
-# The DE ships one display-manager-agnostic session entry: a freedesktop
-# .desktop offered to both Wayland and X11 session managers, byte-for-byte
-# identical either way. The DE does not choose or configure a display manager.
-install -d -m 0755 /usr/share/wayland-sessions /usr/share/xsessions
+# The DE ships one session entry, a freedesktop .desktop for any display manager
+# that starts Wayland sessions. The DE does not choose or configure one. Under an
+# X server the session does not start (it takes the seat), so an entry left in
+# xsessions by an earlier provisioning goes.
+install -d -m 0755 /usr/share/wayland-sessions
+rm -f /usr/share/xsessions/icedtea.desktop
 install -m 0644 /home/vagrant/icedtea-wm/session/launch/icedtea.desktop /usr/share/wayland-sessions/icedtea.desktop
-install -m 0644 /home/vagrant/icedtea-wm/session/launch/icedtea.desktop /usr/share/xsessions/icedtea.desktop
 
 # Container harness, not DE architecture: this box's login path is wdm (a
 # Wayland display manager) and its config is checked in so provisioning is
