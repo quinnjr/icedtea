@@ -16,6 +16,7 @@
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::Rect;
+use crate::paint::fill_paint;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{MessageType, PointerState, WidgetEnum, content_rect_local, shift_event};
@@ -169,6 +170,33 @@ impl<Msg: Clone + 'static> Controller<Msg> for InfoBarC {
         self.close_button
             .as_ref()
             .map(|_| (CLOSE_BUTTON_SIZE, CLOSE_BUTTON_SIZE))
+    }
+
+    fn paint(
+        &mut self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        alloc: &crate::layout::Allocation,
+        style: &crate::css::computed::ComputedStyle,
+        _cx: &mut crate::view::controller::PaintCx<'_>,
+    ) -> bool {
+        let rect = Self::close_rect(alloc.content_box);
+        if self.close_button.is_none() || !self.revealed || rect.is_empty() {
+            return false;
+        }
+        // GTK's `window-close-symbolic`, a cross in the middle of the button.
+        let arm = rect.width / 6.0;
+        let (x, y) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let mut paint = fill_paint(style.color());
+        paint.set_style(skia_rs_safe::paint::Style::Stroke);
+        paint.set_stroke_width(rect.width / 12.0);
+        for side in [-arm, arm] {
+            canvas.draw_line(
+                skia_rs_safe::core::Point::new(x - side, y - arm),
+                skia_rs_safe::core::Point::new(x + side, y + arm),
+                &paint,
+            );
+        }
+        true
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

@@ -322,6 +322,169 @@ fn a_progress_bars_fill_widens_with_its_fraction() {
     assert!(inked(1) > inked(0), "0.9 must ink wider than 0.1");
 }
 
+/// Rows of a frame that are not one flat colour from edge to edge.
+fn inked_rows(frames: &Frames, frame: usize, size: (u32, u32)) -> Vec<u32> {
+    (0..size.1)
+        .filter(|&y| (1..size.0).any(|x| frames.pixel(frame, x, y) != frames.pixel(frame, 0, y)))
+        .collect()
+}
+
+fn differing(frames: &Frames, a: usize, b: usize, size: (u32, u32)) -> usize {
+    (0..size.1)
+        .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(a, x, y) != frames.pixel(b, x, y))
+        .count()
+}
+
+#[test]
+fn a_progress_bar_shows_its_text_above_the_trough() {
+    use icedtea_ui::view::builders::progress_bar;
+    use icedtea_ui::widgets::progress_bar::ProgressBarExt;
+    const SIZE: (u32, u32) = (200, 40);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        |model: &i32| match model {
+            // A blank text takes the same room.
+            0 => progress_bar(1.0).show_text(true).text(" "),
+            1 => progress_bar(1.0).show_text(true).text("Copying"),
+            2 => progress_bar(1.0).show_text(true).text("Moving"),
+            // The percentage, as GTK has it.
+            _ => progress_bar(0.0).show_text(true),
+        },
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let bar = inked_rows(&frames, 0, SIZE);
+    assert!((1..=3).contains(&bar.len()), "only the trough: {bar:?}");
+    for frame in [1, 2] {
+        let rows = inked_rows(&frames, frame, SIZE);
+        assert_eq!(rows.last(), bar.last(), "the trough stays where it is");
+        let glyphs = rows.iter().filter(|y| **y < bar[0]).count();
+        assert!(glyphs > 5, "text above the trough: {rows:?} and {bar:?}");
+    }
+    assert!(differing(&frames, 1, 2, SIZE) > 20, "the text has changed");
+    assert!(!inked_rows(&frames, 3, SIZE).is_empty(), "0 %");
+}
+
+#[test]
+fn a_progress_bars_percentage_follows_its_fraction() {
+    use icedtea_ui::view::builders::progress_bar;
+    use icedtea_ui::widgets::progress_bar::ProgressBarExt;
+    const SIZE: (u32, u32) = (200, 40);
+    let frames = run(
+        0.41,
+        |model: &mut f64, _msg: ()| {
+            *model = 0.42;
+            Cmd::None
+        },
+        |model: &f64| progress_bar(*model).show_text(true),
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let rows = inked_rows(&frames, 0, SIZE);
+    let trough = rows.last().unwrap() - 2;
+    let changed = (0..trough)
+        .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(0, x, y) != frames.pixel(1, x, y))
+        .count();
+    assert!(changed > 3, "41 % became 42 %, in {changed} px");
+}
+
+#[test]
+fn an_info_bar_draws_the_close_button_it_has_room_for() {
+    use icedtea_ui::view::builders::info_bar;
+    use icedtea_ui::widgets::info_bar::InfoBarExt;
+    const SIZE: (u32, u32) = (100, 40);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        |model: &i32| info_bar().show_close_button(true).revealed(*model == 0),
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let rows = inked_rows(&frames, 0, SIZE);
+    assert!((6..=12).contains(&rows.len()), "a cross: {rows:?}");
+    assert!(inked_rows(&frames, 1, SIZE).is_empty(), "not when hidden");
+}
+
+#[test]
+fn a_calendar_draws_its_month_its_days_and_the_selection() {
+    use icedtea_ui::view::builders::calendar;
+    use icedtea_ui::widgets::calendar::CalendarExt;
+    // The calendar's own 168 x 176 and its border, so that a cell is 24 x 24.
+    const SIZE: (u32, u32) = (170, 178);
+    let frames = run(
+        0,
+        |model: &mut i32, _msg: ()| {
+            *model += 1;
+            Cmd::None
+        },
+        // March starts on a Sunday in both years, so only the header differs.
+        |model: &i32| match model {
+            0 => calendar(2026, 3, 1),
+            1 => calendar(2037, 3, 1),
+            2 => calendar(2037, 3, 9),
+            _ => calendar(2037, 3, 9).mark_day(17),
+        },
+        SIZE,
+        vec![
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+            ScriptStep::Message(()),
+            ScriptStep::Capture,
+        ],
+    );
+    let cell = |column: u32, row: u32| (1 + column * 24, 33 + row * 24, 24, 24);
+    let colours = |frame: usize, (x, y, w, h): (u32, u32, u32, u32)| {
+        (y..y + h)
+            .flat_map(|y| (x..x + w).map(move |x| (x, y)))
+            .map(|(x, y)| frames.pixel(frame, x, y))
+            .collect::<Vec<_>>()
+    };
+    let is_flat = |px: &[_]| px.iter().all(|p| *p == px[0]);
+    let header = (1, 1, 168, 32);
+    assert!(!is_flat(&colours(0, header)), "no month");
+    assert_ne!(colours(0, header), colours(1, header), "the year");
+    // March 1st 2026 is a Sunday: column 6 of row 0, and nothing before it.
+    assert!(is_flat(&colours(0, cell(0, 0))));
+    for day in 1..=31u32 {
+        let at = cell((day + 5) % 7, (day + 5) / 7);
+        assert!(!is_flat(&colours(0, at)), "no {day}");
+    }
+    // The 9th is on a Monday, in row 2.
+    assert_ne!(colours(1, cell(0, 2)), colours(2, cell(0, 2)), "selected");
+    assert_ne!(colours(1, cell(6, 0)), colours(2, cell(6, 0)), "no longer");
+    // So is the 16th, and the 17th comes next to it.
+    assert_ne!(colours(2, cell(1, 3)), colours(3, cell(1, 3)), "marked");
+    assert_eq!(colours(2, cell(2, 3)), colours(3, cell(2, 3)), "the 18th");
+}
+
 #[test]
 fn a_pulsing_progress_bar_moves_its_block_on_the_clock() {
     // mutation: make `tick` a no-op and the two frames match.
