@@ -1309,16 +1309,31 @@ fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
 /// arguments that is not an option, which says what they do. Whatever else there
 /// is, a script that sets the volume included, is not known to be safe, and does
 /// not run. Nor does `icedtea-session poweroff|reboot|logout`, which ends every app.
+/// An option that is not listed here may take what follows for its value, so it is
+/// not known to be safe either.
 fn is_safe_while_locked(action: &str) -> bool {
     /// They set the volume or the brightness, whatever they are told.
     const SAFE: [&str; 4] = ["amixer", "pamixer", "brightnessctl", "light"];
-    /// Each with the options that take a value, and with what it may do.
-    const SAFE_TO: [(&str, &[&str], &[&str]); 4] = [
-        ("icedtea-session", &[], &["lock", "suspend", "hibernate"]),
-        ("wpctl", &[], &["set-volume", "set-mute"]),
+    /// Each with its options that take a value, those that take none, and what it
+    /// may do.
+    type SafeTo = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    const SAFE_TO: [SafeTo; 4] = [
+        (
+            "icedtea-session",
+            &[],
+            &[],
+            &["lock", "suspend", "hibernate"],
+        ),
+        ("wpctl", &[], &[], &["set-volume", "set-mute"]),
         (
             "pactl",
-            &["-s", "-n"],
+            &["-s", "--server", "-n", "--client-name"],
+            &[],
             &[
                 "set-sink-volume",
                 "set-sink-mute",
@@ -1328,7 +1343,8 @@ fn is_safe_while_locked(action: &str) -> bool {
         ),
         (
             "playerctl",
-            &["-p", "-i"],
+            &["-p", "--player", "-i", "--ignore-player"],
+            &["-a", "--all-players", "-s", "--no-messages"],
             &["play", "pause", "play-pause", "stop", "next", "previous"],
         ),
     ];
@@ -1338,14 +1354,16 @@ fn is_safe_while_locked(action: &str) -> bool {
     if SAFE.contains(&program.as_str()) {
         return true;
     }
-    SAFE_TO.iter().any(|(safe, with_value, verbs)| {
+    SAFE_TO.iter().any(|(safe, with_value, flags, verbs)| {
         let mut args = args.iter().map(String::as_str);
         let verb = loop {
             match args.next() {
                 Some(option) if with_value.contains(&option) => {
                     args.next();
                 }
-                Some(option) if option.starts_with('-') => {}
+                Some(option) if flags.contains(&option) => {}
+                Some(option) if option.starts_with("--") && option.contains('=') => {}
+                // Any other option is no verb either.
                 verb => break verb,
             }
         };
@@ -4944,7 +4962,8 @@ impl State {
                 return head.enabled;
             };
             let id = self.output_ids.iter().find(|(_, i)| *i == index);
-            // The model has learned of that already.
+            // The model has learned of that already. Nothing else tells of a mode or
+            // a transform: what is saved need not be what the output took.
             if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
                 return true;
             }
@@ -4959,15 +4978,8 @@ impl State {
                     };
                     now == output.geometry
                 });
-            let saved = self.config.displays.iter().find(|d| d.name == name);
-            // One that never was configured has no mode saved.
-            let is_saved = saved.is_none_or(|saved| {
-                saved.width <= 0
-                    || (saved.refresh_mhz == head.refresh_mhz
-                        && saved.transform == Self::transform_to_i32(head.transform))
-            });
             let is_scaled = (output.scale - f64::from(head.scale)).abs() < 1e-3;
-            !(head.enabled && is_placed && is_saved && is_scaled)
+            !(head.enabled && is_placed && is_scaled)
         })
     }
 
@@ -16651,6 +16663,9 @@ mod tests {
             "spawn:brightnessctl -d intel_backlight set 10%",
             "spawn:playerctl -p spotify play-pause",
             "spawn:playerctl --player=spotify next",
+            "spawn:playerctl --player spotify play-pause",
+            "spawn:playerctl -a --ignore-player vlc pause",
+            "spawn:pactl --server unix:/a --client-name keys set-sink-mute 0 toggle",
             "spawn:pactl set-sink-mute @DEFAULT_SINK@ toggle",
         ] {
             assert!(is_safe_while_locked(safe), "{safe}");
@@ -16661,6 +16676,9 @@ mod tests {
             "spawn:icedtea-session",
             "spawn:playerctl open file:///secret",
             "spawn:playerctl -p play open file:///secret",
+            "spawn:playerctl --player play open file:///secret",
+            "spawn:playerctl --format play open file:///secret",
+            "spawn:playerctl -sp play open file:///secret",
             "spawn:pactl load-module x",
             "spawn:grim",
             "spawn:foot",

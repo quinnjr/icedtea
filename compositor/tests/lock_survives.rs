@@ -904,6 +904,48 @@ fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
     assert_eq!(enabled(&socket), ["HEADLESS-2"], "after the next login");
 }
 
+/// Also if another did not take all that is saved for it, and so never is as saved.
+/// What changes neither the size nor the place of another is a change too.
+#[test]
+fn an_output_that_is_not_as_saved_does_not_undo_what_is_said_of_another() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let registry = session.unit_dir.path().join("registry.redb");
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    let saved = icedtea_registry_schema::displays::DisplayConfig {
+        name: "HEADLESS-2".to_string(),
+        enabled: true,
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        x: 1280,
+        y: 0,
+        scale: 1.0,
+        // There is none such.
+        transform: 99,
+    };
+    for (path, value) in saved.entries() {
+        store.set(&path, &value).expect("set");
+    }
+    drop(store);
+    let (_compositor, socket) = login_with_disabled(&session, 2, []);
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-1");
+    power.set(false);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    power.ask(true);
+    assert_eq!(enabled(&socket), ["HEADLESS-2"], "it was meant");
+
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
+    for change in [OutputChange::TurnAround, OutputChange::Slow] {
+        power.set(false);
+        OutputManagerClient::apply(&socket, "HEADLESS-2", change);
+        power.set(true);
+        assert_eq!(enabled(&socket), ["HEADLESS-1", "HEADLESS-2"], "not meant");
+    }
+}
+
 /// The registry may come after the compositor. Until then the outputs are as they
 /// come, and what the user changes about them must neither replace what is saved nor
 /// be undone.
