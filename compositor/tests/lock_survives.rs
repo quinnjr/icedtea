@@ -789,6 +789,151 @@ fn an_output_that_the_user_disabled_is_not_powered_on() {
     }
 }
 
+/// A login with these outputs saved as disabled.
+fn login_with_disabled<'a>(
+    session: &Session,
+    outputs: u32,
+    names: impl IntoIterator<Item = &'a str>,
+) -> (Killed, String) {
+    let registry = session.unit_dir.path().join("registry.redb");
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    for name in names {
+        let disabled = icedtea_registry_schema::displays::DisplayConfig {
+            name: name.to_string(),
+            enabled: false,
+            width: 0,
+            height: 0,
+            refresh_mhz: 0,
+            x: 0,
+            y: 0,
+            scale: 2.0,
+            transform: 0,
+        };
+        for (path, value) in disabled.entries() {
+            store.set(&path, &value).expect("set");
+        }
+    }
+    drop(store);
+    session.start_with(|compositor| {
+        compositor
+            .env("ICEDTEA_REGISTRY_DB", &registry)
+            .env("WLR_HEADLESS_OUTPUTS", outputs.to_string());
+    })
+}
+
+fn enabled(socket: &str) -> Vec<String> {
+    let mut on: Vec<String> = OutputManagerClient::outputs(socket)
+        .into_iter()
+        .filter(|output| output.enabled)
+        .map(|output| output.name)
+        .collect();
+    on.sort();
+    on
+}
+
+/// Whichever is announced first.
+#[test]
+fn an_output_that_the_user_disabled_is_off_after_the_login() {
+    for (disabled, on) in [
+        ("HEADLESS-1", "HEADLESS-2"),
+        ("HEADLESS-2", "HEADLESS-1"),
+        // Nobody could enable any without one.
+        ("HEADLESS-1 HEADLESS-2", "HEADLESS-1"),
+    ] {
+        let Some(session) = Session::new() else {
+            return;
+        };
+        let (_compositor, socket) = login_with_disabled(&session, 2, disabled.split(' '));
+        assert_eq!(enabled(&socket), [on], "{disabled} disabled");
+        assert_eq!(desktop_shows(&socket), [true]);
+    }
+}
+
+/// Also if it was powered off when they disabled it, and not if it was only
+/// powered off while they changed another.
+#[test]
+fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (compositor, socket) = login_with_disabled(&session, 2, []);
+    let first = || {
+        let outputs = OutputManagerClient::outputs(&socket);
+        let mut outputs = outputs.into_iter();
+        outputs
+            .find(|output| output.name == "HEADLESS-1")
+            .expect("it is known")
+    };
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Scale(1.5));
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Move(3000, 500));
+    let before = first();
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-1");
+    power.set(false);
+    for change in [
+        OutputChange::Scale(2.0),
+        OutputChange::Move(50, 0),
+        OutputChange::Resize(1000, 700),
+    ] {
+        OutputManagerClient::apply(&socket, "HEADLESS-2", change);
+    }
+    power.set(true);
+    assert_eq!(first(), before, "it was not meant");
+
+    power.set(false);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    power.ask(true);
+    assert_eq!(enabled(&socket), ["HEADLESS-2"], "by a power request");
+    drop(power);
+    // The settings are saved on another thread.
+    let registry = session.unit_dir.path().join("registry.redb");
+    std::thread::sleep(Duration::from_secs(1));
+    session.crash(compositor);
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    let saved = icedtea_registry_schema::displays::DisplayConfig::load_all(
+        &icedtea_registry::Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store))),
+    )
+    .expect("the settings");
+    let saved = saved.into_iter().find(|d| d.name == "HEADLESS-1");
+    let saved = saved.expect("it is saved");
+    assert_eq!((saved.enabled, saved.scale), (false, 1.5));
+    assert_eq!((saved.x, saved.y), (3000, 500));
+    assert!(saved.width > 0, "its mode is kept");
+    let (_compositor, socket) = login_with_disabled(&session, 2, []);
+    assert_eq!(enabled(&socket), ["HEADLESS-2"], "after the next login");
+}
+
+/// `wlr` does as the client says, which would leave nothing to undo it on.
+#[test]
+fn the_last_output_is_not_disabled() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start();
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    assert_eq!(enabled(&socket), ["HEADLESS-1"]);
+    assert_eq!(desktop_shows(&socket), [true]);
+}
+
+/// Something else has the state of the outputs told while one is lit only for the
+/// locker.
+#[test]
+fn an_output_that_was_lit_for_the_locker_is_told_of_as_off_again() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(3);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
+    let locker = SessionLockClient::spawn(&socket).lock_without_covering();
+    OutputPowerClient::spawn(&socket, "HEADLESS-3").set(false);
+    assert_eq!(enabled(&socket), ["HEADLESS-1", "HEADLESS-2"], "control");
+    drop(locker);
+    wait_for("the first one to be off", || {
+        (enabled(&socket) == ["HEADLESS-2"]).then_some(())
+    });
+}
+
 /// logind, as far as whoever holds up sleep needs it.
 struct Logind {
     held: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
@@ -819,6 +964,16 @@ impl Logind {
 /// sleep. The compositor holds it up and locks, and lets another locker take over.
 #[test]
 fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
+    sleep_without_the_session_daemon(true);
+}
+
+/// Nor when nobody can say whether there is a locker, as the registry is down.
+#[test]
+fn the_machine_does_not_sleep_unlocked_without_the_settings() {
+    sleep_without_the_session_daemon(false);
+}
+
+fn sleep_without_the_session_daemon(has_settings: bool) {
     let Some(session) = Session::new() else {
         return;
     };
@@ -841,7 +996,8 @@ fn the_machine_does_not_sleep_unlocked_without_the_session_daemon() {
     store
         .set("/org/icedtea/power/locker_command", &locker)
         .expect("set");
-    drop(store);
+    // Only one can have it open.
+    let _store = (!has_settings).then_some(store);
     let (_compositor, socket) = session.start_with(|compositor| {
         compositor.env("ICEDTEA_REGISTRY_DB", &registry);
     });

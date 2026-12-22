@@ -1282,3 +1282,130 @@ fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
     let output = outputs.find(|output| output.name == "HEADLESS-1");
     assert_eq!(output.expect("it is back").scale, 2.0);
 }
+
+/// An output that cannot be lit, like one behind a switch that is off or one too
+/// many for the graphics card. `wlr` 0.20.39 tells no locker of its lock then, so
+/// the one that is there stays, and the user is told what to do.
+#[test]
+fn a_lock_screen_is_not_replaced_for_an_output_that_cannot_be_lit() {
+    use icedtea_compositor::dbus::DbCommand;
+    use icedtea_contract::LockScreenState;
+    let guard = boot_lock();
+    let cannot_light = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let hook = cannot_light.clone();
+    let compositor = icedtea_harness::Compositor::spawn_with(move |state| {
+        state.cannot_light_for_test = hook;
+        let runtime = state.wayland.runtime().expect("a runtime").clone();
+        let (record, _) = icedtea_compositor::lock::LockRecord::open(None).expect("no record");
+        state.attach_lock_record(&runtime, record);
+    });
+    drop(guard);
+    let screen = || {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        compositor.send(DbCommand::LockScreen { reply });
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("an answer")
+    };
+    // Not the one that a client hears of first.
+    const UNLIT: usize = 0;
+    let outputs = icedtea_harness::OutputManagerClient::outputs(&compositor.socket);
+    icedtea_harness::OutputManagerClient::apply(
+        &compositor.socket,
+        &outputs[UNLIT].name,
+        icedtea_harness::OutputChange::Disable,
+    );
+    cannot_light.store(true, std::sync::atomic::Ordering::Relaxed);
+    let brightest = || {
+        let frames = icedtea_harness::ScreencopyClient::spawn(&compositor.socket).capture_all();
+        // Opaque: that is the highest there is.
+        let pixels = frames
+            .iter()
+            .flat_map(|frame| frame.bytes.as_chunks::<4>().0);
+        pixels.map(|pixel| pixel[0]).max()
+    };
+
+    // One that does not cover what it could is still broken.
+    let locker = icedtea_harness::SessionLockClient::spawn(&compositor.socket);
+    let locker = locker.lock_without_covering();
+    std::thread::sleep(std::time::Duration::from_millis(4500));
+    assert_eq!(screen(), (true, LockScreenState::Blank));
+    drop(locker);
+
+    // It draws nothing for one that has no size. A headless one keeps its size when
+    // it is off, so that is left to this.
+    let locker = icedtea_harness::SessionLockClient::spawn(&compositor.socket);
+    let mut locker = locker.lock_without_covering();
+    locker.cover_one();
+    for _ in 0..50 {
+        assert_eq!(screen(), (true, LockScreenState::Shown));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(brightest() > Some(0x80), "the user is not told");
+
+    // It can be lit after all, for the next locker.
+    cannot_light.store(false, std::sync::atomic::Ordering::Relaxed);
+    drop(locker);
+    let mut locker = icedtea_harness::SessionLockClient::spawn(&compositor.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "never told of its lock");
+    locker.unlock();
+}
+
+/// The user disabled both outputs. One is on for as long as there is no other, and
+/// no longer, unless they change something of it.
+#[test]
+fn a_disabled_output_stands_in_while_there_is_no_other() {
+    use icedtea_harness::{OutputChange, OutputManagerClient};
+    for is_changed in [false, true] {
+        let guard = boot_lock();
+        let compositor = icedtea_harness::Compositor::spawn_with(|state| {
+            // Their names are counted on in one process.
+            for number in 1..20 {
+                state
+                    .config
+                    .displays
+                    .push(icedtea_registry_schema::DisplayConfig {
+                        name: format!("HEADLESS-{number}"),
+                        enabled: false,
+                        width: 0,
+                        height: 0,
+                        refresh_mhz: 0,
+                        x: 0,
+                        y: 0,
+                        scale: 1.0,
+                        transform: 0,
+                    });
+            }
+        });
+        drop(guard);
+        let all = OutputManagerClient::outputs(&compositor.socket);
+        let on = || {
+            let outputs = OutputManagerClient::outputs(&compositor.socket);
+            all.iter()
+                .map(|known| {
+                    let mut outputs = outputs.iter();
+                    outputs.any(|output| output.name == known.name && output.enabled)
+                })
+                .collect::<Vec<bool>>()
+        };
+        let before = on();
+        assert_eq!(before.iter().filter(|on| **on).count(), 1, "one of the two");
+        let (first, second) = match before[0] {
+            true => (&all[0].name, &all[1].name),
+            false => (&all[1].name, &all[0].name),
+        };
+        let apply = |name: &str, change| {
+            OutputManagerClient::apply(&compositor.socket, name, change);
+        };
+        if is_changed {
+            apply(first, OutputChange::Scale(2.0));
+        }
+        apply(second, OutputChange::Enable);
+        compositor.settle();
+        match is_changed {
+            true => assert_eq!(on(), [true, true]),
+            false => assert_eq!(on(), [!before[0], !before[1]]),
+        }
+    }
+}
