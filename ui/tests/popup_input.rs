@@ -532,3 +532,96 @@ fn a_popup_button_stops_looking_pressed_after_a_key_press() {
     assert!(popup(0) != popup(1), "the key press shows");
     assert!(popup(0) == popup(2), "and wears off");
 }
+
+/// A spin button is not told that the focus is in a popup. It is scrolled over meanwhile,
+/// which it does not take for a part of the notch from before.
+// Mutation check: forget that part at `FocusOut` only.
+#[test]
+fn a_notch_begun_before_a_popup_took_the_focus_is_over() {
+    use icedtea_ui::layout::Align::Fill;
+    use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    use icedtea_ui::window::pointer::{Scroll, ScrollSource};
+    use xkbcommon::xkb::keysyms;
+    let wheel = |dy| {
+        ScriptStep::Event(InputEvent::Scroll(Scroll {
+            dx: 0.0,
+            dy,
+            source: ScrollSource::Wheel,
+            stop: false,
+            time_ms: 0,
+        }))
+    };
+    let press = |pressed| {
+        ScriptStep::Event(InputEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed,
+            serial: 1,
+            time_ms: 0,
+        })
+    };
+    let keyboard = |target| ScriptStep::Event(InputEvent::KeyboardEnter { serial: 1, target });
+    let popup = PopupKey::from_raw(0);
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&values);
+    let app = App::new(
+        (),
+        move |(): &mut (), msg: Msg| match msg {
+            Msg::Open => Cmd::OpenPopup {
+                anchor: PopupAnchorPoint::Rect(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                positioner: Positioner::menu(Rect::new(0.0, 0.0, 40.0, 20.0), (80, 40)),
+                view: Rc::new(|| box_(Orientation::Vertical, [button::<Msg>("row")])),
+            },
+            Msg::Picked(value) => {
+                sink.borrow_mut().push(value);
+                Cmd::None
+            }
+            _ => Cmd::None,
+        },
+        |()| {
+            let spin = icedtea_ui::widgets::spin_button::spin_button(50.0, 0.0, 100.0)
+                .halign(Fill)
+                .height_request(60)
+                .on_value_changed(|value| Msg::Picked(value as u32));
+            box_(Orientation::Vertical, [spin]).halign(Fill)
+        },
+    )
+    .with_sheet(sheet())
+    .with_fonts(FontDatabase::probe_only());
+    app.run_offscreen(
+        (200, 60),
+        Rc::new(ManualClock::new()),
+        vec![
+            ScriptStep::Advance(Duration::from_millis(16)),
+            keyboard(SurfaceTarget::Window),
+            ScriptStep::Event(InputEvent::pointer_enter(20.0, 30.0, 1)),
+            press(true),
+            press(false),
+            wheel(30.0),
+            ScriptStep::Message(Msg::Open),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            keyboard(SurfaceTarget::Popup(popup)),
+            ScriptStep::Event(InputEvent::Key(KeyEvent {
+                keycode: 0,
+                keysym: keysyms::KEY_Tab.into(),
+                base: keysyms::KEY_Tab.into(),
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            })),
+            wheel(1.0),
+            ScriptStep::Event(InputEvent::PopupDone(popup)),
+            keyboard(SurfaceTarget::Window),
+            ScriptStep::Advance(Duration::from_millis(16)),
+            wheel(40.0),
+            ScriptStep::Message(Msg::Picked(0)),
+            wheel(20.0),
+            ScriptStep::Advance(Duration::from_millis(16)),
+        ],
+    )
+    .expect("offscreen run");
+    assert_eq!(*values.borrow(), [0, 49], "it has the focus again");
+}

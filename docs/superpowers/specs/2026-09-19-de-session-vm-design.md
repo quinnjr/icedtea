@@ -210,10 +210,17 @@ that but the person in front of it. So what the user can do does not depend on i
   other. The daemon asks for the lock and waits up to 3 s. If nothing has locked
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
-  after the resume. Once its 3 s are over the daemon lets go of its inhibitor
-  before it asks anything more. In time means before the machine slept, which the
-  clocks tell, as the resume is heard of only later. That bounds a pre-sleep lock. An idle lock is bounded by the
-  60 s above, five times over, after which the user is told.
+  after the resume. The daemon always asks for the lock, looks for it, and only then
+  lets go of its inhibitor, also if it has no thread to wait on. That bounds a
+  pre-sleep lock. An idle lock is bounded by the 60 s above, five times over, after
+  which the user is told.
+- *Whether the machine slept unlocked* is not known, and nothing tries to find out: no
+  clock tells it on every machine. What is known is whether the session was locked
+  before the daemon let go of its inhibitor or, if it had none, when it heard of the
+  suspend. Without that the user is told once the suspend is over, and not before, that
+  the computer may have gone to sleep before it was locked. That is told as well of a
+  suspend that was called off before the lock came, and of one that the compositor
+  locked for in time after the daemon had let go, as it does not say when it did.
 - *The policy* (`locker_command` and the rest) is read by both, again whenever it
   changes, and until it could be read. Not to know it is not to know of no
   locker: a locked session goes on waiting for it, and before sleep the compositor
@@ -233,7 +240,7 @@ that but the person in front of it. So what the user can do does not depend on i
 - *If locking is not available*, the user gets a notification that stays: when a
   lock was asked for and there is no locker, when the policy cannot be read or a
   part of it is damaged, when a locker does not lock, when another program has the daemon's name, and when the
-  machine slept unlocked. Of several it is the most serious, and the next once that is
+  machine may have slept unlocked. Of several it is the most serious, and the next once that is
   over. One that no notification daemon took is tried again until one does. A text says
   no more than the settings in force do, and is shown again when they change what it says.
   It is on the screen once the shell draws notifications (B3); until then only
@@ -264,10 +271,10 @@ that but the person in front of it. So what the user can do does not depend on i
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
-| Suspend that nothing could hold up | locked as soon as it can be, and the user is told if it slept before that |
-| Suspend that is called off | the lock goes on, and nothing is told of the suspend |
-| Suspend whose resume was missed | the next one takes its place and its inhibitor |
-| Another locker is set while the old one is tried | that one has all five attempts |
+| Suspend that nothing could hold up | locked as soon as it can be, and the user is told afterwards, unless it was locked already |
+| Suspend that is called off, or is heard of only after the resume | the lock goes on; the user is told if it had not come by then |
+| Suspend whose resume was missed | it is over when the next one is announced, which takes its inhibitor |
+| Another locker is set while the old one is tried | that one has all five attempts, once it is the one that is started |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
@@ -306,7 +313,7 @@ is back or unlocks from outside.
 |---|---|
 | Of a damaged setting, no locker, or settings that cannot be read | with other settings |
 | The locker does not lock | when the session is locked, or there is another locker or none |
-| It slept unlocked | when it was locked before the next sleep, there is another locker or none, or it is not to be locked before sleep |
+| It may have slept unlocked | when it was locked before the next sleep, there is another locker or none, or it is not to be locked before sleep |
 | Another program has the name | when that lets go of it |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:

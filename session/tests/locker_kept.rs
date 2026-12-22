@@ -464,11 +464,8 @@ fn the_user_is_told_when_nothing_locks() {
 
     let session = Session::new(LockScreen::Unlocked, "exec sleep 60");
     session.flow.on_prepare_for_sleep(true);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while session.troubles() != [Trouble::SleptUnlocked] {
-        assert!(Instant::now() < deadline, "{:?}", session.troubles());
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    session.flow.on_prepare_for_sleep(false);
+    assert_eq!(session.troubles(), [Trouble::SleptUnlocked]);
 }
 
 /// Whatever the command is, each client that it starts finds the way in that the

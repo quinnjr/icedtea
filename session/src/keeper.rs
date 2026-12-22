@@ -55,6 +55,8 @@ struct Exit {
 #[derive(Debug, Default)]
 struct News {
     changed: bool,
+    /// The locker that was started for a lock that was asked for.
+    tried: Option<String>,
     /// The session is to be locked, by the locker of this generation if one was
     /// started for it.
     lock_requested: Option<Option<u64>>,
@@ -91,6 +93,11 @@ impl Bell {
     /// The lock state may have changed.
     pub fn look(&self) {
         self.ring(|_| {});
+    }
+
+    /// This locker is about to be started for a lock that was asked for.
+    pub fn tried(&self, locker: &str) {
+        self.ring(|news| news.tried = Some(locker.to_string()));
     }
 
     /// The session is to be locked, and `locker` was started for that. If none
@@ -192,7 +199,10 @@ pub struct Keeper {
     /// Whether the state matters while the compositor cannot be asked: it was
     /// locked when last seen, or was not seen yet.
     may_be_locked: bool,
-    /// How many more attempts there are to lock a session that is not.
+    /// The `locker_command` that `attempts` are of.
+    locker: Option<String>,
+    /// How many more attempts there are to lock a session that is not, one of which is
+    /// that by whoever was asked for the lock.
     attempts: u32,
     /// Whether only the idle timeout asked for that. It is over once the user is
     /// back.
@@ -225,6 +235,7 @@ impl Default for Keeper {
     fn default() -> Self {
         Self {
             may_be_locked: true,
+            locker: None,
             attempts: 0,
             is_idle: false,
             is_user_back: false,
@@ -253,6 +264,9 @@ impl Keeper {
 
     fn hear(&mut self, news: &News, now: Instant) {
         self.is_user_back = news.user_back.unwrap_or(self.is_user_back);
+        if news.tried.is_some() {
+            self.go_by(news.tried.as_deref());
+        }
         if let Some(locker) = news.lock_requested {
             let is_over = locker.is_some() && locker == self.unlocked;
             // It does not take the place of a lock that is still insisted on.
@@ -311,16 +325,27 @@ impl Keeper {
 
     /// One that gives up on the lock that was asked for the next time that it can.
     #[cfg(test)]
-    pub(crate) fn at_the_last_attempt() -> Self {
+    pub(crate) fn at_the_last_attempt_of(locker: &str) -> Self {
         Self {
+            locker: Some(locker.to_string()),
             attempts: 1,
             ..Self::default()
         }
     }
 
-    /// There is a locker that was not tried yet: what others did says nothing about it.
-    pub fn start_afresh(&mut self) {
-        self.attempts = if self.attempts > 0 { LOCK_ATTEMPTS } else { 0 };
+    /// This is the locker to start from now on. One that is new has all attempts, as what
+    /// others did says nothing about it.
+    pub fn go_by(&mut self, locker: Option<&str>) {
+        if self.locker.as_deref() == locker {
+            return;
+        }
+        self.locker = locker.map(str::to_string);
+        // One more than there are, as it gives up when it would start one more.
+        self.attempts = if self.attempts > 0 {
+            LOCK_ATTEMPTS + 1
+        } else {
+            0
+        };
         self.has_failed = false;
     }
 
@@ -767,14 +792,34 @@ mod tests {
         let now = Instant::now();
         let mut keeper = idle_locker_ended(Duration::ZERO, now);
         keeper.hear(&user_back(), now);
-        keeper.start_afresh();
+        keeper.go_by(Some("new"));
         let next = keeper.next(LockScreen::Unlocked, false, now);
         assert_eq!(next, Next::Wait(None), "the user is back");
         // It asks for no lock by itself.
         let mut keeper = Keeper::default();
-        keeper.start_afresh();
+        keeper.go_by(Some("new"));
         let next = keeper.next(LockScreen::Unlocked, false, now);
         assert_eq!(next, Next::Wait(None));
+    }
+
+    /// Whoever was asked for the lock may start one before the keeper has looked.
+    // Mutation check: count that start twice, or not at all.
+    #[test]
+    fn a_new_locker_that_was_started_for_the_lock_has_four_more_attempts() {
+        let bell = Bell::default();
+        let mut keeper = Keeper::default();
+        keeper.go_by(Some("old"));
+        bell.tried("new");
+        bell.lock_requested(None, false);
+        keeper.wait(&bell, None);
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            keeper.go_by(Some("new"));
+            assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
+            keeper.failed(now);
+            now += BACKOFF_MAX;
+        }
+        assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::GiveUp);
     }
 
     #[test]

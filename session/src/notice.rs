@@ -64,7 +64,7 @@ pub enum Trouble {
     LockerRemembered,
     /// Another program has the name that `icedtea-session lock` calls.
     NameTaken,
-    /// The machine slept the last time without being locked in time.
+    /// The machine may have slept the last time without being locked before.
     SleptUnlocked,
     /// The locker does not lock.
     NotLocking,
@@ -106,6 +106,7 @@ impl Trouble {
     pub fn title(self) -> &'static str {
         match self {
             Self::NameTaken => "Locking may not work",
+            Self::SleptUnlocked => "This computer may not have been locked",
             Self::LockerRemembered | Self::PolicyDamaged => "A lock setting is damaged",
             _ => "This computer is not locked",
         }
@@ -138,7 +139,7 @@ impl Trouble {
                 "Check the lock command in the power settings. It was tried and did not lock."
             }
             Self::SleptUnlocked => {
-                "It went to sleep before its screen was locked. Anyone who woke it up could use it."
+                "This computer may have gone to sleep before its screen was locked."
             }
             Self::NameTaken => {
                 let still = locks.text().map(|locks| format!(" It still {locks}."));
