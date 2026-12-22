@@ -139,9 +139,10 @@ impl DecodedPicture {
         if !untrusted_svg::text_fits(&text) {
             return None;
         }
-        let dom = untrusted_svg::tame(icons::svg_parse_logged(path, &text)?, px)?;
-        let symbolic = icons::lookup::path_is_symbolic(path);
-        icons::render::render_dom(&dom, px, symbolic, palette).map(DecodedPicture)
+        let recolour = icons::lookup::path_is_symbolic(path).then_some(palette);
+        untrusted_svg::tame(icons::svg_parse_logged(path, &text)?, px, recolour)?
+            .draw()
+            .map(DecodedPicture)
     }
 
     /// The icon `theme` has for `name`, for a box of `size` logical pixels at

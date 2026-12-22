@@ -22,13 +22,16 @@
 
 use std::collections::HashMap;
 
+use skia_rs_safe::codec::Image;
 use skia_rs_safe::core::{Matrix, Point, Rect};
 use skia_rs_safe::path::{Path, PathBuilder, PathElement};
 use skia_rs_safe::svg::{
     AlignX, AlignY, MeetOrSlice, SvgDom, SvgNode, SvgNodeKind, SvgPaint, apply_stylesheet,
 };
 
-use crate::icons::symbolic::MAX_SVG_DEPTH;
+use crate::icons::Palette;
+use crate::icons::render::rasterise;
+use crate::icons::symbolic::{self, MAX_SVG_DEPTH};
 
 /// The longest document read. Far past any icon that is only shapes.
 const MAX_TEXT: usize = 1024 * 1024;
@@ -115,16 +118,36 @@ pub(crate) fn text_fits(text: &str) -> bool {
             .all(|part| count(part, b' ') <= MAX_SELECTOR_SPACES)
 }
 
+/// A document that was found safe to draw, at the size it was found so.
+///
+/// Only [`tame`] makes one and nothing changes one, so what is drawn is what
+/// was measured: a change made in between (a symbolic icon's new colours,
+/// say, which fill shapes that had no fill) would be work nobody counted.
+pub(crate) struct Tamed {
+    dom: SvgDom,
+    px: i32,
+}
+
+impl Tamed {
+    pub(crate) fn draw(&self) -> Option<Image> {
+        rasterise(&self.dom, self.px)
+    }
+}
+
 /// Make a parsed document safe to render at `px` x `px`, or refuse it; see
-/// the [module](self) for what is changed.
+/// the [module](self) for what is changed. A symbolic one takes the colours
+/// of `recolour` first.
 ///
 /// Refused are an `<image>` (an embedded one is decoded with no check of what
 /// it declares, see [`crate::decode`]; an external one is never drawn), a
 /// `<use>` of anything but an element of the document, a stylesheet too long
 /// to match against every element, and drawing past [`MAX_WORK`].
-pub(crate) fn tame(mut dom: SvgDom, px: i32) -> Option<SvgDom> {
+pub(crate) fn tame(mut dom: SvgDom, px: i32, recolour: Option<&Palette>) -> Option<Tamed> {
     if !styles_fit(&dom) {
         return None;
+    }
+    if let Some(palette) = recolour {
+        dom = symbolic::recolour(&dom, palette);
     }
     // Resolve the styles now, as the renderer would: they can set a dash too.
     let sheet = std::mem::take(&mut dom.stylesheet);
@@ -134,7 +157,7 @@ pub(crate) fn tame(mut dom: SvgDom, px: i32) -> Option<SvgDom> {
         normalise(node)?;
         stack.extend(&mut node.children);
     }
-    work(&dom, px).map(|_| dom)
+    work(&dom, px).map(|_| Tamed { dom, px })
 }
 
 /// Whether the stylesheet can be matched against, and copied to, every
@@ -654,7 +677,7 @@ mod tests {
     }
 
     fn tamed(body: &str) -> Option<SvgDom> {
-        tame(parsed(body), PX)
+        tame(parsed(body), PX, None).map(|tamed| tamed.dom)
     }
 
     /// What drawing `body` costs once tamed.
@@ -664,8 +687,7 @@ mod tests {
 
     /// The alpha of each pixel of `dom`, drawn.
     fn alphas(dom: &SvgDom) -> Vec<u8> {
-        let palette = crate::icons::Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
-        let image = crate::icons::render::render_dom(dom, PX, false, &palette).expect("drawn");
+        let image = rasterise(dom, PX).expect("drawn");
         (0..PX)
             .flat_map(|y| (0..PX).map(move |x| (x, y)))
             .map(|(x, y)| (image.read_pixel(x, y).expect("in the picture").a * 255.0).round() as u8)
@@ -722,6 +744,26 @@ mod tests {
         let clipped = r#"<rect clip-path="url(#c)" width="1" height="1"/>"#;
         assert!(tamed(&format!("{clip}{}", clipped.repeat(2))).is_some());
         assert!(tamed(&format!("{clip}{}", clipped.repeat(1000))).is_none());
+    }
+
+    /// A symbolic icon is filled whatever its shapes say, and so is counted.
+    ///
+    /// Mutation check: recolour after `work` in `tame`.
+    #[test]
+    fn what_recolouring_fills_is_counted() {
+        let palette = Palette::for_color(crate::css::value::Rgba::TRANSPARENT);
+        let zigzag: String = (0..2000)
+            .map(|n| format!("L{} {}", n % 2 * 16, 16 - n % 2 * 16))
+            .collect();
+        let body = format!(
+            r##"<defs><path id="p" fill="none" d="M0 0{zigzag}"/></defs>{}"##,
+            r##"<use href="#p"/>"##.repeat(400)
+        );
+        assert!(tame(parsed(&body), PX, None).is_some(), "nothing is filled");
+        assert!(tame(parsed(&body), PX, Some(&palette)).is_none());
+        let one = r#"<path fill="none" d="M0 0H16V16H0z"/>"#;
+        let drawn = tame(parsed(one), PX, Some(&palette)).expect("little work");
+        assert!(work(&drawn.dom, PX) > work(&tamed(one).expect("less still"), PX));
     }
 
     /// Every shape the renderer would walk to its far end, whatever the

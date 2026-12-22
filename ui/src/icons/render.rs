@@ -104,6 +104,12 @@ pub fn render_dom(dom: &SvgDom, px: i32, symbolic_file: bool, palette: &Palette)
     } else {
         dom
     };
+    rasterise(dom, px)
+}
+
+/// Draw `dom` as it is. One from another process comes through
+/// [`crate::untrusted_svg::Tamed`] instead, which has measured it.
+pub(crate) fn rasterise(dom: &SvgDom, px: i32) -> Option<Image> {
     let mut surface = Surface::new_raster_n32_premul(px, px)?;
     {
         let mut canvas = surface.canvas();
