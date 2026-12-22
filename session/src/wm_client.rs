@@ -15,6 +15,7 @@ use std::time::Duration;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
+use icedtea_registry::signals::{Signals, keep};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
@@ -184,6 +185,7 @@ fn is_without_property(error: &str) -> bool {
     let names = [
         "UnknownProperty",
         "UnknownInterface",
+        "UnknownObject",
         "UnknownMethod",
         "InvalidArgs",
     ];
@@ -380,23 +382,15 @@ fn supervise_lock_changed_loop(conn: zbus::Connection, on_change: &mut (dyn FnMu
 /// Subscribe to `org.icedtea.Compositor`'s `SessionLockChanged(bool)` on
 /// `conn` and forward every change to `on_change`.
 ///
-/// The match rule pins the sender to [`COMPOSITOR_BUS_NAME`] (as
-/// `logind.rs` pins `org.freedesktop.login1`), so a same-user session-bus peer
-/// cannot forge an `SessionLockChanged(false)` and drive the locker down. Each
-/// delivered message's sender is *also* checked against the current owner of
-/// that name before the body is trusted: the bus-level match already excludes
-/// other senders, but a forged signal there would unlock the screen, so it is
-/// worth verifying rather than assuming. The owner is re-resolved the first
-/// time a message's sender does not match the cached owner, so a compositor
-/// restart does not wedge the check. Bodies that are not `(seq, locked)` are
+/// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
+/// `SessionLockChanged(false)` would drive the locker down. As long as it is not known who
+/// that is, nothing is believed, but kept. Bodies that are not `(seq, locked)` are
 /// ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
 /// private bus.
 pub async fn run_lock_changed_loop_on(
     conn: zbus::Connection,
     on_change: &mut (dyn FnMut(bool) + Send),
 ) -> zbus::Result<()> {
-    use futures_util::StreamExt as _;
-
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(COMPOSITOR_BUS_NAME)?
@@ -404,38 +398,14 @@ pub async fn run_lock_changed_loop_on(
         .path(COMPOSITOR_PATH)?
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-
-    let mut owner = compositor_owner(&conn).await;
-    while let Some(message) = stream.next().await {
+    let mut signals = Signals::subscribe(&conn, COMPOSITOR_BUS_NAME, rule, keep).await?;
+    while let Some(message) = signals.next().await {
         let message = message?;
-        let header = message.header();
-        let sender = header.sender().map(|sender| sender.as_str().to_string());
-        if sender.as_deref() != owner.as_ref().map(|owner| owner.as_str()) {
-            // The owner may have changed (compositor restart); re-resolve once
-            // before rejecting, so a fresh owner is not locked out.
-            owner = compositor_owner(&conn).await;
-            if sender.as_deref() != owner.as_ref().map(|owner| owner.as_str()) {
-                tracing::warn!(
-                    ?sender,
-                    "ignoring SessionLockChanged from a non-compositor sender"
-                );
-                continue;
-            }
-        }
         if let Ok((_seq, locked)) = message.body().deserialize::<(u64, bool)>() {
             on_change(locked);
         }
     }
     Ok(())
-}
-
-/// The unique name currently owning `org.icedtea.Compositor`, or `None` when
-/// the name is unowned or the bus cannot be queried.
-async fn compositor_owner(conn: &zbus::Connection) -> Option<zbus::names::OwnedUniqueName> {
-    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-    let name = zbus::names::BusName::try_from(COMPOSITOR_BUS_NAME).ok()?;
-    dbus.get_name_owner(name).await.ok()
 }
 
 /// One recorded interaction with the [`WmClient`] seam.
@@ -540,6 +510,7 @@ mod tests {
         for (error, is_outdated) in [
             ("UnknownProperty", true),
             ("UnknownInterface", true),
+            ("UnknownObject", true),
             ("UnknownMethod", true),
             ("InvalidArgs", true),
             ("ServiceUnknown", false),

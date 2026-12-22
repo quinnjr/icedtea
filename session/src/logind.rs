@@ -9,6 +9,7 @@
 //! session/seat discovery): `$XDG_SESSION_ID` via `Manager.GetSession` when
 //! set, else `Manager.GetSessionByPID(getpid())`. Failure is fatal at startup.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -17,9 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_registry::signals::{Signals, keep};
 use icedtea_registry_schema::power::inhibitor_holds_for;
+use zbus::Message;
 use zbus::blocking::Connection;
-use zbus::names::OwnedUniqueName;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -767,16 +769,11 @@ fn supervise_signal_loop(
         || {
             let bus = zbus::connection::Builder::system()?;
             let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
-            let stream = zbus::block_on(subscribe(conn.inner()))?;
+            let signals = zbus::block_on(subscribe(conn.inner(), &session_path))?;
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
-            zbus::block_on(dispatch(
-                conn.inner(),
-                stream,
-                &session_path,
-                events.clone(),
-            ))
+            zbus::block_on(dispatch(signals, &session_path, events.clone()))
         },
         exit_process,
     );
@@ -854,36 +851,58 @@ pub async fn run_signal_loop_on(
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    dispatch(&conn, subscribe(&conn).await?, session_path, events).await
+    let signals = subscribe(&conn, session_path).await?;
+    dispatch(signals, session_path, events).await
 }
 
-async fn subscribe(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
+fn classify(message: &Message, session_path: &str) -> Option<LogindSignal> {
+    let header = message.header();
+    classify_signal(
+        header.interface().map(|iface| iface.as_str()),
+        header.member().map(|member| member.as_str()),
+        header.path().map(|path| path.as_str()),
+        session_path,
+    )
+}
+
+/// What to do with a signal as long as it is not known who logind is. To lock once too often
+/// does no harm, so what has us lock is believed of anyone. All else is kept, but for what
+/// is out of date with that: an unlock from before must not undo the lock later.
+fn unsure(kept: &mut VecDeque<Message>, message: Message, session_path: &str) -> Option<Message> {
+    match classify(&message, session_path)? {
+        LogindSignal::Lock => {
+            kept.retain(|kept| classify(kept, session_path) != Some(LogindSignal::Unlock));
+            Some(message)
+        }
+        LogindSignal::PrepareForSleep if message.body().deserialize().is_ok_and(|sleep| sleep) => {
+            kept.clear();
+            Some(message)
+        }
+        LogindSignal::PrepareForSleep | LogindSignal::Unlock => keep(kept, message),
+    }
+}
+
+async fn subscribe(
+    conn: &zbus::Connection,
+    session_path: &OwnedObjectPath,
+) -> zbus::Result<Signals<impl FnMut(&mut VecDeque<Message>, Message) -> Option<Message> + use<>>> {
     // One rule per connection: logind sends both Manager and Session signals
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(LOGIND_BUS_NAME)?
         .build();
-    zbus::MessageStream::for_match_rule(rule, conn, None).await
-}
-
-/// Whoever is logind now.
-async fn logind_owner(conn: &zbus::Connection) -> Option<OwnedUniqueName> {
-    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-    let owner = bus.get_name_owner(LOGIND_BUS_NAME.try_into().ok()?).await;
-    owner.ok()
+    let session = session_path.clone();
+    let unsure = move |kept: &mut VecDeque<Message>, message| unsure(kept, message, &session);
+    Signals::subscribe(conn, LOGIND_BUS_NAME, rule, unsure).await
 }
 
 async fn dispatch(
-    conn: &zbus::Connection,
-    mut stream: zbus::MessageStream,
+    mut signals: Signals<impl FnMut(&mut VecDeque<Message>, Message) -> Option<Message>>,
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    use futures_util::StreamExt as _;
-
-    let mut owner = logind_owner(conn).await;
-    while let Some(message) = stream.next().await {
+    while let Some(message) = signals.next().await {
         let message = match message {
             Ok(message) => message,
             Err(err) => {
@@ -891,27 +910,7 @@ async fn dispatch(
                 continue;
             }
         };
-        let header = message.header();
-        let signal = classify_signal(
-            header.interface().map(|iface| iface.as_str()),
-            header.member().map(|member| member.as_str()),
-            header.path().map(|path| path.as_str()),
-            session_path.as_str(),
-        );
-        // Any user can send us a signal that looks like this one. The rule is no help: it
-        // is for what is sent to all.
-        let is_logind = |owner: &Option<OwnedUniqueName>| {
-            owner.is_some() && header.sender() == owner.as_deref()
-        };
-        if signal.is_some() && !is_logind(&owner) {
-            // It may have been restarted.
-            owner = logind_owner(conn).await;
-            if !is_logind(&owner) {
-                let sender = header.sender();
-                tracing::warn!(?sender, "ignoring a signal that is not from logind");
-                continue;
-            }
-        }
+        let signal = classify(&message, session_path);
         match signal {
             Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
                 Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),
@@ -928,6 +927,58 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who might not be logind can lock, and never unlock, not later either.
+    // Mutation checks: believe all or none; let what was kept stay after a lock.
+    #[test]
+    fn a_signal_of_who_knows_whom_can_only_lock() {
+        let session = "/org/freedesktop/login1/session/c7";
+        let signal = |interface: &str, member: &'static str| {
+            Message::signal(
+                session,
+                format!("org.freedesktop.login1.{interface}"),
+                member,
+            )
+            .expect("a signal")
+        };
+        let of = |name: char| match name {
+            'L' => signal("Session", "Lock").build(&()),
+            'U' => signal("Session", "Unlock").build(&()),
+            'S' => signal("Manager", "PrepareForSleep").build(&(true,)),
+            'R' => signal("Manager", "PrepareForSleep").build(&(false,)),
+            _ => signal("Manager", "SessionNew").build(&()),
+        };
+        // What comes in, what is believed of it, and what is left to be judged later.
+        for (came, believed, left) in [
+            ("L", "L", ""),
+            ("U", "", "U"),
+            ("S", "S", ""),
+            ("R", "", "R"),
+            ("x", "", ""),
+            ("UL", "L", ""),
+            ("LU", "L", "U"),
+            ("RUL", "L", "R"),
+            ("URS", "S", ""),
+            ("SRU", "S", "RU"),
+        ] {
+            let mut kept = VecDeque::new();
+            let mut acted = Vec::new();
+            for name in came.chars() {
+                acted.extend(unsure(&mut kept, of(name).expect("a message"), session));
+            }
+            let names = |messages: Vec<Message>| -> String {
+                let name = |message: &Message| match classify(message, session) {
+                    Some(LogindSignal::Lock) => 'L',
+                    Some(LogindSignal::Unlock) => 'U',
+                    _ if message.body().deserialize::<bool>().expect("a bool") => 'S',
+                    _ => 'R',
+                };
+                messages.iter().map(name).collect()
+            };
+            let got = (names(acted), names(kept.into()));
+            assert_eq!(got, (believed.to_string(), left.to_string()), "{came}");
+        }
+    }
 
     #[test]
     fn resolve_session_trusts_the_xdg_hint_when_the_pid_agrees() {

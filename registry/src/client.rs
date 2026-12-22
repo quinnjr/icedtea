@@ -14,11 +14,12 @@
 use std::sync::{Arc, Mutex};
 
 use zbus::MatchRule;
-use zbus::blocking::{Connection, MessageIterator, Proxy};
+use zbus::blocking::{Connection, Proxy};
 use zbus::message::Type;
 
 use crate::bus;
 use crate::error::RegistryError;
+use crate::signals::{Signals, keep};
 use crate::store::{Batch, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
@@ -264,6 +265,7 @@ impl Registry {
     /// Subscribe to `Changed` and invoke `on_change` for each broadcast whose
     /// changed-path set intersects `prefix`, on a thread of its own. A direct handle
     /// cannot see other processes' changes, so it returns without ever firing.
+    /// `on_change` must not call this registry: the answers come in on the same connection.
     ///
     /// # Errors
     ///
@@ -275,19 +277,19 @@ impl Registry {
         let Backend::Daemon { proxy } = &self.backend else {
             return Ok(());
         };
-        // Not `Proxy::receive_signal`, which asks for the owner without a time limit.
-        let signals = MatchRule::builder()
+        let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(REGISTRY_BUS_NAME)
             .and_then(|rule| rule.path(REGISTRY_PATH))
             .and_then(|rule| rule.interface(REGISTRY_IFACE))
             .and_then(|rule| rule.member("Changed"))
-            .and_then(|rule| {
-                MessageIterator::for_match_rule(rule.build(), proxy.connection(), None)
-            })
+            .map_err(unavailable)?
+            .build();
+        let conn = proxy.connection().inner();
+        let mut signals = zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, keep))
             .map_err(unavailable)?;
         std::thread::spawn(move || {
-            for signal in signals.map_while(Result::ok) {
+            while let Some(Ok(signal)) = zbus::block_on(signals.next()) {
                 let Ok((changes, seq)) = signal.body().deserialize::<(Vec<(String, bool)>, u64)>()
                 else {
                     continue;

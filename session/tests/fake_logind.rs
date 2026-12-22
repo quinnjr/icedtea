@@ -466,7 +466,7 @@ fn logind_signals_reach_the_events_sink() {
 
 /// Another user of the system bus can unlock nothing, and end no sleep, with a signal that
 /// looks like logind's. A logind that was restarted is still heard.
-// Mutation check: do not look at who sent it, or only once at who logind is.
+// Mutation check: do not look at who sent it, or do not follow who logind is.
 #[test]
 fn only_logind_is_taken_for_logind() {
     let Some(fake) = fake_logind("only_logind_is_taken_for_logind") else {
@@ -505,7 +505,13 @@ fn only_logind_is_taken_for_logind() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let other = connect();
-    send(&other, "Unlock");
+    // More than there is room for.
+    let before = sink.locks.load(Ordering::SeqCst);
+    for _ in 0..500 {
+        send(&other, "Unlock");
+    }
+    send(&fake.service, "Lock");
+    is_heard(before + 1);
     // It is the new logind from here on.
     let name = "org.freedesktop.login1";
     std::thread::sleep(Duration::from_millis(300));

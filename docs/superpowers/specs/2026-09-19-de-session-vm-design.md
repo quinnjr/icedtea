@@ -220,7 +220,11 @@ that but the person in front of it. So what the user can do does not depend on i
 - *Who says so.* The system bus has other users. It passes on a reply only from who was
   asked, but a signal from anyone, whatever that claims to be. So the daemon and the
   compositor listen to signals from whoever has logind's name only, and take none for a
-  reply.
+  reply. The bus tells who that is in the same stream as the signals, so nobody can hold
+  them up by forging some. The daemon hears the compositor, and all who follow the
+  registry hear that, in the same way. While the bus has yet to say who logind is, the
+  daemon believes anyone who has it lock, be it for sleep, but keeps an unlock or the end
+  of a sleep, the last 64 of them, until it knows whether they are genuine.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or
