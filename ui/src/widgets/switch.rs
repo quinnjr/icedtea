@@ -140,7 +140,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         // A drag past the midpoint toggles; a plain click toggles too.
         if let (Event::PointerMotion { local }, Some(rect), Some(press)) = (ev, bounds, self.press)
         {
-            self.dragging |= crate::dnd::beyond_threshold(press, *local);
+            // The slider only goes sideways; a click may slip up or down.
+            self.dragging |= crate::dnd::beyond_threshold(press, (local.0, press.1));
             if self.dragging && rect.width > 0.0 {
                 self.slide = (local.0 / rect.width).clamp(0.0, 1.0);
             }
@@ -371,6 +372,18 @@ mod tests {
             // Let go, it slides the rest of the way.
             let due = Controller::<()>::next_deadline(&c, Duration::ZERO);
             assert!(due.is_some(), "stuck at {}", c.slide);
+        }
+    }
+
+    /// A hand that slips up or down is still clicking.
+    #[test]
+    fn a_click_that_slips_vertically_toggles() {
+        let (node, mut hx, mut c) = placed();
+        for on in [true, false] {
+            event(&mut c, &mut hx, &node, press(300.0));
+            let local = (304.0, 18.0);
+            event(&mut c, &mut hx, &node, Event::PointerMotion { local });
+            assert_eq!(event(&mut c, &mut hx, &node, release(304.0)), on);
         }
     }
 
