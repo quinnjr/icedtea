@@ -20,6 +20,8 @@ pub struct WorkerHandles {
     reload: crossbeam_channel::Sender<reload::ReloadRequest>,
     portal: crossbeam_channel::Sender<portal::PortalRequest>,
     fs: crossbeam_channel::Sender<fs::FsRequest>,
+    /// Where to say that an Apply could not be sent. `None` in tests.
+    answers: Option<InboxSender<crate::app::Msg>>,
     /// Whether a worker thread is really behind each sender.
     ///
     /// Both spawns degrade rather than panic under thread exhaustion
@@ -76,8 +78,8 @@ impl WorkerHandles {
     }
 
     /// Queue a save+reload. Never blocks: the answer arrives as
-    /// `Msg::Applied` on the inbox. A closed channel (the worker died) is
-    /// logged once and dropped — the window stays usable.
+    /// `Msg::Applied` on the inbox, or as `Msg::ApplyNotSent` if the channel
+    /// is closed (the worker died) — the window stays usable.
     pub fn apply(
         &self,
         cfg: icedtea_registry_schema::Config,
@@ -94,6 +96,9 @@ impl WorkerHandles {
             .is_err()
         {
             tracing::warn!("the reload worker is gone; Apply was dropped");
+            if let Some(answers) = &self.answers {
+                let _ = answers.send(crate::app::Msg::ApplyNotSent);
+            }
         }
     }
 
@@ -131,6 +136,7 @@ pub fn handles_for_test() -> (
             reload: reload_tx,
             portal: portal_tx,
             fs: fs_tx,
+            answers: None,
             reload_alive: true,
             portal_alive: true,
             fs_alive: true,
@@ -234,12 +240,13 @@ pub fn spawn(tx: InboxSender<crate::app::Msg>) -> Workers {
     let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
     let reload = reload::spawn(reload_rx, tx.clone());
     let portal = portal::spawn(portal_rx, tx.clone());
-    let fs = fs::spawn(fs_rx, tx);
+    let fs = fs::spawn(fs_rx, tx.clone());
     Workers {
         handles: WorkerHandles {
             reload: reload_tx,
             portal: portal_tx,
             fs: fs_tx,
+            answers: Some(tx),
             reload_alive: reload.is_some(),
             portal_alive: portal.is_some(),
             fs_alive: fs.is_some(),
@@ -339,6 +346,39 @@ mod tests {
 
         let _ = req_tx.send(super::reload::ReloadRequest::Shutdown);
         worker.join().expect("the worker stops when asked");
+    }
+
+    /// The worker is gone, and with it whatever it was still to answer: the user is told
+    /// that it is not saved, and the changes count as such.
+    // Mutation check: drop the request without a word, or only the last one.
+    #[test]
+    fn an_apply_that_no_worker_takes_is_told_of() {
+        use crate::app::{Msg, SettingsModel, update};
+        let (inbox, tx) = icedtea_ui::view::Inbox::<Msg>::new().expect("inbox");
+        let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
+        let handles = super::WorkerHandles {
+            answers: Some(tx),
+            ..handles
+        };
+        let mut m = SettingsModel::new(crate::app::tests::direct_registry(), handles);
+        let apply = |m: &mut SettingsModel| match update(m, Msg::Apply) {
+            icedtea_ui::view::Cmd::Task(task) => task(),
+            other => panic!("expected a Cmd::Task, got {other:?}"),
+        };
+        m.model.working.appearance.palette.accent = "#ff00aa".to_string();
+        apply(&mut m);
+        assert!(inbox.try_recv().is_none(), "it was sent");
+        drop(reload_rx);
+        apply(&mut m);
+        let answer = inbox.try_recv().expect("an answer");
+        update(&mut m, answer);
+        assert!(m.status.contains("not saved"), "{}", m.status);
+        assert!(m.is_dirty() && m.applying.is_empty());
+        update(&mut m, Msg::ConfigReloaded);
+        assert!(m.status.contains("not saved"), "{}", m.status);
+        // One that was sent may have been written.
+        m.model.working = m.model.saved.clone();
+        assert!(m.is_dirty());
     }
 
     /// A worker that could not be started says so, rather than accepting
