@@ -14,6 +14,7 @@
 //! The schema crate (`icedtea-registry-schema`) depends on this one; this one
 //! never depends on it, so the daemon can link both without a cycle.
 
+pub mod bus;
 pub mod client;
 pub mod error;
 pub mod limits;

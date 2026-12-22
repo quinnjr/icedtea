@@ -40,6 +40,17 @@ pub fn inhibitor_holds_for(delay_max: Duration) -> Duration {
     delay_max.saturating_sub(INHIBIT_MARGIN)
 }
 
+/// How long to wait before the first and, in the end, each further try.
+pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// How long to wait after this many failures in a row before trying again, for all that
+/// locking needs.
+#[must_use]
+pub fn backoff(failures: u32) -> Duration {
+    (BACKOFF_MIN * 2u32.pow(failures.min(6))).min(BACKOFF_MAX)
+}
+
 /// What to lock by. Unlike [`Power`], which is what Settings shows, it never takes
 /// a setting that is there but cannot be read for one that says not to lock.
 #[derive(Debug, Clone, PartialEq)]

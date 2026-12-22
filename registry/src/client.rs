@@ -15,10 +15,15 @@ use std::sync::{Arc, Mutex};
 
 use zbus::blocking::{Connection, Proxy};
 
+use crate::bus;
 use crate::error::RegistryError;
 use crate::store::{Batch, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
+
+/// What the message of an error says if the daemon did not answer in time. What it was to
+/// write may be written all the same.
+pub const NO_ANSWER: &str = "the registry daemon did not answer in time";
 
 /// Whether a direct handle's call fails, given its name and path.
 type Fault = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -39,9 +44,12 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Connect to the session bus and bind the registry interface.
+    /// Connect to the session bus and bind the registry interface. A daemon that hangs is
+    /// then as good as none, but for what [`NO_ANSWER`] says.
     pub fn connect() -> Result<Registry, RegistryError> {
-        let conn = Connection::session().map_err(unavailable)?;
+        let conn = zbus::connection::Builder::session()
+            .and_then(|builder| bus::connect(builder, bus::PATIENCE))
+            .map_err(unavailable)?;
         Self::with_connection(conn)
     }
 
@@ -340,6 +348,7 @@ fn unavailable(err: zbus::Error) -> RegistryError {
                 RegistryError::Unavailable(msg)
             }
         }
+        late if bus::is_timeout(&late) => RegistryError::Unavailable(NO_ANSWER.to_string()),
         other => RegistryError::Unavailable(other.to_string()),
     }
 }
@@ -347,6 +356,17 @@ fn unavailable(err: zbus::Error) -> RegistryError {
 #[cfg(test)]
 mod tests {
     use super::unavailable;
+
+    /// A write that is late may still be done, and whoever asked for it can tell.
+    #[test]
+    fn no_answer_in_time_is_named_as_such() {
+        let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let said = unavailable(late.into()).to_string();
+        assert!(said.contains(super::NO_ANSWER), "{said}");
+        let gone = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let said = unavailable(gone.into()).to_string();
+        assert!(!said.contains(super::NO_ANSWER), "{said}");
+    }
 
     /// The daemon runs until the session ends, so an upgrade leaves the old one.
     #[test]
