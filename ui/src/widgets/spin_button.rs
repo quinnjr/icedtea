@@ -497,6 +497,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     }
 
     fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if self.scrolled != 0.0 && !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
+            // It is not told when the focus goes to a popup.
+            self.scrolled = 0.0;
+        }
         let Some(timer) = self.repeat.as_mut() else {
             return Vec::new();
         };

@@ -36,9 +36,16 @@ pub const POWER_ACTION_INTERACTIVE: bool = false;
 /// block the caller indefinitely; `Icedtea-session` makes these calls from the
 /// pre-sleep path, where the sleep delay inhibitor is only released after them.
 /// 750ms mirrors [`crate::wm_client::COMPOSITOR_CALL_TIMEOUT`] and keeps the
-/// worst-case pre-sleep path (`Session.Lock` + the 3s budget + one in-flight
-/// `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
+/// worst-case pre-sleep path (the 3s budget, which has `Session.Lock` in it, + one
+/// in-flight `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
 pub const LOGIND_CALL_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// How long logind waits for a `delay` inhibitor (`InhibitDelayMaxSec`), if it does not
+/// say. Then it sleeps all the same.
+pub const INHIBIT_DELAY_MAX: Duration = Duration::from_secs(5);
+/// How much sooner than that an inhibitor counts as of no use any more: logind began to
+/// count before we heard of the sleep.
+pub const INHIBIT_MARGIN: Duration = Duration::from_millis(500);
 
 /// `what` for the sleep delay inhibitor (spec Decision 5).
 pub const SLEEP_INHIBIT_WHAT: &str = "sleep";
@@ -97,6 +104,9 @@ trait Manager {
     fn hibernate(&self, interactive: bool) -> zbus::Result<()>;
     fn power_off(&self, interactive: bool) -> zbus::Result<()>;
     fn reboot(&self, interactive: bool) -> zbus::Result<()>;
+
+    #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
+    fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
 }
 
 #[zbus::proxy(
@@ -197,6 +207,10 @@ pub trait Logind {
     /// closes when the returned handle drops; closing a `delay` fd is what
     /// releases the held-up action.
     fn inhibit(&self, what: &str, why: &str, mode: InhibitMode) -> io::Result<OwnedFd>;
+    /// How long a `delay` inhibitor holds anything up.
+    fn inhibit_delay_max(&self) -> Duration {
+        INHIBIT_DELAY_MAX
+    }
     fn lock(&self) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
     fn suspend(&self) -> io::Result<()>;
@@ -213,6 +227,8 @@ pub trait Logind {
 #[must_use = "the delay inhibitor is released as soon as this guard drops; bind it"]
 pub struct SleepInhibitor {
     _fd: OwnedFd,
+    /// How long after a sleep was announced this surely still holds it up.
+    pub holds_for: Duration,
 }
 
 impl SleepInhibitor {
@@ -220,6 +236,7 @@ impl SleepInhibitor {
     pub fn acquire(logind: &(dyn Logind + Send + Sync)) -> io::Result<Self> {
         Ok(Self {
             _fd: logind.inhibit(SLEEP_INHIBIT_WHAT, SLEEP_INHIBIT_WHY, InhibitMode::Delay)?,
+            holds_for: logind.inhibit_delay_max().saturating_sub(INHIBIT_MARGIN),
         })
     }
 }
@@ -308,6 +325,14 @@ impl Logind for ZbusLogind {
             .inhibit(what, INHIBIT_WHO, why, mode.as_str())
             .map_err(io::Error::other)?;
         Ok(fd.into())
+    }
+
+    fn inhibit_delay_max(&self) -> Duration {
+        let max = self.manager().and_then(|it| it.inhibit_delay_max_usec());
+        max.map(Duration::from_micros).unwrap_or_else(|err| {
+            tracing::warn!(%err, "logind does not say how long it waits before sleep");
+            INHIBIT_DELAY_MAX
+        })
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -418,6 +443,7 @@ pub struct RecordingLogind {
     /// message, modelling a `systemd --user` service outside the login
     /// session's cgroup.
     pid_lookup_error: Option<String>,
+    inhibit_delay_max: Duration,
 }
 
 impl RecordingLogind {
@@ -442,7 +468,15 @@ impl RecordingLogind {
             lock_echo: Arc::new(Mutex::new(None)),
             hint_lookup_error: None,
             pid_lookup_error: None,
+            inhibit_delay_max: INHIBIT_DELAY_MAX,
         }
+    }
+
+    /// Answer with this for [`Logind::inhibit_delay_max`].
+    #[must_use]
+    pub fn with_inhibit_delay_max(mut self, max: Duration) -> Self {
+        self.inhibit_delay_max = max;
+        self
     }
 
     /// Make `$XDG_SESSION_ID`'s [`SessionResolver::get_session`] lookup fail
@@ -553,6 +587,10 @@ impl Logind for RecordingLogind {
             .unwrap_or_else(|e| e.into_inner())
             .push(File::from(OwnedFd::from(read)));
         Ok(write.into())
+    }
+
+    fn inhibit_delay_max(&self) -> Duration {
+        self.inhibit_delay_max
     }
 
     fn lock(&self) -> io::Result<()> {

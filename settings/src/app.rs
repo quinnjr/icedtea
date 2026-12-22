@@ -494,9 +494,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
             if may_be_stored {
                 m.maybe_applied.push((*cfg).clone());
-                m.warn("Your changes may not be saved. Restart Settings to be able to save");
-            } else {
+            }
+            if m.maybe_applied.is_empty() {
                 m.warn("Your changes were not saved. Restart Settings to be able to save");
+            } else {
+                // Perhaps by an Apply before this one.
+                m.warn("Your changes may not be saved. Restart Settings to be able to save");
             }
             Cmd::None
         }

@@ -207,7 +207,10 @@ that but the person in front of it. So what the user can do does not depend on i
   answer, it goes on as well.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
-  other. The daemon asks for the lock and waits up to 3 s. If nothing has locked
+  other. The daemon asks for the lock and waits up to 3 s from the announcement, or
+  until half a second before logind sleeps all the same (`InhibitDelayMaxSec`, 5 s if
+  logind does not say) if that is sooner. An inhibitor that logind refuses is asked for
+  again, with a growing delay, but not during a suspend. If nothing has locked
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
   after the resume. The daemon always asks for the lock, looks for it, and only then
@@ -220,7 +223,11 @@ that but the person in front of it. So what the user can do does not depend on i
   suspend. Without that the user is told once the suspend is over, and not before, that
   the computer may have gone to sleep before it was locked. That is told as well of a
   suspend that was called off before the lock came, and of one that the compositor
-  locked for in time after the daemon had let go, as it does not say when it did.
+  locked for in time after the daemon had let go, as it does not say when it did. A lock
+  that comes later than half a second before logind sleeps all the same does not count, as
+  it may have come after the resume. That is reckoned from when the daemon handles the
+  announcement. If it handles it more than half a second late, as when it was busy with
+  another signal, a lock that came after the resume may count, and the user is not told.
 - *The policy* (`locker_command` and the rest) is read by both, again whenever it
   changes, and until it could be read. Not to know it is not to know of no
   locker: a locked session goes on waiting for it, and before sleep the compositor
@@ -274,7 +281,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | Suspend that nothing could hold up | locked as soon as it can be, and the user is told afterwards, unless it was locked already |
 | Suspend that is called off, or is heard of only after the resume | the lock goes on; the user is told if it had not come by then |
 | Suspend whose resume was missed | it is over when the next one is announced, which takes its inhibitor |
-| Another locker is set while the old one is tried | that one has all five attempts, once it is the one that is started |
+| Another locker is set while the old one is tried | that one has all five attempts, once it is the one that is started, and is not said to have failed for the old one |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
