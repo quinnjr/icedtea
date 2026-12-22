@@ -296,7 +296,7 @@ fn purge_tables() {
 /// `MeasureOverlay`/`ClipOverlay` (`Prop::Bool`) -- all four cheap, and all
 /// four re-derive a child's placement from the child's own node rather than
 /// owning that child's `Instance`.
-const RECORDED_PROP_NAMES: [PropName; 19] = [
+const RECORDED_PROP_NAMES: [PropName; 21] = [
     PropName::Column,
     PropName::Row,
     PropName::ColumnSpan,
@@ -328,6 +328,9 @@ const RECORDED_PROP_NAMES: [PropName; 19] = [
     PropName::Resizable,
     PropName::Expand,
     PropName::Sorter,
+    // `restore_own_layout`'s, with the alignment above.
+    PropName::WidthRequest,
+    PropName::HeightRequest,
     // `list_box::ListBoxC::reserved_total`'s: whether a row can be activated.
     PropName::Activatable,
 ];
@@ -768,6 +771,41 @@ pub(crate) fn set_aligned(node: &Node, name: PropName, asked: bool, layout: Chil
     } else {
         set_child_layout(node, layout);
     }
+}
+
+/// Undo what a container did to the alignment, expansion and size request of
+/// its child `node`: they are what the child's own props say again.
+pub(crate) fn restore_own_layout(node: &Node) {
+    let props = props_of(node);
+    let align = |name| match props.get(name) {
+        Some(Prop::Align(align)) => *align,
+        _ => Align::Center,
+    };
+    let layout = ChildLayout {
+        halign: align(PropName::Halign),
+        valign: align(PropName::Valign),
+        hexpand: props.bool(PropName::Hexpand, false),
+        vexpand: props.bool(PropName::Vexpand, false),
+        ..child_layout_or_centred(node)
+    };
+    for name in [
+        PropName::Halign,
+        PropName::Valign,
+        PropName::Hexpand,
+        PropName::Vexpand,
+    ] {
+        set_aligned(node, name, props.get(name).is_some(), layout);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a size request beyond 2^24 px is not a size"
+    )]
+    let request = |name| props.int(name, 0) as f32;
+    set_size_request(
+        node,
+        request(PropName::WidthRequest),
+        request(PropName::HeightRequest),
+    );
 }
 
 /// Record a gap floor for `node`'s main axis, keyed by `orientation`.

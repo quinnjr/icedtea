@@ -12,6 +12,7 @@ use icedtea_ui::css::cascade::CompiledSheet;
 use icedtea_ui::css::value::{IconRef, Rgba};
 use icedtea_ui::gallery::{GalleryModel, GalleryMsg, Sample, Theme, own_kinds, sample};
 use icedtea_ui::icons::IconTheme;
+use icedtea_ui::layout::Align;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, ScriptStep};
 use icedtea_ui::view::builders as w;
@@ -819,6 +820,53 @@ fn what_is_in_a_row_is_used_without_the_row() {
             told("button", &[TAB, TAB, RETURN]),
             ["pressed"],
             "flow box: {flow}"
+        );
+    }
+}
+
+/// A paned that no longer has a position lays its children out as one that
+/// never had, and one that is turned leaves nothing of the old axis behind.
+///
+/// Mutation check: take a position that is gone for 0, or do not undo what the
+/// position did, or not on another axis.
+#[test]
+fn a_paned_forgets_a_position_that_is_taken_back() {
+    let sheet = "separator { min-width: 5px; min-height: 5px; background-color: rgb(255, 0, 0); }
+        label { background-color: rgb(0, 0, 255); }";
+    let paned = |along: Orientation, position: Option<i32>| {
+        let start = w::label("a").width_request(60).height_request(40);
+        let end = w::label("b").halign(Align::End);
+        let paned = w::paned(along, start, end);
+        let paned = match position {
+            Some(at) => w::PanedExt::position(paned, at),
+            None => paned,
+        };
+        let next = w::button("next").on_click(());
+        w::box_(
+            Orientation::Vertical,
+            [next, paned.width_request(280).height_request(180)],
+        )
+    };
+    use Orientation::{Horizontal, Vertical};
+    for (before, after) in [
+        ((Horizontal, Some(120)), (Horizontal, None)),
+        ((Vertical, Some(90)), (Vertical, None)),
+        ((Horizontal, Some(120)), (Vertical, Some(90))),
+        ((Vertical, Some(90)), (Horizontal, Some(120))),
+        ((Horizontal, Some(120)), (Vertical, None)),
+    ] {
+        TOLD.set(0);
+        let changing = move || {
+            let (along, position) = if TOLD.get() == 0 { before } else { after };
+            paned(along, position)
+        };
+        let (_, frames) = play::<()>(sheet, changing, &[TAB, SPACE]);
+        let (_, fresh) = play::<()>(sheet, move || paned(after.0, after.1), &[TAB, SPACE]);
+        assert!(changed((&frames, 0), (&frames, 2)) > 0);
+        assert_eq!(
+            changed((&frames, 2), (&fresh, 2)),
+            0,
+            "{before:?} to {after:?}"
         );
     }
 }

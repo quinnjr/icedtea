@@ -14,7 +14,7 @@ use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, Pr
 use crate::widgets::types::Orientation;
 use crate::widgets::{
     Universal, WidgetEnum as _, child_layout_or_centred, local_rect, prop_bool, prop_i64,
-    set_child_layout, set_container, set_size_request, size_request_of,
+    restore_own_layout, set_child_layout, set_container, set_size_request, size_request_of,
 };
 use crate::window::keyboard::Mods;
 
@@ -121,6 +121,18 @@ impl PanedC {
         }
     }
 
+    /// Undo what [`place`](Self::place) did to the two children.
+    fn unplace(&self) {
+        let Some(node) = self.separator.parent().filter(|_| self.position_set) else {
+            return;
+        };
+        for child in node.children() {
+            if !child.ptr_eq(&self.separator) {
+                restore_own_layout(&child);
+            }
+        }
+    }
+
     /// Where the separator is, and the furthest it can go.
     fn span(&self, tree: &LayoutTree, node: &Node) -> Option<(f32, f32)> {
         let handle = local_rect(tree, node, &self.separator)?;
@@ -200,12 +212,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
 
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match name {
+            PropName::Position if matches!(value, Prop::None) => {
+                self.unplace();
+                self.position_set = false;
+                self.position = 0.0;
+            }
             PropName::Position => {
                 self.position_set = true;
                 self.set_position(prop_i64(value, 0).max(0) as f32);
             }
             PropName::PositionSet => {
-                self.position_set = prop_bool(value, false);
+                let set = prop_bool(value, false);
+                if !set {
+                    self.unplace();
+                }
+                self.position_set = set;
                 self.place();
             }
             PropName::WideHandle => {
@@ -217,6 +238,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 }
             }
             PropName::Orientation => {
+                self.unplace();
                 self.orientation = Orientation::from_prop(Some(value), Orientation::Horizontal);
                 set_direction(node, self.orientation);
                 self.place();
