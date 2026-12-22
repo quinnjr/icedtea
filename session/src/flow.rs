@@ -444,21 +444,35 @@ impl LockFlow {
 
     /// Tell the user.
     pub fn tell(&self, trouble: Trouble) {
+        self.tell_or_withdraw(Some(trouble));
+    }
+
+    fn tell_or_withdraw(&self, trouble: Option<Trouble>) {
         if let Some(tell) = self.tell.get() {
             tell(trouble);
         }
     }
 
     /// What is wrong with the policy now, if anything is. The user is told, but not
-    /// again of what they were told last, unless it was gone meanwhile.
+    /// again of what they were told last, unless it was gone meanwhile. Then they are not
+    /// told of it any more.
     pub fn policy_trouble(&self, trouble: Option<Trouble>) {
         let mut last = self
             .policy_trouble
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let before = std::mem::replace(&mut *last, trouble);
-        if let Some(trouble) = trouble.filter(|_| trouble != before) {
-            self.tell(trouble);
+        // A lock tells them as well, so that nothing was wrong before says little. That
+        // there is no locker is over only when there is one.
+        let is_news = match trouble {
+            Some(_) => trouble != before,
+            None => {
+                self.policy().is_some_and(|p| p.locker_command.is_some())
+                    || before.is_some_and(|before| before != Trouble::NoLocker)
+            }
+        };
+        if is_news {
+            self.tell_or_withdraw(trouble);
         }
     }
 
@@ -630,7 +644,7 @@ impl LockFlow {
                     && !matches!(wm.lock_screen(), LockScreen::Locked(_))
                     && let Some(tell) = tell
                 {
-                    tell(Trouble::SleptUnlocked);
+                    tell(Some(Trouble::SleptUnlocked));
                 }
             });
         if let Err(err) = worker {
@@ -2542,7 +2556,7 @@ mod tests {
         ));
         assert!(start.elapsed() < Duration::from_secs(1), "it held sleep");
         let trouble = trouble.recv_timeout(Duration::from_secs(5));
-        assert_eq!(trouble, Ok(Trouble::SleptUnlocked));
+        assert_eq!(trouble, Ok(Some(Trouble::SleptUnlocked)));
     }
 
     /// The `SessionLockChanged` subscription is the additional authoritative
