@@ -132,27 +132,25 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
     Ok(import)
 }
 
-/// The version of the settings in which a keybinding that was removed has a row.
-/// Fixed, whatever version is current.
-const UNBOUND_VERSION: u64 = 2;
+/// The step that gives each keybinding that was removed a row.
+const UNBOUND: &str = "unbound-keybindings";
 
 /// Bring settings that an earlier version of the registry stored up to this one.
-/// Those that were never stamped, or not readably, are not touched.
+///
+/// Not by the schema version: that is of the import, and is missing for as long as
+/// the import fails, or from what an earlier version stored without one.
 fn upgrade(store: &Store) -> Result<(), RegistryError> {
-    let Some(version) = store.schema_version()? else {
-        return Ok(());
-    };
-    if version >= UNBOUND_VERSION {
+    if store.is_done(UNBOUND)? {
         return Ok(());
     }
-    let listed = store.list(keybindings::ROOT, true)?;
+    let listed = store.list(icedtea_registry_schema::ROOT, true)?;
     let stored: Vec<String> = listed.into_iter().map(|(path, _)| path).collect();
     let removed = keybindings::removed_before_unbound(&stored);
     if !removed.is_empty() {
         store.set_many(&removed)?;
         tracing::info!(count = removed.len(), "kept the removed keybindings off");
     }
-    store.stamp_schema_version(UNBOUND_VERSION)
+    store.mark_done(UNBOUND)
 }
 
 /// Take over the settings from before the registry, unless that is done. Whatever

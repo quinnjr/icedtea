@@ -72,12 +72,15 @@ impl KeyCombo {
             .map(|v| as_str_list(v, path))
             .transpose()?
             .unwrap_or_default();
+        // Only a key that is there and empty says that the action has none.
         let key = row
             .get("key")
             .cloned()
-            .map(|v| as_str(v, path))
-            .transpose()?
-            .unwrap_or_default();
+            .ok_or_else(|| RegistryError::Corrupt {
+                path: path.to_string(),
+                reason: "a keybinding without a key".to_string(),
+            })?;
+        let key = as_str(key, path)?;
         Ok(KeyCombo { modifiers, key })
     }
 }
@@ -123,21 +126,31 @@ fn unbound_defaults(stored: &[String]) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The rows to add to `stored`, the paths there are under [`ROOT`] in a registry
-/// from before [`KeyCombo::unbound`].
+/// The rows to add to `stored`, the paths of all there is in a registry from before
+/// [`KeyCombo::unbound`].
 ///
-/// The defaults counted only while nothing was stored. Settings, and the import,
+/// The defaults counted only while no binding was stored. Settings, and the import,
 /// therefore stored all the bindings there were, so a default that is missing
 /// from those had been removed. But a few that were set one by one, with
 /// `registry set`, say nothing of the others, whose defaults were lost only by
-/// mistake. So it takes at least half of the defaults to be stored.
+/// mistake. Two things tell a whole set: it has at least half of the defaults, or
+/// at least half of the appearance and behavior is stored too, all of which
+/// Settings and the import wrote along with it.
 #[must_use]
 pub fn removed_before_unbound(stored: &[String]) -> Vec<(String, Value)> {
-    let removed = unbound_defaults(stored);
-    if removed.len() * 2 > default_bindings().len() {
+    let root = format!("{ROOT}/");
+    if !stored.iter().any(|path| path.starts_with(&root)) {
         return Vec::new();
     }
-    removed
+    let removed = unbound_defaults(stored);
+    let mut along = crate::appearance::specs();
+    along.extend(crate::behavior::specs());
+    let along_stored = along
+        .iter()
+        .filter(|spec| stored.iter().any(|path| path == spec.path));
+    let is_whole =
+        removed.len() * 2 <= default_bindings().len() || along_stored.count() * 2 >= along.len();
+    if is_whole { removed } else { Vec::new() }
 }
 
 /// Every stored row, as `(action, combo)`, [unbound](KeyCombo::unbound) ones too.
@@ -277,9 +290,37 @@ mod tests {
             paths(removed_before_unbound(&but(&["close", "reload"]))),
             [path_for("close"), path_for("reload")]
         );
+        let mut along = crate::appearance::specs();
+        along.extend(crate::behavior::specs());
+        let along: Vec<String> = along.iter().map(|spec| spec.path.to_string()).collect();
         for few in [&all[..0], &all[..1], &all[..5], &[path_for("spawn:foot")]] {
-            assert!(removed_before_unbound(few).is_empty(), "{few:?}");
+            let with = |others: &[String]| paths(removed_before_unbound(&[few, others].concat()));
+            assert!(with(&[]).is_empty(), "{few:?}");
+            assert!(with(&along[..3]).is_empty(), "{few:?}, and a few settings");
+            // One that is new since is not stored.
+            let gone = if few.is_empty() {
+                Vec::new()
+            } else {
+                all.iter().filter(|p| !few.contains(p)).cloned().collect()
+            };
+            assert_eq!(with(&along[1..]), gone, "{few:?}, and all settings");
         }
+    }
+
+    /// An empty key unbinds; none at all is a damaged row, which binds nothing.
+    // Mutation check: take a missing key for an empty one.
+    #[test]
+    fn a_row_without_a_key_is_damaged_and_not_unbound() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        set(&reg, "reload", &KeyCombo::unbound()).unwrap();
+        let mut row = KeyCombo::unbound().record();
+        row.remove("key");
+        reg.set(&path_for("close"), &Value::Record(row)).unwrap();
+        assert_eq!(crate::damaged(&reg).unwrap(), [path_for("close")]);
+        let bound = load(&reg).unwrap();
+        assert!(!bound.contains_key("close") && !bound.contains_key("reload"));
+        assert_eq!(load_all(&reg).unwrap().len(), 1);
     }
 
     #[test]

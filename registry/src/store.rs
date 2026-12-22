@@ -426,6 +426,29 @@ impl Store {
         Ok(())
     }
 
+    /// Record that the settings went through `step`, whatever their version is.
+    pub fn mark_done(&self, step: &str) -> Result<(), RegistryError> {
+        let write = self.db.begin_write().map_err(storage_err)?;
+        {
+            let mut meta = write.open_table(DB_META).map_err(storage_err)?;
+            meta.insert(done_key(step).as_str(), b"".as_slice())
+                .map_err(storage_err)?;
+        }
+        write.commit().map_err(storage_err)
+    }
+
+    /// Whether [`Self::mark_done`] was called for `step`.
+    pub fn is_done(&self, step: &str) -> Result<bool, RegistryError> {
+        let read = self.db.begin_read().map_err(storage_err)?;
+        let meta = match read.open_table(DB_META) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(err) => return Err(storage_err(err)),
+        };
+        let mark = meta.get(done_key(step).as_str()).map_err(storage_err)?;
+        Ok(mark.is_some())
+    }
+
     /// The stored schema version: `None` when absent/unreadable (the migration
     /// read path must never treat garbage as a version — design §"Versioning").
     pub fn schema_version(&self) -> Result<Option<u64>, RegistryError> {
@@ -439,6 +462,10 @@ impl Store {
             None => Ok(None),
         }
     }
+}
+
+fn done_key(step: &str) -> String {
+    format!("done:{step}")
 }
 
 /// The file at `path`, made if there is none, for its owner alone. One that others may

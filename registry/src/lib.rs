@@ -43,7 +43,7 @@ pub const REGISTRY_IFACE: &str = "org.icedtea.Registry";
 /// Current schema revision. Bumped when a later migration needs a new fixed
 /// boundary (design §"Versioning"); the importer's A3 gate is a separate,
 /// frozen constant, so bumping this never re-arms an old migration.
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 1;
 
 /// `$XDG_CONFIG_HOME`, or `~/.config` where that is unset or, as XDG has it, not
 /// an absolute path.

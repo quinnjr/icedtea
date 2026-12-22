@@ -271,45 +271,80 @@ fn removed_shortcuts_and_displays_do_not_come_back() {
     );
 }
 
-/// A registry from before there were rows for removed shortcuts: those that Settings
-/// saved without stay removed, also after that, and a single one set by hand does not
-/// count as all there are.
-// Mutation check: do not upgrade, or do so at every start.
+/// A registry from before there were rows for removed shortcuts, by all that wrote
+/// one, and each with and without the stamp of an import. Those that were missing from
+/// a whole set stay removed, however small it is; one set by hand says nothing of the
+/// others. That is settled once.
+// Mutation check: go by the stamp, by the number of shortcuts alone, or upgrade at
+// every start.
 #[test]
 fn an_upgrade_keeps_removed_shortcuts_off() {
-    use icedtea_registry_schema::keybindings::{default_bindings, load, path_for, set};
-    let Some(desk) = Desk::new() else { return };
-    let load = || {
-        let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
-        load(&icedtea_registry::Registry::direct(store)).expect("load")
+    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    use icedtea_registry_schema::{Config, appearance, behavior};
+    let defaults = default_bindings();
+    let all: Vec<&str> = defaults.iter().map(|(action, _)| action.as_str()).collect();
+    let most: Vec<&str> = all.iter().copied().filter(|a| *a != "close").collect();
+    let few = ["spawn:foot", "close", "reload"];
+    // The shortcuts there are, whether the other settings are there too, and whether
+    // the missing ones were removed.
+    let origins: [(&str, &[&str], bool, bool); 6] = [
+        ("Settings, or an import", &most, true, true),
+        ("the same of few shortcuts", &few, true, true),
+        ("most of them, and nothing else", &most, false, true),
+        ("`registry set`", &["spawn:foot"], false, false),
+        ("some more of those", &few, false, false),
+        ("no shortcut", &[], true, false),
+    ];
+    let combo = |action: &str| {
+        let default = defaults.iter().find(|(a, _)| a == action);
+        Value::Record(default.unwrap_or(&defaults[0]).1.record())
     };
-    for (action, combo) in default_bindings() {
-        if action != "close" {
-            let row = Value::Record(combo.record());
-            desk.store().set(&path_for(&action), &row).expect("set");
+    for (origin, stored, with_settings, removes) in origins {
+        for stamped in [true, false] {
+            let what = format!("{origin}, stamped: {stamped}");
+            let Some(desk) = Desk::new() else { return };
+            let bound = || {
+                let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+                let config = Config::load(&icedtea_registry::Registry::direct(store));
+                let mut bound: Vec<String> =
+                    config.expect("load").keybindings.into_keys().collect();
+                bound.sort();
+                bound
+            };
+            let mut rows: Vec<(String, Value)> =
+                stored.iter().map(|a| (path_for(a), combo(a))).collect();
+            if with_settings {
+                let specs = appearance::specs().into_iter().chain(behavior::specs());
+                rows.extend(specs.map(|spec| (spec.path.to_string(), spec.default)));
+            }
+            if !rows.is_empty() {
+                desk.store().set_many(&rows).expect("store");
+            }
+            if stamped {
+                desk.store().stamp_schema_version(1).expect("stamp");
+            } else {
+                // The import keeps failing, up to the end.
+                std::fs::write(desk.path("config.redb"), "unreadable").unwrap();
+            }
+            let mut expected: Vec<String> = stored.iter().map(|a| (*a).to_string()).collect();
+            if !removes {
+                expected.extend(all.iter().map(|a| (*a).to_string()));
+            }
+            expected.sort();
+            expected.dedup();
+            drop(desk.serve(&[]));
+            assert_eq!(bound(), expected, "{what}");
+
+            // By now unset means the default, also once something can be imported.
+            desk.store().unset(&path_for("workspace:3")).expect("unset");
+            if !stamped {
+                std::fs::remove_file(desk.path("config.redb")).unwrap();
+            }
+            drop(desk.serve(&[]));
+            drop(desk.serve(&[]));
+            assert!(bound().contains(&"workspace:3".to_string()), "{what}");
         }
     }
-    desk.store().stamp_schema_version(1).expect("stamp");
-    assert!(load().contains_key("close"), "nothing says it was removed");
-    drop(desk.serve(&[]));
-    let bound = load();
-    assert!(!bound.contains_key("close"));
-    assert_eq!(bound.len(), default_bindings().len() - 1);
-
-    // By now unset means the default.
-    desk.store().unset(&path_for("close")).expect("unset");
-    drop(desk.serve(&[]));
-    assert!(load().contains_key("close"));
-
-    desk.store().reset("/org").expect("reset");
-    let (_, combo) = default_bindings().remove(0);
-    let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
-    let direct = icedtea_registry::Registry::direct(store);
-    set(&direct, "spawn:foot", &combo).expect("set");
-    drop(direct);
-    desk.store().stamp_schema_version(1).expect("stamp");
-    drop(desk.serve(&[]));
-    assert_eq!(load().len(), default_bindings().len() + 1);
 }
 
 /// What is stored but cannot be read is not lost to an import, nor does it stop

@@ -519,7 +519,7 @@ fn is_misplaced(specs: &[KeySpec], path: &str, value: Value) -> bool {
 }
 
 /// What all settings are under.
-const ROOT: &str = "/org/icedtea";
+pub const ROOT: &str = "/org/icedtea";
 
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.
 ///
