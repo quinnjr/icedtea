@@ -616,6 +616,13 @@ impl State {
     }
 
     /// Have whoever starts lock screens look at this one.
+    fn have_lock_screen_looked_at(&mut self) {
+        // The same signal tells of the lock, which has to be there to see first.
+        if !self.lock_screen.unreported {
+            self.tell_of_lock();
+        }
+    }
+
     fn tell_of_lock(&mut self) {
         self.emit(icedtea_contract::Event::SessionLockChanged(true));
         self.emit_pending();
@@ -744,7 +751,7 @@ impl State {
     fn break_lock_screen(&mut self) {
         self.lock_screen.broken = true;
         self.expect_lock_screen();
-        self.tell_of_lock();
+        self.have_lock_screen_looked_at();
     }
 
     fn draw_desktop(&self, drawn: bool) {
@@ -881,7 +888,7 @@ impl State {
         // that cannot be lit, so would any other.
         if self.lock_screen.is_shown() && !self.lock_screen.broken && !self.waits_for_unlit() {
             self.lock_screen.broken = true;
-            self.tell_of_lock();
+            self.have_lock_screen_looked_at();
         }
         self.rest_outputs();
         if self.lock_screen.notice != Notice::Asked {
@@ -1075,6 +1082,36 @@ mod tests {
                 state.lock_timer_fired();
                 assert!(!state.lock_screen.unreported);
                 assert!(fires_in(state).is_zero(), "it goes on");
+            },
+        );
+    }
+
+    /// A lock screen that breaks is told of by the signal that tells of the lock.
+    #[test]
+    fn a_lock_that_is_not_there_to_see_is_not_told_of_when_its_screen_breaks() {
+        let (tx, events) = crossbeam_channel::unbounded();
+        crate::state::with_headless_outputs(
+            1,
+            |state| state.dbus_tx = tx,
+            move |state, _| {
+                let told = || {
+                    let events = events.try_iter();
+                    events
+                        .filter(|e| e.event == icedtea_contract::Event::SessionLockChanged(true))
+                        .count()
+                };
+                state.session_locked = true;
+                state.enter_lock();
+                state.break_lock_screen();
+                assert!(!state.is_locked(), "control");
+                assert_eq!(told(), 0);
+                state.lock_screen.showing.until = Some(Instant::now());
+                let (reply, is_locked) = crossbeam_channel::bounded(1);
+                state.handle_command(crate::dbus::DbCommand::SessionLocked { reply });
+                assert_eq!(is_locked.try_recv(), Ok(true));
+                assert_eq!(told(), 1, "who asked knows of it already");
+                state.break_lock_screen();
+                assert_eq!(told(), 1, "and now it is looked at at once");
             },
         );
     }

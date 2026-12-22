@@ -956,12 +956,18 @@ pub struct State {
     stand_in: Option<wlr::OutputId>,
     /// Whether outputs came or went since that was looked at.
     outputs_changed: bool,
+    /// When to try again to light an output, if none is on and none could be lit,
+    /// and how long that was waited for.
+    relight: Option<(std::time::Instant, std::time::Duration)>,
     /// The outputs that got another mode or transform in this turn of the loop.
     /// wlroots drops from a commit what is so already.
     reshaped: Vec<wlr::OutputId>,
     /// Whether the saved displays are known. Until then `config.displays` has only
     /// what was changed since the start, and none of it is saved.
     pub(crate) displays_loaded: bool,
+    /// Whether a worker is at the first load, which it tries until it succeeds, and
+    /// if so, whether another was asked for meanwhile.
+    first_load: Option<bool>,
     /// Whether [`Self::light_output`] is to fail, which it does for no headless
     /// output by itself.
     #[doc(hidden)]
@@ -1683,10 +1689,12 @@ impl State {
             off_outputs: HashMap::new(),
             stand_in: None,
             outputs_changed: false,
+            relight: None,
             reshaped: Vec::new(),
             #[cfg(test)]
             in_loop: None,
             displays_loaded: true,
+            first_load: None,
             cannot_light_for_test: Default::default(),
             background: None,
             shutdown_source: None,
@@ -4369,6 +4377,10 @@ impl State {
         if let Some(changed) = &changed {
             Self::keep_changed_displays(&mut cfg.displays, changed);
         }
+        // It may have been read before what the other request was for.
+        if self.first_load.take() == Some(true) {
+            self.spawn_config_reload();
+        }
 
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
@@ -4488,7 +4500,8 @@ impl State {
             if !is_enabled {
                 self.stand_in = Some(id);
             }
-            self.relight_output(&runtime, index, &name);
+            // If that fails it is on still, as it was.
+            let _ = self.relight_output(&runtime, index, &name);
         }
         self.settle_outputs(&runtime);
     }
@@ -4502,7 +4515,11 @@ impl State {
     /// it up on the next turn once it arrives. A no-op if `config_reload_tx`
     /// hasn't been wired yet (only possible before `set_config_reload_sender`
     /// has run).
-    fn spawn_config_reload(&self) {
+    fn spawn_config_reload(&mut self) {
+        if let Some(asked_again) = &mut self.first_load {
+            *asked_again = true;
+            return;
+        }
         let Some(tx) = self.config_reload_tx.clone() else {
             return;
         };
@@ -4521,6 +4538,7 @@ impl State {
             .as_ref()
             .and_then(|w| w.try_clone().ok());
         let is_first = !self.displays_loaded;
+        self.first_load = is_first.then_some(false);
         std::thread::spawn(move || {
             // A failed load (the registry is unreachable) sends nothing so the
             // render loop keeps its current `self.config`; only a real result is
@@ -4788,11 +4806,15 @@ impl State {
     ///
     /// Nothing tells when all outputs were announced. But those that are there at
     /// the start, or that come or go together, do so in one turn of the loop, and
-    /// this is called at the end of each.
+    /// this is called at the end of each. If none can be lit it is tried again for as
+    /// long as that is so: the user has no other way to get their screen back.
     fn settle_stand_in(&mut self) {
-        if !std::mem::take(&mut self.outputs_changed) {
+        let now = std::time::Instant::now();
+        let waited = self.relight.filter(|(at, _)| now >= *at);
+        if !std::mem::take(&mut self.outputs_changed) && waited.is_none() {
             return;
         }
+        self.relight = None;
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
@@ -4830,6 +4852,25 @@ impl State {
                     None => {}
                 }
             }
+            if self.outputs.is_empty() && !self.off_outputs.is_empty() {
+                self.relight_later(now, waited.map(|(_, delay)| delay));
+            }
+        }
+    }
+
+    /// Have [`Self::settle_stand_in`] try again, after twice as long as it `waited`.
+    fn relight_later(&mut self, now: std::time::Instant, waited: Option<std::time::Duration>) {
+        const FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+        let delay = waited.map_or(FIRST, |waited| (waited * 2).min(LONGEST));
+        self.relight = Some((now + delay, delay));
+        // Any wakeup makes the loop turn.
+        let wake = self.config_reload_wake.as_ref();
+        if let Some(wake) = wake.and_then(|wake| wake.try_clone().ok()) {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                crate::backend::wake(&wake);
+            });
         }
     }
 
@@ -4855,12 +4896,15 @@ impl State {
     }
 
     /// `wlr` has switched off the last output there is, as a client asked. Light it
-    /// again.
-    fn relight_output(&mut self, runtime: &wlr::Runtime, index: u32, name: &str) {
+    /// again. Returns it if that failed.
+    fn relight_output(
+        &mut self,
+        runtime: &wlr::Runtime,
+        index: u32,
+        name: &str,
+    ) -> Option<wlr::OutputId> {
         let found = self.output_ids.iter().find(|(_, i)| **i == index);
-        let Some(id) = found.map(|(id, _)| *id) else {
-            return;
-        };
+        let id = found.map(|(id, _)| *id)?;
         let lit = runtime
             .output(id)
             .map(|output| self.light_output(runtime, &output, name));
@@ -4880,9 +4924,13 @@ impl State {
                 }
                 let _ = runtime.schedule_frame(id);
             }
-            Some(Err(err)) => tracing::error!(%err, %name, "cannot light the last output again"),
+            Some(Err(err)) => {
+                tracing::error!(%err, %name, "cannot light the last output again");
+                return Some(id);
+            }
             None => {}
         }
+        None
     }
 
     /// Whether `heads` say anything of an output that is on, or is to be, that is
@@ -5618,6 +5666,8 @@ impl State {
                 return Some(());
             }
             DbCommand::SessionLocked { reply } => {
+                // Nobody is to learn of the lock here before the signal is sent.
+                self.report_lock();
                 let _ = reply.send(self.is_locked());
                 return Some(());
             }
@@ -7557,7 +7607,15 @@ impl wlr::OutputHandler for State {
                     // kept live -- that would lose its saved mode/scale/
                     // transform/position on the next boot.
                     unchanged.push(head_name.to_string());
-                    self.relight_output(&runtime, index, head_name);
+                    if let Some(id) = self.relight_output(&runtime, index, head_name) {
+                        let why = match self.stand_in == Some(id) {
+                            true => OffReason::Disabled,
+                            false => OffReason::Failed,
+                        };
+                        self.output_went_off(id, head_name.to_string(), why);
+                        // Have it tried again.
+                        self.outputs_changed = true;
+                    }
                     continue;
                 }
                 let found = self.output_ids.iter().find(|(_, i)| **i == index);
@@ -16411,6 +16469,70 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// As with a graphics card that is busy with the output that was unplugged.
+    #[test]
+    fn an_output_that_cannot_be_lit_is_tried_again_while_no_other_is_on() {
+        use std::io::Read as _;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        let (mut woken, wake) = std::os::unix::net::UnixStream::pair().expect("a pipe");
+        woken
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a timeout");
+        with_headless_outputs(
+            1,
+            |state| state.config_reload_wake = Some(wake),
+            move |state, runtime| {
+                let (id, index) = state.output_ids.iter().next().expect("one");
+                let (id, name) = (*id, state.outputs[index].name.clone());
+                // A client disables it, which is refused.
+                state.cannot_light_for_test.store(true, Ordering::Relaxed);
+                let output = runtime.output(id).expect("it is there");
+                output.disable().expect("off");
+                state.output_configuration_applied(vec![head(&name, false)]);
+                assert!(state.outputs.is_empty(), "it is off");
+
+                let delay = |state: &State| state.relight.expect("it is tried again").1;
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(1));
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(1), "not at each turn");
+                woken.read_exact(&mut [0]).expect("it wakes the loop");
+                state.should_stop();
+                assert_eq!(delay(state), Duration::from_secs(2));
+                woken.read_exact(&mut [0]).expect("and once more");
+                state.cannot_light_for_test.store(false, Ordering::Relaxed);
+                state.should_stop();
+                assert!(state.output_ids.contains_key(&id), "it is dark for good");
+                assert!(state.relight.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn the_first_load_is_not_started_twice_and_misses_no_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(direct_registry(&dir.path().join("registry.redb")));
+        state.displays_loaded = false;
+        let (loaded_tx, loaded) = crossbeam_channel::unbounded();
+        state.config_reload_tx = Some(loaded_tx);
+        let second = std::time::Duration::from_secs(1);
+        for _ in 0..3 {
+            state.spawn_config_reload();
+        }
+        let first = loaded.recv_timeout(5 * second).expect("the first");
+        assert!(loaded.recv_timeout(second).is_err(), "another worker");
+        state.apply_reloaded_config(first);
+        let again = loaded.recv_timeout(5 * second).expect("what was asked for");
+        state.apply_reloaded_config(again);
+        assert!(loaded.recv_timeout(second).is_err(), "it goes on");
+        state.spawn_config_reload();
+        loaded.recv_timeout(5 * second).expect("as ever");
     }
 
     #[test]
