@@ -9030,6 +9030,13 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+            // Not mapped yet. It gets what it asks for, where it asks for it, and
+            // is placed when it maps, with the size it then has. Without an answer
+            // it would neither have that size nor be told so, and a client that
+            // waits for the answer before it maps waits in vain (xterm: 5 s).
+            if let Some(rt) = self.wayland.runtime() {
+                rt.configure_xwayland_surface(id, geometry);
+            }
         self.set_fullscreen_target(window_id, fullscreen);
     }
 
