@@ -54,6 +54,26 @@ fn wayland_mode_succeeds_once_a_socket_exists() {
     let _ = fs::remove_dir_all(&runtime);
 }
 
+/// The socket of a compositor that crashed is still there when its successor
+/// starts, under this name or another.
+#[test]
+fn wayland_mode_passes_over_a_socket_nobody_serves() {
+    let runtime = tmpdir("wayland-stale");
+    let _stale = UnixListener::bind(runtime.join("wayland-0")).expect("bind socket");
+    fs::File::create(runtime.join("wayland-0.lock")).expect("the lock file left behind");
+    let _live = UnixListener::bind(runtime.join("wayland-1")).expect("bind socket");
+    let lock = fs::File::create(runtime.join("wayland-1.lock")).expect("lock file");
+    lock.lock().expect("what libwayland does");
+    let out = Command::new(wait_script())
+        .arg("wayland")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("ICEDTEA_WAIT_TIMEOUT", "2")
+        .output()
+        .expect("run");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "wayland-1");
+    let _ = fs::remove_dir_all(&runtime);
+}
+
 #[test]
 fn wayland_mode_times_out_with_a_message() {
     let runtime = tmpdir("wayland-none");
