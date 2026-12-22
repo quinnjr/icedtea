@@ -1050,6 +1050,9 @@ pub struct State {
     /// dies unmapped (`forget_toplevel`), so this never outgrows the set of
     /// unmapped toplevels.
     pending_decorations: HashMap<crate::wayland::ToplevelKey, Option<bool>>,
+    /// The toplevels between their initial commit and their mapping: the only
+    /// unmapped ones that may be sent a configure.
+    opening: HashSet<crate::wayland::ToplevelKey>,
     /// Every live wlr-layer-shell surface's model-side bookkeeping, keyed
     /// by the library's own id. Populated at `new_layer_surface`, kept
     /// current on every `layer_surface_commit`, and removed only at
@@ -1654,6 +1657,7 @@ impl State {
             icon_wake_source: None,
             next_title_generation: 0,
             pending_decorations: HashMap::new(),
+            opening: HashSet::new(),
             layers: HashMap::new(),
             layer_focus: None,
             next_layer_sequence: 0,
@@ -6554,6 +6558,77 @@ impl State {
         self.emit_pending();
     }
 
+    /// The decoration preference of a toplevel that is not mapped: parked if
+    /// it never was, its window's if it was.
+    fn opening_decorations(&self, key: crate::wayland::ToplevelKey) -> Option<bool> {
+        match self.wayland.window_for(key) {
+            Some(id) => self.window_manager.get(id)?.client_decorations_requested,
+            None => self.pending_decorations.get(&key).copied().flatten(),
+        }
+    }
+
+    /// Stage the size and state `toplevel` will have once `mapped` has run, so
+    /// that the client's very first buffer is already the right one instead of
+    /// being resized a frame later. That is what it asked for if it was never
+    /// mapped, and its window's if it was.
+    ///
+    /// The size is that of the content, not of the frame.
+    fn stage_opening(&self, toplevel: &wlr::Toplevel<'_>) {
+        let Some(runtime) = self.wayland.runtime() else {
+            return;
+        };
+        let key = crate::wayland::ToplevelKey::new(toplevel.id());
+        let window = self
+            .wayland
+            .window_for(key)
+            .and_then(|id| self.window_manager.get(id));
+        let (frame, maximized, fullscreen) = match window {
+            Some(w) => (w.geometry, w.maximized, w.fullscreen),
+            None => {
+                let output = self
+                    .output_for_pointer()
+                    .and_then(|idx| self.outputs.get(&idx));
+                let requested = toplevel.requested();
+                let placeholder = icedtea_contract::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: PLACEHOLDER_SIZE.0,
+                    height: PLACEHOLDER_SIZE.1,
+                };
+                let frame = match output {
+                    Some(output) if requested.fullscreen => output.geometry,
+                    Some(output) if requested.maximized => {
+                        layout::maximized_geometry(output.usable, self.config.appearance.snap_gap)
+                    }
+                    _ => placeholder,
+                };
+                // Without an output `mapped` grants neither.
+                let granted = output.is_some();
+                (
+                    frame,
+                    granted && requested.maximized,
+                    granted && requested.fullscreen,
+                )
+            }
+        };
+        let app_id = toplevel.app_id().unwrap_or_default();
+        let ssd = crate::decoration::has_ssd(&app_id, self.opening_decorations(key), fullscreen);
+        let content = crate::decoration::content_rect(frame, ssd);
+        let id = toplevel.id();
+        runtime.set_toplevel_size(id, content.width, content.height);
+        runtime.set_toplevel_maximized(id, maximized);
+        runtime.set_toplevel_fullscreen(id, fullscreen);
+    }
+
+    /// [`Self::stage_opening`] again, for a client that changes its mind
+    /// before it maps. Not before its initial commit, when wlroots aborts on a
+    /// configure and `initial_commit` is still to come.
+    fn restage_opening(&self, key: crate::wayland::ToplevelKey, toplevel: &wlr::Toplevel<'_>) {
+        if self.opening.contains(&key) {
+            self.stage_opening(toplevel);
+        }
+    }
+
     /// A client destroyed its toplevel.
     ///
     /// Named `forget_toplevel` rather than `toplevel_destroyed` (task 8):
@@ -6570,6 +6645,7 @@ impl State {
         // mapping still had a decoration preference parked for it, and
         // nothing else would ever come to collect it.
         self.pending_decorations.remove(&toplevel);
+        self.opening.remove(&toplevel);
         let Some(id) = self.wayland.window_for(toplevel) else {
             return;
         };
@@ -7834,18 +7910,8 @@ impl wlr::ToplevelHandler for State {
     }
 
     fn initial_commit(&mut self, toplevel: &wlr::Toplevel<'_>) {
-        // xdg-shell requires a configure here. Staging the model's
-        // placeholder size means the client's very first buffer is already
-        // the right size, rather than being resized one frame later --
-        // except the size the client must be told is the *content* size,
-        // not the model's frame size: `mapped`/`new_toplevel` hasn't run
-        // yet, so there is no model window and no `client_decorations_requested`
-        // to read, but a window's default SSD-or-not answer only depends on
-        // `app_id` (`decoration::has_ssd`'s `requested: None` case), which
-        // `Toplevel::app_id` already has at this point. Skipping
-        // `content_rect` here would configure a default (SSD) window's
-        // client one `TITLE_BAR_HEIGHT` too tall -- the exact one-frame-late
-        // resize this comment already claims not to have.
+        // xdg-shell requires a configure here; `stage_opening` has what is in
+        // it.
         let key = crate::wayland::ToplevelKey::new(toplevel.id());
         let app_id = toplevel.app_id().unwrap_or_default();
         // Review finding L1: this is also the first -- and only -- moment
@@ -7858,7 +7924,7 @@ impl wlr::ToplevelHandler for State {
         // an earlier `set_decoration_mode` is staged rather than sent, and
         // staging is last-write-wins, so this overwrites the provisional
         // answer instead of adding a second configure after it.
-        let requested = self.pending_decorations.get(&key).copied().flatten();
+        let requested = self.opening_decorations(key);
         let ssd = crate::decoration::has_ssd(&app_id, requested, false);
         self.wayland.set_decoration_mode(
             key,
@@ -7868,22 +7934,14 @@ impl wlr::ToplevelHandler for State {
                 wlr::DecorationMode::ClientSide
             },
         );
-        let Some(runtime) = self.wayland.runtime() else {
-            return;
-        };
-        let placeholder = icedtea_contract::Rectangle {
-            x: 0,
-            y: 0,
-            width: PLACEHOLDER_SIZE.0,
-            height: PLACEHOLDER_SIZE.1,
-        };
-        let content = crate::decoration::content_rect(placeholder, ssd);
-        runtime.set_toplevel_size(toplevel.id(), content.width, content.height);
+        self.opening.insert(key);
+        self.stage_opening(toplevel);
     }
 
     fn mapped(&mut self, toplevel: &wlr::Toplevel<'_>) {
         let id = toplevel.id();
         let key = crate::wayland::ToplevelKey::new(id);
+        self.opening.remove(&key);
         if let Some(window_id) = self.wayland.window_for(key) {
             // Remapped after an unmap: the model row survived, so this is a
             // visibility change rather than a new window. Task 14: the
@@ -7901,6 +7959,17 @@ impl wlr::ToplevelHandler for State {
         let pid = toplevel.pid().unwrap_or(0);
         tracing::info!(?id, %app_id, %title, pid, "toplevel mapped");
         self.new_toplevel(key, &app_id, &title, pid);
+        // What the client asked for before there was a window to do it to.
+        // First of all, while the window's size is still the one it was
+        // placed with: that is the one it goes back to. And maximized before
+        // fullscreen, which goes back to that in turn.
+        let requested = toplevel.requested();
+        if requested.maximized {
+            self.reconcile_maximized(key, true);
+        }
+        if requested.fullscreen {
+            self.reconcile_fullscreen(key, true);
+        }
     }
 
     fn unmapped(&mut self, id: wlr::ToplevelId) {
@@ -7974,6 +8043,7 @@ impl wlr::ToplevelHandler for State {
             // request gets a configure" contract is honored either way.
             // Nothing to do here.
         }
+        self.restage_opening(key, toplevel);
     }
 
     fn request_fullscreen(&mut self, toplevel: &wlr::Toplevel<'_>, fullscreen: bool) {
@@ -7982,6 +8052,7 @@ impl wlr::ToplevelHandler for State {
             // Same contract as `request_maximize` above: dispatch already
             // answers with a bare configure when the model didn't change.
         }
+        self.restage_opening(key, toplevel);
     }
 
     /// Re-review: gated on the lock, like `request_activate` and the F1

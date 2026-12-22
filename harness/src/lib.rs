@@ -1338,6 +1338,12 @@ struct ClientState {
     /// by *client*, not by per-object entered state. `None` for every other
     /// [`TestClient`], which never creates this object at all.
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    /// The size of every toplevel configure.
+    sizes: Vec<(i32, i32)>,
+    /// What to ask for before the initial commit, and between the first
+    /// configure and mapping: see [`TestClient::map_toplevel_asking`].
+    asks: Vec<Ask>,
+    second_thoughts: Vec<Ask>,
     /// How many `zwp_text_input_v3.enter` events this client has received.
     text_input_enters: u32,
     /// How many `zwp_text_input_v3.leave` events this client has received.
@@ -1708,6 +1714,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
                     .iter()
                     .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
+                state.sizes.push((width, height));
             }
             xdg_toplevel::Event::Close => state.closed = true,
             _ => {}
@@ -2777,6 +2784,24 @@ impl PopupHandles {
     }
 }
 
+/// A state a client asks its toplevel to be given, or to be relieved of.
+#[derive(Debug, Clone, Copy)]
+pub enum Ask {
+    Maximize(bool),
+    Fullscreen(bool),
+}
+
+impl Ask {
+    fn send(self, toplevel: &xdg_toplevel::XdgToplevel) {
+        match self {
+            Ask::Maximize(true) => toplevel.set_maximized(),
+            Ask::Maximize(false) => toplevel.unset_maximized(),
+            Ask::Fullscreen(true) => toplevel.set_fullscreen(None),
+            Ask::Fullscreen(false) => toplevel.unset_fullscreen(),
+        }
+    }
+}
+
 /// A real wayland client with exactly one mapped xdg toplevel.
 pub struct TestClient {
     // Field order is drop order: the wayland objects go before the queue and
@@ -2916,6 +2941,9 @@ fn map_empty_toplevel(
         // leaves the decision entirely to the compositor.
         manager.get_toplevel_decoration(&toplevel, qh, ())
     });
+    for &ask in &state.asks {
+        ask.send(&toplevel);
+    }
     // The initial-commit handshake: an empty commit, then wait for the
     // compositor's first configure (acked inside the `Dispatch` impl).
     surface.commit();
@@ -2937,6 +2965,14 @@ fn map_empty_toplevel(
             timeout()
         );
         queue.roundtrip(state).expect("configure roundtrip");
+    }
+    for ask in std::mem::take(&mut state.second_thoughts) {
+        let before = state.configures;
+        ask.send(&toplevel);
+        while state.configures == before {
+            assert!(Instant::now() < deadline, "no answer to {ask:?}");
+            queue.roundtrip(state).expect("ask roundtrip");
+        }
     }
 
     (surface, xdg_surface, toplevel, decoration)
@@ -3346,6 +3382,22 @@ impl TestClient {
         })
     }
 
+    /// As [`TestClient::map_toplevel`], but the client sends `asks` before its
+    /// initial commit, as one that starts maximized does, and `second_thoughts`
+    /// once it is configured, each answered before the next and all of them
+    /// before it maps.
+    pub fn map_toplevel_asking(
+        socket: &str,
+        app_id: &str,
+        asks: &[Ask],
+        second_thoughts: &[Ask],
+    ) -> TestClient {
+        Self::map_with(socket, app_id, app_id, false, |state, _| {
+            state.asks = asks.to_vec();
+            state.second_thoughts = second_thoughts.to_vec();
+        })
+    }
+
     fn map(socket: &str, app_id: &str, title: &str, decorated: bool) -> TestClient {
         Self::map_with(socket, app_id, title, decorated, |_, _| {})
     }
@@ -3440,6 +3492,11 @@ impl TestClient {
     /// Most recent `xdg_toplevel.configure` size.
     pub fn last_configure(&self) -> Option<(i32, i32)> {
         self.state.configured
+    }
+
+    /// The size of every `xdg_toplevel.configure` so far, in order.
+    pub fn sizes(&self) -> &[(i32, i32)] {
+        &self.state.sizes
     }
 
     /// The size of the buffer actually attached at map time -- the
@@ -3556,6 +3613,20 @@ impl TestClient {
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         self.conn.flush().expect("flush");
+    }
+
+    /// Map again after [`TestClient::unmap`], with the same buffer: the
+    /// initial commit, its configure, and the buffer.
+    pub fn remap(&mut self) {
+        let before = self.state.configures;
+        self.surface.commit();
+        assert!(
+            self.wait_until(|c| c.state.configures > before),
+            "no configure to map again with"
+        );
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).expect("remap");
     }
 
     /// Destroy the toplevel cleanly, in the order xdg-shell requires

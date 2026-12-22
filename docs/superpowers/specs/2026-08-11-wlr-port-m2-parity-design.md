@@ -116,6 +116,11 @@ waiting), and drive interactive move/resize through the existing
 Protocol tests: a client requesting maximize observes the maximized
 configure; move/resize alter model geometry.
 
+A client may ask before it maps, when there is no window yet: the configures it
+gets until then already have the size and state it asked for last, and the
+window takes them when it is registered, maximized before fullscreen. It goes
+back to the size and place it would have opened with.
+
 ### Slice 4 — SSD proper decorations (`wlr` 0.20.8: xdg-decoration)
 
 `wlr` addition: `zxdg_decoration_manager_v1` negotiation surfaced as
