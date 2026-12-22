@@ -38,7 +38,7 @@ use rustix::process::{
 
 use crate::keeper::{Bell, Keeper, Next};
 use crate::logind::{InhibitMode, Logind, LogindEvents, PowerKeyInhibitor, SleepInhibitor};
-use crate::notice::{Notice, Tell, Trouble};
+use crate::notice::{Locks, Notice, Tell, Trouble};
 use crate::policy::{self, Decision, LockReason};
 use crate::service::{SharedLogind, SharedWm};
 use crate::wm_client::{LockScreen, LockState, WmClient};
@@ -423,8 +423,8 @@ impl LockFlow {
     /// As [`Self::set_policy`], for one of which some settings may be damaged.
     pub fn follow(&self, policy: Policy) {
         let Policy { power, damaged } = policy;
-        let trouble = if power.locker_command.is_none() {
-            power.lock_idle_timeout_ms.map(|_| Trouble::NoLocker)
+        let trouble = if power.locker_command.is_none() && power.lock_idle_timeout_ms.is_some() {
+            Some(Trouble::NoLocker)
         } else if damaged.contains(&LOCKER_COMMAND) {
             Some(Trouble::LockerRemembered)
         } else {
@@ -441,25 +441,40 @@ impl LockFlow {
     }
 
     fn replace_policy(&self, policy: Result<Power, Trouble>, trouble: Option<Trouble>) {
+        let locks = policy.as_ref().ok().map(Locks::of);
         let mut now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        *now = policy;
-        match trouble {
-            Some(trouble) => {
-                self.notice.begin(trouble, false);
-            }
-            None => self.notice.end(Trouble::is_with_policy),
-        }
+        let before = std::mem::replace(&mut *now, policy);
+        let has_same_locker = is_same_locker(&before, &now);
+        self.notice.follow(locks, trouble, |trouble| match trouble {
+            // It was another locker that did not lock.
+            Trouble::NotLocking | Trouble::SleptUnlocked => !has_same_locker,
+            _ => false,
+        });
     }
 
     /// Tell the user if there is nothing to lock with: once, or each time that they ask.
-    pub fn cannot_lock(&self, was_asked: bool) {
+    /// Returns whether that is final. If not, there is a locker by now, or it is not
+    /// known, and what is to be locked has to be asked for again.
+    pub fn cannot_lock(&self, was_asked: bool) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        let why = match &*policy {
-            Ok(policy) if policy.locker_command.is_some() => return,
-            Ok(_) => Trouble::NoLocker,
-            Err(why) => *why,
+        let (why, is_final) = match &*policy {
+            Ok(policy) if policy.locker_command.is_some() => return false,
+            Ok(_) => (Trouble::NoLocker, true),
+            Err(why) => (*why, false),
         };
         self.notice.begin(why, was_asked);
+        is_final
+    }
+
+    /// The locker of `tried` does not lock. Returns whether the user was told, which they
+    /// are not if there is another by now that was not tried yet.
+    fn does_not_lock(&self, tried: Power) -> bool {
+        let now = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let is_told = is_same_locker(&Ok(tried), &now);
+        if is_told {
+            self.notice.begin(Trouble::NotLocking, true);
+        }
+        is_told
     }
 
     /// Whether another program has the name that locks are asked for by. Returns whether
@@ -616,17 +631,14 @@ impl LockFlow {
         // the worker owns and releases both the guard and the claim.
         let sleep = {
             let mut state = self.state();
-            let sleep = state.sleep.take();
-            if sleep.is_some() {
-                state.presleep_in_flight = true;
-            }
-            sleep
+            state.presleep_in_flight = true;
+            state.sleep.take()
         };
         if sleep.is_none() {
+            // It is locked in time or after the resume, or else the user is told.
             tracing::error!(
                 "suspend announced with no sleep delay inhibitor; the lock-before-sleep hold cannot be honored"
             );
-            return;
         }
         let logind = Arc::clone(&self.logind);
         let wm = Arc::clone(&self.wm);
@@ -663,6 +675,7 @@ impl LockFlow {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .presleep_in_flight = false;
+            self.bell.lock_requested(None, false);
         }
     }
 
@@ -674,18 +687,22 @@ impl LockFlow {
     ///
     /// One that is not known yet may be read in time.
     fn should_request_lock(&self, reason: LockReason) -> bool {
-        let Some(policy) = self.policy() else {
-            return true;
-        };
-        let has_locker = policy.locker_command.is_some();
-        match policy::decide(reason, false, has_locker, policy.lock_before_sleep) {
-            Decision::SpawnLocker => true,
-            Decision::NoOp(why) => {
-                tracing::warn!(reason = ?reason, why, "not locking");
-                if !has_locker && (policy.lock_before_sleep || reason == LockReason::Idle) {
-                    self.cannot_lock(false);
+        loop {
+            let Some(policy) = self.policy() else {
+                return true;
+            };
+            let has_locker = policy.locker_command.is_some();
+            match policy::decide(reason, false, has_locker, policy.lock_before_sleep) {
+                Decision::SpawnLocker => return true,
+                Decision::NoOp(why) => {
+                    tracing::warn!(reason = ?reason, why, "not locking");
+                    let is_wanted = policy.lock_before_sleep || reason == LockReason::Idle;
+                    if !has_locker && is_wanted && !self.cannot_lock(false) {
+                        // There is another policy by now.
+                        continue;
+                    }
+                    return false;
                 }
-                false
             }
         }
     }
@@ -755,19 +772,12 @@ impl LockFlow {
                 tracing::debug!("lock funnel found the session already locked");
                 self.bell.retry_now();
             }
-            LockAttempt::Unknown => {
-                tracing::error!("the session is locked once the settings could be read");
-                self.bell.lock_requested(None, is_idle);
-                self.cannot_lock(true);
-            }
-            LockAttempt::Refused => {
-                tracing::error!(
-                    "lock request refused: no locker was spawned, the session is not locked"
-                );
-                match self.policy().is_some_and(|p| p.locker_command.is_none()) {
-                    true => self.cannot_lock(true),
-                    // It could not be started, and perhaps can be in a moment.
-                    false => self.bell.lock_requested(None, is_idle),
+            LockAttempt::Unknown | LockAttempt::Refused => {
+                tracing::error!("no locker was started, the session is not locked");
+                // It is tried again if there is a locker that could not be started, and
+                // perhaps can be in a moment, or once it is known whether there is one.
+                if !self.cannot_lock(true) {
+                    self.bell.lock_requested(None, is_idle);
                 }
             }
         }
@@ -954,6 +964,9 @@ impl LockFlow {
             return None;
         }
         let screen = self.wm.lock_screen();
+        if matches!(screen, LockScreen::Locked(_)) {
+            self.notice.end(|trouble| trouble == Trouble::NotLocking);
+        }
         let in_background = !running && left_early && is_any_left && screen == LockScreen::Unlocked;
         match keeper.next(screen, running || in_background, Instant::now()) {
             // Nobody tells when that ends.
@@ -965,14 +978,18 @@ impl LockFlow {
                 Some(Duration::ZERO)
             }
             Next::GiveUp => {
-                self.notice.begin(Trouble::NotLocking, true);
+                if !self.does_not_lock(policy) {
+                    self.bell.lock_requested(None, keeper.is_idle());
+                }
                 None
             }
             Next::Spawn if policy.locker_command.is_none() => {
                 keeper.cannot_lock();
                 if screen == LockScreen::Unlocked {
                     tracing::error!("there is no locker_command to lock the session with");
-                    self.cannot_lock(false);
+                    if !self.cannot_lock(false) {
+                        self.bell.lock_requested(None, keeper.is_idle());
+                    }
                 } else {
                     tracing::error!(
                         "the session is locked, and there is no locker_command to unlock it with"
@@ -1320,6 +1337,16 @@ impl LogindEvents for LockFlow {
     fn unlock(&self) {
         self.on_unlock();
     }
+}
+
+/// Whether the policy names the same locker as `before`. One that was not read yet did
+/// not name another.
+fn is_same_locker(before: &Result<Power, Trouble>, now: &Result<Power, Trouble>) -> bool {
+    let locker = |policy: &Result<Power, Trouble>| {
+        let power = policy.as_ref().ok();
+        power.map(|power| power.locker_command.clone())
+    };
+    matches!(before, Err(Trouble::NoPolicy)) || locker(before) == locker(now)
 }
 
 /// Owns the sleep delay inhibitor *and* the `presleep_in_flight` claim while a
@@ -2547,7 +2574,9 @@ mod tests {
         let flow = LockFlow::without_policy(logind, Arc::new(RecordingWm::new(true)));
         let told = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&told);
-        flow.tell_user_with(Box::new(move |trouble| *sink.lock().unwrap() = trouble));
+        flow.tell_user_with(Box::new(move |told| {
+            *sink.lock().unwrap() = told.map(|told| told.trouble);
+        }));
         let policy = |locker: Option<&str>, idle| Power {
             locker_command: locker.map(str::to_string),
             lock_idle_timeout_ms: idle,
@@ -2597,6 +2626,551 @@ mod tests {
         }
     }
 
+    /// What becomes of a lock that is wanted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Comes {
+        /// The locker is started.
+        Lock,
+        /// That is tried once the policy is known.
+        Later,
+        Nothing,
+    }
+
+    /// How a setting is stored.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stored {
+        Set,
+        /// Without a lock.
+        Off,
+        Damaged,
+    }
+
+    /// A flow that goes by these settings as they are in a registry, the locker, the
+    /// idle timeout and the lock before sleep, and what the user is told of it since.
+    struct Case {
+        flow: LockFlow,
+        logind: Arc<RecordingLogind>,
+        wm: Arc<LockableWm>,
+        told: Arc<Mutex<Vec<crate::notice::Warning>>>,
+        idle_timeout: Option<u64>,
+    }
+
+    impl Case {
+        /// `None` is a registry that cannot be read. If `was_known`, the settings were
+        /// set before they were damaged.
+        fn new(settings: Option<[Stored; 3]>, was_known: bool) -> Self {
+            use icedtea_registry::{Registry, Value, store::Store};
+            use icedtea_registry_schema::power::{LOCK_BEFORE_SLEEP, LOCK_IDLE_TIMEOUT_MS};
+            let logind = Arc::new(RecordingLogind::new("/session"));
+            let wm = Arc::new(LockableWm::default());
+            let mut flow = LockFlow::without_policy(logind.clone(), wm.clone());
+            flow.poll_interval = Duration::from_millis(5);
+            flow.arm();
+            let told = Arc::<Mutex<Vec<crate::notice::Warning>>>::default();
+            let sink = Arc::clone(&told);
+            flow.tell_user_with(Box::new(move |told| sink.lock().unwrap().extend(told)));
+            let mut idle_timeout = None;
+            if let Some(settings) = settings {
+                let set = [
+                    (
+                        LOCKER_COMMAND,
+                        Value::Str("sleep 30".to_string()),
+                        Value::Null,
+                    ),
+                    (LOCK_IDLE_TIMEOUT_MS, Value::Uint(7), Value::Null),
+                    (LOCK_BEFORE_SLEEP, Value::Bool(true), Value::Bool(false)),
+                ];
+                let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+                for ((path, on, off), stored) in set.into_iter().zip(settings) {
+                    match stored {
+                        Stored::Set => drop(store.set(path, &on).unwrap()),
+                        Stored::Off => drop(store.set(path, &off).unwrap()),
+                        Stored::Damaged => store.set_raw(path, &[250, 1]).unwrap(),
+                    }
+                }
+                let known = was_known.then(|| Power {
+                    locker_command: Some("sleep 30".to_string()),
+                    ..Power::default()
+                });
+                let registry = Registry::direct(Arc::new(Mutex::new(store)));
+                // As `go_by` in `main` does.
+                match Policy::load(&registry, known.as_ref()) {
+                    Ok(policy) => {
+                        idle_timeout = policy.power.lock_idle_timeout_ms;
+                        flow.follow(policy);
+                    }
+                    Err(err) => {
+                        assert!(icedtea_registry_schema::power::is_damage(&err), "{err}");
+                        flow.forget_policy(Trouble::LockerDamaged);
+                    }
+                }
+            }
+            flow.bell.take_request();
+            Self {
+                flow,
+                logind,
+                wm,
+                told,
+                idle_timeout,
+            }
+        }
+
+        /// What came of the lock that logind was or was not asked for.
+        fn outcome(&self, is_asked: bool) -> Comes {
+            if is_asked {
+                self.flow.on_lock();
+            }
+            let has_request = self.flow.bell.take_request();
+            let is_running = self.flow.locker_running();
+            self.flow
+                .end_locker(self.flow.running(), "the test is over");
+            match (is_running, has_request) {
+                (true, _) => Comes::Lock,
+                (false, true) => Comes::Later,
+                (false, false) => Comes::Nothing,
+            }
+        }
+
+        fn is_asked(&self) -> bool {
+            self.logind.calls().contains(&LogindCall::Lock)
+        }
+
+        fn when_idle(&self) -> Comes {
+            if self.idle_timeout.is_none() {
+                return Comes::Nothing;
+            }
+            self.flow.on_idle();
+            self.outcome(self.is_asked())
+        }
+
+        fn before_sleep(&self) -> Comes {
+            self.flow.on_prepare_for_sleep(true);
+            let is_wanted = self.flow.state().presleep_in_flight;
+            assert!(!is_wanted || wait_until(|| self.is_asked(), Duration::from_secs(5)));
+            let outcome = self.outcome(is_wanted);
+            // As whoever locks now does.
+            self.wm.0.store(true, Ordering::SeqCst);
+            let is_over = || !self.flow.state().presleep_in_flight;
+            assert!(wait_until(is_over, Duration::from_secs(5)));
+            outcome
+        }
+
+        fn news(&self) -> Vec<Trouble> {
+            let mut told = self.told.lock().unwrap();
+            told.drain(..).map(|warning| warning.trouble).collect()
+        }
+    }
+
+    /// The table of the settings in
+    /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`, each row of it.
+    // Mutation check: change any of what `Policy::load`, `LockFlow::follow` and
+    // `LockFlow::cannot_lock` decide, or any text about when it locks.
+    #[test]
+    fn each_state_of_the_settings_does_what_the_user_is_told() {
+        use Comes::{Later, Lock, Nothing};
+        use Stored::{Damaged, Off, Set};
+        use Trouble::{LockerDamaged, LockerRemembered, NoLocker, NoPolicy, PolicyDamaged};
+        const ANY: &[Stored] = &[Set, Off, Damaged];
+        let both = "Until then it locks when idle and before sleep.";
+        struct Row {
+            /// Of the locker, the idle timeout and the lock before sleep; `None` is all
+            /// of them unread.
+            settings: Option<[&'static [Stored]; 3]>,
+            was_known: bool,
+            /// When idle, before sleep and when asked for.
+            comes: [Comes; 3],
+            /// At once, with the end of the text, then when idle, before sleep and when
+            /// asked for.
+            told: Option<(Trouble, &'static str)>,
+            later: [&'static [Trouble]; 3],
+        }
+        let row = |settings, comes, told| Row {
+            settings: Some(settings),
+            was_known: false,
+            comes,
+            told,
+            later: [&[]; 3],
+        };
+        let remembered = |settings, comes| Row {
+            was_known: true,
+            ..row(
+                settings,
+                comes,
+                Some((LockerRemembered, "until you log out.")),
+            )
+        };
+        let unknown = |settings, told| Row {
+            settings,
+            was_known: false,
+            comes: [Nothing, Later, Later],
+            told,
+            later: [&[]; 3],
+        };
+        let policy = |text| Some((PolicyDamaged, text));
+        let locker = Some((NoLocker, "There is none."));
+        let rows = [
+            row([&[Set], &[Set], &[Set]], [Lock, Lock, Lock], None),
+            row([&[Set], &[Set], &[Off]], [Lock, Nothing, Lock], None),
+            row([&[Set], &[Off], &[Set]], [Nothing, Lock, Lock], None),
+            row([&[Set], &[Off], &[Off]], [Nothing, Nothing, Lock], None),
+            row(
+                [&[Set], &[Damaged], &[Set, Damaged]],
+                [Lock, Lock, Lock],
+                policy(both),
+            ),
+            row(
+                [&[Set], &[Damaged], &[Off]],
+                [Lock, Nothing, Lock],
+                policy("Until then it locks when idle."),
+            ),
+            row(
+                [&[Set], &[Set], &[Damaged]],
+                [Lock, Lock, Lock],
+                policy(both),
+            ),
+            row(
+                [&[Set], &[Off], &[Damaged]],
+                [Nothing, Lock, Lock],
+                policy("Until then it locks before sleep."),
+            ),
+            remembered(
+                [&[Damaged], &[Set, Damaged], &[Set, Damaged]],
+                [Lock, Lock, Lock],
+            ),
+            remembered([&[Damaged], &[Set, Damaged], &[Off]], [Lock, Nothing, Lock]),
+            remembered([&[Damaged], &[Off], &[Set, Damaged]], [Nothing, Lock, Lock]),
+            remembered([&[Damaged], &[Off], &[Off]], [Nothing, Nothing, Lock]),
+            Row {
+                later: [&[], &[], &[NoLocker]],
+                ..row([&[Off], &[Set, Damaged], ANY], [Nothing; 3], locker)
+            },
+            Row {
+                later: [&[], &[NoLocker], &[NoLocker]],
+                ..row([&[Off], &[Off], &[Set]], [Nothing; 3], None)
+            },
+            Row {
+                later: [&[], &[], &[NoLocker]],
+                ..row([&[Off], &[Off], &[Off]], [Nothing; 3], None)
+            },
+            Row {
+                later: [&[], &[NoLocker], &[NoLocker]],
+                ..row(
+                    [&[Off], &[Off], &[Damaged]],
+                    [Nothing; 3],
+                    policy("Until then it does not lock by itself."),
+                )
+            },
+            Row {
+                later: [&[], &[LockerDamaged], &[LockerDamaged]],
+                ..unknown(
+                    Some([&[Damaged], ANY, ANY]),
+                    Some((LockerDamaged, "It is damaged.")),
+                )
+            },
+            Row {
+                later: [&[], &[NoPolicy], &[NoPolicy]],
+                ..unknown(None, None)
+            },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let mut all = Vec::new();
+            for &locker in row.settings.map_or(&[Set][..], |settings| settings[0]) {
+                for &idle in row.settings.map_or(&[Set][..], |settings| settings[1]) {
+                    for &sleep in row.settings.map_or(&[Set][..], |settings| settings[2]) {
+                        all.push(row.settings.map(|_| [locker, idle, sleep]));
+                    }
+                }
+            }
+            for settings in all {
+                let what = format!("{settings:?}, known before: {}", row.was_known);
+                assert!(seen.insert(what.clone()), "{what}: two rows");
+                let events = [Case::when_idle, Case::before_sleep, |case: &Case| {
+                    case.outcome(true)
+                }];
+                for (i, event) in events.into_iter().enumerate() {
+                    let case = Case::new(settings, row.was_known);
+                    let first = case.told.lock().unwrap().clone();
+                    let ends = |text: &str| row.told.is_some_and(|(_, end)| text.ends_with(end));
+                    assert!(
+                        first.iter().all(|told| ends(&told.text)),
+                        "{what}: {first:?}"
+                    );
+                    let told = row.told.map(|(trouble, _)| trouble);
+                    assert_eq!(case.news(), Vec::from_iter(told), "{what}");
+                    assert_eq!(event(&case), row.comes[i], "{what}, {i}");
+                    assert_eq!(case.news(), row.later[i], "{what}, {i}");
+                }
+            }
+        }
+        // 3 to the 3rd, those with a damaged locker once more, and the one unread.
+        assert_eq!(seen.len(), 27 + 9 + 1);
+    }
+
+    /// The locker comes, goes or is not known any more at the very moment that a lock is
+    /// asked for. It is tried again, or the user is told that there is none.
+    // Mutation check: go on without a request after `cannot_lock` said that it is not final.
+    #[test]
+    fn no_lock_is_lost_to_a_change_of_the_policy() {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let mut flow = LockFlow::without_policy(logind, Arc::new(RecordingWm::new(false)));
+        // One that never starts, so that each attempt is refused.
+        flow.locker_shell = Some("/nonexistent/sh");
+        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |told| {
+            sink.lock().unwrap().extend(told.map(|told| told.trouble));
+        }));
+        let is_over = AtomicBool::new(false);
+        let policy = |locker: Option<&str>| Power {
+            locker_command: locker.map(str::to_string),
+            ..Power::default()
+        };
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Ordering::SeqCst) {
+                    flow.set_policy(policy(None));
+                    flow.set_policy(policy(Some("mine")));
+                    flow.set_policy(policy(None));
+                    flow.forget_policy(Trouble::LockerDamaged);
+                }
+            });
+            let mut lost = 0;
+            for _ in 0..20_000 {
+                told.lock().unwrap().clear();
+                flow.on_lock();
+                let is_told = told.lock().unwrap().contains(&Trouble::NoLocker);
+                lost += usize::from(!flow.bell.take_request() && !is_told);
+            }
+            is_over.store(true, Ordering::SeqCst);
+            lost
+        });
+        assert_eq!(lost, 0);
+    }
+
+    /// As above, for the idle timeout.
+    // Mutation check: do not look at the policy again.
+    #[test]
+    fn no_idle_lock_is_lost_to_a_new_locker() {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let flow = LockFlow::without_policy(logind.clone(), Arc::new(RecordingWm::new(false)));
+        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |told| {
+            sink.lock().unwrap().extend(told.map(|told| told.trouble));
+        }));
+        let is_over = AtomicBool::new(false);
+        let policy = |locker: Option<&str>| Power {
+            locker_command: locker.map(str::to_string),
+            ..Power::default()
+        };
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Ordering::SeqCst) {
+                    flow.set_policy(policy(Some("mine")));
+                    std::thread::yield_now();
+                }
+            });
+            let mut lost = 0;
+            let mut asked = 0;
+            for _ in 0..5_000 {
+                flow.set_policy(policy(Some("mine")));
+                told.lock().unwrap().clear();
+                flow.set_policy(policy(None));
+                let is_requested = flow.should_request_lock(LockReason::Idle);
+                asked += usize::from(is_requested);
+                lost += usize::from(!is_requested && told.lock().unwrap().is_empty());
+            }
+            is_over.store(true, Ordering::SeqCst);
+            (lost, asked)
+        });
+        assert_eq!(lost.0, 0, "{lost:?}");
+    }
+
+    /// Does this when it is asked for the lock screen, which the keeper does after it has
+    /// read the policy.
+    struct OnLook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl WmClient for OnLook {
+        fn is_locked(&self) -> bool {
+            let then = self.0.lock().unwrap().take();
+            if let Some(then) = then {
+                then();
+            }
+            false
+        }
+
+        fn quit(&self) -> bool {
+            false
+        }
+    }
+
+    /// The keeper is about to give up on the lock, as there is no locker or it does not
+    /// lock, when the policy changes.
+    // Mutation check: give up on it all the same, or never.
+    #[test]
+    fn the_keeper_tries_a_locker_that_is_new() {
+        use Trouble::{NoLocker, NotLocking};
+        type To = Option<Option<&'static str>>;
+        let (other, none, unknown) = (Some(Some("other")), Some(None), None);
+        let cases: [(Option<&str>, To, bool, Option<Trouble>); 7] = [
+            (Some("mine"), Some(Some("mine")), false, Some(NotLocking)),
+            (Some("mine"), other, true, None),
+            // What is wrong is found by the next look.
+            (Some("mine"), none, true, None),
+            (Some("mine"), unknown, true, None),
+            (None, none, false, Some(NoLocker)),
+            (None, other, true, None),
+            (None, unknown, true, None),
+        ];
+        for (before, after, is_asked_again, trouble) in cases {
+            let what = format!("{before:?} to {after:?}");
+            let policy = |locker: Option<&str>| Power {
+                locker_command: locker.map(str::to_string),
+                ..Power::default()
+            };
+            let wm = Arc::new(OnLook(Mutex::new(None)));
+            let logind = Arc::new(RecordingLogind::new("/session"));
+            let flow = Arc::new(LockFlow::without_policy(logind, wm.clone()));
+            let told = Arc::<Mutex<Vec<Trouble>>>::default();
+            let sink = Arc::clone(&told);
+            flow.tell_user_with(Box::new(move |told| {
+                let trouble = told.map(|told| told.trouble);
+                sink.lock()
+                    .unwrap()
+                    .extend(trouble.filter(|trouble| *trouble != Trouble::LockerDamaged));
+            }));
+            flow.set_policy(policy(before));
+            flow.bell.take_request();
+            let changed = Arc::clone(&flow);
+            *wm.0.lock().unwrap() = Some(Box::new(move || match after {
+                Some(locker) => changed.set_policy(policy(locker)),
+                None => changed.forget_policy(Trouble::LockerDamaged),
+            }));
+            let mut keeper = match before {
+                Some(_) => Keeper::at_the_last_attempt(),
+                None => Keeper::asked(),
+            };
+            assert_eq!(flow.keep(&mut keeper), None, "{what}");
+            assert_eq!(flow.bell.take_request(), is_asked_again, "{what}");
+            assert_eq!(*told.lock().unwrap(), Vec::from_iter(trouble), "{what}");
+        }
+    }
+
+    /// Without an inhibitor nothing holds sleep, but the lock is asked for all the same,
+    /// and the user hears of it if none came.
+    // Mutation check: return for want of the inhibitor.
+    #[test]
+    fn a_sleep_that_nothing_holds_is_locked_too() {
+        let logind = Arc::new(FaultyLogind::new(RecordingLogind::new("/session")));
+        logind.fail_delay_inhibits(usize::MAX);
+        let flow = LockFlow::with_timing(
+            logind.clone(),
+            Arc::new(RecordingWm::new(false)),
+            Some("sleep 30".to_string()),
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        );
+        let (told, trouble) = std::sync::mpsc::channel();
+        flow.tell_user_with(Box::new(move |told_of| {
+            let _ = told.send(told_of.map(|told| told.trouble));
+        }));
+        flow.on_prepare_for_sleep(true);
+        let trouble = trouble.recv_timeout(Duration::from_secs(5));
+        assert_eq!(trouble, Ok(Some(Trouble::SleptUnlocked)));
+        assert!(logind.calls().contains(&LogindCall::Lock));
+        assert!(wait_until(
+            || !flow.state().presleep_in_flight,
+            Duration::from_secs(5)
+        ));
+    }
+
+    /// Troubles of a lock that did not work, and a policy that is new: whether they are
+    /// over. The bus name is taken all along, and is told of once they are.
+    // Mutation check: keep them over a change of what they are about, or end them with
+    // any policy.
+    #[test]
+    fn a_trouble_is_over_when_its_setting_changes() {
+        use Trouble::{NameTaken, NotLocking, SleptUnlocked};
+        let policy = |locker: Option<&str>, idle, lock_before_sleep| Power {
+            locker_command: locker.map(str::to_string),
+            lock_idle_timeout_ms: idle,
+            lock_before_sleep,
+        };
+        let mine = Some("mine");
+        let cases = [
+            (NotLocking, policy(mine, None, true), false),
+            (NotLocking, policy(mine, Some(9), false), false),
+            (NotLocking, policy(Some("other"), None, true), true),
+            (NotLocking, policy(None, None, true), true),
+            (SleptUnlocked, policy(mine, Some(9), true), false),
+            (SleptUnlocked, policy(mine, None, false), true),
+            (SleptUnlocked, policy(Some("other"), None, true), true),
+            (SleptUnlocked, policy(None, None, true), true),
+        ];
+        for was_known in [false, true] {
+            for (trouble, after, is_over) in &cases {
+                let what = format!("{trouble:?}, {after:?}, known: {was_known}");
+                let logind = Arc::new(RecordingLogind::new("/session"));
+                let flow = LockFlow::without_policy(logind, Arc::new(RecordingWm::new(false)));
+                let told = Arc::new(Mutex::new(None));
+                let sink = Arc::clone(&told);
+                flow.tell_user_with(Box::new(move |told| {
+                    *sink.lock().unwrap() = told.map(|told| told.trouble);
+                }));
+                let now = || *told.lock().unwrap();
+                if was_known {
+                    flow.set_policy(policy(mine, None, true));
+                }
+                flow.name_is_taken(true);
+                flow.notice.begin(*trouble, true);
+                assert_eq!(now(), Some(*trouble), "{what}");
+                flow.set_policy(after.clone());
+                // That it can be read by now is no other locker. It may lock before sleep.
+                let is_over = match was_known {
+                    true => *is_over,
+                    false => *trouble == SleptUnlocked && !Locks::of(after).before_sleep,
+                };
+                let left = if is_over { NameTaken } else { *trouble };
+                assert_eq!(now(), Some(left), "{what}");
+            }
+        }
+        // Nor does it begin for who does not want that lock.
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let flow = LockFlow::without_policy(logind, Arc::new(RecordingWm::new(false)));
+        flow.set_policy(policy(mine, None, false));
+        flow.name_is_taken(true);
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!flow.notice.begin(SleptUnlocked, true));
+        assert_eq!(told.load(Ordering::SeqCst), 0, "of what they know");
+    }
+
+    /// The signal of the compositor may be missed, as when it cannot be subscribed to.
+    // Mutation check: wait for the signal.
+    #[test]
+    fn a_locker_that_was_seen_to_lock_does_lock() {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let wm = Arc::new(LockableWm::default());
+        let flow = LockFlow::without_policy(logind, wm.clone());
+        flow.set_policy(Power::default());
+        let told = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&told);
+        flow.tell_user_with(Box::new(move |told| {
+            *sink.lock().unwrap() = told.map(|told| told.trouble);
+        }));
+        flow.notice.begin(Trouble::NotLocking, true);
+        for (is_locked, left) in [(false, Some(Trouble::NotLocking)), (true, None)] {
+            wm.0.store(is_locked, Ordering::SeqCst);
+            flow.keep(&mut Keeper::default());
+            assert_eq!(*told.lock().unwrap(), left);
+        }
+    }
+
     /// Each trouble that is not with the policy, until it is over.
     // Mutation check: leave out one of the ends.
     #[test]
@@ -2613,7 +3187,9 @@ mod tests {
         );
         let told = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&told);
-        flow.tell_user_with(Box::new(move |trouble| *sink.lock().unwrap() = trouble));
+        flow.tell_user_with(Box::new(move |told| {
+            *sink.lock().unwrap() = told.map(|told| told.trouble);
+        }));
         let tells = |trouble| {
             let is_told = || *told.lock().unwrap() == trouble;
             assert!(wait_until(is_told, Duration::from_secs(5)), "{trouble:?}");
@@ -2649,8 +3225,8 @@ mod tests {
             budget,
         );
         let (told, trouble) = std::sync::mpsc::channel();
-        flow.tell_user_with(Box::new(move |trouble| {
-            let _ = told.send(trouble);
+        flow.tell_user_with(Box::new(move |warning| {
+            let _ = told.send(warning.map(|warning| warning.trouble));
         }));
         let start = Instant::now();
         flow.on_prepare_for_sleep(true);

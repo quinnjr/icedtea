@@ -1589,7 +1589,7 @@ mod tests {
     // Mutation check: make one of them longer by a line.
     #[test]
     fn the_warnings_of_the_session_fit_on_a_card() {
-        use icedtea_session::notice::Trouble;
+        use icedtea_session::notice::{Locks, Trouble};
         use icedtea_ui::anim::ManualClock;
         let heights = |title: &str, text: &str| {
             let mut n = mk("icedtea", 1);
@@ -1625,9 +1625,12 @@ mod tests {
         let (line, _) = heights("word", "word");
         let (_, lines) = heights("word", &"word ".repeat(200));
         for trouble in Trouble::ALL {
-            let (title, text) = heights(trouble.title(), trouble.text());
-            assert_eq!(title, line, "{trouble:?}: {}", trouble.title());
-            assert!(text < lines, "{trouble:?}: {}", trouble.text());
+            for locks in Locks::ALL {
+                let said = trouble.text(locks);
+                let (title, text) = heights(trouble.title(), &said);
+                assert_eq!(title, line, "{trouble:?}: {}", trouble.title());
+                assert!(text < lines, "{trouble:?}: {said}");
+            }
         }
     }
     use crate::notif_client::{MockNotifier, mk_test_notification, test_key as k};

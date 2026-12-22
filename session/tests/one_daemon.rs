@@ -321,7 +321,8 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
         (
             power::LOCK_BEFORE_SLEEP,
             "A lock setting is damaged",
-            "Until then it locks when idle and before sleep",
+            // No idle timeout is set.
+            "Until then it locks before sleep",
             "my-own-locker --now",
         ),
     ] {

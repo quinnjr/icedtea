@@ -8,8 +8,52 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use icedtea_registry_schema::Power;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::Value;
+
+/// When the session is locked without anyone asking for it, by the settings that are in
+/// force: with what stands in for a damaged one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Locks {
+    pub when_idle: bool,
+    pub before_sleep: bool,
+}
+
+impl Locks {
+    /// All there are.
+    pub const ALL: [Locks; 4] = [
+        Self::new(false, false),
+        Self::new(true, false),
+        Self::new(false, true),
+        Self::new(true, true),
+    ];
+
+    const fn new(when_idle: bool, before_sleep: bool) -> Self {
+        Self {
+            when_idle,
+            before_sleep,
+        }
+    }
+
+    #[must_use]
+    pub fn of(power: &Power) -> Self {
+        let has_locker = power.locker_command.is_some();
+        Self::new(
+            has_locker && power.lock_idle_timeout_ms.is_some(),
+            has_locker && power.lock_before_sleep,
+        )
+    }
+
+    fn text(self) -> Option<&'static str> {
+        match (self.when_idle, self.before_sleep) {
+            (true, true) => Some("locks when idle and before sleep"),
+            (true, false) => Some("locks when idle"),
+            (false, true) => Some("locks before sleep"),
+            (false, false) => None,
+        }
+    }
+}
 
 /// Why the session is not locked, from the least serious to the most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,15 +112,15 @@ impl Trouble {
     }
 
     /// What to do about it comes first. It has to fit on a notification, which cuts off
-    /// what is more than four lines.
+    /// what is more than four lines. It promises no lock that `locks` does not have.
     #[must_use]
-    pub fn text(self) -> &'static str {
-        match self {
+    pub fn text(self, locks: Locks) -> String {
+        let text = match self {
             Self::NoLocker => {
                 "Set a lock command in the power settings to lock this computer. There is none."
             }
             Self::NoPolicy => {
-                "It is locked as soon as the settings can be read. Until then it is not known how to."
+                "The settings cannot be read, so it is not known how to lock it. A lock that was asked for is tried once they can be."
             }
             Self::LockerDamaged => {
                 "Run “registry unset /org/icedtea/power/locker_command”, then set the lock command again. It is damaged."
@@ -85,25 +129,61 @@ impl Trouble {
                 "Run “registry unset /org/icedtea/power/locker_command”, then set it again. The old one works until you log out."
             }
             Self::PolicyDamaged => {
-                "Run “registry reset /org/icedtea/power”, then set all lock settings again. Until then it locks when idle and before sleep."
+                let until = locks.text().unwrap_or("does not lock by itself");
+                return format!(
+                    "Run “registry reset /org/icedtea/power”, then set all lock settings again. Until then it {until}."
+                );
             }
             Self::NotLocking => {
-                "Check the lock command in the power settings. The lock screen was started several times and did not lock."
+                "Check the lock command in the power settings. It was tried and did not lock."
             }
             Self::SleptUnlocked => {
                 "It went to sleep before its screen was locked. Anyone who woke it up could use it."
             }
             Self::NameTaken => {
-                "A key or a menu may not lock it, as another program answers to them. It still locks when idle and before sleep, if set."
+                let still = locks.text().map(|locks| format!(" It still {locks}."));
+                return format!(
+                    "A key or a menu may not lock it, as another program answers to them.{}",
+                    still.unwrap_or_default()
+                );
             }
-        }
+        };
+        text.to_string()
+    }
+
+    /// Whether there is nothing wrong in that with these settings.
+    fn is_moot(self, locks: Option<Locks>) -> bool {
+        self == Self::SleptUnlocked && locks.is_some_and(|locks| !locks.before_sleep)
+    }
+}
+
+/// What the user is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub trouble: Trouble,
+    pub text: String,
+}
+
+#[derive(Default)]
+struct Now {
+    troubles: BTreeSet<Trouble>,
+    /// By the policy there is, if it is known.
+    locks: Option<Locks>,
+}
+
+impl Now {
+    fn worst(&self) -> Option<Warning> {
+        self.troubles.last().map(|&trouble| Warning {
+            trouble,
+            text: trouble.text(self.locks.unwrap_or_default()),
+        })
     }
 }
 
 /// All that is wrong now. The user is told of the most serious of it.
 #[derive(Default)]
 pub struct Notice {
-    now: Mutex<BTreeSet<Trouble>>,
+    now: Mutex<Now>,
     tell: OnceLock<Box<Tell>>,
 }
 
@@ -116,25 +196,51 @@ impl Notice {
     /// `trouble` is there from now on. Whether it was not before. If something came of
     /// it just now, as when the user asked for a lock, they are told `again`.
     pub fn begin(&self, trouble: Trouble, again: bool) -> bool {
-        self.change(again, |now| {
-            now.retain(|other| {
+        self.change(|now| {
+            if trouble.is_moot(now.locks) {
+                return (false, false);
+            }
+            now.troubles.retain(|other| {
                 *other == trouble || !(other.is_with_policy() && trouble.is_with_policy())
             });
-            now.insert(trouble)
+            (now.troubles.insert(trouble), again)
         })
+    }
+
+    /// There is another policy, with which it locks like this, if that is known, and
+    /// `trouble` is with it. Those that `is_over` is true of were with the one before.
+    pub(crate) fn follow(
+        &self,
+        locks: Option<Locks>,
+        trouble: Option<Trouble>,
+        is_over: impl Fn(Trouble) -> bool,
+    ) {
+        self.change(|now| {
+            now.locks = locks;
+            now.troubles.retain(|other| {
+                let is_old = other.is_with_policy() || is_over(*other);
+                !is_old && !other.is_moot(locks)
+            });
+            now.troubles.extend(trouble);
+            ((), false)
+        });
     }
 
     /// Those that `is_over` is true of are not there any more.
     pub fn end(&self, is_over: impl Fn(Trouble) -> bool) {
-        self.change(false, |now| now.retain(|trouble| !is_over(*trouble)));
+        self.change(|now| {
+            now.troubles.retain(|trouble| !is_over(*trouble));
+            ((), false)
+        });
     }
 
-    fn change<T>(&self, again: bool, change: impl FnOnce(&mut BTreeSet<Trouble>) -> T) -> T {
+    /// `change` also returns whether to tell the user of what they were told of before.
+    fn change<T>(&self, change: impl FnOnce(&mut Now) -> (T, bool)) -> T {
         // Held while telling, so that what is told last is what is true.
         let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-        let before = now.last().copied();
-        let changed = change(&mut now);
-        let worst = now.last().copied();
+        let before = now.worst();
+        let (changed, again) = change(&mut now);
+        let worst = now.worst();
         if let Some(tell) = self.tell.get()
             && (again || worst != before)
         {
@@ -145,7 +251,7 @@ impl Notice {
 }
 
 /// Whoever tells the user of this trouble, and of no other. `None` is that there is none.
-pub type Tell = dyn Fn(Option<Trouble>) + Send + Sync;
+pub type Tell = dyn Fn(Option<Warning>) + Send + Sync;
 
 /// How long to wait for a notification daemon that was not there.
 const RETRY: Duration = Duration::from_secs(5);
@@ -156,11 +262,11 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// One that shows a notification. It does not wait for that: the notification
 /// daemon may hang, or not be there yet.
 pub fn notifier() -> std::io::Result<Box<Tell>> {
-    let (troubles, received) = std::sync::mpsc::channel::<Option<Trouble>>();
+    let (troubles, received) = std::sync::mpsc::channel::<Option<Warning>>();
     std::thread::Builder::new()
         .name("icedtea-session-notice".to_string())
         .spawn(move || deliver(&received, RETRY, show))?;
-    let troubles = Mutex::<Sender<Option<Trouble>>>::new(troubles);
+    let troubles = Mutex::<Sender<Option<Warning>>>::new(troubles);
     Ok(Box::new(move |trouble| {
         let troubles = troubles.lock().unwrap_or_else(|e| e.into_inner());
         let _ = troubles.send(trouble);
@@ -170,28 +276,27 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
 /// Show each trouble, and the last one again until that succeeds. `show` is told
 /// which notification to replace, and returns the new one. For `None` it is to take
 /// that one away, and returns 0, which none has.
-fn deliver(
-    received: &Receiver<Option<Trouble>>,
+fn deliver<T: Clone + std::fmt::Debug>(
+    received: &Receiver<Option<T>>,
     retry: Duration,
-    mut show: impl FnMut(Option<Trouble>, u32) -> zbus::Result<u32>,
+    mut show: impl FnMut(Option<T>, u32) -> zbus::Result<u32>,
 ) {
     let mut last = 0;
-    let mut undelivered = None::<Option<Trouble>>;
+    let mut undelivered = None::<Option<T>>;
     loop {
-        let next = match undelivered {
+        let next = match &undelivered {
             Some(_) => received.recv_timeout(retry),
             None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        let (trouble, is_new) = match (next, undelivered) {
+        let (trouble, is_new) = match (next, undelivered.take()) {
             (Ok(trouble), _) => (trouble, true),
             (Err(RecvTimeoutError::Timeout), Some(trouble)) => (trouble, false),
             _ => return,
         };
-        undelivered = None;
         if trouble.is_none() && last == 0 {
             continue;
         }
-        match show(trouble, last) {
+        match show(trouble.clone(), last) {
             Ok(id) => last = id,
             Err(err) => {
                 if is_new {
@@ -207,7 +312,7 @@ fn deliver(
 ///
 /// Only a daemon that answers is told of it. One that hangs would get it with each
 /// try, and show them all if it ever went on.
-fn show(trouble: Option<Trouble>, replaces: u32) -> zbus::Result<u32> {
+fn show(warning: Option<Warning>, replaces: u32) -> zbus::Result<u32> {
     let name = "org.freedesktop.Notifications";
     let path = "/org/freedesktop/Notifications";
     let bus = Builder::session()?.method_timeout(ANSWER).build()?;
@@ -216,7 +321,7 @@ fn show(trouble: Option<Trouble>, replaces: u32) -> zbus::Result<u32> {
         Ok(_) | Err(zbus::Error::MethodError(..)) => {}
         Err(err) => return Err(err),
     }
-    let Some(trouble) = trouble else {
+    let Some(Warning { trouble, text }) = warning else {
         return match bus.call_method(Some(name), path, Some(name), "CloseNotification", &replaces) {
             // It was dismissed.
             Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(0),
@@ -230,7 +335,7 @@ fn show(trouble: Option<Trouble>, replaces: u32) -> zbus::Result<u32> {
         replaces,
         "dialog-warning",
         trouble.title(),
-        trouble.text(),
+        text,
         &actions[..],
         critical,
         0_i32,
@@ -287,8 +392,8 @@ mod tests {
                     let shown = std::sync::Arc::new(Mutex::new(Vec::new()));
                     let sink = std::sync::Arc::clone(&shown);
                     let notice = Notice::default();
-                    notice.tell_with(Box::new(move |trouble| {
-                        sink.lock().unwrap().push(trouble);
+                    notice.tell_with(Box::new(move |told| {
+                        sink.lock().unwrap().push(told.map(|told| told.trouble));
                     }));
                     let news = || std::mem::take(&mut *shown.lock().unwrap());
                     assert!(notice.begin(first, false), "{what}");
@@ -318,6 +423,52 @@ mod tests {
                     assert_eq!(on_screen, None, "{what}");
                 }
             }
+        }
+    }
+
+    /// The text is of the settings there are, and told anew when they lock otherwise, if
+    /// it says so. That it slept unlocked is no trouble for who wants that.
+    // Mutation check: go by the locks from before, or tell what did not change.
+    #[test]
+    fn what_is_promised_is_what_the_settings_do() {
+        for trouble in Trouble::ALL {
+            for before in Locks::ALL {
+                for after in Locks::ALL {
+                    let what = format!("{trouble:?}, {before:?}, {after:?}");
+                    let shown = std::sync::Arc::new(Mutex::new(Vec::new()));
+                    let sink = std::sync::Arc::clone(&shown);
+                    let notice = Notice::default();
+                    notice.tell_with(Box::new(move |told| sink.lock().unwrap().push(told)));
+                    let news = || std::mem::take(&mut *shown.lock().unwrap());
+                    let with = trouble.is_with_policy().then_some(trouble);
+                    let warning = |locks: Locks| {
+                        let is_there = trouble != Trouble::SleptUnlocked || locks.before_sleep;
+                        is_there.then(|| {
+                            let text = trouble.text(locks);
+                            let promises = ["when idle", "before sleep"].map(|w| text.contains(w));
+                            if promises != [false, false] {
+                                assert_eq!(promises, [locks.when_idle, locks.before_sleep]);
+                            }
+                            Warning { trouble, text }
+                        })
+                    };
+
+                    notice.follow(Some(before), with, |_| false);
+                    notice.begin(trouble, false);
+                    let first = warning(before);
+                    let told: Vec<_> = first.iter().cloned().map(Some).collect();
+                    assert_eq!(news(), told, "{what}");
+                    notice.follow(Some(after), with, |_| false);
+                    let next = warning(after).filter(|_| first.is_some());
+                    let told = (next != first).then_some(next);
+                    assert_eq!(news(), Vec::from_iter(told), "{what}");
+                }
+            }
+        }
+        let texts = |trouble: Trouble| Locks::ALL.map(|locks| trouble.text(locks));
+        for trouble in [Trouble::PolicyDamaged, Trouble::NameTaken] {
+            let texts = std::collections::HashSet::from(texts(trouble));
+            assert_eq!(texts.len(), Locks::ALL.len(), "{trouble:?}: {texts:?}");
         }
     }
 
