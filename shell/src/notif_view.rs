@@ -3203,6 +3203,31 @@ mod tests {
         }
     }
 
+    /// The pause of a late icon ends with the surface that waits it out.
+    ///
+    /// Mutation check: have `surface_ended` leave the cards resting.
+    #[test]
+    fn a_card_that_comes_back_on_another_surface_asks_for_its_icon() {
+        let named = |seq: u64| {
+            let mut card = mk("files", 7);
+            card.icon = Icon::named("folder");
+            card.key.seq = seq;
+            card
+        };
+        let mock = Arc::new(MockNotifier::default());
+        let kept = Kept::default();
+        let (mut m, _) = with_asked(seeded_view(&mock, kept.clone()));
+        reseed(&mut m, &mock, vec![named(5)]);
+        update(&mut m, late(named(5).key, 1, 0));
+        update(&mut m, NotifMsg::Dismiss(named(5).key));
+        drop(m);
+        let (mut m, asked) = with_asked(seeded_view(&mock, kept));
+        reseed(&mut m, &mock, vec![named(7)]);
+        assert!(shown_ids(&m).is_empty() && asked.take().is_empty());
+        update(&mut m, NotifMsg::Closed(named(6).key));
+        assert_eq!(asked.take(), [[(7, 1)]]);
+    }
+
     /// A card off the stack has let go of its icon, so its next version, even
     /// one without any, has none in common with it.
     ///
