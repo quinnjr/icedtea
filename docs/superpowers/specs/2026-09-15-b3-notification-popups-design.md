@@ -25,8 +25,9 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   dismissal; actions are buttons). Own `App` with stack/center states
   and its own rest gates; the bar is untouched.
 - **Data flow:** cold start reads `GetState`; live updates come from
-  the daemon's `Added`/`Closed`/`ActionInvoked`/`DndChanged` signals.
-  The daemon stays the single source of truth (expiry/min-heap
+  the daemon's `NotificationAdded`/`NotificationRemoved`/
+  `DoNotDisturbChanged` signals.
+  The daemon stays the single source of truth (expiry is
   server-side); the shell caches nothing beyond the current frame's
   model, except which popups were already seen and put away, with their
   content (so neither a re-read of the active cards nor the daemon's
@@ -35,13 +36,10 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   its content and its popup's state: *up*, *away* (timed out, clicked away,
   or pushed off by the per-app cap) or *hidden* by DND, which remembers
   whether it was away before. The stack and the center are both read off
-  those records. The shell keeps no raw image pixels (a digest stands in for
-  them when contents are compared) and bounds every string it keeps. Each `Added` fetches its one
-  card (`GetNotification`) and decodes its image (PNG, JPEG, GIF, WebP,
-  SVG, or raw `image-data`; a large one scaled to a thumbnail) off the
-  stack's thread; the stack itself never waits on the bus or a file. The
-  stack's commands and those reads share one connection, so a read never
-  overtakes a dismiss; every call on it gives up after 10 s. A read that
+  those records. Each `Added` fetches its one card (`GetNotification`) and
+  makes its icon off the stack's thread; the stack itself never waits on the
+  bus or a file. The stack's commands and those reads share one connection, so
+  a read never overtakes a dismiss; every call on it gives up after 10 s. A read that
   fails is not taken for a card that is gone.
 - **Staying true to the daemon:** one connection carries the daemon's signals,
   the reads and the commands (`shell/src/bus_link.rs`, which knows nothing of
@@ -57,18 +55,28 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   without waiting for a signal. Until its first seed a surface lets go of no
   hold and forgets no card. With each seed the holds it wants are compared with
   those the daemon has, so a lost hold is asked for again and a lost release
-  repeated. From a daemon without `GetState` the parts are read one by one, DND
-  before and after: if it changed, the read counts as failed.
-- **Which popup was seen:** a card in `GetActive` is one already seen only
-  with the same id, content *and* `created_at_ms`; a restarted daemon hands
-  out its ids again from 1. The same rule holds for a card announced on its
-  own, so what an app sends again while DND is on pops up when it lifts.
-  `created_at_ms` is also the stack's order, however a card got there:
-  `GetActive` lists a card updated in place where it first stood, but it is as
-  new as its update. A daemon from before `GetState` moved that time as DND lifted, too;
-  with one of those, a popup seen before DND shows once more after it, rather
-  than one sent again being missed. The active cards leave out what DND hides,
-  which a seed lists by id, so that a hidden card closed in the meantime goes.
+  repeated.
+- **Which notification:** `NotificationKey`, one type in the daemon, on the
+  wire and in the shell: the daemon process (a random number), a number that
+  rises with every `Notify`, and the id. Every signal and seed carries keys and
+  every command names one, so a click that comes in after the daemon restarted,
+  or after the app notified again, cannot reach another notification. A
+  notification is one already seen only if its key is the same, which it stays
+  when DND hides it and lets it go; an app notifying again makes a new key, so
+  that pops up, unchanged content included. The number is also the stack's
+  order. An id alone means a card's place on the surface (its node, the pointer
+  over it), of which there is one per id: word that a notification ended also
+  takes down the one it had replaced, should its own card never have been read.
+  `created_at_ms` is wall-clock time, to be read and not compared.
+- **Which icon:** the daemon passes on every picture the app gave, in the
+  spec's order (`image-data`, `image-path`, `app_icon`, `icon_data`, with 1.1's
+  `image_data` and `image_path`). The shell takes the first that turns out to be
+  an image: a path or `file://` URI, a name in the icon theme (with its
+  `-symbolic` variant, never a "missing" stand-in), raw pixels, and last the
+  app's initial. It is scaled there and then to the 20 px box at the output's
+  scale, so drawing it is a copy; when the output's scale changes the cards are
+  read again. A symbolic file is drawn in the card's text colour, whether it
+  came by name or by path.
 - **Images are untrusted input.** Every file goes through one entry point
   (`ui/src/decode.rs`): an allowlist of formats, and every size a decoder
   allocates from (nested images included) checked before it runs, at most
@@ -82,6 +90,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   work. One without a `viewBox` is scaled from the size it says it is. A card
   whose image is refused shows its glyph. An image larger than its box is
   averaged down to it, so thin strokes stay.
+- **Budget:** everything an app controls has a limit, enforced where it comes in
+  (see "Resource budget").
 - **Stuck reads:** a file read past its deadline is left behind on its
   thread. Four of those at once stop further file icons, but each counts for
   a minute only, so a few dead files never cost every app its icons until the
@@ -111,9 +121,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   150 ms: crossing from one part of a card to another is a leave and an enter.
   The holds of waiting cards carry over from one surface to the next (one held
   for the pointer is let go as its surface ends).
-- A daemon too old for `HoldExpiry` expires cards by its own clock. A card it
-  expires under the pointer stays on screen until the pointer leaves, with
-  its action buttons insensitive, and a click only puts it away: the
+- A card that expires as the pointer arrives, before the hold does, stays on
+  screen until the pointer leaves, with its action buttons insensitive, and a click only puts it away: the
   notification is closed, and an action would reach no one.
 - The per-app cap passes over a card under the pointer, and puts it away
   shortly after the pointer leaves.
@@ -121,18 +130,53 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   a long link address never uses up the text behind it.
 - A body looks as its markup says: `<b>`, `<i>`, `<u>`, `<a>` (underlined) and
   `<span foreground|weight|size>`, which can make text smaller but not larger
-  (a card's height is bounded by its lines). Any other tag is dropped, its text kept. The layout
+  (a card's height is bounded by its lines). `<br>` and a paragraph's end are
+  line breaks, and `<img>` is its `alt` text. Anything else between angle
+  brackets is text (`<ann@example.org>`, `x < 5 and y > 3`), and shown. The layout
   (`ui/src/text.rs`, `Styled`) measures, wraps and cuts text in the font it is
   drawn in; where the font has no bold or italic of its own, the regular one is
   drawn heavier or slanted.
 - Click body = the `default` action when the card has one (the spec's
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's
-  `Dismiss(id)` (reason 2, user-dismissed — `CloseNotification` reports 3,
-  "closed by a call"); action click = `InvokeAction(id, key)`, after which
+  `Dismiss(key)` (reason 2, user-dismissed — `CloseNotification` reports 3,
+  "closed by a call"); action click = `InvokeAction(key, action)`, after which
   the daemon itself closes a non-resident card. `default` gets no button.
 - Styling reuses the GTK-CSS vocabulary (`notification`, `.critical`,
   buttons) — no new theme machinery.
+
+## Resource budget
+
+What an app controls, and the most of it there can be. The limits on a
+notification are constants in `contract/src/notifications.rs`, applied by
+`Notification::bound`: by the daemon to what an app sends, and by the shell to
+what the owner of the daemon's name sends.
+
+| What | Each | In all | Enforced in |
+|---|---|---|---|
+| App name, summary, category, action label | 1 KiB | | `bound` (cut) |
+| Body | 16 KiB; a card lays out 400 characters and 64 tags | | `bound` (cut, never inside a tag); `plain_markup` |
+| Actions | 16 and `default`; key 1 KiB; a card shows 3 | | `bound` (dropped) |
+| Icon names | 3 of 4 KiB | | `bound` (dropped) |
+| Other hints | nothing kept, nor built while reading | | `hints.rs` |
+| Pixels in the daemon | 128 x 128 (64 KiB) | | `hints.rs`, as the call is read |
+| Pixels in the shell | the icon's 20 px times the scale (at most 80 x 80, 25 KiB); raw ones not kept | | `Resolver::ready` |
+| Pixels decoded | 8 MiB file, 8192 px a side, 16 megapixels | one image at a time, but for those past their deadline | `picture.rs`, `decode.rs` |
+| One notification | 130 KiB | | the rows above |
+| Live notifications | | 200; the oldest that is not critical makes room | `Store::notify` |
+| Closed notifications | | 200 | `Store::close` |
+| `GetState`, `GetHistory` | | under 64 MiB (D-Bus carries 128), checked as the crate compiles | `contract` |
+| Deadlines | one per live notification | one thread, no queue: it asks the store for the next | `expiry.rs` |
+| Holds | 8 clients | | `Store::hold` (refused) |
+| Signals waiting to be sent | a key, and an action's (1 KiB) | no limit: one call makes few, and waiting for room could stall the thread that sends them | |
+| Updates waiting for the forwarder | a key each | past 32, all are skipped for one read of the state | `catch_up` |
+| Commands waiting for the daemon | | 512; one more is dropped, and the state read again | `bus_link.rs` |
+| Time on icons | 0.5 s a name | 1 s a card or seed | `IconDecoder` |
+| Icon reads left behind | | 4 younger than a minute, 64 in all | `IconDecoder::admit` |
+
+One `Notify` call can be as large as the bus lets it be (128 MiB); its
+image is scaled as it is read, its other hints are skipped in place, and its
+strings are cut before they are stored.
 
 ## Testing
 
