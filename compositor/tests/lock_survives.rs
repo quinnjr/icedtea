@@ -434,7 +434,7 @@ fn only_safe_key_bindings_work_while_locked() {
         tools.display(),
         std::env::var("PATH").expect("PATH")
     );
-    let (_compositor, socket) = session.start_with(|compositor| {
+    let (compositor, socket) = session.start_with(|compositor| {
         compositor
             .env("ICEDTEA_REGISTRY_DB", &registry)
             .env("PATH", &path);
@@ -455,6 +455,13 @@ fn only_safe_key_bindings_work_while_locked() {
     wait_for("the volume", || (ran() == "foot\nwpctl\n").then_some(()));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(ran(), "foot\nwpctl\n");
+    let pid = compositor.0.id();
+    let children = std::process::Command::new("ps")
+        .args(["-o", "stat=,args=", "--ppid", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let children = String::from_utf8_lossy(&children.stdout).into_owned();
+    assert!(!children.contains("defunct"), "{children}");
 }
 
 /// What the session daemon gets for its locker is a connection that this
