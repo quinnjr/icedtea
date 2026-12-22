@@ -127,7 +127,8 @@ fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
         .ok_or(())
 }
 
-/// Persist what differs in `cfg` from `since` to the registry (via [`crate::model::apply`]) then ask the
+/// Persist what differs in `cfg` from `since` to the registry (via
+/// [`crate::model::apply`]) then ask the
 /// compositor to reload. The write is unconditional; the reload is
 /// best-effort and never turns a successful write into an `Err`. With the
 /// outcome come the paths that [`crate::model::apply`] did not write.
