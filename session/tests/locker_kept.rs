@@ -286,6 +286,20 @@ fn what_the_compositor_says_decides_whether_a_locker_unlocked() {
     assert_eq!(session.unlocks(), 1, "it went into the background");
 }
 
+/// Whatever has the keeper look while it is not known yet whether the last one
+/// unlocked, went into the background or failed.
+#[test]
+fn a_locker_that_has_just_ended_is_not_replaced_before_it_is_known_how() {
+    let session = Session::new(LOCKED, "exit 0");
+    session.wait_for_lockers(1);
+    for _ in 0..40 {
+        session.flow.on_session_lock_changed(true);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session.lockers().len(), 1);
+    session.wait_for_lockers(2);
+}
+
 /// The locker has unlocked and is on its way out when the next lock is asked for.
 #[test]
 fn a_lock_that_is_asked_for_while_the_old_locker_ends_is_kept() {
