@@ -394,14 +394,15 @@ fn sort(msg: &Message, name: &str, owner: Option<&str>) -> Heard {
 }
 
 /// Commands run one at a time, in order, on a thread of their own, with a
-/// count of those not yet done (so a read can wait for them first).
+/// count of them (so a read can wait for those before it).
 struct CommandQueue {
     tx: std::sync::mpsc::SyncSender<Command>,
     pending: Pending,
 }
 
-/// How many queued commands have not finished, and a signal when one does.
-type Pending = Arc<(Mutex<usize>, Condvar)>;
+/// How many commands were queued so far and how many have finished, and a
+/// signal when one does.
+type Pending = Arc<(Mutex<(u64, u64)>, Condvar)>;
 
 /// Run one queued command: whatever happens in it, a panic included, it is
 /// counted done and the thread lives on to run the next one (a panicking
@@ -414,7 +415,7 @@ fn run_command(pending: &Pending, command: impl FnOnce()) {
         fn drop(&mut self) {
             let (count, changed) = &**self.0;
             if let Ok(mut count) = count.lock() {
-                *count = count.saturating_sub(1);
+                count.1 += 1;
             }
             changed.notify_all();
         }
@@ -449,7 +450,7 @@ impl CommandQueue {
         };
         // Counted before its turn can come: that takes the same lock.
         let queued = self.tx.try_send(command).is_ok();
-        *count += usize::from(queued);
+        count.0 += u64::from(queued);
         queued
     }
 
@@ -459,11 +460,13 @@ impl CommandQueue {
     }
 }
 
-/// Wait, at most `limit`, until no command is pending.
+/// Wait, at most `limit`, until every command queued before now has finished.
+/// They do so in order.
 fn drain(pending: &Pending, limit: Duration) {
     let (count, changed) = &**pending;
     if let Ok(count) = count.lock() {
-        let _ = changed.wait_timeout_while(count, limit, |n| *n > 0);
+        let last = count.0;
+        let _ = changed.wait_timeout_while(count, limit, |(_, done)| *done < last);
     }
 }
 
@@ -550,11 +553,39 @@ mod tests {
         let started = Instant::now();
         drain(&link.commands.pending, Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(*link.commands.pending.0.lock().expect("count"), 0);
+        assert_eq!(*link.commands.pending.0.lock().expect("count"), (2, 2));
         assert!(
             *ran.lock().expect("flag"),
             "the command after the panic ran"
         );
+    }
+
+    /// Mutation check: have `drain` wait for all that is queued by then.
+    #[test]
+    fn a_read_waits_for_the_commands_before_it_alone() {
+        let link = Arc::new(link(|_| true));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        link.command("before", move |_| {
+            let _ = wait.recv();
+            Ok(())
+        });
+        let (drained, done) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&link);
+        std::thread::spawn(move || {
+            reader.commands.drain();
+            let _ = drained.send(());
+        });
+        let early = done.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "it waits for the one before it");
+        let (later, held) = std::sync::mpsc::channel::<()>();
+        link.command("after", move |_| {
+            let _ = held.recv();
+            Ok(())
+        });
+        go.send(()).expect("the first command waits");
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("and not for the one after");
+        drop(later);
     }
 
     /// Mutation check: report an error reply as `Stale` (a refused command
