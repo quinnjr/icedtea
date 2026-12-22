@@ -47,9 +47,9 @@ impl Logind {
     }
 }
 
-/// The notification daemon, which notes the titles.
+/// The notification daemon, which notes the titles, and the texts.
 #[derive(Default, Clone)]
-struct Notifications(Arc<Mutex<Vec<String>>>);
+struct Notifications(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Notifications {
@@ -60,11 +60,12 @@ impl Notifications {
         _replaces: u32,
         _icon: &str,
         summary: &str,
-        _body: &str,
+        body: &str,
         _actions: Vec<String>,
         _hints: std::collections::HashMap<String, OwnedValue>,
         _timeout: i32,
     ) -> u32 {
+        self.1.lock().expect("lock").push(body.to_string());
         self.0.lock().expect("lock").push(summary.to_string());
         1
     }
@@ -245,4 +246,70 @@ fn a_damaged_setting_does_not_cost_the_daemon_its_locker() {
         let said = std::fs::read_to_string(&log).expect("the log");
         said.contains("my-own-locker --now")
     });
+}
+
+/// A lock setting that is damaged is not one that says not to lock. With the locker
+/// damaged the user hears that, and not that there is none; with another the locker is
+/// known, and what is damaged counts as yes.
+// Mutation check: have `Policy::load` use defaults, or tell `NoLocker` for it.
+#[test]
+fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
+    use icedtea_registry_schema::power;
+    for (path, title, text, log_has) in [
+        (
+            power::LOCKER_COMMAND,
+            "This computer is not locked",
+            "The lock command that is set is damaged",
+            "the locker_command is damaged",
+        ),
+        (
+            power::LOCK_IDLE_TIMEOUT_MS,
+            "A lock setting is damaged",
+            "What cannot be is taken for yes",
+            "timeout_ms=Some(600000)",
+        ),
+        (
+            power::LOCK_BEFORE_SLEEP,
+            "A lock setting is damaged",
+            "What cannot be is taken for yes",
+            "my-own-locker --now",
+        ),
+    ] {
+        let Some(login) = Login::new() else {
+            eprintln!("{SKIP_MARKER} no dbus-daemon");
+            return;
+        };
+        {
+            let db = login.dir.path().join("registry.redb");
+            let store = icedtea_registry::Store::open(&db, icedtea_registry_schema::schema())
+                .expect("a test store");
+            let locker = icedtea_registry::Value::Str("my-own-locker --now".into());
+            store
+                .set(power::LOCKER_COMMAND, &locker)
+                .expect("set the locker");
+            store.set_raw(path, &[250, 1]).expect("a damaged value");
+        }
+        let told = login.notifications();
+        let log = login.dir.path().join("log");
+        let file = std::fs::File::create(&log).expect("a log");
+        let _daemon = login.start_logging(file.into());
+        wait_for("notice", || !told.0.lock().expect("lock").is_empty());
+        assert_eq!(told.0.lock().expect("lock")[0], title, "{path}");
+        let said = told.1.lock().expect("lock")[0].clone();
+        assert!(said.contains(text), "{said}");
+        wait_for(log_has, || {
+            let said = std::fs::read_to_string(&log).expect("the log");
+            said.contains(log_has)
+        });
+        // Asked for by hand, it is not taken for a computer without a locker either.
+        if path == power::LOCKER_COMMAND {
+            let session = "org.freedesktop.login1.Session";
+            login
+                .conn
+                .emit_signal(None::<&str>, SESSION_PATH, session, "Lock", &())
+                .expect("emit");
+            wait_for("second notice", || told.1.lock().expect("lock").len() > 1);
+            assert!(told.1.lock().expect("lock")[1].starts_with(text));
+        }
+    }
 }

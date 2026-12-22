@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use icedtea_registry::Registry;
+use icedtea_registry::{Registry, RegistryError};
 use icedtea_registry_schema::Power;
+use icedtea_registry_schema::power::{Policy, is_damage};
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::{MatchRule, zvariant::OwnedFd};
 
@@ -73,18 +74,13 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
     let mut has_config = has_config;
     let reload = ask.commands.clone();
     let wake = ask.wake.try_clone();
-    let followed = icedtea_registry_schema::power::follow(registry, move |power| match power {
-        Ok(power) => {
-            *known.lock().unwrap_or_else(PoisonError::into_inner) = Some(power);
-            if !std::mem::replace(&mut has_config, true) {
-                let _ = reload.send(DbCommand::ReloadConfig);
-                if let Ok(wake) = &wake {
-                    crate::backend::wake(wake);
-                }
+    let followed = icedtea_registry_schema::power::follow(registry, move |policy| {
+        if learn(&known, policy) && !std::mem::replace(&mut has_config, true) {
+            let _ = reload.send(DbCommand::ReloadConfig);
+            if let Ok(wake) = &wake {
+                crate::backend::wake(wake);
             }
         }
-        // What was known before still holds.
-        Err(err) => tracing::warn!(%err, "cannot read whether to lock before sleep"),
     });
     if let Err(err) = followed {
         tracing::error!(%err, "cannot follow whether to lock before sleep");
@@ -197,6 +193,31 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
     Err(zbus::Error::Failure("the system bus is gone".to_string()))
 }
 
+/// Take in what was read of the policy, and return whether the registry answered.
+fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) -> bool {
+    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+    match policy {
+        Ok(Policy { power, damaged }) => {
+            if !damaged.is_empty() {
+                tracing::warn!(?damaged, "damaged lock settings; locking all the same");
+            }
+            *known = Some(power);
+            true
+        }
+        // There may be a locker, so it does not count as there being none.
+        Err(err) if is_damage(&err) => {
+            tracing::warn!(%err, "cannot read which locker there is");
+            *known = None;
+            true
+        }
+        // What was known before still holds.
+        Err(err) => {
+            tracing::warn!(%err, "cannot read whether to lock before sleep");
+            false
+        }
+    }
+}
+
 /// Whether to lock before sleep by this policy, `None` if it is not known.
 fn is_wanted(policy: Option<&Power>) -> bool {
     policy.is_none_or(|power| power.lock_before_sleep && power.locker_command.is_some())
@@ -299,6 +320,63 @@ mod tests {
         assert!(is_wanted(Some(&locker(Some("swaylock"), true))));
         assert!(!is_wanted(Some(&locker(None, true))));
         assert!(!is_wanted(Some(&locker(Some("swaylock"), false))));
+    }
+
+    /// The machine does not sleep with the desktop on its screens for a setting that is
+    /// damaged, whichever it is, and whether that is so from the start or later.
+    // Mutation check: have `Policy::load` use defaults, or `learn` keep what was known.
+    #[test]
+    fn a_damaged_setting_does_not_leave_the_desktop_open() {
+        use icedtea_registry_schema::power::{
+            LOCK_BEFORE_SLEEP, LOCK_IDLE_TIMEOUT_MS, LOCKER_COMMAND, follow,
+        };
+        let set = |command: Option<&str>, lock_before_sleep| Power {
+            locker_command: command.map(str::to_string),
+            lock_before_sleep,
+            ..Power::default()
+        };
+        let locks = set(Some("lock"), true);
+        for (path, stored) in [
+            (LOCKER_COMMAND, &locks),
+            (LOCKER_COMMAND, &set(None, true)),
+            (LOCK_IDLE_TIMEOUT_MS, &locks),
+            (LOCK_BEFORE_SLEEP, &locks),
+            (LOCK_BEFORE_SLEEP, &set(Some("lock"), false)),
+        ] {
+            for is_later in [false, true] {
+                let schema = icedtea_registry_schema::schema();
+                let store = icedtea_registry::Store::in_memory(schema).expect("a store");
+                let store = Arc::new(Mutex::new(store));
+                let registry = Registry::direct(Arc::clone(&store));
+                stored.save(&registry).expect("save");
+                let damage = move || {
+                    let store = store.lock().expect("the store");
+                    store.set_raw(path, &[250, 1]).expect("damage");
+                };
+                if !is_later {
+                    damage();
+                }
+                let known = Arc::new(Mutex::new(None));
+                let learned = Arc::clone(&known);
+                let (heard_tx, heard) = crossbeam_channel::unbounded();
+                follow(Some(registry), move |policy| {
+                    learn(&learned, policy);
+                    let _ = heard_tx.send(());
+                })
+                .expect("follow");
+                let next = || heard.recv_timeout(Duration::from_secs(20)).expect("heard");
+                next();
+                if is_later {
+                    let wanted = is_wanted(known.lock().expect("known").as_ref());
+                    let expected = stored.locker_command.is_some() && stored.lock_before_sleep;
+                    assert_eq!(wanted, expected, "control");
+                    damage();
+                    next();
+                }
+                let known = known.lock().expect("known");
+                assert!(is_wanted(known.as_ref()), "{path}, {is_later}: {known:?}");
+            }
+        }
     }
 
     #[test]

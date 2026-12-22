@@ -23,27 +23,114 @@ const RETRY_MAX: Duration = Duration::from_secs(15);
 /// the subscription is made, or the bus is lost.
 const REFRESH: Duration = Duration::from_secs(30);
 
-/// Read the policy with `load` until that works, and again whenever `changed` says
-/// so, for the life of the process. `tell` hears of each policy that is new, and of
-/// each failure: not to know the policy is not to have none.
+/// When to lock an idle session if the setting is damaged.
+pub const IDLE_IF_DAMAGED_MS: u64 = 10 * 60 * 1000;
+
+/// What to lock by. Unlike [`Power`], which is what Settings shows, it never takes
+/// a setting that is there but cannot be read for one that says not to lock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    pub power: Power,
+    /// The settings that are damaged, for which `power` has what they were before if
+    /// that locks, or else what does.
+    pub damaged: Vec<&'static str>,
+}
+
+impl Policy {
+    /// Read it, given what was `known` before.
+    ///
+    /// # Errors
+    ///
+    /// When the registry cannot be read, or when what is damaged is the locker and
+    /// none is known: nothing can stand in for that one.
+    fn load(reg: &Registry, known: Option<&Power>) -> Result<Policy, RegistryError> {
+        let mut damaged = Vec::new();
+        let locker_command = match strict(reg, LOCKER_COMMAND, as_opt_str) {
+            Err(err) if is_damage(&err) => {
+                damaged.push(LOCKER_COMMAND);
+                match known.and_then(|power| power.locker_command.clone()) {
+                    Some(command) => Some(command),
+                    None => return Err(err),
+                }
+            }
+            read => read?,
+        };
+        let lock_idle_timeout_ms = match strict(reg, LOCK_IDLE_TIMEOUT_MS, as_opt_u64) {
+            Err(err) if is_damage(&err) => {
+                damaged.push(LOCK_IDLE_TIMEOUT_MS);
+                let before = known.and_then(|power| power.lock_idle_timeout_ms);
+                before.or(Some(IDLE_IF_DAMAGED_MS))
+            }
+            read => read?,
+        };
+        let lock_before_sleep = match strict(reg, LOCK_BEFORE_SLEEP, as_bool) {
+            Err(err) if is_damage(&err) => {
+                damaged.push(LOCK_BEFORE_SLEEP);
+                true
+            }
+            read => read?,
+        };
+        Ok(Policy {
+            power: Power {
+                locker_command,
+                lock_idle_timeout_ms,
+                lock_before_sleep,
+            },
+            damaged,
+        })
+    }
+}
+
+/// Whether a setting is there but cannot be read, and not the registry: trying again
+/// does not help.
+pub fn is_damage(err: &RegistryError) -> bool {
+    use RegistryError::{Corrupt, TypeMismatch};
+    matches!(err, Corrupt { .. } | TypeMismatch { .. })
+}
+
+/// The key `path`. Its default is only for one that the daemon does not know, as it
+/// still runs from before there was such a key.
+fn strict<T>(
+    reg: &Registry,
+    path: &str,
+    parse: impl Fn(Value, &str) -> Result<T, RegistryError>,
+) -> Result<T, RegistryError> {
+    let value = match reg.get(path) {
+        Ok((value, _)) => value,
+        Err(err @ RegistryError::NotFound(_)) => {
+            let mut specs = specs().into_iter();
+            specs.find(|spec| spec.path == path).ok_or(err)?.default
+        }
+        Err(err) => return Err(err),
+    };
+    parse(value, path)
+}
+
+/// Read the policy with `load`, which is given the one before, until that works, and
+/// again whenever `changed` says so, for the life of the process. `tell` hears of each
+/// policy that is new, and of each failure: not to know the policy is not to have none.
 fn follow_with(
-    load: impl Fn() -> Result<Power, RegistryError>,
+    load: impl Fn(Option<&Power>) -> Result<Policy, RegistryError>,
     changed: &mpsc::Receiver<()>,
-    mut tell: impl FnMut(Result<Power, RegistryError>),
+    mut tell: impl FnMut(Result<Policy, RegistryError>),
 ) {
-    let mut known = None;
+    let mut known: Option<Policy> = None;
     let mut retry = RETRY_MIN;
     loop {
-        let wait = match load() {
-            Ok(power) => {
+        let wait = match load(known.as_ref().map(|known| &known.power)) {
+            Ok(policy) => {
                 retry = RETRY_MIN;
-                if known.as_ref() != Some(&power) {
-                    known = Some(power.clone());
-                    tell(Ok(power));
+                if known.as_ref() != Some(&policy) {
+                    known = Some(policy.clone());
+                    tell(Ok(policy));
                 }
                 REFRESH
             }
             Err(err) => {
+                // Known to be none before, which it no longer is.
+                if is_damage(&err) {
+                    known = None;
+                }
                 tell(Err(err));
                 let wait = retry;
                 retry = (retry * 2).min(RETRY_MAX);
@@ -60,9 +147,12 @@ fn follow_with(
 
 /// Keep `tell` up to date with the policy, on a thread of its own. It is read from
 /// `registry`, or, without one, from [`crate::connect_to_daemon`] once that is there.
+///
+/// After an error the last one that was told still holds, unless [`is_damage`] says
+/// that the locker is damaged. Then it is not known whether there is one.
 pub fn follow(
     registry: Option<Registry>,
-    tell: impl FnMut(Result<Power, RegistryError>) + Send + 'static,
+    tell: impl FnMut(Result<Policy, RegistryError>) + Send + 'static,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("icedtea-power-policy".to_string())
@@ -70,10 +160,10 @@ pub fn follow(
             let given = std::cell::RefCell::new(registry);
             let registry = std::cell::OnceCell::new();
             let (tx, changed) = mpsc::channel();
-            let load = || {
+            let load = |known: Option<&Power>| {
                 if registry.get().is_none() {
-                    let known = given.borrow_mut().take();
-                    let opened = known.map_or_else(crate::connect_to_daemon, Ok)?;
+                    let given = given.borrow_mut().take();
+                    let opened = given.map_or_else(crate::connect_to_daemon, Ok)?;
                     let tx = tx.clone();
                     let ring = move |_: &[(String, bool)], _| {
                         let _ = tx.send(());
@@ -83,7 +173,7 @@ pub fn follow(
                 }
                 registry.get().map_or_else(
                     || Err(RegistryError::Unavailable("not connected".to_string())),
-                    Power::load,
+                    |registry| Policy::load(registry, known),
                 )
             };
             follow_with(load, &changed, tell);
@@ -129,6 +219,7 @@ impl Default for Power {
 }
 
 impl Power {
+    /// As the settings app shows it. Whoever locks goes by a [`Policy`].
     pub fn load(reg: &Registry) -> Result<Power, RegistryError> {
         Ok(Power {
             locker_command: fixed(reg, LOCKER_COMMAND, as_opt_str)?,
@@ -172,26 +263,29 @@ mod tests {
 
     use super::*;
 
-    fn with_locker(command: &str) -> Power {
-        Power {
-            locker_command: Some(command.to_string()),
-            ..Power::default()
+    fn with_locker(command: &str) -> Policy {
+        Policy {
+            power: Power {
+                locker_command: Some(command.to_string()),
+                ..Power::default()
+            },
+            damaged: Vec::new(),
         }
     }
 
     /// Follow what `loads` has in store, and return what is told until it runs out.
-    fn told(loads: Vec<Result<Power, RegistryError>>) -> Vec<Option<String>> {
+    fn told(loads: Vec<Result<Policy, RegistryError>>) -> Vec<Option<String>> {
         let loads = RefCell::new(VecDeque::from(loads));
         let (tx, changed) = mpsc::channel();
         let told = RefCell::new(Vec::new());
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let load = || {
+            let load = |_: Option<&Power>| {
                 let _ = tx.send(());
                 let next = loads.borrow_mut().pop_front();
                 next.unwrap_or_else(|| std::panic::resume_unwind(Box::new("done")))
             };
             follow_with(load, &changed, |power| {
-                let command = power.map(|power| power.locker_command.unwrap_or_default());
+                let command = power.map(|policy| policy.power.locker_command.unwrap_or_default());
                 told.borrow_mut().push(command.ok());
             });
         }));
@@ -199,7 +293,7 @@ mod tests {
         told.into_inner()
     }
 
-    fn unavailable() -> Result<Power, RegistryError> {
+    fn unavailable() -> Result<Policy, RegistryError> {
         Err(RegistryError::Unavailable("down".to_string()))
     }
 
@@ -211,10 +305,110 @@ mod tests {
             Ok(with_locker("a")),
             unavailable(),
             Ok(with_locker("b")),
-            Ok(Power::default()),
+            Ok(Policy {
+                power: Power::default(),
+                damaged: Vec::new(),
+            }),
         ];
         let expected = [None, Some("a"), None, Some("b"), Some("")];
         let expected: Vec<_> = expected.map(|c| c.map(str::to_string)).into();
         assert_eq!(told(loads), expected);
+    }
+
+    /// A registry with this policy, where the keys `damaged` hold `bytes`.
+    fn damaged_registry(power: &Power, damaged: &[&str], bytes: &[u8]) -> Registry {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        store.set_many(&power.entries()).unwrap();
+        for path in damaged {
+            store.set_raw(path, bytes).unwrap();
+        }
+        Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
+    }
+
+    /// A record, which decodes but is not for any of these keys.
+    fn wrong_type() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        Value::Record(Default::default()).encode(&mut bytes);
+        bytes
+    }
+
+    /// Whoever locks is never told "no locker", "not when idle" or "not before sleep"
+    /// by a setting that is damaged, while Settings has the rest all the same.
+    // Mutation check: read any of the three with `fixed`.
+    #[test]
+    fn a_damaged_setting_never_says_not_to_lock() {
+        let off = Power {
+            locker_command: None,
+            lock_idle_timeout_ms: None,
+            lock_before_sleep: false,
+        };
+        let on = Power {
+            locker_command: Some("lock".to_string()),
+            lock_idle_timeout_ms: Some(9),
+            lock_before_sleep: true,
+        };
+        for bytes in [vec![250, 1], wrong_type()] {
+            for stored in [&on, &off] {
+                let reg = damaged_registry(stored, &[LOCKER_COMMAND], &bytes);
+                for known in [None, Some(&off)] {
+                    let err = Policy::load(&reg, known).expect_err("no locker is known");
+                    assert!(is_damage(&err), "{err}");
+                }
+                let kept = Policy::load(&reg, Some(&on)).unwrap();
+                assert_eq!(kept.power.locker_command.as_deref(), Some("lock"));
+                assert_eq!(kept.damaged, [LOCKER_COMMAND]);
+                assert_eq!(Power::load(&reg).unwrap().locker_command, None);
+
+                let reg = damaged_registry(stored, &[LOCK_IDLE_TIMEOUT_MS], &bytes);
+                for (known, expected) in [
+                    (None, IDLE_IF_DAMAGED_MS),
+                    (Some(&off), IDLE_IF_DAMAGED_MS),
+                    (Some(&on), 9),
+                ] {
+                    let policy = Policy::load(&reg, known).unwrap();
+                    assert_eq!(policy.power.lock_idle_timeout_ms, Some(expected));
+                    assert_eq!(policy.power.locker_command, stored.locker_command);
+                    assert_eq!(policy.damaged, [LOCK_IDLE_TIMEOUT_MS]);
+                }
+                assert_eq!(Power::load(&reg).unwrap().lock_idle_timeout_ms, None);
+
+                let reg = damaged_registry(stored, &[LOCK_BEFORE_SLEEP], &bytes);
+                for known in [None, Some(&off), Some(&on)] {
+                    let policy = Policy::load(&reg, known).unwrap();
+                    assert!(policy.power.lock_before_sleep);
+                    assert_eq!(policy.power.locker_command, stored.locker_command);
+                    assert_eq!(policy.damaged, [LOCK_BEFORE_SLEEP]);
+                }
+            }
+        }
+    }
+
+    /// What says so itself still does, and so does a daemon that has no such key.
+    #[test]
+    fn a_policy_that_can_be_read_is_what_is_set() {
+        let off = Power {
+            locker_command: None,
+            lock_idle_timeout_ms: None,
+            lock_before_sleep: false,
+        };
+        let policy = Policy::load(&damaged_registry(&off, &[], &[]), None).unwrap();
+        assert_eq!((policy.power, policy.damaged), (off, Vec::new()));
+
+        let empty = icedtea_registry::Schema::new(Vec::new()).unwrap();
+        let store = icedtea_registry::Store::in_memory(empty).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let policy = Policy::load(&reg, None).unwrap();
+        assert_eq!(
+            (policy.power, policy.damaged),
+            (Power::default(), Vec::new())
+        );
+        let gone = Registry::direct_failing(
+            std::sync::Arc::new(std::sync::Mutex::new(
+                icedtea_registry::Store::in_memory(crate::schema()).unwrap(),
+            )),
+            |call, path| call == "get" && path == LOCK_IDLE_TIMEOUT_MS,
+        );
+        let err = Policy::load(&gone, None).expect_err("it does not answer");
+        assert!(!is_damage(&err), "{err}");
     }
 }

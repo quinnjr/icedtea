@@ -220,9 +220,17 @@ that but the person in front of it. So what the user can do does not depend on i
   the notice, and may lose unsaved work. The other choice is to leave the desktop of
   everyone whose registry is down open to whoever opens the lid. Known to have no
   locker, the session is not locked, as nothing could unlock it.
+- *A damaged lock setting* (one that does not decode, or is of another type) says
+  nothing, least of all not to lock. So whoever locks does not read the policy as
+  Settings does, where such a key counts as its default. A damaged `locker_command`
+  is a policy that is not known, unless a locker was known before, which is kept.
+  A damaged `lock_idle_timeout_ms` counts as the one known before, or else 10
+  minutes, and a damaged `lock_before_sleep` as yes: with a locker that is known,
+  the rest must not keep it from locking. Only a key the registry daemon does not
+  know, as it is older, has its default. The user is told which it is.
 - *If locking is not available*, the user gets a notification that stays: when a
-  lock was asked for and there is no locker, when the policy cannot be read, when
-  a locker does not lock, when another program has the daemon's name, and when the
+  lock was asked for and there is no locker, when the policy cannot be read or a
+  part of it is damaged, when a locker does not lock, when another program has the daemon's name, and when the
   machine slept unlocked. One that no notification daemon took is tried again until
   one does; of several, the last.
   It is on the screen once the shell draws notifications (B3); until then only

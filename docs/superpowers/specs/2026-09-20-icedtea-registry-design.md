@@ -163,7 +163,9 @@ daemon does not know (it still runs from before an update added the key), or
 whose stored value is damaged or of another type, counts as that key's own
 default, with a warning. The load fails only when the registry does not answer:
 a client that fell back to defaults for everything could then save them over
-what is stored.
+what is stored. The lock policy is the exception: whoever locks reads it through
+`power::follow`, where a damaged key never counts as "do not lock" (see the session
+spec).
 
 ### Per-field keys
 

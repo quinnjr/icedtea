@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::LockFlow;
 use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind};
@@ -227,8 +228,9 @@ fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<(
     let started = Instant::now();
     let mut is_known = false;
     let mut was_told = false;
-    icedtea_registry_schema::power::follow(None, move |power| match power {
-        Ok(power) => {
+    let mut told_damaged = Vec::new();
+    power::follow(None, move |policy| match policy {
+        Ok(Policy { power, damaged }) => {
             is_known = true;
             let locker = power.locker_command.as_deref().unwrap_or("(none)");
             tracing::info!(locker, "read the power policy");
@@ -236,8 +238,25 @@ fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<(
             let has_locker = power.locker_command.is_some();
             idle.set_timeout(power.lock_idle_timeout_ms);
             flow.set_policy(power);
+            if !damaged.is_empty() {
+                tracing::error!(?damaged, "damaged lock settings; locking all the same");
+                if has_locker && damaged != told_damaged {
+                    flow.tell(Trouble::PolicyDamaged);
+                }
+            }
+            told_damaged = damaged;
             if wants_idle_lock && !has_locker {
                 flow.tell_no_locker_once();
+            }
+        }
+        // There may be a locker, so it does not count as there being none. Trying again
+        // does not help, so the user hears of it at once.
+        Err(err) if power::is_damage(&err) => {
+            tracing::error!(%err, "the locker_command is damaged; trying again");
+            is_known = false;
+            flow.forget_policy(Trouble::LockerDamaged);
+            if !std::mem::replace(&mut was_told, true) {
+                flow.tell(Trouble::LockerDamaged);
             }
         }
         // What was known before still holds.

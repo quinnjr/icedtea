@@ -17,6 +17,10 @@ pub enum Trouble {
     NoLocker,
     /// The settings that would name it cannot be read.
     NoPolicy,
+    /// The setting that would name it is damaged.
+    LockerDamaged,
+    /// Another setting of when to lock is damaged, and what locks stands in for it.
+    PolicyDamaged,
     /// The locker does not lock.
     NotLocking,
     /// The machine slept, and was not locked in time.
@@ -29,6 +33,7 @@ impl Trouble {
     fn title(self) -> &'static str {
         match self {
             Self::NameTaken => "Locking may not work",
+            Self::PolicyDamaged => "A lock setting is damaged",
             _ => "This computer is not locked",
         }
     }
@@ -40,6 +45,12 @@ impl Trouble {
             }
             Self::NoPolicy => {
                 "The settings cannot be read, so it is not known how to lock this computer. It is locked as soon as they can be."
+            }
+            Self::LockerDamaged => {
+                "The lock command that is set is damaged, so it is not known how to lock this computer. Running “registry unset /org/icedtea/power/locker_command” clears it, so that it can be set again."
+            }
+            Self::PolicyDamaged => {
+                "When to lock this computer cannot be read in full. What cannot be is taken for yes: it is locked before sleep, or when idle for as long as was set before, or else ten minutes. Running “registry reset /org/icedtea/power” clears the lock settings, the lock command too."
             }
             Self::NotLocking => {
                 "The lock screen was started several times and did not lock this computer. Check the lock command in the power settings."

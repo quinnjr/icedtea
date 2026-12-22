@@ -286,7 +286,8 @@ pub struct LockFlow {
     logind: SharedLogind,
     wm: SharedWm,
     /// `None` until it could be read, which is not the same as having no locker.
-    policy: Mutex<Option<Power>>,
+    /// Or why it is not known.
+    policy: Mutex<Result<Power, Trouble>>,
     poll_interval: Duration,
     budget: Duration,
     /// Shows the user what is wrong.
@@ -382,7 +383,7 @@ impl LockFlow {
         Self {
             logind,
             wm,
-            policy: Mutex::new(policy),
+            policy: Mutex::new(policy.ok_or(Trouble::NoPolicy)),
             poll_interval,
             budget,
             tell: OnceLock::new(),
@@ -415,14 +416,26 @@ impl LockFlow {
 
     /// Go by this policy from now on. What was to be locked meanwhile, is.
     pub fn set_policy(&self, policy: Power) {
-        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(policy);
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = Ok(policy);
         self.told_no_locker.store(false, Ordering::Relaxed);
         self.bell.retry_now();
     }
 
+    /// The policy is not known any more, for this reason. What is to be locked is, once
+    /// there is one again.
+    pub fn forget_policy(&self, why: Trouble) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = Err(why);
+    }
+
     fn policy(&self) -> Option<Power> {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        policy.clone()
+        policy.clone().ok()
+    }
+
+    /// What to tell the user if a lock was asked for and there is no policy.
+    fn why_unknown(&self) -> Trouble {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.as_ref().err().copied().unwrap_or(Trouble::NoPolicy)
     }
 
     /// Have `tell` show the user when locking does not work.
@@ -722,7 +735,7 @@ impl LockFlow {
             LockAttempt::Unknown => {
                 tracing::error!("the session is locked once the settings could be read");
                 self.bell.lock_requested(None, is_idle);
-                self.tell(Trouble::NoPolicy);
+                self.tell(self.why_unknown());
             }
             LockAttempt::Refused => {
                 tracing::error!(
