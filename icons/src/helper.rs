@@ -38,13 +38,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, pidfd_open, prlimit};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, pidfd_open, prlimit, setrlimit};
 
 use crate::picture::Picture;
 use crate::render::pixel_size;
@@ -67,12 +67,16 @@ pub const MAX_SIZES: usize = 32;
 /// (some of Adwaita's own icons take a tenth of that), 512 MiB of address space
 /// (enough for a photo of 24 megapixels), and nothing to leave behind.
 const CPU_SECONDS: u64 = 1;
-const LIMITS: [(Resource, u64); 4] = [
+const LIMITS: [(Resource, u64); 3] = [
     (Resource::As, 512 * 1024 * 1024),
     (Resource::Core, 0),
     (Resource::Fsize, 0),
-    (Resource::Nofile, 16),
 ];
+
+/// How many descriptors a helper may have. It says so itself, once it has
+/// closed what it inherited: until then that may be more, and its libraries are
+/// still to be opened.
+const DESCRIPTORS: u64 = 16;
 
 /// The variables a helper keeps: where icon themes are, and the libraries this
 /// program was itself started with.
@@ -201,7 +205,8 @@ fn be_helper(draw: Draw) -> Option<()> {
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
     rustix::thread::set_no_new_privs(true).ok()?;
-    close_inherited()?;
+    close_inherited();
+    setrlimit(Resource::Nofile, no_more_than(DESCRIPTORS)).ok()?;
     let mut request = Vec::new();
     std::io::stdin().read_to_end(&mut request).ok()?;
     let job = Job::from_bytes(&request)?;
@@ -216,24 +221,37 @@ fn be_helper(draw: Draw) -> Option<()> {
 
 /// Close every descriptor but the standard three. Whatever library left one
 /// open for its children, a GPU or an input device, it was not for this one.
-fn close_inherited() -> Option<()> {
-    let dir = Path::new("/proc/self/fd");
-    let listed: Vec<i32> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|fd| fd.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|fd| *fd > 2)
-        .collect();
-    // All but the one the listing itself was read from.
-    let open = |fd: &i32| dir.join(fd.to_string()).symlink_metadata().is_ok();
-    for fd in listed.into_iter().filter(open) {
-        // SAFETY: this is the start of `main` in a process with one thread,
-        // and none of its code has opened anything that is still open: there
-        // is no owner to close these from under.
-        unsafe {
-            rustix::io::close(fd);
+///
+/// This opens nothing, not even the list of them: they may be all that the
+/// limit on this process allows.
+fn close_inherited() {
+    // SAFETY: this is the start of `main` in a process with one thread, and
+    // none of its code has opened anything that is still open: there is no
+    // owner to close these from under.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) != 0 {
+            close_each(3..MOST_DESCRIPTORS);
         }
     }
-    Some(())
+}
+
+/// The most descriptors that Linux lets a process have, unless it is told
+/// otherwise (`fs.nr_open`).
+const MOST_DESCRIPTORS: i32 = 1 << 20;
+
+/// What `close_range` does, for a kernel or a sandbox that has none (it is in
+/// Linux since 5.9).
+///
+/// # Safety
+///
+/// Nothing may own a descriptor in `range`.
+unsafe fn close_each(range: std::ops::Range<i32>) {
+    for fd in range {
+        // SAFETY: the caller's. It fails for a number that is not in use.
+        unsafe {
+            libc::close(fd);
+        }
+    }
 }
 
 /// Draw `job` from the user's icon theme, or the file it names.
@@ -428,17 +446,20 @@ fn stuck() -> MutexGuard<'static, Vec<Child>> {
     stuck
 }
 
+fn no_more_than(most: u64) -> Rlimit {
+    Rlimit {
+        current: Some(most),
+        maximum: Some(most),
+    }
+}
+
 /// Set limits on `child`, send it the `request` that `job` is, and take what
 /// it says until it ends or `deadline` comes.
 fn ask(child: &mut Child, job: &Job, request: &[u8], deadline: Instant) -> Option<Vec<u8>> {
     let pid = Pid::from_child(child);
     let seconds = CPU_SECONDS * job.sizes.len() as u64;
     for (resource, most) in LIMITS.into_iter().chain([(Resource::Cpu, seconds)]) {
-        let limit = Rlimit {
-            current: Some(most),
-            maximum: Some(most),
-        };
-        if let Err(err) = prlimit(Some(pid), resource, limit) {
+        if let Err(err) = prlimit(Some(pid), resource, no_more_than(most)) {
             tracing::warn!(%err, "a helper takes no limits");
             return None;
         }
@@ -504,6 +525,25 @@ fn gone_within(child: &Child, grace: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation check: leave the last one, or stop at one that is not in use.
+    #[test]
+    fn every_descriptor_in_a_range_is_closed() {
+        let file = std::fs::File::open("/dev/null").expect("opened");
+        // Far above what another test here has open.
+        let fds = [800, 801, 805].map(|at| {
+            use std::os::fd::IntoRawFd as _;
+            let copy = rustix::io::fcntl_dupfd_cloexec(&file, at).expect("a copy");
+            copy.into_raw_fd()
+        });
+        assert_eq!(fds, [800, 801, 805]);
+        // SAFETY: nothing owns them any more.
+        unsafe { close_each(800..806) };
+        for fd in fds {
+            let open = PathBuf::from(format!("/proc/self/fd/{fd}"));
+            assert!(open.symlink_metadata().is_err(), "{fd}");
+        }
+    }
 
     // Mutation check: write or read any field in another order or width.
     #[test]

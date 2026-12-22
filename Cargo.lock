@@ -1459,6 +1459,7 @@ name = "icedtea-icons"
 version = "0.1.0"
 dependencies = [
  "icedtea-desktop-entry",
+ "libc",
  "rustix 1.1.7",
  "skia-rs-safe",
  "tempfile",

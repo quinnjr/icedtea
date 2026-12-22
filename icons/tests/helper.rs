@@ -128,16 +128,20 @@ fn a_helper_that_misbehaves_draws_nothing_and_is_gone() {
 
 /// What a helper starts with: nothing of the program's but its limits, set
 /// before the request is sent, with a second of processor time for each size.
+/// That on descriptors is a real one's own (`shell/tests/icon_helper.rs`): set
+/// from here it would hold before or after it has opened its libraries, and
+/// closed what it inherited, as luck has it.
 ///
-/// Mutation check: drop any of `LIMITS`, `env_clear` or `current_dir`.
+/// Mutation check: drop any of `LIMITS`, set that on descriptors here, drop `env_clear` or `current_dir`.
 #[test]
 fn a_helper_has_limits_and_nothing_else() {
     let dir = tempfile::tempdir().expect("tempdir");
     let script = format!(
         r#"request=$(tail -c 9)
-limits="$(ulimit -t) $(ulimit -v) $(ulimit -c) $(ulimit -f) $(ulimit -n) $(ulimit -Ht) $(ulimit -Hv)"
+limits="$(ulimit -t) $(ulimit -v) $(ulimit -c) $(ulimit -f) $(ulimit -Ht) $(ulimit -Hv)"
 [ "$request" = /icon.png ] || exit
-[ "$limits" = "2 524288 0 0 16 2 524288" ] || exit
+[ "$limits" = "2 524288 0 0 2 524288" ] || exit
+[ "$(ulimit -n)" != 16 ] || exit
 [ "$1 $PWD" = "--decode-icon /" ] || exit
 [ "$(compgen -e | grep -vxE 'HOME|XDG_(CONFIG_HOME|DATA_HOME|DATA_DIRS)|LD_LIBRARY_PATH|RAYON_NUM_THREADS|PWD|SHLVL|_|OLDPWD' | wc -l)" = 0 ] || exit
 {HEAD}; head -c {BYTES} /dev/zero; {HEAD}; exec head -c 1024 /dev/zero"#

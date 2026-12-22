@@ -96,6 +96,62 @@ fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
     );
 }
 
+/// It has its own limit on descriptors by the time it waits for its request.
+///
+/// Mutation check: leave the limit out.
+#[test]
+fn a_helper_may_not_have_many_descriptors() {
+    use std::process::{Command, Stdio};
+
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_icedtea-shell"))
+        .arg(icedtea_ui::icons::helper::HELPER_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("started");
+    let limits = format!("/proc/{}/limits", helper.id());
+    let limited = || {
+        let limits = std::fs::read_to_string(&limits).expect("it waits");
+        let files = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"));
+        files.is_some_and(|line| line.split_whitespace().skip(3).take(2).eq(["16", "16"]))
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while !limited() {
+        assert!(Instant::now() < end, "it has no limit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(helper.stdin.take());
+    helper.wait().expect("over");
+}
+
+/// However many descriptors a library left open for its children: more than a
+/// helper is allowed to have.
+///
+/// Mutation check: set the limit before they are closed.
+#[test]
+fn what_a_helper_inherits_does_not_keep_it_from_drawing() {
+    let dir = TempDir::new("helper-inherits");
+    let good = dir.path().join("good.svg");
+    std::fs::write(&good, svg(RED)).expect("written");
+    let program = dir.path().join("leaves-them-open");
+    let shell = env!("CARGO_BIN_EXE_icedtea-shell");
+    let script = format!(
+        r#"#!/bin/bash
+for fd in {{3..60}}; do eval "exec $fd</dev/null"; done
+exec {shell} "$@""#
+    );
+    std::fs::write(&program, script).expect("written");
+    let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, may_run).expect("executable");
+    let job = job(&good.to_string_lossy());
+    let drawing = Helper::new(program).draw(&job, Instant::now() + Duration::from_secs(20));
+    let pictures = |piece: &Piece| matches!(piece, Piece::Picture { .. });
+    assert_eq!(drawing.end, End::Finished);
+    assert_eq!(drawing.pieces.iter().filter(|p| pictures(p)).count(), 2);
+}
+
 /// A document is one whatever it is called, a symbolic one has the colours it
 /// was asked for in, and a name is looked up in the user's theme.
 ///

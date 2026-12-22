@@ -265,7 +265,10 @@ impl Entry {
                 found,
             };
             news |= match self.answers.get(size).map(|old| &old.found) {
-                Some(old) => old.picture() != answer.found.picture(),
+                // One that was dropped could be drawn again, until now.
+                Some(old) => {
+                    matches!(old, Found::Dropped) || old.picture() != answer.found.picture()
+                }
                 None => true,
             };
             let old = self.answers.insert(*size, answer);
@@ -629,6 +632,23 @@ mod tests {
         entry.want(SIZE, true);
         assert!(entry.wanted.is_empty());
         assert_eq!(entry.without(), Look::Nothing);
+    }
+
+    /// That a picture which was dropped is not to be had any more is news: until
+    /// then its icon was one that can be drawn.
+    // Mutation check: compare the pictures alone.
+    #[test]
+    fn the_end_of_a_dropped_picture_is_news() {
+        let mut entry = Entry::new(Instant::now());
+        entry.want(SIZE, true);
+        run(&mut entry, drawing(vec![picture(1)], End::Finished));
+        entry.answers.get_mut(&SIZE).expect("drawn").found = Found::Dropped;
+        for news in [true, false] {
+            entry.epoch += 1;
+            entry.want(SIZE, true);
+            let gone = drawing(vec![Piece::Nothing { version: 2 }], End::Finished);
+            assert_eq!(run(&mut entry, gone), (news, 0));
+        }
     }
 
     /// A stuck helper is not given company.
