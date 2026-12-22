@@ -912,6 +912,64 @@ fn a_covered_x11_title_bar_stays_covered() {
     }
 }
 
+/// An X11 window that draws its own title bar shows nothing of ours.
+///
+/// Mutation check: disable the nodes before all of them are made in
+/// `Wayland::sync_ssd` and the close button is on the window.
+#[test]
+fn an_undecorated_x11_window_has_no_buttons_on_it() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!(
+            "SKIP: Xwayland is not installed on this host; the X11 title bar test cannot run"
+        );
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY (Xwayland unavailable)");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = conn.generate_id().expect("a window id");
+    let white = CreateWindowAux::new().background_pixel(screen.white_pixel);
+    let (root, visual) = (screen.root, screen.root_visual);
+    let class = WindowClass::INPUT_OUTPUT;
+    let depth = COPY_DEPTH_FROM_PARENT;
+    conn.create_window(depth, win, root, 0, 0, 300, 200, 0, class, visual, &white)
+        .expect("create it");
+    // What GTK's own windows are called: they are taken to draw their own.
+    let name = b"org.gtk.test\0org.gtk.test\0";
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        name,
+    )
+    .expect("set WM_CLASS");
+    conn.map_window(win).expect("map it");
+    conn.flush().expect("flush");
+    let at = poll_for_window(&comp, map_timeout()).expect("a window");
+    let at = at.geometry;
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let frame = screen.capture();
+        let px = |x: i32, y: i32| frame.rgb(x as usize, y as usize);
+        // The middle, once it is painted; then the top edge, all along.
+        if px(at.x + at.width / 2, at.y + at.height / 2) == [255; 3] {
+            for x in at.x + 1..at.x + at.width - 1 {
+                assert_eq!(px(x, at.y + 6), [255; 3], "at {x} of {at:?}");
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "it was never painted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// M2 arm — WM-INITIATED close. `CloseWindow(id)` on a managed X11 window makes
 /// the WM ask the client to close through `close_xwayland_surface`; a client
 /// advertising `WM_DELETE_WINDOW` receives that message (the client-observable

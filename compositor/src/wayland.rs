@@ -1153,8 +1153,8 @@ impl Wayland {
     ) {
         if !ssd || !visible {
             // An X11 window's nodes have a place among the windows, which new
-            // ones would not get back.
-            // It gets them now if it has none, so that they have it too.
+            // ones would not get back. It is given them now if it has none,
+            // while it is on top.
             if !matches!(self.backend(id), Some(AnyWindowBackend::X11(_))) {
                 self.remove_ssd(id);
                 return;
@@ -1219,7 +1219,6 @@ impl Wayland {
                 },
             );
         }
-        self.show_ssd(id, ssd && visible);
         let Some(visual) = self.ssd.get_mut(&id) else {
             return;
         };
@@ -1338,6 +1337,8 @@ impl Wayland {
                 visual.title_generation = None;
             }
         }
+        // Last, for the nodes just made too.
+        self.show_ssd(id, ssd && visible);
     }
 
     /// Enable or disable `id`'s SSD nodes, where they are.
