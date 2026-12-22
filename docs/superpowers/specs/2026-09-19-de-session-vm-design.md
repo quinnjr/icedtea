@@ -262,7 +262,9 @@ one on: the preferred mode, or else any other that it has; then the saved mode,
 scale, transform and position, each of which may fail by itself. Whatever switches
 one on or off is told to the clients that arrange outputs.
 
-- One that is disabled in the settings is not lit at login either.
+- One that is disabled in the settings is not lit at login either. A client that
+  enables it then has to name a mode, as the settings app does, for it never had
+  one: `wlr-randr --on` fails without `--preferred`, inside `wlr`.
 - Disabling one that is powered off is saved like any other. A client that changes
   one output has to repeat the state of all of them, so an output that is only
   repeated as off, along with a change to another, stays powered off.
