@@ -145,6 +145,10 @@ fn migrate(store: &Store, config_db: &Path) {
         }
     }
     if matches!(config_db.try_exists(), Ok(false)) {
+        // There is nothing to take over, now or later.
+        if let Err(err) = store.stamp_schema_version(SCHEMA_VERSION) {
+            tracing::warn!(%err, "could not record the version of the settings");
+        }
         return;
     }
     let from = config_db.display();

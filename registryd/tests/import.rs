@@ -186,6 +186,15 @@ fn the_first_start_takes_over_the_old_settings_once() {
     assert_eq!(desk.stored(BAR_HEIGHT), None);
 }
 
+/// There is no reason to keep note of what is reset for an import that will not be.
+#[test]
+fn a_registry_without_old_settings_has_a_version_too() {
+    let Some(desk) = Desk::new() else { return };
+    drop(desk.serve(&[]));
+    let version = desk.store().schema_version().expect("read");
+    assert!(version.is_some());
+}
+
 /// The first start could not read the old settings, and the user went on to
 /// change some.
 #[test]
