@@ -227,8 +227,12 @@ outside a workspace.
 
 ### Fullscreen
 
-A focused fullscreen window hides the bar (config toggle) and suppresses SSD;
-notification and tray overlays still float above it.
+A fullscreen window hides the bar of its output (config toggle) and suppresses SSD;
+notification and tray overlays still float above it. What counts is the window that is
+painted on top there, focused or not: the bar is hidden while that one is fullscreen, or
+is an X11 window whose parents (`WM_TRANSIENT_FOR`) lead to one that is fullscreen on the
+same output. Any other window over it brings the bar back, also one of the same program.
+Known: so does a dialog of a Wayland window, as wlr does not expose its parent yet.
 
 ## Shell design
 
