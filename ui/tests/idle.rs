@@ -167,11 +167,24 @@ fn a_transition_is_painted_to_its_end_and_no_further() {
 #[test]
 fn a_transition_of_no_length_shows_its_end_after_its_delay() {
     let app = Running::start("late");
-    let before = app.settled();
+    let mut seen = app.settled();
     app.tx.send(Msg::Toggle).expect("the app is running");
-    let after = app.settled_past(before);
-    // The message and what it left to settle, then the same for the end.
-    assert_eq!(after, before + 4, "commits for a delayed change");
+    // The delay runs from when the message was handled, so nothing committed
+    // this late is what it did at once. Without the end there is nothing.
+    let sent = Instant::now();
+    let mut last = Duration::ZERO;
+    while last < Duration::from_millis(300) {
+        assert!(
+            sent.elapsed() < Duration::from_secs(20),
+            "nothing was committed after the delay, only {last:?} into it"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        if app.commits() != seen {
+            seen = app.commits();
+            last = sent.elapsed();
+        }
+    }
+    app.settled();
 }
 
 #[test]

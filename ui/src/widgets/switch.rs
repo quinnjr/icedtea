@@ -50,8 +50,11 @@ impl<Msg: Clone + 'static> SwitchExt<Msg> for View<Msg> {
 pub struct SwitchC {
     /// `GtkSwitch:active`.
     pub active: bool,
-    /// Grab offset within the slider while dragging.
-    pub drag: Option<f32>,
+    /// Where the button went down, while it is held.
+    pub press: Option<(f32, f32)>,
+    /// Whether the pointer has since moved far enough for a drag. Until then
+    /// the press is a click, whatever the slider is doing.
+    pub dragging: bool,
     /// Slider position, `0.0` (off) to `1.0` (on).
     pub slide: f32,
     /// The `slider` subnode.
@@ -87,7 +90,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
         let active = props.bool(PropName::Active, false);
         let mut this = SwitchC {
             active,
-            drag: None,
+            press: None,
+            dragging: false,
             slide: if active { 1.0 } else { 0.0 },
             slider,
             on_image,
@@ -125,7 +129,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.press.is_some()
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
@@ -134,24 +138,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
             .allocation(cx.node)
             .map(|a| Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
         // A drag past the midpoint toggles; a plain click toggles too.
-        if let (Event::PointerMotion { local }, Some(rect), Some(_)) = (ev, bounds, self.drag) {
-            if rect.width > 0.0 {
+        if let (Event::PointerMotion { local }, Some(rect), Some(press)) = (ev, bounds, self.press)
+        {
+            self.dragging |= crate::dnd::beyond_threshold(press, *local);
+            if self.dragging && rect.width > 0.0 {
                 self.slide = (local.0 / rect.width).clamp(0.0, 1.0);
             }
             return Vec::new();
         }
-        if matches!(
-            ev,
-            Event::PointerDown {
-                button: crate::window::layer::BTN_LEFT,
-                ..
-            }
-        ) {
-            self.drag = Some(0.0);
+        if let Event::PointerDown {
+            button: crate::window::layer::BTN_LEFT,
+            local,
+            ..
+        } = ev
+        {
+            self.press = Some(*local);
+            self.dragging = false;
         }
         let clicked = self.pointer.observe(cx.node, ev, bounds);
         if matches!(ev, Event::PointerCancel) {
-            self.drag = None;
+            self.press = None;
+            self.dragging = false;
             self.apply(cx.node);
         }
         if matches!(
@@ -161,9 +168,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
                 ..
             }
         ) {
-            let dragged = self.drag.take().is_some();
-            let next = if dragged && (self.slide - if self.active { 1.0 } else { 0.0 }).abs() > 0.25
-            {
+            self.press = None;
+            let next = if std::mem::take(&mut self.dragging) {
                 self.slide >= 0.5
             } else if clicked {
                 !self.active
@@ -195,8 +201,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        // Held, the slider is where the pointer put it.
-        if self.drag.is_some() {
+        // Dragged, the slider is where the pointer put it.
+        if self.dragging {
             self.last_tick = None;
             return Vec::new();
         }
@@ -222,7 +228,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SwitchC {
     }
 
     fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        (self.drag.is_none() && (self.target - self.slide).abs() > f32::EPSILON)
+        (!self.dragging && (self.target - self.slide).abs() > f32::EPSILON)
             .then_some(Duration::ZERO)
     }
 
@@ -265,8 +271,9 @@ mod tests {
 
     use super::SwitchC;
     use crate::css::node::Node;
-    use crate::view::{Controller, Kind, Prop, PropName, Props};
+    use crate::view::{Controller, Event, Kind, Prop, PropName, Props};
     use crate::widgets::{Headless, build_widget};
+    use crate::window::layer::BTN_LEFT;
 
     /// Whoever pauses halfway through a drag finds the slider where they left
     /// it, and past the midpoint it still toggles.
@@ -275,7 +282,8 @@ mod tests {
         let node = Node::new("switch");
         let mut hx = Headless::new();
         let mut c = <SwitchC as Controller<()>>::build(&node, &Props::default(), &mut hx.cx());
-        c.drag = Some(0.0);
+        c.press = Some((0.0, 0.0));
+        c.dragging = true;
         c.slide = 0.9;
         let mut now = Duration::ZERO;
         for _ in 0..20 {
@@ -288,6 +296,82 @@ mod tests {
             now += Duration::from_millis(16);
         }
         assert!((c.slide - 0.9).abs() < f32::EPSILON, "slid to {}", c.slide);
+    }
+
+    fn event(c: &mut SwitchC, hx: &mut Headless, node: &Node, ev: Event) -> bool {
+        Controller::<()>::on_event(c, &ev, &mut hx.event_cx(node));
+        c.active
+    }
+
+    fn press(at: f32) -> Event {
+        Event::PointerDown {
+            button: BTN_LEFT,
+            local: (at, 5.0),
+            serial: 1,
+        }
+    }
+
+    fn release(at: f32) -> Event {
+        Event::PointerUp {
+            button: BTN_LEFT,
+            local: (at, 5.0),
+            serial: 2,
+        }
+    }
+
+    fn placed() -> (Node, Headless, SwitchC) {
+        let root = Node::new("box");
+        let node = Node::new("switch");
+        root.append_child(&node);
+        let mut hx = Headless::new();
+        let c = <SwitchC as Controller<()>>::build(&node, &Props::default(), &mut hx.cx());
+        // 600 px wide.
+        hx.place_rows(&root, 24.0);
+        (node, hx, c)
+    }
+
+    /// A press is a click until the pointer moves, so the second one toggles
+    /// back though the slider is still on its way from the first.
+    #[test]
+    fn a_second_click_during_the_slide_toggles_back() {
+        let (node, mut hx, mut c) = placed();
+        let mut now = Duration::ZERO;
+        event(&mut c, &mut hx, &node, press(20.0));
+        assert!(event(&mut c, &mut hx, &node, release(20.0)));
+        for _ in 0..8 {
+            Controller::<()>::tick(&mut c, now, &mut hx.event_cx(&node));
+            now += Duration::from_millis(16);
+        }
+        assert!(c.slide > 0.3 && c.slide < 0.75, "mid-slide: {}", c.slide);
+        event(&mut c, &mut hx, &node, press(20.0));
+        // Not held still by a press alone, nor moved by a hand that trembles.
+        assert!(Controller::<()>::next_deadline(&c, now).is_some());
+        let before = c.slide;
+        event(
+            &mut c,
+            &mut hx,
+            &node,
+            Event::PointerMotion { local: (23.0, 5.0) },
+        );
+        assert!((c.slide - before).abs() < f32::EPSILON);
+        assert!(!event(&mut c, &mut hx, &node, release(23.0)));
+    }
+
+    /// Where a drag ends is what counts, wherever it has been.
+    #[test]
+    fn a_drag_toggles_by_the_half_it_ends_in() {
+        let (node, mut hx, mut c) = placed();
+        for (to, on) in [(450.0, true), (360.0, true), (90.0, false), (270.0, false)] {
+            let from = if c.active { 570.0 } else { 30.0 };
+            event(&mut c, &mut hx, &node, press(from));
+            for local in [(300.0, 5.0), (to, 5.0)] {
+                event(&mut c, &mut hx, &node, Event::PointerMotion { local });
+            }
+            assert_eq!(event(&mut c, &mut hx, &node, release(to)), on, "to {to}");
+            // Let go, it slides the rest of the way.
+            let due = Controller::<()>::next_deadline(&c, Duration::ZERO);
+            assert!(due.is_some(), "stuck at {}", c.slide);
+        }
     }
 
     /// The loop sleeps while nothing happens, so the tick before a toggle can
