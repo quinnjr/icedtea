@@ -432,6 +432,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             // Only while it is being edited: otherwise scrolling a page past a
             // spin button would change its value instead.
             if !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
+                // It is not told when the focus is in a popup, nor when it is back.
+                self.scrolled = 0.0;
                 return Vec::new();
             }
             let steps = self.steps_scrolled(scroll);
