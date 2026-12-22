@@ -1961,7 +1961,7 @@ pub fn is_hidden(tree: &crate::layout::LayoutTree, node: &Node) -> bool {
 /// Whether the pressed widget, or one between it and `source`, is moving
 /// something of its own: the press is its drag, not the source's.
 fn drags_itself<Msg: Clone + 'static>(rt: &Runtime<Msg>, source: &Node) -> bool {
-    let Some(pressed) = rt.grab.target() else {
+    let Some(pressed) = held(rt) else {
         return false;
     };
     path_to(&rt.instances, &pressed)
@@ -2211,14 +2211,20 @@ fn route<Msg: Clone + 'static>(
     out
 }
 
+/// The node that whatever becomes of the press that began the grab is for: the
+/// one that was pressed, or the innermost around it that is still in the tree. A
+/// text that went while the button around it is held leaves the press to that
+/// button. `None` while nothing is pressed.
+fn held<Msg: Clone + 'static>(rt: &Runtime<Msg>) -> Option<Node> {
+    let pressed = rt.grab.target()?;
+    let alive = |node: &&Node| !path_to(&rt.instances, node).is_empty();
+    let left = rt.grab_path.iter().rev().find(alive).cloned();
+    Some(left.unwrap_or(pressed))
+}
+
 /// The node an event at `(x, y)` is aimed at, and the point in its own space.
 fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node, (f32, f32))> {
-    if let Some(pressed) = rt.grab.target() {
-        // A text that went while the button around it is held leaves the press
-        // to that button.
-        let alive = |node: &&Node| !path_to(&rt.instances, node).is_empty();
-        let left = rt.grab_path.iter().rev().find(alive).cloned();
-        let target = left.unwrap_or(pressed);
+    if let Some(target) = held(rt) {
         let local = rt
             .layout
             .allocation(&target)
@@ -2394,7 +2400,7 @@ fn route_surface<Msg: Clone + 'static>(
                     DragTransition::BeganDragging => {
                         // The press is over for everything it reached, not
                         // just the source: no release will follow it.
-                        let pressed = rt.grab.target().unwrap_or_else(|| drag.source.clone());
+                        let pressed = held(rt).unwrap_or_else(|| drag.source.clone());
                         pending.push((pressed, Event::PointerCancel));
                         pending.push((drag.source.clone(), Event::DragStart));
                         // §7: offer the drag to the compositor seat. The

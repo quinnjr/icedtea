@@ -637,22 +637,27 @@ fn a_drag_from_a_childs_label_drags_the_button_around_it() {
 }
 
 /// Run `steps` with `child` filling a draggable row, against a sheet that
-/// paints whatever is held red. Also says which captured frames show red.
+/// paints whatever is held red. Also says which captured frames show red. The
+/// child is told whether the message "show" has come.
 fn in_a_draggable_row(
-    child: fn() -> View<String>,
+    child: fn(bool) -> View<String>,
     steps: Vec<ScriptStep<String>>,
 ) -> (Vec<String>, Vec<bool>) {
     let log: Rc<RefCell<Vec<String>>> = Rc::default();
     let sink = Rc::clone(&log);
     let frames = App::new(
-        (),
-        move |(): &mut (), msg: String| {
-            sink.borrow_mut().push(msg);
+        false,
+        move |shown: &mut bool, msg: String| {
+            if msg == "show" {
+                *shown = true;
+            } else {
+                sink.borrow_mut().push(msg);
+            }
             Cmd::None
         },
-        move |(): &()| {
+        move |shown: &bool| {
             widget(Kind::ListBoxRow)
-                .child(child().hexpand(true).vexpand(true).key("child"))
+                .child(child(*shown).hexpand(true).vexpand(true).key("child"))
                 .drag_source("payload")
                 .on_drag_start("drag".to_owned())
         },
@@ -700,11 +705,11 @@ fn at(x: f64, y: f64) -> ScriptStep<String> {
 #[test]
 fn a_widget_dragged_by_the_row_around_it_does_not_stay_pressed() {
     use icedtea_ui::widgets::{check_button, link_button, toggle_button};
-    type Child = fn() -> View<String>;
+    type Child = fn(bool) -> View<String>;
     let children: [(&str, Child); 3] = [
-        ("check", || check_button::check_button("a label")),
-        ("toggle", || toggle_button::toggle_button("a label")),
-        ("link", || {
+        ("check", |_| check_button::check_button("a label")),
+        ("toggle", |_| toggle_button::toggle_button("a label")),
+        ("link", |_| {
             link_button::link_button("about:blank", "a label")
         }),
     ];
@@ -727,12 +732,41 @@ fn a_widget_dragged_by_the_row_around_it_does_not_stay_pressed() {
     }
 }
 
+/// Nor does one whose text, which is what was pressed, was gone by the time the
+/// drag began: a next view had none.
+///
+/// Mutation check: have the drag cancel the press of `rt.grab.target()` itself.
+#[test]
+fn a_button_dragged_after_its_pressed_text_went_does_not_stay_pressed() {
+    use icedtea_ui::view::builders::{button_from, label};
+    let (log, red) = in_a_draggable_row(
+        |shown| {
+            let text = (!shown).then(|| label("a label").hexpand(true).vexpand(true));
+            button_from(box_(Orientation::Horizontal, text))
+        },
+        vec![
+            ScriptStep::Capture,
+            at(100.0, 24.0),
+            step(true),
+            ScriptStep::Capture,
+            ScriptStep::Message("show".to_owned()),
+            ScriptStep::Capture,
+            to(130.0, 24.0),
+            step(false),
+            to(100.0, 24.0),
+            ScriptStep::Capture,
+        ],
+    );
+    assert_eq!(log, ["drag"]);
+    assert_eq!(red, [false, true, true, false]);
+}
+
 /// Holding a stepper repeats it; dragging the row away ends that.
 #[test]
 fn a_spin_button_dragged_by_the_row_around_it_stops_counting() {
     use std::time::Duration;
     let (log, _) = in_a_draggable_row(
-        || {
+        |_| {
             icedtea_ui::widgets::spin_button::spin_button(0.0, 0.0, 100.0)
                 .on_value_changed(|value| format!("{value}"))
         },
@@ -754,7 +788,7 @@ fn a_spin_button_dragged_by_the_row_around_it_stops_counting() {
 #[test]
 fn a_slider_keeps_its_drag_from_the_row_around_it() {
     let (log, _) = in_a_draggable_row(
-        || {
+        |_| {
             icedtea_ui::widgets::scale::scale(0.0, 100.0)
                 .on_value_changed(|value| format!("{value:.0}"))
         },
@@ -785,7 +819,7 @@ fn another_button_does_not_take_part_in_a_slider_drag() {
             time_ms: 0,
         })
     };
-    let slider: fn() -> View<String> = || {
+    let slider: fn(bool) -> View<String> = |_| {
         icedtea_ui::widgets::scale::scale(0.0, 100.0)
             .on_value_changed(|value| format!("{value:.0}"))
     };
