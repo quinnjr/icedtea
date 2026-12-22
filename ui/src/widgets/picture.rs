@@ -103,8 +103,8 @@ impl DecodedPicture {
 }
 
 /// An image file, whole and centred in a box of `px` x `px`: an SVG document
-/// by its extension (a symbolic one in `palette`'s colours), else a PNG, JPEG,
-/// GIF, WebP, BMP or ICO.
+/// by its extension or by what it starts with (a symbolic one in `palette`'s
+/// colours), else a PNG, JPEG, GIF, WebP, BMP or ICO.
 ///
 /// This is for a file that another program names, and so is made for a
 /// process that decodes this one image and ends (the shell's
@@ -121,13 +121,20 @@ pub fn draw_file(path: &Path, px: u32, palette: &Palette) -> Option<Pixels> {
     let svg = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-    if !svg {
+    if !svg && !is_svg(&bytes) {
         return draw_boxed(decode::decode(&bytes, Bounds::CHOSEN)?, px);
     }
     let dom = icons::svg_parse_logged(path, &String::from_utf8_lossy(&bytes))?;
     let symbolic = icons::lookup::path_is_symbolic(path);
     let image = icons::render::render_dom(&dom, i32::try_from(px).ok()?, symbolic, palette)?;
     pixels_of(&image)
+}
+
+/// Whether `bytes`, of a file whose name does not say, are an SVG document:
+/// XML with an `<svg>` in it. (No format of [`decode`]'s starts with a `<`.)
+fn is_svg(bytes: &[u8]) -> bool {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    text.trim_ascii_start().starts_with(b"<") && text.windows(4).any(|tag| tag == b"<svg")
 }
 
 /// The icon `theme` has for `name`, for a box of `size` logical pixels at the
@@ -557,6 +564,27 @@ mod tests {
                 assert_eq!(grey, [0xC0, 0xC0, 0xC0, 0xFF], "{size}");
             }
             assert_eq!(colour(&svg, 20, 20), [0xFF, 0, 0, 0xFF], "{size}");
+        }
+    }
+
+    /// Mutation check: go by the extension alone, or take any XML for one.
+    #[test]
+    fn an_svg_needs_no_extension() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">
+                        <rect width="1" height="1" fill="#ff0000"/></svg>"##;
+        for start in [
+            "",
+            "\u{feff}",
+            "\n ",
+            "<?xml version='1.0'?>\n<!-- icon -->",
+        ] {
+            for name in ["app-icon-Xa91", "icon.tmp"] {
+                let image = drawn(name, format!("{start}{svg}").as_bytes()).expect("draws");
+                assert_eq!(colour(&image, 20, 20), [0xFF, 0, 0, 0xFF], "{start:?}");
+            }
+        }
+        for other in ["<html>an svg</html>", "about <svg>", "<", ""] {
+            assert!(!is_svg(other.as_bytes()), "{other:?}");
         }
     }
 
