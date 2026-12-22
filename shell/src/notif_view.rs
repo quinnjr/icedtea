@@ -72,6 +72,26 @@
 //! ([`NotifUpdate::ActionLost`]). It never turns into a dismissal, which would
 //! tell the app that the user wanted nothing of it.
 //!
+//! # Presses
+//!
+//! A click is a press and a release, and an app may update its card between
+//! the two, several times a second. One rule says what comes of it: *a press is
+//! on a part of a card, and counts at the release if that part is still there
+//! and still says the same*. The click then goes to the notification as it is
+//! by then.
+//!
+//! | Pressed   | It counts, after any number of updates, if                       |
+//! |-----------|------------------------------------------------------------------|
+//! | ×         | the card is there                                                |
+//! | an action | one with that key and that label is there, wherever in the row   |
+//! | the body  | its default action has the same key and label, or still none    |
+//!
+//! It is the same card while it has the id, the daemon and the app name it had:
+//! any app may name any id in `replaces_id`, so another's card in its place is
+//! one that nobody has pressed. A card that moved in the stack, as an updated
+//! one does, is the same card, and a pointer that stayed where it was is still
+//! on the button it pressed.
+//!
 //! # Icons
 //!
 //! An app can name several pictures for one card. The daemon passes on all of
@@ -89,7 +109,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{DEFAULT_ACTION, MAX_NOTIFICATIONS, Notification, NotificationKey, Urgency};
+use icedtea_contract::{
+    DEFAULT_ACTION, MAX_NOTIFICATIONS, Notification, NotificationAction, NotificationKey, Urgency,
+};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::{
     Ellipsize, MarkupRuns, MarkupSpan, WrapMode, decode_entity, markup_attributes, read_tag,
@@ -241,13 +263,10 @@ pub enum NotifMsg {
     Dismiss(NotificationKey),
     /// The card's body (or a link in it) was clicked: its `default` action
     /// when it has one (the notification spec's "the notification was
-    /// clicked"), otherwise a dismissal.
-    Activate(NotificationKey),
+    /// clicked"), otherwise a dismissal. With the action it had.
+    Activate(NotificationKey, Option<NotificationAction>),
     /// One of the card's action buttons was clicked.
-    Action {
-        key: NotificationKey,
-        action: String,
-    },
+    Action(NotificationKey, NotificationAction),
 }
 
 /// What a frame came out as ([`frame_hook`]).
@@ -505,6 +524,9 @@ pub fn update(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
 }
 
 fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
+    let Some(msg) = current(m, msg) else {
+        return Cmd::None;
+    };
     match msg {
         NotifMsg::Seed(seed) => {
             m.stack.seed(seed.dnd, seed.active.clone(), &seed.hidden);
@@ -627,7 +649,7 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.stack.pointer_left(id);
             m.sync()
         }
-        NotifMsg::Dismiss(key) | NotifMsg::Activate(key) | NotifMsg::Action { key, .. }
+        NotifMsg::Dismiss(key) | NotifMsg::Activate(key, _) | NotifMsg::Action(key, _)
             if m.stack.find(key).is_none_or(|card| !card.is_live()) =>
         {
             // No longer live: the click only puts it away, if it is there.
@@ -637,7 +659,7 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.sync()
         }
         // Nobody to tell; see the table in the module's own doc.
-        NotifMsg::Activate(_) | NotifMsg::Action { .. } if m.daemon == Daemon::Away => Cmd::None,
+        NotifMsg::Activate(..) | NotifMsg::Action(..) if m.daemon == Daemon::Away => Cmd::None,
         NotifMsg::Dismiss(key) => {
             if m.daemon == Daemon::Here {
                 m.cmds.dismiss(key);
@@ -647,14 +669,12 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.stack.dismiss(key);
             m.sync()
         }
-        NotifMsg::Activate(key) => {
-            let (has_default, resident) = m.stack.find(key).map_or((false, false), |card| {
-                let mut actions = card.n.actions.iter();
-                (actions.any(|a| a.key == DEFAULT_ACTION), card.n.resident)
+        NotifMsg::Activate(key, _) => {
+            let (default, resident) = m.stack.find(key).map_or((None, false), |card| {
+                (default_action(&card.n).cloned(), card.n.resident)
             });
-            if has_default {
-                let action = DEFAULT_ACTION.to_string();
-                apply(m, NotifMsg::Action { key, action })
+            if let Some(action) = default {
+                apply(m, NotifMsg::Action(key, action))
             } else if resident {
                 // A resident card stays until its app removes it: a click
                 // with nothing to invoke only puts its popup away.
@@ -664,9 +684,9 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
                 apply(m, NotifMsg::Dismiss(key))
             }
         }
-        NotifMsg::Action { key, action } => {
+        NotifMsg::Action(key, action) => {
             let resident = m.stack.find(key).is_some_and(|card| card.n.resident);
-            m.cmds.invoke_action(key, &action);
+            m.cmds.invoke_action(key, &action.key);
             // The daemon closes a non-resident card itself after its action
             // (reason: dismissed); drop it here without waiting for that.
             if !resident {
@@ -674,6 +694,37 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             }
             m.sync()
         }
+    }
+}
+
+/// What a click on the card's body does, if the app has a say in it.
+fn default_action(n: &Notification) -> Option<&NotificationAction> {
+    n.actions.iter().find(|action| action.key == DEFAULT_ACTION)
+}
+
+/// The click `msg` as it applies now, by the rule for a press in the module's
+/// own doc; `None` if what was clicked is no longer there. The card's nodes see
+/// to that rule while the button is down; this is for an update that is dealt
+/// with in one go with the release, so before there is a view of it. Any other
+/// message is as it was.
+fn current(m: &mut NotifView, msg: NotifMsg) -> Option<NotifMsg> {
+    let (NotifMsg::Dismiss(key) | NotifMsg::Activate(key, _) | NotifMsg::Action(key, _)) = msg
+    else {
+        return Some(msg);
+    };
+    let Some(now) = m.stack.now(key).filter(|now| *now != key) else {
+        return Some(msg);
+    };
+    let n = &m.stack.find(now)?.n;
+    match msg {
+        NotifMsg::Activate(_, action) => {
+            (default_action(n) == action.as_ref()).then_some(NotifMsg::Activate(now, action))
+        }
+        NotifMsg::Action(_, action) => n
+            .actions
+            .contains(&action)
+            .then_some(NotifMsg::Action(now, action)),
+        _ => Some(NotifMsg::Dismiss(now)),
     }
 }
 
@@ -711,10 +762,12 @@ pub fn view(m: &NotifView) -> View<NotifMsg> {
 fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     let (n, key) = (&up.n, up.n.key);
     let id = key.id;
-    // A press is on the notification that was there when it began. A new one
-    // in its place (`replaces_id`) keeps the card, and the pointer's hold on
-    // it, but its rows are new ones, that nobody has pressed.
-    let row = |name: &str| format!("{name} {} {}", key.instance, key.seq);
+    // A press ends with its node, so what a part's key is made of is what has
+    // to stay for a press on it to count: see "Presses" in the module's doc.
+    // The card itself keeps its node, and the pointer's hold on it, whatever
+    // is shown there.
+    let row = |name: &str| format!("{name} {} {:?}", key.instance, n.app_name);
+    let default = default_action(n);
     let header = box_(
         Orientation::Horizontal,
         [
@@ -757,7 +810,10 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
                 // A link takes its own click (the label handles it before the
                 // card's button sees it): make it the card's click too, so
                 // markup can never make the body unclickable.
-                .on_activate_link(move |_| NotifMsg::Activate(key)),
+                .on_activate_link({
+                    let default = default.cloned();
+                    move |_| NotifMsg::Activate(key, default.clone())
+                }),
         );
     }
     // Every row and every text stretches across the card (`Align::Fill`): a
@@ -765,13 +821,13 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
     // and a text's own width is its whole length on one line, so anything
     // left centred would wrap nowhere and push the card past the surface.
     let content = button_from(box_(Orientation::Vertical, text).halign(Align::Fill))
-        .key(row("content"))
+        .key(row(&format!("content {default:?}")))
         .halign(Align::Fill)
         .id(&format!("notif_body_{id}"))
         .class("notification-content")
         .class("flat")
         .sensitive(answered)
-        .on_click(NotifMsg::Activate(key));
+        .on_click(NotifMsg::Activate(key, default.cloned()));
     let mut rows = vec![header, content];
     // At most MAX_ACTIONS (the app chooses how many it sends; a row of
     // dozens would run past the card, out of reach of the pointer).
@@ -786,19 +842,19 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
             box_(
                 Orientation::Horizontal,
                 buttons
-                    .into_iter()
+                    .iter()
                     .enumerate()
-                    .map(|(index, action)| {
+                    .map(|(index, &action)| {
+                        // An app may send the same one twice.
+                        let before = buttons[..index].iter().filter(|b| **b == action);
                         // Ellipsized: an unwrapped label is as wide as its
                         // text, and a long one would push the card past the
                         // surface.
                         button_from(label(&clamp_line(&action.label)).ellipsize(Ellipsize::End))
+                            .key(format!("{} {action:?}", before.count()))
                             .id(&format!("notif_action_{id}_{index}"))
                             .hexpand(true)
-                            .on_click(NotifMsg::Action {
-                                key,
-                                action: action.key.clone(),
-                            })
+                            .on_click(NotifMsg::Action(key, action.clone()))
                     })
                     .collect::<Vec<_>>(),
             )
@@ -1513,6 +1569,13 @@ mod tests {
         mk_test_notification(app, id)
     }
 
+    fn action(key: &str) -> NotificationAction {
+        NotificationAction {
+            key: key.into(),
+            label: key.to_uppercase(),
+        }
+    }
+
     fn view_with(active: Vec<Notification>) -> (NotifView, Arc<MockNotifier>) {
         let mock = Arc::new(MockNotifier::with_active(active));
         (seeded_view(&mock, Kept::default()), mock)
@@ -1737,13 +1800,7 @@ mod tests {
     fn an_action_is_invoked_and_the_card_dropped() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         feed(&mut m, &mock, NotifUpdate::Added(k(7)));
-        update(
-            &mut m,
-            NotifMsg::Action {
-                key: k(7),
-                action: "default".into(),
-            },
-        );
+        update(&mut m, NotifMsg::Action(k(7), action("default")));
         assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
         // The daemon closes a non-resident card itself after its action.
         assert!(mock.dismissed().is_empty());
@@ -1754,7 +1811,7 @@ mod tests {
     fn a_body_click_invokes_the_default_action_or_dismisses() {
         let (mut m, mock) = view_with(vec![mk("mail", 7)]);
         feed(&mut m, &mock, NotifUpdate::Added(k(7)));
-        update(&mut m, NotifMsg::Activate(k(7)));
+        update(&mut m, NotifMsg::Activate(k(7), None));
         assert_eq!(mock.invoked(), vec![(7, "default".to_string())]);
         assert!(mock.dismissed().is_empty());
 
@@ -1762,7 +1819,7 @@ mod tests {
         plain.actions.clear();
         let (mut m, mock) = view_with(vec![plain]);
         feed(&mut m, &mock, NotifUpdate::Added(k(8)));
-        update(&mut m, NotifMsg::Activate(k(8)));
+        update(&mut m, NotifMsg::Activate(k(8), None));
         assert!(mock.invoked().is_empty());
         assert_eq!(mock.dismissed(), vec![8]);
         assert!(m.stack.visible().is_empty());
@@ -1774,13 +1831,7 @@ mod tests {
         card.resident = true;
         let (mut m, mock) = view_with(vec![card]);
         feed(&mut m, &mock, NotifUpdate::Added(k(7)));
-        update(
-            &mut m,
-            NotifMsg::Action {
-                key: k(7),
-                action: "pause".into(),
-            },
-        );
+        update(&mut m, NotifMsg::Action(k(7), action("pause")));
         assert_eq!(mock.invoked(), vec![(7, "pause".to_string())]);
         assert_eq!(m.stack.visible().len(), 1);
     }
@@ -1958,14 +2009,16 @@ mod tests {
         assert_eq!(icon_width(&m, 7), Some(9));
         reseed(&mut m, &mock, vec![named(1)]);
         assert!(asked.take().is_empty(), "that was the last time");
-        // And with nothing else, it stays for good.
+        // And with nothing else, the old one goes too: it may be Alice's, and
+        // the text Bob's by now.
         reseed(&mut m, &mock, vec![named(2)]);
         for _ in 0..=LATE_PAUSES.len() {
             if let Some((_, again)) = rests(update(&mut m, late(named(2).key, 1, 0))) {
+                assert_eq!(icon_width(&m, 7), Some(9), "until then");
                 update(&mut m, again);
             }
         }
-        assert_eq!(icon_width(&m, 7), Some(9));
+        assert_eq!(icon_width(&m, 7), None);
     }
 
     /// Mutation check: have `sync_icons` ask a loader that is not there.
@@ -1980,8 +2033,9 @@ mod tests {
     }
 
     /// Mutation check: have `Card::succeed` start without a picture, or keep
-    /// one that is another app's or another daemon's; or have `draw` keep it
-    /// when the update has none.
+    /// one that is another app's, another daemon's or of another icon; or go by
+    /// the file's name alone, or never by a theme's; or have `draw` keep it when
+    /// the update has none.
     #[test]
     fn an_updated_card_shows_its_old_icon_until_its_own_is_there() {
         let named = |update: u64| {
@@ -2024,6 +2078,28 @@ mod tests {
             other.key.instance += instance;
             reseed(&mut m, &mock, vec![other]);
             assert_eq!(icon_width(&m, 7), None, "{app} {instance}");
+        }
+        // Another picture, or the same file for another summary, may be of
+        // somebody else. A theme's icon is the same whatever is said beside it.
+        for (before, after, summary, kept) in [
+            ("/alice.png", "/bob.png", "the same", false),
+            ("/avatar.png", "/avatar.png", "Bob", false),
+            ("/avatar.png", "/avatar.png", "the same", true),
+            ("audio-volume-high", "audio-volume-high", "Volume 40%", true),
+            ("audio-volume-high", "audio-volume-low", "the same", false),
+        ] {
+            let with = |update: u64, icon: &str, summary: &str| {
+                let mut card = named(update);
+                card.icon = Icon::named(icon);
+                card.summary = summary.into();
+                card
+            };
+            reseed(&mut m, &mock, Vec::new());
+            reseed(&mut m, &mock, vec![with(0, before, "the same")]);
+            update(&mut m, loaded(k(7), 2, 3));
+            reseed(&mut m, &mock, vec![with(1, after, summary)]);
+            let shown = icon_width(&m, 7).is_some();
+            assert_eq!(shown, kept, "{before} {after} {summary}");
         }
     }
 
@@ -2417,39 +2493,69 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 
-    /// A press on a card is not one on the notification that takes its place:
-    /// every part that can be clicked is made anew, and the card is not.
+    /// The keys of the parts of `n`'s card: ×'s row, the body and each button.
+    fn part_keys(n: &Notification) -> Vec<String> {
+        let (mut m, mock) = view_with(vec![n.clone()]);
+        feed(&mut m, &mock, NotifUpdate::Added(n.key));
+        let v = view(&m);
+        let card = by_id(&v, "notif_7").expect("shown");
+        assert_eq!(card.key, Some(7u64.into()), "the hover stays");
+        // A button goes with its row, so that one's key counts too.
+        let of = |part: &View<NotifMsg>| format!("{:?}", part.key.as_ref().expect("keyed"));
+        let mut keys: Vec<_> = card.children.iter().take(2).map(of).collect();
+        for row in card.children.iter().skip(2) {
+            let buttons = row.children.iter();
+            keys.extend(buttons.map(|button| of(row) + &of(button)));
+        }
+        let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+        keys
+    }
+
+    /// The table under "Presses" in the module's own doc: a part of a card
+    /// keeps its node, and with that a press on it, exactly as long as it says
+    /// the same and the card is the same app's.
     ///
-    /// Mutation check: drop any one of the three `.key(row(…))`.
+    /// Mutation check: make any part's key of more (`key.seq`) or of less (no
+    /// app name, no instance, no action, no label).
     #[test]
-    fn a_replaced_card_keeps_no_part_that_can_be_pressed() {
+    fn a_part_of_an_updated_card_is_the_same_while_it_says_the_same() {
         let mut card = mk("mail", 7);
         card.body = "<a href='x'>link</a>".into();
-        card.actions = vec![icedtea_contract::NotificationAction {
+        let reply = |label: &str| NotificationAction {
             key: "reply".into(),
-            label: "Reply".into(),
-        }];
-        let keys = |n: &Notification| {
-            let (mut m, mock) = view_with(vec![n.clone()]);
-            feed(&mut m, &mock, NotifUpdate::Added(n.key));
-            let v = view(&m);
-            let card = by_id(&v, "notif_7").expect("shown");
-            let rows: Vec<_> = card.children.iter().map(|row| row.key.clone()).collect();
-            assert_eq!(rows.len(), 3);
-            assert!(rows.iter().all(Option::is_some));
-            (card.key.clone(), rows)
+            label: label.into(),
         };
-        let (card_key, rows) = keys(&card);
-        assert_eq!(keys(&card), (card_key.clone(), rows.clone()));
-        let mut replaced = card.clone();
-        replaced.key.seq += 1;
-        let mut restarted = card.clone();
-        restarted.key.instance += 1;
-        for other in [replaced, restarted] {
-            let (other_card, other_rows) = keys(&other);
-            assert_eq!(other_card, card_key, "the hover stays");
-            assert!(rows.iter().all(|row| !other_rows.contains(row)));
-        }
+        card.actions.extend([reply("Reply"), action("mute")]);
+        let before = part_keys(&card);
+        let after = |change: &dyn Fn(&mut Notification)| {
+            let mut next = card.clone();
+            next.key.seq += 1;
+            next.summary = "another".into();
+            next.body = "text".into();
+            change(&mut next);
+            let keys = part_keys(&next);
+            before
+                .iter()
+                .map(|key| keys.contains(key))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(after(&|_| ()), [true; 4]);
+        assert_eq!(after(&|n| n.app_name = "bank".into()), [false; 4]);
+        assert_eq!(after(&|n| n.key.instance += 1), [false; 4]);
+        // The default action: its label, its key, and whether there is one.
+        let other = |n: &mut Notification| n.actions[0].label = "Delete".into();
+        assert_eq!(after(&other), [true, false, true, true]);
+        let without = |n: &mut Notification| drop(n.actions.remove(0));
+        assert_eq!(after(&without), [true, false, true, true]);
+        // The buttons, wherever they are in the row.
+        assert_eq!(after(&|n| n.actions.swap(1, 2)), [true; 4]);
+        let relabelled = |n: &mut Notification| n.actions[1] = reply("Delete");
+        assert_eq!(after(&relabelled), [true, true, false, true]);
+        let rekeyed = |n: &mut Notification| n.actions[1].key = "delete".into();
+        assert_eq!(after(&rekeyed), [true, true, false, true]);
+        // The same one twice is two buttons.
+        assert_eq!(after(&|n| n.actions.push(reply("Reply"))), [true; 4]);
     }
 
     #[test]
@@ -2760,7 +2866,7 @@ mod tests {
         }];
         let (mut m, mock) = view_with(vec![card.clone()]);
         feed(&mut m, &mock, NotifUpdate::Added(k(8)));
-        update(&mut m, NotifMsg::Activate(k(8)));
+        update(&mut m, NotifMsg::Activate(k(8), None));
         assert!(
             mock.dismissed().is_empty(),
             "a resident card is not dismissed"
@@ -3081,7 +3187,7 @@ mod tests {
     /// `card`; have `Offline`, `Gone` or a seed leave `daemon` as it is.
     #[test]
     fn a_click_is_carried_out_or_the_card_is_there_to_click_again() {
-        let act = |id: u32| NotifMsg::Activate(k(id));
+        let act = |id: u32| NotifMsg::Activate(k(id), None);
         let sensitive = |m: &NotifView, id: &str| {
             let v = view(m);
             let part = by_id(&v, id).expect("on the card");
@@ -3145,7 +3251,7 @@ mod tests {
         let kept = Kept::default();
         let mut m = seeded_view(&mock, kept.clone());
         reseed(&mut m, &mock, vec![mk("mail", 7), mk("chat", 8)]);
-        update(&mut m, NotifMsg::Activate(k(7)));
+        update(&mut m, NotifMsg::Activate(k(7), None));
         update(&mut m, NotifMsg::Dismiss(k(8)));
         drop(m);
         let mut m = seeded_view(&mock, kept);
@@ -3587,31 +3693,69 @@ mod tests {
         assert_eq!(shown_ids(&m), vec![1]);
     }
 
-    /// A click that comes in after another notification took the card's place,
-    /// from this daemon or the next, is not that one's.
+    /// A click dealt with only after an update, or after another notification
+    /// took the card's place: the first goes to the card as it is now, by the
+    /// rule for a press, and the second nowhere.
     ///
-    /// Mutation check: have `NotifModel::find` go by the id alone.
+    /// Mutation check: have `NotifModel::now` go by the id alone, or leave out
+    /// the check of the actions in `current`; or have `Card::succeed` keep
+    /// `since` for another app, or not for a second update.
     #[test]
-    fn a_click_meant_for_a_replaced_card_does_nothing() {
-        for (instance, seq) in [(0, 1), (1, 0)] {
-            for msg in [
-                NotifMsg::Activate(k(7)),
-                NotifMsg::Dismiss(k(7)),
-                NotifMsg::Action {
-                    key: k(7),
-                    action: "default".into(),
-                },
-            ] {
-                let (mut m, mock) = view_with(vec![mk("mail", 7)]);
-                feed(&mut m, &mock, NotifUpdate::Added(k(7)));
-                let mut other = mk("bank", 7);
-                (other.key.instance, other.key.seq) = (instance, seq);
-                reseed(&mut m, &mock, vec![other]);
-                update(&mut m, msg);
-                assert_eq!(m.shown()[0].app_name, "bank");
-                assert!(mock.invoked().is_empty() && mock.dismissed().is_empty());
+    fn a_click_reaches_an_updated_card_and_never_another() {
+        type Told = (Vec<(u32, String)>, Vec<u32>);
+        let mut card = mk("mail", 7);
+        card.resident = true;
+        card.actions.push(action("reply"));
+        let default = card.actions[0].clone();
+        let clicks = [
+            NotifMsg::Dismiss(k(7)),
+            NotifMsg::Activate(k(7), Some(default)),
+            NotifMsg::Action(k(7), action("reply")),
+        ];
+        let told = |changes: &[&dyn Fn(&mut Notification)]| {
+            clicks.clone().map(|click| -> Told {
+                let (mut m, mock) = view_with(Vec::new());
+                let mut card = card.clone();
+                reseed(&mut m, &mock, vec![card.clone()]);
+                for change in changes {
+                    card.key.seq += 1;
+                    change(&mut card);
+                    reseed(&mut m, &mock, vec![card.clone()]);
+                }
+                update(&mut m, click);
+                for key in mock.clicked() {
+                    assert_eq!(key, card.key, "as the card is now");
+                }
+                (mock.invoked(), mock.dismissed())
+            })
+        };
+        let closed: Told = (vec![], vec![7]);
+        let invoked = |action: &str| -> Told { (vec![(7, action.to_owned())], vec![]) };
+        let nothing = Told::default();
+        let all = [closed.clone(), invoked("default"), invoked("reply")];
+        assert_eq!(told(&[]), all);
+        let step = |n: &mut Notification| n.body += ".";
+        assert_eq!(told(&[&step]), all);
+        assert_eq!(told(&[&step, &step]), all);
+        // The action pressed is gone, or says something else.
+        let relabel = |n: &mut Notification| {
+            for action in &mut n.actions {
+                action.label = "Delete".into();
             }
+        };
+        let clear = |n: &mut Notification| n.actions.clear();
+        for change in [&relabel as &dyn Fn(&mut _), &clear] {
+            let only_closed = [closed.clone(), nothing.clone(), nothing.clone()];
+            assert_eq!(told(&[change]), only_closed);
         }
+        // Somebody else's card, also when it is the first app's again.
+        let other = |n: &mut Notification| n.app_name = "bank".into();
+        let back = |n: &mut Notification| n.app_name = "mail".into();
+        let restarted = |n: &mut Notification| n.key.instance += 1;
+        let none = [nothing.clone(), nothing.clone(), nothing];
+        assert_eq!(told(&[&other]), none);
+        assert_eq!(told(&[&other, &back]), none);
+        assert_eq!(told(&[&restarted]), none);
     }
 
     /// Mutation check: drop the closed arm of `update` and the daemon is
@@ -3619,12 +3763,9 @@ mod tests {
     #[test]
     fn a_click_on_a_closed_card_only_puts_it_away() {
         for msg in [
-            NotifMsg::Activate(k(7)),
+            NotifMsg::Activate(k(7), None),
             NotifMsg::Dismiss(k(7)),
-            NotifMsg::Action {
-                key: k(7),
-                action: "default".into(),
-            },
+            NotifMsg::Action(k(7), action("default")),
         ] {
             let mut card = mk("mail", 7);
             card.resident = true;
@@ -4055,7 +4196,7 @@ mod tests {
                         if live && m.daemon == Daemon::Here {
                             faulty.world().chosen.insert(key);
                         }
-                        update(&mut m, NotifMsg::Activate(key));
+                        update(&mut m, NotifMsg::Activate(key, None));
                     }
                     (24, ..) if f.lost.is_some() => {
                         f.lost = Instant::now().checked_sub(GONE_AFTER);

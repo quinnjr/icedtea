@@ -74,24 +74,33 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   over it), of which there is one per id: word that a notification ended also
   takes down the one it had replaced, should its own card never have been read.
   `created_at_ms` is wall-clock time, to be read and not compared.
-- **A press belongs to the notification it began on.** The card's node is keyed
-  by id and so outlives a replacement; its rows (close button, content with its
-  links, actions) are keyed by `NotificationKey` and are made anew. A button
-  held down while the notification is replaced is gone at the release, which
-  then does nothing. The toolkit needs no rule of its own for this: a press
-  ends with its node, and a key says when a node is another one.
+- **A press is on a part of a card, and counts at the release if that part is
+  still there and still says the same.** The click then goes to the notification
+  as it is by then. So × works however often the app updates its card meanwhile;
+  an action counts if one with the same key and label is there, wherever in the
+  row; and the body counts if its default action is the same, or still absent.
+  A part that is gone or changed does nothing, and so does a card that ended. It
+  is the same card while the id, the daemon and the app name are: any app may
+  name any id in `replaces_id`, and nobody has pressed what another one puts
+  there. The parts' node keys are made of just that, and a press ends with its
+  node. An updated card moves to the top of the stack; the toolkit's button takes
+  a release at the point where it was pressed for one on it, wherever it is now.
+  A click dealt with in one go with an update, before there is a view of that,
+  is held to the same rule (`current` in `notif_view.rs`).
 - **Which icon:** the daemon passes on every picture the app gave, in the
   spec's order (`image-data`, `image-path`, `app_icon`, `icon_data`, with 1.1's
   `image_data` and `image_path`). The shell takes the first that turns out to be
   an image: a path or `file://` URI, a name in the icon theme (with its
   `-symbolic` variant, never a "missing" stand-in, nor an `.xpm`, which nothing
   here can draw), raw pixels, and last the app's initial. A card does not wait
-  for its icon: it is up at once with the initial, and an update keeps the last
-  picture until it has its own. Only cards on screen ask for one, made for the
+  for its icon: it is up at once with the initial. An update keeps the last
+  picture only if it names the same icon (for a file, which can have been written
+  anew, only if the summary is the same too), and only until its own is settled:
+  a picture never stays beside a text it may not belong to. Only cards on screen ask for one, made for the
   20 px box at the scale of the output they are on, and again when that changes.
   A symbolic file is drawn in the card's text colour, whether it came by name or
   by path. An image larger than its box is averaged down to it, so thin strokes
-  stay.
+  stay. A photo is turned the way up its EXIF data says.
 - **Images are untrusted input**, and a decoder given one can run on, take all
   the memory or crash. A thread that does so cannot be stopped; a process can.
   So every file is found, opened, read and decoded in a process of its own
@@ -196,7 +205,8 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   "notification clicked"), else dismiss (a resident card is not
   dismissed: its popup is only put away); × = dismiss via the daemon's
   `Dismiss(key)` (reason 2, user-dismissed — `CloseNotification` reports 3,
-  "closed by a call"); action click = `InvokeAction(key, action)`, after which
+  "closed by a call"), which closes the notification as it is by then if the
+  same app has updated it since `key`; action click = `InvokeAction(key, action)`, after which
   the daemon itself closes a non-resident card. `default` gets no button.
 - Styling reuses the GTK-CSS vocabulary (`notification`, `.critical`,
   buttons) — no new theme machinery.
@@ -217,7 +227,7 @@ what the owner of the daemon's name sends.
 | Other hints | nothing kept, nor built while reading | | `hints.rs` |
 | Pixels in the daemon | 128 x 128 (64 KiB) | | `hints.rs`, as the call is read |
 | Pixels in the shell | an icon's 20 px times the scale, and what an app sent, each at most 80 x 80 (25 KiB), while the popup is up | | `notif_view::ready`, `NotifView::sync_icons` |
-| Decoding a file | a process: 1 s of processor time, 512 MiB; an 8 MiB file | 2 at once, 1 an app; besides, 8 that a kill does not end | `notif_icons.rs` |
+| Decoding a file | a process: 1 s of processor time, 512 MiB; a 32 MiB file | 2 at once, 1 an app; besides, 8 that a kill does not end | `notif_icons.rs` |
 | One notification | 130 KiB | | the rows above |
 | Live notifications | | 200; the oldest that is not critical makes room | `Store::notify` |
 | Closed notifications | | 200 | `Store::close` |

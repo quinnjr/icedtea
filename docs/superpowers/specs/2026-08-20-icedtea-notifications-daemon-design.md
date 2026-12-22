@@ -289,7 +289,7 @@ impl NotificationService {
     // and what the caller holds.
     fn get_state(&self, ..) -> (bool, Vec<Notification>, Vec<NotificationKey>, Vec<NotificationKey>) { .. }
     fn get_history(&self) -> Vec<Notification> { .. }
-    fn dismiss(&self, key: NotificationKey) { .. } // Dismissed, where CloseNotification says ClosedByRequest
+    fn dismiss(&self, key: NotificationKey) { .. } // Dismissed, where CloseNotification says ClosedByRequest; also what the same app has updated `key` to
     async fn hold_expiry(&self, key: NotificationKey, hold: bool, ..) -> fdo::Result<()> { .. }
     fn dismiss_all(&self) { .. } // closes every active entry, Dismissed
     fn invoke_action(&self, key: NotificationKey, action: String) { .. } // emits ActionInvoked

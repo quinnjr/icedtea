@@ -140,6 +140,9 @@ struct Live {
     sender: Option<String>,
     /// The bus names holding its expiry ([`Store::hold`]).
     holders: BTreeSet<String>,
+    /// The number of the first of the unbroken run of updates by one app that
+    /// this is the last of ([`Store::dismiss`]).
+    since: u64,
 }
 
 impl Live {
@@ -294,10 +297,16 @@ impl Store {
             deadline_ms: None,
             sender,
             holders: BTreeSet::new(),
+            since: key.seq,
         };
         live.arm(now);
         let old = match replaced.and_then(|key| self.find_mut(key)) {
-            Some(old) => Some(std::mem::replace(old, live)),
+            Some(old) => {
+                if old.n.app_name == live.n.app_name {
+                    live.since = old.since;
+                }
+                Some(std::mem::replace(old, live))
+            }
             None => {
                 self.items.push(live);
                 None
@@ -393,6 +402,18 @@ impl Store {
             }
         }
         Some(Change::Closed(key, reason))
+    }
+
+    /// Close `key` for the user, or what its app has made of it since: an app
+    /// may update it faster than a click gets here, and one that did nothing
+    /// would have the card come back. Another app's in its place stays.
+    pub fn dismiss(&mut self, key: NotificationKey) -> Option<Change> {
+        let live = self.items.iter().find(|live| {
+            let now = live.n.key;
+            (now.instance, now.id) == (key.instance, key.id)
+                && (live.since..=now.seq).contains(&key.seq)
+        })?;
+        self.close(live.n.key, CloseReason::Dismissed)
     }
 
     /// When the next one expires ([`Now::mono_ms`]), if any does.
@@ -822,6 +843,40 @@ mod tests {
             .collect();
         let history: Vec<_> = s.history().iter().map(|n| n.key).collect();
         assert_eq!(history, [keys[2], keys[3], open], "an open one is not lost");
+    }
+
+    /// Mutation check: have `dismiss` go by the key alone, or by the id alone;
+    /// or have `notify` carry `since` over from any app, or from none.
+    #[test]
+    fn a_dismissal_reaches_an_updated_notification_and_never_another() {
+        let by = |app: &str| Request {
+            app_name: app.into(),
+            ..timed(-1)
+        };
+        let mut s = store();
+        let (first, _) = s.notify(by("mail"), 0, 0);
+        let (second, _) = s.notify(by("mail"), first.id, 0);
+        let (third, _) = s.notify(by("mail"), first.id, 0);
+        assert_eq!(
+            s.close(first, CloseReason::Dismissed),
+            None,
+            "no other call"
+        );
+        let gone = Some(Change::Closed(third, CloseReason::Dismissed));
+        assert_eq!(s.dismiss(second), gone);
+        // Closed, and then sent again: news.
+        s.notify(by("mail"), first.id, 0);
+        assert_eq!(s.dismiss(third), None);
+        // Another app's, and its own again after that.
+        let (other, _) = s.notify(by("bank"), first.id, 0);
+        assert_eq!(s.dismiss(first), None);
+        let (own, _) = s.notify(by("mail"), first.id, 0);
+        assert_eq!(s.dismiss(other), None);
+        // Another daemon's.
+        let mut theirs = own;
+        theirs.instance += 1;
+        assert_eq!(s.dismiss(theirs), None);
+        assert_eq!(active(&s), [own]);
     }
 
     #[test]

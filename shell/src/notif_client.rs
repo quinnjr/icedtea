@@ -373,6 +373,7 @@ pub struct MockNotifier {
     dnd: Mutex<bool>,
     invoked: Mutex<Vec<(u32, String)>>,
     dismissed: Mutex<Vec<u32>>,
+    clicked: Mutex<Vec<NotificationKey>>,
     holds: Mutex<Vec<(u32, bool)>>,
     held: Mutex<BTreeSet<NotificationKey>>,
     suppressed: Mutex<Vec<NotificationKey>>,
@@ -405,6 +406,11 @@ impl MockNotifier {
 
     pub fn dismissed(&self) -> Vec<u32> {
         snapshot(&self.dismissed)
+    }
+
+    /// The key of every `invoke_action` and `dismiss` call, in order.
+    pub fn clicked(&self) -> Vec<NotificationKey> {
+        snapshot(&self.clicked)
     }
 
     /// Every `hold_expiry` call, in order.
@@ -464,9 +470,11 @@ impl NotifierCommands for MockNotifier {
     }
     fn invoke_action(&self, key: NotificationKey, action: &str) {
         record(&self.invoked, (key.id, action.to_string()));
+        record(&self.clicked, key);
     }
     fn dismiss(&self, key: NotificationKey) {
         record(&self.dismissed, key.id);
+        record(&self.clicked, key);
     }
     fn hold_expiry(&self, key: NotificationKey, hold: bool) {
         record(&self.holds, (key.id, hold));
@@ -534,17 +542,22 @@ pub(crate) struct Card {
     /// while there is a popup to show it on.
     pub(crate) image: Option<DecodedPicture>,
     /// The output scale `n.icon` was last drawn for, whatever came of it. Until
-    /// then `image` is what the card had before the app updated it.
+    /// then `image` is what there was in its stead, or what the card had before
+    /// its app updated it.
     drawn_for: Option<u32>,
     /// How often its icon was late, and whether it is not to be asked for again
     /// yet: that is what the pause after each time is for.
     late: usize,
     resting: bool,
+    /// The number of the first notification in this card's unbroken line of
+    /// updates: a press on any of them is on this card ([`NotifModel::now`]).
+    since: u64,
 }
 
 impl Card {
     fn new(n: Notification) -> Self {
         Card {
+            since: n.key.seq,
             n,
             popup: Popup::Up,
             closed: false,
@@ -584,9 +597,21 @@ impl Card {
         if same && was.is_dismissed() {
             card.popup = was.popup;
         }
-        // The same picture need not be drawn again. An update keeps the old
-        // one until its own is: else each step of a progress bar would blink.
-        if was.n.key.instance == card.n.key.instance && was.n.app_name == card.n.app_name {
+        // Any app may name any id: only its own update carries on.
+        let update = was.n.key.instance == card.n.key.instance
+            && was.n.key.seq <= card.n.key.seq
+            && was.n.app_name == card.n.app_name;
+        if update && was.is_live() {
+            card.since = was.since;
+        }
+        // The same picture need not be drawn again. An update with the same one
+        // keeps it until it is: else each step of a progress bar would blink.
+        // Any other may be about somebody else, and starts with the initial. So
+        // may one with the same file, which can have been written anew, if the
+        // summary is another.
+        let file = card.n.icon.names.iter().any(|name| name.contains('/'));
+        let same_icon = was.n.icon == card.n.icon && (!file || was.n.summary == card.n.summary);
+        if same || (update && same_icon) {
             card.image = was.image;
         }
         if same {
@@ -630,8 +655,10 @@ impl Card {
 
     /// Its icon was late, and `image` is what there was in its stead. That will
     /// do where there is no picture yet, but it takes the place of none until
-    /// asking has come to nothing [`LATE_PAUSES`] and once more. Returns how
-    /// long to wait before the card may ask again ([`Card::rested`]).
+    /// asking has come to nothing [`LATE_PAUSES`] and once more. Then the card
+    /// shows what there is, or its initial: what it had before the update was
+    /// only to bridge the wait. Returns how long to wait before the card may ask
+    /// again ([`Card::rested`]).
     pub(crate) fn draw_late(
         &mut self,
         scale: u32,
@@ -641,9 +668,8 @@ impl Card {
         self.late += 1;
         self.resting = pause.is_some();
         if pause.is_none() {
-            self.drawn_for = Some(scale);
-        }
-        if self.image.is_none() || (pause.is_none() && image.is_some()) {
+            self.draw(scale, image);
+        } else if self.image.is_none() {
             self.image = image;
         }
         pause
@@ -1009,6 +1035,15 @@ impl NotifModel {
     /// The card of the notification `key`; `None` once it is gone or replaced.
     pub(crate) fn find(&mut self, key: NotificationKey) -> Option<&mut Card> {
         self.cards.iter_mut().find(|card| card.n.key == key)
+    }
+
+    /// What a press on the notification `key` is on by now: that one, or the
+    /// latest update of it. `None` once it is gone, or its id is another's.
+    pub(crate) fn now(&self, key: NotificationKey) -> Option<NotificationKey> {
+        self.card(key.id)
+            .filter(|card| card.n.key.instance == key.instance)
+            .filter(|card| (card.since..=card.n.key.seq).contains(&key.seq))
+            .map(|card| card.n.key)
     }
 
     /// The card that word of `key`'s end is about: its own, or that of the

@@ -101,7 +101,8 @@ const MAX_STUCK: usize = 8;
 const MAX_SERVED: usize = 16;
 
 /// What a helper may use: a second of processor time, 512 MiB of address space
-/// (enough for a photo of 24 megapixels), and nothing to leave behind.
+/// (enough for a photo of 24 megapixels: a release build draws one in half a
+/// second, a progressive one in three quarters), and nothing to leave behind.
 const LIMITS: [(Resource, u64); 5] = [
     (Resource::Cpu, 1),
     (Resource::As, 512 * 1024 * 1024),

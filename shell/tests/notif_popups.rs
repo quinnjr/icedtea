@@ -730,56 +730,161 @@ fn the_stack_stands_off_the_outputs_edges() {
     );
 }
 
-/// A press on a card's button is over when another notification takes the
-/// card: the release does what neither of them asked for, nothing.
+/// The rule under "Presses" in `notif_view`, with a real pointer: what becomes
+/// of a button held down on a part of a card while something happens to it.
 ///
-/// Mutation check: drop any one of the `.key(row(…))` in `notif_view`.
+/// Mutation check: have the parts' keys in `notif_view` go by `key.seq`, or by
+/// the id alone; or leave `stayed` out of the toolkit's button.
 #[test]
-fn a_press_does_not_carry_over_to_a_replacement() {
+fn a_press_counts_if_what_was_pressed_is_still_there_at_the_release() {
+    const ACTION: &str = "notif_action_9_0";
+    const BODY: &str = "notif_body_9";
+    const CLOSE: &str = "notif_close_9";
+    type Change = fn(&mut Notification);
+    let updated: Change = |_| ();
+    let relabelled: Change = |n| {
+        for action in &mut n.actions {
+            action.label = "Delete the whole mailbox".into();
+        }
+    };
+    let taken: Change = |n| n.app_name = "Bank".into();
     let mut stack = Stack::spawn(Theme::Dark);
-    let mut old = with_reply("Mail", 9);
-    let mut new = old.clone();
-    new.summary = "Another".into();
-    new.actions[1].key = "delete".into();
-    new.actions[1].label = "Delete the whole mailbox".into();
-    for id in ["notif_action_9_0", "notif_body_9", "notif_close_9"] {
-        // Never one that was up before: that is no news to the stack.
-        old.key.seq = new.key.seq + 1;
-        new.key.seq = old.key.seq + 1;
-        stack.show(vec![old.clone()]);
-        let (x, y, w, h) = stack.wait_for_alloc(id);
+    let mut seq = with_reply("Mail", 9).key.seq;
+    // What happens: to the card; whether another is above it by then, so that
+    // the update moves it up from under the pointer; whether it goes.
+    for (what, change, moves, goes) in [
+        ("an update", updated, false, false),
+        ("an update that moves it", updated, true, false),
+        ("other actions", relabelled, false, false),
+        ("another app's card", taken, false, false),
+        ("its end", updated, false, true),
+    ] {
+        for part in [CLOSE, BODY, ACTION] {
+            // Never one that was up before: that is no news to the stack.
+            seq += 10;
+            let mut card = with_reply("Mail", 9);
+            card.key.seq = seq;
+            let mut above = mk_test_notification("Chat", 10);
+            above.key.seq = seq + 1;
+            let above = moves.then_some(above);
+            let with = |card: Option<&Notification>| {
+                let cards = card.into_iter().chain(above.as_ref());
+                cards.cloned().collect::<Vec<_>>()
+            };
+            stack.show(with(Some(&card)));
+            if moves {
+                stack.wait_for_alloc("notif_10");
+            }
+            let place = stack.wait_for_alloc(part);
+            let (x, y) = (place.0 + place.2 / 2, place.1 + place.3 / 2);
+            stack.point_at(x, y);
+            stack.button(true);
+            // The press has to be in before the change is.
+            stack.capture_settled();
+            let frames = |s: &Stack| {
+                let lines = s.report();
+                lines.iter().filter(|l| l.starts_with("frame ")).count()
+            };
+            let before = frames(&stack);
+            let clicks = (stack.mock.invoked().len(), stack.mock.dismissed().len());
+            change(&mut card);
+            // Of another width: a frame laid out as the last is not reported.
+            card.summary = "Another".into();
+            card.body = "50%".into();
+            card.key.seq = seq + 2;
+            stack.show(with((!goes).then_some(&card)));
+            stack.wait(
+                |s| (frames(s) > before).then_some(()),
+                &format!("a frame with the change ({what}, {part})"),
+            );
+            if moves {
+                stack.wait(
+                    |s| {
+                        s.alloc(part)
+                            .is_some_and(|now| now.1 < place.1)
+                            .then_some(())
+                    },
+                    "the card to move up",
+                );
+            }
+            stack.button(false);
+            // Away from the card.
+            stack.point_at(20, stack.output.1 as i32 - 20);
+            let counts = match (what, part) {
+                ("an update" | "an update that moves it", _) => true,
+                ("other actions", part) => part == CLOSE,
+                _ => false,
+            };
+            if counts {
+                stack.wait(
+                    |s| (s.mock.clicked().len() > clicks.0 + clicks.1).then_some(()),
+                    &format!("the click ({what}, {part})"),
+                );
+            }
+            // One that should not count would be in by the time the cards go.
+            stack.show(Vec::new());
+            stack.wait(
+                |s| (s.alloc("notif_9").is_none() && s.alloc("notif_10").is_none()).then_some(()),
+                "the cards going",
+            );
+            let (invoked, dismissed) = (&stack.mock.invoked(), &stack.mock.dismissed());
+            let told = (&invoked[clicks.0..], &dismissed[clicks.1..]);
+            let action = |name: &str| vec![(9, name.to_string())];
+            let expected = match part {
+                _ if !counts => (vec![], vec![]),
+                CLOSE => (vec![], vec![9]),
+                BODY => (action("default"), vec![]),
+                _ => (action("reply"), vec![]),
+            };
+            assert_eq!(told, (&expected.0[..], &expected.1[..]), "{what}, {part}");
+            if counts {
+                assert_eq!(stack.mock.clicked().last(), Some(&card.key), "as it is now");
+            }
+        }
+    }
+}
+
+/// No click is lost, or counts twice, when it is faster than a frame and the
+/// card is updated before, during and after it.
+///
+/// Mutation check: have a part's key in `card` go by the whole notification
+/// key.
+#[test]
+fn a_click_faster_than_a_frame_counts_while_updates_come_in() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let mut card = with_reply("Mail", 9);
+    for round in 0..12 {
+        let part = ["notif_close_9", "notif_body_9", "notif_action_9_0"][round % 3];
+        card.key.seq += 1;
+        stack.show(vec![card.clone()]);
+        let (x, y, w, h) = stack.wait_for_alloc(part);
         stack.point_at(x + w / 2, y + h / 2);
-        stack.button(true);
-        let frames = |s: &Stack| {
-            let lines = s.report();
-            lines.iter().filter(|l| l.starts_with("frame ")).count()
-        };
-        let before = frames(&stack);
-        stack.show(vec![new.clone()]);
+        let before = stack.mock.clicked().len();
+        for (step, pressed) in [Some(true), Some(false), None].into_iter().enumerate() {
+            card.key.seq += 1;
+            card.summary = format!("{} %", card.key.seq);
+            stack.show(vec![card.clone()]);
+            // Another part of a frame each time.
+            std::thread::sleep(Duration::from_millis((round * (step + 5) % 23) as u64));
+            if let Some(pressed) = pressed {
+                stack
+                    .pointer
+                    .button(icedtea_ui::window::pointer::BTN_LEFT, pressed);
+                stack.pointer.frame();
+                stack.pointer.pump();
+            }
+        }
         stack.wait(
-            |s| (frames(s) > before).then_some(()),
-            "a frame with the replacement",
+            |s| (s.mock.clicked().len() > before).then_some(()),
+            &format!("the click ({round}, {part})"),
         );
-        stack.button(false);
-        // Away from the card: the release is dealt with before this is.
-        stack.point_at(20, stack.output.1 as i32 - 20);
-        assert_eq!(stack.mock.invoked(), vec![], "{id}");
-        assert!(stack.mock.dismissed().is_empty(), "{id}");
         stack.show(Vec::new());
         stack.wait(
             |s| s.alloc("notif_9").is_none().then_some(()),
             "the card going",
         );
+        assert_eq!(stack.mock.clicked().len(), before + 1, "{round}, {part}");
     }
-    // A whole click on the replacement is its own.
-    new.key.seq += 1;
-    stack.show(vec![new]);
-    let (x, y, w, h) = stack.wait_for_alloc("notif_action_9_0");
-    stack.click(x + w / 2, y + h / 2);
-    stack.wait(
-        |s| (s.mock.invoked() == [(9, "delete".to_string())]).then_some(()),
-        "the replacement's own action",
-    );
 }
 
 /// An action button invokes its own action through the daemon and closes

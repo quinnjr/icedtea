@@ -384,8 +384,8 @@ fn full_notify_lifecycle_over_the_real_bus() {
     }
 
     // --- GetNotification returns one active card; Dismiss closes it as the
-    // user's dismissal (2). What is meant for the one it replaced, under the
-    // same id, does nothing. ---
+    // user's dismissal (2), also by the key it had before its app updated it.
+    // An action meant for that one does nothing. ---
     let get = |key: NotificationKey| -> Vec<Notification> {
         call(&conn, ICEDTEA_IFACE, "GetNotification", &(key,))
     };
@@ -394,11 +394,10 @@ fn full_notify_lifecycle_over_the_real_bus() {
     notify(&conn, one, &[], 0);
     let new = key(&conn, one);
     assert!(new > old);
-    tell(&conn, "Dismiss", &(old,));
     tell(&conn, "InvokeAction", &(old, "default"));
     assert!(get(old).is_empty());
     assert_eq!(get(new).len(), 1, "still there");
-    tell(&conn, "Dismiss", &(new,));
+    tell(&conn, "Dismiss", &(old,));
     assert_eq!(closed(&closed_rx, one, SIGNAL_TIMEOUT), Some(2));
     assert!(get(new).is_empty());
 

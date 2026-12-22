@@ -283,10 +283,10 @@ impl IcedteaInterface {
 
     /// Close `key` because the user dismissed it — `NotificationClosed`
     /// reason 2, where the standard `CloseNotification` reports 3 ("closed
-    /// by a call"), which an app reads as its own doing.
+    /// by a call"), which an app reads as its own doing. One that its app has
+    /// updated since is closed as it is now ([`Store::dismiss`]).
     fn dismiss(&self, key: NotificationKey) {
-        self.0
-            .change(|store| ((), store.close(key, CloseReason::Dismissed)));
+        self.0.change(|store| ((), store.dismiss(key)));
     }
 
     fn dismiss_all(&self) {
