@@ -239,6 +239,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | It hangs with its lock screen up | Ctrl+Alt+Delete twice: a new one |
 | It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
 | It fails before it has locked | tried again, five times in all, then the user is told; the desktop is still open |
+| The user comes back before an idle lock has locked, which ends a locker that dims the screen first | nothing, until the next idle timeout. If the locker failed within a second, or had to be ended, the user is told. A lock that anything else asked for as well, like the user or sleep, is tried again as above |
+| `loginctl unlock-session` before it has locked | the locker is ended, and that lock is off, whoever asked for it |
 | The compositor crashes while locked or while locking | it comes back locked, black, and gets a locker |
 | It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
 | It keeps crashing | the session ends |
@@ -249,7 +251,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
-| `loginctl unlock-session` | nothing: only the lock screen can unlock |
+| `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
 | The output whose lock screen has the keyboard is unplugged or powered off | the locker is replaced |
 | An output was off when the session was locked | lit until the locker is told that it is locked, a few seconds at most, then off as before; no window or saved layout moves |
@@ -272,7 +274,8 @@ one on or off is told to the clients that arrange outputs.
 - When no output is on, as after the last one that was is unplugged, one that is off
   is switched on: one that was powered off, or else one that could not be switched on
   before, or else one that is disabled. The last kind only stands in: it goes off again
-  once there is another, and that is not saved. The last output that is on cannot be
+  once there is another, and that is not saved. If none can be lit, it is tried again
+  for as long as none is on, after 1 s at first and every 30 s in the end. The last output that is on cannot be
   disabled or powered off. The compositor does not know of a laptop's lid, so it may
   light the panel of a closed one.
 - What is saved is read once at the start, or once the registry is there. Until then

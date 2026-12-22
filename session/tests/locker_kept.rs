@@ -223,9 +223,9 @@ fn a_broken_lock_screen_is_replaced_wherever_its_locker_is() {
         let log = session.dir.path().join("lockers");
         if is_in_background {
             // The process that is noted is the one in the background, where it goes
-            // once it has locked.
+            // once it has locked. A script started it, which waits for it.
             policy.locker_command = Some(format!(
-                "setsid sleep 61 & echo wayland-1 $! >> {log}; until [ -e {log}.shown ]; do sleep 0.01; done",
+                "setsid sh -c 'sleep 61 & echo wayland-1 $! >> {log}; wait' & until [ -e {log}.shown ]; do sleep 0.01; done",
                 log = log.display()
             ));
         }
@@ -511,6 +511,36 @@ fn a_lock_that_was_asked_for_is_tried_again() {
     session.wait_for_lockers(4);
 }
 
+/// `chayang -d 10 && swaylock` fails when the user moves. That is no failure, and
+/// one that is broken still is.
+#[test]
+fn an_idle_lock_that_the_user_cancels_is_not_tried_again() {
+    for (locker, is_broken) in [("sleep 1.5; exit 1", false), ("exit 127", true)] {
+        let session = Session::new(LockScreen::Unlocked, locker);
+        let flow = Arc::downgrade(&session.flow);
+        session.logind.set_lock_echo(move || {
+            if let Some(flow) = flow.upgrade() {
+                flow.on_lock();
+            }
+        });
+        session.flow.on_idle();
+        session.wait_for_lockers(1);
+        std::thread::sleep(Duration::from_millis(100));
+        session.flow.on_resumed();
+        std::thread::sleep(Duration::from_secs(2));
+        session.no_more_lockers_than(1);
+        let told = match is_broken {
+            true => vec![Trouble::NotLocking],
+            false => vec![],
+        };
+        assert_eq!(session.troubles(), told, "{locker}");
+        // The same locker, for a user who asks for the lock.
+        session.flow.on_lock();
+        session.flow.on_resumed();
+        session.wait_for_lockers(3);
+    }
+}
+
 /// `loginctl unlock-session` cannot unlock, and must not take the way to unlock
 /// away either.
 #[test]
@@ -528,6 +558,15 @@ fn an_unlock_from_outside_leaves_the_locker_of_a_locked_session() {
         !session.flow.locker_running(),
         "but that of an unlocked one"
     );
+    session.no_more_lockers_than(1);
+    // One that has yet to lock is not wanted any more either.
+    session.flow.on_lock();
+    session.wait_for_lockers(2);
+    session.wm.set(LockScreen::Unlocked);
+    session.flow.on_unlock();
+    // Whatever has the keeper look.
+    session.flow.on_session_lock_changed(false);
+    session.no_more_lockers_than(2);
 }
 
 /// Whoever comes back to the machine does not wait out the backoff.
@@ -550,6 +589,54 @@ fn without_a_locker_command_nothing_is_started_or_unlocked() {
     session.flow.on_lock();
     assert!(!session.flow.locker_running());
     assert_eq!(session.unlocks(), 0);
+}
+
+/// A compositor that cannot tell when the user is idle.
+#[test]
+fn idle_locking_is_tried_again_for_a_timeout_that_is_set_after_it_was_given_up() {
+    use std::io::{Read, Write};
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        eprintln!("LEXSKIP: no XDG_RUNTIME_DIR");
+        return;
+    };
+    let name = format!("icedtea-no-idle-{}", std::process::id());
+    let listener = UnixListener::bind(runtime_dir.join(&name)).expect("bind");
+    let clients = Arc::<Mutex<usize>>::default();
+    let count = Arc::clone(&clients);
+    std::thread::spawn(move || {
+        let mut streams = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("a client");
+            *count.lock().unwrap() += 1;
+            // `wl_display.get_registry` makes object 2, and `wl_display.sync` 3,
+            // which is done: there are no globals.
+            let _ = stream.read(&mut [0; 256]);
+            let done = [3u32, 12 << 16, 0, 1, 12 << 16 | 1, 3];
+            let _ = stream.write_all(&done.map(u32::to_ne_bytes).concat());
+            streams.push(stream);
+        }
+    });
+    let session = Session::new(LockScreen::Unlocked, "true");
+    *session.wm.display.lock().unwrap() = name.clone();
+    let idle =
+        icedtea_session::idle::spawn(Arc::clone(&session.flow), Some(60_000)).expect("spawn");
+    let wait_for = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while *clients.lock().unwrap() < count {
+            assert!(
+                Instant::now() < deadline,
+                "only {}",
+                clients.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(*clients.lock().unwrap(), count, "it is given up");
+    };
+    wait_for(3);
+    idle.set_timeout(Some(30_000));
+    wait_for(6);
+    let _ = std::fs::remove_file(runtime_dir.join(name));
 }
 
 /// The idle client connects to the compositor there is, not to the one there was

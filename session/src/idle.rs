@@ -96,7 +96,7 @@ impl Dispatch<idle_notification::ExtIdleNotificationV1, ()> for IdleClient {
     ) {
         match event {
             idle_notification::Event::Idled => state.flow.on_idle(),
-            idle_notification::Event::Resumed => {}
+            idle_notification::Event::Resumed => state.flow.on_resumed(),
             // `Event` is `#[non_exhaustive]`; a future event is a no-op.
             _ => {}
         }
@@ -365,7 +365,7 @@ struct Idle {
     timeout_ms: Option<u32>,
     /// The connection that has the timer.
     live: Option<UnixStream>,
-    /// Whether that was ended for another timeout.
+    /// Whether there was another timeout since.
     retimed: bool,
 }
 
@@ -389,8 +389,8 @@ impl IdleLock {
         // another.
         if let Some(live) = idle.live.take() {
             let _ = live.shutdown(std::net::Shutdown::Both);
-            idle.retimed = true;
         }
+        idle.retimed = true;
         self.idle.1.notify_all();
     }
 
@@ -413,6 +413,12 @@ impl IdleLock {
             .1
             .wait_while(self.idle(), |idle| idle.timeout_ms.is_none());
         drop(wanted);
+    }
+
+    /// Wait until there is another timeout.
+    fn wait_until_retimed(&self) {
+        let retimed = self.idle.1.wait_while(self.idle(), |idle| !idle.retimed);
+        drop(retimed);
     }
 
     fn connect(&self, flow: &LockFlow) -> io::Result<Connection> {
@@ -440,18 +446,22 @@ pub fn spawn(flow: Arc<LockFlow>, timeout_ms: Option<u64>) -> io::Result<IdleLoc
     let _: JoinHandle<()> = std::thread::Builder::new()
         .name("icedtea-session-idle".to_string())
         .spawn(move || {
-            run_reconnecting(
-                client.connect(&flow),
-                || client.connect(&flow),
-                |conn| {
-                    let timeout_ms = client.idle().timeout_ms;
-                    match timeout_ms {
-                        Some(timeout_ms) => client.ended(run_session(conn, timeout_ms, &flow)),
-                        None => SessionEnd::Retimed,
-                    }
-                },
-                BackoffPolicy::PRODUCTION,
-            );
+            loop {
+                run_reconnecting(
+                    client.connect(&flow),
+                    || client.connect(&flow),
+                    |conn| {
+                        let timeout_ms = client.idle().timeout_ms;
+                        match timeout_ms {
+                            Some(timeout_ms) => client.ended(run_session(conn, timeout_ms, &flow)),
+                            None => SessionEnd::Retimed,
+                        }
+                    },
+                    BackoffPolicy::PRODUCTION,
+                );
+                // It is off now. Whoever sets it again is to have it tried again.
+                client.wait_until_retimed();
+            }
         })?;
     Ok(lock)
 }

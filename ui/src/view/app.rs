@@ -2777,7 +2777,7 @@ fn frame_deadline<T>(
 /// wakeup has to give a reason. There are three: something happened
 /// ([`FramePump::changed`]), something is due to move, or the last frame moved
 /// the layout, which controllers only get to see on their next tick.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct FramePump {
     /// There is something on screen that is out of date. Outlives a paint that
     /// was deferred for want of a buffer.
@@ -2790,7 +2790,8 @@ struct FramePump {
     /// The surface whose `wl_surface.frame` callback the next frame of an
     /// animation waits for. All surfaces are painted together, and the callback
     /// of each would make the loop run once for every one of them per refresh.
-    awaiting_frame: Option<SurfaceTarget>,
+    /// And when that was committed.
+    awaiting_frame: Option<(SurfaceTarget, Duration)>,
     /// When the first thing on screen that moves by itself, an animation or a
     /// controller, has something new to show.
     due_at: Option<Duration>,
@@ -2824,7 +2825,14 @@ impl FramePump {
     }
 
     /// Whether this wakeup, at `now`, is one to update and paint for.
+    ///
+    /// What moves, and what is owed, waits for the frame callback: until then a
+    /// wakeup is for something else.
     fn begin(&mut self, now: Duration) -> bool {
+        let is_early = |(_, at): (_, Duration)| now < at.saturating_add(FRAME_LOST);
+        if !self.dirty && self.awaiting_frame.is_some_and(is_early) {
+            return false;
+        }
         let due = self.due_at.is_some_and(|at| now >= at);
         // Nothing is owed for a frame that was itself only owed.
         let owed = std::mem::take(&mut self.settle);
@@ -2834,18 +2842,18 @@ impl FramePump {
         self.dirty
     }
 
-    /// The frame was drawn; `committed` says whether it got a buffer, and
+    /// The frame of `now` was drawn; `committed` says whether it got a buffer, and
     /// `moving` which surface has the animation, if any.
-    fn painted(&mut self, committed: bool, moving: SurfaceTarget) {
+    fn painted(&mut self, committed: bool, moving: SurfaceTarget, now: Duration) {
         if committed {
-            self.awaiting_frame = Some(moving);
+            self.awaiting_frame = Some((moving, now));
         }
         self.dirty = !committed;
     }
 
     /// The compositor is ready for another frame of `target`.
     fn frame_done(&mut self, target: SurfaceTarget) {
-        if self.awaiting_frame == Some(target) {
+        if self.awaiting_frame.is_some_and(|(of, _)| of == target) {
             self.awaiting_frame = None;
         }
     }
@@ -3445,7 +3453,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             last_paint = clock.now();
-            pump.painted(committed, moving_surface(&rt, now));
+            pump.painted(committed, moving_surface(&rt, now), now);
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -4425,9 +4433,11 @@ mod tests {
         let mut pump = FramePump::default();
         pump.changed();
         assert!(pump.begin(now), "the change is painted");
-        pump.painted(true, SurfaceTarget::Window);
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
         assert!(pump.begin(now), "and the layout it left is settled");
-        pump.painted(true, SurfaceTarget::Window);
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
         assert!(!pump.begin(now), "and that is all");
         assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
     }
@@ -4439,7 +4449,7 @@ mod tests {
         assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
         pump.due_at = Some(now);
         assert!(pump.begin(now));
-        pump.painted(true, SurfaceTarget::Window);
+        pump.painted(true, SurfaceTarget::Window, now);
         assert_eq!(
             pump.wait(Some(Duration::ZERO)),
             Some(FRAME_LOST),
@@ -4447,9 +4457,35 @@ mod tests {
         );
         // It ends between two frames: the end is still to be shown.
         pump.due_at = None;
+        pump.frame_done(SurfaceTarget::Window);
         assert!(pump.begin(now));
-        pump.painted(true, SurfaceTarget::Window);
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
         assert!(!pump.begin(now));
+    }
+
+    /// As by the callback of another surface, or a message that says nothing.
+    #[test]
+    fn a_wakeup_for_nothing_does_not_paint_an_animation_ahead_of_its_frame() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump {
+            due_at: Some(now),
+            ..FramePump::default()
+        };
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        let soon = now + Duration::from_millis(5);
+        assert!(!pump.begin(soon), "its frame is not over");
+        assert!(!pump.begin(soon), "nor is what is owed for it");
+        // What happened is shown at once.
+        pump.changed();
+        assert!(pump.begin(soon));
+        pump.painted(true, SurfaceTarget::Window, soon);
+        assert!(!pump.begin(soon));
+        let mut lost = pump;
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(soon), "the next frame");
+        assert!(lost.begin(soon + FRAME_LOST), "no callback comes");
     }
 
     /// The callbacks of the others come at the same refresh, or at that of
@@ -4464,7 +4500,7 @@ mod tests {
             let mut pump = FramePump::default();
             pump.changed();
             pump.begin(Duration::ZERO);
-            pump.painted(true, moving);
+            pump.painted(true, moving, Duration::ZERO);
             pump.frame_done(other);
             assert_eq!(pump.wait(Some(Duration::ZERO)), Some(FRAME_LOST));
             pump.frame_done(moving);
@@ -4506,7 +4542,7 @@ mod tests {
         let mut pump = FramePump::default();
         pump.changed();
         assert!(pump.begin(now));
-        pump.painted(false, SurfaceTarget::Window);
+        pump.painted(false, SurfaceTarget::Window, now);
         assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
         assert!(pump.begin(now), "still owed");
     }

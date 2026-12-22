@@ -255,7 +255,8 @@ impl Logind for SureLogind {
     fn lock(&self) -> io::Result<()> {
         if let Err(err) = self.inner.lock() {
             tracing::error!(%err, "Session.Lock failed; locking without logind");
-            self.bell.lock_requested(None);
+            let is_idle = self.bell.take_idle();
+            self.bell.lock_requested(None, is_idle);
         }
         Ok(())
     }
@@ -462,30 +463,35 @@ impl LockFlow {
         if !self.adopts.load(Ordering::Relaxed) {
             return false;
         }
-        let mut is_any_left = false;
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         let known = self.state().locker.as_ref().map(|slot| slot.child.id());
         let deadline = Instant::now() + LOCKER_REAP_BUDGET;
-        for child in children() {
-            if u32::try_from(child.as_raw_nonzero().get()).ok() == known {
-                continue;
-            }
-            if end {
-                tracing::info!(
-                    pid = child.as_raw_nonzero(),
-                    "ending a locker in the background"
-                );
-                let _ = kill_process(child, Signal::KILL);
-            }
-            while let Ok(None) = waitpid(Some(child), WaitOptions::NOHANG) {
-                if !end || Instant::now() >= deadline {
-                    is_any_left = true;
-                    break;
+        loop {
+            let mut found = children();
+            found.retain(|child| u32::try_from(child.as_raw_nonzero().get()).ok() != known);
+            let is_done = found.is_empty();
+            let mut is_any_left = false;
+            for child in found {
+                if end {
+                    tracing::info!(
+                        pid = child.as_raw_nonzero(),
+                        "ending a locker in the background"
+                    );
+                    let _ = kill_process(child, Signal::KILL);
                 }
-                std::thread::sleep(LOCKER_WAIT_POLL);
+                while let Ok(None) = waitpid(Some(child), WaitOptions::NOHANG) {
+                    if !end || Instant::now() >= deadline {
+                        is_any_left = true;
+                        break;
+                    }
+                    std::thread::sleep(LOCKER_WAIT_POLL);
+                }
+            }
+            // The children of those that were ended are ours now.
+            if !end || is_done || Instant::now() >= deadline {
+                return is_any_left;
             }
         }
-        is_any_left
     }
 
     /// Take the daemon-lifetime power-key block inhibitor and the initial
@@ -552,6 +558,8 @@ impl LockFlow {
             self.release_sleep();
             return;
         }
+        // The lock before sleep is not off when the user moves.
+        self.bell.take_idle();
         // Only one pre-sleep worker may hold the delay inhibitor at a time.
         // Once it takes the guard, `state.sleep` is `None` for as long as the
         // waiter runs, so without this claim a second `PrepareForSleep(true)`
@@ -687,20 +695,26 @@ impl LockFlow {
         let _ = self.request_logind_lock(LockReason::Idle);
     }
 
+    /// The user is back after [`Self::on_idle`].
+    pub fn on_resumed(&self) {
+        self.bell.user_back();
+    }
+
     /// An explicit `Session.Lock` (an external lock, or logind's echo of our
     /// own request): the funnel that actually spawns the locker. The outcome
     /// is logged; a refusal means nothing locked this cycle, which the idle and
     /// pre-sleep paths rely on (and which [`crate::service`] surfaces to the
     /// `lock` CLI by confirming against the compositor).
     pub fn on_lock(&self) {
+        let is_idle = self.bell.take_idle();
         match self.request_lock(LockReason::Idle) {
             LockAttempt::Spawned(generation) => {
                 tracing::debug!("lock funnel spawned a locker");
-                self.bell.lock_requested(Some(generation));
+                self.bell.lock_requested(Some(generation), is_idle);
             }
             LockAttempt::AlreadyRunning => {
                 tracing::debug!("lock funnel found a locker already running");
-                self.bell.lock_requested(None);
+                self.bell.lock_requested(None, is_idle);
             }
             LockAttempt::Locked => {
                 tracing::debug!("lock funnel found the session already locked");
@@ -708,7 +722,7 @@ impl LockFlow {
             }
             LockAttempt::Unknown => {
                 tracing::error!("the session is locked once the settings could be read");
-                self.bell.lock_requested(None);
+                self.bell.lock_requested(None, is_idle);
                 self.tell(Trouble::NoPolicy);
             }
             LockAttempt::Refused => {
@@ -718,7 +732,7 @@ impl LockFlow {
                 match self.policy().is_some_and(|p| p.locker_command.is_none()) {
                     true => self.tell(Trouble::NoLocker),
                     // It could not be started, and perhaps can be in a moment.
-                    false => self.bell.lock_requested(None),
+                    false => self.bell.lock_requested(None, is_idle),
                 }
             }
         }
@@ -754,6 +768,7 @@ impl LockFlow {
                 tracing::warn!("asked to unlock from outside; only the lock screen can do that");
                 return;
             }
+            self.bell.called_off();
             self.end_locker(self.running(), "external unlock");
             return;
         };
@@ -962,6 +977,7 @@ impl LockFlow {
         if !self.should_request_lock(reason) {
             return false;
         }
+        self.bell.idle();
         match self.logind.lock() {
             Ok(()) => true,
             Err(err) => {
