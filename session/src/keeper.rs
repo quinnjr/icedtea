@@ -554,8 +554,6 @@ mod tests {
         assert_eq!(next, Next::Wait(None));
     }
 
-    /// `wlr` 0.20.39 never tells a locker of its lock that asked while there was
-    /// no output, as when another console is in front.
     #[test]
     fn a_locker_that_locks_and_shows_nothing_is_ended_with_growing_patience() {
         let mut keeper = Keeper::default();

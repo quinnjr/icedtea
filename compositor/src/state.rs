@@ -5678,8 +5678,6 @@ impl State {
                 return Some(());
             }
             DbCommand::SessionLocked { reply } => {
-                // Nobody is to learn of the lock here before the signal is sent.
-                self.report_lock();
                 let _ = reply.send(self.is_locked());
                 return Some(());
             }
@@ -7300,7 +7298,6 @@ impl wlr::OutputHandler for State {
 
     fn frame(&mut self, output: &wlr::Output<'_>) {
         self.frames += 1;
-        self.output_asks_for_frame(output.id());
         // See `pending_test_action`'s own doc: this is the only place
         // after boot with a live `&wlr::Output` to run a deferred test
         // probe on. `take` first so a rejected probe still consumes the
@@ -7434,7 +7431,6 @@ impl wlr::OutputHandler for State {
             self.stand_in = None;
         }
         self.forget_commits(id);
-        self.lock_output_gone();
         // `remove` on an unknown id, not indexing: this can name an output
         // this handler was never told about (see the library's own docs), and
         // a panic here aborts.
@@ -7778,9 +7774,6 @@ impl wlr::OutputHandler for State {
     ) {
         self.last_commit.insert(output.id(), (fields, when));
         self.record_commit(output.id(), CommitEvent::Commit { fields, when });
-        if fields.contains(wlr::CommittedFields::BUFFER) {
-            self.output_has_committed(output.id());
-        }
         if fields.contains(wlr::CommittedFields::MODE)
             || fields.contains(wlr::CommittedFields::TRANSFORM)
         {
@@ -7951,7 +7944,6 @@ impl wlr::LoopHandler for State {
         }
         self.reshaped.clear();
         self.settle_stand_in();
-        self.settle_lock_screen();
         // Not called from C — this is the one handler that may panic safely —
         // but it is still not a place to. `fd_ready`'s `cmd_wake_source` and
         // `config_reload_wake_source` arms above are what actually pull the
@@ -9544,6 +9536,21 @@ impl wlr::SeatHandler for State {
         tracing::debug!("tablet pad notification with no per-pad state to read; ignoring");
     }
 
+    fn session_lock_requested(&mut self, request: &wlr::SessionLockRequest) -> bool {
+        let is_sandboxed = request.security_context().is_some();
+        let may = self.may_lock(request.pid(), is_sandboxed);
+        if !may {
+            tracing::warn!(pid = ?request.pid(), is_sandboxed, "refusing to let a client lock");
+        }
+        may
+    }
+
+    fn session_lock_presented(&mut self, presented: bool) {
+        if presented {
+            self.lock_presented();
+        }
+    }
+
     /// Track `wlr::Runtime::is_session_locked` locally so this model stops
     /// fighting the crate's own focus refusal while locked (see
     /// `session_locked`'s doc on the struct field). On `locked = true`,
@@ -9565,7 +9572,11 @@ impl wlr::SeatHandler for State {
         }
         self.session_locked = locked;
         if locked {
-            self.report_lock();
+            // Not told again if another locker takes over.
+            let runtime = self.wayland.runtime();
+            if runtime.is_some_and(|rt| rt.session_lock_is_presented()) {
+                self.lock_presented();
+            }
         } else {
             self.emit(Event::SessionLockChanged(false));
         }

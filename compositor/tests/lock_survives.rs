@@ -99,6 +99,13 @@ impl Session {
             .ok()
     }
 
+    /// A locker as the session daemon starts it, which may replace another.
+    fn locker(&self) -> SessionLockClient {
+        let fd: zbus::zvariant::OwnedFd = self.call("LockerConnection").expect("a connection");
+        let fd = std::os::fd::OwnedFd::from(fd);
+        SessionLockClient::connected(fd.into())
+    }
+
     /// Whether it is locked, and what its lock screen is doing.
     fn lock_screen(&self) -> (bool, u8) {
         self.call("LockScreen").expect("the lock state")
@@ -129,8 +136,8 @@ fn is_black(socket: &str) -> bool {
         .all(|pixel| pixel[..3] == [0, 0, 0])
 }
 
-fn locked_by_a_locker(socket: &str) -> SessionLockClient {
-    let mut locker = SessionLockClient::spawn(socket);
+fn locked_by_a_locker(session: &Session) -> SessionLockClient {
+    let mut locker = session.locker();
     locker.lock();
     assert!(locker.wait_locked(), "never locked");
     locker
@@ -164,7 +171,7 @@ fn a_compositor_that_crashed_while_locked_comes_back_locked() {
     let (compositor, socket) = session.start();
     assert_eq!(session.lock_screen(), (false, ABSENT));
     assert!(!is_black(&socket), "control: the desktop is not black");
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     assert_eq!(session.lock_screen(), (true, SHOWN));
 
     session.crash(compositor);
@@ -173,14 +180,16 @@ fn a_compositor_that_crashed_while_locked_comes_back_locked() {
     for _ in 0..3 {
         let (compositor, socket) = session.start();
         assert_eq!(session.lock_screen(), (true, ABSENT));
-        assert_eq!(session.call("IsLocked"), Some(true));
         assert!(is_black(&socket), "the desktop shows");
+        wait_for("the frame", || {
+            (session.call("IsLocked") == Some(true)).then_some(())
+        });
         session.crash(compositor);
     }
 
     // A new locker takes over, and can unlock, which is remembered as well.
     let (compositor, socket) = session.start();
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     assert_eq!(session.lock_screen(), (true, SHOWN));
     unlock(&session, locker);
     assert!(!is_black(&socket), "the desktop is back");
@@ -197,8 +206,8 @@ fn a_crash_while_locking_leaves_it_locked() {
     let Some(session) = Session::new() else {
         return;
     };
-    let (compositor, socket) = session.start();
-    let mut locker = SessionLockClient::spawn(&socket);
+    let (compositor, _socket) = session.start();
+    let mut locker = session.locker();
     locker.lock();
     wait_for("the request", || session.lock_screen().0.then_some(()));
     session.crash(compositor);
@@ -291,7 +300,7 @@ fn ctrl_alt_delete_always_leads_out() {
     };
     let (mut compositor, socket) = session.start();
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
-    let mut locker = locked_by_a_locker(&socket);
+    let mut locker = locked_by_a_locker(&session);
     keyboard.key_press(KEY_A);
     wait_for("the key", || (locker.key_events() > 0).then_some(()));
 
@@ -319,7 +328,7 @@ fn ctrl_alt_delete_always_leads_out() {
     notice_shows(&socket);
     drop(locker);
     session.wait_for_lock_screen(ABSENT);
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     assert_eq!(session.lock_screen(), (true, SHOWN));
     notice_is_gone(&socket);
 
@@ -337,13 +346,13 @@ fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
     };
     let (mut compositor, socket) = session.start();
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
-    drop(locked_by_a_locker(&socket));
+    drop(locked_by_a_locker(&session));
     session.wait_for_lock_screen(ABSENT);
     assert!(is_black(&socket), "too early to complain");
     notice_shows(&socket);
 
     // A locker that comes after all takes it away.
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     notice_is_gone(&socket);
     drop(locker);
     session.wait_for_lock_screen(ABSENT);
@@ -357,45 +366,58 @@ fn without_a_lock_screen_the_user_is_told_and_can_log_out() {
     assert_eq!(exit(&mut compositor).code(), Some(0), "logged out");
 }
 
-/// `wlr` 0.20.39 gives the keys to the first lock surface, and to no other when
-/// that one goes with its output.
 #[test]
-fn a_lock_screen_that_lost_the_keyboard_is_broken() {
+fn another_lock_surface_gets_the_keys_when_the_first_goes() {
     let Some(session) = Session::new() else {
         return;
     };
     let (_compositor, socket) = session.start_with_outputs(2);
-    let mut locker = locked_by_a_locker(&socket);
-    locker.uncover_first();
-    session.wait_for_lock_screen(BROKEN);
-    drop(locker);
-    session.wait_for_lock_screen(ABSENT);
     let mut keyboard = VirtualKeyboardClient::spawn(&socket);
-    let mut locker = locked_by_a_locker(&socket);
+    let mut locker = locked_by_a_locker(&session);
+    locker.uncover_first();
     assert_eq!(session.lock_screen(), (true, SHOWN));
     let before = locker.key_events();
     keyboard.key_press(KEY_A);
     wait_for("the key", || (locker.key_events() > before).then_some(()));
 }
 
-/// `wlr` tells a locker of its lock once every output is covered, also one that
-/// could not be lit for it. Until it is told it takes no password.
+/// Also one that covers only a part, or one output while another is off.
 #[test]
-fn a_lock_screen_that_is_never_told_of_its_lock_is_broken() {
+fn a_locker_is_told_of_its_lock_whatever_it_covers() {
     let Some(session) = Session::new() else {
         return;
     };
     let (_compositor, socket) = session.start_with_outputs(2);
     for is_off in [false, true] {
-        let mut locker = SessionLockClient::spawn(&socket).lock_without_covering();
         if is_off {
             OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
         }
+        let mut locker = session.locker().lock_without_covering();
         locker.cover_one();
-        session.wait_for_lock_screen(BROKEN);
-        drop(locker);
-        session.wait_for_lock_screen(ABSENT);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(session.lock_screen(), (true, SHOWN));
+        // To unlock before one is told is an error.
+        unlock(&session, locker);
     }
+}
+
+/// Whoever may take over a lock may also unlock it.
+#[test]
+fn a_dead_locker_is_not_replaced_by_just_anyone() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start();
+    let mut first = SessionLockClient::spawn(&socket);
+    first.lock();
+    assert!(first.wait_locked(), "anyone may lock what is not locked");
+    drop(first);
+    session.wait_for_lock_screen(ABSENT);
+    let mut stranger = SessionLockClient::spawn(&socket).lock_without_covering();
+    assert!(!stranger.wait_locked());
+    assert_eq!(session.lock_screen(), (true, ABSENT));
+    let locker = locked_by_a_locker(&session);
+    unlock(&session, locker);
 }
 
 /// Volume, brightness and sleep are for whoever is there. All else is not.
@@ -449,7 +471,7 @@ fn only_safe_key_bindings_work_while_locked() {
     let ran = || std::fs::read_to_string(&ran).unwrap_or_default();
     press(KEY_F2);
     wait_for("the control", || (ran() == "foot\n").then_some(()));
-    let _locker = locked_by_a_locker(&socket);
+    let _locker = locked_by_a_locker(&session);
     press(KEY_F2);
     press(KEY_F1);
     wait_for("the volume", || (ran() == "foot\nwpctl\n").then_some(()));
@@ -532,7 +554,7 @@ fn outputs_that_change_while_locked_show_nothing() {
     let (_compositor, socket) = session.start_with_outputs(2);
     assert_eq!(desktop_shows(&socket), [true, true], "control");
     OutputManagerClient::apply(&socket, "HEADLESS-2", OutputChange::Disable);
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     for (name, change) in CHANGES {
         OutputManagerClient::apply(&socket, name, change);
         let shows = desktop_shows(&socket);
@@ -541,7 +563,7 @@ fn outputs_that_change_while_locked_show_nothing() {
     assert_eq!(session.lock_screen(), (true, SHOWN));
     drop(locker);
     // A new locker, that is there for both.
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     unlock(&session, locker);
     assert_eq!(desktop_shows(&socket), [true, true], "it is back");
 }
@@ -554,7 +576,7 @@ fn outputs_that_change_without_a_locker_show_the_notice_only() {
     };
     let (compositor, socket) = session.start_with_outputs(2);
     OutputManagerClient::apply(&socket, "HEADLESS-2", OutputChange::Disable);
-    drop(locked_by_a_locker(&socket));
+    drop(locked_by_a_locker(&session));
     let noticed = |socket: &str| {
         wait_for("the notice in the middle of both", || {
             let frames = ScreencopyClient::spawn(socket).capture_all();
@@ -595,9 +617,7 @@ fn outputs_that_change_without_a_locker_show_the_notice_only() {
     check(&socket);
 }
 
-/// `wlr` announces a lock only once every output is covered, even one that is
-/// off, and a locker that waits for that takes no password. It is lit for that
-/// moment, and then as it was.
+/// Nor is it lit for it.
 #[test]
 fn an_output_that_is_off_does_not_keep_the_locker_waiting() {
     let Some(session) = Session::new() else {
@@ -616,18 +636,18 @@ fn an_output_that_is_off_does_not_keep_the_locker_waiting() {
         });
     };
     for _ in 0..2 {
-        let locker = locked_by_a_locker(&socket);
+        let locker = locked_by_a_locker(&session);
         as_before("locked");
         unlock(&session, locker);
         as_before("unlocked");
     }
 
     // One that is gone, or gives up, before it gets that far.
-    let mut locker = SessionLockClient::spawn(&socket);
+    let mut locker = session.locker();
     locker.lock();
     drop(locker);
     as_before("after a crash");
-    let idler = SessionLockClient::spawn(&socket).lock_without_covering();
+    let idler = session.locker().lock_without_covering();
     session.wait_for_lock_screen(BLANK);
     assert!(!desktop_shows(&socket).contains(&true));
     assert_eq!(OutputManagerClient::outputs(&socket), before, "unannounced");
@@ -635,7 +655,7 @@ fn an_output_that_is_off_does_not_keep_the_locker_waiting() {
     drop(idler);
 
     // Switched on by the user while locked, it stays on.
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
     unlock(&session, locker);
     let now = OutputManagerClient::outputs(&socket);
@@ -651,7 +671,7 @@ fn outputs_are_powered_off_and_on_while_locked() {
     };
     let (_compositor, socket) = session.start_with_outputs(2);
     let before = OutputManagerClient::outputs(&socket);
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-2");
     let is_on = || {
         let outputs = OutputManagerClient::outputs(&socket);
@@ -687,8 +707,10 @@ fn it_is_not_locked_while_an_output_still_shows_the_desktop() {
     let (_compositor, socket) = session.start_with_outputs(2);
     OutputManagerClient::apply(&socket, "HEADLESS-2", OutputChange::Slow);
     let is_locked = || session.call::<bool>("IsLocked").expect("the lock state");
-    for _ in 0..2 {
-        let mut locker = SessionLockClient::spawn(&socket);
+    // It has just had one, and gets none for a second. Later it is given one at once,
+    // which a headless output presents at once.
+    {
+        let mut locker = session.locker();
         locker.lock();
         wait_for("the request", || session.lock_screen().0.then_some(()));
         assert!(!is_locked(), "the slow output had no frame yet");
@@ -699,14 +721,14 @@ fn it_is_not_locked_while_an_output_still_shows_the_desktop() {
         wait_for("the locker to be missed", || {
             (session.lock_screen() == (true, ABSENT)).then_some(())
         });
-        let locker = locked_by_a_locker(&socket);
+        let locker = locked_by_a_locker(&session);
         assert!(is_locked());
         unlock(&session, locker);
         assert!(!is_locked());
     }
 
     // An output that is gone shows nothing.
-    let mut locker = SessionLockClient::spawn(&socket);
+    let mut locker = session.locker();
     locker.lock();
     wait_for("the request", || session.lock_screen().0.then_some(()));
     let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-2");
@@ -721,8 +743,8 @@ fn without_an_output_no_lock_screen_is_missing() {
     let Some(session) = Session::new() else {
         return;
     };
-    let (_compositor, socket) = session.start_with_outputs(0);
-    let _locker = SessionLockClient::spawn(&socket).lock_without_covering();
+    let (_compositor, _socket) = session.start_with_outputs(0);
+    let _locker = session.locker().lock_without_covering();
     wait_for("the lock", || {
         (session.lock_screen() == (true, SHOWN)).then_some(())
     });
@@ -1070,24 +1092,6 @@ fn the_last_output_is_not_disabled() {
     assert_eq!(desktop_shows(&socket), [true]);
 }
 
-/// Something else has the state of the outputs told while one is lit only for the
-/// locker.
-#[test]
-fn an_output_that_was_lit_for_the_locker_is_told_of_as_off_again() {
-    let Some(session) = Session::new() else {
-        return;
-    };
-    let (_compositor, socket) = session.start_with_outputs(3);
-    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
-    let locker = SessionLockClient::spawn(&socket).lock_without_covering();
-    OutputPowerClient::spawn(&socket, "HEADLESS-3").set(false);
-    assert_eq!(enabled(&socket), ["HEADLESS-1", "HEADLESS-2"], "control");
-    drop(locker);
-    wait_for("the first one to be off", || {
-        (enabled(&socket) == ["HEADLESS-2"]).then_some(())
-    });
-}
-
 /// logind, as far as whoever holds up sleep needs it.
 struct Logind {
     held: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
@@ -1192,6 +1196,6 @@ fn sleep_without_the_session_daemon(has_settings: bool) {
     wait_for("the hold, again", || {
         (is_held() == Some(true)).then_some(())
     });
-    let locker = locked_by_a_locker(&socket);
+    let locker = locked_by_a_locker(&session);
     unlock(&session, locker);
 }

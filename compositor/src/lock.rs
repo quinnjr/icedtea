@@ -5,7 +5,7 @@
 //! compositor that finds the session was locked takes the lock again, with a
 //! [`BootLock`], before any client is served.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -284,10 +284,6 @@ const MISSING: [&str; 2] = [
     "This session is locked, but its lock screen is not working.",
     "It is being started again. If it does not appear, press Ctrl+Alt+Delete.",
 ];
-const UNLIT: [&str; 2] = [
-    "The lock screen waits for a display that is connected and cannot be switched on.",
-    "Unplug that display to unlock this session, or press Ctrl+Alt+Delete.",
-];
 const ASKED: [&str; 4] = [
     "This session is locked. Press Esc to go back to the lock screen.",
     "If the lock screen does not work, press Ctrl+Alt+Delete again to have it replaced.",
@@ -295,60 +291,6 @@ const ASKED: [&str; 4] = [
     "To log out, press Ctrl+Alt+Backspace. That closes all apps, and unsaved work is lost.",
 ];
 const NOTICE_COLOR: [u8; 4] = [0xe0, 0xe0, 0xe0, 0xff];
-/// How long an output is waited for that has yet to present a frame without the
-/// desktop. One that presents nothing at all, like a window that is hidden,
-/// would have it never count as locked, and nobody could sleep.
-const PRESENT_BUDGET: Duration = Duration::from_secs(2);
-/// All of the desktop: every band but that of the lock. None is drawn while the
-/// session is locked, so there is nothing to see on an output that no lock
-/// surface covers, like one that was just plugged in. `wlr`'s own black fill is
-/// only as large as the outputs were when the lock was taken.
-const DESKTOP: [wlr::Band; 5] = [
-    wlr::Band::Background,
-    wlr::Band::Bottom,
-    wlr::Band::Toplevel,
-    wlr::Band::Top,
-    wlr::Band::Overlay,
-];
-
-/// The outputs that may still show the desktop, although it is not drawn any
-/// more: until they have presented a frame since. Hiding it damages all of them,
-/// so each gets one.
-///
-/// `wlr` 0.20.39 does not pass on when a frame is presented. But it is known: an
-/// output asks for its next frame once the one that was committed is on the
-/// screen. Replace this when `wlr` tells, by itself or by when it announces the
-/// lock.
-#[derive(Debug, Default)]
-struct Showing {
-    outputs: HashMap<wlr::OutputId, bool>,
-    until: Option<Instant>,
-}
-
-impl Showing {
-    fn hidden(&mut self, outputs: impl IntoIterator<Item = wlr::OutputId>, now: Instant) {
-        self.outputs = outputs.into_iter().map(|id| (id, false)).collect();
-        self.until = Some(now + PRESENT_BUDGET);
-    }
-
-    fn committed(&mut self, id: wlr::OutputId) {
-        if let Some(committed) = self.outputs.get_mut(&id) {
-            *committed = true;
-        }
-    }
-
-    fn asks_for_frame(&mut self, id: wlr::OutputId) {
-        if self.outputs.get(&id) == Some(&true) {
-            self.outputs.remove(&id);
-        }
-    }
-
-    /// Whether any does, and is still waited for.
-    fn any(&self, now: Instant) -> bool {
-        !self.outputs.is_empty() && self.until.is_some_and(|until| now < until)
-    }
-}
-
 /// What the user is told over a locked session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Notice {
@@ -356,8 +298,6 @@ enum Notice {
     None,
     /// That there is no working lock screen.
     Missing,
-    /// That the lock screen waits for an output, see [`LockScreen::unlit`].
-    Unlit,
     /// What they can do, because they asked.
     Asked,
 }
@@ -375,10 +315,8 @@ pub(crate) enum LockKey {
 /// The compositor's own part of a locked session.
 #[derive(Default)]
 pub(crate) struct LockScreen {
-    /// Whether the desktop is hidden, and where that is yet to be seen.
-    hidden: bool,
-    showing: Showing,
-    /// Whether the bus is yet to be told that the session is locked.
+    /// Whether the desktop may still be on a screen, and so the bus is yet to be told
+    /// that the session is locked.
     unreported: bool,
     /// How often the session was locked.
     count: u32,
@@ -390,25 +328,10 @@ pub(crate) struct LockScreen {
     own: bool,
     /// Whether a locker asked for this lock.
     asked: bool,
-    /// The mapped lock surfaces, and what they are for.
-    surfaces: HashMap<wlr::SurfaceId, Option<wlr::OutputId>>,
-    /// The one that gets the keys: `wlr` 0.20.39 gives them to the first there is,
-    /// and to no other when that one goes. Remove this once it does.
-    keyboard: Option<wlr::SurfaceId>,
-    /// Whether a lock surface was mapped since the last turn of the loop, which is
-    /// when `wlr` looks whether to tell the locker of its lock.
-    covered_more: bool,
-    /// Whether the locker covers every output, and was told that the session is
-    /// locked.
-    announced: bool,
-    /// Whether the lock screen, or its being missing, is known not to change
-    /// without another locker.
+    /// The mapped lock surfaces.
+    surfaces: HashSet<wlr::SurfaceId>,
+    /// Whether the user said that the lock screen is of no use.
     broken: bool,
-    /// See [`State::wake_outputs`].
-    woken: Vec<wlr::OutputId>,
-    /// Those that it could not light. `wlr` 0.20.39 does not tell any locker of its
-    /// lock while there is one, so no other locker would do better.
-    unlit: Vec<wlr::OutputId>,
     timer: Option<(OwnedFd, wlr::SourceId)>,
     /// When it is too long without a working lock screen.
     missing_at: Option<Instant>,
@@ -428,15 +351,7 @@ impl LockScreen {
 
     /// Whether there is a lock screen that can be unlocked, as far as that shows.
     fn works(&self) -> bool {
-        self.announced && self.is_shown() && !self.broken
-    }
-
-    /// Whether this output has the lock surface that the keys go to.
-    fn has_keyboard(&self, id: wlr::OutputId) -> bool {
-        let surface = self
-            .keyboard
-            .and_then(|surface| self.surfaces.get(&surface));
-        surface == Some(&Some(id))
+        self.is_shown() && !self.broken
     }
 
     pub(crate) fn is_timer(&self, source: wlr::SourceId) -> bool {
@@ -458,11 +373,7 @@ impl LockScreen {
         let Some((timer, _)) = &self.timer else {
             return;
         };
-        // The lock is reported by then at the latest, also if nothing else happens.
-        let report_at = self.showing.until.filter(|_| self.unreported);
-        let due = [self.missing_at, self.asked_until, report_at]
-            .into_iter()
-            .flatten();
+        let due = [self.missing_at, self.asked_until].into_iter().flatten();
         // Zero would disarm it.
         let delay = due.min().map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
@@ -518,21 +429,10 @@ impl State {
         // First of all: a crash from here on must not unlock.
         self.lock_screen.record.set(true);
         self.lock_screen.count = self.lock_screen.count.wrapping_add(1);
-        if !self.lock_screen.hidden {
-            self.lock_screen.hidden = true;
-            self.draw_desktop(false);
-            let lit = self.output_ids.keys().copied();
-            self.lock_screen.showing.hidden(lit, Instant::now());
-        }
         self.lock_screen.unreported = true;
-        self.lock_screen.announced = false;
         self.lock_screen.broken = false;
         let own = std::mem::take(&mut self.lock_screen.own);
         self.lock_screen.asked = !own && self.lock_screen.boot.is_none();
-        // It now asks what outputs there are.
-        if self.lock_screen.asked {
-            self.wake_outputs();
-        }
         self.expect_lock_screen();
     }
 
@@ -550,22 +450,18 @@ impl State {
     pub(crate) fn leave_lock(&mut self) {
         self.lock_screen.record.set(false);
         self.lock_screen.surfaces.clear();
-        self.lock_screen.keyboard = None;
         self.lock_screen.asked = false;
         self.lock_screen.broken = false;
         self.lock_screen.missing_at = None;
         self.set_notice(Notice::None);
-        self.lock_screen.hidden = false;
-        self.lock_screen.showing.outputs.clear();
         self.lock_screen.unreported = false;
-        self.draw_desktop(true);
-        self.rest_outputs();
     }
 
-    /// Whether the session is locked and no output shows the desktop any more.
+    /// Whether the session is locked and no output shows the desktop any more. One
+    /// that is lit later does not show it either.
     /// This is what others are told, who may put the machine to sleep on it.
     pub(crate) fn is_locked(&self) -> bool {
-        self.session_locked && !self.lock_screen.showing.any(Instant::now())
+        self.session_locked && !self.lock_screen.unreported
     }
 
     /// What the lock screen is doing, for who starts and replaces it. The states
@@ -585,32 +481,9 @@ impl State {
         }
     }
 
-    pub(crate) fn output_has_committed(&mut self, id: wlr::OutputId) {
-        self.lock_screen.showing.committed(id);
-    }
-
-    /// Call this before the frame that `id` asks for is committed.
-    pub(crate) fn output_asks_for_frame(&mut self, id: wlr::OutputId) {
-        self.lock_screen.showing.asks_for_frame(id);
-        self.report_lock();
-    }
-
     /// Tell the bus of the lock once it is there to see.
-    pub(crate) fn report_lock(&mut self) {
-        if !self.lock_screen.unreported {
-            return;
-        }
-        // One that was switched off or unplugged shows nothing.
-        let lit = &self.output_ids;
-        self.lock_screen
-            .showing
-            .outputs
-            .retain(|id, _| lit.contains_key(id));
-        if self.is_locked() {
-            if !self.lock_screen.showing.outputs.is_empty() {
-                tracing::error!("an output presents nothing; it may still show the desktop");
-            }
-            self.lock_screen.unreported = false;
+    pub(crate) fn lock_presented(&mut self) {
+        if self.session_locked && std::mem::take(&mut self.lock_screen.unreported) {
             self.tell_of_lock();
         }
     }
@@ -628,123 +501,14 @@ impl State {
         self.emit_pending();
     }
 
-    /// Light the outputs that are off, for the moment until the locker is told
-    /// that the session is locked.
+    /// Whether a client may lock the session, and so unlock it.
     ///
-    /// Remove this once `wlr` leaves outputs that are off out of it. 0.20.39
-    /// tells the locker when it covers every output, and counts those, which it
-    /// cannot cover. A locker that is not told does not let the user unlock.
-    ///
-    /// The model of the desktop does not learn of it: to that they stay off, and
-    /// no window or setting moves.
-    fn wake_outputs(&mut self) {
-        let Some(rt) = self.wayland.runtime().cloned() else {
-            return;
-        };
-        self.lock_screen.unlit.clear();
-        for (&id, off) in &self.off_outputs {
-            let woken = rt
-                .output(id)
-                .map(|output| self.light_output(&rt, &output, &off.name));
-            match woken {
-                Some(Ok(_)) if !self.lock_screen.woken.contains(&id) => {
-                    self.lock_screen.woken.push(id);
-                }
-                Some(Err(err)) => {
-                    tracing::error!(%err, name = %off.name, "cannot light an output for the locker");
-                    self.lock_screen.unlit.push(id);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Undo [`Self::wake_outputs`], but for what was switched on since, and for
-    /// the output whose lock surface has the keyboard: no other would get it.
-    fn rest_outputs(&mut self) {
-        let Some(rt) = self.wayland.runtime().cloned() else {
-            return;
-        };
-        let (keep, rest) = std::mem::take(&mut self.lock_screen.woken)
-            .into_iter()
-            .partition(|id| self.lock_screen.has_keyboard(*id));
-        self.lock_screen.woken = keep;
-        let mut is_changed = false;
-        for id in rest {
-            if !self.off_outputs.contains_key(&id) {
-                continue;
-            }
-            match rt.output(id).map(|output| output.disable()) {
-                Some(Ok(())) => is_changed = true,
-                Some(Err(err)) => tracing::error!(%err, "cannot switch an output off again"),
-                None => {}
-            }
-        }
-        // It may have been told of as on meanwhile, for something else.
-        if is_changed {
-            rt.update_output_manager_state();
-        }
-    }
-
-    /// Whether a lock surface is on every output but for those in `except`.
-    fn is_covered(&self, except: &[wlr::OutputId]) -> bool {
-        let mut outputs = self.output_ids.keys().chain(self.off_outputs.keys());
-        outputs.all(|id| {
-            let mut surfaces = self.lock_screen.surfaces.values();
-            except.contains(id) || surfaces.any(|output| output.as_ref() == Some(id))
-        })
-    }
-
-    /// Whether the lock screen would work, were it not for an output that cannot be
-    /// lit.
-    ///
-    /// Remove this with [`Self::wake_outputs`].
-    fn waits_for_unlit(&self) -> bool {
-        self.lock_screen.is_shown() && self.is_covered(&self.lock_screen.unlit)
-    }
-
-    /// An output was unplugged. It may be the one that the locker waits for: `wlr`
-    /// looks again at the next thing that the locker draws.
-    pub(crate) fn lock_output_gone(&mut self) {
-        self.lock_screen.covered_more |= self.session_locked && self.lock_screen.is_shown();
-    }
-
-    /// Take in what the last turn of the loop did to the lock screen.
-    ///
-    /// A `wlr` that announces the lock without waiting for its surfaces has done
-    /// so by the time that this finds them, and needs no [`Self::wake_outputs`].
-    pub(crate) fn settle_lock_screen(&mut self) {
-        self.report_lock();
-        if !self.session_locked {
-            return;
-        }
-        let screen = &self.lock_screen;
-        let has_keyboard = screen
-            .keyboard
-            .is_some_and(|id| screen.surfaces.contains_key(&id));
-        if screen.is_shown() && !has_keyboard && !screen.broken {
-            tracing::error!("the lock screen lost the keyboard with its output");
-            self.break_lock_screen();
-        }
-        let covered_more = std::mem::take(&mut self.lock_screen.covered_more);
-        if covered_more && !self.lock_screen.announced {
-            // Not with one that could not be lit, see `waits_for_unlit`.
-            if self.is_covered(&[]) {
-                // The last one to be mapped made `wlr` tell the locker.
-                self.lock_screen.announced = true;
-                self.rest_outputs();
-            } else {
-                // It is getting there.
-                self.expect_lock_screen();
-            }
-        }
-        if covered_more && self.lock_screen.works() {
-            self.lock_screen.missing_at = None;
-            self.lock_screen.set_timer();
-            if matches!(self.lock_screen.notice, Notice::Missing | Notice::Unlit) {
-                self.set_notice(Notice::None);
-            }
-        }
+    /// Not one in a sandbox. A session that is locked already is taken over only
+    /// through a connection that this process made, as [`BootLock`], [`take`] and
+    /// `CompositorInterface::locker_connection` do: anyone else would open it.
+    pub(crate) fn may_lock(&self, pid: Option<u32>, is_sandboxed: bool) -> bool {
+        let is_own = pid == Some(std::process::id());
+        !is_sandboxed && (is_own || !self.session_locked)
     }
 
     /// The lock screen is of no use, and only another locker changes that.
@@ -752,20 +516,6 @@ impl State {
         self.lock_screen.broken = true;
         self.expect_lock_screen();
         self.have_lock_screen_looked_at();
-    }
-
-    fn draw_desktop(&self, drawn: bool) {
-        let Some(rt) = self.wayland.runtime() else {
-            return;
-        };
-        for band in DESKTOP {
-            let done = rt
-                .band_node(band)
-                .and_then(|node| rt.set_node_enabled(node, drawn));
-            if done.is_none() {
-                tracing::error!(?band, drawn, "cannot show or hide a part of the desktop");
-            }
-        }
     }
 
     /// The lock that was asked for at the start is there.
@@ -780,36 +530,32 @@ impl State {
         if !self.session_locked {
             return;
         }
-        let Some(rt) = self.wayland.runtime().cloned() else {
+        let is_one = self
+            .wayland
+            .runtime()
+            .is_some_and(|rt| rt.lock_surface(id).is_some());
+        if !is_one {
             return;
-        };
-        if let Some(surface) = rt.lock_surface(id) {
-            let output = surface.output().map(|output| output.id());
-            if !self.lock_screen.is_shown() {
-                self.lock_screen.keyboard = Some(id);
+        }
+        self.lock_screen.surfaces.insert(id);
+        // It came out on top.
+        self.remove_notice_nodes();
+        self.place_lock_notice();
+        if self.lock_screen.works() {
+            self.lock_screen.missing_at = None;
+            self.lock_screen.set_timer();
+            if self.lock_screen.notice == Notice::Missing {
+                self.set_notice(Notice::None);
             }
-            self.lock_screen.surfaces.insert(id, output);
-            self.lock_screen.covered_more = true;
-            // The compositor makes no surface, so a locker was first where that was
-            // about to lock.
-            if !self.lock_screen.asked && !self.lock_screen.announced {
-                self.lock_screen.asked = true;
-                self.wake_outputs();
-            }
-            // It came out on top.
-            self.remove_notice_nodes();
-            self.place_lock_notice();
         }
     }
 
     pub(crate) fn lock_surface_gone(&mut self, id: wlr::SurfaceId) {
-        let known = self.lock_screen.surfaces.remove(&id).is_some();
+        let known = self.lock_screen.surfaces.remove(&id);
         if known && !self.lock_screen.is_shown() && self.session_locked {
             // The locker went, or every output did.
-            self.lock_screen.keyboard = None;
             self.lock_screen.asked = false;
             self.lock_screen.broken = false;
-            self.rest_outputs();
             self.expect_lock_screen();
         }
     }
@@ -857,8 +603,6 @@ impl State {
     fn standing_notice(&self) -> Notice {
         if self.lock_screen.works() {
             Notice::None
-        } else if !self.lock_screen.broken && self.waits_for_unlit() {
-            Notice::Unlit
         } else {
             Notice::Missing
         }
@@ -866,7 +610,6 @@ impl State {
 
     /// Something was to have happened by now.
     pub(crate) fn lock_timer_fired(&mut self) {
-        self.report_lock();
         let now = Instant::now();
         let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if is_due(self.lock_screen.asked_until) {
@@ -890,13 +633,6 @@ impl State {
             return;
         }
         tracing::error!("the session is locked, and no lock screen is working");
-        // Its locker waits for ever to be told of its lock. If that is for an output
-        // that cannot be lit, so would any other.
-        if self.lock_screen.is_shown() && !self.lock_screen.broken && !self.waits_for_unlit() {
-            self.lock_screen.broken = true;
-            self.have_lock_screen_looked_at();
-        }
-        self.rest_outputs();
         if self.lock_screen.notice != Notice::Asked {
             self.set_notice(self.standing_notice());
         }
@@ -919,7 +655,6 @@ impl State {
         let text: &[&str] = match self.lock_screen.notice {
             Notice::None => return,
             Notice::Missing => &MISSING,
-            Notice::Unlit => &UNLIT,
             Notice::Asked => &ASKED,
         };
         let areas: Vec<Rectangle> = self.outputs.values().map(|o| o.geometry).collect();
@@ -1006,48 +741,25 @@ mod tests {
         LockRecord::open(Some(dir)).expect("the record").1
     }
 
-    /// A frame that was asked for before the lock says nothing of what is on the
-    /// screen now.
     #[test]
-    fn an_output_shows_the_desktop_until_it_asks_for_the_frame_after_the_next() {
-        let id = wlr::OutputId::dangling_for_test();
-        let mut showing = Showing::default();
-        let now = Instant::now();
-        showing.hidden([id], now);
-        showing.asks_for_frame(id);
-        assert!(showing.any(now), "nothing was committed");
-        showing.committed(id);
-        assert!(showing.any(now), "nothing was presented");
-        showing.asks_for_frame(id);
-        assert!(!showing.any(now));
-    }
-
-    #[test]
-    fn a_lock_screen_works_once_the_output_is_unplugged_that_could_not_be_lit() {
-        use wlr::OutputHandler as _;
+    fn a_locked_session_is_taken_over_by_our_own_connections_only() {
         let (events, _received) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), events);
-        let (output, surface) = (
-            wlr::OutputId::dangling_for_test(),
-            wlr::SurfaceId::dangling_for_test(),
-        );
-        let off = crate::state::OffOutput {
-            name: "DP-1".to_string(),
-            why: crate::state::OffReason::Failed,
-        };
-        state.off_outputs.insert(output, off);
-        state.session_locked = true;
-        state.lock_screen.unlit.push(output);
-        state.lock_screen.surfaces.insert(surface, None);
-        state.lock_screen.keyboard = Some(surface);
-        state.lock_screen.covered_more = true;
-        state.settle_lock_screen();
-        assert!(!state.lock_screen.works());
-        assert_eq!(state.standing_notice(), Notice::Unlit);
-        state.destroyed(output);
-        state.settle_lock_screen();
-        assert!(state.lock_screen.works());
-        assert_eq!(state.standing_notice(), Notice::None);
+        let (own, other) = (Some(std::process::id()), Some(1));
+        for (locked, pid, is_sandboxed, may) in [
+            (false, own, false, true),
+            (false, other, false, true),
+            (false, None, false, true),
+            (false, other, true, false),
+            (true, own, false, true),
+            (true, other, false, false),
+            (true, None, false, false),
+            (true, own, true, false),
+        ] {
+            state.session_locked = locked;
+            let answer = state.may_lock(pid, is_sandboxed);
+            assert_eq!(answer, may, "{locked} {pid:?} {is_sandboxed}");
+        }
     }
 
     #[test]
@@ -1061,35 +773,6 @@ mod tests {
         crate::state::with_headless_outputs(2, lock, |state, _| {
             assert_eq!(state.lock_screen.notice_backs.len(), 2);
         });
-    }
-
-    /// With nothing else going on, nobody would look again.
-    #[test]
-    fn the_lock_is_reported_in_time_with_an_output_that_presents_nothing() {
-        crate::state::with_headless_outputs(
-            1,
-            |_| {},
-            |state, runtime| {
-                state.attach_lock_record(runtime, LockRecord::default());
-                state.session_locked = true;
-                state.enter_lock();
-                assert!(state.lock_screen.unreported, "control");
-                // As with a lock screen that works.
-                state.lock_screen.missing_at = None;
-                state.lock_screen.set_timer();
-                let fires_in = |state: &State| {
-                    let (timer, _) = state.lock_screen.timer.as_ref().expect("a timer");
-                    let left = rustix::time::timerfd_gettime(timer).expect("gettime");
-                    Duration::new(left.it_value.tv_sec as u64, left.it_value.tv_nsec as u32)
-                };
-                assert!(!fires_in(state).is_zero(), "it is not set");
-                assert!(fires_in(state) <= PRESENT_BUDGET);
-                state.lock_screen.showing.until = Some(Instant::now());
-                state.lock_timer_fired();
-                assert!(!state.lock_screen.unreported);
-                assert!(fires_in(state).is_zero(), "it goes on");
-            },
-        );
     }
 
     /// A lock screen that breaks is told of by the signal that tells of the lock.
@@ -1111,25 +794,15 @@ mod tests {
                 state.break_lock_screen();
                 assert!(!state.is_locked(), "control");
                 assert_eq!(told(), 0);
-                state.lock_screen.showing.until = Some(Instant::now());
+                state.lock_presented();
                 let (reply, is_locked) = crossbeam_channel::bounded(1);
                 state.handle_command(crate::dbus::DbCommand::SessionLocked { reply });
                 assert_eq!(is_locked.try_recv(), Ok(true));
-                assert_eq!(told(), 1, "who asked knows of it already");
+                assert_eq!(told(), 1);
                 state.break_lock_screen();
                 assert_eq!(told(), 1, "and now it is looked at at once");
             },
         );
-    }
-
-    /// As one whose window is hidden, or whose commits are refused.
-    #[test]
-    fn an_output_that_presents_nothing_is_not_waited_for_for_ever() {
-        let mut showing = Showing::default();
-        let now = Instant::now();
-        showing.hidden([wlr::OutputId::dangling_for_test()], now);
-        assert!(showing.any(now + PRESENT_BUDGET - Duration::from_millis(1)));
-        assert!(!showing.any(now + PRESENT_BUDGET));
     }
 
     #[test]
