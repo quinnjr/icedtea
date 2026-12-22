@@ -862,13 +862,14 @@ fn card(up: &Card, answered: bool) -> View<NotifMsg> {
                             .key(format!("{} {action:?}", before.count()))
                             .id(&format!("notif_action_{id}_{index}"))
                             .hexpand(true)
+                            // On each: a disabled row would not show in them.
+                            .sensitive(answered && !up.is_closed())
                             .on_click(NotifMsg::Action(key, action.clone()))
                     })
                     .collect::<Vec<_>>(),
             )
             .key(row("actions"))
             .class("actions")
-            .sensitive(answered && !up.is_closed())
             .halign(Align::Fill),
         );
     }
@@ -914,8 +915,9 @@ fn clamp_line(s: &str) -> String {
         .collect()
 }
 
-/// What a body from another process shows: up to `chars` characters, and how
-/// the runs of them look. Empty if there is nothing to see in it.
+/// What a body from another process shows: up to `chars` characters, with an
+/// ellipsis if there is more to see, and how the runs of them look. Empty if
+/// there is nothing to see in it.
 ///
 /// Apps send plain text as well as markup, and markup the toolkit does not
 /// have. So only what is a tag of the spec's is one ([`tag_at`]); any other
@@ -927,9 +929,9 @@ fn clamp_line(s: &str) -> String {
 /// is behind it, and an entity is the one character it stands for.
 fn read_body(body: &str, chars: usize) -> (String, Vec<MarkupSpan>) {
     let mut runs = MarkupRuns::default();
-    let mut left = chars;
+    let mut left = Some(chars);
     let mut rest = body;
-    while left > 0 && !rest.is_empty() {
+    while left.is_some() && !rest.is_empty() {
         let Some((tag, len)) = tag_at(rest) else {
             show_one(&mut runs, &mut left, &mut rest);
             continue;
@@ -947,7 +949,7 @@ fn read_body(body: &str, chars: usize) -> (String, Vec<MarkupSpan>) {
             Tag::Paragraph if runs.text().ends_with('\n') => {}
             Tag::Paragraph => show_one(&mut runs, &mut left, &mut "\n"),
             Tag::Image(mut description) => {
-                while left > 0 && !description.is_empty() {
+                while left.is_some() && !description.is_empty() {
                     show_one(&mut runs, &mut left, &mut description);
                 }
             }
@@ -961,11 +963,15 @@ fn read_body(body: &str, chars: usize) -> (String, Vec<MarkupSpan>) {
     if let Some(last) = looks.last_mut() {
         last.range.end = last.range.end.min(text.len());
     }
+    if left.is_none() {
+        text.push('…');
+    }
     (text, looks)
 }
 
-/// Move the character, or entity, that `rest` starts with to `runs`.
-fn show_one(runs: &mut MarkupRuns, left: &mut usize, rest: &mut &str) {
+/// Move the character, or entity, that `rest` starts with to `runs`, if there
+/// is one `left`; `left` is `None` once something to see did not fit.
+fn show_one(runs: &mut MarkupRuns, left: &mut Option<usize>, rest: &mut &str) {
     let Some(first) = rest.chars().next() else {
         return;
     };
@@ -979,10 +985,15 @@ fn show_one(runs: &mut MarkupRuns, left: &mut usize, rest: &mut &str) {
         c if c.is_control() => ' ',
         c => c,
     };
-    // Nothing leads the text but text.
-    if !(runs.text().is_empty() && shown.is_whitespace()) {
-        runs.push(shown);
-        *left -= 1;
+    // Nothing leads the text but text, and nothing ends it but text.
+    let blank = shown.is_whitespace();
+    match *left {
+        Some(0) if !blank => *left = None,
+        Some(n) if n > 0 && !(blank && runs.text().is_empty()) => {
+            runs.push(shown);
+            *left = Some(n - 1);
+        }
+        _ => {}
     }
 }
 
@@ -2273,14 +2284,30 @@ mod tests {
         // A tag shows nothing, so it is never what the cut falls in.
         let pad = "x".repeat(MAX_BODY_CHARS - 2);
         let body = format!("{pad}<i>long</i>");
-        assert_eq!(shown_text(&body), format!("{pad}lo"));
+        assert_eq!(shown_text(&body), format!("{pad}lo…"));
         assert_eq!(
             shown_looks(&body),
             [("lo".to_string(), [false, true, false])]
         );
         // An entity is one character: whole, or not there.
-        assert_eq!(shown_text(&format!("{pad}a&amp;b")), format!("{pad}a&"));
-        assert_eq!(shown_text(&format!("{pad}ab&amp;c")), format!("{pad}ab"));
+        assert_eq!(shown_text(&format!("{pad}a&amp;b")), format!("{pad}a&…"));
+        assert_eq!(shown_text(&format!("{pad}ab&amp;c")), format!("{pad}ab…"));
+    }
+
+    /// Mutation check: go by `left` being used up, or stop reading there.
+    #[test]
+    fn a_cut_body_says_that_there_is_more() {
+        for (body, shown) in [
+            ("abc", "abc"),
+            ("<b>abc</b><br> \n&#32;<img alt=''>", "abc"),
+            ("abcd", "abc…"),
+            ("abc   \n<i>d</i>", "abc…"),
+            ("ab cd", "ab…"),
+            ("ab<img alt='cd'>", "abc…"),
+            ("abc<img alt='d'>", "abc…"),
+        ] {
+            assert_eq!(read_body(body, 3).0, shown, "{body:?}");
+        }
     }
 
     /// What does not show is bounded too: tags without end, tags of any
@@ -2304,8 +2331,11 @@ mod tests {
         assert_eq!(looks.len(), MAX_RUNS);
         assert!(looks.iter().all(|(text, _)| text == "w"));
         let fake = "&bogus1;".repeat(1000);
-        assert_eq!(shown_text(&fake), fake[..MAX_BODY_CHARS]);
-        assert_eq!(shown_text(&"<".repeat(100_000)), "<".repeat(MAX_BODY_CHARS));
+        assert_eq!(shown_text(&fake), format!("{}…", &fake[..MAX_BODY_CHARS]));
+        assert_eq!(
+            shown_text(&"<".repeat(100_000)),
+            format!("{}…", "<".repeat(MAX_BODY_CHARS))
+        );
     }
 
     /// Mutation check: have `MarkupRuns::close` take the innermost tag
@@ -2431,9 +2461,12 @@ mod tests {
                     }
                 }
             }
-            expected.truncate(MAX_BODY_CHARS);
+            let behind = expected.split_off(expected.len().min(MAX_BODY_CHARS));
             while expected.last().is_some_and(|(c, _)| c.is_whitespace()) {
                 expected.pop();
+            }
+            if behind.iter().any(|(c, _)| !c.is_whitespace()) {
+                expected.push(('…', [false; 3]));
             }
             let (text, looks) = read_body(&body, MAX_BODY_CHARS);
             let mut plain_from = 0;
@@ -2475,7 +2508,7 @@ mod tests {
                 body.push_str(PARTS[(state % PARTS.len() as u64) as usize]);
             }
             let (text, looks) = read_body(&body, 12);
-            assert!(text.chars().count() <= 12);
+            assert!(text.trim_end_matches('…').chars().count() <= 12);
             assert!(
                 !text.chars().any(|c| c != '\n' && c.is_control()),
                 "{body:?}"
@@ -2574,7 +2607,7 @@ mod tests {
         let long = "x".repeat(10_000);
         assert_eq!(clamp_line(&long).chars().count(), MAX_LINE_CHARS);
         assert_eq!(clamp_line("a\nb\u{7}c"), "a b c");
-        assert_eq!(shown_text(&long).chars().count(), MAX_BODY_CHARS);
+        assert_eq!(shown_text(&long).chars().count(), MAX_BODY_CHARS + 1);
         assert_eq!(shown_text("  one\ntwo\u{7}  "), "one\ntwo");
     }
 
@@ -2679,7 +2712,7 @@ mod tests {
     fn plain_ampersands_and_angles_survive_the_clamp() {
         let tail = "y".repeat(MAX_BODY_CHARS);
         let clamped = shown_text(&format!("Q&A: a < b {tail}"));
-        assert_eq!(clamped.chars().count(), MAX_BODY_CHARS);
+        assert_eq!(clamped.chars().count(), MAX_BODY_CHARS + 1);
         assert!(clamped.starts_with("Q&A: a < b "), "{clamped}");
         assert!(shown_text(&format!("Q&amp;A {tail}")).starts_with("Q&A "));
     }
@@ -3631,7 +3664,7 @@ mod tests {
             let pad = "x".repeat(MAX_BODY_CHARS - tail.chars().count());
             let body = format!("{pad}{tail} and more text past the cut");
             let shown = shown_text(&body);
-            assert_eq!(shown, format!("{pad}{tail}").trim(), "{tail:?}");
+            assert_eq!(shown, format!("{pad}{tail}…"), "{tail:?}");
         }
     }
 
@@ -4017,6 +4050,34 @@ mod tests {
             assert!(m.stack.card(7).is_none());
             assert!(mock.invoked().is_empty() && mock.dismissed().is_empty());
         }
+    }
+
+    /// The toolkit shows a widget disabled by its own state alone.
+    ///
+    /// Mutation check: have `card` disable the row and not each button.
+    #[test]
+    fn action_buttons_that_do_nothing_show_it() {
+        let mut card = mk("mail", 7);
+        card.actions = vec![action("reply"), action("archive")];
+        let (mut m, mock) = view_with(vec![card.clone()]);
+        feed(&mut m, &mock, NotifUpdate::Added(k(7)));
+        let sensitive = |m: &NotifView| {
+            let v = view(m);
+            [0, 1].map(|at| {
+                let button = by_id(&v, &format!("notif_action_7_{at}")).expect("on the card");
+                button
+                    .props
+                    .bool(icedtea_ui::view::PropName::Sensitive, true)
+            })
+        };
+        assert_eq!(sensitive(&m), [true; 2]);
+        update(&mut m, NotifMsg::Offline);
+        assert_eq!(sensitive(&m), [false; 2]);
+        reseed(&mut m, &mock, vec![card]);
+        assert_eq!(sensitive(&m), [true; 2]);
+        update(&mut m, hover(7, true));
+        feed(&mut m, &mock, NotifUpdate::Expired(k(7)));
+        assert_eq!(sensitive(&m), [false; 2], "closed, under the pointer");
     }
 
     /// Mutation check: drop the `key.seq` test from `reseed`.

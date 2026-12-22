@@ -995,7 +995,8 @@ impl NotifModel {
     /// What a card already here carries over is [`Card::succeed`]'s to say. A
     /// card the set lacks is gone, with two exceptions: while DND is on the
     /// set leaves out the cards it hides, so those are kept, hidden; and one
-    /// lingering under the pointer stays.
+    /// under the pointer stays until that leaves
+    /// ([`NotifModel::apply_expired`]).
     ///
     /// The set comes in the order its ids were first given out; a card its
     /// app has updated since is as new as the update.
@@ -1023,9 +1024,11 @@ impl NotifModel {
                 // (An update of one the user closed can be less urgent.)
                 let critical = card.n.urgency == Urgency::Critical;
                 if !self.dnd || (critical && !card.is_dismissed()) {
-                    continue;
-                }
-                if !card.is_dismissed() {
+                    if !(card.is_up() && card.hovered) {
+                        continue;
+                    }
+                    card.closed = true;
+                } else if !card.is_dismissed() {
                     let seen = card.seen();
                     card.go(Popup::Hidden { seen });
                 }
@@ -1676,6 +1679,25 @@ mod tests {
         d.apply_snapshot(vec![mk("mail", 1)]);
         assert!(d.visible().is_empty());
         assert_eq!(d.history().len(), 1);
+    }
+
+    /// Mutation check: have `apply_snapshot` not look at `hovered`.
+    #[test]
+    fn a_card_the_snapshot_lacks_stays_under_the_pointer() {
+        let mut critical = mk("power", 2);
+        critical.urgency = Urgency::Critical;
+        for dnd in [false, true] {
+            let mut m = NotifModel::default();
+            m.apply_snapshot(vec![mk("mail", 1), critical.clone(), mk("chat", 3)]);
+            m.set_dnd(dnd);
+            m.card_mut(2).expect("up").hovered = true;
+            m.apply_snapshot(Vec::new());
+            let up: Vec<u32> = m.visible().iter().map(|n| n.key.id).collect();
+            assert_eq!(up, [2], "dnd: {dnd}");
+            assert!(m.card(2).expect("lingers").is_closed());
+            m.pointer_left(2);
+            assert!(m.visible().is_empty() && m.card(2).is_none());
+        }
     }
 
     #[test]
