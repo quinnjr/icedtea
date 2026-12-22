@@ -271,6 +271,47 @@ fn removed_shortcuts_and_displays_do_not_come_back() {
     );
 }
 
+/// A registry from before there were rows for removed shortcuts: those that Settings
+/// saved without stay removed, also after that, and a single one set by hand does not
+/// count as all there are.
+// Mutation check: do not upgrade, or do so at every start.
+#[test]
+fn an_upgrade_keeps_removed_shortcuts_off() {
+    use icedtea_registry_schema::keybindings::{default_bindings, load, path_for, set};
+    let Some(desk) = Desk::new() else { return };
+    let load = || {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+        load(&icedtea_registry::Registry::direct(store)).expect("load")
+    };
+    for (action, combo) in default_bindings() {
+        if action != "close" {
+            let row = Value::Record(combo.record());
+            desk.store().set(&path_for(&action), &row).expect("set");
+        }
+    }
+    desk.store().stamp_schema_version(1).expect("stamp");
+    assert!(load().contains_key("close"), "nothing says it was removed");
+    drop(desk.serve(&[]));
+    let bound = load();
+    assert!(!bound.contains_key("close"));
+    assert_eq!(bound.len(), default_bindings().len() - 1);
+
+    // By now unset means the default.
+    desk.store().unset(&path_for("close")).expect("unset");
+    drop(desk.serve(&[]));
+    assert!(load().contains_key("close"));
+
+    desk.store().reset("/org").expect("reset");
+    let (_, combo) = default_bindings().remove(0);
+    let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+    let direct = icedtea_registry::Registry::direct(store);
+    set(&direct, "spawn:foot", &combo).expect("set");
+    drop(direct);
+    desk.store().stamp_schema_version(1).expect("stamp");
+    drop(desk.serve(&[]));
+    assert_eq!(load().len(), default_bindings().len() + 1);
+}
+
 /// What is stored but cannot be read is not lost to an import, nor does it stop
 /// one. A row of a list stands for the whole list, readable or not.
 // Mutation check: have `Store::was_changed` or `Store::list` pass over such a value.
