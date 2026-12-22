@@ -451,17 +451,19 @@ pub struct LauncherModel {
     pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
 }
 
-/// Persist one launcher snapshot through the registry's scoped launcher save.
+/// Persist what `launcher` has that differs from `opened`, the snapshot of when the menu
+/// was opened: most times nothing, as with Escape.
 ///
 /// The old lock/busy retry is gone by construction: the daemon is the sole
 /// writer, so a second writer cannot hold the file. The only failure left is
 /// the registry being unreachable, which the caller warn-and-drops.
 pub fn persist_launcher_config(
     registry: &icedtea_registry::Registry,
+    opened: &icedtea_registry_schema::LauncherConfig,
     launcher: &icedtea_registry_schema::LauncherConfig,
 ) -> Result<(), String> {
     launcher
-        .save(registry)
+        .save_changes(opened, registry)
         .map(|_| ())
         .map_err(|err| format!("launcher write-back: {err}"))
 }
@@ -3088,8 +3090,9 @@ fn run_surface(
     let pins_tx = panel_tx.clone();
     model.on_persist = Some(Rc::new(move |launcher| {
         if let Some(registry) = &registry
-            && let Err(err) = persist_launcher_config(registry, &launcher)
+            && let Err(err) = persist_launcher_config(registry, &opened, &launcher)
         {
+    let opened = model.snapshot();
             tracing::warn!(
                 %err,
                 "launcher write-back failed; reopen may show stale pins/recency"

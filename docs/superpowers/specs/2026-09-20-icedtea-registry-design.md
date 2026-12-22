@@ -202,7 +202,11 @@ Whoever has only changed some of the settings saves only those. Settings writes 
 the user changed in its window, and removes the keybindings they removed there
 (`Config::save_changes`); whatever else was changed while it was open stays. The one
 exception is the first keybinding to be stored: as none stored means the defaults, the
-others go with it.
+others go with it. The Start menu saves what changed while it was open, most times
+nothing: what is written counts as chosen, and the next try of an import that failed
+would leave it alone. Tile groups are one value, and those in it that cannot be read
+are written back where they were. The compositor saves the displays that changed, one
+save after the other, and again if the daemon was not there.
 
 ## Wire protocol
 

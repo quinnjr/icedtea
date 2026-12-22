@@ -196,25 +196,8 @@ impl Config {
     /// Returns the paths that were left as they are: what is stored there
     /// cannot be read.
     pub fn save_changes(&self, since: &[&Config], reg: &Registry) -> Result<Vec<String>, String> {
-        let before: Vec<BTreeMap<String, Value>> = since
-            .iter()
-            .map(|config| config.user_entries().into_iter().collect())
-            .collect();
-        let now: BTreeMap<String, Value> = self.user_entries().into_iter().collect();
-        let is_changed = |path: &str, value: &Value| {
-            let mut before = before.iter();
-            before.any(|before| before.get(path) != Some(value))
-        };
-        let mut batch = Batch::default();
-        for (path, value) in &now {
-            if is_changed(path, value) {
-                batch.set.push((path.clone(), value.clone()));
-            }
-        }
-        let known: BTreeSet<&String> = before.iter().flat_map(BTreeMap::keys).collect();
-        // Of these there is a varying number only of the keybindings.
-        let gone = known.into_iter().filter(|path| !now.contains_key(*path));
-        batch.unset = gone.cloned().collect();
+        let since = since.iter().map(|config| config.user_entries());
+        let batch = changes(self.user_entries(), since);
         if batch == Batch::default() {
             return Ok(Vec::new());
         }
@@ -454,6 +437,30 @@ pub(crate) fn fixed<T>(
     // moment: a default taken for that could be saved over a good value.
     reg.seq()?;
     let err = match read() {
+/// What makes `now` of the settings, given that they were one of `since`.
+pub(crate) fn changes(
+    now: Vec<(String, Value)>,
+    since: impl IntoIterator<Item = Vec<(String, Value)>>,
+) -> Batch {
+    let now: BTreeMap<String, Value> = now.into_iter().collect();
+    let since: Vec<BTreeMap<String, Value>> = since
+        .into_iter()
+        .map(|entries| entries.into_iter().collect())
+        .collect();
+    let known: BTreeSet<&String> = since.iter().flat_map(BTreeMap::keys).collect();
+    let gone = known.into_iter().filter(|path| !now.contains_key(*path));
+    let unset = gone.cloned().collect();
+    let is_changed = |(path, value): &(String, Value)| {
+        let mut since = since.iter();
+        since.any(|before| before.get(path) != Some(value))
+    };
+    Batch {
+        set: now.into_iter().filter(is_changed).collect(),
+        unset,
+        ..Batch::default()
+    }
+}
+
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
@@ -487,10 +494,10 @@ pub(crate) fn write(
 }
 
 /// How often a save looks again because the registry was changed meanwhile.
-const MAX_TRIES: usize = 5;
+pub(crate) const MAX_TRIES: usize = 5;
 
 /// Do `batch`, but for what [`write`] leaves alone, which is returned.
-fn commit(reg: &Registry, mut batch: Batch) -> Result<Vec<String>, RegistryError> {
+pub(crate) fn commit(reg: &Registry, mut batch: Batch) -> Result<Vec<String>, RegistryError> {
     let mut left = Vec::new();
     loop {
         let refused = match reg.commit(&batch) {
@@ -886,7 +893,7 @@ mod tests {
             loaded.displays = vec![display("DP-1", 2.0), display("DP-2", 2.0)];
             loaded.save_displays(&reg).unwrap();
             loaded.launcher.recency = [("a".to_string(), (5, 5)), ("c".into(), (6, 6))].into();
-            loaded.save_launcher(&reg).unwrap();
+            loaded.launcher.save(&reg).unwrap();
 
             // All else is what was saved, and what was unbound or forgotten is gone.
             let check = |mut expected: Config| {

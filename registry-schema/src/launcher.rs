@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use icedtea_registry::path::{MAX_SEGMENT_LEN, decode_segment, encode_segment};
-use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
+use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::{as_record_list, as_str, as_str_list, as_u64, fixed, spec};
 
@@ -129,6 +129,36 @@ fn recency_of(
     Ok((field("count")?, field("last_seq")?))
 }
 
+/// Do `batch`, but with the tile groups that are stored and cannot be read still in their
+/// list: who saves it does not know of them.
+fn commit(reg: &Registry, batch: Batch) -> Result<Vec<String>, RegistryError> {
+    let Some(at) = batch.set.iter().position(|(path, _)| path == TILE_GROUPS) else {
+        return crate::commit(reg, batch);
+    };
+    for _ in 0..crate::MAX_TRIES {
+        let mut batch = batch.clone();
+        batch.since = Some(reg.seq()?);
+        let stored = match reg.get_stored(TILE_GROUPS) {
+            Ok(Some(Value::RecordList(rows))) => rows,
+            // That there is something else, or nothing that can be read, is for the commit.
+            Ok(_) | Err(RegistryError::Corrupt { .. }) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if let Value::RecordList(rows) = &mut batch.set[at].1 {
+            for (place, row) in stored.into_iter().enumerate() {
+                if record_to_tile_group(row.clone()).is_err() {
+                    rows.insert(place.min(rows.len()), row);
+                }
+            }
+        }
+        match crate::commit(reg, batch) {
+            Err(RegistryError::Stale) => {}
+            result => return result,
+        }
+    }
+    Err(RegistryError::Stale)
+}
+
 impl LauncherConfig {
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
@@ -185,7 +215,28 @@ impl LauncherConfig {
     /// the recency subtree is rewritten, so a removed app does not leave a
     /// dangling recency row.
     pub fn save(&self, reg: &Registry) -> Result<Vec<String>, RegistryError> {
-        crate::write(reg, &[RECENCY_ROOT], self.entries())
+        commit(
+            reg,
+            Batch {
+                roots: vec![RECENCY_ROOT.to_string()],
+                set: self.entries(),
+                ..Batch::default()
+            },
+        )
+    }
+
+    /// Persist what was changed `since` it was loaded, and nothing else: that may have
+    /// been changed by someone else meanwhile, or be yet to be imported.
+    pub fn save_changes(
+        &self,
+        since: &LauncherConfig,
+        reg: &Registry,
+    ) -> Result<Vec<String>, RegistryError> {
+        let batch = crate::changes(self.entries(), [since.entries()]);
+        if batch == Batch::default() {
+            return Ok(Vec::new());
+        }
+        commit(reg, batch)
     }
 }
 
@@ -255,6 +306,66 @@ mod tests {
                 .taskbar_pinned
                 .is_empty()
         );
+    }
+
+    /// Mutation check: leave them out of what is written, or put them all last.
+    #[test]
+    fn a_tile_group_that_cannot_be_read_stays_where_it_is() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let group = |name: &str| TileGroup {
+            name: name.into(),
+            ids: vec!["foot".into()],
+            size: 2,
+        };
+        let row = |name: &str| tile_group_to_record(&group(name));
+        let mut bad = row("newer");
+        bad.insert("size".to_string(), Value::Str("wide".into()));
+        let rows = vec![row("a"), bad.clone(), row("b")];
+        reg.set(TILE_GROUPS, &Value::RecordList(rows)).unwrap();
+        let stored = || reg.get(TILE_GROUPS).unwrap().0;
+
+        let opened = LauncherConfig::load(&reg).unwrap();
+        assert_eq!(opened.tile_groups, [group("a"), group("b")]);
+        let mut mine = opened.clone();
+        mine.tile_groups = vec![group("a"), group("c"), group("d")];
+        mine.save_changes(&opened, &reg).unwrap();
+        let expected = vec![row("a"), bad.clone(), row("c"), row("d")];
+        assert_eq!(stored(), Value::RecordList(expected));
+        assert_eq!(LauncherConfig::load(&reg).unwrap(), mine);
+
+        mine.tile_groups.clear();
+        mine.save(&reg).unwrap();
+        assert_eq!(stored(), Value::RecordList(vec![bad]));
+    }
+
+    /// What the menu did not change is not written, not even as it is: that would count
+    /// as chosen, and an import that is tried again leaves alone what was.
+    // Mutation check: write all entries.
+    #[test]
+    fn a_save_of_changes_leaves_the_rest_to_others() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let reg = Registry::direct(store.clone());
+        let opened = LauncherConfig::load(&reg).unwrap();
+        opened.save_changes(&opened, &reg).unwrap();
+        assert_eq!(reg.seq().unwrap(), 0, "nothing was changed");
+        let mut mine = opened.clone();
+        mine.recency.insert("foot".into(), (1, 1));
+        mine.save_changes(&opened, &reg).unwrap();
+        for path in [PINNED, TASKBAR_PINNED, TILE_GROUPS] {
+            let store = store.lock().unwrap();
+            assert!(!store.was_changed(path).unwrap(), "{path}");
+        }
+
+        reg.set(PINNED, &Value::StrList(vec!["theirs".into()]))
+            .unwrap();
+        let opened = mine.clone();
+        mine.recency.clear();
+        mine.taskbar_pinned = vec!["mine".into()];
+        mine.save_changes(&opened, &reg).unwrap();
+        mine.pinned = vec!["theirs".into()];
+        assert_eq!(LauncherConfig::load(&reg).unwrap(), mine);
     }
 
     #[test]
