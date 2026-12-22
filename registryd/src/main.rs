@@ -174,7 +174,7 @@ struct Plan {
     replaces: bool,
     /// Then [`KEYBINDINGS`] is done.
     has_keybindings: bool,
-    /// Then the settings have a version.
+    /// Then the settings have a version, if they had none.
     stamp: bool,
 }
 
@@ -206,7 +206,7 @@ fn plan(found: Found, is_import: bool) -> Plan {
         replaces: is_due,
         has_keybindings: !(is_import && is_due),
         // Without an old file there is nothing to take over later either.
-        stamp: is_import || !is_imported,
+        stamp: !is_imported,
     }
 }
 
@@ -349,15 +349,18 @@ mod tests {
         let (yes, no) = (Some(true), Some(false));
         let cases: [(Case, (Take, bool, bool, bool)); 12] = [
             ((yes, no, None, None, None), (All, false, true, true)),
-            ((yes, yes, yes, None, None), (All, false, true, true)),
+            ((yes, yes, yes, None, None), (All, false, true, false)),
             (
                 (yes, yes, no, Some(Rows::None), None),
-                (All, false, true, true),
+                (All, false, true, false),
             ),
-            ((yes, yes, no, Some(Others), None), (All, false, true, true)),
+            (
+                (yes, yes, no, Some(Others), None),
+                (All, false, true, false),
+            ),
             (
                 (yes, yes, no, Some(Defaults), None),
-                (All, true, false, true),
+                (All, true, false, false),
             ),
             ((no, no, None, None, yes), (All, false, true, true)),
             ((no, no, None, None, no), (Nothing, false, true, true)),
