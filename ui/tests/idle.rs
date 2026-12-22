@@ -35,6 +35,8 @@ window { background-color: #ffffff; }
 button { min-width: 60px; min-height: 24px; background-color: #808080; }
 .fading { transition: background-color 200ms linear; }
 .fading.on { background-color: #ff0000; }
+.late { transition: background-color 0s 300ms; }
+.late.on { background-color: #ff0000; }
 .spinning { animation: spin 300ms linear infinite; }
 ";
 
@@ -110,6 +112,17 @@ impl Running {
         self.commits.load(Ordering::Relaxed)
     }
 
+    /// [`Running::settled`], once something was committed after `before`: until
+    /// then the app may just not have got round to its message.
+    fn settled_past(&self, before: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.commits() == before {
+            assert!(Instant::now() < deadline, "nothing was committed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.settled()
+    }
+
     /// Wait until nothing was committed for half a second, and return how much
     /// was by then.
     fn settled(&self) -> u64 {
@@ -142,12 +155,23 @@ fn a_transition_is_painted_to_its_end_and_no_further() {
     let app = Running::start("fading");
     let before = app.settled();
     app.tx.send(Msg::Toggle).expect("the app is running");
-    let after = app.settled();
+    let after = app.settled_past(before);
     assert!(
         after >= before + 4,
         "{} commits for a 200 ms transition",
         after - before
     );
+}
+
+/// It is over the moment its delay is, so no frame ever finds it running.
+#[test]
+fn a_transition_of_no_length_shows_its_end_after_its_delay() {
+    let app = Running::start("late");
+    let before = app.settled();
+    app.tx.send(Msg::Toggle).expect("the app is running");
+    let after = app.settled_past(before);
+    // The message and what it left to settle, then the same for the end.
+    assert_eq!(after, before + 4, "commits for a delayed change");
 }
 
 #[test]
@@ -175,7 +199,7 @@ fn a_popup_of_an_idle_window_is_painted_once_it_is_configured() {
     let app = Running::start("plain");
     let before = app.settled();
     app.tx.send(Msg::Open).expect("the app is running");
-    let after = app.settled();
+    let after = app.settled_past(before);
     // The window for the message, and the popup.
     assert!(after > before + 1, "{} commits", after - before);
     std::thread::sleep(Duration::from_secs(1));

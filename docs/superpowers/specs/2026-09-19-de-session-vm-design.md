@@ -5,7 +5,7 @@
 **Parent:** `2026-08-20-icedtea-de-roadmap.md`.
 **Decisions of record:** DE startup moves into the repo as systemd `--user`
 units (approach A); readiness by a repo-owned wait helper, not `Type=notify`;
-the session target `BindsTo` the compositor and the other five units are
+the session target `BindsTo` the compositor and the other six units are
 `Wants` (best-effort); the wallpaper falls back to an installed default asset
 rather than seeding the VM's redb config; the panel clock ticks from a
 shell-side timer thread, not a new toolkit wake API; one time crate is added
@@ -106,14 +106,15 @@ systemd user unit files, and a small wait helper.
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
 | `icedtea-compositor.service` | seat + DRM | `BindsTo=` by the target; owns `wayland-0` and `org.icedtea.Compositor` |
-| `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
+| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon opens `registry.redb` itself and locks out the rest |
+| `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
 | `icedtea-session.target` | — | `Wants=` the six; the single entry point |
 
-Every unit is `Type=simple` (the oneshot publisher excepted), `Restart=on-failure`
+Every unit is `Type=simple` (the oneshot publisher and the registry daemon excepted), `Restart=on-failure`
 with a bounded `StartLimitBurst`, and logs to the journal. The target
 `BindsTo=` the compositor is deliberate: a desktop without a compositor is not a
 degraded session, it is no session, so its exit stops the target and its own

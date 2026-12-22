@@ -17,4 +17,8 @@ Restart=on-failure
 # A crash that is about to be restarted is not the end of the session: without
 # this the target, bound to this unit, would stop in between.
 RestartMode=direct
+# The same goes for every other unit: a direct restart does not reach them
+# through PartOf=. So have the new socket published from here. Nothing to do on
+# the first start, when the publisher is yet to run.
+ExecStartPost=-/usr/bin/env systemctl --user --no-block try-restart icedtea-wayland-env.service
 RestartSec=1

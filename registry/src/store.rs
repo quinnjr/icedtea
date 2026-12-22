@@ -11,6 +11,7 @@
 //! `Err`, so `open` and every read path catch the unwind and degrade to the
 //! caller's fallback instead of propagating a panic.
 
+use std::collections::BTreeSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
@@ -155,24 +156,42 @@ impl Store {
     /// Set many keys in one transaction. Every path and value is validated
     /// **before** the transaction opens, so a rejected batch writes nothing.
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<Commit, RegistryError> {
-        let mut new_keys = 0u64;
+        self.replace(&[], changes).map(|(commit, _)| commit)
+    }
+
+    /// Set `changes` and remove everything else under `roots`, in one
+    /// transaction: nobody ever sees a kept key missing, not even after a
+    /// crash. The removed paths are returned, for the caller to signal.
+    ///
+    /// Rows are found by key alone, so one that no longer decodes is replaced
+    /// or removed like any other.
+    pub fn replace(
+        &self,
+        roots: &[String],
+        changes: &[(String, Value)],
+    ) -> Result<(Commit, Vec<String>), RegistryError> {
+        for root in roots {
+            validate_path(root)?;
+        }
         for (path, value) in changes {
             validate_path(path)?;
             limits::check_value(value)?;
             self.schema.validate_write(path, value)?;
-            if self.get(path)?.is_none() {
-                new_keys += 1;
-            }
         }
-        if self.key_count()? + new_keys > limits::MAX_KEY_COUNT {
-            return Err(RegistryError::LimitExceeded(format!(
-                "store would exceed {} keys",
-                limits::MAX_KEY_COUNT
-            )));
+        let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
+        let mut removed = BTreeSet::new();
+        for root in roots {
+            removed.extend(self.matching(root)?);
         }
+        removed.retain(|path| !kept.contains(path.as_str()));
+
         let write = self.db.begin_write().map_err(storage_err)?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
+            for path in &removed {
+                table.remove(path.as_str()).map_err(storage_err)?;
+            }
+            let before = table.len().map_err(storage_err)?;
             for (path, value) in changes {
                 let mut buf = Vec::new();
                 value.encode(&mut buf);
@@ -180,10 +199,18 @@ impl Store {
                     .insert(path.as_str(), buf.as_slice())
                     .map_err(storage_err)?;
             }
+            // Returning drops the transaction, which undoes it.
+            let after = table.len().map_err(storage_err)?;
+            if after > before && after > limits::MAX_KEY_COUNT {
+                return Err(RegistryError::LimitExceeded(format!(
+                    "store would exceed {} keys",
+                    limits::MAX_KEY_COUNT
+                )));
+            }
         }
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
-        Ok(Commit { seq })
+        Ok((Commit { seq }, removed.into_iter().collect()))
     }
 
     /// Remove one key (reverting it to its default).
@@ -245,12 +272,12 @@ impl Store {
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
-            let tag = Tag::from_u8(*bytes.value().first().ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} is empty"))
-            })?)
-            .ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} has an unknown tag"))
-            })?;
+            // One row from a newer build, or a damaged one, does not hide the
+            // rest. `Store::replace` and `Store::reset` still remove it.
+            let Some(tag) = bytes.value().first().copied().and_then(Tag::from_u8) else {
+                tracing::warn!(path, "skipping a registry row of an unknown type");
+                continue;
+            };
             out.push((path.to_string(), tag));
         }
         Ok(out)
@@ -455,6 +482,94 @@ mod tests {
             .unwrap();
         assert_eq!(value, Value::Uint(48));
         assert!(!is_default);
+    }
+
+    /// Put bytes no `Value` encodes to at `path`.
+    fn damage(store: &Store, path: &str, bytes: &[u8]) {
+        let write = store.db.begin_write().unwrap();
+        write
+            .open_table(DB_KEYS)
+            .unwrap()
+            .insert(path, bytes)
+            .unwrap();
+        write.commit().unwrap();
+    }
+
+    #[test]
+    fn replace_sets_and_removes_in_one_commit() {
+        let (_dir, store) = store();
+        for path in ["/apps/x/a", "/apps/x/b/c", "/apps/xy", "/apps/z"] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        let before = store.seq().unwrap();
+        let (commit, removed) = store
+            .replace(
+                &["/apps/x".into()],
+                &[
+                    ("/apps/x/a".into(), Value::Uint(2)),
+                    ("/apps/new".into(), Value::Uint(3)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(commit.seq, before + 1, "one commit");
+        assert_eq!(removed, ["/apps/x/b/c"]);
+        assert_eq!(store.get("/apps/x/a").unwrap(), Some(Value::Uint(2)));
+        assert_eq!(store.get("/apps/new").unwrap(), Some(Value::Uint(3)));
+        assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
+        assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
+    }
+
+    #[test]
+    fn a_batch_past_the_key_limit_writes_nothing() {
+        let store = Store::in_memory(schema()).unwrap();
+        let row = |n: u64| (format!("/apps/x/{n}"), Value::Null);
+        let mut rows: Vec<_> = (0..=limits::MAX_KEY_COUNT).map(row).collect();
+        let err = store.set_many(&rows).unwrap_err();
+        assert!(matches!(err, RegistryError::LimitExceeded(_)), "{err}");
+        assert_eq!((store.key_count().unwrap(), store.seq().unwrap()), (0, 0));
+
+        // What a replace removes makes room for what it sets.
+        rows.pop();
+        store.set_many(&rows).unwrap();
+        store
+            .replace(&["/apps/x".into()], &[("/apps/y".into(), Value::Null)])
+            .unwrap();
+        assert_eq!(store.key_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_refused_replace_removes_nothing() {
+        let (_dir, store) = store();
+        store.set("/apps/x/a", &Value::Uint(1)).unwrap();
+        store
+            .replace(
+                &["/apps/x".into()],
+                &[(
+                    "/org/icedtea/appearance/bar_height".into(),
+                    Value::Str("tall".into()),
+                )],
+            )
+            .unwrap_err();
+        assert_eq!(store.get("/apps/x/a").unwrap(), Some(Value::Uint(1)));
+    }
+
+    #[test]
+    fn a_row_that_does_not_decode_is_listed_past_and_replaced() {
+        let (_dir, store) = store();
+        store.set("/apps/x/good", &Value::Uint(1)).unwrap();
+        damage(&store, "/apps/x/empty", &[]);
+        damage(&store, "/apps/x/newer", &[250, 1, 2]);
+        let listed = store.list("/apps/x", true).unwrap();
+        assert_eq!(listed, [("/apps/x/good".to_string(), Tag::Uint)]);
+
+        store
+            .replace(
+                &["/apps/x".into()],
+                &[("/apps/x/newer".into(), Value::Uint(2))],
+            )
+            .unwrap();
+        assert_eq!(store.key_count().unwrap(), 1, "the empty one is gone");
+        assert_eq!(store.get("/apps/x/newer").unwrap(), Some(Value::Uint(2)));
     }
 
     #[test]

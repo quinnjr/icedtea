@@ -65,6 +65,9 @@ impl<Msg: Clone + 'static> ProgressBarExt<Msg> for View<Msg> {
     }
 }
 
+/// How often the pulse block moves by a `pulse-step`.
+const PULSE_EVERY: Duration = Duration::from_millis(50);
+
 /// `Kind::ProgressBar`'s controller.
 pub struct ProgressBarC {
     /// `0.0..=1.0`, or NaN in activity mode.
@@ -81,6 +84,8 @@ pub struct ProgressBarC {
     pub text: Option<Node>,
     pulse_step: f64,
     forward: bool,
+    /// When the pulse block moves next; `None` until the first tick.
+    next_pulse: Option<Duration>,
     label: Option<LabelC>,
 }
 
@@ -150,6 +155,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
             pulse_pos: 0.0,
             pulse_step: props.float(PropName::Pulse, 0.1).abs().clamp(0.01, 1.0),
             forward: true,
+            next_pulse: None,
             trough,
             progress,
             text,
@@ -173,8 +179,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         self.apply(node);
     }
 
-    fn tick(&mut self, _now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        if self.pulsing {
+    fn tick(&mut self, now: Duration, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if !self.pulsing {
+            self.next_pulse = None;
+            return Vec::new();
+        }
+        // Ticks come with every frame, whatever that was painted for.
+        if self.next_pulse.is_none_or(|at| now >= at) {
+            self.next_pulse = Some(now.saturating_add(PULSE_EVERY));
             let delta = if self.forward {
                 self.pulse_step
             } else {
@@ -192,8 +204,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         Vec::new()
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.pulsing.then_some(Duration::from_millis(50))
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        self.pulsing.then(|| {
+            self.next_pulse
+                .map_or(Duration::ZERO, |at| at.saturating_sub(now))
+        })
     }
 
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
@@ -252,5 +267,37 @@ impl<Msg: Clone + 'static> Controller<Msg> for ProgressBarC {
         }
         canvas.draw_rect(&used.to_skia(), &crate::paint::fill_paint(style.color()));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::PULSE_EVERY;
+    use crate::view::{Kind, Prop, PropName, Props};
+    use crate::widgets::{Headless, build_widget};
+
+    #[test]
+    fn a_pulse_moves_with_time_and_not_with_frames() {
+        let mut props = Props::default();
+        props.set(PropName::Fraction, Prop::Float(f64::NAN));
+        let built = build_widget::<()>(Kind::ProgressBar, &props);
+        let mut c = built.controller;
+        let mut hx = Headless::new();
+        let start = Duration::from_secs(3);
+        // Every frame of a busy window: 40 in 200 ms, which is 4 pulses.
+        let mut moves = 0;
+        let mut wait = c.next_deadline(start);
+        assert_eq!(wait, Some(Duration::ZERO), "the pulse starts right away");
+        for frame in 0..=40 {
+            let now = start + Duration::from_millis(5 * frame);
+            c.tick(now, &mut hx.event_cx(&built.node));
+            let next = c.next_deadline(now);
+            moves += u32::from(frame > 0 && next == Some(PULSE_EVERY));
+            wait = next;
+        }
+        assert_eq!(moves, 4);
+        assert_eq!(wait, Some(PULSE_EVERY));
     }
 }

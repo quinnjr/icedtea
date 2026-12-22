@@ -2775,7 +2775,7 @@ fn frame_deadline<T>(
 /// A paint asks for a `wl_surface.frame` callback, and the callback wakes the
 /// loop: painting on every wakeup is therefore a loop that never sleeps. So a
 /// wakeup has to give a reason. There are three: something happened
-/// ([`FramePump::changed`]), something is animating, or the last frame moved
+/// ([`FramePump::changed`]), something is due to move, or the last frame moved
 /// the layout, which controllers only get to see on their next tick.
 #[derive(Debug, Default)]
 struct FramePump {
@@ -2789,8 +2789,9 @@ struct FramePump {
     settle: bool,
     /// A `wl_surface.frame` callback is outstanding.
     awaiting_frame: bool,
-    /// When a controller asked to be ticked.
-    tick_at: Option<Duration>,
+    /// When the first thing on screen that moves by itself, an animation or a
+    /// controller, has something new to show.
+    due_at: Option<Duration>,
 }
 
 /// How long an animation waits for a frame callback that does not come, as it
@@ -2821,11 +2822,11 @@ impl FramePump {
     }
 
     /// Whether this wakeup, at `now`, is one to update and paint for.
-    fn begin(&mut self, now: Duration, animating: bool) -> bool {
-        let due = self.tick_at.is_some_and(|at| now >= at);
+    fn begin(&mut self, now: Duration) -> bool {
+        let due = self.due_at.is_some_and(|at| now >= at);
         // Nothing is owed for a frame that was itself only owed.
         let owed = std::mem::take(&mut self.settle);
-        let reason = self.dirty || due || animating;
+        let reason = self.dirty || due;
         self.settle = reason;
         self.dirty = reason || owed;
         self.dirty
@@ -2838,14 +2839,21 @@ impl FramePump {
     }
 }
 
-/// Whether anything on any of the app's surfaces is animating at `now`.
+/// When the first of the animations on the app's surfaces has something to show
+/// that was not there at `shown`, the time of the last frame: `shown` itself
+/// for one that was running then.
 ///
-/// Not `Animations::is_active`: that counts one that is still in its delay,
-/// which has nothing to show until its deadline.
-fn animating<Msg>(rt: &Runtime<Msg>, now: Duration) -> bool {
-    std::iter::once(&rt.anims)
-        .chain(rt.popups.iter().map(|popup| &popup.anims))
-        .any(|anims| anims.next_deadline(now) == Some(Duration::ZERO))
+/// Asked of the last frame rather than of now, when one may be over that no
+/// frame has shown the end of: a transition of no length after a delay is never
+/// running at all.
+fn animations_due<'a>(
+    surfaces: impl Iterator<Item = &'a Animations>,
+    shown: Duration,
+) -> Option<Duration> {
+    surfaces
+        .filter_map(|anims| anims.next_deadline(shown))
+        .min()
+        .map(|wait| shown.saturating_add(wait))
 }
 
 /// Where every node of every surface is, to tell whether a frame moved any.
@@ -3041,20 +3049,27 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
+        // The time that what is on screen was animated to.
+        let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
             let controllers = std::iter::once(&rt.instances)
                 .chain(rt.popups.iter().map(|popup| &popup.instances))
                 .filter_map(|instances| next_controller_deadline(instances, now))
                 .min();
-            pump.tick_at = controllers.map(|wait| now + wait);
-            let animations = std::iter::once(&rt.anims)
-                .chain(rt.popups.iter().map(|popup| &popup.anims))
-                .filter_map(|anims| anims.next_deadline(now))
-                .min();
+            pump.due_at = [
+                controllers.map(|wait| now.saturating_add(wait)),
+                animations_due(
+                    std::iter::once(&rt.anims).chain(rt.popups.iter().map(|popup| &popup.anims)),
+                    shown_at,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let mut wait = frame_deadline(
                 window.next_deadline(),
-                pump.wait([animations, controllers].into_iter().flatten().min()),
+                pump.wait(pump.due_at.map(|at| at.saturating_sub(now))),
                 &rt.timers,
                 now,
             );
@@ -3154,10 +3169,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
             // Woken for nothing, as by the callback of the last frame there
             // was a reason for: go back to sleep, and leave what is on screen.
-            let animating = animating(&rt, now);
-            if !pump.begin(now, animating) {
+            if !pump.begin(now) {
                 continue;
             }
+            shown_at = now;
 
             let ticked = tick_surfaces(
                 &mut rt,
@@ -4381,11 +4396,11 @@ mod tests {
         let now = Duration::from_millis(100);
         let mut pump = FramePump::default();
         pump.changed();
-        assert!(pump.begin(now, false), "the change is painted");
+        assert!(pump.begin(now), "the change is painted");
         pump.painted(true);
-        assert!(pump.begin(now, false), "and the layout it left is settled");
+        assert!(pump.begin(now), "and the layout it left is settled");
         pump.painted(true);
-        assert!(!pump.begin(now, false), "and that is all");
+        assert!(!pump.begin(now), "and that is all");
         assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
     }
 
@@ -4394,7 +4409,8 @@ mod tests {
         let now = Duration::from_millis(100);
         let mut pump = FramePump::default();
         assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
-        assert!(pump.begin(now, true));
+        pump.due_at = Some(now);
+        assert!(pump.begin(now));
         pump.painted(true);
         assert_eq!(
             pump.wait(Some(Duration::ZERO)),
@@ -4402,9 +4418,38 @@ mod tests {
             "the callback wakes the loop, not a zero wait"
         );
         // It ends between two frames: the end is still to be shown.
-        assert!(pump.begin(now, false));
+        pump.due_at = None;
+        assert!(pump.begin(now));
         pump.painted(true);
-        assert!(!pump.begin(now, false));
+        assert!(!pump.begin(now));
+    }
+
+    /// However long the frame before it took to paint.
+    #[test]
+    fn the_end_of_an_animation_is_due_though_it_is_over() {
+        let sheet = CompiledSheet::compile(
+            "button { color: #000; transition: color 0s 300ms; } button.on { color: #f00; }",
+        );
+        let env = ResolveEnv::default();
+        let button = Node::new("button");
+        let mut styles = crate::view::render::StyleMap::new();
+        let mut anims = Animations::new();
+        let toggled = Duration::from_secs(1);
+        for (class, now) in [(None, Duration::ZERO), (Some("on"), toggled)] {
+            if let Some(class) = class {
+                button.add_class(class);
+            }
+            crate::view::render::restyle_tree(&button, &sheet, &env, &mut styles, &mut anims, now);
+        }
+        let end = toggled + Duration::from_millis(300);
+        assert_eq!(anims.next_deadline(end), None, "it never runs");
+        let mut pump = FramePump {
+            due_at: animations_due(std::iter::once(&anims), toggled),
+            ..FramePump::default()
+        };
+        assert_eq!(pump.due_at, Some(end));
+        assert!(!pump.begin(end - Duration::from_millis(1)));
+        assert!(pump.begin(end + Duration::from_secs(1)));
     }
 
     #[test]
@@ -4412,10 +4457,10 @@ mod tests {
         let now = Duration::from_millis(100);
         let mut pump = FramePump::default();
         pump.changed();
-        assert!(pump.begin(now, false));
+        assert!(pump.begin(now));
         pump.painted(false);
         assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
-        assert!(pump.begin(now, false), "still owed");
+        assert!(pump.begin(now), "still owed");
     }
 
     #[test]
