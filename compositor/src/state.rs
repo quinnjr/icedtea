@@ -943,7 +943,8 @@ pub struct State {
     /// entry rather than retrying forever. `None` almost all the time.
     pending_test_action: Option<TestAction>,
     /// The outputs that are off, each with why. They have no entry in
-    /// `self.outputs` / `self.output_ids`: every output is in one or the other.
+    /// `self.outputs` / `self.output_ids`: every output is in one or the other,
+    /// but for one without a renderer.
     ///
     /// Keyed by the always-unique [`wlr::OutputId`] and not by name: two unnamed
     /// ones would be one (review finding #15). The name is for
@@ -967,7 +968,7 @@ pub struct State {
     pub cannot_light_for_test: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// What a test does from inside the loop: there are no outputs outside of it.
     #[cfg(test)]
-    in_loop: Option<Box<dyn FnOnce(&mut State)>>,
+    in_loop: Option<InLoop>,
     /// The scene rect painted behind everything, once boot has made one.
     background: Option<wlr::RectId>,
     /// The fd source SIGINT/SIGTERM write to. Compared in `fd_ready` so that
@@ -7131,6 +7132,15 @@ impl wlr::OutputHandler for State {
         let name = output.name().unwrap_or_default();
         let saved = self.config.displays.iter().find(|d| d.name == name);
         let is_disabled = saved.is_some_and(|saved| !saved.enabled);
+        // Renderer before enable: the DRM backend's enabling commit needs a
+        // framebuffer, which wlroots can only allocate once the output has
+        // its renderer/allocator. Nested backends tolerate either order,
+        // which is how enable-first survived until the first real-DRM boot.
+        if let Err(err) = runtime.init_output(output) {
+            // Nor would it have one later, so it is not known as one that can be lit.
+            tracing::error!(?err, "could not give output a renderer");
+            return;
+        }
         // Off until it is known to be on.
         let off = OffOutput {
             name: name.clone(),
@@ -7141,14 +7151,6 @@ impl wlr::OutputHandler for State {
         };
         self.off_outputs.insert(output.id(), off);
         self.outputs_changed = true;
-        // Renderer before enable: the DRM backend's enabling commit needs a
-        // framebuffer, which wlroots can only allocate once the output has
-        // its renderer/allocator. Nested backends tolerate either order,
-        // which is how enable-first survived until the first real-DRM boot.
-        if let Err(err) = runtime.init_output(output) {
-            tracing::error!(?err, "could not give output a renderer");
-            return;
-        }
 
         // The saved `DisplayConfig` of this connector is applied before the
         // geometry/scene sequence below reads the output's resulting box.
@@ -9820,6 +9822,9 @@ impl wlr::SeatHandler for State {
         self.hide_preedit_overlay();
     }
 }
+
+#[cfg(test)]
+type InLoop = Box<dyn FnOnce(&mut State)>;
 
 /// Run `then` on a compositor that has announced this many headless outputs, and
 /// `before` when it is about to.

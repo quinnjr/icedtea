@@ -141,7 +141,7 @@ const MOVED_SUITES: &[(&str, usize)] = &[
     ("src/pages/workspaces.rs", 18),
     ("src/pages/keybindings.rs", 32),
     ("src/pages/appearance.rs", 15),
-    ("src/model.rs", 12),
+    ("src/model.rs", 13),
     ("src/compositor_reload.rs", 1),
 ];
 
