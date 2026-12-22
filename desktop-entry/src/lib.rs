@@ -703,22 +703,19 @@ fn locale_from(var: impl Fn(&str) -> Option<String>) -> Option<Locale> {
     Some(Locale { lang, language })
 }
 
-/// Candidate tags for one locale, most specific first: the full
-/// value (`"de_DE.UTF-8"`), without the codeset/modifier (`"de_DE"`),
-/// then the bare language (`"de"`).
-fn lang_candidates(lang: &str) -> Vec<&str> {
-    let mut out = vec![lang];
-    let without_modifier = lang.split('@').next().unwrap_or(lang);
-    let without_codeset = without_modifier
-        .split('.')
-        .next()
-        .unwrap_or(without_modifier);
-    if without_codeset != lang {
-        out.push(without_codeset);
-    }
-    let bare = without_codeset.split('_').next().unwrap_or(without_codeset);
-    if bare != without_codeset {
-        out.push(bare);
+/// Candidate tags for one locale: the full value (`"sr_RS.UTF-8@latin"`), and
+/// then what the Desktop Entry spec has, in its order: `"sr_RS@latin"`,
+/// `"sr_RS"`, `"sr@latin"` and `"sr"`.
+fn lang_candidates(lang: &str) -> Vec<String> {
+    let (rest, modifier) = lang.split_once('@').unwrap_or((lang, ""));
+    let country = rest.split('.').next().unwrap_or(rest);
+    let bare = country.split('_').next().unwrap_or(country);
+    let mut out = vec![lang.to_owned()];
+    for name in [country, bare] {
+        if !modifier.is_empty() {
+            out.push(format!("{name}@{modifier}"));
+        }
+        out.push(name.to_owned());
     }
     out
 }
@@ -729,7 +726,7 @@ fn select_locale_name(variants: &[(String, String)], locale: Option<&Locale>) ->
     let wanted = locale.language.iter().chain(&locale.lang);
     let mut candidates = wanted.flat_map(|lang| lang_candidates(lang));
     candidates.find_map(|candidate| {
-        let (_, name) = variants.iter().find(|(tag, _)| tag == candidate)?;
+        let (_, name) = variants.iter().find(|(tag, _)| *tag == candidate)?;
         Some(name.clone())
     })
 }
@@ -772,6 +769,30 @@ mod tests {
         assert_eq!(name(&[german, ("LANGUAGE", "fr")]), "Fichiers");
         assert_eq!(name(&[german, ("LANGUAGE", "xx:fr_CH")]), "Fichiers");
         assert_eq!(name(&[("LC_ALL", "C"), ("LANGUAGE", "fr")]), "Files");
+    }
+
+    /// Mutation check: leave out either form that has the modifier, or have it
+    /// after the one without.
+    #[test]
+    fn a_name_can_be_in_a_variant_of_a_language() {
+        let name = |lang: &str, tags: &[&str]| {
+            let names = tags.iter().map(|tag| format!("Name[{tag}]={tag}\n"));
+            let names: String = names.collect();
+            let text = format!("[Desktop Entry]\nName=plain\n{names}Exec=x\n");
+            let locale = Locale {
+                lang: Some(lang.to_owned()),
+                language: Vec::new(),
+            };
+            let entry = parse_entry_with_id_and_locale("x", &text, Some(&locale));
+            entry.expect("an entry").name
+        };
+        let mut tags = vec!["sr", "sr@latin", "sr_RS", "sr_RS@latin"];
+        while let Some(&best) = tags.last() {
+            assert_eq!(name("sr_RS.UTF-8@latin", &tags), best);
+            tags.pop();
+        }
+        assert_eq!(name("ca@valencia", &["ca", "ca@valencia"]), "ca@valencia");
+        assert_eq!(name("sr_RS.UTF-8", &["sr@latin"]), "plain");
     }
 
     /// Mutation check: take a relative dir, or leave out a default.
