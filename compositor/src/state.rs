@@ -3172,7 +3172,7 @@ impl State {
         };
         let (geo, fullscreen, maximized, focused) =
             (w.geometry, w.fullscreen, w.maximized, w.focused);
-        let minimized = w.minimized;
+        let (minimized, mapped) = (w.minimized, w.mapped);
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
@@ -3181,6 +3181,13 @@ impl State {
         self.sync_decoration(id);
 
         self.wayland.set_visible(id, visible);
+        if !mapped {
+            // Its client took it off the screen and need not have told us it
+            // wants it back: wlroots aborts on a configure until it has.
+            // `initial_commit` and `mapped` catch up then.
+            self.sync_seat_focus();
+            return;
+        }
         // Reflect the minimized flag to the client (X11 `_NET_WM_STATE_HIDDEN`;
         // a no-op for xdg, whose hide is carried entirely by `set_visible`), so
         // a WM-initiated minimize is observable to an X11 app, not just a scene
