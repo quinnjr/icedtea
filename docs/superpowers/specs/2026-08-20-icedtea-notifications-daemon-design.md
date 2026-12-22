@@ -368,8 +368,8 @@ object, so `main` just wires channels and parks.
    No D-Bus yet — buildable and fully tested standalone, exactly as
    `history.rs`'s tests need no Wayland or zbus.
 2. **N2 — D-Bus service + expiry worker + main/systemd.** `service.rs`
-   (both interfaces), `expiry.rs`, `main.rs`, `notifications/systemd/
-   icedtea-notifications.service`. This is the deliverable that makes
+   (both interfaces), `expiry.rs`, `main.rs`,
+   `session/launch/units/icedtea-notifications.service`. This is the deliverable that makes
    `notify-send "hi"` succeed against a real session bus and makes
    `busctl --user call org.freedesktop.Notifications /org/freedesktop/
    Notifications org.freedesktop.Notifications GetCapabilities` return real

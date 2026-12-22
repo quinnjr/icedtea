@@ -2407,9 +2407,9 @@ fn leaving<Msg: Clone + 'static>(rt: &mut Runtime<Msg>) -> Option<Node> {
 }
 
 /// Bring the hover up to date with a new layout under a pointer that did not
-/// move: content scrolled, or a row was added, removed or disabled. Returns
-/// whether what is hovered or pressed changed, in which case the styles need
-/// another pass.
+/// move: content scrolled, or a row was added or removed. Returns whether what is
+/// hovered changed, in which case the styles need another pass. (A press on what
+/// was disabled meanwhile is for [`cancel_disabled_press`].)
 fn rehover<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     fonts: &mut FontDatabase,
@@ -3009,7 +3009,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     unhandled
 }
 
-/// The shortest of the four things that could want the next frame.
+/// The shortest of the three things that could want the next frame.
 ///
 /// `Duration::ZERO` is a legitimate "now" -- an interpolating transition or
 /// an already-due timer -- and must never be read as "spin".

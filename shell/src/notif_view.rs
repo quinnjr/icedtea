@@ -3179,13 +3179,6 @@ mod tests {
         assert_eq!(f.retry_after(), None);
     }
 
-    /// What was read before the daemon heard of a dismissal, in whatever order
-    /// it comes, brings no card back; the daemon is told again until it says,
-    /// one way or the other, that it is closed.
-    ///
-    /// Mutation checks: have a second click take the card for closed; have
-    /// `apply_suppressed` hide it like any other; in `seed`, forget it when it
-    /// is hidden, or never.
     /// An app that updates its card several times a second, and an icon that
     /// takes longer than that: one job, and its picture is there for whatever
     /// the card says by then. A late one counts its tries across them, too.
@@ -3409,6 +3402,13 @@ mod tests {
         }
     }
 
+    /// What was read before the daemon heard of a dismissal, in whatever order
+    /// it comes, brings no card back; the daemon is told again until it says,
+    /// one way or the other, that it is closed.
+    ///
+    /// Mutation checks: have a second click take the card for closed; have
+    /// `apply_suppressed` hide it like any other; in `seed`, forget it when it
+    /// is hidden, or never.
     #[test]
     fn a_dismissed_card_stays_away_until_the_daemon_knows() {
         let mock = Arc::new(MockNotifier::default());

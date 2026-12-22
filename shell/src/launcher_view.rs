@@ -63,9 +63,9 @@ pub const SURFACE_SIZE: (u32, u32) = (
     LAUNCHER_SIZE.1 + SHADOW_INSET,
 );
 
-/// Where the surface takes pointer input, in surface pixels: the panel alone, so a click on the shadow reaches the
-/// window beneath it. The panel hugs the bar, so the inset is above it for
-/// a bottom bar and below it for a top one.
+/// Where the surface takes pointer input, in surface pixels: the panel alone, so
+/// a click on the shadow reaches the window beneath it. The panel hugs the bar,
+/// so the inset is above it for a bottom bar and below it for a top one.
 #[must_use]
 pub fn input_region(bar_position: &str) -> Rect {
     let inset = if bar_position == "top" {
@@ -2891,7 +2891,8 @@ fn reap(running: &mut Option<LiveMenu>) {
 ///
 /// The panel's `Msg::StartClicked` arm sends the new `launcher_open` bit
 /// down `rx`; this thread opens one surface per [`LauncherCtl::Open`] (a child
-/// thread running [`run_surface`]) and dismisses it per [`LauncherCtl::Close`]. The child's own
+/// thread running [`run_surface`]) and dismisses it per
+/// [`LauncherCtl::Close`]. The child's own
 /// close paths (Escape, successful launch) report back through the panel
 /// inbox as `panel::Msg::LauncherClosed`, which clears the bit — so a
 /// `Close` that arrives with no live menu is simply late news, never an
