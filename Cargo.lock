@@ -1500,9 +1500,12 @@ dependencies = [
  "crossbeam-channel",
  "icedtea-registry",
  "icedtea-registry-schema",
+ "redb",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]
