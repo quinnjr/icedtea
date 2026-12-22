@@ -439,7 +439,21 @@ fn a_scale_can_be_typed_and_reverted() {
             .map(|(x, y)| support::pixel_at(&frame, x, y))
             .collect()
     };
-    let before = text(&mut driver);
+    // The report of a layout comes before its first frame, so this may still show the
+    // page without its outputs: it is there once it stays the same.
+    let mut before = text(&mut driver);
+    let mut same = 0;
+    let deadline = std::time::Instant::now() + REACT;
+    while same < 10 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the page does not settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        let now = text(&mut driver);
+        same = if now == before { same + 1 } else { 0 };
+        before = now;
+    }
     driver.click(scale.x + 10, scale.y + scale.h / 2);
     driver.keyboard.key_press(END);
     for _ in 0.."1.00".len() {
