@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use icedtea_ui::widgets::password_entry::PEEK_WIDTH_PX;
 use icedtea_ui::widgets::spin_button::STEPPER_SIZE;
-use support::{Driver, KEY_H, KEY_I, KEY_SPACE, KEY_TAB};
+use support::{Driver, KEY_H, KEY_I, KEY_LEFTALT, KEY_SPACE, KEY_TAB};
 
 /// How long an interaction gets to reach the model and the screen.
 ///
@@ -166,12 +166,20 @@ fn a_pointer_click_focuses_without_showing_the_focus_ring() {
         "a pointer click drew a focus ring: {hovered:?} -> {after:?}"
     );
 
-    // A key press makes the ring visible, which is what proves the first
-    // assertion was about `:focus-visible` and not about focus never arriving.
-    driver.key(KEY_TAB);
+    // Alt makes the ring visible, which is what proves the first assertion was
+    // about `:focus-visible` and not about focus never arriving. Not Tab: with
+    // nowhere else to go it leaves the focus where it is, and by GTK's rule a
+    // key that does not move the focus hides the ring.
+    driver.key(KEY_LEFTALT);
+    let ringed = driver.wait_row_change(left, right, y, &hovered);
+    assert!(
+        !support::row_matches(&ringed, &hovered),
+        "Alt drew no focus ring: {hovered:?}"
+    );
+    let clicks = gallery.count_msg("clicked button");
     driver.key(KEY_SPACE);
     assert!(
-        gallery.wait_msg("clicked button", REACT),
+        gallery.wait_another_msg("clicked button", clicks, REACT),
         "Space did not activate the focused button; got {:?}",
         gallery.messages()
     );
@@ -852,7 +860,7 @@ fn opening_a_menu_button_popover_takes_the_grab_and_dismisses_outside() {
     // the toggle.
     let (ox, oy) = driver.point_open("menu_button", "button");
     driver.click(ox, oy);
-    let closed_again = driver.wait_row_change(x0, x1, y, &opened);
+    let closed_again = driver.wait_row(x0, x1, y, &closed);
     assert!(
         support::row_matches(&closed_again, &closed),
         "clicking the menu button again must put the popover away.\n\
@@ -930,7 +938,8 @@ fn tabbing_through_a_form_moves_the_focus_ring_in_geometric_order() {
         "the second Tab painted no focus ring on the second button: the band \
          at y={by1} stayed {before1:?}"
     );
-    let left0 = driver.wait_row_change(a0, a1, by0, &ringed0);
+    // Not at the first change: the ring fades.
+    let left0 = driver.wait_row(a0, a1, by0, &before0);
     assert!(
         support::row_matches(&left0, &before0),
         "the ring must leave the first button when Tab moves on.\nbefore: \

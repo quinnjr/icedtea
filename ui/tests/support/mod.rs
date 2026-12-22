@@ -606,6 +606,27 @@ impl GalleryProc {
         self.wait_msg_matching(timeout, |line| line == needle)
     }
 
+    /// How many message lines equal `needle`.
+    #[must_use]
+    pub fn count_msg(&self, needle: &str) -> usize {
+        let messages = self.messages();
+        messages.iter().filter(|line| *line == needle).count()
+    }
+
+    /// Wait until more than `before` message lines equal `needle`, or
+    /// `timeout` passes: for one that has been logged already.
+    #[must_use]
+    pub fn wait_another_msg(&self, needle: &str, before: usize, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while self.count_msg(needle) <= before {
+            if started.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(CAPTURE_POLL);
+        }
+        true
+    }
+
     /// Wait until some message line starts with `prefix`, or `timeout` passes.
     ///
     /// For lines with a variable tail the caller cannot spell out in full,
@@ -881,6 +902,7 @@ pub const KEY_H: u32 = 35;
 pub const KEY_I: u32 = 23;
 pub const KEY_TAB: u32 = 15;
 pub const KEY_ENTER: u32 = 28;
+pub const KEY_LEFTALT: u32 = 56;
 pub const KEY_SPACE: u32 = 57;
 pub const KEY_UP: u32 = 103;
 pub const KEY_DOWN: u32 = 108;
@@ -1167,6 +1189,26 @@ impl Driver {
             let same = row.len() == before.len()
                 && row.iter().zip(before).all(|(now, was)| matches(*now, *was));
             if !same || started.elapsed() >= REACT_TIMEOUT {
+                return row;
+            }
+            self.pointer.pump();
+            std::thread::sleep(CAPTURE_POLL);
+        }
+    }
+
+    /// Capture until the band is `wanted`, or [`REACT_TIMEOUT`] passes;
+    /// returns whatever it ended on, as [`Driver::wait_row_change`] does.
+    pub fn wait_row(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        y: i32,
+        wanted: &[(u8, u8, u8)],
+    ) -> Vec<(u8, u8, u8)> {
+        let started = Instant::now();
+        loop {
+            let row = self.row(x0, x1, y);
+            if row_matches(&row, wanted) || started.elapsed() >= REACT_TIMEOUT {
                 return row;
             }
             self.pointer.pump();
