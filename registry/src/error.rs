@@ -25,6 +25,9 @@ pub enum RegistryError {
     /// What is stored at a path is no value. It is there, so it is not for a
     /// writer to replace unasked; unsetting it clears it.
     Corrupt { path: String, reason: String },
+    /// The registry was changed since the commit that a [`crate::store::Batch`] builds
+    /// on. Nothing was written; look again, and decide anew.
+    Stale,
     /// The backing store failed (open, read, write).
     Storage(String),
     /// The daemon is not reachable.
@@ -52,6 +55,7 @@ impl std::fmt::Display for RegistryError {
             RegistryError::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
             RegistryError::Schema(msg) => write!(f, "schema error: {msg}"),
             RegistryError::Corrupt { path, reason } => write!(f, "{CORRUPT}{path}: {reason}"),
+            RegistryError::Stale => write!(f, "{STALE}"),
             RegistryError::Storage(msg) => write!(f, "storage error: {msg}"),
             RegistryError::Unavailable(msg) => write!(f, "registry unavailable: {msg}"),
         }
@@ -63,9 +67,16 @@ impl std::error::Error for RegistryError {}
 /// What the message of [`RegistryError::Corrupt`] starts with.
 const CORRUPT: &str = "unreadable value at ";
 
+/// The message of [`RegistryError::Stale`].
+const STALE: &str = "the registry was changed meanwhile";
+
 impl RegistryError {
-    /// The [`RegistryError::Corrupt`] that says `msg`, which is all the bus has of it.
-    pub(crate) fn corrupt_from(msg: &str) -> Option<Self> {
+    /// The [`RegistryError::Corrupt`] or [`RegistryError::Stale`] that says `msg`, which
+    /// is all the bus has of it.
+    pub(crate) fn from_message(msg: &str) -> Option<Self> {
+        if msg == STALE {
+            return Some(RegistryError::Stale);
+        }
         let (path, reason) = msg.strip_prefix(CORRUPT)?.split_once(": ")?;
         Some(RegistryError::Corrupt {
             path: path.into(),
@@ -97,14 +108,16 @@ mod tests {
 
     /// Mutation check: change what the message starts with in one of the two.
     #[test]
-    fn a_corrupt_value_is_told_from_other_failures_by_its_message() {
+    fn what_a_caller_acts_on_is_told_from_other_failures_by_its_message() {
         let corrupt = RegistryError::Corrupt {
             path: "/apps/a".into(),
             reason: "bad: worse".into(),
         };
-        let back = RegistryError::corrupt_from(&corrupt.to_string());
-        assert_eq!(back, Some(corrupt));
+        for err in [corrupt, RegistryError::Stale] {
+            let back = RegistryError::from_message(&err.to_string());
+            assert_eq!(back, Some(err));
+        }
         let other = RegistryError::Storage("disk".into()).to_string();
-        assert_eq!(RegistryError::corrupt_from(&other), None);
+        assert_eq!(RegistryError::from_message(&other), None);
     }
 }

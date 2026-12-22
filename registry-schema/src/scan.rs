@@ -35,8 +35,10 @@ use std::path::PathBuf;
 pub use icedtea_desktop_entry::app_dirs;
 use icedtea_desktop_entry::{self as entry, DesktopEntry, SHOW_IN_ENV};
 use icedtea_registry::limits::check_value;
+
 use icedtea_registry::{
-    Registry, RegistryError, Value, app_path, autostart_path, mime_path, scheme_path, validate_path,
+    Batch, Registry, RegistryError, Value, app_path, autostart_path, mime_path, scheme_path,
+    validate_path,
 };
 
 /// Largest `globs2` file read, in bytes.
@@ -426,8 +428,8 @@ impl Plan<'_> {
 }
 
 /// Ingest `.desktop`, autostart, and `globs2` inputs into `reg`. Idempotent: a
-/// second run over unchanged inputs writes nothing. An error is that the registry
-/// does not answer, and before anything is written unless it is the writing.
+/// second run over unchanged inputs writes nothing. All is written as one commit, so
+/// after an error, which is that the registry does not answer, nothing is.
 pub fn ingest(
     reg: &Registry,
     app_dirs: &[PathBuf],
@@ -441,16 +443,17 @@ pub fn ingest(
         if summary.unchanged {
             return Ok(summary);
         }
-        if reg.seq()? != seq {
-            continue;
+        let batch = Batch {
+            set: plan.sets,
+            unset: plan.unsets,
+            since: Some(seq),
+            ..Batch::default()
+        };
+        match reg.commit(&batch) {
+            Ok(_) => return Ok(summary),
+            Err(RegistryError::Stale) => {}
+            Err(err) => return Err(err),
         }
-        if !plan.sets.is_empty() {
-            reg.set_many(&plan.sets)?;
-        }
-        if !plan.unsets.is_empty() {
-            reg.unset_many(&plan.unsets)?;
-        }
-        return Ok(summary);
     }
     Err(RegistryError::Unavailable(
         "it is being changed all the time; scan again later".into(),
@@ -483,15 +486,20 @@ fn plan<'a>(
             }
         }
     }
+    let mut apps = 0;
     let mut present = HashSet::new();
+    // These are there, though not as they are now. What is registered of them stays.
+    let mut too_big = HashSet::new();
     for app in scan_applications(app_dirs) {
         let path = app_path(&app.id);
         let desired = app_record(&app);
+        present.insert(path.clone());
         if !plan.fits(&path, &desired) {
+            too_big.insert(app.id);
             continue;
         }
-        plan.set(path.clone(), desired)?;
-        present.insert(path);
+        apps += 1;
+        plan.set(path, desired)?;
         for claim in &app.mime_types {
             if let Some(target) = handler_target(claim) {
                 claims
@@ -501,7 +509,6 @@ fn plan<'a>(
             }
         }
     }
-    let apps = present.len();
     plan.unset_gone("/apps", &present)?;
 
     // Handler lists: merge, preserving order and the `removed` suppression.
@@ -509,7 +516,7 @@ fn plan<'a>(
     for (target, mut claimed) in claims {
         claimed.sort();
         claimed.dedup();
-        merge_handler_list(&mut plan, &target, &claimed)?;
+        merge_handler_list(&mut plan, &target, &claimed, &too_big)?;
     }
     let handler_lists_changed = plan.sets.len() - before;
 
@@ -523,16 +530,17 @@ fn plan<'a>(
     }
 
     // Autostart.
+    let mut autostart = 0;
     let mut present = HashSet::new();
     for entry in scan_autostart(autostart_dirs) {
         let path = autostart_path(&entry.id);
         let desired = autostart_record(&entry);
+        present.insert(path.clone());
         if plan.fits(&path, &desired) {
-            plan.set(path.clone(), desired)?;
-            present.insert(path);
+            autostart += 1;
+            plan.set(path, desired)?;
         }
     }
-    let autostart = present.len();
     plan.unset_gone("/desktop/autostart", &present)?;
 
     seed_daemons(&mut plan)?;
@@ -549,11 +557,13 @@ fn plan<'a>(
 
 /// Merge vendor claims into one handler list. Existing entries keep their
 /// position and source; a vendor entry no longer claimed (or now `removed`) is
-/// dropped; newly claimed ids are appended.
+/// dropped, unless it is of an app whose claims are not known (`kept`); newly
+/// claimed ids are appended.
 fn merge_handler_list(
     plan: &mut Plan<'_>,
     target: &str,
     claimed: &[String],
+    kept: &HashSet<String>,
 ) -> Result<(), RegistryError> {
     let path = format!("{target}/handlers");
     // An app's claim can be too long to be one.
@@ -582,7 +592,8 @@ fn merge_handler_list(
         .collect();
 
     result.retain(|(id, source)| {
-        source != "vendor" || (claimed.contains(id) && !removed.contains(id))
+        let is_claimed = claimed.contains(id) || kept.contains(id);
+        source != "vendor" || (is_claimed && !removed.contains(id))
     });
     for id in claimed {
         if removed.contains(id) {
@@ -1031,7 +1042,71 @@ mod tests {
         assert!(run("").unwrap().unchanged);
     }
 
-    /// Mutation check: write without another look at `seq`.
+    /// An update that makes an app's entry one the registry cannot hold leaves it as
+    /// it was, with what it is registered for, until it is gone.
+    // Mutation check: take one that does not fit for gone, or its claims for given up.
+    #[test]
+    fn an_app_whose_new_entry_does_not_fit_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = [dir.path().to_path_buf()];
+        let body = "[Desktop Entry]\nName=Old\nExec=old\nMimeType=a/b;\n";
+        write_desktop(&apps[0], "x", body);
+        let reg = registry();
+        ingest(&reg, &apps, &[]).unwrap();
+        let paths = ["/apps/x".to_string(), mime_handlers_path("a/b")];
+        let stored = || paths.clone().map(|path| reg.get_stored(&path).unwrap());
+        let before = stored();
+        assert!(before.iter().all(Option::is_some), "control");
+
+        let many = "a;".repeat(1 << 18);
+        write_desktop(&apps[0], "x", &format!("{body}Categories={many}\n"));
+        let summary = ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
+        assert_eq!((summary.apps, summary.unchanged), (0, true));
+        assert_eq!(stored(), before);
+
+        std::fs::remove_file(apps[0].join("x.desktop")).unwrap();
+        ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(stored(), [None, Some(Value::RecordList(Vec::new()))]);
+    }
+
+    /// Whatever the user does just before the scan writes, it writes both what is new
+    /// and what is gone, or neither.
+    // Mutation check: commit without `since`, or in two parts.
+    #[test]
+    fn a_scan_is_one_commit_on_what_it_has_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |id: &str| {
+            let body = format!("[Desktop Entry]\nName={id}\nExec=x\nMimeType=a/b;\n");
+            write_desktop(dir.path(), id, &body);
+        };
+        let apps = [dir.path().to_path_buf()];
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let store = Arc::new(Mutex::new(store));
+        let user = Registry::direct(store.clone());
+        entry("old");
+        ingest(&user, &apps, &[]).unwrap();
+        std::fs::remove_file(dir.path().join("old.desktop")).unwrap();
+        entry("new");
+        let before = user.seq().unwrap();
+        let (other, done) = (user.clone(), AtomicBool::new(false));
+        let reg = Registry::direct_failing(store, move |call, _| {
+            if call == "commit" && !done.swap(true, Ordering::SeqCst) {
+                let removed = Value::StrList(vec!["new".into()]);
+                other.set(&mime_removed_path("a/b"), &removed).unwrap();
+            }
+            false
+        });
+        ingest(&reg, &apps, &[]).unwrap();
+        assert_eq!(user.seq().unwrap(), before + 2, "the user's and the scan's");
+        assert_eq!(user.get_stored("/apps/old").unwrap(), None);
+        assert!(user.get_stored("/apps/new").unwrap().is_some());
+        let handlers = user.get(&mime_handlers_path("a/b")).unwrap().0;
+        assert_eq!(handlers, Value::RecordList(Vec::new()), "it was removed");
+    }
+
+    /// Mutation check: write whatever was committed meanwhile.
     #[test]
     fn a_choice_made_during_a_scan_stays() {
         use std::sync::atomic::{AtomicU32, Ordering};

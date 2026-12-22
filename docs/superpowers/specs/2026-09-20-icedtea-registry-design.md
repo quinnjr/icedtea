@@ -194,7 +194,15 @@ roots. All settings are saved with it (`icedtea_registry_schema::write`), so tha
 nothing is gone before what takes its place is accepted. What does not decode, as
 a newer build or a damaged file leaves it, costs only itself: a load skips it, a
 save neither removes nor overwrites it but writes the rest, and Settings names it.
-Only `registry unset` or `reset` clears it.
+Only `registry unset` or `reset` clears it. Settings names all that is damaged when
+it opens, also that of the displays and the launcher, whose owners have no place to
+say it.
+
+Whoever has only changed some of the settings saves only those. Settings writes what
+the user changed in its window, and removes the keybindings they removed there
+(`Config::save_changes`); whatever else was changed while it was open stays. The one
+exception is the first keybinding to be stored: as none stored means the defaults, the
+others go with it.
 
 ## Wire protocol
 
@@ -218,6 +226,10 @@ D-Bus client can read a value it has no schema for.
   `seq`, one signal.
 - `Replace(roots: as, changes: a(syv))` — `SetMany` that also removes everything
   else under `roots`, but for what does not decode; one transaction, one signal.
+- `Commit(roots: as, changes: a(syv), unset: as, since: (bt))` — `Replace` that also
+  removes the paths of `unset`. Given `(true, seq)` it does nothing if anything was
+  committed after `seq`, and fails with a message of its own (`RegistryError::Stale`):
+  for whoever decides by what it has read. `Store::commit` is what all of them are.
 - `List(prefix, recurse) -> a(sy)` — paths and tags, cheap.
 - `Dump(prefix) -> a(syv)` — paths, tags and values.
 - `Spec(path) -> a{sv}` — description, type, default, and allowed range/enum for
@@ -310,10 +322,10 @@ parsed, never shell-evaluated, and desktop-entry escaping is validated on the wa
 in — this is the one genuinely hostile input in the design.
 
 A scan reads all it needs before it writes, so one that loses the daemon while
-reading has changed nothing. It writes in two commits, first what is new and then
-what is gone; the next scan makes up for a second one that was lost. If anything
-else was written since it began to read, it reads again. An entry the registry
-cannot hold, and a stored value that cannot be read or is of another type, are left
+reading has changed nothing. It writes what is new and what is gone as one
+conditional commit. If anything else was written since it began to read, that is
+refused, and it reads again. An app whose new entry the registry cannot hold stays
+registered as it was. Such an entry, and a stored value that cannot be read or is of another type, are left
 out by themselves: the value stays as it is, the rest is scanned, and
 `registry scan` names each with the reason and what to do about it.
 

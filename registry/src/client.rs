@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use zbus::blocking::{Connection, Proxy};
 
 use crate::error::RegistryError;
-use crate::store::Store;
+use crate::store::{Batch, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
 
@@ -160,6 +160,23 @@ impl Registry {
         }
         self.proxy()
             .call("Replace", &(roots, encode_changes(changes)))
+            .map_err(unavailable)
+    }
+
+    /// Do all of `batch`, or nothing (see [`Store::commit`]).
+    pub fn commit(&self, batch: &Batch) -> Result<u64, RegistryError> {
+        if let Some(store) = self.store("commit", "")? {
+            return store.commit(batch).map(|(c, _)| c.seq);
+        }
+        let Batch {
+            roots,
+            set,
+            unset,
+            since,
+        } = batch;
+        let since = (since.is_some(), since.unwrap_or_default());
+        self.proxy()
+            .call("Commit", &(roots, encode_changes(set), unset, since))
             .map_err(unavailable)
     }
 
@@ -315,8 +332,8 @@ fn unavailable(err: zbus::Error) -> RegistryError {
             let msg = detail
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| name.to_string());
-            if let Some(corrupt) = RegistryError::corrupt_from(&msg) {
-                corrupt
+            if let Some(known) = RegistryError::from_message(&msg) {
+                known
             } else if msg.contains("no value at") {
                 RegistryError::NotFound(msg)
             } else {

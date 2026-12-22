@@ -31,7 +31,7 @@ pub use path::{
 };
 pub use service::{Change, SpawnError};
 pub use spec::{KeySpec, Schema};
-pub use store::{Commit, Store};
+pub use store::{Batch, Commit, Store};
 pub use value::{DecodeError, Tag, Value};
 
 /// Well-known bus name and object path for the registry daemon. These are the

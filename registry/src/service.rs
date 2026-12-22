@@ -19,7 +19,7 @@ use zbus::blocking::Connection;
 use zbus::interface;
 
 use crate::error::RegistryError;
-use crate::store::{Commit, Store};
+use crate::store::{Batch, Commit, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
 
@@ -165,13 +165,33 @@ impl RegistryIface {
         roots: Vec<String>,
         changes: Vec<(String, u8, Vec<u8>)>,
     ) -> Result<u64, zbus::fdo::Error> {
+        self.commit_batch(roots, changes, Vec::new(), (false, 0))
+    }
+
+    /// `Replace` that also removes the paths of `unset`, and, given `(true, seq)`, does
+    /// nothing if there was a commit after `seq` — one transaction, one `seq`, one
+    /// `Changed`.
+    #[zbus(name = "Commit")]
+    fn commit_batch(
+        &self,
+        roots: Vec<String>,
+        changes: Vec<(String, u8, Vec<u8>)>,
+        unset: Vec<String>,
+        since: (bool, u64),
+    ) -> Result<u64, zbus::fdo::Error> {
         self.commit((|| {
-            let mut decoded = Vec::with_capacity(changes.len());
+            let mut set = Vec::with_capacity(changes.len());
             for (path, tag, value) in changes {
-                decoded.push((path, decode_checked(&value, tag)?));
+                set.push((path, decode_checked(&value, tag)?));
             }
-            let (commit, removed) = self.store().replace(&roots, &decoded)?;
-            let set = decoded.into_iter().map(|(path, _)| (path, true));
+            let batch = Batch {
+                roots,
+                set,
+                unset,
+                since: since.0.then_some(since.1),
+            };
+            let (commit, removed) = self.store().commit(&batch)?;
+            let set = batch.set.into_iter().map(|(path, _)| (path, true));
             let gone = removed.into_iter().map(|path| (path, false));
             Ok((commit, set.chain(gone).collect()))
         })())

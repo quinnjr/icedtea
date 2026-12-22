@@ -38,6 +38,19 @@ pub struct Commit {
     pub seq: u64,
 }
 
+/// What one commit does, all of it or nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Batch {
+    /// Of what is under these only what is `set` stays.
+    pub roots: Vec<String>,
+    pub set: Vec<(String, Value)>,
+    /// What is to go. A path that is not there already is.
+    pub unset: Vec<String>,
+    /// The [`Commit::seq`] of what this was decided by, if it only holds for that: any
+    /// commit since then makes this one fail, as [`RegistryError::Stale`].
+    pub since: Option<u64>,
+}
+
 /// A path-keyed registry store with a compiled schema.
 pub struct Store {
     db: Database,
@@ -169,19 +182,38 @@ impl Store {
         self.schema.validate_write(path, value)
     }
 
-    /// Set `changes` and remove everything else under `roots`, in one
-    /// transaction: nobody ever sees a kept key missing, not even after a
-    /// crash. The removed paths are returned, for the caller to signal.
-    ///
-    /// A value that cannot be read is neither removed nor replaced: a change to
-    /// one is refused, as [`RegistryError::Corrupt`], and all others with it.
+    /// Set `changes` and remove everything else under `roots`, as one [`Batch`].
     pub fn replace(
         &self,
         roots: &[String],
         changes: &[(String, Value)],
     ) -> Result<(Commit, Vec<String>), RegistryError> {
-        for root in roots {
-            validate_path(root)?;
+        self.commit(&Batch {
+            roots: roots.to_vec(),
+            set: changes.to_vec(),
+            ..Batch::default()
+        })
+    }
+
+    /// Do all of `batch` in one transaction: nobody ever sees a kept key missing, not
+    /// even after a crash. The removed paths are returned, for the caller to signal.
+    ///
+    /// A value that cannot be read is neither removed nor replaced: a change to
+    /// one is refused, as [`RegistryError::Corrupt`], and all others with it.
+    pub fn commit(&self, batch: &Batch) -> Result<(Commit, Vec<String>), RegistryError> {
+        let Batch {
+            roots,
+            set: changes,
+            unset,
+            since,
+        } = batch;
+        if let Some(since) = since
+            && self.seq()? != *since
+        {
+            return Err(RegistryError::Stale);
+        }
+        for path in roots.iter().chain(unset) {
+            validate_path(path)?;
         }
         for (path, value) in changes {
             self.check(path, value)?;
@@ -189,18 +221,20 @@ impl Store {
         }
         let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
         let mut removed = BTreeSet::new();
+        let mut leaving = unset.clone();
         for root in roots {
-            for path in self.matching(root)? {
-                if kept.contains(path.as_str()) {
-                    continue;
+            leaving.extend(self.matching(root)?);
+        }
+        for path in leaving {
+            if kept.contains(path.as_str()) {
+                continue;
+            }
+            match self.get(&path) {
+                Ok(Some(_)) => {
+                    removed.insert(path);
                 }
-                match self.get(&path) {
-                    Ok(_) => {
-                        removed.insert(path);
-                    }
-                    Err(RegistryError::Corrupt { .. }) => {}
-                    Err(err) => return Err(err),
-                }
+                Ok(None) | Err(RegistryError::Corrupt { .. }) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -227,7 +261,9 @@ impl Store {
                 )));
             }
         }
-        mark_reset(&write, roots.iter().map(String::as_str))?;
+        let is_reset = |path: &&String| removed.contains(*path) || self.schema.get(path).is_some();
+        let reset = roots.iter().chain(unset.iter().filter(is_reset));
+        mark_reset(&write, reset.map(String::as_str))?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok((Commit { seq }, removed.into_iter().collect()))
@@ -661,6 +697,41 @@ mod tests {
         assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
         assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
         store.get("/apps/x/newer").expect_err("still there");
+    }
+
+    /// Mutation check: look at `since` after writing, or not at all, or remove what is
+    /// unset although it is set too or cannot be read.
+    #[test]
+    fn a_batch_is_done_as_one_commit_on_what_it_builds_on_or_not_at_all() {
+        let (_dir, store) = store();
+        let row = |path: &str| (path.to_string(), Value::Int(1));
+        store
+            .set_many(&[row("/x/a"), row("/x/b"), row("/x/c")])
+            .unwrap();
+        store.set_raw("/x/bad", &[250, 1]).unwrap();
+        let seq = store.seq().unwrap();
+        let mut batch = Batch {
+            set: vec![row("/x/new"), row("/x/b")],
+            unset: ["/x/a", "/x/b", "/x/bad", "/x/none"]
+                .map(String::from)
+                .into(),
+            since: Some(seq - 1),
+            ..Batch::default()
+        };
+        let before = store.list("/x", true).unwrap();
+        assert_eq!(store.commit(&batch), Err(RegistryError::Stale));
+        assert_eq!(store.list("/x", true).unwrap(), before);
+        assert_eq!(store.seq().unwrap(), seq);
+
+        batch.since = Some(seq);
+        let (commit, removed) = store.commit(&batch).unwrap();
+        assert_eq!((commit.seq, removed), (seq + 1, vec!["/x/a".to_string()]));
+        let left: Vec<_> = store.list("/x", true).unwrap();
+        let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(left, ["/x/b", "/x/bad", "/x/c", "/x/new"]);
+        assert_eq!(store.commit(&batch), Err(RegistryError::Stale), "once");
+        batch.since = None;
+        store.commit(&batch).expect("whatever came before");
     }
 
     #[test]
