@@ -142,6 +142,9 @@ pub struct FocusRing {
     default: Option<Node>,
     /// The focus as it was when the current key went down, if one is down.
     key_focus: Option<Option<Node>>,
+    /// The part of the focused widget to bring into view, and how many there
+    /// were before it.
+    part: Option<(usize, Node)>,
 }
 
 impl Default for FocusRing {
@@ -153,6 +156,7 @@ impl Default for FocusRing {
             focus_visible: true,
             default: None,
             key_focus: None,
+            part: None,
         }
     }
 }
@@ -223,6 +227,19 @@ impl FocusRing {
         self.key_focus = Some(None);
         self.focus_visible = true;
         self.apply_visible();
+    }
+
+    /// Have whatever scrolls around it bring `part` into view: what the keyboard
+    /// is at in a widget that has the focus as a whole.
+    pub fn show_part(&mut self, part: &Node) {
+        let count = self.part.as_ref().map_or(0, |(count, _)| *count);
+        self.part = Some((count + 1, part.clone()));
+    }
+
+    /// What is to be in view, with a number that no part before it had.
+    #[must_use]
+    pub fn part_to_show(&self) -> Option<(usize, Node)> {
+        self.part.clone()
     }
 
     pub fn set_default(&mut self, node: Option<&Node>) {

@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container};
 use crate::view::cmd::Cmd;
-use crate::view::controller::{Controller, Event, EventCx, Phase};
+use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
 use crate::widgets::types::Decoration;
 use crate::widgets::{Universal, props_of, set_container};
@@ -278,21 +278,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
                 self.apply_states(cx.node);
             }
             Event::Key(key) if key.pressed => {
-                use xkbcommon::xkb::keysyms;
-                let sym = u32::from(key.keysym);
                 if let Some(cmd) = shortcut(key) {
                     // The compositor owns window state; the toolkit only
                     // asks. Hiding the surface here would desynchronise it.
                     cx.cmds.push(cmd);
                     cx.handled = true;
-                } else if matches!(
-                    sym,
-                    s if s == keysyms::KEY_Return
-                        || s == keysyms::KEY_KP_Enter
-                        || s == keysyms::KEY_ISO_Enter
-                ) && cx.phase == Phase::Target
-                    && let Some(default) = self.default_widget.borrow().clone()
-                {
+                }
+            }
+            Event::ActivateDefault => {
+                if let Some(default) = self.default_widget.borrow().clone() {
                     cx.cmds.push(Cmd::Focus(default));
                     cx.handled = true;
                 }

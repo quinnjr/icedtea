@@ -348,7 +348,10 @@ impl TextViewC {
                 true
             }
             _ => {
-                let Some(text) = key.utf8.as_deref().filter(|_| self.editable && !ctrl) else {
+                // As in an entry, a shortcut writes nothing.
+                let held = key.effective_mods();
+                let types = !held.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
+                let Some(text) = key.utf8.as_deref().filter(|_| self.editable && types) else {
                     return false;
                 };
                 if text.chars().all(|c| c.is_control() && c != '\n') {

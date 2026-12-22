@@ -326,34 +326,27 @@ fn the_displays_action_buttons_do_not_move_with_the_status_text() {
 /// live under this harness): the list body is retained in the settings
 /// window's own tree — `DropDownC` opens no `xdg_popup` surface — so its
 /// allocation is in the same window-local space as `root`, and the
-/// `<id>_list` id sits on the popover's `contents` node, which
-/// `PopoverC::open` floors to the height the caller asks for
-/// (`drop_down_list_height(len)`). The inner `listview` never carries that
-/// height: its `row` nodes hold no text and measure to zero, so it collapses
-/// to ~16px regardless of the model — which is exactly what the old
-/// tautological assertion (`list.h <= MAX && list.h > 0`) hid, since the id
-/// used to sit on that collapsed `listview`.
+/// `<id>_list` id sits on the popover's `contents` node, around the
+/// `scrolledwindow` that has the list and the cap.
 ///
 /// The harness head advertises a single resolution, so its one-row body is
-/// `drop_down_list_height(1)` = 34px of content (border box 36px), far below
-/// the 240px cap. Two facts prove it opened content-sized rather than flat:
-/// it is at least one row tall (not the old collapsed ~16px), and it is
-/// *strictly* below the cap (not the flat 240 the bug produced). It also fits
-/// inside the window.
+/// about 50px: a row of text with 8px of padding, and 8px of margin around
+/// the list, far below the 240px cap. Two facts prove it opened content-sized
+/// rather than flat: it is at least one row tall (not the old collapsed
+/// ~16px), and it is *strictly* below the cap (not the flat 240 the bug
+/// produced). It also fits inside the window.
 ///
 /// The transform list is deliberately not asserted here: its eight variants
 /// clamp to exactly `DROP_DOWN_MAX_PX`, indistinguishable from the flat-240
 /// bug and, anchored low on the page, genuinely taller than the window — the
 /// short resolution list is the one that can tell content-sizing from the cap.
 ///
-/// Mutation check: restore the literal `240` in
-/// `ui/src/widgets/drop_down.rs`'s `popover.open` call; the `contents` floor
-/// becomes 240 (border box 242), the strict-below-cap assertion fails, and so
-/// does the `<=` cap assertion (the 2px chrome pushes it past 240). Restore
-/// the fix.
+/// Mutation check: have `DropDownC::build` set a `MinContentHeight` of the cap
+/// as well; the strict-below-cap assertion fails. That a long list is no higher
+/// than the cap is in `ui/tests/keyboard.rs`.
 #[test]
 fn a_drop_down_list_fits_inside_the_settings_window() {
-    use icedtea_ui::widgets::drop_down::{DROP_DOWN_MAX_PX, drop_down_list_height};
+    use icedtea_ui::widgets::drop_down::DROP_DOWN_MAX_PX;
 
     let mut driver = SettingsDriver::open(TEST_THEME, "displays");
     assert!(driver.wait_state("displays.dirty", "false", REACT));
@@ -369,7 +362,8 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
     // The retained list body reports its own allocation once it is revealed.
     // Poll past the collapsed intrinsic height: an unsized body reports ~16px,
     // so wait until it has actually been floored to at least one row.
-    let one_row = i32::try_from(drop_down_list_height(1)).unwrap();
+    // A line of text, and the 8px of padding above and below it.
+    let one_row = 30;
     let cap = i32::try_from(DROP_DOWN_MAX_PX).unwrap();
     let list = {
         let mut found = None;

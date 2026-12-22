@@ -80,6 +80,8 @@ pub struct ExpanderC {
     pub content: Node,
     /// When the running animation started; `None` when at rest.
     started: Option<Duration>,
+    /// Whether the primary button went down on the title.
+    pressed: bool,
     universal: Universal,
 }
 
@@ -212,6 +214,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
             label,
             content,
             started: None,
+            pressed: false,
             universal: Universal::new(node, Kind::Expander),
         };
         this.sync_disclosure();
@@ -240,8 +243,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
         }
         let toggle = match ev {
             Event::Activate => true,
+            Event::PointerDown { button, local, .. }
+                if *button == crate::window::layer::BTN_LEFT =>
+            {
+                self.pressed = self.hit_title(cx, *local);
+                false
+            }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
-                self.hit_title(cx, *local)
+                std::mem::take(&mut self.pressed) && self.hit_title(cx, *local)
+            }
+            Event::PointerCancel => {
+                self.pressed = false;
+                false
             }
             _ => false,
         };

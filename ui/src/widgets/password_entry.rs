@@ -323,8 +323,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             .draw(canvas, (content.x, content.y), style.color());
         // Masked like the buffer itself (`preedit_display` bullets the raw
         // composing text while `visibility` is off).
+        let mut free = content;
+        if self.peek_node.is_some() {
+            free.width = (free.width - PEEK_WIDTH_PX).max(0.0);
+        }
         self.edit
-            .paint_placeholder(canvas, &content, style.color(), cx);
+            .paint_placeholder(canvas, &free, style.color(), cx);
         self.edit.paint_preedit(canvas, &content, style.color(), cx);
         if self.peek_node.is_some() {
             let size = 16.0_f32.min(whole.height).min(PEEK_WIDTH_PX);

@@ -92,7 +92,8 @@ pub struct AlertDialogC {
     pub window: WindowC,
     /// One `button` node per entry of `PropName::Buttons`, in order.
     pub buttons: Vec<Node>,
-    /// Which of `buttons` Enter activates.
+    /// Which of `buttons` Enter activates, until an arrow key goes to another.
+    /// Without one it is the first.
     pub default_button: Option<usize>,
     /// Which of `buttons` Escape activates.
     pub cancel_button: Option<usize>,
@@ -299,7 +300,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
                         || s == keysyms::KEY_ISO_Enter
                 )
             {
-                Some(self.cursor.or(self.default_button))
+                Some(self.current())
             } else {
                 None
             };

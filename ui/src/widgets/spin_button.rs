@@ -170,6 +170,16 @@ impl SpinButtonC {
         self.adj.value
     }
 
+    /// Say what the value is now, unless it is what it was.
+    fn tell<Msg: Clone + 'static>(&self, before: f64, cx: &EventCx<'_, Msg>) -> Vec<Msg> {
+        if self.adj.value == before {
+            return Vec::new();
+        }
+        let value = self.adj.value;
+        let said = cx.handlers.fire_float(EventKind::ValueChanged, value);
+        said.into_iter().collect()
+    }
+
     /// Put the parts in the order the orientation has them.
     fn arrange(&self, node: &Node) {
         for other in Orientation::all() {
@@ -341,12 +351,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                         REPEAT_INTERVAL,
                         self.climb,
                     ));
-                    let value = self.step_by(direction, false);
+                    let before = self.adj.value;
+                    self.step_by(direction, false);
                     cx.handled = true;
-                    return cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, value)
-                        .map_or_else(Vec::new, |m| vec![m]);
+                    return self.tell(before, cx);
                 }
                 self.pointer.observe(&node, &shifted, Some(bounds));
             }
@@ -368,12 +376,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 return Vec::new();
             }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
-            let value = self.step_by(steps, false);
+            let before = self.adj.value;
+            self.step_by(steps, false);
             cx.handled = true;
-            return cx
-                .handlers
-                .fire_float(EventKind::ValueChanged, value)
-                .map_or_else(Vec::new, |m| vec![m]);
+            return self.tell(before, cx);
         }
         let Event::Key(key) = ev else {
             return Vec::new();
@@ -387,12 +393,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             _ => None,
         };
         if let Some((steps, page)) = steps {
-            let value = self.step_by(steps, page);
+            let before = self.adj.value;
+            self.step_by(steps, page);
             cx.handled = true;
-            return cx
-                .handlers
-                .fire_float(EventKind::ValueChanged, value)
-                .map_or_else(Vec::new, |m| vec![m]);
+            return self.tell(before, cx);
         }
         // Typing edits the text; the model re-parses it on `Change`.
         match self.edit.key(key, cx) {
@@ -400,11 +404,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 cx.handled = true;
                 let parsed = self.edit.buffer.trim().parse::<f64>().ok();
                 if let Some(value) = parsed.filter(|v| v.is_finite()) {
+                    let before = self.adj.value;
                     self.adj.set_value(value);
-                    return cx
-                        .handlers
-                        .fire_float(EventKind::ValueChanged, self.adj.value)
-                        .map_or_else(Vec::new, |m| vec![m]);
+                    return self.tell(before, cx);
                 }
                 Vec::new()
             }
@@ -426,10 +428,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // Exactly one increment per repeat, however late this tick is: see
         // [`RepeatTimer::fire`] for why the missed intervals are dropped
         // rather than settled in one jump to the adjustment's bound.
-        let value = self.step_by(self.direction, false);
-        cx.handlers
-            .fire_float(EventKind::ValueChanged, value)
-            .map_or_else(Vec::new, |m| vec![m])
+        let before = self.adj.value;
+        self.step_by(self.direction, false);
+        self.tell(before, cx)
     }
 
     fn next_deadline(&self, _now: Duration) -> Option<Duration> {

@@ -494,7 +494,18 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     _ => Rc::from(&[][..]),
                 };
                 self.remeasure = true;
-                self.selection.retain_below(self.model.len());
+                let count = self.model.len();
+                self.selection.retain_below(count);
+                crate::widgets::list_view::within_model(
+                    count,
+                    (
+                        count.div_ceil(self.columns.max(1)),
+                        self.cell.1,
+                        self.viewport.1,
+                    ),
+                    &mut self.offset,
+                    &mut self.cursor,
+                );
                 self.rebind(self.viewport);
             }
             PropName::ItemFactory => {
@@ -616,7 +627,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 }
                 cx.handled = true;
             }
-            Event::Key(key) if key.pressed => {
+            Event::Key(key) if key.pressed && !self.model.is_empty() => {
                 let before = self.cursor;
                 let count = self.model.len();
                 let sym = u32::from(key.keysym);

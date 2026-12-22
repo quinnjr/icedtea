@@ -503,6 +503,82 @@ fn a_window_takes_its_shortcuts_and_leaves_the_rest() {
     assert_eq!(said, ["other"]);
 }
 
+/// Mutation check: do not deliver `ActivateDefault`, or whatever `Activate` did.
+#[test]
+fn return_goes_to_a_windows_default_button_when_nothing_else_uses_it() {
+    let with = |first: fn() -> View<&'static str>| {
+        let view = move || {
+            let default = w::button("").on_click("default").default_widget();
+            window(w::box_(Orientation::Vertical, [first(), default]))
+        };
+        // It has the focus from the first one, and is pressed by the second.
+        told(view, &[TAB, RETURN, RETURN])
+    };
+    let scale = || w::scale(0.0, 100.0).width_request(100);
+    assert_eq!(with(scale), ["default"]);
+    let read_only = || w::TextViewExt::editable(w::text_view("abc"), false);
+    assert_eq!(with(read_only), ["default"]);
+    let switch = || {
+        let switch = w::switch(false).on_toggle(|_| "switched");
+        switch.width_request(40).height_request(20)
+    };
+    assert_eq!(with(switch), ["switched"; 2]);
+    let one_of = || {
+        let on = w::toggle_button("a").active(true).group("g");
+        on.on_toggle(|_| "toggled")
+    };
+    assert!(with(one_of).is_empty(), "it is on, and stays");
+}
+
+/// Mutation check: have an entry or a text view write whatever a key says.
+#[test]
+fn a_shortcut_of_a_notebook_is_not_written_in_it() {
+    let texts: [fn() -> View<String>; 2] = [
+        || w::entry("abc").on_change(str::to_owned),
+        || w::TextViewExt::editable(w::text_view("abc"), true).on_change(str::to_owned),
+    ];
+    for text in texts {
+        let view = move || {
+            let pages = [
+                w::notebook_tab("a", text().class("it")),
+                w::notebook_tab("b", w::label("b")),
+            ];
+            w::notebook(pages).on_page_changed(|page| page.to_string())
+        };
+        let sheet = "tab { min-height: 20px; min-width: 20px; }
+            .it { background-color: rgb(0, 0, 255); color: transparent; min-width: 40px;
+                min-height: 24px; }";
+        let (x, y) = blue(&play(sheet, view, &[]).1).expect("the text");
+        let second = Do::With(Mods::ALT, keysyms::KEY_2);
+        assert_eq!(play(sheet, view, &[Do::Click(x, y), second]).0, ["1"]);
+    }
+}
+
+/// Mutation check: give the placeholder the room of the icon.
+#[test]
+fn a_long_placeholder_ends_before_the_icon_that_shows_a_password() {
+    use icedtea_ui::widgets::password_entry::PasswordEntryExt;
+    let sheet = "entry { background-color: rgb(0, 0, 255); }";
+    let with = |placeholder: String| {
+        let view = move || {
+            let entry = w::password_entry("").on_change(|_| ());
+            let entry = PasswordEntryExt::placeholder(entry, &placeholder);
+            PasswordEntryExt::show_peek_icon(entry, true).width_request(120)
+        };
+        play(sheet, view, &[]).1
+    };
+    let (none, long) = (with(String::new()), with("long ".repeat(20)));
+    let column = |frames: &Frames, x: u32| -> Vec<_> {
+        (0..SIZE.1).map(|y| frames.pixel(0, x, y)).collect()
+    };
+    let end = (0..SIZE.0)
+        .rfind(|&x| column(&none, x).contains(&Some((0, 0, 255, 255))))
+        .expect("the entry");
+    let last = (0..SIZE.0).rfind(|&x| column(&none, x) != column(&long, x));
+    let last = last.expect("the placeholder");
+    assert!((end - 60..end - 22).contains(&last), "{last} of {end}");
+}
+
 /// What an about dialog says stays, and of its children one is shown, below it.
 ///
 /// Mutation check: have the dialog's stack take its `box` for a page.
@@ -742,6 +818,7 @@ fn the_keys_of_each_widget_work() {
     let ask =
         || w::AlertDialogExt::buttons(w::alert_dialog("Sure?"), ["No", "Yes"]).on_response(|i| i);
     assert_eq!(told(ask, &[TAB, RIGHT, SPACE, LEFT, RETURN]), ["1", "0"]);
+    assert_eq!(told(ask, &[TAB, RETURN, SPACE]), ["0", "0"], "no default");
     assert_eq!(
         gallery(Kind::PopoverMenu, &[TAB, DOWN, RETURN]),
         ["Selected(PopoverMenu, 1)"]
@@ -1464,4 +1541,81 @@ fn a_menu_bar_opens_its_menus() {
         "{hits:?}"
     );
     assert!(hits.is_sorted());
+}
+
+/// A list of more items than fit is no higher than the limit, and the row the
+/// keyboard is at is in view, whatever the drop-down is in.
+///
+/// Mutation check: have `DropDownC` leave out the limit, the scrolling of its
+/// list or `show_part`, or `ScrolledWindowC` the part to show.
+#[test]
+fn a_long_drop_down_scrolls_to_where_the_keyboard_is() {
+    let sheet = "dropdown button { min-height: 20px; min-width: 60px; }
+        dropdown popover { background-color: rgb(0, 0, 255); }
+        dropdown popover row { min-height: 26px; margin: 0 8px; }
+        dropdown popover row:selected { background-color: rgb(255, 0, 0); }";
+    let names: Vec<String> = (0..40).map(|i| format!("Mode {i}")).collect();
+    let list = move || {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        w::drop_down(&names).on_selected(|i| i).valign(Align::Start)
+    };
+    let steps = [TAB, SPACE, END, UP, UP, HOME, DOWN, END, RETURN];
+    // By itself, and at the bottom of a page.
+    let alone = {
+        let list = list.clone();
+        move || w::box_(Orientation::Vertical, [list()]).height_request(260)
+    };
+    let below = move || {
+        let room = w::label("").height_request(180);
+        let more = w::label("").height_request(900);
+        let page = w::box_(Orientation::Vertical, [room, list(), more]);
+        w::scrolled_window(page)
+            .width_request(300)
+            .height_request(260)
+    };
+    let boxed = |frames: &Frames, at: usize, color| {
+        let rows = (0..SIZE.1).filter(|&y| {
+            let row = (0..SIZE.0).filter(|&x| frames.pixel(at, x, y) == Some(color));
+            row.count() > 10
+        });
+        rows.count() as u32
+    };
+    let check = |(told, frames): (Vec<String>, Frames), whole: bool| {
+        assert_eq!(told, ["39"]);
+        for at in 2..=8 {
+            let selected = boxed(&frames, at, (255, 0, 0, 255));
+            assert!(selected > 24, "{selected} of the row after step {at}");
+            let list = boxed(&frames, at, (0, 0, 255, 255));
+            assert!(list <= 240, "{list} high after step {at}");
+            assert!(!whole || list > 180, "{list} high after step {at}");
+        }
+    };
+    check(play(sheet, alone, &steps), true);
+    check(play(sheet, below, &steps), false);
+}
+
+/// Mutation check: have `DropDownC` give its rows what is outside the list.
+#[test]
+fn a_row_scrolled_away_is_not_under_the_search_field() {
+    let sheet = "dropdown button { min-height: 20px; min-width: 60px; }
+        dropdown popover entry { min-height: 40px; min-width: 60px;
+            background-color: rgb(0, 0, 255); }
+        dropdown popover row { min-height: 26px; }";
+    let view = || {
+        let names: Vec<String> = (0..40).map(|i| format!("Mode {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let list = w::drop_down(&names).on_selected(|i| i);
+        let list = w::DropDownExt::enable_search(list, true).valign(Align::Start);
+        w::box_(Orientation::Vertical, [list])
+    };
+    let steps = [TAB, SPACE, END];
+    let field = |frames: &Frames, at: usize| {
+        let mut all = (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+        all.find(|&(x, y)| frames.pixel(at, x, y) == Some((0, 0, 255, 255)))
+    };
+    let (x, y) = field(&play(sheet, view, &steps).1, 3).expect("the field");
+    let click = Do::Click(f64::from(x) + 10.0, f64::from(y) + 15.0);
+    let (told, frames) = play(sheet, view, &[&steps[..], &[click]].concat());
+    assert!(told.is_empty(), "{told:?}");
+    assert!(field(&frames, 4).is_some(), "it is open still");
 }

@@ -791,6 +791,13 @@ mod tests {
                 assert_eq!(drop_down.filtered.len(), found, "{mode:?}");
                 assert_eq!(drop_down.rows.len(), found, "{mode:?}");
             }
+            // With the field goes what was typed in it.
+            drop_down.change(PropName::EnableSearch, Some(&Prop::Bool(true)), cx);
+            drop_down.change(PropName::SelectionMode, Some(&exact), cx);
+            assert_eq!(drop_down.as_a::<DropDownC>().rows.len(), 0);
+            drop_down.change(PropName::EnableSearch, None, cx);
+            let drop_down = drop_down.as_a::<DropDownC>();
+            assert_eq!((&*drop_down.search, drop_down.rows.len()), ("", 1));
         });
     }
 

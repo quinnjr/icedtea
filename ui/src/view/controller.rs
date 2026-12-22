@@ -125,6 +125,9 @@ pub enum Event {
     /// Space/Enter, or a click that completed inside — the "activate" GTK
     /// means.
     Activate,
+    /// Return, which nothing from the focused widget up had a use for: a
+    /// window's default widget is next.
+    ActivateDefault,
     /// A press-move past the drag threshold began a drag on this node.
     /// The controller must disarm its click latch: the completing release
     /// is a drop/cancel, never a click.

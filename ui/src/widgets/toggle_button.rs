@@ -159,13 +159,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ToggleButtonC {
         } else {
             !self.active
         };
+        cx.handled = true;
         if next == self.active {
             return Vec::new();
         }
         self.active = next;
         self.clear_group(cx.node);
         self.apply(cx.node);
-        cx.handled = true;
         cx.handlers
             .fire_bool(EventKind::Toggle, next)
             .map_or_else(Vec::new, |m| vec![m])

@@ -662,6 +662,8 @@ impl TextEditState {
         let mods = key.effective_mods();
         let ctrl = mods.contains(Mods::CTRL);
         let shift = mods.contains(Mods::SHIFT);
+        // Then it is a shortcut: a notebook's, a menu's or the desktop's.
+        let shortcut = mods.intersects(Mods::CTRL | Mods::ALT | Mods::LOGO);
         let sym = u32::from(key.keysym);
 
         let move_to = |this: &mut Self, to: usize| {
@@ -801,7 +803,7 @@ impl TextEditState {
                 EditOutcome::Moved
             }
             _ => {
-                let Some(text) = key.utf8.as_deref().filter(|_| !ctrl) else {
+                let Some(text) = key.utf8.as_deref().filter(|_| !shortcut) else {
                     return EditOutcome::Ignored;
                 };
                 if text.chars().all(char::is_control) {

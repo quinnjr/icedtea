@@ -79,6 +79,8 @@ pub struct StackSwitcherC {
     pub buttons: Vec<Node>,
     titles: Vec<Rc<str>>,
     needs_attention: i64,
+    /// The button a left press is on, until its release.
+    pressed: Option<usize>,
     universal: Universal,
 }
 
@@ -162,6 +164,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
             buttons: Vec::new(),
             titles,
             needs_attention: props.int(PropName::NeedsAttention, 0),
+            pressed: None,
             universal: Universal::new(node, Kind::StackSwitcher),
         };
         me.rebuild();
@@ -218,18 +221,27 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
         if let Some(button) = self.buttons.get(self.selected) {
             mirror_focus(ev, cx, button);
         }
+        let under = |(x, y): (f32, f32)| {
+            self.buttons.iter().position(|b| {
+                local_rect(cx.tree, &self.node, b)
+                    .is_some_and(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+            })
+        };
         let index = match ev {
             Event::PointerDown { button, local, .. }
                 if *button == crate::window::layer::BTN_LEFT =>
             {
-                self.buttons.iter().position(|b| {
-                    local_rect(cx.tree, &self.node, b).is_some_and(|r| {
-                        local.0 >= r.x
-                            && local.0 < r.right()
-                            && local.1 >= r.y
-                            && local.1 < r.bottom()
-                    })
-                })
+                self.pressed = under(*local);
+                cx.handled = self.pressed.is_some();
+                None
+            }
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
+                let pressed = self.pressed.take();
+                pressed.filter(|_| under(*local) == pressed)
+            }
+            Event::PointerCancel => {
+                self.pressed = None;
+                None
             }
             // The page itself is switched, not only the focus moved: there is
             // no other way to see what a button of it leads to.
@@ -308,17 +320,19 @@ mod tests {
         let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
             h.set(EventKind::Selected, Handler::Index(std::rc::Rc::new(|i| i)));
         });
-        assert_eq!(
-            c.on_event(
-                &Event::PointerDown {
-                    button: 0x110,
-                    local: (5.0, 100.0),
-                    serial: 1,
-                },
-                &mut cx,
-            ),
-            vec![2]
-        );
+        let (button, local, serial) = (0x110, (5.0, 100.0), 1);
+        let down = Event::PointerDown {
+            button,
+            local,
+            serial,
+        };
+        assert!(c.on_event(&down, &mut cx).is_empty(), "not a click yet");
+        let up = Event::PointerUp {
+            button,
+            local,
+            serial,
+        };
+        assert_eq!(c.on_event(&up, &mut cx), vec![2]);
         assert!(
             built
                 .node

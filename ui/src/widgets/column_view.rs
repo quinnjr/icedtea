@@ -60,11 +60,13 @@ use std::time::Duration;
 
 use crate::css::node::Node;
 use crate::layout::LayoutTree;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::list_view::ListViewC;
 use crate::widgets::types::{ItemFactory, SortOrder, Sorter};
-use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, props_of};
+use crate::widgets::{
+    Universal, focus_on_press, is_for_child, local_rect, pressed_inside, props_of, shift_event,
+};
 
 /// One column's identity, geometry and behaviour.
 pub struct ColumnState {
@@ -184,14 +186,6 @@ impl ColumnViewC {
     /// back to [`Sorter::by_label`] when the column has none of its own --
     /// GTK still lets a click sort an otherwise-plain column by its cell
     /// text), reversing it for [`SortOrder::Descending`].
-    ///
-    /// Only reassigns `self.list.model`: `ListViewC` keeps its last-known
-    /// viewport private (no accessor this controller can re-derive a
-    /// `rebind` call from), so the pooled rows already on screen pick up the
-    /// new order on the embedded list's own next scroll/`set_metrics` call
-    /// rather than this one repainting them immediately -- the same
-    /// "metrics not known yet" gap `ListViewC::build`'s own module doc
-    /// describes for a widget's very first frame.
     fn apply_sort(&mut self, column: usize, order: SortOrder) {
         let sorter = self
             .columns
@@ -204,7 +198,7 @@ impl ColumnViewC {
         if order == SortOrder::Descending {
             items.reverse();
         }
-        self.list.model = items.into();
+        self.list.set_model(items.into());
     }
 
     // -- Test/headless hooks. --
@@ -324,7 +318,24 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
         self.drag.is_some() || <ListViewC as Controller<Msg>>::is_dragging(&self.list)
     }
 
+    /// A column has its own node and controller, which would take the press.
+    /// What is not on the header, or on a button in it, `on_event` leaves alone.
+    fn captures(&self, ev: &Event) -> bool {
+        match ev {
+            Event::PointerDown { .. } => true,
+            Event::PointerMotion { .. } | Event::PointerUp { .. } => self.drag.is_some(),
+            _ => false,
+        }
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if cx.phase == Phase::Capture
+            && let Event::PointerDown { local, .. } = ev
+            && (self.column_at(cx.tree, *local).is_none()
+                || pressed_inside(cx.tree, cx.node, &self.header, *local))
+        {
+            return Vec::new();
+        }
         if is_for_child(ev, cx) {
             return Vec::new();
         }
@@ -380,7 +391,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
             }
             _ => {}
         }
-        <ListViewC as Controller<Msg>>::on_event(&mut self.list, ev, cx)
+        if cx.phase == Phase::Capture {
+            return out;
+        }
+        // The rows are below the header.
+        let below = local_rect(cx.tree, &self.node, &self.list_node);
+        let ev = below.map_or_else(|| ev.clone(), |rect| shift_event(ev, rect));
+        <ListViewC as Controller<Msg>>::on_event(&mut self.list, &ev, cx)
     }
 
     fn tick(&mut self, now: Duration, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

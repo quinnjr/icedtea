@@ -193,7 +193,7 @@ fn fire_focus_handlers<Msg: Clone + 'static>(
 
 /// The point `event` carries, in the node's own border-box space, if it
 /// carries one at all.
-fn event_local(event: &Event) -> Option<(f32, f32)> {
+pub(crate) fn event_local(event: &Event) -> Option<(f32, f32)> {
     match event {
         Event::PointerEnter { local } | Event::PointerMotion { local } => Some(*local),
         Event::PointerDown { local, .. } | Event::PointerUp { local, .. } => Some(*local),
@@ -2267,9 +2267,56 @@ fn aim<Msg: Clone + 'static>(rt: &Runtime<Msg>, x: f32, y: f32) -> Option<(Node,
         .map(|hit| (hit.node.clone(), hit.local))
 }
 
+/// End the press on a widget that was disabled under it: the release is no
+/// click, and nothing it was dragging or repeating goes on. Returns whether
+/// there was one, which no longer looks pressed.
+fn cancel_disabled_press<Msg: Clone + 'static>(
+    rt: &mut Runtime<Msg>,
+    fonts: &mut FontDatabase,
+    icons: &mut IconTheme,
+    clipboard: &mut Clipboard,
+    clock: &Rc<dyn Clock>,
+) -> bool {
+    let Some(node) = rt.grab.target().filter(is_insensitive) else {
+        return false;
+    };
+    rt.grab = ImplicitGrab::default();
+    // One that has begun is over with the release, which it still gets.
+    if rt
+        .dnd
+        .as_ref()
+        .is_some_and(|drag| !drag.session.is_dragging())
+    {
+        rt.dnd = None;
+    }
+    let popup = rt.popups.iter().position(|p| p.root.is_ancestor_of(&node));
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    let path = path_to(&rt.instances, &node);
+    let mut cx = Dispatch {
+        styles: &rt.styles,
+        tree: &rt.layout,
+        focus: &mut rt.focus,
+        clipboard,
+        icons,
+        fonts,
+        clock,
+        env: &rt.env,
+        cmds: &mut rt.cmds,
+    };
+    let produced = deliver(&mut rt.instances, &path, &Event::PointerCancel, &mut cx);
+    rt.queue.extend(produced);
+    if let Some(index) = popup {
+        swap_popup_tree(rt, index);
+    }
+    true
+}
+
 /// Bring the hover up to date with a new layout under a pointer that did not
-/// move: content scrolled, or a row was added or removed. Returns whether the
-/// hovered node changed, in which case the styles need another pass.
+/// move: content scrolled, or a row was added, removed or disabled. Returns
+/// whether what is hovered or pressed changed, in which case the styles need
+/// another pass.
 fn rehover<Msg: Clone + 'static>(
     rt: &mut Runtime<Msg>,
     fonts: &mut FontDatabase,
@@ -2277,17 +2324,18 @@ fn rehover<Msg: Clone + 'static>(
     clipboard: &mut Clipboard,
     clock: &Rc<dyn Clock>,
 ) -> bool {
+    let cancelled = cancel_disabled_press(rt, fonts, icons, clipboard, clock);
     let Some(old) = rt.hovered.clone() else {
-        return false;
+        return cancelled;
     };
     // A popup's nodes live in its own tree, and a press keeps its target.
     if rt.pointer_target != SurfaceTarget::Window || rt.grab.target().is_some() {
-        return false;
+        return cancelled;
     }
     let (x, y) = rt.last_pointer;
     let target = aim(rt, x, y);
     let Some((new, local)) = target.filter(|(new, _)| !new.ptr_eq(&old)) else {
-        return false;
+        return cancelled;
     };
     rt.hovered = Some(new.clone());
     for (node, ev) in [
@@ -2601,7 +2649,12 @@ fn route_surface<Msg: Clone + 'static>(
                     rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
                 }
             } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
-                pending.push((node, Event::Key(key.clone())));
+                // One that was disabled while it had the focus is not to act on
+                // a key. What it is in may: a window's shortcuts still work.
+                let on = std::iter::once(node.clone())
+                    .chain(node.ancestors())
+                    .find(|node| !is_insensitive(node));
+                pending.extend(on.map(|node| (node, Event::Key(key.clone()))));
             } else if unfocused_popup && let Some(root) = rt.instances.first() {
                 pending.push((root.node.clone(), Event::Key(key.clone())));
             }
@@ -2651,12 +2704,12 @@ fn route_surface<Msg: Clone + 'static>(
             }
         }
         InputEvent::ImeCommit(text) => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((node, Event::ImeCommit(text.clone())));
             }
         }
         InputEvent::ImeDelete { before, after } => {
-            if let Some(node) = rt.focus.focus() {
+            if let Some(node) = rt.focus.focus().filter(|node| !is_insensitive(node)) {
                 pending.push((
                     node,
                     Event::ImeDelete {
@@ -2694,18 +2747,24 @@ fn route_surface<Msg: Clone + 'static>(
             && !unfocused_popup
             && !key.repeat
             // A button that its own action greyed out still has the focus.
-            && !is_insensitive(&node)
+            && !cx.focus.focus().is_some_and(|node| is_insensitive(&node))
             && matches!(
                 window_binding(key),
                 Some(Binding::Activate | Binding::ActivateDefault)
             )
         {
-            out.extend(deliver(
+            let (msgs, used) = deliver_reporting(
                 &mut rt.instances,
                 std::slice::from_ref(&node),
                 &Event::Activate,
                 &mut cx,
-            ));
+            );
+            let idle = !used && msgs.is_empty();
+            out.extend(msgs);
+            if idle && window_binding(key) == Some(Binding::ActivateDefault) {
+                let event = Event::ActivateDefault;
+                out.extend(deliver(&mut rt.instances, &path, &event, &mut cx));
+            }
         }
         // Up and Down go through a popup's rows the same way, as in a menu.
         if let Event::Key(key) = &ev

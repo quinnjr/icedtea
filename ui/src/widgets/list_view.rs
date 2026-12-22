@@ -125,6 +125,21 @@ pub struct ListViewC {
 }
 
 impl ListViewC {
+    /// Show `model`, from where the old one was scrolled to if it goes on that
+    /// far.
+    pub(crate) fn set_model(&mut self, model: Rc<[ListItem]>) {
+        self.model = model;
+        let count = self.model.len();
+        self.selection.retain_below(count);
+        within_model(
+            count,
+            (count, self.row_height, self.viewport),
+            &mut self.offset,
+            &mut self.cursor,
+        );
+        self.rebind(self.viewport);
+    }
+
     /// Which model indices the viewport covers, given the current offset.
     #[must_use]
     pub fn visible_range(&self, viewport: f32) -> std::ops::Range<usize> {
@@ -467,6 +482,27 @@ impl ListViewC {
     }
 }
 
+/// Bring the scroll offset and the keyboard's place in a list back into a model
+/// of `count` items, which are `(lines, height of one, height to show them in)`.
+///
+/// The end is where `reveal` scrolls to: the last line is whole there.
+pub(crate) fn within_model(
+    count: usize,
+    (lines, height, viewport): (usize, f32, f32),
+    offset: &mut f32,
+    cursor: &mut Option<usize>,
+) {
+    let measured = height.is_finite() && height > 0.0 && viewport.is_finite();
+    let end = if measured {
+        let whole = (viewport / height).floor().max(1.0);
+        (lines as f32 - whole).max(0.0) * height
+    } else {
+        0.0
+    };
+    *offset = offset.clamp(0.0, end);
+    *cursor = cursor.and_then(|at| Some(at.min(count.checked_sub(1)?)));
+}
+
 /// The rect spanning two points, normalised so width/height are never
 /// negative -- `FlowBoxC`'s own `band_of`.
 fn band_of(a: (f32, f32), b: (f32, f32)) -> Rect {
@@ -530,12 +566,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, _cx: &mut BuildCx<'_>) {
         match name {
             PropName::Model => {
-                self.model = match value {
+                self.set_model(match value {
                     Prop::Items(items) => Rc::clone(items),
                     _ => Rc::from(&[][..]),
-                };
-                self.selection.retain_below(self.model.len());
-                self.rebind(self.viewport);
+                });
             }
             PropName::ItemFactory => {
                 self.factory = match value {
@@ -644,11 +678,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
                 } else if let Some(slot) = self.press_hit
+                    && self.slot_at(cx.tree, *local) == Some(slot)
                     && let Some(row) = self.pool.get(slot)
                     && let Some(index) = crate::widgets::row_index_of(row)
                 {
@@ -674,7 +709,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
                 }
                 cx.handled = true;
             }
-            Event::Key(key) if key.pressed => {
+            Event::Key(key) if key.pressed && !self.model.is_empty() => {
                 let before = self.cursor;
                 let count = self.model.len();
                 let sym = u32::from(key.keysym);
