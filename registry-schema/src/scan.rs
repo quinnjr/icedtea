@@ -74,10 +74,8 @@ pub struct ScanSummary {
 /// The XDG autostart directories, highest priority first.
 pub fn default_autostart_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        dirs.push(PathBuf::from(config_home).join("autostart"));
-    } else if let Some(home) = std::env::home_dir() {
-        dirs.push(home.join(".config/autostart"));
+    if let Some(config_home) = icedtea_registry::config_home() {
+        dirs.push(config_home.join("autostart"));
     }
     dirs.push(PathBuf::from("/etc/xdg/autostart"));
     dirs
@@ -329,8 +327,19 @@ fn handler_record(id: &str, source: &str) -> Value {
     ])
 }
 
+/// The value at `path`, if there is one. One that cannot be read is an error, and
+/// not none: what is then written would replace it.
+fn stored(reg: &Registry, path: &str) -> Result<Option<Value>, RegistryError> {
+    match reg.get(path) {
+        Ok((value, _)) => Ok(Some(value)),
+        Err(RegistryError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Ingest `.desktop`, autostart, and `globs2` inputs into `reg`. Idempotent: a
-/// second run over unchanged inputs writes nothing.
+/// second run over unchanged inputs writes nothing. It ends at the first thing it
+/// cannot read, which stays as it is.
 pub fn ingest(
     reg: &Registry,
     app_dirs: &[PathBuf],
@@ -343,7 +352,7 @@ pub fn ingest(
     let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Also the lists there are that no app claims a place in any more.
     for root in ["/desktop/mime", "/desktop/scheme"] {
-        for (path, _) in reg.list(root, true).unwrap_or_default() {
+        for (path, _) in reg.list(root, true)? {
             if let Some(target) = path.strip_suffix("/handlers") {
                 claims.insert(target.to_string(), Vec::new());
             }
@@ -353,7 +362,7 @@ pub fn ingest(
     for app in &apps {
         let path = icedtea_registry::app_path(&app.id);
         let desired = app_record(app);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
+        if stored(reg, &path)?.as_ref() != Some(&desired) {
             writes.push((path, desired));
         }
         for claim in &app.mime_types {
@@ -367,14 +376,14 @@ pub fn ingest(
     }
     // Remove vendor app records whose `.desktop` is gone.
     let present: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/apps", false).unwrap_or_default() {
+    for (path, _) in reg.list("/apps", false)? {
         let Some(id) = path.strip_prefix("/apps/") else {
             continue;
         };
         if present.contains(id) {
             continue;
         }
-        if let Ok(Some(Value::Record(row))) = reg.get_stored(&path)
+        if let Some(Value::Record(row)) = reg.get_stored(&path)?
             && row_str(&row, "source").as_deref() == Some("vendor")
         {
             writes.push((path, Value::Null));
@@ -386,7 +395,7 @@ pub fn ingest(
     for (mime, globs) in scan_globs() {
         let path = format!("{}/globs", mime_path(&mime));
         let desired = str_list(&globs);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
+        if stored(reg, &path)?.as_ref() != Some(&desired) {
             glob_writes.push((path, desired));
         }
     }
@@ -405,19 +414,19 @@ pub fn ingest(
     for entry in &autostart {
         let path = format!("/desktop/autostart/{}", entry.id);
         let desired = autostart_record(entry);
-        if reg.get(&path).ok().map(|(v, _)| v) != Some(desired.clone()) {
+        if stored(reg, &path)?.as_ref() != Some(&desired) {
             writes.push((path, desired));
         }
     }
     let present: HashSet<&str> = autostart.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/desktop/autostart", false).unwrap_or_default() {
+    for (path, _) in reg.list("/desktop/autostart", false)? {
         let Some(id) = path.strip_prefix("/desktop/autostart/") else {
             continue;
         };
         if present.contains(id) {
             continue;
         }
-        if let Ok(Some(Value::Record(row))) = reg.get_stored(&path)
+        if let Some(Value::Record(row)) = reg.get_stored(&path)?
             && row_str(&row, "source").as_deref() == Some("vendor")
         {
             writes.push((path, Value::Null));
@@ -465,23 +474,14 @@ fn merge_handler_list(
     claimed: &[String],
 ) -> Result<bool, RegistryError> {
     let path = format!("{target}/handlers");
-    let removed: Vec<String> = reg
-        .get(&format!("{target}/removed"))
-        .ok()
-        .and_then(|(v, _)| match v {
-            Value::StrList(list) => Some(list),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let existing: Vec<BTreeMap<String, Value>> = reg
-        .get(&path)
-        .ok()
-        .and_then(|(v, _)| match v {
-            Value::RecordList(rows) => Some(rows),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let removed = match stored(reg, &format!("{target}/removed"))? {
+        Some(Value::StrList(list)) => list,
+        _ => Vec::new(),
+    };
+    let existing = match stored(reg, &path)? {
+        Some(Value::RecordList(rows)) => rows,
+        _ => Vec::new(),
+    };
 
     let mut result: Vec<(String, String)> = existing
         .iter()
@@ -535,7 +535,7 @@ fn seed_daemons(reg: &Registry) -> Result<(), RegistryError> {
     let mut writes = Vec::new();
     for (name, bus_name) in DAEMONS {
         let path = format!("/desktop/daemons/{name}");
-        if reg.get_stored(&path).ok().flatten().is_none() {
+        if reg.get_stored(&path)?.is_none() {
             writes.push((
                 path,
                 record(&[
@@ -882,6 +882,69 @@ mod tests {
         assert_eq!(reg.get_stored("/apps/viewer").unwrap(), None);
         assert_eq!(reg.get(&gif).unwrap().0, own);
         assert!(ingest(&reg, &dirs, &[]).unwrap().unchanged);
+    }
+
+    /// Mutation check: take any value that cannot be read for none.
+    #[test]
+    fn what_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=text/html;\n";
+        write_desktop(&apps, "new", body);
+        write_desktop(&autostart, "new", body);
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let store = Arc::new(Mutex::new(store));
+        let reg = Registry::direct(store.clone());
+        let handlers = ["mine", "other"].map(|id| match handler_record(id, "user") {
+            Value::Record(row) => row,
+            _ => unreachable!(),
+        });
+        let own = [
+            (
+                mime_handlers_path("text/html"),
+                Value::RecordList(handlers.to_vec()),
+            ),
+            (
+                mime_removed_path("text/html"),
+                Value::StrList(vec!["new".into()]),
+            ),
+            (
+                "/desktop/daemons/clipboard".into(),
+                record(&[("bus_name", Value::Str("custom.Clip".into()))]),
+            ),
+        ];
+        reg.set_many(&own).unwrap();
+        let run = |failing: &str| {
+            let failing = failing.to_owned();
+            let reg = Registry::direct_failing(store.clone(), move |call, path| {
+                matches!(call, "get" | "get_stored" | "list") && path == failing
+            });
+            let dirs = [
+                std::slice::from_ref(&apps),
+                std::slice::from_ref(&autostart),
+            ];
+            ingest(&reg, dirs[0], dirs[1])
+        };
+        for failing in own.iter().map(|(path, _)| path.as_str()).chain([
+            "/apps",
+            "/apps/new",
+            "/desktop/mime",
+            "/desktop/autostart",
+            "/desktop/autostart/new",
+        ]) {
+            let error = run(failing).expect_err(failing);
+            assert!(matches!(error, RegistryError::Unavailable(_)), "{error}");
+            for (path, value) in &own {
+                assert_eq!(
+                    &reg.get(path).unwrap().0,
+                    value,
+                    "{path}, without {failing}"
+                );
+            }
+        }
+        run("").expect("nothing fails");
+        assert_eq!(reg.get(&own[0].0).unwrap().0, own[0].1);
+        assert!(run("").unwrap().unchanged);
     }
 
     #[test]

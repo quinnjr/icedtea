@@ -45,12 +45,44 @@ pub const REGISTRY_IFACE: &str = "org.icedtea.Registry";
 /// frozen constant, so bumping this never re-arms an old migration.
 pub const SCHEMA_VERSION: u64 = 1;
 
+/// `$XDG_CONFIG_HOME`, or `~/.config` where that is unset or, as XDG has it, not
+/// an absolute path.
+pub fn config_home() -> Option<std::path::PathBuf> {
+    config_home_from(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir())
+}
+
+fn config_home_from(
+    var: Option<std::ffi::OsString>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let own = var.map(std::path::PathBuf::from);
+    own.filter(|dir| dir.is_absolute())
+        .or_else(|| Some(home?.join(".config")))
+}
+
 /// `$XDG_CONFIG_HOME/icedtea/registry.redb`, falling back to
 /// `~/.config/icedtea/registry.redb` — the same base the old config used, with
 /// a new filename so both can coexist during the import.
 pub fn default_db_path() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::home_dir().expect("HOME set").join(".config"));
+    let base = config_home().expect("HOME set");
     base.join("icedtea").join("registry.redb")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    /// Mutation check: take a relative dir, or an empty one.
+    #[test]
+    fn the_config_home_is_xdgs() {
+        let of = |var: Option<&str>, home: Option<&str>| {
+            super::config_home_from(var.map(Into::into), home.map(PathBuf::from))
+        };
+        let default = Some(PathBuf::from("/home/me/.config"));
+        assert_eq!(of(None, Some("/home/me")), default);
+        assert_eq!(of(Some(""), Some("/home/me")), default);
+        assert_eq!(of(Some("conf"), Some("/home/me")), default);
+        assert_eq!(of(Some("/conf"), None), Some(PathBuf::from("/conf")));
+        assert_eq!(of(Some(""), None), None);
+    }
 }
