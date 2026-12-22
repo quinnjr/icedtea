@@ -10,13 +10,12 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{Icon, Pixels};
 use icedtea_shell::notif_client::test_key;
-use icedtea_shell::notif_icons::{Helper, IconJob, IconLoader, LoadedIcon};
+use icedtea_shell::notif_icons::{Helper, IconJob, IconLoader, LoadedIcon, NoImage};
 
 mod support;
 use support::TempDir;
 
-/// What one name may take ([`IconLoader`]'s own), and what a loaded machine
-/// may add to it.
+/// What a helper is given here, and what a loaded machine may add to it.
 const DEADLINE: Duration = Duration::from_millis(500);
 const SLACK: Duration = Duration::from_millis(1500);
 
@@ -29,6 +28,10 @@ fn shell() -> Helper {
 
 /// Draw `name`, however long that takes a loaded machine.
 fn draw(helper: &Helper, name: &str) -> Option<Pixels> {
+    draw_in_time(helper, name).ok()
+}
+
+fn draw_in_time(helper: &Helper, name: &str) -> Result<Pixels, NoImage> {
     helper.draw(name, 2, Instant::now() + Duration::from_secs(20))
 }
 
@@ -262,7 +265,7 @@ fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
         let began = Instant::now();
         let drawn = shell().draw(&file.to_string_lossy(), 2, began + DEADLINE);
         let took = began.elapsed();
-        eprintln!("{:>8.1?} {:<5} {}", took, drawn.is_some(), file.display());
+        eprintln!("{:>8.1?} {:<5} {}", took, drawn.is_ok(), file.display());
         assert!(took < DEADLINE + SLACK, "{} took {took:?}", file.display());
         assert_eq!(left_behind(), before, "after {}", file.display());
     }
@@ -272,8 +275,9 @@ fn a_hostile_file_costs_one_deadline_and_leaves_nothing() {
     assert!(is_red(draw(&shell(), &good.to_string_lossy())));
 }
 
-/// Mutation check: in `Helper::draw`, take what came for the image whatever
-/// its length, or do not kill, or do not reap.
+/// Mutation check: take what came for the image whatever its length, or do not
+/// kill, or do not reap; or take one that is late for one that failed, or the
+/// other way round.
 #[test]
 fn a_helper_that_misbehaves_draws_nothing_and_is_gone() {
     let _alone = alone();
@@ -281,29 +285,44 @@ fn a_helper_that_misbehaves_draws_nothing_and_is_gone() {
     let bytes = SIDE * SIDE * 4;
     let before = left_behind();
     let cases = [
-        ("hangs", "exec sleep 60".to_string()),
-        ("spins", "while :; do :; done".into()),
-        ("eats", "exec tail /dev/zero".into()),
-        ("crashes", "kill -SEGV $$".into()),
-        ("exits", "exit 0".into()),
-        ("never-reads", "exec 0<&-; exec sleep 60".into()),
-        ("too-little", format!("head -c {} /dev/zero", bytes - 1)),
-        ("too-much", format!("head -c {} /dev/zero", bytes + 1)),
-        ("without-end", "exec cat /dev/zero".into()),
+        // Whether it is over by itself, and so says something of the image.
+        ("hangs", false, "exec sleep 60".to_string()),
+        ("spins", true, "while :; do :; done".into()),
+        ("eats", true, "exec tail /dev/zero".into()),
+        ("crashes", true, "kill -SEGV $$".into()),
+        ("exits", true, "exit 0".into()),
+        ("never-reads", false, "exec 0<&-; exec sleep 60".into()),
+        (
+            "too-little",
+            true,
+            format!("head -c {} /dev/zero", bytes - 1),
+        ),
+        ("too-much", true, format!("head -c {} /dev/zero", bytes + 1)),
+        ("without-end", true, "exec cat /dev/zero".into()),
         (
             "in-time-but-stays",
+            false,
             format!("head -c {bytes} /dev/zero; exec sleep 60"),
         ),
     ];
-    for (name, script) in cases {
+    for (name, ends, script) in cases {
         let helper = stand_in(dir.path(), name, &script);
         let began = Instant::now();
-        assert!(helper.draw("x", 2, began + DEADLINE).is_none(), "{name}");
+        let drawn = helper.draw("x", 2, began + DEADLINE);
         let took = began.elapsed();
         assert!(took < DEADLINE + SLACK, "{name} took {took:?}");
         assert_eq!(left_behind(), before, "after {name}");
+        if ends {
+            assert_eq!(draw_in_time(&helper, "x"), Err(NoImage::Never), "{name}");
+        } else if name == "never-reads" {
+            // It may be gone before it is asked, or not.
+            assert!(drawn.is_err(), "{name}");
+        } else {
+            assert_eq!(drawn, Err(NoImage::Late), "{name}");
+        }
     }
-    assert!(draw(&Helper::new("/no/such/program"), "x").is_none());
+    let missing = Helper::new("/no/such/program");
+    assert_eq!(draw_in_time(&missing, "x"), Err(NoImage::Late));
     let whole = stand_in(
         dir.path(),
         "good",
@@ -356,7 +375,8 @@ fn job(app: &str, id: u32, names: &[&str]) -> IconJob {
 }
 
 /// Mutation check: have `Queue::take` give one app both places, or `want` wait
-/// for a helper; or `IconJob::load` leave the names, or the pixels, untried.
+/// for a helper; or `Shared::load` leave the names, or the pixels, untried, or
+/// not say that one was late.
 #[test]
 fn an_app_whose_icons_hang_holds_up_only_its_own() {
     let _alone = alone();
@@ -371,22 +391,27 @@ fn an_app_whose_icons_hang_holds_up_only_its_own() {
     let began = Instant::now();
     loader.want(vec![
         hog(1),
-        hog(2),
+        job("hog", 2, &["/hang/1"]),
         hog(3),
         job("chat", 4, &["/bad", "/good"]),
         job("mail", 5, &["/bad"]),
     ]);
     assert!(began.elapsed() < DEADLINE, "it does not wait");
     let next = || done.recv_timeout(Duration::from_secs(20)).expect("done");
-    let width = |icon: LoadedIcon| (icon.key.id, icon.image.map(|image| image.width()));
-    assert_eq!(width(next()), (4, Some(SIDE as i32)), "its second name");
-    assert_eq!(width(next()), (5, Some(1)), "the pixels behind it");
-    // The first of the hog's gives up after a second for all of its names.
-    assert_eq!(width(next()), (1, Some(1)));
-    assert!(began.elapsed() < Duration::from_secs(1) + SLACK);
-    // What is no longer wanted is not begun.
+    let width = |icon: LoadedIcon| {
+        let width = icon.image.map(|image| image.width());
+        (icon.key.id, width, icon.late)
+    };
+    let second = (4, Some(SIDE as i32), false);
+    assert_eq!(width(next()), second, "its second name");
+    assert_eq!(width(next()), (5, Some(1), false), "the pixels behind it");
+    // The first of the hog's gives up after three seconds for all its names.
+    assert_eq!(width(next()), (1, Some(1), true));
+    assert!(began.elapsed() < Duration::from_secs(3) + SLACK);
+    // What is no longer wanted is not begun. (The one that is has a single
+    // name, and time left when that is late.)
     loader.want(Vec::new());
-    assert_eq!(width(next()), (2, Some(1)));
+    assert_eq!(width(next()), (2, Some(1), true));
     let more = done.recv_timeout(Duration::from_millis(300));
     assert!(more.is_err(), "3 was called off");
     drop(loader);

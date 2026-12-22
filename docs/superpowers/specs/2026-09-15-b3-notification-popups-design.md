@@ -102,10 +102,17 @@ pattern: `wayland-client` + `wlr-layer-shell` + toolkit `App`):
   descriptors, no core file and no file it could write; it can gain no
   privileges, and has none of the shell's environment but what finds the icon
   theme. All it can answer is the box's pixels, exactly as many bytes as that
-  takes. It has half a second, and is killed and reaped then or when it is done.
+  takes. It has two seconds, and is killed and reaped then or when it is done.
+  That is twice its processor time, so a file that only costs work ends on that
+  limit and is known to be no good; one that is out of time may have met a disk
+  that does not answer, or a busy machine, and the card asks for it again, twice
+  and no more, 2 and then 8 s later. Until then it keeps the picture it had.
   Two run at once at most, one for any one app, and the app that waited longest
-  is next. Only cheap checks remain in the decoders themselves: a regular file,
-  its size, and the size an image declares. (This replaced, after four review
+  is next. One that even a kill does not end gives up its place, but its app
+  gets no other until it is gone. Only cheap checks remain in the decoders
+  themselves: a regular file, its size, and the size an image declares, along
+  with those of the images that an ICO, a WebP or an SVG has in it, which are
+  what its decoder goes by. (This replaced, after four review
   rounds had each found another way past it, a meter of what drawing an SVG
   costs.) Raw pixels stay in the shell: they are 128 a side at most, checked and
   scaled by the daemon as the call was read.
@@ -193,13 +200,13 @@ what the owner of the daemon's name sends.
 | What | Each | In all | Enforced in |
 |---|---|---|---|
 | App name, summary, category, action label | 1 KiB | | `bound` (cut) |
-| Body | 16 KiB; a card lays out 400 characters, the first 64 styled runs of them as such | | `bound` (cut, never inside a tag); `read_body` |
+| Body | 16 KiB; a card lays out 400 characters, the first 64 styled runs of them as such | | `bound` (cut, never inside a tag or an entity); `read_body` |
 | Actions | 16 and `default`; key 1 KiB; a card shows 3 | | `bound` (dropped) |
 | Icon names | 3 of 4 KiB | | `bound` (dropped) |
 | Other hints | nothing kept, nor built while reading | | `hints.rs` |
 | Pixels in the daemon | 128 x 128 (64 KiB) | | `hints.rs`, as the call is read |
 | Pixels in the shell | an icon's 20 px times the scale, and what an app sent, each at most 80 x 80 (25 KiB), while the popup is up | | `notif_view::ready`, `NotifView::sync_icons` |
-| Decoding a file | a process: 1 s of processor time, 512 MiB; an 8 MiB file | 2 at once, 1 an app | `notif_icons.rs` |
+| Decoding a file | a process: 1 s of processor time, 512 MiB; an 8 MiB file | 2 at once, 1 an app; besides, 8 that a kill does not end | `notif_icons.rs` |
 | One notification | 130 KiB | | the rows above |
 | Live notifications | | 200; the oldest that is not critical makes room | `Store::notify` |
 | Closed notifications | | 200 | `Store::close` |
@@ -209,7 +216,7 @@ what the owner of the daemon's name sends.
 | Signals waiting to be sent | a key, and an action's (1 KiB) | no limit: one call makes few, and waiting for room could stall the thread that sends them | |
 | Updates waiting for the forwarder | a key each | past 32, all are skipped for one read of the state | `catch_up` |
 | Commands waiting for the daemon | | 512; one more is dropped, and the state read again (an action's card comes back) | `bus_link.rs` |
-| Time on icons | 0.5 s a name | 1 s a card, which waits for none | `notif_icons.rs` |
+| Time on icons | 2 s a name | 3 s a card, which waits for none, and three times if that was too short | `notif_icons.rs` |
 | Icons waiting | | those of the 4 cards on screen | `IconLoader::want` |
 
 One `Notify` call can be as large as the bus lets it be (128 MiB); its

@@ -19,8 +19,11 @@
 //! - It opens the file itself. An open can hang on a dead mount just as a read
 //!   can, and the helper is what can be killed.
 //! - The only thing taken from it is as many bytes as the box has. One that
-//!   sends fewer, or more, or has not finished by [`NAME_DEADLINE`], drew
-//!   nothing. Either way it is killed and reaped.
+//!   sends fewer or more drew nothing. Either way it is killed and reaped.
+//! - One that has not finished by [`NAME_DEADLINE`] is late, which says nothing
+//!   about the image ([`NoImage`]): that is twice what its processor time comes
+//!   to, so either the disk does not answer or the machine is busy. The card
+//!   asks again after a pause, a few times ([`LATE_PAUSES`]).
 //!
 //! Pixels an app sent need none of this: they are at most 128 a side by the
 //! time they get here ([`icedtea_contract::notifications::MAX_ICON_SIDE`]),
@@ -30,7 +33,8 @@
 //! next to run is of the app that had its turn longest ago. (An app can lie
 //! about its name, but only cards on screen are waited for, a handful, and
 //! each for [`CARD_DEADLINE`] at most.) A helper that a kill does not end, its
-//! disk gone from under it, keeps its place until it does.
+//! disk gone from under it, gives its place up all the same. Its app then gets
+//! no other until it has ended, and no app does while there are [`MAX_STUCK`].
 
 use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
@@ -44,7 +48,7 @@ use icedtea_ui::css::value::Rgba;
 use icedtea_ui::icons::{IconTheme, Palette};
 use icedtea_ui::widgets::picture::{DecodedPicture, draw_file, draw_icon};
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::process::{Pid, Resource, Rlimit, prlimit};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, pidfd_open, prlimit};
 
 /// A card icon's side, in logical pixels. Every icon is drawn into this box,
 /// whatever its own size.
@@ -70,14 +74,27 @@ const TEXT_COLOUR: Rgba = {
 pub const HELPER_ARG: &str = "--decode-icon";
 
 /// How long a helper has for one of an icon's names, from its start on. Then
-/// the next one has its turn.
-const NAME_DEADLINE: Duration = Duration::from_millis(500);
+/// the next one has its turn. It is for what waits, not for what works: a
+/// helper that only computes is out of processor time ([`LIMITS`]) before that,
+/// unless it gets less than half of a processor.
+const NAME_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How long all of one icon's names may take together.
-const CARD_DEADLINE: Duration = Duration::from_secs(1);
+const CARD_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How long a card waits before it asks again for an icon that was late: after
+/// the first time, after the second, and then no more.
+pub(crate) const LATE_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 
 /// The most helpers at once.
 const MAX_HELPERS: usize = 2;
+
+/// How long a helper that was killed may take to be gone. One that is not by
+/// then is stuck in the kernel.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// The most helpers stuck like that, beside those that run.
+const MAX_STUCK: usize = 8;
 
 /// How many apps are remembered by when they last had a turn: more than have
 /// cards on screen.
@@ -183,6 +200,17 @@ impl Default for Helper {
     }
 }
 
+/// Why a helper drew nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoImage {
+    /// There is nothing to draw, or nothing that can be: nor will there be the
+    /// next time.
+    Never,
+    /// It ran out of time, or could not be started. It may do better when the
+    /// machine has less to do.
+    Late,
+}
+
 impl Helper {
     /// `program`, run with the one argument [`HELPER_ARG`]. A test has its own
     /// stand-ins.
@@ -195,9 +223,40 @@ impl Helper {
 
     /// Have `name` drawn for an output of this `scale`, by `deadline` or not at
     /// all.
-    #[must_use]
-    pub fn draw(&self, name: &str, scale: u32, deadline: Instant) -> Option<Pixels> {
-        let px = ICON_SIZE * scale;
+    pub fn draw(&self, name: &str, scale: u32, deadline: Instant) -> Result<Pixels, NoImage> {
+        let (drawn, stuck) = self.run(name, scale, deadline);
+        if let Some(mut stuck) = stuck {
+            let _ = stuck.wait();
+        }
+        drawn
+    }
+
+    /// [`Helper::draw`], which leaves the process behind if a kill does not end
+    /// it.
+    fn run(
+        &self,
+        name: &str,
+        scale: u32,
+        deadline: Instant,
+    ) -> (Result<Pixels, NoImage>, Option<Child>) {
+        let mut child = match self.start() {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(%err, "no helper to decode an icon");
+                return (Err(NoImage::Late), None);
+            }
+        };
+        let drawn = ask(&mut child, name, scale, deadline);
+        let _ = child.kill();
+        if !gone_within(&child, KILL_GRACE) {
+            tracing::warn!("a helper that decodes icons is stuck");
+            return (drawn, Some(child));
+        }
+        let _ = child.wait();
+        (drawn, None)
+    }
+
+    fn start(&self) -> std::io::Result<Child> {
         let mut command = Command::new(&self.program);
         command
             .arg(HELPER_ARG)
@@ -213,42 +272,39 @@ impl Helper {
                 command.env(name, value);
             }
         }
-        let child = command.spawn();
-        let mut running = Running(
-            child
-                .map_err(|err| tracing::warn!(%err, "no helper to decode an icon"))
-                .ok()?,
-        );
-        let pid = Pid::from_child(&running.0);
-        for (resource, most) in LIMITS {
-            let limit = Rlimit {
-                current: Some(most),
-                maximum: Some(most),
-            };
-            prlimit(Some(pid), resource, limit)
-                .map_err(|err| tracing::warn!(%err, "a helper takes no limits"))
-                .ok()?;
-        }
-        let mut request = vec![u8::try_from(scale).ok()?];
-        request.extend(name.as_bytes());
-        let mut to = running.0.stdin.take()?;
-        rustix::io::ioctl_fionbio(&to, true).ok()?;
-        to.write_all(&request).ok()?;
-        drop(to);
-        let from = running.0.stdout.take()?;
-        let rgba = read_exactly(from, (px * px * 4) as usize, deadline)?;
-        Pixels::new(px, px, rgba)
+        command.spawn()
     }
 }
 
-/// A helper: ended and reaped when dropped, whatever it was doing.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+/// Set limits on `child`, have it draw `name`, and take its pixels.
+fn ask(child: &mut Child, name: &str, scale: u32, deadline: Instant) -> Result<Pixels, NoImage> {
+    let pid = Pid::from_child(child);
+    for (resource, most) in LIMITS {
+        let limit = Rlimit {
+            current: Some(most),
+            maximum: Some(most),
+        };
+        if let Err(err) = prlimit(Some(pid), resource, limit) {
+            tracing::warn!(%err, "a helper takes no limits");
+            return Err(NoImage::Late);
+        }
     }
+    let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(NoImage::Never);
+    };
+    let px = ICON_SIZE * scale;
+    let rgba = send(to, scale, name)
+        .ok_or(NoImage::Never)
+        .and_then(|()| read_exactly(from, (px * px * 4) as usize, deadline))?;
+    Pixels::new(px, px, rgba).ok_or(NoImage::Never)
+}
+
+/// Tell a helper what to draw.
+fn send(mut to: std::process::ChildStdin, scale: u32, name: &str) -> Option<()> {
+    let mut request = vec![u8::try_from(scale).ok()?];
+    request.extend(name.as_bytes());
+    rustix::io::ioctl_fionbio(&to, true).ok()?;
+    to.write_all(&request).ok()
 }
 
 /// All that `from` has to say, if that is `len` bytes and it has said so by
@@ -257,26 +313,48 @@ fn read_exactly(
     mut from: std::process::ChildStdout,
     len: usize,
     deadline: Instant,
-) -> Option<Vec<u8>> {
-    rustix::io::ioctl_fionbio(&from, true).ok()?;
+) -> Result<Vec<u8>, NoImage> {
+    use std::io::ErrorKind::{Interrupted, WouldBlock};
+    rustix::io::ioctl_fionbio(&from, true).map_err(|_| NoImage::Never)?;
     let mut all = Vec::with_capacity(len);
     let mut some = [0; 4096];
     loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        let mut fds = [PollFd::new(&from, PollFlags::IN)];
-        match poll(&mut fds, Some(&left.try_into().ok()?)) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(_) => return None,
-        }
         match from.read(&mut some) {
-            Ok(0) => return (all.len() == len).then_some(all),
-            Ok(n) if all.len() + n <= len => all.extend(&some[..n]),
-            Ok(_) => return None,
-            Err(err) => match err.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {}
-                _ => return None,
-            },
+            Ok(0) if all.len() == len => return Ok(all),
+            Ok(n) if n > 0 && all.len() + n <= len => all.extend(&some[..n]),
+            Err(err) if matches!(err.kind(), WouldBlock | Interrupted) => {
+                if !ready_by(&from, deadline) {
+                    return Err(NoImage::Late);
+                }
+            }
+            _ => return Err(NoImage::Never),
         }
+    }
+}
+
+/// Wait until there is something to read of `fd`, or it has ended. `false` if
+/// there is not by `deadline`.
+fn ready_by(fd: impl std::os::fd::AsFd, deadline: Instant) -> bool {
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, left.try_into().ok().as_ref()) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Whether `child` has ended, or does within `grace`: it can be waited for
+/// then without blocking.
+fn gone_within(child: &Child, grace: Duration) -> bool {
+    match pidfd_open(Pid::from_child(child), PidfdFlags::empty()) {
+        Ok(pidfd) => ready_by(pidfd, Instant::now() + grace),
+        // There is no asking, so it is waited for.
+        Err(_) => true,
     }
 }
 
@@ -289,30 +367,21 @@ pub struct IconJob {
     pub icon: Icon,
 }
 
-/// What became of an [`IconJob`]. `None`: nothing it named could be drawn.
+/// What became of an [`IconJob`].
 #[derive(Clone, Debug)]
 pub struct LoadedIcon {
     pub key: NotificationKey,
     pub scale: u32,
+    /// `None`: nothing it named was drawn.
     pub image: Option<DecodedPicture>,
+    /// A name before the one that `image` is of was late ([`NoImage::Late`]):
+    /// there may be a better one to be had.
+    pub late: bool,
 }
 
 /// `pixels`, as a card on an output of this `scale` draws them.
 pub(crate) fn from_pixels(pixels: Option<Pixels>, scale: u32) -> Option<DecodedPicture> {
     DecodedPicture::from_pixels(pixels?, ICON_SIZE * scale)
-}
-
-impl IconJob {
-    /// The first of the icon's names that `helper` can draw, or its pixels.
-    fn load(self, helper: &Helper) -> Option<DecodedPicture> {
-        let end = Instant::now() + CARD_DEADLINE;
-        let mut names = self.icon.names.iter();
-        let drawn = names.find_map(|name| {
-            let deadline = end.min(Instant::now() + NAME_DEADLINE);
-            (Instant::now() < end).then(|| helper.draw(name, self.scale, deadline))?
-        });
-        from_pixels(drawn.or(self.icon.pixels), self.scale)
-    }
 }
 
 /// Makes the icons of the cards on screen, a few at a time; see the module's
@@ -332,6 +401,9 @@ struct Queue {
     running: Vec<(String, NotificationKey, u32)>,
     /// The apps that had a turn, the last one last.
     served: VecDeque<String>,
+    /// The helpers that were killed and are not gone, and the apps they were
+    /// for.
+    stuck: Vec<(String, Child)>,
 }
 
 impl Queue {
@@ -355,6 +427,13 @@ impl Queue {
         }
         self.running.push((job.app.clone(), job.key, job.scale));
         Some(job)
+    }
+
+    /// Whether `app` may have a helper, for all those that are stuck.
+    fn may_start(&mut self, app: &str) -> bool {
+        self.stuck
+            .retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+        self.stuck.len() < MAX_STUCK && self.stuck.iter().all(|(of, _)| of != app)
     }
 
     fn is_running(&self, key: NotificationKey, scale: u32) -> bool {
@@ -394,7 +473,12 @@ impl IconLoader {
                 .spawn(move || shared.work(job));
             if let Err(err) = started {
                 tracing::warn!(%err, "no thread to load an icon");
-                self.0.finish(key, scale, None);
+                self.0.finish(LoadedIcon {
+                    key,
+                    scale,
+                    image: None,
+                    late: true,
+                });
             }
         }
     }
@@ -409,9 +493,7 @@ impl Shared {
     /// Do `job`, and then every other there is room for.
     fn work(&self, mut job: IconJob) {
         loop {
-            let (key, scale) = (job.key, job.scale);
-            let image = job.load(&self.helper);
-            self.finish(key, scale, image);
+            self.finish(self.load(job));
             // (Not in the same breath: `want` may start the next one itself.)
             let Some(next) = self.queue().take() else {
                 return;
@@ -420,13 +502,51 @@ impl Shared {
         }
     }
 
+    /// The first of the icon's names that a helper can draw, or its pixels.
+    fn load(&self, job: IconJob) -> LoadedIcon {
+        let IconJob {
+            key,
+            scale,
+            app,
+            icon,
+        } = job;
+        let end = Instant::now() + CARD_DEADLINE;
+        let (mut drawn, mut late) = (None, false);
+        for name in &icon.names {
+            let now = Instant::now();
+            if now >= end || !self.queue().may_start(&app) {
+                late = true;
+                break;
+            }
+            let (result, stuck) = self.helper.run(name, scale, end.min(now + NAME_DEADLINE));
+            if let Some(child) = stuck {
+                self.queue().stuck.push((app.clone(), child));
+            }
+            match result {
+                Ok(pixels) => {
+                    drawn = Some(pixels);
+                    break;
+                }
+                Err(NoImage::Late) => late = true,
+                Err(NoImage::Never) => {}
+            }
+        }
+        LoadedIcon {
+            key,
+            scale,
+            image: from_pixels(drawn.or(icon.pixels), scale),
+            late,
+        }
+    }
+
     /// Off the list first: one asked for from here on is a new job, and one
     /// asked for before is this one.
-    fn finish(&self, key: NotificationKey, scale: u32, image: Option<DecodedPicture>) {
+    fn finish(&self, icon: LoadedIcon) {
         let mut queue = self.queue();
-        queue.running.retain(|(_, k, s)| (*k, *s) != (key, scale));
+        let done = (icon.key, icon.scale);
+        queue.running.retain(|(_, k, s)| (*k, *s) != done);
         drop(queue);
-        (self.done)(LoadedIcon { key, scale, image });
+        (self.done)(icon);
     }
 }
 
@@ -464,6 +584,40 @@ mod tests {
         for bad in ["%zz", "%+5", "%-5", "% 5", "%5", "%é"] {
             assert_eq!(icon_path(&format!("file:///bad{bad}")), None, "{bad}");
         }
+    }
+
+    /// A process that a kill has not ended cannot be made here; one that was
+    /// not killed is as good.
+    ///
+    /// Mutation check: have `gone_within` wait for as long as it takes, or
+    /// `may_start` forget the app, the limit, or to look who has ended.
+    #[test]
+    fn a_stuck_helper_costs_its_app_the_next_and_no_place() {
+        let start = |time: &str| {
+            Command::new("sleep")
+                .arg(time)
+                .spawn()
+                .expect("sleep starts")
+        };
+        let brief = Duration::from_millis(50);
+        let mut child = start("60");
+        assert!(!gone_within(&child, brief));
+        child.kill().expect("killed");
+        assert!(gone_within(&child, Duration::from_secs(20)));
+        child.wait().expect("reaped");
+
+        let mut queue = Queue::default();
+        queue.stuck.push(("hog".into(), start("60")));
+        assert!(!queue.may_start("hog") && queue.may_start("chat"));
+        for app in 1..MAX_STUCK {
+            queue.stuck.push((app.to_string(), start("60")));
+        }
+        assert!(!queue.may_start("chat"), "there are enough of them");
+        for (_, child) in &mut queue.stuck {
+            child.kill().expect("killed");
+            assert!(gone_within(child, Duration::from_secs(20)));
+        }
+        assert!(queue.may_start("hog") && queue.stuck.is_empty());
     }
 
     /// Mutation check: take the first job whatever its app, or two of one app;

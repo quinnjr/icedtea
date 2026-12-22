@@ -27,6 +27,7 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use icedtea_contract::{
     CloseReason, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
@@ -35,6 +36,7 @@ use icedtea_contract::{
 use icedtea_ui::widgets::picture::DecodedPicture;
 
 use crate::bus_link::{Bus, BusLink, LinkEvent, Service};
+use crate::notif_icons::LATE_PAUSES;
 
 /// The icedtea extension interface the commands, reads and signals live on
 /// (see `notifications/src/service.rs`'s `ICEDTEA_INTERFACE`).
@@ -534,6 +536,10 @@ pub(crate) struct Card {
     /// The output scale `n.icon` was last drawn for, whatever came of it. Until
     /// then `image` is what the card had before the app updated it.
     drawn_for: Option<u32>,
+    /// How often its icon was late, and whether it is not to be asked for again
+    /// yet: that is what the pause after each time is for.
+    late: usize,
+    resting: bool,
 }
 
 impl Card {
@@ -547,6 +553,8 @@ impl Card {
             timer: None,
             image: None,
             drawn_for: None,
+            late: 0,
+            resting: false,
         }
     }
 
@@ -581,7 +589,10 @@ impl Card {
         if was.n.key.instance == card.n.key.instance && was.n.app_name == card.n.app_name {
             card.image = was.image;
         }
-        card.drawn_for = was.drawn_for.filter(|_| same);
+        if same {
+            card.drawn_for = was.drawn_for;
+            (card.late, card.resting) = (was.late, was.resting);
+        }
         (card, seen)
     }
 
@@ -605,7 +616,7 @@ impl Card {
 
     /// Whether its icon has yet to be drawn for an output of this `scale`.
     pub(crate) fn wants_icon(&self, scale: u32) -> bool {
-        self.drawn_for != Some(scale)
+        self.drawn_for != Some(scale) && !self.resting
     }
 
     /// Its icon, drawn for `scale`. If that failed where it had worked before,
@@ -615,6 +626,32 @@ impl Card {
         if first || image.is_some() {
             self.image = image;
         }
+    }
+
+    /// Its icon was late, and `image` is what there was in its stead. That will
+    /// do where there is no picture yet, but it takes the place of none until
+    /// asking has come to nothing [`LATE_PAUSES`] and once more. Returns how
+    /// long to wait before the card may ask again ([`Card::rested`]).
+    pub(crate) fn draw_late(
+        &mut self,
+        scale: u32,
+        image: Option<DecodedPicture>,
+    ) -> Option<Duration> {
+        let pause = LATE_PAUSES.get(self.late).copied();
+        self.late += 1;
+        self.resting = pause.is_some();
+        if pause.is_none() {
+            self.drawn_for = Some(scale);
+        }
+        if self.image.is_none() || (pause.is_none() && image.is_some()) {
+            self.image = image;
+        }
+        pause
+    }
+
+    /// The pause that [`Card::draw_late`] asked for is over.
+    pub(crate) fn rested(&mut self) {
+        self.resting = false;
     }
 
     /// Whether, for all the user knows, there still is such a notification.
@@ -640,6 +677,7 @@ impl Card {
             self.n.icon = Icon::default();
             self.image = None;
             self.drawn_for = None;
+            (self.late, self.resting) = (0, false);
         }
     }
 }

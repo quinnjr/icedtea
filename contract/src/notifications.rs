@@ -180,24 +180,49 @@ fn cut(s: &mut String, max: usize) {
     }
 }
 
-/// [`cut`], but never inside a tag: half of one would show as text. (A `<`
-/// that no name follows starts none.)
+/// [`cut`], but never inside a tag or an entity: half of one would show as
+/// text. (A `<` that no name follows starts none.)
 fn cut_markup(s: &mut String, max: usize) {
+    /// The longest entity's inside: `#x10FFFF`, and some zeros to spare.
+    const MAX_ENTITY: usize = 10;
     if s.len() <= max {
         return;
     }
     let kept = &s[..s.floor_char_boundary(max)];
-    let whole = match kept.rfind('<') {
-        Some(tag)
-            if s[tag + 1..].starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())
-                && !kept[tag..].contains('>')
-                && s[kept.len()..].contains('>') =>
-        {
-            tag
+    let past_the_cut = |end: usize| end >= kept.len();
+    let tag = kept.rfind('<').filter(|tag| {
+        let inside = &s[tag + 1..];
+        inside.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())
+            && tag_end(inside).is_some_and(|end| past_the_cut(tag + 1 + end))
+    });
+    let entity = kept.rfind('&').filter(|entity| {
+        let inside = s[entity + 1..].bytes().take(MAX_ENTITY + 1);
+        let name = inside.take_while(|b| b.is_ascii_alphanumeric() || *b == b'#');
+        let end = entity + 1 + name.count();
+        s.as_bytes().get(end) == Some(&b';') && past_the_cut(end)
+    });
+    let whole = tag.into_iter().chain(entity).min();
+    cut(s, whole.unwrap_or(max));
+}
+
+/// Where the `>` is that ends the tag `inside` is the rest of: one in a quoted
+/// value does not. There is no `<` in a tag, quoted or not, so looking for the
+/// end of each never reads the same text twice.
+#[must_use]
+pub fn tag_end(inside: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut value = false;
+    for (at, byte) in inside.bytes().enumerate() {
+        match byte {
+            b'<' => return None,
+            b'>' if quote.is_none() => return Some(at),
+            b'"' | b'\'' if quote == Some(byte) => quote = None,
+            b'"' | b'\'' if quote.is_none() && value => quote = Some(byte),
+            _ => {}
         }
-        _ => max,
-    };
-    cut(s, whole);
+        value = byte == b'=' || (value && byte.is_ascii_whitespace());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -291,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_falls_between_characters_and_outside_tags() {
+    fn a_cut_falls_between_characters_and_outside_tags_and_entities() {
         let mut line = "é".repeat(MAX_LINE);
         cut(&mut line, 5);
         assert_eq!(line, "éé");
@@ -300,6 +325,15 @@ mod tests {
             ("5 < 7 and 9 > 8", "5 < 7 and "),
             ("a <b then and more", "a <b then "),
             ("<b>a</b> then more", "<b>a</b> t"),
+            // A `>` in a value ends no tag, and one in the text no value.
+            ("a <a b='>x'>c</a>", "a "),
+            ("a <b>it's> so", "a <b>it's>"),
+            ("ab &amp; c &lt; d", "ab &amp; c"),
+            ("a <b> &amp;c</b>", "a <b> "),
+            ("a <b> &#x1f600; c", "a <b> "),
+            ("a <b> &amp", "a <b> &amp"),
+            ("a <b> &amp and so on", "a <b> &amp"),
+            ("a <b> &abcdefghijkl; c", "a <b> &abc"),
         ] {
             let mut body = body.to_owned();
             cut_markup(&mut body, 10);

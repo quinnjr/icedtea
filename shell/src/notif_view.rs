@@ -80,6 +80,7 @@
 //! it: it is up at once, with its app's initial, and the picture takes that
 //! one's place. Only cards on screen ask, for the scale of the output they are
 //! on, so what a hidden card names is never opened.
+//! One that was not ready in time is asked for again after a pause, twice.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -87,6 +88,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::notifications::tag_end;
 use icedtea_contract::{DEFAULT_ACTION, MAX_NOTIFICATIONS, Notification, NotificationKey, Urgency};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::{
@@ -221,8 +223,10 @@ pub enum NotifMsg {
     ActionLost(NotificationKey),
     /// The output's scale.
     Scale(u32),
-    /// A card's icon is ready, or there is none to be had.
+    /// A card's icon is ready, or there is none to be had, or not yet.
     Icon(LoadedIcon),
+    /// This card's icon was late, and may be asked for again.
+    IconRested(NotificationKey),
     /// A card's popup timer ran out. `generation` tells a stale timer (one
     /// armed before the card was last hovered, replaced or moved off screen)
     /// from the live one.
@@ -397,7 +401,7 @@ impl NotifView {
             if !card.wants_icon(scale) {
                 continue;
             }
-            if card.n.icon.names.is_empty() {
+            if card.n.icon.names.is_empty() || self.icons.is_none() {
                 card.draw(scale, from_pixels(card.n.icon.pixels.clone(), scale));
             } else {
                 wanted.push((card.n.key, scale));
@@ -507,15 +511,34 @@ fn apply(m: &mut NotifView, msg: NotifMsg) -> Cmd<NotifMsg> {
             m.scale = scale.clamp(1, MAX_SCALE);
             Cmd::None
         }
-        NotifMsg::Icon(LoadedIcon { key, scale, image }) => {
+        NotifMsg::Icon(LoadedIcon {
+            key,
+            scale,
+            image,
+            late,
+        }) => {
+            let mut pause = None;
             // One for another output is of no use by now.
             let card = m.stack.find(key).filter(|card| card.is_up());
             if let Some(card) = card.filter(|_| scale == m.scale) {
-                card.draw(scale, image);
+                if late {
+                    pause = card.draw_late(scale, image);
+                } else {
+                    card.draw(scale, image);
+                }
             }
             // Between surfaces the loader answers no one: whatever is still
             // missing is asked for again.
             m.wanted.retain(|asked| *asked != (key, scale));
+            match pause {
+                Some(pause) => Cmd::After(pause, Rc::new(move || NotifMsg::IconRested(key))),
+                None => Cmd::None,
+            }
+        }
+        NotifMsg::IconRested(key) => {
+            if let Some(card) = m.stack.find(key) {
+                card.rested();
+            }
             Cmd::None
         }
         NotifMsg::Expired { id, generation } => {
@@ -912,25 +935,6 @@ fn tag_at(s: &str) -> Option<(Tag<'_>, usize)> {
     Some((tag, end + 2))
 }
 
-/// Where the `>` is that ends the tag `inside` is the rest of: one in a quoted
-/// value does not. There is no `<` in a tag, quoted or not, so looking for the
-/// end of each never reads the same text twice.
-fn tag_end(inside: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut value = false;
-    for (at, byte) in inside.bytes().enumerate() {
-        match byte {
-            b'<' => return None,
-            b'>' if quote.is_none() => return Some(at),
-            b'"' | b'\'' if quote == Some(byte) => quote = None,
-            b'"' | b'\'' if quote.is_none() && value => quote = Some(byte),
-            _ => {}
-        }
-        value = byte == b'=' || (value && byte.is_ascii_whitespace());
-    }
-    None
-}
-
 /// The most runs of a body that have a look of their own: each is laid out by
 /// itself. The text after them is plain.
 const MAX_RUNS: usize = 64;
@@ -1141,7 +1145,7 @@ const MAX_WAITING: usize = 32;
 
 /// What to deliver of `waiting`, which has come in the meantime. Of too many,
 /// only which actions were lost (no snapshot tells), whether there is a daemon,
-/// and that something was missed.
+/// and that something was missed, which an `Up` says as it is.
 fn catch_up(waiting: Vec<NotifUpdate>) -> Vec<NotifUpdate> {
     if waiting.len() <= MAX_WAITING {
         return waiting;
@@ -1152,8 +1156,11 @@ fn catch_up(waiting: Vec<NotifUpdate>) -> Vec<NotifUpdate> {
         .cloned();
     let lost = |update: &NotifUpdate| matches!(update, NotifUpdate::ActionLost(_));
     let mut kept: Vec<_> = waiting.into_iter().filter(lost).collect();
+    let seeds = last == Some(NotifUpdate::Up);
     kept.extend(last);
-    kept.push(NotifUpdate::Stale);
+    if !seeds {
+        kept.push(NotifUpdate::Stale);
+    }
     kept
 }
 
@@ -1457,6 +1464,7 @@ fn run_surface(bridge: &Bridge) {
 mod tests {
     use super::*;
     use crate::notif_client::{MockNotifier, mk_test_notification, test_key as k};
+    use crate::notif_icons::LATE_PAUSES;
     use icedtea_contract::{Icon, Pixels};
     use icedtea_ui::widgets::picture::DecodedPicture;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -1770,10 +1778,24 @@ mod tests {
 
     /// The loader's answer: a picture as wide as `width`, or none.
     fn loaded(key: NotificationKey, scale: u32, width: u32) -> NotifMsg {
+        NotifMsg::Icon(icon(key, scale, width, false))
+    }
+
+    /// The same, when a name was late.
+    fn late(key: NotificationKey, scale: u32, width: u32) -> NotifMsg {
+        NotifMsg::Icon(icon(key, scale, width, true))
+    }
+
+    fn icon(key: NotificationKey, scale: u32, width: u32, late: bool) -> LoadedIcon {
         let icon = pixels(width.max(1), 1, 0x40).pixels;
         let image = icon.filter(|_| width > 0);
         let image = image.and_then(|image| DecodedPicture::from_pixels(image, width));
-        NotifMsg::Icon(LoadedIcon { key, scale, image })
+        LoadedIcon {
+            key,
+            scale,
+            image,
+            late,
+        }
     }
 
     fn icon_width(m: &NotifView, id: u32) -> Option<i32> {
@@ -1836,6 +1858,75 @@ mod tests {
         assert_eq!(icon_width(&m, 3), None);
         drop(m);
         assert_eq!(asked.take(), [Vec::new()], "nothing more is wanted");
+    }
+
+    /// The pause `cmd` is, before a card asks for its icon again.
+    fn rests(cmd: Cmd<NotifMsg>) -> Option<(Duration, NotifMsg)> {
+        match cmd {
+            Cmd::After(pause, then) => Some((pause, then())),
+            _ => None,
+        }
+    }
+
+    /// Mutation check: take a late icon for one that cannot be drawn; ask again
+    /// at once, or for ever; or let what came instead replace a picture before
+    /// asking is over.
+    #[test]
+    fn a_late_icon_is_asked_for_again_a_few_times() {
+        let named = |update: u64| {
+            let mut card = mk("player", 7);
+            card.icon = Icon::named("/cover.png");
+            card.key.seq += update;
+            card
+        };
+        let (m, mock) = view_with(Vec::new());
+        let (mut m, asked) = with_asked(m);
+        reseed(&mut m, &mock, vec![named(0)]);
+        asked.take();
+        // Late once, with nothing in its stead, and then there.
+        let (pause, again) = rests(update(&mut m, late(k(7), 1, 0))).expect("a pause");
+        assert_eq!(pause, LATE_PAUSES[0]);
+        reseed(&mut m, &mock, vec![named(0)]);
+        update(&mut m, hover(7, true));
+        assert!(asked.take().is_empty(), "not before the pause is over");
+        update(&mut m, again);
+        assert_eq!(asked.take(), [[(7, 1)]]);
+        assert!(rests(update(&mut m, loaded(k(7), 1, 3))).is_none());
+        assert_eq!(icon_width(&m, 7), Some(3));
+        // An update whose icon is never in time keeps that picture, whatever
+        // else there is of it, until there is no more asking.
+        let key = named(1).key;
+        reseed(&mut m, &mock, vec![named(1)]);
+        for pause in LATE_PAUSES {
+            assert_eq!(asked.take(), [[(7, 1)]]);
+            let (waits, again) = rests(update(&mut m, late(key, 1, 9))).expect("a pause");
+            assert_eq!((waits, icon_width(&m, 7)), (pause, Some(3)));
+            update(&mut m, again);
+        }
+        assert_eq!(asked.take(), [[(7, 1)]]);
+        assert!(rests(update(&mut m, late(key, 1, 9))).is_none());
+        assert_eq!(icon_width(&m, 7), Some(9));
+        reseed(&mut m, &mock, vec![named(1)]);
+        assert!(asked.take().is_empty(), "that was the last time");
+        // And with nothing else, it stays for good.
+        reseed(&mut m, &mock, vec![named(2)]);
+        for _ in 0..=LATE_PAUSES.len() {
+            if let Some((_, again)) = rests(update(&mut m, late(named(2).key, 1, 0))) {
+                update(&mut m, again);
+            }
+        }
+        assert_eq!(icon_width(&m, 7), Some(9));
+    }
+
+    /// Mutation check: have `sync_icons` ask a loader that is not there.
+    #[test]
+    fn without_a_loader_a_card_shows_the_pixels_behind_its_names() {
+        let mut card = mk("chat", 7);
+        card.icon = pixels(40, 40, 0x50);
+        card.icon.names = vec!["mail".into()];
+        let (mut m, mock) = view_with(Vec::new());
+        reseed(&mut m, &mock, vec![card]);
+        assert_eq!(icon_width(&m, 7), Some(20));
     }
 
     /// Mutation check: have `Card::succeed` start without a picture, or keep
@@ -2675,6 +2766,11 @@ mod tests {
                 NotifUpdate::Stale
             ]
         );
+        // `Up` has the state read as it is, and once is enough.
+        let mut waiting = added(MAX_WAITING);
+        waiting.extend([NotifUpdate::Down, NotifUpdate::Up]);
+        waiting.extend(added(2));
+        assert_eq!(catch_up(waiting), [NotifUpdate::Up]);
     }
 
     /// A daemon whose reads fail a set number of times and whose
