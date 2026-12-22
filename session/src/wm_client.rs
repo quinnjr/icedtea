@@ -84,8 +84,9 @@ pub enum LockScreen {
 /// service depends on behavior a test can record rather than a live session
 /// bus.
 pub trait WmClient {
-    /// Whether the session is currently locked (`org.icedtea.Compositor`'s
-    /// `IsLocked`). Every failure collapses to `false`, never a panic on a
+    /// Whether the session is currently locked, and the desktop off every screen
+    /// (`org.icedtea.Compositor`'s `IsLocked`). [`Self::lock_screen`] tells of a
+    /// lock before that. Every failure collapses to `false`, never a panic on a
     /// foreign dispatch thread.
     fn is_locked(&self) -> bool;
     /// A tri-state lock-state read. The provided default delegates to

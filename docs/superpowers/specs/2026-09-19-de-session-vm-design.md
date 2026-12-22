@@ -150,6 +150,12 @@ process shows the desktop, or leaves the user without a way on.
   itself, through a private socket, before it opens the one for clients.
 - While locked it draws no part of the desktop, on any output, rather than cover
   it. Its shortcuts are off.
+- `IsLocked` and `SessionLockChanged` tell of the lock once every output that is
+  on has presented a frame without the desktop. Sleep waits for that. To sleep
+  unlocked is worse than to sleep late, so it waits for about as long as logind
+  lets it, 3 s of its 5 s with what the calls may take, also for a compositor
+  that is being restarted; it sleeps then all the same, and logs that the
+  session was not locked.
 - *The session daemon* starts a locker whenever the session is locked and has
   none, at once and then with a backoff of up to 30 s, on the socket of the
   compositor that runs now. It takes the compositor's word for whether a locker
@@ -166,6 +172,7 @@ process shows the desktop, or leaves the user without a way on.
 | It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
+| Suspend while the desktop is still on a screen | waits for it to be gone |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
@@ -174,8 +181,9 @@ process shows the desktop, or leaves the user without a way on.
 
 `wlr` 0.20.39 has no way to start out locked, hence the private client. It tells
 a locker that the session is locked only when every output is covered, those that
-are off included, hence the lighting; that goes once `wlr` leaves them out. It
-also draws every lock surface at the origin of the layout and in physical pixels,
+are off included, hence the lighting; that goes once `wlr` leaves them out. Nor does
+it pass on when a frame is presented: the compositor takes that from an output
+asking for the next one. It also draws every lock surface at the origin of the layout and in physical pixels,
 which only `wlr` can change: with several outputs, or a scale, the lock screen
 works but is misplaced.
 

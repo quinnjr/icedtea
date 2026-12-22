@@ -1988,8 +1988,8 @@ fn session_lock_locks_isolates_input_and_unlocks() {
     let pre_lock_keys = app.key_events();
 
     // A3: the harness's lock-state read, sent straight onto `cmd_tx` as
-    // `DbCommand::SessionLocked` (the same command the production
-    // `IsLocked()` wire method forwards), must report false before any
+    // `DbCommand::LockScreen` (the same command the production
+    // `LockScreen()` wire method forwards), must report false before any
     // locker takes the lock. This path does NOT exercise zbus serialization
     // or dispatch -- that is covered by `dbus.rs`'s live-bus
     // `is_locked_and_session_lock_changed_round_trip_over_a_session_bus`.

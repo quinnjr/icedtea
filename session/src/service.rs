@@ -230,8 +230,12 @@ impl SessionInterface {
     /// compositor is reported as such without burning the whole budget on
     /// dispatch threads.
     fn confirm_locked(&self) -> LockConfirm {
-        match crate::flow::poll_until_locked(&*self.wm, self.lock_confirm_budget, LOCK_CONFIRM_POLL)
-        {
+        match crate::flow::poll_until_locked(
+            &*self.wm,
+            self.lock_confirm_budget,
+            LOCK_CONFIRM_POLL,
+            crate::flow::UNREACHABLE_POLLS,
+        ) {
             LockState::Locked => LockConfirm::Confirmed,
             LockState::Unlocked => LockConfirm::TimedOut,
             LockState::Unreachable => LockConfirm::Unreachable,

@@ -39,10 +39,13 @@ use crate::wm_client::{LockScreen, LockState, WmClient};
 
 /// How often the bounded pre-sleep wait re-checks `IsLocked()`.
 pub const SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Hard ceiling on the pre-sleep wait (spec Decision 5) — comfortably inside
-/// logind's 5s default `InhibitDelayMaxSec`. A single in-flight `IsLocked` call
-/// may overshoot this by up to [`crate::wm_client::COMPOSITOR_CALL_TIMEOUT`]; the two together
-/// stay under 5s (pinned by a unit test).
+/// Hard ceiling on the pre-sleep wait (spec Decision 5). To sleep unlocked is
+/// worse than to sleep late: whoever opens the lid sees the desktop. So this
+/// waits about as long as logind lets anyone, which is 5s by default
+/// (`InhibitDelayMaxSec`), and for less only if the session is locked. A single
+/// in-flight `IsLocked` call may overshoot this by up to
+/// [`crate::wm_client::COMPOSITOR_CALL_TIMEOUT`]; the two together stay under 5s
+/// (pinned by a unit test).
 pub const SLEEP_LOCK_BUDGET: Duration = Duration::from_secs(3);
 /// How often the locker-waiter thread checks whether the locker exited.
 const LOCKER_WAIT_POLL: Duration = Duration::from_millis(20);
@@ -50,11 +53,11 @@ const LOCKER_WAIT_POLL: Duration = Duration::from_millis(20);
 /// our own just-unlocked locker to exit (and its waiter to push the self-unlock
 /// marker) before concluding a `SessionLockChanged(false)` is external.
 const COMPOSITOR_UNLOCK_SETTLE_POLLS: u32 = 3;
-/// How many consecutive `LockState::Unreachable` polls the pre-sleep wait
-/// treats as inconclusive before treating the compositor as definitively
-/// unreachable. One transient 750ms call timeout must not release sleep
-/// seconds early, but a genuinely dead compositor must not burn the budget.
-const PRE_SLEEP_UNREACHABLE_POLLS: u64 = 3;
+/// How many `LockState::Unreachable` polls in a row mean that there is no
+/// compositor, for a caller that waits for the answer. The pre-sleep wait does
+/// not give up on one: a compositor that crashed is back in a second or two, and
+/// has the desktop on the screen by the time that the machine wakes up.
+pub(crate) const UNREACHABLE_POLLS: u64 = 3;
 /// How long after the end of a locker its unlock may still reach the compositor.
 const UNLOCK_SETTLE: Duration = Duration::from_millis(500);
 /// How long [`LockFlow::terminate_locker`] gives a `SIGKILL`ed locker to be
@@ -191,8 +194,7 @@ fn remove_self_unlock(state: &mut FlowState, generation: u64) {
 enum LockAttempt {
     /// A new locker was spawned; the lock is not confirmed yet.
     Spawned,
-    /// An earlier locker is still running, but the compositor has not
-    /// confirmed the lock yet.
+    /// An earlier locker is still running, but has not asked for the lock yet.
     AlreadyRunning,
     /// The compositor already reports locked.
     Locked,
@@ -341,8 +343,11 @@ impl LockFlow {
         // Policy is evaluated here (it is pure and cheap), but the lock
         // request and the bounded wait run on the worker. A policy no-op —
         // no locker configured, or `lock_before_sleep` disabled — must not
-        // delay sleep, so it releases immediately and spawns no worker.
-        if !self.should_request_lock(LockReason::PrepareForSleep) {
+        // delay sleep, so it releases immediately and spawns no worker. Unless
+        // someone else has locked, and the desktop may still be on a screen.
+        if !self.should_request_lock(LockReason::PrepareForSleep)
+            && !matches!(self.wm.lock_screen(), LockScreen::Locked { .. })
+        {
             self.release_sleep();
             return;
         }
@@ -517,7 +522,7 @@ impl LockFlow {
             .retain(|marker| marker.expires_at > now);
         let Some(marker) = guard.self_unlock_gens.pop_front() else {
             drop(guard);
-            if self.wm.lock_state() == LockState::Locked {
+            if matches!(self.wm.lock_screen(), LockScreen::Locked { .. }) {
                 tracing::warn!("asked to unlock from outside; only the lock screen can do that");
                 return;
             }
@@ -687,22 +692,22 @@ impl LockFlow {
     /// Re-read the lock state *immediately* before deciding, per the caller
     /// obligation in [`crate::policy`]. For *policy*, a locker already running
     /// counts as locked even if the compositor has not published the lock yet,
-    /// so a second near-simultaneous trigger cannot double-spawn; the outcome
-    /// still distinguishes "confirmed locked" from "just running" so the sleep
-    /// path can await confirmation.
+    /// so a second near-simultaneous trigger cannot double-spawn. The desktop
+    /// may still be on a screen then: the sleep path awaits
+    /// [`LockState::Locked`] for that.
     fn request_lock(&self, reason: LockReason) -> LockAttempt {
-        let confirmed = self.wm.is_locked();
+        let locked = matches!(self.wm.lock_screen(), LockScreen::Locked { .. });
         let running = self.locker_running();
         match policy::decide(
             reason,
-            confirmed || running,
+            locked || running,
             self.locker_command.is_some(),
             self.lock_before_sleep,
         ) {
             Decision::SpawnLocker => self.spawn_locker(),
             Decision::NoOp(why) => {
                 tracing::warn!(reason = ?reason, why, "not locking");
-                if confirmed {
+                if locked {
                     LockAttempt::Locked
                 } else if running {
                     LockAttempt::AlreadyRunning
@@ -908,7 +913,7 @@ impl LockFlow {
         };
         self.terminate_locker(&mut *slot.child);
         // Killing it unlocked nothing. Whatever it left locked gets another.
-        let unlocked = self.wm.lock_state() == LockState::Unlocked;
+        let unlocked = self.wm.lock_screen() == LockScreen::Unlocked;
         if unlocked {
             commit_unlock(&self.state, &*self.logind, generation);
         }
@@ -992,12 +997,12 @@ fn run_pre_sleep_lock(
         tracing::error!(%err, "Session.Lock call failed; suspend proceeding with session UNLOCKED");
         return;
     }
-    match poll_until_locked(&*wm, budget, poll_interval) {
+    match poll_until_locked(&*wm, budget, poll_interval, u64::MAX) {
         LockState::Locked => {}
         state => tracing::error!(
             ?state,
             budget_ms = budget.as_millis() as u64,
-            "suspend proceeding with session UNLOCKED"
+            "suspend proceeding with session UNLOCKED, or the desktop still on a screen"
         ),
     }
 }
@@ -1007,17 +1012,15 @@ fn run_pre_sleep_lock(
 /// ([`run_pre_sleep_lock`]) and [`crate::service::SessionInterface::confirm_locked`]
 /// so the two do not drift.
 ///
-/// A transient [`LockState::Unreachable`] (a single bounded call timeout) is
-/// inconclusive: it is retried up to [`PRE_SLEEP_UNREACHABLE_POLLS`] times
-/// before being treated as definitive, so one lost `IsLocked` reply cannot
-/// release sleep seconds early. A genuinely unreachable compositor still stops
-/// well inside the budget instead of burning it. On budget exhaustion the
+/// [`LockState::Unreachable`] is inconclusive until it was seen
+/// `unreachable_polls` times in a row. On budget exhaustion the
 /// return distinguishes "answered but never locked" ([`LockState::Unlocked`])
 /// from "could not be asked" ([`LockState::Unreachable`]).
 pub(crate) fn poll_until_locked<W: WmClient + ?Sized>(
     wm: &W,
     budget: Duration,
     interval: Duration,
+    unreachable_polls: u64,
 ) -> LockState {
     let deadline = Instant::now() + budget;
     let mut consecutive_unreachable: u64 = 0;
@@ -1028,7 +1031,7 @@ pub(crate) fn poll_until_locked<W: WmClient + ?Sized>(
             LockState::Unlocked => consecutive_unreachable = 0,
             LockState::Unreachable => {
                 consecutive_unreachable += 1;
-                if consecutive_unreachable >= PRE_SLEEP_UNREACHABLE_POLLS {
+                if consecutive_unreachable >= unreachable_polls {
                     return LockState::Unreachable;
                 }
             }
@@ -1098,11 +1101,11 @@ impl LockerExit {
     fn unlocked(&self) -> bool {
         let deadline = Instant::now() + UNLOCK_SETTLE;
         loop {
-            match self.wm.lock_state() {
-                LockState::Unlocked => return true,
-                LockState::Unreachable => return false,
-                LockState::Locked if Instant::now() >= deadline => return false,
-                LockState::Locked => std::thread::sleep(LOCKER_WAIT_POLL),
+            match self.wm.lock_screen() {
+                LockScreen::Unlocked => return true,
+                LockScreen::Unreachable => return false,
+                LockScreen::Locked { .. } if Instant::now() >= deadline => return false,
+                LockScreen::Locked { .. } => std::thread::sleep(LOCKER_WAIT_POLL),
             }
         }
     }
@@ -2004,12 +2007,56 @@ mod tests {
         );
     }
 
-    /// A persistently unreachable compositor is not a slow locker: after a
-    /// bounded number of consecutive `Unreachable` polls the wait gives up well
-    /// inside the budget and releases the delay inhibitor rather than burning
-    /// the whole budget and then misreporting it as "locker did not confirm".
+    /// Someone else has locked, and a screen shows the desktop until `hidden`.
+    #[derive(Default)]
+    struct ShowingWm {
+        hidden: AtomicBool,
+    }
+
+    impl WmClient for ShowingWm {
+        fn is_locked(&self) -> bool {
+            self.hidden.load(Ordering::SeqCst)
+        }
+
+        fn lock_screen(&self) -> LockScreen {
+            LockScreen::Locked { shown: true }
+        }
+
+        fn quit(&self) -> bool {
+            false
+        }
+    }
+
     #[test]
-    fn an_unreachable_compositor_releases_without_burning_the_budget() {
+    fn a_lock_that_is_yet_to_be_seen_holds_sleep_and_needs_no_other_locker() {
+        for command in [None, Some("sleep 30".to_string())] {
+            let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
+            let wm = Arc::new(ShowingWm::default());
+            let flow = LockFlow::with_timing(
+                logind.clone(),
+                wm.clone(),
+                command,
+                true,
+                Duration::from_millis(10),
+                Duration::from_secs(20),
+            );
+            flow.on_prepare_for_sleep(true);
+            flow.on_lock();
+            assert!(!flow.locker_running());
+            std::thread::sleep(Duration::from_millis(100));
+            let held = logind.live_inhibitors();
+            wm.hidden.store(true, Ordering::SeqCst);
+            assert!(
+                wait_until(|| logind.live_inhibitors() < held, Duration::from_secs(5)),
+                "sleep was not held until the desktop was gone"
+            );
+        }
+    }
+
+    /// A compositor that crashed is back soon, with the desktop: sleep waits for
+    /// that, and for the lock, but not for ever.
+    #[test]
+    fn sleep_waits_for_an_unreachable_compositor_within_the_budget() {
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         let flow = LockFlow::with_timing(
             logind.clone(),
@@ -2017,21 +2064,17 @@ mod tests {
             Some("sleep 30".to_string()),
             true,
             Duration::from_millis(10),
-            Duration::from_secs(2),
+            Duration::from_millis(400),
         );
 
         let start = Instant::now();
         flow.on_prepare_for_sleep(true);
 
         assert!(
-            wait_until(|| logind.live_inhibitors() == 1, Duration::from_millis(500)),
+            wait_until(|| logind.live_inhibitors() == 1, Duration::from_secs(5)),
             "the delay inhibitor was released"
         );
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "an unreachable compositor must not burn the budget: {:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() >= Duration::from_millis(400));
 
         flow.on_unlock();
     }

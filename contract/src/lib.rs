@@ -44,6 +44,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   records them in the ledger so a client can discover the surface.
 /// * `8` -- `LockScreen()->(bb)` (locked, and a lock screen is shown) and
 ///   `WaylandDisplay()->(s)`, for a session daemon that outlives a compositor.
+///   `IsLocked` and `SessionLockChanged(true)` wait until no screen shows the
+///   desktop any more; `LockScreen` tells of the lock from its request on.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method

@@ -752,15 +752,16 @@ impl Compositor {
             .expect("compositor never answered PopupsDismissed")
     }
 
-    /// Whether the session is currently locked, via
-    /// `wlr::Runtime::is_session_locked`. Blocks on the reply -- see
+    /// Whether the session is locked, though the desktop may still be on a
+    /// screen for a frame. Blocks on the reply -- see
     /// [`Self::inject_touch_down`]'s doc.
     pub fn session_locked(&self) -> bool {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(DbCommand::SessionLocked { reply: reply_tx });
-        reply_rx
+        self.send(DbCommand::LockScreen { reply: reply_tx });
+        let (locked, _) = reply_rx
             .recv_timeout(timeout())
-            .expect("compositor never answered SessionLocked")
+            .expect("compositor never answered LockScreen");
+        locked
     }
 
     /// Whether an IME is currently activated for a focused+enabled
@@ -5586,6 +5587,8 @@ impl SessionLockClient {
 pub enum OutputChange {
     Enable,
     Disable,
+    /// To a size and to one frame a second.
+    Slow,
     Resize(i32, i32),
     Scale(f64),
     Move(i32, i32),
@@ -5757,6 +5760,7 @@ impl OutputManagerClient {
             match change {
                 OutputChange::Enable | OutputChange::Disable => {}
                 OutputChange::Resize(width, height) => head.set_custom_mode(width, height, 0),
+                OutputChange::Slow => head.set_custom_mode(800, 600, 1000),
                 OutputChange::Scale(scale) => head.set_scale(scale),
                 OutputChange::Move(x, y) => head.set_position(x, y),
             }

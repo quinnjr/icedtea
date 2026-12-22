@@ -410,7 +410,7 @@ fn an_output_that_is_off_does_not_keep_the_locker_waiting() {
     drop(locker);
     as_before("after a crash");
     let idler = SessionLockClient::spawn(&socket).lock_without_covering();
-    assert_eq!(desktop_shows(&socket), [false, false], "both are lit");
+    assert!(!desktop_shows(&socket).contains(&true));
     assert_eq!(OutputManagerClient::outputs(&socket), before, "unannounced");
     as_before("after waiting for long enough");
     drop(idler);
@@ -456,4 +456,41 @@ fn outputs_are_powered_off_and_on_while_locked() {
     power.set(true);
     assert_eq!(OutputManagerClient::outputs(&socket), before);
     assert_eq!(desktop_shows(&socket), [true, true]);
+}
+
+/// Who asks may put the machine to sleep on the answer, with what the screen
+/// shows then for all to see when it wakes up.
+#[test]
+fn it_is_not_locked_while_an_output_still_shows_the_desktop() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let (_compositor, socket) = session.start_with_outputs(2);
+    OutputManagerClient::apply(&socket, "HEADLESS-2", OutputChange::Slow);
+    let is_locked = || session.call::<bool>("IsLocked").expect("the lock state");
+    for _ in 0..2 {
+        let mut locker = SessionLockClient::spawn(&socket);
+        locker.lock();
+        wait_for("the request", || session.lock_screen().0.then_some(()));
+        assert!(!is_locked(), "the slow output had no frame yet");
+        wait_for("the frame", || is_locked().then_some(()));
+        assert!(locker.wait_locked(), "never locked");
+        // There is no desktop to hide for the next one.
+        drop(locker);
+        wait_for("the locker to be missed", || {
+            (session.lock_screen() == (true, false)).then_some(())
+        });
+        let locker = locked_by_a_locker(&socket);
+        assert!(is_locked());
+        unlock(&session, locker);
+        assert!(!is_locked());
+    }
+
+    // An output that is gone shows nothing.
+    let mut locker = SessionLockClient::spawn(&socket);
+    locker.lock();
+    wait_for("the request", || session.lock_screen().0.then_some(()));
+    let mut power = OutputPowerClient::spawn(&socket, "HEADLESS-2");
+    power.set(false);
+    wait_for("the other output", || is_locked().then_some(()));
 }

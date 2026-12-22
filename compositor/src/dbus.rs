@@ -196,10 +196,9 @@ pub enum DbCommand {
     PopupsDismissed {
         reply: Sender<usize>,
     },
-    /// Read `wlr::Runtime::is_session_locked` via `wayland`'s runtime handle.
+    /// Whether the session is locked, and the desktop off every screen.
     /// Backs both `CompositorInterface::is_locked` (the production `IsLocked()`
-    /// D-Bus method) and the test harness's `session_locked()` round-trip. The
-    /// variant shape is unchanged from its original test-only form.
+    /// D-Bus method).
     SessionLocked {
         reply: Sender<bool>,
     },
