@@ -52,9 +52,22 @@ pub fn run<M: 'static, Msg: Clone + 'static>(
     size: (u32, u32),
     script: Vec<ScriptStep<Msg>>,
 ) -> Frames {
+    run_styled("", model, update, view, size, script)
+}
+
+/// [`run`], with `css` besides.
+fn run_styled<M: 'static, Msg: Clone + 'static>(
+    css: &str,
+    model: M,
+    update: fn(&mut M, Msg) -> Cmd<Msg>,
+    view: fn(&M) -> View<Msg>,
+    size: (u32, u32),
+    script: Vec<ScriptStep<Msg>>,
+) -> Frames {
     let clock = Rc::new(ManualClock::new());
+    let sheet = format!("{BUNDLED_ADWAITA_LIGHT}\n{css}");
     App::new(model, update, view)
-        .with_sheet(CompiledSheet::compile(BUNDLED_ADWAITA_LIGHT))
+        .with_sheet(CompiledSheet::compile(&sheet))
         .with_icons(icedtea_ui::icons::IconTheme::with_name_and_roots(
             "hicolor",
             Vec::new(),
@@ -287,7 +300,8 @@ fn clicking_a_link_in_a_label_fires_activate_link_with_its_uri() {
 fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
     // mutation: hit-test by `byte_at`, whose nearest caret for the right half
     // of the last letter is the one after the link; or leave the indent that
-    // `xalign` gives the text out of `link_at`.
+    // `xalign` gives the text out of `text_rect`; or hand `link_at` a content
+    // box without its place in the label.
     use icedtea_ui::view::builders::label;
     use icedtea_ui::widgets::label::LabelExt;
     use std::cell::RefCell;
@@ -305,10 +319,18 @@ fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
         let enter = InputEvent::pointer_enter(f64::from(x) + 0.5, 20.0, 1);
         [ScriptStep::Event(enter), button(true), button(false)]
     };
-    for xalign in [0.0, 0.5, 1.0] {
+    let padded = "label { padding: 0 0 0 30px; border-left: 7px solid black; }";
+    for (xalign, css) in [
+        (0.0, ""),
+        (0.5, ""),
+        (1.0, ""),
+        (0.0, padded),
+        (0.5, padded),
+    ] {
         let opened = Rc::new(RefCell::new(0));
         let run = |script| {
-            run(
+            run_styled(
+                css,
                 (xalign, Rc::clone(&opened)),
                 |model: &mut Model, ()| {
                     *model.1.borrow_mut() += 1;
@@ -346,9 +368,56 @@ fn a_link_is_clicked_where_it_is_drawn_to_the_end_of_its_last_letter() {
         let ends = (hit[0], hit[hit.len() - 1]);
         assert!(
             ends.0.abs_diff(first) <= 2 && ends.1.abs_diff(last) <= 2,
-            "at {xalign}: drawn {first}..{last}, clicked {ends:?}"
+            "at {xalign}, {css:?}: drawn {first}..{last}, clicked {ends:?}"
         );
     }
+}
+
+#[test]
+fn a_click_in_a_text_view_puts_the_caret_where_the_letter_is_drawn() {
+    // mutation: hit-test `local_rect` of the `text` node again, which has none,
+    // and every letter lands at the start; or leave the padding in the point.
+    use icedtea_ui::view::builders::text_view;
+    use std::cell::RefCell;
+
+    type Model = Rc<RefCell<String>>;
+    let click = |x: f64| {
+        let typed = Model::default();
+        let button = |pressed| {
+            ScriptStep::Event(InputEvent::PointerButton {
+                button: 0x110,
+                pressed,
+                serial: 2,
+                time_ms: 0,
+            })
+        };
+        run_styled(
+            "textview { padding: 0 0 0 50px; }",
+            Rc::clone(&typed),
+            |model: &mut Model, text: String| {
+                *model.borrow_mut() = text;
+                Cmd::None
+            },
+            |_: &Model| {
+                text_view("WWWW")
+                    .hexpand(true)
+                    .halign(icedtea_ui::layout::Align::Fill)
+                    .on_change(str::to_owned)
+            },
+            (240, 40),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(x, 20.0, 1)),
+                button(true),
+                button(false),
+                ScriptStep::Event(InputEvent::Key(key_char('z', 52))),
+            ],
+        );
+        let text = typed.borrow().clone();
+        text.find('z').expect("typed")
+    };
+    assert_eq!([51.0, 230.0].map(click), [0, 4]);
+    let inside = click(70.0);
+    assert!((1..=2).contains(&inside), "20 px into the text: {inside}");
 }
 
 #[test]

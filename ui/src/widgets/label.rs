@@ -25,7 +25,7 @@ use crate::text::{
 };
 use crate::view::controller::{Controller, DndState, Event, EventCx, PaintCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, Universal};
+use crate::widgets::{PointerState, Universal, content_rect_local, local_rect};
 
 /// A `GtkLabel` showing `text`.
 #[must_use]
@@ -219,16 +219,20 @@ impl LabelC {
         self.lines
     }
 
-    /// How far from the left of a content box `width` wide the paragraph is
-    /// drawn.
-    fn indent(&self, width: f32) -> f32 {
-        let (text_w, _) = self.layout.size();
-        (width - text_w).max(0.0) * self.xalign.clamp(0.0, 1.0)
+    /// Where the paragraph is in a label with this `content` box, in the space
+    /// that is given in. It is drawn there, and there its links are.
+    fn text_rect(&self, content: Rect) -> Rect {
+        let (width, height) = self.layout.size();
+        let slack = (content.width - width).max(0.0);
+        let indent = slack * self.xalign.clamp(0.0, 1.0);
+        Rect::new(content.x + indent, content.y, width, height)
     }
 
-    /// The link drawn at `local`, in a content box `width` wide.
-    fn link_at(&self, local: (f32, f32), width: f32) -> Option<usize> {
-        let (x, y) = (local.0 - self.indent(width), local.1);
+    /// The link drawn at `point` of a label with this `content` box, both in
+    /// the same space.
+    fn link_at(&self, point: (f32, f32), content: Rect) -> Option<usize> {
+        let text = self.text_rect(content);
+        let (x, y) = (point.0 - text.x, point.1 - text.y);
         self.links.iter().position(|(range, _)| {
             let rects = self.layout.selection_rects(range.clone());
             rects
@@ -423,15 +427,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
-        let alloc = cx.tree.allocation(cx.node).map(|a| a.content_box);
-        let clicked = self.pointer.observe(
-            cx.node,
-            ev,
-            alloc.map(|r| Rect::new(0.0, 0.0, r.width, r.height)),
-        );
-        let under = match (ev, alloc) {
+        // The label itself is hovered and pressed all over, padding and all.
+        let clicked = self
+            .pointer
+            .observe(cx.node, ev, local_rect(cx.tree, cx.node, cx.node));
+        let under = match (ev, content_rect_local(cx.tree, cx.node)) {
             (Event::PointerMotion { local } | Event::PointerUp { local, .. }, Some(content)) => {
-                self.link_at(*local, content.width)
+                self.link_at(*local, content)
             }
             _ => None,
         };
@@ -484,9 +486,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for LabelC {
         style: &ComputedStyle,
         _cx: &mut PaintCx<'_>,
     ) -> bool {
-        let content = alloc.content_box;
-        let x = content.x + self.indent(content.width);
-        self.layout.draw(canvas, (x, content.y), style.color());
+        let text = self.text_rect(alloc.content_box);
+        self.layout.draw(canvas, (text.x, text.y), style.color());
         true
     }
 }

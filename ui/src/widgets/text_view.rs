@@ -29,7 +29,7 @@ use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{UndoStack, clamp_to_boundary};
-use crate::widgets::{PointerState, local_rect, shift_event};
+use crate::widgets::{PointerState, content_rect_local, shift_event};
 use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
@@ -454,7 +454,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             cx.focus
                 .set_focus(Some(cx.node), crate::window::focus::FocusCause::Pointer);
         }
-        if let Some(rect) = local_rect(cx.tree, cx.node, &self.text_node) {
+        // Not `local_rect` of `text_node`: that has no place in the layout, and
+        // the caret never went where the click was (see `EntryC::on_event`).
+        if let Some(rect) = content_rect_local(cx.tree, cx.node) {
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
                 &self.text_node,
