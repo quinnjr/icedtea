@@ -48,7 +48,7 @@ use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
-use crate::widgets::{Universal, focus_on_press, local_rect, mirror_focus, prop_i64};
+use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, mirror_focus, prop_i64};
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// Is page `index` (of `total`) flagged in `mask`? See the module doc for
@@ -211,6 +211,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSwitcherC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         focus_on_press(ev, cx);
         if let Some(button) = self.buttons.get(self.selected) {
             mirror_focus(ev, cx, button);

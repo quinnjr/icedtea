@@ -25,8 +25,8 @@ use crate::text::FontQuery;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    FontLevel, PointerState, WidgetEnum, focus_on_press, local_rect, mirror_focus, set_container,
-    set_text, shift_event,
+    FontLevel, PointerState, WidgetEnum, focus_on_press, is_for_child, local_rect, mirror_focus,
+    set_container, set_text, shift_event,
 };
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 
@@ -329,6 +329,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for FontDialogC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         focus_on_press(ev, cx);
         let next = match ev {
             Event::PointerDown { button, local, .. }

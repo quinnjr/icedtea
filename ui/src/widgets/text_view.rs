@@ -29,7 +29,9 @@ use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{UndoStack, clamp_to_boundary};
-use crate::widgets::{PointerState, local_rect, shift_event};
+use crate::widgets::{
+    PointerState, focus_on_press, is_for_child, left_press, local_rect, shift_event,
+};
 use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::pointer::Kinetic;
@@ -451,24 +453,20 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Left button only, exactly as `GenericC` gates it
         // (`view/controller.rs`): a right- or middle-click neither focuses a
         // GTK text view nor moves its caret.
-        let left_press = matches!(
-            ev,
-            Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT
-        );
-        if left_press {
-            // GTK grabs focus to a clicked focusable widget itself; the
-            // generic controller does this for every widget it owns
-            // (`view/controller.rs`'s `GenericC`), but a dedicated
-            // `Controller` — this one included — must repeat it, since
-            // nothing above `Controller::on_event` grants focus on click
-            // (plan reconciliation: the plan's `on_event` omitted this, and
-            // without it `TextView` could never receive keyboard focus).
-            cx.focus
-                .set_focus(Some(cx.node), crate::window::focus::FocusCause::Pointer);
-        }
+        // GTK grabs focus to a clicked focusable widget itself; the
+        // generic controller does this for every widget it owns
+        // (`view/controller.rs`'s `GenericC`), but a dedicated
+        // `Controller` — this one included — must repeat it, since
+        // nothing above `Controller::on_event` grants focus on click
+        // (plan reconciliation: the plan's `on_event` omitted this, and
+        // without it `TextView` could never receive keyboard focus).
+        focus_on_press(ev, cx);
         if let Some(rect) = local_rect(cx.tree, cx.node, &self.text_node) {
             let shifted = shift_event(ev, rect);
             self.pointer.observe(
@@ -476,9 +474,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted
-                && left_press
-            {
+            if let Some(local) = left_press(&shifted) {
                 self.cursor = clamp_to_boundary(&self.buffer, self.layout.byte_at(local));
                 self.anchor = None;
                 self.sync_selection();
@@ -486,8 +482,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             }
         }
         if let Event::Key(key) = ev {
+            let caret = (self.cursor, self.anchor);
             let changed = self.apply_key(key, cx.clock.now());
             self.sync_selection();
+            // As much its own as a letter is.
+            cx.handled |= (self.cursor, self.anchor) != caret;
             if changed {
                 cx.handled = true;
                 self.ime_resync(cx);

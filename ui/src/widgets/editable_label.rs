@@ -18,9 +18,8 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::cmd::Cmd;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::PointerState;
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::window::focus::FocusCause;
+use crate::widgets::{PointerState, focus_on_press, is_for_child};
 
 /// The floor under a measured width — `EntryC`'s own `CARET_WIDTH_PX`, so an
 /// empty label stays clickable instead of measuring to zero.
@@ -124,6 +123,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use xkbcommon::xkb::keysyms;
         // Plan reconciliation: the plan's `on_event` never granted keyboard
         // focus at all, the same gap `Entry`/`TextView` had — without this
@@ -132,9 +134,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EditableLabelC {
         // since `InputEvent::Key` only routes to `FocusRing::focus()` and
         // that only ever moves from a click, `Cmd::Focus`, or a keyboard
         // binding (contract §11 E — matching the note in `entry.rs`).
-        if matches!(ev, Event::PointerDown { .. }) {
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        focus_on_press(ev, cx);
         // Space, which Return below does as well.
         if matches!(ev, Event::Activate) && !self.editing {
             self.start(cx);

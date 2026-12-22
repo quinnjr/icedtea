@@ -32,8 +32,8 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, focus_on_press, keep_node,
-    shift_event,
+    Adjustment, Mark, Orientation, PointerState, Position, WidgetEnum, focus_on_press,
+    is_for_child, keep_node, shift_event,
 };
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 use crate::window::keyboard::Mods;
@@ -407,6 +407,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScaleC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // `trough`/`slider`/`highlight` are subnodes this controller owns
         // directly rather than `View` children (see `ProgressBarC::measure`'s
         // note on the identical gap): they never get a taffy box of their

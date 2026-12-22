@@ -17,10 +17,9 @@ use std::time::Duration;
 
 use crate::css::node::Node;
 use crate::css::value::image::IconRef;
-use crate::view::controller::{Controller, DndState, Event, EventCx, Phase};
+use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, Universal, keep_node};
-use crate::window::focus::FocusCause;
+use crate::widgets::{PointerState, Universal, focus_on_press, keep_node};
 
 /// How long `.keyboard-activating` stays on after Space or Enter.
 const ACTIVATE_FLASH: Duration = Duration::from_millis(120);
@@ -239,12 +238,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        // A press on a child (a row's icon or name) passes through here on the
-        // way down too. Completing the click then would end the dispatch
-        // before the raw `on_pointer_up` handlers, which fire on the way back.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
@@ -252,17 +245,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
             .tree
             .allocation(cx.node)
             .map(|a| crate::layout::Rect::new(0.0, 0.0, a.border_box.width, a.border_box.height));
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Reconciliation (Task 8 fix-round): a click on a `GtkButton`
-            // must also grant it keyboard focus, matching `Entry`/
-            // `SearchEntry`/`PasswordEntry`/`SpinButton`/`EditableLabel`'s
-            // own `PointerDown` handling in this same crate — without this
-            // no button (including a settings page's "Set" binding-capture
-            // button) can ever become the node a subsequent key event is
-            // routed to, since `deliver`'s D19 rule stops all bubbling once
-            // this controller marks a target-phase event handled below.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        // Reconciliation (Task 8 fix-round): a click on a `GtkButton`
+        // must also grant it keyboard focus, matching `Entry`/
+        // `SearchEntry`/`PasswordEntry`/`SpinButton`/`EditableLabel`'s
+        // own `PointerDown` handling in this same crate — without this
+        // no button (including a settings page's "Set" binding-capture
+        // button) can ever become the node a subsequent key event is
+        // routed to, since `deliver`'s D19 rule stops all bubbling once
+        // this controller marks a target-phase event handled below.
+        focus_on_press(ev, cx);
         if self.pointer.observe(cx.node, ev, bounds) {
             cx.handled = true;
             return cx

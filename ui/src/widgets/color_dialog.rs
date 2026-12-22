@@ -28,7 +28,8 @@ use crate::layout::{ChildLayout, Rect};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::{
-    ColorDialogSpec, PointerState, focus_on_press, local_rect, mirror_focus, shift_event,
+    ColorDialogSpec, PointerState, focus_on_press, is_for_child, local_rect, mirror_focus,
+    shift_event,
 };
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 
@@ -432,6 +433,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColorDialogC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Hit-tested against the very geometry `paint` draws -- `grid()` over
         // the content box -- and not against the `colorswatch` subnodes'
         // allocations: those are taffy children the real render loop sizes

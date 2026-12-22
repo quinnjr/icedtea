@@ -64,7 +64,6 @@
 //!   interaction tests bypass the placeholder.
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Container, LayoutTree, Rect};
-use crate::view::controller::Phase;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
@@ -321,11 +320,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for FlowBoxC {
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 
-        // What is in a child comes first: a button there is pressed, not the
-        // child.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
         if self.rubberband.is_none() {
             // The children come and go without a word to this controller.
             self.children = self.node.children();

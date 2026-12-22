@@ -24,13 +24,13 @@ use std::cell::RefCell;
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container};
 use crate::view::cmd::Cmd;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props};
 use crate::widgets::types::Decoration;
 use crate::widgets::{Universal, props_of, set_container};
 use crate::window::SurfaceStates;
 use crate::window::focus::FocusRing;
-use crate::window::keyboard::Mods;
+use crate::window::keyboard::{KeyEvent, Mods};
 
 /// `Kind::Window`'s controller.
 pub struct WindowC {
@@ -195,6 +195,17 @@ impl<Msg: Clone + 'static> crate::view::View<Msg> {
     }
 }
 
+/// What `key` does to a window.
+fn shortcut<Msg>(key: &KeyEvent) -> Option<Cmd<Msg>> {
+    use xkbcommon::xkb::keysyms;
+    match (u32::from(key.keysym), key.effective_mods()) {
+        (keysyms::KEY_F4, Mods::ALT) => Some(Cmd::CloseWindow),
+        (keysyms::KEY_F10, Mods::LOGO) => Some(Cmd::ToggleMaximized),
+        (keysyms::KEY_h, Mods::ALT) => Some(Cmd::Minimize),
+        _ => None,
+    }
+}
+
 impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
     fn kind(&self) -> Kind {
         Kind::Window
@@ -254,6 +265,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
         }
     }
 
+    /// A shortcut is the window's whatever has the focus: an entry would write
+    /// the letter of one.
+    fn captures(&self, ev: &Event) -> bool {
+        matches!(ev, Event::Key(key) if key.pressed && shortcut::<Msg>(key).is_some())
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         match ev {
             Event::Configure { states, .. } => {
@@ -263,17 +280,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
             Event::Key(key) if key.pressed => {
                 use xkbcommon::xkb::keysyms;
                 let sym = u32::from(key.keysym);
-                let mods = key.effective_mods();
-                let cmd = if sym == keysyms::KEY_F4 && mods == Mods::ALT {
-                    Some(Cmd::CloseWindow)
-                } else if sym == keysyms::KEY_F10 && mods == Mods::LOGO {
-                    Some(Cmd::ToggleMaximized)
-                } else if sym == keysyms::KEY_h && mods == Mods::ALT {
-                    Some(Cmd::Minimize)
-                } else {
-                    None
-                };
-                if let Some(cmd) = cmd {
+                if let Some(cmd) = shortcut(key) {
                     // The compositor owns window state; the toolkit only
                     // asks. Hiding the surface here would desynchronise it.
                     cx.cmds.push(cmd);
@@ -283,7 +290,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for WindowC {
                     s if s == keysyms::KEY_Return
                         || s == keysyms::KEY_KP_Enter
                         || s == keysyms::KEY_ISO_Enter
-                ) && let Some(default) = self.default_widget.borrow().clone()
+                ) && cx.phase == Phase::Target
+                    && let Some(default) = self.default_widget.borrow().clone()
                 {
                     cx.cmds.push(Cmd::Focus(default));
                     cx.handled = true;

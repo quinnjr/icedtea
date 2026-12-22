@@ -973,9 +973,7 @@ mod tests {
                 };
                 if list == Kind::ListBox {
                     // Not before what is in the row has had it.
-                    cx.phase = Phase::Capture;
-                    built[0].controller.on_event(&down, &mut cx);
-                    assert!(!cx.handled);
+                    assert!(!built[0].controller.captures(&down));
                     cx.phase = Phase::Bubble;
                 }
                 let mut said = built[0].controller.on_event(&down, &mut cx);

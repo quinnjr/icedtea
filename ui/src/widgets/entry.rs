@@ -20,8 +20,10 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, DndState, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState, UndoStack};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
-use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
+use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 use crate::window::popup::PopupKey;
 
@@ -289,12 +291,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
         }
         // An icon press reports its index and consumes the event. One that
         // nobody listens to is a press on the entry.
-        if let Event::PointerDown { local, .. } = ev
+        if let Some(local) = left_press(ev)
             && let Some(content) = content_rect_local(cx.tree, cx.node)
             && let Some(index) = (0..2).find(|&side| {
                 self.icon_rect(side, content).is_some_and(|r| {
@@ -306,13 +311,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             cx.handled = true;
             return vec![msg];
         }
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, matching the same gap `TextView` had (see that
-            // controller's own note) — without this an `Entry` could never
-            // receive keyboard focus by any means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, matching the same gap `TextView` had (see that
+        // controller's own note) — without this an `Entry` could never
+        // receive keyboard focus by any means.
+        focus_on_press(ev, cx);
         // The caret follows the click.
         //
         // This hit-tested `local_rect(cx.tree, cx.node, &self.edit.text_node)`,
@@ -344,7 +347,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 self.edit.cursor = self.edit.buffer_offset_at(local);
                 self.edit.anchor = None;
                 cx.handled = true;

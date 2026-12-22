@@ -39,7 +39,7 @@ use crate::css::node::{Node, PseudoStates};
 use crate::view::{BuildCx, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::list_box::ListBoxC;
 use crate::widgets::stack_switcher::needs_attention_bit;
-use crate::widgets::{Universal, focus_on_press, local_rect, prop_i64, shift_event};
+use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, prop_i64, shift_event};
 
 /// A fresh sidebar `row`. Navigation-sidebar rows are activatable; the rows
 /// present at [`StackSidebarC::build`] pick that class up from
@@ -270,6 +270,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackSidebarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         let Some(rect) = local_rect(cx.tree, &self.node, &self.list_node) else {
             return Vec::new();
         };

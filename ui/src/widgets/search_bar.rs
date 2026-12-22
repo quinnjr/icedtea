@@ -154,6 +154,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchBarC {
         }
     }
 
+    /// The first letter of a search, which is for the entry as well.
+    fn captures(&self, ev: &Event) -> bool {
+        let typed = matches!(ev, Event::Key(key) if key.pressed && is_printable(key));
+        typed && self.key_capture && !self.revealer.revealed
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let closed = self.close.as_ref().is_some_and(|close| {
             local_rect(cx.tree, cx.node, close).is_some_and(|rect| {

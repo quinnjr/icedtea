@@ -33,7 +33,7 @@ use std::rc::Rc;
 use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
 use crate::layout::Rect;
-use crate::view::controller::{Controller, Event, EventCx, Phase};
+use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::{
@@ -271,11 +271,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for MenuButtonC {
                 return Vec::new();
             }
             // From inside the menu too, whose focus would go with it.
-            Event::Key(key)
-                if self.open
-                    && cx.phase != Phase::Capture
-                    && window_binding(key) == Some(Binding::Dismiss) =>
-            {
+            Event::Key(key) if self.open && window_binding(key) == Some(Binding::Dismiss) => {
                 self.toggle(cx);
                 if can_focus(cx.node) {
                     cx.focus.set_focus(Some(cx.node), FocusCause::Keyboard);

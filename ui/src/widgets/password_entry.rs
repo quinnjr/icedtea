@@ -19,8 +19,10 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
-use crate::window::focus::{FOCUSABLE_CLASS, FocusCause};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
+use crate::window::focus::FOCUSABLE_CLASS;
 use crate::window::keyboard::Mods;
 
 /// A `GtkPasswordEntry` holding `text`.
@@ -145,6 +147,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Plan reconciliation: the plan hit-tested the peek icon with
         // `local_rect(cx.tree, cx.node, &peek)`, the same helper `Entry`'s
         // icon-press uses — but `peek`/`caps_node` are subnodes this
@@ -184,14 +189,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 return Vec::new();
             }
         }
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, the same gap `Entry`, `TextView` and `SearchEntry`
-            // (this task, see its own note) had — without this a
-            // `PasswordEntry` could never receive keyboard focus by any
-            // means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, the same gap `Entry`, `TextView` and `SearchEntry`
+        // (this task, see its own note) had — without this a
+        // `PasswordEntry` could never receive keyboard focus by any
+        // means.
+        focus_on_press(ev, cx);
         if let Some(content) = content {
             // The text occupies the content box less whatever the peek band
             // reserves at its right (see `measure` below).
@@ -213,7 +216,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 // Plan reconciliation: neither controller in the plan places
                 // the caret on click; `Entry` and `SearchEntry` both do (their
                 // own notes), and a `PasswordEntry` behaving differently from

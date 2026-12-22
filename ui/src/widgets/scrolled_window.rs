@@ -854,11 +854,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ScrolledWindowC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        // Capture visits the outermost container first: acting there would
-        // take the wheel away from a scroller nested inside this one.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
         self.adopt_extent(cx.tree);
         let scroll = match ev {
             Event::Scroll(scroll) => scroll,

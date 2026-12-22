@@ -31,7 +31,7 @@ use std::rc::Rc;
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, Rect};
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::window::WindowC;
 use crate::widgets::{
@@ -233,9 +233,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
         }
     }
 
+    fn captures(&self, ev: &Event) -> bool {
+        <WindowC as Controller<Msg>>::captures(&self.window, ev)
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut msgs = <WindowC as Controller<Msg>>::on_event(&mut self.window, ev, cx);
         focus_on_press(ev, cx);
+        // The keyboard is at a button while the dialog itself has the focus,
+        // not something in it.
+        let own = cx.phase == Phase::Target;
         if matches!(ev, Event::Activate)
             && let Some(at) = self.current()
         {
@@ -243,6 +250,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
             msgs.extend(cx.handlers.fire_index(EventKind::Response, at));
         }
         if let Event::Key(key) = ev
+            && own
             && let Some(at) = self.current()
             && let Some(Binding::Move(dir @ (FocusDirection::Left | FocusDirection::Right))) =
                 window_binding(key)
@@ -283,12 +291,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
             let sym = u32::from(key.keysym);
             let target = if sym == keysyms::KEY_Escape {
                 Some(self.cancel_button)
-            } else if matches!(
-                sym,
-                s if s == keysyms::KEY_Return
-                    || s == keysyms::KEY_KP_Enter
-                    || s == keysyms::KEY_ISO_Enter
-            ) {
+            } else if own
+                && matches!(
+                    sym,
+                    s if s == keysyms::KEY_Return
+                        || s == keysyms::KEY_KP_Enter
+                        || s == keysyms::KEY_ISO_Enter
+                )
+            {
                 Some(self.cursor.or(self.default_button))
             } else {
                 None

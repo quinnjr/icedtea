@@ -56,7 +56,9 @@ use crate::layout::{BoxDirection, Container, LayoutTree, Rect};
 use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props};
 use crate::widgets::types::{ItemFactory, Selection, SelectionMode};
-use crate::widgets::{Universal, focus_on_press, local_rect, prop_bool, prop_u16, set_container};
+use crate::widgets::{
+    Universal, focus_on_press, is_for_child, local_rect, prop_bool, prop_u16, set_container,
+};
 use crate::window::pointer::{Kinetic, Scroll, ScrollSource};
 
 /// Rows kept beyond the viewport, above and below, so a one-pixel scroll
@@ -598,6 +600,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListViewC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use crate::window::keyboard::Mods;
         use xkbcommon::xkb::keysyms;
 

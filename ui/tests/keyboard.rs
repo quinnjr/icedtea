@@ -16,7 +16,7 @@ use icedtea_ui::layout::Align;
 use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::app::{Frames, ScriptStep};
 use icedtea_ui::view::builders as w;
-use icedtea_ui::view::{App, Cmd, Kind, View};
+use icedtea_ui::view::{App, Cmd, EventKind, Handler, Kind, Prop, PropName, View};
 use icedtea_ui::widgets::button::ButtonExt;
 use icedtea_ui::widgets::menu_button::MenuButtonExt;
 use icedtea_ui::widgets::popover::PopoverExt;
@@ -24,8 +24,10 @@ use icedtea_ui::widgets::scale::ScaleExt;
 use icedtea_ui::widgets::search_bar::SearchBarExt;
 use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
 use icedtea_ui::widgets::types::SelectionMode;
+use icedtea_ui::widgets::window::window;
 use icedtea_ui::widgets::{Orientation, Position};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+use icedtea_ui::window::layer::BTN_LEFT;
 use icedtea_ui::window::{InputEvent, SurfaceTarget};
 use icedtea_ui::{BUNDLED_ADWAITA_DARK, BUNDLED_ADWAITA_LIGHT};
 use xkbcommon::xkb::{self, keysyms};
@@ -40,6 +42,8 @@ enum Do {
     /// The same with others held.
     With(Mods, u32),
     Click(f64, f64),
+    /// The same with the right button.
+    RightClick(f64, f64),
 }
 
 const TAB: Do = Do::Key(keysyms::KEY_Tab);
@@ -106,7 +110,8 @@ fn play<Msg: Clone + Debug + 'static>(
                     keycode: 0,
                     keysym,
                     base: keysym,
-                    utf8: None,
+                    // With one held that is the letter still.
+                    utf8: (!mods.is_empty()).then(|| xkb::keysym_to_utf8(keysym)),
                     mods,
                     consumed: Mods::empty(),
                     pressed,
@@ -115,7 +120,11 @@ fn play<Msg: Clone + Debug + 'static>(
                     time_ms: 0,
                 }))
             })),
-            Do::Click(x, y) => {
+            Do::Click(x, y) | Do::RightClick(x, y) => {
+                let button = match act {
+                    Do::Click(..) => BTN_LEFT,
+                    _ => BTN_LEFT + 1,
+                };
                 steps.push(ScriptStep::Event(InputEvent::PointerEnter {
                     x,
                     y,
@@ -124,7 +133,7 @@ fn play<Msg: Clone + Debug + 'static>(
                 }));
                 steps.extend([true, false].map(|pressed| {
                     ScriptStep::Event(InputEvent::PointerButton {
-                        button: icedtea_ui::window::layer::BTN_LEFT,
+                        button,
                         pressed,
                         serial: 4,
                         time_ms: 0,
@@ -330,6 +339,229 @@ fn rows() -> icedtea_ui::widgets::types::ItemFactory {
     icedtea_ui::widgets::types::ItemFactory::label_only()
 }
 
+/// The gallery's sample of `kind`, open if it can be, with `child` in it as the
+/// last there is, and telling everything that happens to it.
+fn around(kind: Kind, child: View<GalleryMsg>) -> View<GalleryMsg> {
+    let says = move |what: String| GalleryMsg::Changed(kind, what);
+    let mut view = own(kind)
+        .prop(PropName::Expanded, Prop::Bool(true))
+        .prop(PropName::Reveal, Prop::Bool(true))
+        .width_request(280)
+        .height_request(240);
+    for event in EventKind::ALL {
+        let name = move |of: String| says(format!("{event:?} {of}"));
+        view = match event {
+            EventKind::Click | EventKind::Close => view.on(*event, Handler::Unit(name("".into()))),
+            EventKind::Activate | EventKind::Selected | EventKind::PageChanged => view.on(
+                *event,
+                Handler::Index(Rc::new(move |i| name(i.to_string()))),
+            ),
+            EventKind::Response => view.on(
+                *event,
+                Handler::Index(Rc::new(move |i| name(i.to_string()))),
+            ),
+            EventKind::ValueChanged => view.on(
+                *event,
+                Handler::Float(Rc::new(move |x| name(x.to_string()))),
+            ),
+            EventKind::Toggle | EventKind::Expanded => view.on(
+                *event,
+                Handler::Bool(Rc::new(move |on| name(on.to_string()))),
+            ),
+            EventKind::Change => view.on(
+                *event,
+                Handler::Text(Rc::new(move |text| name(text.into()))),
+            ),
+            _ => view,
+        };
+    }
+    view.child(child)
+}
+
+/// The middle of what is blue in the first of `frames`.
+fn blue(frames: &Frames) -> Option<(f64, f64)> {
+    let mut all = (0..SIZE.1)
+        .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
+        .filter(|&(x, y)| frames.pixel(0, x, y) == Some((0, 0, 255, 255)));
+    let first = all.next()?;
+    let last = all.next_back()?;
+    Some((
+        f64::from(first.0 + last.0) / 2.0,
+        f64::from(first.1 + last.1) / 2.0,
+    ))
+}
+
+/// What is in a widget comes before it, whatever that has a use for: a press,
+/// the focus, and every key while the focus is there.
+///
+/// Mutation check: have `deliver` ask no `captures`, or `is_for_child` say no,
+/// or the `AlertDialog`, the `Paned` or the `PopoverMenu` take keys that were
+/// not for itself.
+#[test]
+fn what_is_in_a_widget_has_its_keys_and_presses_first() {
+    let sheet = "button, row, tab { min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); color: transparent;
+            min-width: 40px; min-height: 24px; }";
+    let says = |text: &str| GalleryMsg::Search(text.to_owned());
+    let mut hidden = Vec::new();
+    for kind in own_kinds() {
+        let with = move |child: View<GalleryMsg>| match kind {
+            // The gallery's says where the pointer is.
+            Kind::DrawingArea => View::new(kind).child(child),
+            Kind::Stack => w::stack([child]),
+            Kind::Notebook => w::notebook([w::notebook_tab("x", child)]),
+            Kind::ListBox => around(kind, w::list_box_row(child)),
+            Kind::FlowBox => around(kind, View::new(Kind::FlowBoxChild).child(child)),
+            _ => around(kind, child),
+        };
+        let entry = move || {
+            let child = w::entry("abc")
+                .on_activate(says("enter"))
+                .on_change(says)
+                .on_focus_in(says("in"));
+            with(child.class("it"))
+        };
+        let button = move || {
+            let child = w::button("").on_click(says("click"));
+            with(child.class("it"))
+        };
+        let Some((x, y)) = blue(&play(sheet, entry, &[]).1) else {
+            hidden.push(kind);
+            continue;
+        };
+        let click = [Do::Click(x, y)];
+        let back = Do::Key(keysyms::KEY_BackSpace);
+        let keys = [END, LEFT, back, RIGHT, back, RETURN];
+        assert_eq!(
+            play(sheet, entry, &[&click, &keys[..]].concat()).0,
+            ["Search(in)", "Search(ac)", "Search(a)", "Search(enter)"],
+            "an entry in a {kind:?}"
+        );
+        // These go from child to child by the keys that a button leaves.
+        let goes_on = matches!(kind, Kind::ListBox | Kind::FlowBox);
+        let arrows: &[Do] = if goes_on {
+            &[]
+        } else {
+            &[LEFT, RIGHT, UP, DOWN, HOME, END]
+        };
+        assert_eq!(
+            play(sheet, button, &[&click, arrows, &[SPACE, RETURN]].concat()).0,
+            ["Search(click)"; 3],
+            "a button in a {kind:?}"
+        );
+    }
+    // They have no room for one.
+    let without = [
+        Kind::DropDown,
+        Kind::ColorDialogButton,
+        Kind::ColorDialog,
+        Kind::FontDialogButton,
+        Kind::FontDialog,
+    ];
+    assert_eq!(hidden, without);
+}
+
+/// Mutation check: have `HeaderBarC::place` detach the title it had wherever that
+/// is now.
+#[test]
+fn a_header_bars_title_can_go_to_its_side() {
+    let sheet = ".it { background-color: rgb(0, 0, 255); min-width: 40px; min-height: 24px; }";
+    let bar = |section: &str| {
+        let it = w::button("").class("it").on_click(()).key("it");
+        let it = it.prop(PropName::Section, Prop::Str(Rc::from(section)));
+        View::child(w::header_bar(), it).width_request(280)
+    };
+    for side in ["start", "end"] {
+        let (_, anew) = play(sheet, move || bar(side), &[]);
+        assert!(blue(&anew).is_some(), "at the {side}");
+        let view = move || bar(if TOLD.get() == 0 { "title" } else { side });
+        TOLD.set(0);
+        let (x, y) = blue(&play(sheet, view, &[]).1).expect("the title");
+        TOLD.set(0);
+        let (_, moved) = play(sheet, view, &[Do::Click(x, y)]);
+        assert_eq!(changed((&moved, 1), (&anew, 0)), 0, "at the {side}");
+    }
+}
+
+/// A window has its shortcuts first, which an entry would write, and Return
+/// last, for its default button.
+///
+/// Mutation check: have it capture nothing, or take Return in any phase.
+#[test]
+fn a_window_takes_its_shortcuts_and_leaves_the_rest() {
+    let view = || {
+        let entry = w::entry("abc").on_change(|_| "written").class("it");
+        let default = w::button("").on_click("default").default_widget();
+        let all = [entry, w::button("").on_click("other"), default];
+        window(w::box_(Orientation::Vertical, all))
+    };
+    let sheet = "button { min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); color: transparent; }";
+    let (x, y) = blue(&play(sheet, view, &[]).1).expect("the entry");
+    let minimize = Do::With(Mods::ALT, keysyms::KEY_h);
+    let (said, _) = play(sheet, view, &[Do::Click(x, y), minimize, TAB, RETURN]);
+    assert_eq!(said, ["other"]);
+}
+
+/// What an about dialog says stays, and of its children one is shown, below it.
+///
+/// Mutation check: have the dialog's stack take its `box` for a page.
+#[test]
+fn an_about_dialog_shows_what_it_says_and_a_page() {
+    let sheet = "window > box { background-color: rgb(255, 0, 0); min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); min-width: 40px; min-height: 24px; }
+        .other { background-color: rgb(0, 255, 0); min-width: 40px; min-height: 24px; }";
+    let page = |name: &str| {
+        View::new(Kind::Box)
+            .prop(PropName::PageName, Prop::Str(Rc::from(name)))
+            .key(name)
+    };
+    let view = move || {
+        let shown = if TOLD.get() == 0 { "one" } else { "two" };
+        let body = w::about_dialog("Program").prop(PropName::VisibleChild, shown);
+        let first = page("one").class("it");
+        let first = first.on_pointer_up(|_, _| ());
+        View::child(View::child(body, first), page("two").class("other")).height_request(200)
+    };
+    TOLD.set(0);
+    let (x, y) = blue(&play(sheet, view, &[]).1).expect("the page");
+    TOLD.set(0);
+    let (_, frames) = play(sheet, view, &[Do::Click(x, y)]);
+    let frames = &frames;
+    let rows = |at: usize, colour: (u8, u8, u8, u8)| {
+        let has = move |y: &u32| (0..SIZE.0).any(|x| frames.pixel(at, x, *y) == Some(colour));
+        (0..SIZE.1).filter(has).collect::<Vec<_>>()
+    };
+    let (red, green, blue) = ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255));
+    for (at, shown, other) in [(0, blue, green), (1, green, blue)] {
+        let (body, page) = (rows(at, red), rows(at, shown));
+        assert!(body.len() >= 20 && page.len() >= 24, "in frame {at}");
+        assert!(body.last() < page.first(), "in frame {at}");
+        assert!(rows(at, other).is_empty(), "in frame {at}");
+    }
+}
+
+/// Mutation check: have `EntryC` act on a press of any button.
+#[test]
+fn only_the_left_button_presses_an_entrys_icon_or_moves_its_caret() {
+    let view = || {
+        let entry = w::EntryExt::icon_left(w::entry("abc"), icon_for("One"));
+        let entry = entry.on_change(str::to_owned).on_focus_in("in".to_owned());
+        entry
+            .on_selected(|side| format!("icon {side}"))
+            .width_request(280)
+    };
+    let y = f64::from(SIZE.1) / 2.0;
+    let (icon, text) = (18.0, 200.0);
+    let play = |all: &[Do]| play("entry { min-height: 30px; }", view, all).0;
+    assert_eq!(play(&[Do::Click(icon, y)]), ["icon 0"]);
+    assert_eq!(play(&[Do::RightClick(icon, y)]), [""; 0]);
+    let back = Do::Key(keysyms::KEY_BackSpace);
+    let at = |last| play(&[TAB, HOME, last, back]);
+    assert_eq!(at(Do::Click(text, y)), ["in", "ab"]);
+    assert_eq!(at(Do::RightClick(text, y)), ["in"]);
+}
+
 /// Fixed boxes, so that the clicks below know where they go: rows of 60, with
 /// 40 of a child in the middle.
 const ROWS: &str = "row, flowboxchild { min-width: 300px; min-height: 60px; }
@@ -358,7 +590,7 @@ fn in_rows(flow: bool) -> View<String> {
 }
 
 /// Mutation check: have the row handle the press again (`is_list_item`), or
-/// the flow box act in the capture phase.
+/// the flow box capture it.
 #[test]
 fn a_click_on_a_row_selects_it_and_what_is_in_it_still_works() {
     for flow in [false, true] {

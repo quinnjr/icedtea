@@ -442,6 +442,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
         self.drag.is_some()
     }
 
+    /// A tab is a widget too, but what a press or a drag of it does is up to
+    /// the notebook.
+    fn captures(&self, ev: &Event) -> bool {
+        match ev {
+            Event::PointerDown { .. } => true,
+            Event::PointerUp { .. } => self.drag.is_some(),
+            _ => false,
+        }
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {

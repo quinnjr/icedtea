@@ -12,18 +12,9 @@
 //! One `WindowC` and one `StackC` embedded directly on this controller's
 //! own root node — the same composition
 //! [`crate::widgets::popover_menu::PopoverMenuC`] uses for its embedded
-//! `PopoverC`. [`about_dialog`] takes no child views (contract §5.7: its
-//! credits are flat name lists, not real per-page content the way
-//! [`crate::view::builders::stack`]'s own pages are), so — the identical
-//! fact [`crate::widgets::stack::StackC`]'s own module doc explains for
-//! `StackC::place` reading an empty `node.children()` at `build` time —
-//! `pages` is always empty here: there is no per-page `View` for the
-//! reconciler ever to attach. It stays a real embedded `StackC` (rather
-//! than being dropped from the controller) because the credits-page
-//! *machinery* — `visible_child`, transition progress — is exactly
-//! `StackC`'s, and a future part giving `AboutDialog` real page content
-//! only has to attach children for `StackC::place` to pick up, the same way
-//! it already does for a real `stack(pages)` view.
+//! `PopoverC`. [`about_dialog`] takes no child views itself. Children given
+//! to one are the pages of that stack, one of which is shown at a time
+//! (`visible_child`), below the `box`, which is not one of them.
 //!
 //! The `box` holds what the dialog says: the logo, then a line for each of the
 //! texts and names in [`SHOWN`], which are drawn as bound text
@@ -36,7 +27,7 @@ use crate::css::value::image::IconRef;
 use crate::layout::{BoxDirection, Container};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::stack::StackC;
+use crate::widgets::stack::{StackC, pin};
 use crate::widgets::types::LicenseType;
 use crate::widgets::window::WindowC;
 use crate::widgets::{prop_u16, set_container};
@@ -133,8 +124,7 @@ impl<Msg: Clone + 'static> AboutDialogExt<Msg> for View<Msg> {
 pub struct AboutDialogC {
     /// The embedded `Window` chrome — see the module doc.
     pub window: WindowC,
-    /// The embedded credits-page machinery — see the module doc; always
-    /// empty (no page `View`s exist for this widget to attach).
+    /// The children, as pages — see the module doc.
     pub pages: StackC,
     /// `GtkAboutDialog:website`, for [`AboutDialogC::website_of`].
     website: Rc<str>,
@@ -237,9 +227,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
 
     fn build(node: &Node, props: &Props, cx: &mut BuildCx<'_>) -> Self {
         let window = <WindowC as Controller<Msg>>::build(node, props, cx);
-        let pages = <StackC as Controller<Msg>>::build(node, props, cx);
+        let mut pages = <StackC as Controller<Msg>>::build(node, props, cx);
+        pages.headed = true;
         let body = Node::new("box");
         node.append_child(&body);
+        // Above the pages, which have the cell below.
+        pin(&body, 0);
         set_container(
             &body,
             Container::Box {
@@ -293,6 +286,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for AboutDialogC {
             }
         }
         self.fill();
+    }
+
+    fn captures(&self, ev: &Event) -> bool {
+        <WindowC as Controller<Msg>>::captures(&self.window, ev)
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

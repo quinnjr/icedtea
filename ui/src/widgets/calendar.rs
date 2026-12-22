@@ -36,7 +36,7 @@ use crate::css::node::{Node, PseudoStates};
 use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
-use crate::widgets::{PointerState, content_rect_local, focus_on_press, shift_event};
+use crate::widgets::{PointerState, content_rect_local, focus_on_press, is_for_child, shift_event};
 use crate::window::focus::{Binding, FocusDirection, window_binding};
 
 /// A `GtkCalendar` showing `year`/`month` with `day` selected.
@@ -380,6 +380,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // `local_rect(cx.tree, cx.node, day_node)` is `None` on every event --
         // the day labels are subnodes this controller appends itself, which
         // the reconciler never gives a taffy node -- so this whole body used

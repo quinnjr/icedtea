@@ -40,8 +40,8 @@ use crate::layout::{Align, BoxDirection, ChildLayout, Container};
 use crate::view::{BuildCx, Cmd, Controller, Event, EventCx, Kind, Prop, PropName, Props};
 use crate::widgets::window_controls::WindowControlsC;
 use crate::widgets::{
-    Side, Universal, WidgetEnum as _, local_rect, prop_bool, prop_str, props_of, set_child_layout,
-    set_container,
+    Side, Universal, WidgetEnum as _, local_rect, pressed_inside, prop_bool, prop_str, props_of,
+    set_child_layout, set_container,
 };
 
 /// `gtk-titlebar-double-click`'s default action window.
@@ -234,7 +234,10 @@ impl HeaderBarC {
             .parent()
             .is_some_and(|parent| parent.ptr_eq(&self.row));
         if !there {
-            title.detach();
+            // Not one that has another section now, and is there already.
+            if title.parent().is_some_and(|at| at.ptr_eq(&self.row)) {
+                title.detach();
+            }
             let index = self.start.index_in_parent().map_or(0, |at| at + 1);
             self.row.insert_child(index, &wanted);
             if wanted.ptr_eq(own) {
@@ -367,7 +370,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
                 button: 0x110,
                 local,
                 ..
-            } if on_handle(cx.tree, cx.node, &self.handle, *local) => {
+            } if on_handle(cx.tree, cx.node, &self.handle, *local)
+                && !pressed_inside(cx.tree, cx.node, &self.handle, *local) =>
+            {
                 let now = cx.clock.now();
                 let double = self
                     .last_press

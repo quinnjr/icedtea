@@ -18,7 +18,9 @@ use crate::text_input::{ContentHint, ContentPurpose};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{PointerState, content_rect_local, shift_event};
+use crate::widgets::{
+    PointerState, content_rect_local, focus_on_press, is_for_child, left_press, shift_event,
+};
 use crate::window::focus::FocusCause;
 
 /// GTK's own default `search-delay`.
@@ -122,13 +124,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
-        if matches!(ev, Event::PointerDown { .. }) {
-            // Plan reconciliation: the plan's `on_event` never granted focus
-            // on click, the same gap `Entry` and `TextView` had (see those
-            // controllers' own notes) — without this a `SearchEntry` could
-            // never receive keyboard focus by any means.
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
+        if is_for_child(ev, cx) {
+            return Vec::new();
         }
+        // Plan reconciliation: the plan's `on_event` never granted focus
+        // on click, the same gap `Entry` and `TextView` had (see those
+        // controllers' own notes) — without this a `SearchEntry` could
+        // never receive keyboard focus by any means.
+        focus_on_press(ev, cx);
         // Plan reconciliation: the plan hit-tested the text with
         // `local_rect(cx.tree, cx.node, &self.edit.text_node)`, as `Entry`
         // does — but `text` is a subnode `TextEditState::build` appends
@@ -145,7 +148,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                 &shifted,
                 Some(Rect::new(0.0, 0.0, rect.width, rect.height)),
             );
-            if let Event::PointerDown { local, .. } = shifted {
+            if let Some(local) = left_press(&shifted) {
                 // Plan reconciliation: the plan's `on_event` does not place
                 // the caret on click either; `Entry`'s own controller does,
                 // and both siblings built here now do the same, through the

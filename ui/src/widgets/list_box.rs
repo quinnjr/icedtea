@@ -31,7 +31,7 @@
 //! it again.
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{BoxDirection, Container, LayoutTree};
-use crate::view::controller::{DndState, Phase};
+use crate::view::controller::DndState;
 use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::types::{Selection, SelectionMode};
 use crate::widgets::{
@@ -195,10 +195,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for ListBoxC {
 
         if let Some(out) = self.dnd.on_event(ev, cx) {
             return out;
-        }
-        // What is in a row comes first: a button there is pressed, not the row.
-        if cx.phase == Phase::Capture {
-            return Vec::new();
         }
         // Rows come and go without a word to this controller.
         self.rows = self.node.children();

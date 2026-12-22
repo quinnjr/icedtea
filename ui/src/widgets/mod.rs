@@ -954,16 +954,40 @@ impl PointerState {
     }
 }
 
+/// Where `ev` presses the button that widgets act on, the left one. Any other
+/// is for whoever asked for it by its number.
+pub(crate) fn left_press(ev: &Event) -> Option<(f32, f32)> {
+    match ev {
+        Event::PointerDown { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Some(*local)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ev` went to something in this widget that has a use for it itself.
+/// For the widgets whose keys and presses are all about themselves, unlike a
+/// list's or a dialog's.
+///
+/// What is in a widget is not always within it: a notebook shows a tab's page
+/// elsewhere.
+pub(crate) fn is_for_child<Msg>(ev: &Event, cx: &EventCx<'_, Msg>) -> bool {
+    let own = cx.tree.allocation(cx.node).map(|at| at.border_box);
+    let pressed = |at: (f32, f32)| {
+        let within =
+            |own: Rect| (0.0..own.width).contains(&at.0) && (0.0..own.height).contains(&at.1);
+        !own.is_none_or(within) || pressed_inside(cx.tree, cx.node, cx.node, at)
+    };
+    cx.phase == Phase::Bubble
+        && (matches!(ev, Event::Key(_)) || left_press(ev).is_some_and(pressed))
+}
+
 /// Give a widget the focus when it is pressed, as GTK does for one that can
 /// take it; [`View::focusable`](crate::view::View::focusable) says otherwise.
 ///
-/// Not on the way back up: what was pressed in it may have taken the focus.
+/// A press on something in it that takes the focus itself leaves it there.
 pub(crate) fn focus_on_press<Msg>(ev: &Event, cx: &mut EventCx<'_, Msg>) {
-    let pressed = matches!(
-        ev,
-        Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT
-    );
-    if pressed && cx.phase != Phase::Bubble && can_focus(cx.node) {
+    if left_press(ev).is_some() && !is_for_child(ev, cx) && can_focus(cx.node) {
         cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
     }
 }

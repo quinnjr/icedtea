@@ -64,7 +64,7 @@ use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props};
 use crate::widgets::list_view::ListViewC;
 use crate::widgets::types::{ItemFactory, SortOrder, Sorter};
-use crate::widgets::{Universal, focus_on_press, local_rect, props_of};
+use crate::widgets::{Universal, focus_on_press, is_for_child, local_rect, props_of};
 
 /// One column's identity, geometry and behaviour.
 pub struct ColumnState {
@@ -325,6 +325,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         const EDGE: f32 = 4.0;
         focus_on_press(ev, cx);
         let mut out = Vec::new();

@@ -10,7 +10,9 @@
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::{Align, BoxDirection, Container, LayoutTree};
-use crate::view::{BuildCx, Controller, Event, EventCx, EventKind, Kind, Prop, PropName, Props};
+use crate::view::{
+    BuildCx, Controller, Event, EventCx, EventKind, Kind, Phase, Prop, PropName, Props,
+};
 use crate::widgets::types::Orientation;
 use crate::widgets::{
     Universal, WidgetEnum as _, child_layout_or_centred, local_rect, prop_bool, prop_i64,
@@ -38,8 +40,6 @@ pub struct PanedC {
     pub shrink: (bool, bool),
     /// Where the separator was last laid out.
     handle: f32,
-    /// The separator has keyboard focus, so arrows move it.
-    pub handle_focused: bool,
     universal: Universal,
 }
 
@@ -196,7 +196,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 props.bool(PropName::ShrinkEnd, true),
             ),
             handle: 0.0,
-            handle_focused: false,
             universal: Universal::new(node, Kind::Paned),
         };
         if me.wide {
@@ -277,6 +276,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
         self.drag.is_some()
     }
 
+    /// The handle reaches over the edges of both children, and a drag of it
+    /// goes on over them.
+    fn captures(&self, ev: &Event) -> bool {
+        match ev {
+            Event::PointerDown { .. } => true,
+            Event::PointerMotion { .. } | Event::PointerUp { .. } => self.drag.is_some(),
+            _ => false,
+        }
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut out = Vec::new();
         match ev {
@@ -308,9 +317,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
                 self.drag = None;
                 self.separator.set_state(PseudoStates::ACTIVE, false);
             }
-            Event::FocusIn { .. } => self.handle_focused = true,
-            Event::FocusOut => self.handle_focused = false,
-            Event::Key(key) if self.handle_focused && key.pressed => {
+            // The handle has the focus when the paned itself does.
+            Event::Key(key) if cx.phase == Phase::Target && key.pressed => {
                 use xkbcommon::xkb::keysyms;
                 let step = if key.mods.contains(Mods::CTRL) {
                     10.0

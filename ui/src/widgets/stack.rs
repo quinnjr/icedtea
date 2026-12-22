@@ -84,9 +84,10 @@ const ONE_CELL: GridPlacement = GridPlacement {
 ///
 /// This *replaces* whatever `ChildLayout` the page itself would have had:
 /// a `GtkStack` page fills its stack, and an unpinned one auto-flows out of
-/// the single cell altogether (see [`ONE_CELL`]). A caller that wants a
+/// the single cell altogether (see [`ONE_CELL`]). In a widget with something
+/// above its pages the cell is in the next `row`. A caller that wants a
 /// page's contents aligned puts the alignment on a child of the page.
-fn pin(node: &Node) {
+pub(crate) fn pin(node: &Node, row: u16) {
     crate::widgets::set_child_layout(
         node,
         ChildLayout {
@@ -94,7 +95,7 @@ fn pin(node: &Node) {
             valign: Align::Fill,
             hexpand: true,
             vexpand: true,
-            grid: Some(ONE_CELL),
+            grid: Some(GridPlacement { row, ..ONE_CELL }),
             ..ChildLayout::default()
         },
     );
@@ -145,6 +146,9 @@ pub struct StackC {
     /// This controller's own root node, so [`StackC::place`] (a `&self`
     /// method) can re-read its real children.
     node: Node,
+    /// Whether the node's first child is not a page but always shown above
+    /// them: what an about dialog says.
+    pub(crate) headed: bool,
     /// A `visible_child` name requested before any page existed yet.
     pending_visible: RefCell<Option<Rc<str>>>,
     universal: Universal,
@@ -161,7 +165,9 @@ impl StackC {
     /// attached onto `self.node`, and apply any `visible_child` that arrived
     /// before those children existed. See the module doc.
     fn place(&self) {
-        let pages: Vec<StackPageState> = self.node.children().iter().map(page_state_from).collect();
+        let children = self.node.children();
+        let pages = children.iter().skip(usize::from(self.headed));
+        let pages: Vec<StackPageState> = pages.map(page_state_from).collect();
         if pages.is_empty() {
             *self.pages.borrow_mut() = pages;
             return;
@@ -177,7 +183,7 @@ impl StackC {
         let visible = self.visible.get().min(pages.len() - 1);
         self.visible.set(visible);
         for (i, page) in pages.iter().enumerate() {
-            pin(&page.node);
+            pin(&page.node, u16::from(self.headed));
             set_visible(&page.node, i == visible || Some(i) == self.outgoing);
         }
         *self.pages.borrow_mut() = pages;
@@ -267,7 +273,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackC {
         // `node` before this ran.
         let pages: Vec<StackPageState> = node.children().iter().map(page_state_from).collect();
         for (i, page) in pages.iter().enumerate() {
-            pin(&page.node);
+            pin(&page.node, 0);
             set_visible(&page.node, i == 0);
         }
         let mut me = Self {
@@ -287,6 +293,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackC {
             pages: RefCell::new(pages),
             started: None,
             node: node.clone(),
+            headed: false,
             pending_visible: RefCell::new(None),
             universal: Universal::new(node, Kind::Stack),
         };

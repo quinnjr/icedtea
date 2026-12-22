@@ -959,10 +959,7 @@ fn clock_label(m: &PanelModel) -> Option<View<Msg>> {
 /// loop rebuilds this body every frame, and a field that did not echo the
 /// query would clear itself on every rebuild.
 ///
-/// Rows are buttons in a box rather than a `ListBox` (contract §6 P5-D3): a
-/// `ListBoxC` swallows the press in the capture phase, so a control inside a
-/// row can never receive its own click, and it reads the row index from
-/// coordinates that are local to the innermost instance rather than to itself.
+/// Rows are buttons in a box rather than a `ListBox` (contract §6 P5-D3).
 /// Three plain buttons per row is the path the interaction gate already
 /// proves, and it gives `remove` a trigger that a keyboard-less layer surface
 /// could never have offered.

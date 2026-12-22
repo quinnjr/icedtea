@@ -115,6 +115,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ShortcutsWindowC {
         <WindowC as Controller<Msg>>::set_prop(&mut self.window, node, name, value, cx);
     }
 
+    fn captures(&self, ev: &Event) -> bool {
+        <WindowC as Controller<Msg>>::captures(&self.window, ev)
+    }
+
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         let mut msgs = <WindowC as Controller<Msg>>::on_event(&mut self.window, ev, cx);
         if let Event::Key(key) = ev

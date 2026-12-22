@@ -235,8 +235,25 @@ pub trait Controller<Msg>: std::any::Any {
     /// needs an entry there.
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>);
 
+    /// Whether this controller is to see `ev`, which is for a widget inside
+    /// it, before that widget does ([`Phase::Capture`]).
+    ///
+    /// A key, a press or the focus belongs to the widget it went to, and a
+    /// container gets what that one leaves. So the default is `false`, and an
+    /// event it says `false` to never comes in that phase. Say `true` only for
+    /// what is the container's own wherever in it the event went: a window's
+    /// shortcut, a divider's edge.
+    fn captures(&self, ev: &Event) -> bool {
+        let _ = ev;
+        false
+    }
+
     /// The whole behaviour. Returns the messages this event produced, in
     /// order.
+    ///
+    /// In [`Phase::Bubble`] the event went to a widget inside, which had no
+    /// use for it. What moves something this widget shows for having the focus
+    /// itself is for [`Phase::Target`] only.
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg>;
 
     /// Clock-driven behaviour: spin repeat, kinetic scroll, expander
@@ -771,12 +788,6 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
         use crate::css::node::PseudoStates;
 
-        // Capture never acts here: a generic controller has no reason to
-        // intercept an event on its way down (deviation D5).
-        if cx.phase == Phase::Capture {
-            return Vec::new();
-        }
-
         // M6: the six drag arms live in the shared `DndState` (deviation
         // M6-D2's follow-up; the same helper a dedicated controller holds).
         if let Some(out) = self.dnd.on_event(ev, cx) {
@@ -804,6 +815,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
                 }
                 Vec::new()
             }
+            Event::PointerDown { .. } if crate::widgets::is_for_child(ev, cx) => Vec::new(),
             Event::PointerDown { button, .. } if *button == crate::window::layer::BTN_LEFT => {
                 // A second press while this node's drag is in flight is not
                 // a new press: it must not arm a click the drag's release

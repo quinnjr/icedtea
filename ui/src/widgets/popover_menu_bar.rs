@@ -67,7 +67,7 @@ use crate::layout::{Align, BoxDirection, ChildLayout, Container, LayoutTree};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, ListItem, Prop, PropName, Props, View};
 use crate::widgets::popover_menu::PopoverMenuC;
-use crate::widgets::{centred_child_layout, set_child_layout, set_container};
+use crate::widgets::{centred_child_layout, is_for_child, set_child_layout, set_container};
 use crate::widgets::{focus_on_press, local_rect};
 use crate::window::layer::BTN_LEFT;
 use crate::window::popup::PopupAnchorPoint;
@@ -353,6 +353,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuBarC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         use xkbcommon::xkb::keysyms;
 
         focus_on_press(ev, cx);

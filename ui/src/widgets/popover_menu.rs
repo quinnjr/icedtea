@@ -62,7 +62,7 @@ use crate::css::node::{Node, PseudoStates};
 use crate::css::value::image::IconRef;
 use crate::layout::{BoxDirection, Container, LayoutTree};
 use crate::view::cmd::Cmd;
-use crate::view::controller::{Controller, Event, EventCx};
+use crate::view::controller::{Controller, Event, EventCx, Phase};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::popover::PopoverC;
 use crate::widgets::types::{DisplayHint, MenuFlags};
@@ -358,12 +358,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
         use xkbcommon::xkb::keysyms;
 
         focus_on_press(ev, cx);
+        // Not while something in the menu has the focus.
+        let own = cx.phase == Phase::Target;
         match ev {
-            Event::FocusIn { .. } => {
+            Event::FocusIn { .. } if own => {
                 self.go_to(self.cursor.or((!self.items.is_empty()).then_some(0)));
                 Vec::new()
             }
-            Event::FocusOut => {
+            Event::FocusOut if own => {
                 self.go_to(None);
                 Vec::new()
             }
@@ -379,6 +381,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PopoverMenuC {
                     let msg = cx.handlers.fire_index(EventKind::Activate, index);
                     self.popover.close(cx);
                     return msg.into_iter().collect();
+                }
+                if !own {
+                    return Vec::new();
                 }
                 let count = self.items.len();
                 match u32::from(key.keysym) {

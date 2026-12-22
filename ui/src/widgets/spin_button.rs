@@ -22,8 +22,10 @@ use crate::layout::Rect;
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
-use crate::widgets::{Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, shift_event};
-use crate::window::focus::FocusCause;
+use crate::widgets::{
+    Adjustment, Orientation, PointerState, RepeatTimer, WidgetEnum, focus_on_press, is_for_child,
+    left_press, shift_event,
+};
 
 /// Delay before a held stepper starts repeating, and the initial interval.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -306,14 +308,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {
+        if is_for_child(ev, cx) {
+            return Vec::new();
+        }
         // Plan reconciliation: the plan's `on_event` never granted keyboard
         // focus on click, the same gap `Entry`/`TextView` had — without this
         // a `SpinButton`'s text half could never receive `Key` events by any
         // means (contract §11 E — `FocusRing` only moves from a click,
         // `Cmd::Focus`, or a keyboard binding).
-        if matches!(ev, Event::PointerDown { .. }) {
-            cx.focus.set_focus(Some(cx.node), FocusCause::Pointer);
-        }
+        focus_on_press(ev, cx);
         let stepper_rects = cx
             .tree
             .allocation(cx.node)
@@ -325,11 +328,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             ] {
                 let shifted = shift_event(ev, rect);
                 let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
-                if let Event::PointerDown {
-                    button: crate::window::layer::BTN_LEFT,
-                    local,
-                    ..
-                } = shifted
+                if let Some(local) = left_press(&shifted)
                     && local.0 >= 0.0
                     && local.1 >= 0.0
                     && local.0 <= bounds.width

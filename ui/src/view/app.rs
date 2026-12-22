@@ -288,6 +288,9 @@ fn deliver_reporting<Msg: Clone + 'static>(
                 node: own,
                 ..
             } = instance;
+            if phase == Phase::Capture && !controller.captures(event) {
+                continue;
+            }
             let mut ecx = EventCx {
                 node: own,
                 handlers,
@@ -3740,6 +3743,91 @@ mod tests {
             vec![P::Inner(5), P::Outer(5 + shift as i64)],
             "the target keeps its own point; the ancestor is handed its own"
         );
+    }
+
+    /// A press counts once, and one on a button in the bar is the button's.
+    ///
+    /// Mutation check: have `deliver` ask no `captures`, or `HeaderBarC` not
+    /// look for what is under the press.
+    #[test]
+    fn a_header_bar_is_maximized_by_two_presses_on_itself() {
+        let sheet = CompiledSheet::compile("* { padding: 4px; }");
+        let mut fonts = crate::text::FontDatabase::probe_only();
+        let mut icons = crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]);
+        let clock: Rc<dyn Clock> = Rc::new(crate::anim::ManualClock::new());
+        let env = ResolveEnv::default();
+        for (on, presses, want) in [
+            (0, 1, false),
+            (0, 2, true),
+            (1, 1, false),
+            (1, 2, false),
+            (2, 1, false),
+            (2, 2, true),
+        ] {
+            let root = Node::new("window");
+            let mut instances: Vec<Instance<Msg>> = Vec::new();
+            let mut cx = BuildCx {
+                sheet: &sheet,
+                fonts: &mut fonts,
+                icons: &mut icons,
+                clock: &clock,
+                env: &env,
+            };
+            let children = [Kind::Button, Kind::Label].map(widget);
+            let bar = children
+                .into_iter()
+                .fold(widget(Kind::HeaderBar), View::child);
+            reconcile(&root, &mut instances, vec![bar], &mut cx);
+            let (mut styles, mut anims) = (StyleMap::new(), Animations::new());
+            let zero = Duration::ZERO;
+            crate::view::render::restyle_tree(&root, &sheet, &env, &mut styles, &mut anims, zero);
+            let direction = crate::layout::BoxDirection::Column;
+            let column =
+                |addr: &crate::view::NodeAddr| (*addr, crate::layout::Container::Box { direction });
+            let containers: HashMap<_, _> = styles.keys().map(column).collect();
+            let mut layout = LayoutTree::new();
+            let mut measure = crate::layout::FixedMeasure(taffy::Size {
+                width: 60.0,
+                height: 32.0,
+            });
+            crate::view::render::layout_tree(
+                &root,
+                &styles,
+                &containers,
+                &mut layout,
+                &env,
+                (Some(200.0), Some(200.0)),
+                &mut measure,
+            )
+            .expect("the tree lays out");
+            let bar = &instances[0];
+            let target = [&bar.node, &bar.children[0].node, &bar.children[1].node][on].clone();
+            let mut cmds: Vec<Cmd<Msg>> = Vec::new();
+            let mut focus = <FocusRing as Default>::default();
+            let mut clipboard = crate::window::selection::Clipboard::offscreen();
+            let mut cx = Dispatch {
+                styles: &styles,
+                tree: &layout,
+                focus: &mut focus,
+                clipboard: &mut clipboard,
+                icons: &mut icons,
+                fonts: &mut fonts,
+                clock: &clock,
+                env: &env,
+                cmds: &mut cmds,
+            };
+            let path = path_to(&instances, &target);
+            let press = Event::PointerDown {
+                button: crate::window::layer::BTN_LEFT,
+                local: (6.0, 6.0),
+                serial: 1,
+            };
+            for _ in 0..presses {
+                deliver(&mut instances, &path, &press, &mut cx);
+            }
+            let maximized = matches!(cmds[..], [Cmd::ToggleMaximized]);
+            assert_eq!(maximized, want, "{presses} on child {on}: {cmds:?}");
+        }
     }
 
     /// A `Runtime` over `root`/`instances` with everything else empty.

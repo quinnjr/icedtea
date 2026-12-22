@@ -166,6 +166,9 @@ timers (`Cmd::after`), clipboard, popup open/close.
 **Loop.** `App::run(surface, model, update, view)`: event → controllers →
 `Msg` → `update` → `view` → reconcile → restyle/layout/paint (dirty nodes
 only; `AnimationState` ticks feed frames). Messages are queued, never nested.
+An event goes to the widget it is for, and what that leaves to those around it,
+from the inside out. A widget gets one before what is in it only for what it
+names in `Controller::captures`.
 
 **Tests.** Reconciler property tests (random keyed edits preserve identity
 where keys match; op minimality); controller unit tests on a `ManualClock`;
