@@ -478,8 +478,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::ConfigReloaded => {
-            // An Apply causes it as well, and what is wrong after that still is.
-            if !m.is_warning {
+            // An Apply causes it as well: that is not done yet, and what is wrong after
+            // it still is.
+            if !m.is_warning && m.applying.is_empty() {
                 m.say("Compositor reloaded its configuration");
             }
             Cmd::None
@@ -1650,10 +1651,11 @@ pub(crate) mod tests {
         assert_eq!(m.status, "Compositor reloaded its configuration");
     }
 
-    /// What was said before is over with a reload, but for what is wrong.
-    // Mutation check: keep whatever is said, or nothing.
+    /// What was said before is over with a reload, but for what is wrong and for an Apply
+    /// that is not done, which causes one itself.
+    // Mutation check: keep whatever is said, or nothing, or only the warnings.
     #[test]
-    fn a_reload_takes_the_place_of_all_but_warnings() {
+    fn a_reload_takes_the_place_of_what_is_over() {
         let applied = |m: &SettingsModel, outcome, left: &[&str]| Msg::Applied {
             shipped: std::sync::Arc::new(m.model.working.clone()),
             result: Ok((
@@ -1670,7 +1672,7 @@ pub(crate) mod tests {
         let reloaded = ReloadOutcome::Reloaded;
         let absent = ReloadOutcome::CompositorAbsent;
         let cases: [(Said, bool); 9] = [
-            (&|_| Msg::Apply, false),
+            (&|_| Msg::Apply, true),
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
@@ -1683,7 +1685,7 @@ pub(crate) mod tests {
                 true,
             ),
         ];
-        for (said, is_warning) in cases {
+        for (said, stays) in cases {
             let (mut m, _dir, _workers) = model();
             let msg = said(&m);
             let what = format!("{msg:?}");
@@ -1691,11 +1693,22 @@ pub(crate) mod tests {
             let before = m.status.clone();
             assert!(!before.is_empty(), "{what}");
             update(&mut m, Msg::ConfigReloaded);
-            let expected = match is_warning {
+            let expected = match stays {
                 true => before.as_str(),
                 false => "Compositor reloaded its configuration",
             };
             assert_eq!(m.status, expected, "{what}");
+        }
+
+        let (mut m, _dir, _workers) = model();
+        update(&mut m, Msg::Apply);
+        update(&mut m, Msg::Apply);
+        for left in ["Applying\u{2026}", "Compositor reloaded its configuration"] {
+            let done = applied(&m, reloaded, &[]);
+            update(&mut m, done);
+            m.say("Applying\u{2026}");
+            update(&mut m, Msg::ConfigReloaded);
+            assert_eq!(m.status, left);
         }
     }
 
