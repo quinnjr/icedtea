@@ -19,19 +19,23 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use icedtea_registry::{Registry, RegistryError};
 use icedtea_registry_schema::Power;
-use icedtea_registry_schema::power::{Policy, is_damage};
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
-use zbus::{MatchRule, zvariant::OwnedFd};
+use icedtea_registry_schema::power::{INHIBIT_DELAY_MAX, Policy, inhibitor_holds_for, is_damage};
+use zbus::MatchRule;
+use zbus::blocking::{Connection, MessageIterator, connection::Builder, fdo::DBusProxy};
+use zbus::zvariant::{OwnedFd, OwnedValue};
 
 use crate::dbus::DbCommand;
 
 const LOGIND: &str = "org.freedesktop.login1";
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
-/// How long the session daemon gets to have the session locked.
+/// How long the session daemon gets to have the session locked, at most.
 const OWN_LOCK_AFTER: Duration = Duration::from_millis(1500);
-/// How long to hold sleep. logind lets go after 5 s by itself.
+/// How long to hold sleep. logind lets go after 5 s by itself, or sooner if it is set so:
+/// to let go before that as well would only have the desktop on the screen for longer.
 const HOLD: Duration = Duration::from_secs(4);
+/// How long the system bus and logind get to answer.
+const CALL: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 /// How long the loop gets to answer.
 const ANSWER: Duration = Duration::from_millis(500);
@@ -96,7 +100,9 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
         .spawn(move || {
             let mut said = String::new();
             loop {
-                if let Err(err) = hold_sleep(&ask, &socket, &policy) {
+                if let Err(err) = system_bus()
+                    .and_then(|system| hold_sleep(&system, &ask, &socket, &policy))
+                {
                     // There may be no system bus at all, which is said once.
                     let err = err.to_string();
                     if err != said {
@@ -124,10 +130,33 @@ fn inhibit(system: &Connection) -> zbus::Result<StdOwnedFd> {
     Ok(held.into())
 }
 
-/// Hold it for as long as the system bus is there.
-fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus::Result<()> {
-    let system = Connection::system()?;
-    let bus = DBusProxy::new(&system)?;
+/// How long the session daemon gets, if logind waits for `delay_max`. The rest is to get our
+/// own lock on the screen.
+fn own_lock_after(delay_max: Duration) -> Duration {
+    OWN_LOCK_AFTER.min(inhibitor_holds_for(delay_max) / 3)
+}
+
+fn inhibit_delay_max(system: &Connection) -> zbus::Result<Duration> {
+    // Not through a proxy that caches: to fill that takes a call without a time limit.
+    let get = (MANAGER, "InhibitDelayMaxUSec");
+    let properties = Some("org.freedesktop.DBus.Properties");
+    let reply = system.call_method(Some(LOGIND), LOGIND_PATH, properties, "Get", &get)?;
+    let max = u64::try_from(reply.body().deserialize::<OwnedValue>()?)?;
+    Ok(Duration::from_micros(max))
+}
+
+fn system_bus() -> zbus::Result<Connection> {
+    Builder::system()?.method_timeout(CALL).build()
+}
+
+/// Hold it for as long as the system bus is there, and logind answers.
+fn hold_sleep(
+    system: &Connection,
+    ask: &Loop,
+    socket: &Path,
+    policy: &Mutex<Option<Power>>,
+) -> zbus::Result<()> {
+    let bus = DBusProxy::new(system)?;
     bus.add_match_rule(
         MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -146,20 +175,30 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
             .arg(0, LOGIND)?
             .build(),
     )?;
-    let messages = MessageIterator::from(&system);
+    let messages = MessageIterator::from(system);
     let take = || {
-        inhibit(&system)
-            .inspect_err(
-                |err| tracing::error!(%err, "cannot hold sleep until the desktop is hidden"),
-            )
-            .ok()
+        let held = match inhibit(system) {
+            Ok(held) => Some(held),
+            // It did not answer, so it is asked again.
+            Err(err @ zbus::Error::InputOutput(_)) => return Err(err),
+            Err(err) => {
+                tracing::error!(%err, "cannot hold sleep until the desktop is hidden");
+                None
+            }
+        };
+        let delay_max = inhibit_delay_max(system).unwrap_or_else(|err| {
+            tracing::warn!(%err, "logind does not say how long it waits before sleep");
+            INHIBIT_DELAY_MAX
+        });
+        Ok((held, own_lock_after(delay_max)))
     };
-    let mut held = take();
+    let (mut held, mut lock_after) = take()?;
     // Anyone may send anything to us, but not in the name of logind.
-    let mut logind = bus
-        .get_name_owner(LOGIND.try_into()?)
-        .ok()
-        .map(|owner| owner.to_string());
+    let mut logind = match bus.get_name_owner(LOGIND.try_into()?) {
+        Ok(owner) => Some(owner.to_string()),
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
     for message in messages {
         let message = message?;
         let header = message.header();
@@ -175,10 +214,10 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
                             let policy = policy.lock().unwrap_or_else(PoisonError::into_inner);
                             is_wanted(policy.as_ref())
                         };
-                        hide_desktop(ask, wanted, || crate::lock::take(socket));
+                        hide_desktop(ask, lock_after, wanted, || crate::lock::take(socket));
                         drop(held.take());
                     }
-                    Ok(false) => held = take(),
+                    Ok(false) => (held, lock_after) = take()?,
                     Err(err) => tracing::warn!(%err, "logind said something else"),
                 }
             }
@@ -188,7 +227,7 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
                     && name == LOGIND
                 {
                     if !new.is_empty() {
-                        held = take();
+                        (held, lock_after) = take()?;
                     }
                     logind = Some(new);
                 }
@@ -238,9 +277,14 @@ fn is_wanted(policy: Option<&Power>) -> bool {
 }
 
 /// Return once the desktop is off every screen, or there is no point in waiting
-/// for it. `lock` is for if nobody else does it, and `wanted` whether to, which may
-/// become known meanwhile.
-fn hide_desktop(ask: &Loop, wanted: impl Fn() -> bool, lock: impl Fn() -> std::io::Result<()>) {
+/// for it. `lock` is for if nobody else does it for `lock_after`, and `wanted` whether to,
+/// which may become known meanwhile.
+fn hide_desktop(
+    ask: &Loop,
+    lock_after: Duration,
+    wanted: impl Fn() -> bool,
+    lock: impl Fn() -> std::io::Result<()>,
+) {
     let announced = Instant::now();
     let mut tried = false;
     while announced.elapsed() < HOLD {
@@ -252,7 +296,7 @@ fn hide_desktop(ask: &Loop, wanted: impl Fn() -> bool, lock: impl Fn() -> std::i
             if !wanted() {
                 return;
             }
-            if !tried && announced.elapsed() >= OWN_LOCK_AFTER {
+            if !tried && announced.elapsed() >= lock_after {
                 tried = true;
                 tracing::warn!("nobody locked the session before sleep; the compositor does");
                 let own = |expected| ask.ask(|reply| DbCommand::OwnLock { expected, reply });
@@ -304,6 +348,7 @@ mod tests {
         });
         hide_desktop(
             &Loop::new(commands, wake),
+            own_lock_after(INHIBIT_DELAY_MAX),
             || wanted,
             || {
                 locks.fetch_add(1, Ordering::SeqCst);
@@ -321,6 +366,96 @@ mod tests {
         let (took, locks) = hidden(true, None);
         assert_eq!(locks, 1);
         assert!(took >= OWN_LOCK_AFTER && took < HOLD, "{took:?}");
+    }
+
+    /// Half of what logind waits, at least, is left to get the lock on the screen.
+    // Mutation check: leave out the third, or the most that it is.
+    #[test]
+    fn the_compositor_locks_well_before_logind_goes_on() {
+        let ms = Duration::from_millis;
+        for (delay_max, after) in [
+            (Duration::ZERO, Duration::ZERO),
+            (ms(500), Duration::ZERO),
+            (ms(2000), ms(500)),
+            (INHIBIT_DELAY_MAX, OWN_LOCK_AFTER),
+            (Duration::from_secs(60), OWN_LOCK_AFTER),
+        ] {
+            assert_eq!(own_lock_after(delay_max), after, "{delay_max:?}");
+        }
+        assert!(own_lock_after(ms(1000)) < ms(200));
+    }
+
+    /// A logind that waits for so many µs, or does not answer when it is asked that.
+    struct FakeLogind(Option<u64>, Sender<()>);
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl FakeLogind {
+        fn inhibit(&self, _what: &str, _who: &str, _why: &str, _mode: &str) -> OwnedFd {
+            let _ = self.1.send(());
+            StdOwnedFd::from(UnixStream::pair().expect("pair").0).into()
+        }
+
+        #[zbus(property, name = "InhibitDelayMaxUSec")]
+        async fn inhibit_delay_max_usec(&self) -> u64 {
+            match self.0 {
+                Some(max) => max,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Nobody else locks, and logind waits for less than usual, or stalls.
+    // Mutation check: do not ask logind, or do so without a time limit.
+    #[test]
+    fn the_compositor_locks_in_the_time_that_logind_gives() {
+        for (delay_max, within) in [(Some(1_000_000), 1000), (None, 15_000)] {
+            let Some(bus) = crate::dbus::tests::PrivateBus::spawn() else {
+                eprintln!("LEXSKIP: no dbus-daemon");
+                return;
+            };
+            let connect = || Builder::address(bus.address.as_str()).expect("an address");
+            let (inhibited, is_inhibited) = crossbeam_channel::unbounded();
+            let logind = connect()
+                .serve_at(LOGIND_PATH, FakeLogind(delay_max, inhibited))
+                .and_then(|logind| logind.name(LOGIND))
+                .and_then(|logind| logind.build())
+                .expect("a logind");
+            let system = connect().method_timeout(CALL).build().expect("a client");
+            let (commands, received) = crossbeam_channel::unbounded();
+            let (wake, _held) = UnixStream::pair().expect("pair");
+            std::thread::spawn(move || {
+                let nowhere = Path::new("/nonexistent/wayland");
+                hold_sleep(
+                    &system,
+                    &Loop::new(commands, wake),
+                    nowhere,
+                    &Mutex::new(None),
+                )
+            });
+            let patience = Duration::from_secs(10);
+            is_inhibited.recv_timeout(patience).expect("it is held");
+            let announced = Instant::now();
+            logind
+                .emit_signal(None::<&str>, LOGIND_PATH, MANAGER, "PrepareForSleep", &true)
+                .expect("announce");
+            loop {
+                match received.recv_timeout(patience).expect("it looks") {
+                    DbCommand::SessionLocked { reply } => {
+                        let _ = reply.send(false);
+                    }
+                    DbCommand::LockScreen { reply } => {
+                        let _ = reply.send((false, LockScreenState::Absent));
+                    }
+                    DbCommand::OwnLock { .. } => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            let took = announced.elapsed();
+            assert!(
+                took < Duration::from_millis(within),
+                "{delay_max:?}: {took:?}"
+            );
+        }
     }
 
     #[test]

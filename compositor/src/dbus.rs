@@ -959,7 +959,7 @@ pub(crate) fn open_locker_socket(conn: &Connection) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
@@ -974,15 +974,15 @@ mod tests {
     /// `settings`/`session` crates' hermetic-bus posture (grep
     /// `session/tests/cli.rs`): the developer's live session bus is never
     /// touched, and two parallel runs cannot see each other's signals.
-    struct PrivateBus {
-        address: String,
+    pub(crate) struct PrivateBus {
+        pub(crate) address: String,
         child: Child,
     }
 
     impl PrivateBus {
         /// Spawn `dbus-daemon --session --nofork --print-address`; `None` if
         /// the binary is missing or never prints an address.
-        fn spawn() -> Option<PrivateBus> {
+        pub(crate) fn spawn() -> Option<PrivateBus> {
             let mut child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address"])
                 .stdout(Stdio::piped())
