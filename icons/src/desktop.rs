@@ -32,76 +32,16 @@
 //! or icon dir changed. Nothing here polls: call it when an app appears.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::IconFormat;
 use crate::drawn::{self, Look};
+use crate::entry;
 pub use crate::entry::AppIcon;
-use crate::entry::{self, MAX_ENTRIES};
 use crate::theme::{IconListing, IconTheme};
 
 /// The theme's generic application icon, the last resort.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
-
-/// Every application dir there is: the Start menu's ([`entry::launch_dirs`])
-/// first, so that an app has the same entry here as there, then the rest of
-/// XDG's, whose apps have windows too: `$XDG_DATA_HOME/applications` (default
-/// `~/.local/share/applications`) and each `$XDG_DATA_DIRS` entry's
-/// `applications` (default `/usr/local/share:/usr/share`).
-#[must_use]
-pub fn default_app_dirs() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| home.map(|home| home.join(".local/share")));
-    let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    let mut dirs = entry::launch_dirs();
-    let xdg = data_home
-        .into_iter()
-        .chain(
-            data_dirs
-                .split(':')
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute()),
-        )
-        .map(|dir| dir.join("applications"));
-    for dir in xdg {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    dirs
-}
-
-/// A hash of every file name, size and modification time in `dirs`: it changes
-/// when an app is installed, removed or edited.
-fn fingerprint(dirs: &[PathBuf]) -> u64 {
-    let mut hash = DefaultHasher::new();
-    for dir in dirs {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<_> = read
-            .flatten()
-            .take(MAX_ENTRIES)
-            .map(|item| {
-                let meta = std::fs::metadata(item.path()).ok();
-                (
-                    item.file_name(),
-                    meta.map(|meta| (meta.len(), meta.modified().ok())),
-                )
-            })
-            .collect();
-        files.sort();
-        (dir, files).hash(&mut hash);
-    }
-    hash.finish()
-}
 
 /// `value` without a trailing `.png`, `.svg` or `.xpm`: a theme name has none,
 /// but entries older than icon themes do.
@@ -118,7 +58,7 @@ pub struct AppIcons {
     theme: IconTheme,
     /// The icon names the theme has; read when first needed.
     icons: Option<IconListing>,
-    /// `fingerprint(dirs)` when they were read; `None` until then.
+    /// [`entry::fingerprint`] of `dirs` when they were read; `None` until then.
     scanned: Option<u64>,
     /// Desktop id, as written and lower-cased → the app.
     by_id: HashMap<String, App>,
@@ -160,10 +100,10 @@ impl AppIcons {
         }
     }
 
-    /// [`AppIcons::new`] over [`default_app_dirs`] and the session's theme.
+    /// [`AppIcons::new`] over [`entry::app_dirs`] and the session's theme.
     #[must_use]
     pub fn from_env() -> AppIcons {
-        AppIcons::new(default_app_dirs(), IconTheme::from_env())
+        AppIcons::new(entry::app_dirs(), IconTheme::from_env())
     }
 
     /// Forget what was read if the application or icon dirs changed since, which
@@ -173,7 +113,7 @@ impl AppIcons {
     pub fn refresh(&mut self) -> bool {
         let apps = self
             .scanned
-            .is_some_and(|was| was != fingerprint(&self.dirs));
+            .is_some_and(|was| was != entry::fingerprint(&self.dirs));
         if apps {
             self.scanned = None;
         }
@@ -199,7 +139,7 @@ impl AppIcons {
         }
         // Before the files: a change while they are read is then seen by the
         // next `refresh`, not lost.
-        self.scanned = Some(fingerprint(&self.dirs));
+        self.scanned = Some(entry::fingerprint(&self.dirs));
         self.by_id.clear();
         self.by_wm_class.clear();
         for entry in entry::scan(&self.dirs) {

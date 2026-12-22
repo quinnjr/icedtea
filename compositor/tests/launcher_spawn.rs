@@ -59,6 +59,40 @@ fn spawn_app_known_id_spawns_entry_exec() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Flatpak's dir has only links, each to what an app comes with. One that
+/// anybody can write is not launched from there either.
+///
+/// Mutation check: launch what no link leads to only.
+#[test]
+fn spawn_app_launches_what_flatpak_exports() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = tmpdir("flatpak");
+    let sentinel = dir.join("launched.ok");
+    let real = dir.join("app/org.x.App/stable/export/share/applications");
+    let exports = dir.join("exports/share/applications");
+    for dir in [&real, &exports] {
+        std::fs::create_dir_all(dir).expect("seed a dir");
+    }
+    seed_touch_entry(&real, "org.x.App", &sentinel);
+    symlink("stable", dir.join("app/org.x.App/current")).expect("seed a link");
+    let to = "../../../app/org.x.App/current/export/share/applications/org.x.App.desktop";
+    symlink(to, exports.join("org.x.App.desktop")).expect("seed a link");
+    let may_write = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(real.join("org.x.App.desktop"), mode).expect("a mode");
+    };
+    let mut state = state_with_app_dir(&exports);
+
+    may_write(0o666);
+    assert!(!spawn_app(&mut state, "org.x.App"), "anybody's");
+    may_write(0o644);
+    assert!(spawn_app(&mut state, "org.x.App"), "flatpak's");
+
+    wait_for(&sentinel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Task 6: one `State` serves the launcher's back-to-back commands, so a
 /// failed lookup must leave later launches working — the e2e's launch half
 /// runs on exactly this shared-state path.

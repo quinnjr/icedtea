@@ -20,7 +20,9 @@
 //! the first. An entry without a `Type` is taken for an application.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{File, Metadata};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -69,18 +71,82 @@ pub fn path_is_symbolic(path: &Path) -> bool {
     stem_symbolic || dir_symbolic
 }
 
-/// The application dirs the Start menu lists and the compositor launches from,
-/// in precedence order: the user's, then the system's.
-///
-/// Whoever can write to one can run code as this user. That is the trust XDG
-/// puts in them too: only the user and root can.
+/// Where programs put what they have for the desktop, in precedence order:
+/// `$XDG_DATA_HOME` (default `~/.local/share`), then each of `$XDG_DATA_DIRS`
+/// (default `/usr/local/share:/usr/share`). Each once, and none that is
+/// relative, which the XDG spec has ignored.
 #[must_use]
-pub fn launch_dirs() -> Vec<PathBuf> {
-    let user = std::env::var_os("HOME")
+pub fn data_dirs() -> Vec<PathBuf> {
+    let var = |name| std::env::var_os(name);
+    data_dirs_from(var("HOME"), var("XDG_DATA_HOME"), var("XDG_DATA_DIRS"))
+}
+
+fn data_dirs_from(
+    home: Option<OsString>,
+    data_home: Option<OsString>,
+    data_dirs: Option<OsString>,
+) -> Vec<PathBuf> {
+    let own = data_home
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local/share/applications");
-    vec![user, PathBuf::from("/usr/share/applications")]
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(PathBuf::from(home?).join(".local/share")));
+    let shared = data_dirs
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in own.into_iter().chain(std::env::split_paths(&shared)) {
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// The application dirs, in precedence order: `applications` in each of the
+/// [`data_dirs`]. The Start menu lists these, the compositor launches from
+/// them, the app icons and the registry's scan read them. They are the same
+/// for all: what the menu shows can be launched.
+///
+/// Whoever can write to one can run code as this user, so all of them are
+/// trusted, for this reason: they are the user's own, or named by the
+/// environment the session was started with. Who sets that has `PATH` too, and
+/// needs no `.desktop` file. The defaults are the user's and root's, and so are
+/// those a system adds, such as Flatpak's `exports/share`.
+///
+/// No dir is trusted for more than what is in it: a link in any of them is
+/// followed only to a file that none but its maker and root can write.
+#[must_use]
+pub fn app_dirs() -> Vec<PathBuf> {
+    let dirs = data_dirs().into_iter();
+    dirs.map(|dir| dir.join("applications")).collect()
+}
+
+/// Tells the file or dir at `path`, as it is now, from any other and from
+/// itself at another time; `None` if there is none. The same in every process
+/// of a program.
+///
+/// The time it was modified is not enough. Flatpak and Nix set that to the
+/// same for every file, so an update has it too; but it is another file, which
+/// its device, inode and size tell, or else the time that no program can set.
+#[must_use]
+pub fn stamp(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    (meta.dev(), meta.ino(), meta.len()).hash(&mut hasher);
+    (meta.mtime(), meta.mtime_nsec()).hash(&mut hasher);
+    (meta.ctime(), meta.ctime_nsec()).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// A hash of every `.desktop` file under `dirs` and its [`stamp`]: it changes
+/// when an app is installed, removed or edited. No file is read for it.
+#[must_use]
+pub fn fingerprint(dirs: &[PathBuf]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for path in desktop_paths(dirs) {
+        (&path, stamp(&path)).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Every `*.desktop` path under `dirs`, in dir order and by name within one.
@@ -673,6 +739,93 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation check: take a relative dir, or leave out a default.
+    #[test]
+    fn the_data_dirs_are_xdgs() {
+        let dirs = |home: Option<&str>, own: Option<&str>, shared: Option<&str>| {
+            let [home, own, shared] = [home, own, shared].map(|var| var.map(OsString::from));
+            let dirs = data_dirs_from(home, own, shared).into_iter();
+            dirs.map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        let default = ["/home/me/.local/share", "/usr/local/share", "/usr/share"];
+        assert_eq!(dirs(Some("/home/me"), None, None), default);
+        assert_eq!(dirs(Some("/home/me"), Some("data"), Some("")), default);
+        assert_eq!(dirs(None, None, None), default[1..]);
+        assert_eq!(
+            dirs(
+                Some("/home/me"),
+                Some("/data"),
+                Some("/a:b:/data::/usr/share:/a")
+            ),
+            ["/data", "/a", "/usr/share"]
+        );
+    }
+
+    /// Flatpak's `exports/share/applications` has links, by way of others, to
+    /// what its apps come with.
+    ///
+    /// Mutation check: refuse every link, or follow every one.
+    #[test]
+    fn an_app_that_flatpak_exports_is_found() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let app = root.path().join("app/org.example.App");
+        let exported = "x86_64/stable/abc/export/share/applications";
+        let real = app.join(exported);
+        std::fs::create_dir_all(&real).expect("a dir");
+        let file = real.join("org.example.App.desktop");
+        std::fs::write(&file, "[Desktop Entry]\nName=App\nExec=flatpak run x\n").expect("written");
+        let link = |to: &str, from: PathBuf| std::os::unix::fs::symlink(to, from).expect("a link");
+        link("x86_64/stable", app.join("current"));
+        link("abc", app.join("x86_64/stable/active"));
+        let dir = root.path().join("exports/share/applications");
+        std::fs::create_dir_all(&dir).expect("a dir");
+        link(
+            "../../../app/org.example.App/current/active/export/share/applications/org.example.App.desktop",
+            dir.join("org.example.App.desktop"),
+        );
+        let may_write = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(&file, mode).expect("a mode");
+        };
+        may_write(0o644);
+        let dirs = [dir];
+        let names = |found: Vec<DesktopEntry>| found.into_iter().map(|app| app.name);
+        assert_eq!(names(scan(&dirs)).collect::<Vec<_>>(), ["App"]);
+        let (_, found) = find("org.example.App", &dirs).expect("launched by its id");
+        assert_eq!(found.exec, "flatpak run x");
+        // The rule for a link is the same in every dir.
+        may_write(0o646);
+        assert!(scan(&dirs).is_empty() && find("org.example.App", &dirs).is_none());
+    }
+
+    /// Mutation check: go by the time a file was modified alone, or leave out
+    /// that of its last change.
+    #[test]
+    fn a_file_with_the_same_time_is_told_from_the_one_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.desktop");
+        let write = |to: &Path, text: &str| {
+            std::fs::write(to, text).expect("written");
+            let file = File::options().write(true).open(to).expect("opened");
+            let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.set_modified(then).expect("a time");
+        };
+        assert_eq!(stamp(&path), None);
+        write(&path, "one");
+        let first = stamp(&path);
+        assert!(first.is_some() && first == stamp(&path));
+        let new = dir.path().join("new");
+        write(&new, "two");
+        std::fs::rename(&new, &path).expect("moved");
+        let second = stamp(&path);
+        assert_ne!(first, second, "another file in its place");
+        // The clock that this is told by moves in steps.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write(&path, "six");
+        assert_ne!(second, stamp(&path), "the same file, written again");
+    }
 
     // Mutation check: drop any of the conditions.
     #[test]

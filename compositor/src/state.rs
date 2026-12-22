@@ -837,9 +837,8 @@ pub struct State {
     /// `handle_command`'s `SpawnApp` arm (the B1 launcher path). The
     /// compositor keeps its OWN index copy -- resolved at spawn time from
     /// these roots -- so no argv ever crosses D-Bus (see `apply_action`'s
-    /// doc for the hardening rationale). Defaults to the two XDG locations,
-    /// mirroring `icedtea-shell`'s `launcher::default_dirs` (duplicated, not
-    /// shared: this crate must not depend on the shell crate); tests point
+    /// doc for the hardening rationale). They are the Start menu's
+    /// ([`entry::app_dirs`], which says why they are trusted); tests point
     /// it at a temp dir via `set_app_dirs`.
     app_dirs: Vec<PathBuf>,
     /// Set by `set_config_reload_sender` once the caller has somewhere to
@@ -1428,7 +1427,7 @@ impl State {
             cursor_visible: false,
             cursor_pos: None,
             registry: None,
-            app_dirs: entry::launch_dirs(),
+            app_dirs: entry::app_dirs(),
             config_reload_tx: None,
             config_reload_rx: None,
             output_ids: HashMap::new(),

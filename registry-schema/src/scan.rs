@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+pub use icedtea_desktop_entry::app_dirs;
 use icedtea_desktop_entry::{self as entry, DesktopEntry, SHOW_IN_ENV};
 use icedtea_registry::{Registry, RegistryError, Value, mime_path, scheme_path};
 
@@ -70,23 +71,6 @@ pub struct ScanSummary {
     pub unchanged: bool,
 }
 
-/// The XDG application directories, highest priority first.
-pub fn default_app_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = std::env::home_dir() {
-        dirs.push(home.join(".local/share/applications"));
-    }
-    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(dir).join("applications"));
-    }
-    dirs
-}
-
 /// The XDG autostart directories, highest priority first.
 pub fn default_autostart_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -101,17 +85,8 @@ pub fn default_autostart_dirs() -> Vec<PathBuf> {
 
 /// The shared-MIME-info `globs2` index files.
 fn default_globs_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        files.push(PathBuf::from(data_home).join("mime/globs2"));
-    }
-    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
-        files.push(PathBuf::from(dir).join("mime/globs2"));
-    }
-    files
+    let dirs = entry::data_dirs().into_iter();
+    dirs.map(|dir| dir.join("mime/globs2")).collect()
 }
 
 /// Parse a desktop `Exec` value into argv: whitespace-separated, honoring

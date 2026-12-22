@@ -7,8 +7,8 @@ pub mod provider;
 pub mod recent;
 
 pub use icedtea_ui::icons::entry::{
-    DesktopEntry, Locale, SHOW_IN_ENV, launch_dirs as default_dirs, parse_entry,
-    parse_entry_with_id, parse_entry_with_id_and_locale,
+    DesktopEntry, Locale, SHOW_IN_ENV, app_dirs as default_dirs, parse_entry, parse_entry_with_id,
+    parse_entry_with_id_and_locale,
 };
 pub use provider::{
     AppsProvider, FileEntry, FilesProvider, ProviderKind, SearchProvider, SearchResult,
@@ -1216,14 +1216,6 @@ mod tests {
         back.restore(&snap);
         assert_eq!(back.count("a"), 2);
         assert_eq!(back.count("b"), 1);
-    }
-
-    #[test]
-    fn default_dirs_lists_the_two_xdg_locations_user_first() {
-        let dirs = default_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs[0].ends_with(".local/share/applications"));
-        assert!(dirs[1].ends_with("usr/share/applications"));
     }
 
     #[test]

@@ -91,8 +91,15 @@ With a `TryExec` that is not installed the app is listed but not launched. In
 none of these is a later copy used instead. Only a copy that says nothing is
 passed over: one without a name or program (unless it hides the app), and one
 that cannot be read. If all are like that, the first that can be read gives the
-windows their icon. The Start menu's directories come first, the user's before
-the system's, then the rest of XDG's.
+windows their icon.
+
+The directories are XDG's, for all of these the same
+(`icedtea_desktop_entry::app_dirs`): `applications` in `$XDG_DATA_HOME`, then in
+each of `$XDG_DATA_DIRS`, with the spec's defaults, so `/usr/local/share` and
+Flatpak's `exports/share` count. All of them are trusted to name programs that
+run as the user: they are the user's own, or named by the environment the
+session was started with, and who sets that has `PATH` as well. In each, a link
+is followed by the rule below.
 
 Not read are:
 
@@ -191,11 +198,12 @@ The helper (`icons/src/helper.rs`):
   the file as well: a lookup touches as many places as a read. Starting one takes
   about 2 ms.
 - **What it answers**, for each size: a picture and the version of the file it is
-  from (its path and time), that there is none, or, if it was told the version
-  that is in the table, that this is still the one. The last costs no drawing.
+  from (below), that there is none, or, if it was told the version that is in the
+  table, that this is still the one. The last costs no drawing.
 - **Limits**, set before it is told what to read: one second of CPU for each
-  size, 512 MiB of address space, 16 descriptors, no file may be written and no
-  core dumped. It cannot say more than the pixels asked for.
+  size, 512 MiB of address space, 16 descriptors (it sets that one itself, once
+  it has closed what it inherited, which may be more), no file may be written and
+  no core dumped. It cannot say more than the pixels asked for.
 - **Time.** One that is not done by its deadline is killed and waited for. If
   even that does not end it (a disk that is gone), it is left alone, its icon
   is given up, and at 64 of those no more are started until one has ended.
@@ -223,17 +231,26 @@ symbolic icons of the large theme, like Settings, has them all 7 ms after its
 first frame; no frame takes longer for them than 1.3 ms, and another colour for
 all costs 0.03 ms.
 
-`AppIcons::refresh` notices apps and icons installed, updated or removed. For
-desktop entries and the directories of themes it compares times; the worker does
-that itself, as these are the session's own directories, without which there is
-no menu either. An icon file is only ever looked at by a helper: if a theme's
-directory changed, every icon is, when it is next used; otherwise the ones an
-`Icon=` names by path. A theme's file that is written over in place, and not
-replaced as every package manager does, is therefore noticed with the next
-change to its directory, as in GTK. Each user asks for it when it has a reason
-to, never on a timer: the panel and the title bars when a window opens, the panel
-also when a pin is added, the Start menu when it opens. A program without
-`AppIcons` (Settings) has the theme as it was when it first showed an icon.
+**What makes a picture stale.** `AppIcons::refresh` notices apps and icons
+installed, updated or removed, and another theme chosen. A file or directory is
+taken for what it was as long as its path, device, inode, size, and the times of
+its last write and last change are the same (`icedtea_desktop_entry::stamp`).
+The time of the last write would not do: Flatpak and Nix set the same for every
+file. An icon that is gone is news too, also if its picture was dropped to make
+room.
+
+It compares the desktop entries, the directories of themes, and the
+`settings.ini` that names the theme, whether that is there or not; the worker
+does that itself, as these are the session's own directories, without which
+there is no menu either. An icon file is only ever looked at by a helper: if a
+theme's directory or the choice of theme changed, every icon is, when it is next
+used; otherwise the ones an `Icon=` names by path. A theme's file that is
+written over in place, and not replaced as every package manager does, is
+therefore noticed with the next change to its directory, as in GTK. Each user
+asks for it when it has a reason to, never on a timer: the panel and the title
+bars when a window opens, the panel also when a pin is added, the Start menu
+when it opens. A program without `AppIcons` (Settings) has the theme as it was
+when it first showed an icon.
 
 ### 3. Start menu (Option A)
 

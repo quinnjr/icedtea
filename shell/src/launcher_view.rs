@@ -20,7 +20,6 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::SystemTime;
 
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::view::builders::{
@@ -38,7 +37,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use xkbcommon::xkb;
 
 use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
-use icedtea_ui::icons::entry::{self, desktop_paths, try_exec_resolves};
+use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolves};
 
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image};
 use crate::compositor_client::CompositorCommands;
@@ -439,7 +438,7 @@ pub struct LauncherModel {
     /// tests) means no file results; `run_surface` fills it from the XDG
     /// user dirs + recent list (`FilesProvider::from_env`).
     pub files: Option<FilesProvider>,
-    scanned: (usize, Option<SystemTime>),
+    scanned: Option<u64>,
     wm: Rc<dyn CompositorCommands>,
     /// Fires after a close fold (successful launch, Escape): the supervisor
     /// resets the panel's `launcher_open` bit through it.
@@ -628,7 +627,7 @@ impl LauncherModel {
             logout_armed: Rc::default(),
             dirs: default_dirs(),
             files: None,
-            scanned: (0, None),
+            scanned: None,
             wm,
             on_close: None,
             power_run: run_power_command,
@@ -657,12 +656,12 @@ impl LauncherModel {
         }
     }
 
-    /// Open (or re-open) the menu: mtime-gated rescan, then a blank query,
-    /// no selection, no status. Steady-state opens do no I/O: the rescan
+    /// Open (or re-open) the menu: fingerprint-gated rescan, then a blank query,
+    /// no selection, no status. Steady-state opens read no file: the rescan
     /// runs only when [`fingerprint`] moved (spec §Index). The icons are those
     /// last known, until [`LauncherMsg::IconsResolved`].
     pub fn open(&mut self) {
-        let current = fingerprint(&self.dirs);
+        let current = Some(fingerprint(&self.dirs));
         if self.scanned != current {
             let entries = DesktopIndex::scan(&self.dirs);
             if entries.is_empty() {
@@ -1557,36 +1556,6 @@ fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
             (next, cell.unwrap_or(0))
         });
     select(m, &lines, to.or(Some((line, cell))))
-}
-
-/// The `.desktop` world's fingerprint: the file count paired with the
-/// newest modification time over exactly the file set a scan would read
-/// ([`desktop_paths`], metadata only — no file reads, so a steady-state
-/// [`LauncherModel::open`] does no I/O). The count catches what mtime
-/// alone misses: a removal, or an add carrying an old mtime, leaves the
-/// newest stamp untouched while the set changed. `(0, None)` when no dir
-/// holds a `.desktop` file; any install, removal or edit moves the pair.
-fn fingerprint(dirs: &[PathBuf]) -> (usize, Option<SystemTime>) {
-    let paths = desktop_paths(dirs);
-    let mut skipped = 0usize;
-    let mut latest: Option<SystemTime> = None;
-    for path in &paths {
-        match std::fs::metadata(path).and_then(|md| md.modified()) {
-            Ok(modified) => {
-                latest = latest.max(Some(modified));
-            }
-            Err(_) => {
-                skipped += 1;
-                tracing::debug!(path = %path.display(), "launcher fingerprint: skipping entry without mtime");
-            }
-        }
-    }
-    tracing::debug!(
-        count = paths.len(),
-        skipped,
-        "launcher fingerprint scanned the desktop file set"
-    );
-    (paths.len(), latest)
 }
 
 /// The open context menu's body, as a popup view. Reads only the menu
@@ -5406,7 +5375,7 @@ mod tests {
 
     #[test]
     fn opening_rescans_only_when_the_app_dirs_changed() {
-        // The spec's mtime-gated rescan: steady-state opens do no I/O.
+        // The spec's gated rescan: steady-state opens read no file.
         let dir = std::env::temp_dir().join(format!("icedtea-launcher-fp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(
@@ -5438,41 +5407,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("temp dir");
     }
 
+    /// Mutation check: have the fingerprint be the newest time and the count.
     #[test]
-    fn fingerprint_moves_on_removal_even_when_the_newest_mtime_survives() {
-        // The stale-index bug: mtime alone misses a removal (or an add
-        // carrying an old mtime) whenever the newest stamp survives the
-        // change. The count half of the fingerprint catches it.
+    fn an_update_that_keeps_its_time_is_read() {
         let dir =
             std::env::temp_dir().join(format!("icedtea-launcher-fprem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        std::fs::write(
-            dir.join("a.desktop"),
-            "[Desktop Entry]\nName=App A\nExec=a\n",
-        )
-        .expect("fixture");
-        std::fs::write(
-            dir.join("b.desktop"),
-            "[Desktop Entry]\nName=App B\nExec=b\n",
-        )
-        .expect("fixture");
-        let before = fingerprint(std::slice::from_ref(&dir));
-        assert_eq!(before.0, 2, "two files fingerprinted");
-        // Remove the older file: the newest mtime (b's) is untouched, so
-        // only the count moves the fingerprint.
-        std::fs::remove_file(dir.join("a.desktop")).expect("fixture");
-        let after = fingerprint(std::slice::from_ref(&dir));
-        assert_eq!(after.0, 1, "one file left");
-        assert_eq!(
-            after.1, before.1,
-            "the newest mtime survived, pinning the stale-index scenario"
-        );
-        assert_ne!(after, before, "the count moves the fingerprint on removal");
-        // And the open path rescans on it: the removed app is gone.
+        // As Flatpak and Nix do it: every file has the same time.
+        let write = |id: &str, name: &str| {
+            let new = dir.join("new");
+            let entry = format!("[Desktop Entry]\nName={name}\nExec={id}\n");
+            std::fs::write(&new, entry).expect("fixture");
+            let file = std::fs::File::options().write(true).open(&new);
+            let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.and_then(|file| file.set_modified(then))
+                .expect("a time");
+            std::fs::rename(&new, dir.join(format!("{id}.desktop"))).expect("fixture");
+        };
+        write("a", "App A");
+        write("b", "App B");
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm);
         m.dirs = vec![dir.clone()];
+        m.open();
+        let name = |m: &LauncherModel, id: &str| m.index.find(id).map(|app| app.name.clone());
+        assert_eq!(name(&m, "b").as_deref(), Some("App B"));
+        write("b", "New B");
+        m.open();
+        assert_eq!(name(&m, "b").as_deref(), Some("New B"));
+        // One that goes leaves the others as they were.
+        std::fs::remove_file(dir.join("a.desktop")).expect("fixture");
         m.open();
         assert_eq!(m.index.apps().len(), 1);
         assert!(m.index.find("b").is_some());

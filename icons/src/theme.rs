@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::SystemTime;
 
 use skia_rs_safe::codec::Image;
 
@@ -86,7 +85,8 @@ const MAX_DRAWN_PX: u32 = 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PictureKey {
     path: PathBuf,
-    mtime: Option<u64>,
+    /// Which file it was then.
+    stamp: Option<u64>,
     side: i32,
     /// Whether it is drawn as a symbolic icon.
     ///
@@ -99,34 +99,20 @@ struct PictureKey {
 /// A picture, and the image it makes in one palette.
 type Coloured = (Picture, Rc<Image>);
 
-/// The file's mtime in whole nanoseconds since the epoch, or `None` when it
-/// cannot be read.
-///
-/// `None` is not "never changed": it makes the key differ from a keyed entry
-/// only if the mtime later becomes readable, which is the conservative
-/// direction — a re-render, never a stale one.
-pub(crate) fn mtime_of(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_nanos()).ok()
-}
-
 /// What an [`IconTheme`] had on disk when it was asked.
 pub struct IconListing {
     /// The name of every icon there is a file for.
     pub names: HashSet<Box<str>>,
-    /// Every dir an icon could be added to or removed from, and when that
-    /// last happened.
+    /// Every dir an icon could be added to or removed from, and the file that
+    /// has the theme's name, each as it was.
     watched: Vec<(PathBuf, Option<u64>)>,
 }
 
 impl IconListing {
-    /// Whether icons were added or removed since.
+    /// Whether icons were added or removed since, or another theme chosen.
     #[must_use]
     pub fn is_stale(&self) -> bool {
-        self.watched
-            .iter()
-            .any(|(dir, time)| mtime_of(dir) != *time)
+        self.watched.iter().any(|(path, was)| stamp(path) != *was)
     }
 }
 
@@ -379,7 +365,7 @@ impl IconTheme {
     pub fn listing(&mut self) -> IconListing {
         if self.helped {
             // As it is now: the user may have chosen another.
-            return Self::from_icon_env(&IconEnv::from_env()).listing();
+            return IconEnv::from_env().listing();
         }
         let mut watched = self.roots.clone();
         let mut holders = Vec::new();
@@ -407,15 +393,15 @@ impl IconTheme {
         watched.extend(holders.iter().cloned());
         watched.sort();
         watched.dedup();
-        // The times before the names: a change in between then shows.
+        // The stamps before the names: a change in between then shows.
         let watched: Vec<_> = watched
             .into_iter()
             .map(|dir| {
-                let time = mtime_of(&dir);
-                (dir, time)
+                let was = stamp(&dir);
+                (dir, was)
             })
-            .filter(|(dir, time)| {
-                time.is_some() || self.roots.contains(dir) || self.pixmaps.contains(dir)
+            .filter(|(dir, was)| {
+                was.is_some() || self.roots.contains(dir) || self.pixmaps.contains(dir)
             })
             .collect();
         let names = holders
@@ -641,10 +627,10 @@ impl IconTheme {
 
     /// One located file, drawn and memoised.
     fn picture(&mut self, file: &IconFile, side: i32) -> Option<Picture> {
-        let mtime = mtime_of(&file.path);
+        let stamp = stamp(&file.path);
         let key = PictureKey {
             path: file.path.clone(),
-            mtime,
+            stamp,
             side,
             symbolic: super::symbolic::is_symbolic(file),
         };
@@ -653,10 +639,10 @@ impl IconTheme {
         }
         // Read once for all sizes, which are asked for one after the other.
         let read =
-            |source: &(PathBuf, Option<u64>, Source)| source.0 == file.path && source.1 == mtime;
+            |source: &(PathBuf, Option<u64>, Source)| source.0 == file.path && source.1 == stamp;
         if !self.source.as_ref().is_some_and(read) {
             let source = super::render::read(&file.path, file.format)?;
-            self.source = Some((file.path.clone(), mtime, source));
+            self.source = Some((file.path.clone(), stamp, source));
         }
         let (_, _, source) = self.source.as_ref()?;
         let picture = super::render::draw(source, side, key.symbolic)?;
@@ -714,15 +700,15 @@ fn file_at(path: PathBuf, size: u32, symbolic: bool) -> IconFile {
 /// Tells these files, as they are now, from others and from themselves at
 /// another time; 0 if none is there. The same in every process of a program.
 fn version_of(files: &[IconFile]) -> u64 {
-    let times: Vec<(&Path, Option<u64>)> = files
+    let stamps: Vec<(&Path, Option<u64>)> = files
         .iter()
-        .map(|file| (&*file.path, mtime_of(&file.path)))
+        .map(|file| (&*file.path, stamp(&file.path)))
         .collect();
-    if times.iter().all(|(_, time)| time.is_none()) {
+    if stamps.iter().all(|(_, stamp)| stamp.is_none()) {
         return 0;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&times, &mut hasher);
+    std::hash::Hash::hash(&stamps, &mut hasher);
     std::hash::Hasher::finish(&hasher).max(1)
 }
 
@@ -1147,6 +1133,24 @@ impl IconEnv {
             })
     }
 
+    /// GTK's settings, which name the theme.
+    fn settings(&self) -> Option<PathBuf> {
+        Some(self.config_dir()?.join("gtk-4.0/settings.ini"))
+    }
+
+    /// [`IconTheme::listing`] of the theme that is chosen now, which is stale
+    /// once another is.
+    fn listing(&self) -> IconListing {
+        // Before it is read: a change in between then shows.
+        let settings = self.settings().map(|file| {
+            let was = stamp(&file);
+            (file, was)
+        });
+        let mut listing = IconTheme::from_icon_env(self).listing();
+        listing.watched.extend(settings);
+        listing
+    }
+
     /// The themed roots, in the spec's search order:
     /// `$XDG_DATA_HOME/icons` (default `~/.local/share/icons`),
     /// `$HOME/.icons`, then each `$XDG_DATA_DIRS` entry + `/icons`
@@ -1187,10 +1191,9 @@ impl IconEnv {
     /// the setting rather than about the theme.
     #[must_use]
     pub fn theme_name(&self) -> String {
-        let Some(config) = self.config_dir() else {
+        let Some(path) = self.settings() else {
             return DEFAULT_THEME.to_string();
         };
-        let path = config.join("gtk-4.0").join("settings.ini");
         let Ok(bytes) = std::fs::read(&path) else {
             return DEFAULT_THEME.to_string();
         };
@@ -1258,6 +1261,7 @@ pub struct IconFile {
 }
 
 use crate::Rgba;
+use crate::entry::stamp;
 
 /// The vendored Adwaita `@success_color` (`themes/adwaita-light.css:1920`).
 const DEFAULT_SUCCESS: Rgba = Rgba {
@@ -1861,6 +1865,50 @@ Size=16
         )
         .expect("write");
         assert_eq!(env.theme_name(), "Adwaita");
+    }
+
+    // Mutation check: do not watch the file, or only one that is there.
+    #[test]
+    fn another_theme_makes_a_listing_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gtk4 = dir.path().join("gtk-4.0");
+        std::fs::create_dir_all(&gtk4).expect("mkdir");
+        let env = IconEnv {
+            xdg_config_home: Some(dir.path().display().to_string()),
+            xdg_data_dirs: Some(dir.path().display().to_string()),
+            ..IconEnv::default()
+        };
+        let mut listing = env.listing();
+        for theme in ["One", "Other"] {
+            assert!(!listing.is_stale(), "before {theme}");
+            let text = format!("[Settings]\ngtk-icon-theme-name={theme}\n");
+            std::fs::write(gtk4.join("settings.ini"), text).expect("write");
+            assert!(listing.is_stale(), "{theme}");
+            listing = env.listing();
+        }
+    }
+
+    // Mutation check: tell the files by their paths and times.
+    #[test]
+    fn a_file_in_the_place_of_another_has_another_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.svg");
+        let version = || version_of(&[file_at(path.clone(), 16, false)]);
+        let write = |text: &str| {
+            let new = dir.path().join("new");
+            std::fs::write(&new, text).expect("write");
+            let file = std::fs::File::options().write(true).open(&new);
+            let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            file.and_then(|file| file.set_modified(then))
+                .expect("a time");
+            std::fs::rename(&new, &path).expect("moved");
+        };
+        assert_eq!(version(), 0);
+        write("one");
+        let one = version();
+        assert_eq!(version(), one);
+        write("two");
+        assert!(![0, one].contains(&version()));
     }
 
     // settings.ini is untrusted, and so is the value in it.

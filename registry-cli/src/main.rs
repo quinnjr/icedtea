@@ -100,7 +100,7 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
         "scan" => {
             let summary = icedtea_registry_schema::scan::ingest(
                 &registry,
-                &icedtea_registry_schema::scan::default_app_dirs(),
+                &icedtea_registry_schema::scan::app_dirs(),
                 &icedtea_registry_schema::scan::default_autostart_dirs(),
             )?;
             println!(
