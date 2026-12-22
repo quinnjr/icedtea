@@ -257,22 +257,6 @@ impl Config {
         }
         entries
     }
-
-    /// Persist only these displays, and leave any other that is saved (the
-    /// compositor's scoped write).
-    pub fn save_displays(&self, reg: &Registry) -> Result<(), String> {
-        DisplayConfig::save_all(reg, &self.displays)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    /// Persist only the launcher section (the shell's scoped write).
-    pub fn save_launcher(&self, reg: &Registry) -> Result<(), String> {
-        self.launcher
-            .save(reg)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
 }
 
 /// The union of every fixed-key domain's specs, in one list for the daemon to
@@ -891,7 +875,7 @@ mod tests {
             assert_eq!(left.len(), 2, "{left:?}");
             assert!(damaged[..2].iter().all(|path| left.contains(path)));
             loaded.displays = vec![display("DP-1", 2.0), display("DP-2", 2.0)];
-            loaded.save_displays(&reg).unwrap();
+            DisplayConfig::save_all(&reg, &loaded.displays).unwrap();
             loaded.launcher.recency = [("a".to_string(), (5, 5)), ("c".into(), (6, 6))].into();
             loaded.launcher.save(&reg).unwrap();
 

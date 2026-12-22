@@ -998,6 +998,9 @@ pub struct State {
     /// Whether the saved displays are known. Until then `config.displays` has only
     /// what was changed since the start, and none of it is saved.
     pub(crate) displays_loaded: bool,
+    /// The worker that writes displays, once one was changed: see
+    /// [`Self::spawn_config_save`].
+    display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
     /// Whether a worker is at the first load, which it tries until it succeeds, and
     /// if so, whether another was asked for meanwhile.
     first_load: Option<bool>,
@@ -1526,6 +1529,38 @@ pub struct LaunchEntry {
 
 impl State {
     pub fn new(config: Config, dbus_tx: crossbeam_channel::Sender<SeqEvent>) -> Self {
+/// How long after a failed save the displays are saved again.
+const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Have `save` write each of the `changes`, in their order, until the compositor is gone.
+/// What it does not take, as while the daemon is restarted, is written with the next one,
+/// or `again` later.
+fn save_displays(
+    changes: &crossbeam_channel::Receiver<Vec<icedtea_registry_schema::DisplayConfig>>,
+    mut save: impl FnMut(
+        &[icedtea_registry_schema::DisplayConfig],
+    ) -> Result<(), icedtea_registry::RegistryError>,
+    again: std::time::Duration,
+) {
+    use crossbeam_channel::RecvTimeoutError;
+    let mut unsaved: Vec<icedtea_registry_schema::DisplayConfig> = Vec::new();
+    loop {
+        let changed = match unsaved.is_empty() {
+            true => changes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            false => changes.recv_timeout(again),
+        };
+        match changed {
+            Ok(changed) => State::keep_changed_displays(&mut unsaved, &changed),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        match save(&unsaved) {
+            Ok(()) => unsaved.clear(),
+            Err(err) => tracing::error!(%err, "the displays are yet to be saved"),
+        }
+    }
+}
+
         let workspace_names = config.workspace_names.clone();
         // Review finding I4: report unusable bindings once, here, instead of
         // from inside the per-key-press lookup.
@@ -1587,6 +1622,7 @@ impl State {
             displays_loaded: true,
             first_load: None,
             cannot_light_for_test: Default::default(),
+            display_saver: None,
             stuck_output_for_test: Default::default(),
             background: None,
             shutdown_source: None,
@@ -4475,9 +4511,8 @@ impl State {
         self.emit_pending();
         if let Some(changed) = changed {
             self.apply_saved_displays(&changed);
-            if !changed.is_empty() {
-                self.spawn_config_save();
-            }
+            let names: Vec<&str> = changed.iter().map(|display| &*display.name).collect();
+            self.spawn_config_save(&names);
         }
         events
     }
@@ -4614,36 +4649,34 @@ impl State {
     /// thread that opens the database and writes; failures are logged, never
     /// propagated (a persist failure must not take down the compositor).
     ///
-    /// Unlike the reload path this needs no channel back: nothing on the
-    /// render loop consumes the result. `config_path` `None` (the default
-    /// boot) resolves to `icedtea_registry_schema::default_db_path`, exactly as
-    /// `spawn_config_reload` does.
+    /// Only those: what is known here of the others may be older than what is stored.
+    /// One worker writes them all, in the order they come in ([`save_displays`]).
     ///
     /// Before the saved displays are known this does nothing: the changes are saved
     /// once they are, see [`Self::apply_reloaded_config`].
-    fn spawn_config_save(&self) {
+    fn spawn_config_save(&mut self, names: &[&str]) {
         if !self.displays_loaded {
             return;
         }
-        let config = self.config.clone();
         let Some(registry) = self.registry.clone() else {
             return;
         };
-        std::thread::spawn(move || Self::save_config_to(&registry, &config));
-    }
-
-    /// The synchronous body [`Self::spawn_config_save`] runs on its worker
-    /// thread: write the displays section through the registry. Failures are
-    /// logged, never propagated -- a persist failure must not take the
-    /// compositor down. Split out so it can be exercised deterministically in a
-    /// test.
-    ///
-    /// Scoped by construction (review findings #2/#5): this writes only the
-    /// displays keys, never the appearance/keybindings/workspaces the settings
-    /// app owns, so a display apply can never revert an unrelated edit.
-    fn save_config_to(registry: &Registry, config: &Config) {
-        if let Err(err) = config.save_displays(registry) {
-            tracing::error!(%err, "failed to persist display config");
+        let displays = self.config.displays.iter();
+        let changed: Vec<_> = displays
+            .filter(|display| names.contains(&&*display.name))
+            .cloned()
+            .collect();
+        if changed.is_empty() {
+        let saver = self.display_saver.get_or_insert_with(|| {
+            let (saver, changes) = crossbeam_channel::unbounded();
+            let save = move |displays: &[_]| {
+                icedtea_registry_schema::DisplayConfig::save_all(&registry, displays).map(|_| ())
+            };
+            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN));
+            saver
+        });
+        let _ = saver.send(changed);
+            return;
         }
     }
 
@@ -7818,7 +7851,9 @@ impl wlr::OutputHandler for State {
             })
             .collect();
         self.upsert_displays_from_heads(&heads_to_persist);
-        self.spawn_config_save();
+        let names = heads_to_persist.iter();
+        let names: Vec<&str> = names.filter_map(|head| head.name.as_deref()).collect();
+        self.spawn_config_save(&names);
 
         // The trait doc REQUIRES this once the layout is settled and
         // persisted, so other bound managers see the fresh state + serial.
@@ -16960,6 +16995,68 @@ mod tests {
         let registry = direct_registry(&dir.path().join("registry.redb"));
         let saved = || {
             // The worker thread has it done by then.
+    #[test]
+    fn changes_of_displays_are_saved_in_order_and_until_they_are() {
+        use icedtea_registry_schema::DisplayConfig;
+        let display = |name: &str, x| {
+            let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
+            state.upsert_displays_from_heads(&[head(name, true)]);
+            let mut display = state.config.displays.remove(0);
+            display.x = x;
+            display
+        };
+        let (changed, changes) = crossbeam_channel::unbounded();
+        for (name, x) in [("DP-1", 1), ("DP-2", 1), ("DP-1", 2)] {
+            changed.send(vec![display(name, x)]).unwrap();
+        }
+        let (tried, tries) = crossbeam_channel::unbounded();
+        let mut left_to_fail = 4;
+        let worker = std::thread::spawn(move || {
+            let save = |displays: &[DisplayConfig]| {
+                let shown = displays.iter().map(|d| (d.name.clone(), d.x));
+                tried.send(shown.collect::<Vec<_>>()).unwrap();
+                if left_to_fail > 0 {
+                    left_to_fail -= 1;
+                    return Err(icedtea_registry::RegistryError::Unavailable("gone".into()));
+                }
+                Ok(())
+            };
+            save_displays(&changes, save, std::time::Duration::from_millis(1));
+        });
+        let next = || {
+            let tried = tries.recv_timeout(std::time::Duration::from_secs(5));
+            tried.expect("it is tried again")
+        };
+        let both = |x| vec![("DP-1".to_string(), x), ("DP-2".to_string(), 1)];
+        let tried: Vec<_> = (0..5).map(|_| next()).collect();
+        let first = both(1)[..1].to_vec();
+        assert_eq!(tried, [first, both(1), both(2), both(2), both(2)]);
+        // It has worked, and what is saved is done with.
+        changed.send(vec![display("DP-3", 3)]).unwrap();
+        assert_eq!(next(), [("DP-3".to_string(), 3)]);
+        drop(changed);
+        worker.join().expect("it ends with the compositor");
+    }
+
+    /// Another output is as this compositor last knew it, not as it is stored.
+    // Mutation check: save all of `config.displays`.
+    #[test]
+    fn a_save_leaves_the_displays_that_were_not_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = direct_registry(&dir.path().join("registry.redb"));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(registry.clone());
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        state.spawn_config_save(&["DP-1"]);
+        let stored = || icedtea_registry_schema::DisplayConfig::load_all(&registry).expect("load");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stored().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(stored(), state.config.displays[..1]);
+    }
+
             std::thread::sleep(std::time::Duration::from_millis(500));
             icedtea_registry_schema::DisplayConfig::load_all(&registry)
                 .expect("load")
@@ -16970,7 +17067,7 @@ mod tests {
         state.registry = Some(registry.clone());
         state.displays_loaded = false;
         state.upsert_displays_from_heads(&[head("DP-1", true)]);
-        state.spawn_config_save();
+        state.spawn_config_save(&["DP-1"]);
         assert_eq!(saved(), 0);
         state.reload_config_from_disk();
         assert_eq!(saved(), 1, "and it is saved once they are");
@@ -17110,10 +17207,7 @@ mod tests {
     }
 
     #[test]
-    fn save_config_to_persists_displays_to_redb() {
-        // Exercises the exact synchronous body `spawn_config_save` runs on its
-        // worker thread. The upserted displays must survive a real
-        // `Config::load` round-trip.
+    fn saved_displays_survive_a_load() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = direct_registry(&dir.path().join("registry.redb"));
 
@@ -17122,14 +17216,11 @@ mod tests {
         state.registry = Some(registry.clone());
         state.upsert_displays_from_heads(&[head("DP-1", true)]);
 
-        State::save_config_to(&registry, &state.config);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &state.config.displays)
+            .unwrap();
 
         let loaded = icedtea_registry_schema::Config::load(&registry).unwrap();
-        assert_eq!(
-            loaded.displays.len(),
-            1,
-            "save_config_to must persist the displays"
-        );
+        assert_eq!(loaded.displays.len(), 1, "the displays are saved");
         assert_eq!(loaded.displays[0].name, "DP-1");
         assert_eq!(loaded.displays[0].width, 1920);
         assert_eq!(loaded.displays[0].refresh_mhz, 60_000);
@@ -17150,7 +17241,8 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut before = State::new(config, tx);
         before.upsert_displays_from_heads(&[head("HDMI-1", true)]);
-        State::save_config_to(&registry, &before.config);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &before.config.displays)
+            .unwrap();
         let damaged = [
             keybindings::path_for("close"),
             launcher::recency_path("foot"),
@@ -17187,7 +17279,8 @@ mod tests {
 
         state.config.displays.clear();
         state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
-        State::save_config_to(&registry, &state.config);
+        icedtea_registry_schema::DisplayConfig::save_all(&registry, &state.config.displays)
+            .unwrap();
         let stored = Config::load(&registry).unwrap();
         let shown: Vec<_> = stored.displays.iter().map(|d| &*d.name).collect();
         assert_eq!(shown, ["DP-1", "HDMI-1"], "also the one that is away");
