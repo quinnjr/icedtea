@@ -457,7 +457,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::BarHeightChanged(v) => {
-            m.model.working.appearance.bar_height = crate::pages::appearance::spin_px(v);
+            let height = crate::pages::appearance::spin_px(v);
+            m.model.working.appearance.bar_height =
+                height.max(crate::pages::appearance::BAR_HEIGHT_MIN_PX);
             Cmd::None
         }
         Msg::CornerRadiusChanged(v) => {
@@ -1045,6 +1047,25 @@ pub(crate) mod tests {
         assert_eq!(m.model.working.appearance.bar_height, 32);
         assert_eq!(m.model.working.appearance.corner_radius, 0);
         assert!(m.model.is_dirty(), "an edit makes the model dirty");
+    }
+
+    /// The registry refuses a bar without a height, and all else that is applied with it.
+    // Mutation check: let the control or the message go down to 0.
+    #[test]
+    fn the_smallest_bar_height_can_be_saved() {
+        let (mut m, _workers) = test_model();
+        let opened = m.model.saved.clone();
+        update(&mut m, Msg::BarHeightChanged(0.0));
+        assert_eq!(m.model.working.appearance.bar_height, 1);
+        crate::model::apply(&m.model.working, &[&opened], &m.registry).expect("it is taken");
+        let path = icedtea_registry_schema::appearance::BAR_HEIGHT;
+        let spec = icedtea_registry_schema::first_party_schema()
+            .into_iter()
+            .find(|spec| spec.path == path)
+            .and_then(|spec| spec.range)
+            .expect("a range");
+        let low = u64::try_from(crate::pages::appearance::BAR_HEIGHT_MIN_PX).expect("positive");
+        assert_eq!(spec.0, icedtea_registry::Value::Uint(low));
     }
 
     #[test]

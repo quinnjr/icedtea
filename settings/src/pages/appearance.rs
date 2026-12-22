@@ -97,6 +97,9 @@ pub fn spin_px(v: f64) -> i32 {
 /// GTK `SpinButton::with_range(0.0, 256.0, 1.0)` adjustments.
 pub const SPIN_MAX_PX: i32 = 256;
 
+/// The least bar height the registry takes.
+pub const BAR_HEIGHT_MIN_PX: i32 = 1;
+
 /// How wide and tall a colour swatch draws.
 const SWATCH_W: i32 = 40;
 const SWATCH_H: i32 = 22;
@@ -208,10 +211,14 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         1,
         "Bar height",
-        w::spin_button(f64::from(a.bar_height), 0.0, f64::from(SPIN_MAX_PX))
-            .step(1.0)
-            .id("appearance_bar_height")
-            .on_value_changed(Msg::BarHeightChanged),
+        w::spin_button(
+            f64::from(a.bar_height),
+            f64::from(BAR_HEIGHT_MIN_PX),
+            f64::from(SPIN_MAX_PX),
+        )
+        .step(1.0)
+        .id("appearance_bar_height")
+        .on_value_changed(Msg::BarHeightChanged),
     ));
     children.extend(crate::pages::labeled_row(
         2,
