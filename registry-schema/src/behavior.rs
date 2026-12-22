@@ -38,7 +38,8 @@ pub fn specs() -> Vec<KeySpec> {
             TERMINAL,
             Tag::Str,
             Value::Str(DEFAULT_TERMINAL.into()),
-            "The terminal command-line apps open in. The program and its \
+            "The terminal that Super+Return opens and command-line apps open \
+             in. An app's program and its \
              arguments are added after it, so give the option that takes a \
              command where there is one: \"alacritty -e\".",
         ),

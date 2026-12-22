@@ -1348,6 +1348,25 @@ fn parse_spawn_argv(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((program, words.collect()))
 }
 
+/// Runs `program`, and says whether it started.
+fn spawn_reaped(program: &str, args: &[String]) -> bool {
+    match std::process::Command::new(program).args(args).spawn() {
+        Ok(mut child) => {
+            // Reaped on a tiny detached thread: `wait` must run for every
+            // child or it stays a zombie, and it must not run here or a
+            // long-lived app stalls the main loop.
+            let _ = std::thread::Builder::new()
+                .name("spawn-reaper".into())
+                .spawn(move || child.wait());
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%program, %e, "cannot start a program");
+            false
+        }
+    }
+}
+
 /// The two XDG locations `State::app_dirs` defaults to, mirroring
 /// `icedtea-shell`'s `launcher::default_dirs` (duplicated, not shared: this
 /// crate must not depend on the shell crate). `pub` for the cross-crate
@@ -3545,10 +3564,10 @@ impl State {
         let (app_id, maximized) = (w.app_id.clone(), w.maximized);
         let bar = crate::decoration::title_bar_rect(w.geometry);
         let fg = self.title_fg(w.focused);
-        let icon = self.title_icons.app_icon(id, &app_id, fg);
         let Some(drawn) = self.title_rasters.get(&id) else {
             return false;
         };
+        let icon = self.title_icons.app_icon(id, &app_id, fg);
         let (width, height) = button_cell(bar);
         drawn.key.1 != icon
             || button_icons(maximized).into_iter().any(|name| {
@@ -5152,6 +5171,21 @@ impl State {
         Some((terminal, words))
     }
 
+    /// What a `spawn:` action's `command` runs. `terminal`, the default
+    /// Super+Return's, is the configured terminal and no program's name: on
+    /// its own, so without the option that takes a command.
+    fn spawn_argv(&self, command: &str) -> Option<(String, Vec<String>)> {
+        if command.trim() != "terminal" {
+            return parse_spawn_argv(command);
+        }
+        let (terminal, mut words) = parse_spawn_argv(&self.config.behavior.terminal)?;
+        let takes_command = |word: &String| matches!(word.as_str(), "-e" | "-x" | "--");
+        if words.last().is_some_and(takes_command) {
+            words.pop();
+        }
+        Some((terminal, words))
+    }
+
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
         use crate::dbus::DbCommand;
         match cmd {
@@ -5230,27 +5264,7 @@ impl State {
                 // replies `false` having spawned nothing.
                 let ok = match self.lookup_app_exec(&app_id) {
                     Some(entry) => match self.launch_argv(&entry) {
-                        Some((program, args)) => {
-                            match std::process::Command::new(&program).args(&args).spawn() {
-                                Ok(child) => {
-                                    // Reaped on a tiny detached thread: `wait`
-                                    // must run for every child or it stays a
-                                    // zombie, and it must not run here or a
-                                    // long-lived app stalls the main loop.
-                                    let _ = std::thread::Builder::new()
-                                        .name(format!("spawn-reaper-{app_id}"))
-                                        .spawn(move || {
-                                            let mut child = child;
-                                            let _ = child.wait();
-                                        });
-                                    true
-                                }
-                                Err(e) => {
-                                    tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                                    false
-                                }
-                            }
-                        }
+                        Some((program, args)) => spawn_reaped(&program, &args),
                         None => {
                             tracing::warn!(
                                 %app_id,
@@ -5839,9 +5853,9 @@ impl State {
             // ignored rather than spawning anything.
             "spawn" => {
                 let cmd = arg?;
-                match parse_spawn_argv(&cmd) {
+                match self.spawn_argv(&cmd) {
                     Some((program, args)) => {
-                        std::process::Command::new(program).args(args).spawn().ok();
+                        spawn_reaped(&program, &args);
                     }
                     None => {
                         tracing::warn!("spawn action: empty or unparseable command: {cmd:?}");
@@ -10060,6 +10074,50 @@ mod tests {
             parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n"),
             plain("t")
         );
+    }
+
+    /// Super+Return opens the configured terminal, from the binding every
+    /// installed config has already; any other command is what it says.
+    // Mutation check: hand `terminal` to `parse_spawn_argv` as it is, or keep
+    // the trailing `-e`, and an assertion fails.
+    #[test]
+    fn the_terminal_binding_opens_the_configured_terminal() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let binding = &state.config.keybindings["spawn:terminal"];
+        assert_eq!(binding.key, "KEY_Return");
+        let mut opens = |setting: &str, command: &str| {
+            state.config.behavior.terminal = setting.into();
+            let (program, args) = state.spawn_argv(command)?;
+            Some([vec![program], args].concat().join("|"))
+        };
+        let mut terminal = |setting| opens(setting, "terminal");
+        assert_eq!(terminal("foot").as_deref(), Some("foot"));
+        assert_eq!(terminal("alacritty -e").as_deref(), Some("alacritty"));
+        assert_eq!(
+            terminal("'/opt/my term' --title x --").as_deref(),
+            Some("/opt/my term|--title|x")
+        );
+        assert_eq!(terminal(" "), None);
+        assert_eq!(opens("foot", "kitty -e").as_deref(), Some("kitty|-e"));
+        assert_eq!(opens("foot", "terminal x").as_deref(), Some("terminal|x"));
+    }
+
+    // Mutation check: call `parse_spawn_argv` in `apply_action`'s `"spawn"`
+    // arm again and nothing is written.
+    #[test]
+    fn the_terminal_action_runs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.config.behavior.terminal = format!("mkdir '{}'", marker.display());
+        assert_eq!(state.apply_action("spawn:terminal"), Some(()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "it did not run");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     // Review: `TryExec` gates on the binary being installed (absolute path
