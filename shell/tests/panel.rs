@@ -464,16 +464,6 @@ fn typing_in_the_clipboard_popover_searches_the_history() {
         clip_entry(10, "copied text"),
         clip_entry(11, "second entry"),
     ]))));
-    let (out_w, _) = panel.output();
-    panel.wait_until(
-        |lines| {
-            let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
-            bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
-                .is_some_and(|w| (w - out_w as f32).abs() <= 2.0)
-        },
-        "the bar spans the output",
-    );
-
     panel.open_clipboard("history_open_10");
     let (x, y) = panel.popup_point("clip_search");
     panel.click(x, y);

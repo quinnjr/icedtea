@@ -177,6 +177,8 @@ impl Drop for TempDir {
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
+    /// How many clicks on the clipboard button the panel has heard of.
+    clip_clicks: Arc<AtomicU64>,
     tx: InboxSender<Msg>,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
@@ -227,6 +229,8 @@ impl Panel {
 
         let thread_wm = wm.clone();
         let thread_clip = clip.clone();
+        let clip_clicks = Arc::<AtomicU64>::default();
+        let clicked = Arc::clone(&clip_clicks);
         let thread_report = report.clone();
         let panel_thread = std::thread::spawn(move || {
             let window = match icedtea_ui::window::Window::open_at_path(
@@ -265,7 +269,13 @@ impl Panel {
             // The popover's own probe lines go beside the probe report (which
             // `App::run` owns, append-only, for the window's own lines).
             let popup_report = thread_report.with_extension("popups");
-            let _ = App::new(model, panel::update, panel::view)
+            let update = move |model: &mut PanelModel, msg: Msg| {
+                if matches!(msg, Msg::ClipButtonClicked) {
+                    clicked.fetch_add(1, Ordering::SeqCst);
+                }
+                panel::update(model, msg)
+            };
+            let _ = App::new(model, update, panel::view)
                 .with_inbox(inbox)
                 .on_popup(|ev| match ev {
                     PopupEvent::Opened(key) => Some(Msg::PopoverOpened(key)),
@@ -292,6 +302,7 @@ impl Panel {
         let mut panel = Panel {
             wm,
             clip,
+            clip_clicks,
             tx,
             pointer,
             screencopy,
@@ -552,26 +563,41 @@ impl Panel {
         panic!("{what} within 3 click attempts");
     }
 
-    /// Click the clipboard button until its popover shows `row`, for the same
-    /// reason as [`click_until_calls`](Self::click_until_calls).
+    /// Click the clipboard button and wait until its popover shows `row`.
+    ///
+    /// A click can miss, for the same reason as in
+    /// [`click_until_calls`](Self::click_until_calls), but only one that did is
+    /// made again: a long history takes seconds to draw, and a second click
+    /// would close it.
     ///
     /// # Panics
     ///
     /// If no attempt opens it within budget.
     pub fn open_clipboard(&mut self, row: &str) {
-        let prefix = format!("popup {row} ");
+        // The bar moves its buttons once, when it learns the output's width.
+        let width = self.output.0 as f32;
+        self.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|l| l.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|w| (w - width).abs() <= 2.0)
+            },
+            "the bar spans the output",
+        );
+        let before = self.clip_clicks.load(Ordering::SeqCst);
         for _ in 0..3 {
             let (x, y) = self.point("clip");
             self.click(x, y);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + timeout();
             while Instant::now() < deadline {
-                if self.popup_report().iter().any(|l| l.starts_with(&prefix)) {
+                if self.clip_clicks.load(Ordering::SeqCst) > before {
+                    self.wait_for(&format!("popup {row} "));
                     return;
                 }
                 std::thread::sleep(POLL);
             }
         }
-        panic!("the popover did not show {row} within 3 click attempts");
+        panic!("no click reached the clipboard button within 3 attempts");
     }
 
     /// The `ClipCommands` counterpart.
