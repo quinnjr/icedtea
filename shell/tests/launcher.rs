@@ -1642,6 +1642,57 @@ fn key(keysym: u32, text: Option<&str>) -> ScriptStep<LauncherMsg> {
     }))
 }
 
+/// A name on two lines fits the tile, whose size is the same as any other's.
+// Mutation check: allow three lines in `tile_lines`, or make the icon 48 px,
+// and the tile grows.
+#[test]
+fn a_tile_with_a_two_line_name_is_as_big_as_any() {
+    let dir = TempDir::new("two-lines");
+    for (id, name) in [
+        ("one", "Files"),
+        ("two", "Document Viewer And Printer"),
+        ("wide", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{id}.desktop")),
+            format!("[Desktop Entry]\nName={name}\nExec=true\n"),
+        )
+        .expect("an entry");
+    }
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut model = LauncherModel::new(Rc::new(MockWm {
+            spawns: RefCell::new(Vec::new()),
+            succeed: Cell::new(true),
+        }));
+        model.dirs = vec![dir.path().to_path_buf()];
+        model.seed(&icedtea_registry_schema::LauncherConfig {
+            pinned: ["one", "two", "wide"].map(String::from).to_vec(),
+            ..Default::default()
+        });
+        model.open();
+        let probe = probe(theme, model);
+        let size = |id: &str| {
+            let rect = border_box_of(&probe, id);
+            (rect.width, rect.height)
+        };
+        assert_eq!(size("pinned_one").1, launcher_view::TILE_HEIGHT_PX as f32);
+        for id in ["pinned_two", "pinned_wide"] {
+            let tile = node_by_id(&probe, id);
+            let rect = border_box_of(&probe, id);
+            assert_eq!(size(id).1, size("pinned_one").1, "{id}");
+            for inner in tile.descendants() {
+                if let Some(inner) = probe.allocation(&inner).map(|a| a.border_box) {
+                    assert!(
+                        inner.bottom() <= rect.bottom(),
+                        "{id}: {inner:?} in {rect:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(size("pinned_two"), size("pinned_one"));
+    }
+}
+
 /// `All apps ›` keeps the focus on the header button it is reused as, so the
 /// letter jump has to work from there, and Enter then launches the app it
 /// jumped to rather than pressing the button.

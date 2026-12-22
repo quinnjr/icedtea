@@ -29,7 +29,7 @@ use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
-use crate::launcher_view::{row_text, text_cells};
+use crate::launcher_view::{in_full, row_text, text_cells};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -696,7 +696,7 @@ fn workspaces(m: &PanelModel) -> View<Msg> {
 /// stall or OOM the panel into a restart loop. The old GTK panel's label
 /// ellipsization bounded this implicitly; the migration dropped it, so the cap
 /// lives here.
-fn clamp_label(s: &str) -> String {
+pub(crate) fn clamp_label(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(256).collect()
 }
 
@@ -759,15 +759,21 @@ enum LabelFit {
     IconOnly,
 }
 
+/// The pins that have a button of their own: not those of running apps, whose
+/// windows have one, and each once, however often a hand-edited config has it.
+fn shown_pins(m: &PanelModel) -> impl Iterator<Item = &TaskbarPin> {
+    let mut seen = std::collections::HashSet::new();
+    m.taskbar_pinned.iter().filter(move |pin| {
+        !m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id)) && seen.insert(pin.id.as_str())
+    })
+}
+
 /// Share the row out: whole titles while they all fit, then an equal cut,
 /// then icons alone. An estimate from cell counts, since `view` cannot
 /// measure text; [`TITLE_CELL_PX`] errs towards cutting.
 fn label_fit(m: &PanelModel) -> LabelFit {
     let cells = |s: &str| i32::try_from(text_cells(s).min(256)).unwrap_or(256);
-    let widths: Vec<i32> = m
-        .taskbar_pinned
-        .iter()
-        .filter(|pin| !m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id)))
+    let widths: Vec<i32> = shown_pins(m)
         .map(|pin| cells(&pin.id))
         .chain(m.taskbar.windows.iter().map(|w| {
             cells(if w.title.is_empty() {
@@ -801,14 +807,13 @@ fn icon_button(name: &str) -> View<Msg> {
 }
 
 /// A window's or pin's button: its app's icon, then as much of `title` as
-/// `fit` allows. A title not shown whole is the button's tooltip, and its
-/// accessible name.
+/// `fit` allows ([`in_full`] says the rest).
 fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg> {
     let icon = m.icons.image(app, BAR_ICON_PX);
     let shown = match fit {
         LabelFit::Whole => title.to_owned(),
         LabelFit::Cut(cells) => row_text(title, cells),
-        LabelFit::IconOnly => return button_from(icon).tooltip(title),
+        LabelFit::IconOnly => return in_full(button_from(icon), &[], title),
     };
     let view = button_from(
         box_(
@@ -817,11 +822,7 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
         )
         .spacing(6),
     );
-    if shown == title {
-        view
-    } else {
-        view.tooltip(title).accessible_name(title)
-    }
+    in_full(view, &[&shown], title)
 }
 
 /// One button per window, keyed by window id.
@@ -837,17 +838,10 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
 /// `attention` surfaces the compositor's refused-activation flag
 /// (`State::request_activate`), which is the whole point of the bit.
 fn windows(m: &PanelModel) -> View<Msg> {
-    // The prefix is built by hand rather than iterated so a duplicate id in
-    // hand-editable config (or a stale pin list) renders one button, not two.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut buttons: Vec<View<Msg>> = Vec::new();
     let fit = label_fit(m);
-    for pin in &m.taskbar_pinned {
+    for pin in shown_pins(m) {
         let id = &pin.id;
-        let running = m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id));
-        if running || !seen.insert(id.as_str()) {
-            continue;
-        }
         // The label is the app id itself, not a display name: the panel has no
         // desktop index to resolve one. It is clamped like every other
         // config/client string before text-shaping (see `clamp_label`).
@@ -1683,8 +1677,31 @@ mod tests {
         );
         assert_eq!(tooltip.as_deref(), Some(title));
         assert_eq!(name, tooltip, "a screen reader hears all of it");
-        let (label, tooltip, _) = shown(20);
+        let (label, tooltip, name) = shown(20);
+        assert_eq!(name, tooltip);
         assert_eq!((label, tooltip.as_deref()), (None, Some(title)), "icons");
+    }
+
+    /// A pin the config has twice is one button, and takes the room of one.
+    // Mutation check: go over `taskbar_pinned` itself in `label_fit` and the
+    // titles are cut.
+    #[test]
+    fn a_repeated_pin_takes_no_room() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let pin = |id: &str| TaskbarPin {
+            id: id.into(),
+            wm_class: None,
+        };
+        m.taskbar.windows = (1..=2)
+            .map(|id| win(id, "A fairly long window title"))
+            .collect();
+        m.taskbar_pinned = vec![pin("org.example.app")];
+        let once = label_fit(&m);
+        assert_eq!(once, LabelFit::Whole);
+        m.taskbar_pinned = vec![pin("org.example.app"); 9];
+        assert_eq!(label_fit(&m), once);
+        assert_eq!(labels(&view(&m), "windows").len(), 3);
     }
 
     /// A CJK character is two cells wide, so half as many fit.

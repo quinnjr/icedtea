@@ -48,6 +48,7 @@ use crate::launcher::{
     power_argv, power_error_message, rank_results, resolve_taskbar_pins,
     run_power_command as core_run_power_command,
 };
+use crate::panel::clamp_label;
 
 /// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
 /// layer surface never resizes under the compositor mid-session.
@@ -2288,11 +2289,12 @@ fn tiles_pane(
             if members.is_empty() {
                 return None;
             }
+            let header = row_text(&group.name, WIDE_ROW_CHARS);
             Some(
                 box_(
                     Orientation::Vertical,
                     [
-                        label(&row_text(&group.name, WIDE_ROW_CHARS))
+                        in_full(label(&header), &[&header], &group.name)
                             .id(&format!("tile_group_header_{}", group.name))
                             .class("section-title")
                             .halign(Align::Start),
@@ -2431,6 +2433,57 @@ pub(crate) fn row_text(text: &str, max: usize) -> String {
     out
 }
 
+/// `view`, which shows `full` as the texts `shown`, telling what they do not:
+/// where they are less, all of it is the tooltip; and there or where they are
+/// more than one, of which a screen reader would say the first, it is the
+/// accessible name. Whatever shortens a text ([`row_text`], [`tile_lines`])
+/// puts it through this.
+pub(crate) fn in_full<Msg: Clone + 'static>(
+    view: View<Msg>,
+    shown: &[&str],
+    full: &str,
+) -> View<Msg> {
+    // A line break stands for a space, or for nothing.
+    let solid = |c: &char| !c.is_whitespace();
+    let texts = shown.iter().flat_map(|text| text.chars());
+    let whole = texts.filter(solid).eq(full.chars().filter(solid));
+    if whole && shown.len() == 1 {
+        return view;
+    }
+    let full = clamp_label(full);
+    let view = view.accessible_name(&full);
+    if whole { view } else { view.tooltip(&full) }
+}
+
+/// `name` on at most two lines of `max` cells each, broken at a space where
+/// there is one, and cut where that is not enough.
+fn tile_lines(name: &str, max: usize) -> Vec<String> {
+    let name = clamp_label(name);
+    if text_cells(&name) <= max {
+        return vec![name];
+    }
+    let mut used = 0;
+    let fits = name
+        .char_indices()
+        .find(|(_, c)| {
+            used += c.width().unwrap_or(0);
+            used > max
+        })
+        .map_or(name.len(), |(at, _)| at);
+    // The space after a full first line is not part of either.
+    let space = name[..fits].rfind(' ').filter(|at| *at > 0);
+    let at = if name[fits..].starts_with(' ') {
+        fits
+    } else {
+        space.unwrap_or(fits)
+    };
+    let (first, rest) = name.split_at(at);
+    vec![
+        first.trim_end().to_owned(),
+        row_text(rest.trim_start(), max),
+    ]
+}
+
 /// The icon for one entry at `px`, as [`LauncherModel::open`] resolved it.
 ///
 /// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
@@ -2449,12 +2502,19 @@ fn badge(letter: &str) -> View<LauncherMsg> {
     .valign(Align::Center)
 }
 
-/// A list row's content: the 24 px icon, then the name.
-fn row_content(prefix: &str, entry: &DesktopEntry, max_chars: usize) -> View<LauncherMsg> {
-    row_box(vec![
+/// A list row's content: the 24 px icon, then the name. The second value is
+/// the name as shown.
+fn row_content(
+    prefix: &str,
+    entry: &DesktopEntry,
+    max_chars: usize,
+) -> (View<LauncherMsg>, Vec<String>) {
+    let shown = row_text(&entry.name, max_chars);
+    let content = row_box(vec![
         entry_icon(prefix, entry, ROW_ICON_PX),
-        label(&row_text(&entry.name, max_chars)).valign(Align::Center),
-    ])
+        label(&shown).valign(Align::Center),
+    ]);
+    (content, vec![shown])
 }
 
 /// A list row's children, 12 px apart from its left edge.
@@ -2468,21 +2528,25 @@ fn row_box(mut children: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
 }
 
 /// A tile's content (spec §3): the 32 px icon top-left, the name
-/// bottom-left, `span` columns wide.
-fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> View<LauncherMsg> {
+/// bottom-left, on two lines if it needs them, `span` columns wide. The second
+/// value is the name as shown.
+fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> (View<LauncherMsg>, Vec<String>) {
     let chars = (span.max(1) as usize * TILE_UNIT_CHARS).min(WIDE_ROW_CHARS);
-    box_(
+    let shown = tile_lines(&entry.name, chars);
+    let lines = shown.iter().map(|line| label(line).halign(Align::Start));
+    let content = box_(
         Orientation::Vertical,
         [
             entry_icon(prefix, entry, TILE_ICON_PX).halign(Align::Start),
             box_(Orientation::Vertical, [] as [View<LauncherMsg>; 0]).vexpand(true),
-            label(&row_text(&entry.name, chars)).halign(Align::Start),
+            box_(Orientation::Vertical, lines).halign(Align::Start),
         ],
     )
     .halign(Align::Fill)
     .hexpand(true)
     .valign(Align::Fill)
-    .vexpand(true)
+    .vexpand(true);
+    (content, shown)
 }
 
 /// One entry button: click launches, right-click opens the row/tile context
@@ -2491,15 +2555,15 @@ fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> View<LauncherM
 /// (`on_pointer_up_with_button`) so a left release can never double-fire
 /// through a second `on_click` (M5-D5 §5).
 ///
-/// `content` is the row's or tile's body, a view child of the button (not
-/// the `Label` prop, so the icon can lead), so `ButtonC` sets neither
-/// `.text-button` nor `.image-button`: the `.launcher-entry` class is what
+/// `content` is the row's or tile's body and `shown` the name as it has it
+/// ([`in_full`]). The body is a view child of the button (not the `Label`
+/// prop, so the icon can lead), so `ButtonC` sets neither `.text-button` nor `.image-button`: the `.launcher-entry` class is what
 /// the launcher sheet styles instead.
 fn entry_button(
     prefix: &str,
     key: u64,
     entry: &DesktopEntry,
-    content: View<LauncherMsg>,
+    (content, shown): (View<LauncherMsg>, Vec<String>),
     target: MenuTarget,
 ) -> View<LauncherMsg> {
     let id = entry.id.as_str();
@@ -2508,7 +2572,8 @@ fn entry_button(
         id: entry.id.clone(),
     };
     let node = format!("{prefix}_{id}");
-    button_from(content)
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    in_full(button_from(content), &shown, &entry.name)
         .class("launcher-entry")
         .key(key)
         .id(&node)
@@ -2594,18 +2659,20 @@ fn result_button(
         ProviderKind::Settings => "preferences-system-symbolic",
         ProviderKind::App | ProviderKind::File => "text-x-generic-symbolic",
     };
+    let title = row_text(&result.title, RESULT_TITLE_CHARS);
     let mut content = vec![
         image_named(icon).pixel_size(ROW_ICON_PX),
-        label(&row_text(&result.title, RESULT_TITLE_CHARS)).valign(Align::Center),
+        label(&title).valign(Align::Center),
     ];
+    let (mut shown, mut full) = (vec![title], result.title.clone());
     if let Some(subtitle) = &result.subtitle {
-        content.push(
-            label(&row_text(subtitle, RESULT_SUBTITLE_CHARS))
-                .class("secondary")
-                .valign(Align::Center),
-        );
+        let cut = row_text(subtitle, RESULT_SUBTITLE_CHARS);
+        content.push(label(&cut).class("secondary").valign(Align::Center));
+        shown.extend([",".to_owned(), cut]);
+        full = format!("{full}, {subtitle}");
     }
-    let mut row = button_from(row_box(content))
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let mut row = in_full(button_from(row_box(content)), &shown, &full)
         .class("launcher-entry")
         .key(stable_key(&format!("{prefix}:{}", result.id)))
         .id(&result_node_id(result.kind, &result.id))
@@ -5899,6 +5966,78 @@ mod tests {
         assert!(by_id(&view(&m), "tile_firefox").is_none());
         assert!(m.tiles.groups().is_empty(), "the emptied group goes too");
         assert!(m.pins.is_pinned("firefox"));
+    }
+
+    #[test]
+    fn a_tile_has_two_lines_for_a_name() {
+        let lines = |name| tile_lines(name, 12);
+        assert_eq!(lines("Files"), ["Files"]);
+        assert_eq!(lines("Text Editor"), ["Text Editor"]);
+        assert_eq!(
+            lines("LibreOffice Writer Writer"),
+            ["LibreOffice", "Writer Writ\u{2026}"]
+        );
+        assert_eq!(lines("Document Viewer"), ["Document", "Viewer"]);
+        assert_eq!(lines("Twelve cells x"), ["Twelve cells", "x"]);
+        assert_eq!(lines("Thunderbirdmailer"), ["Thunderbirdm", "ailer"]);
+        assert_eq!(lines("日本語版日本語版"), ["日本語版日本", "語版"]);
+        assert_eq!(lines("a\nb"), ["ab"]);
+        assert_eq!(lines(""), [""]);
+    }
+
+    /// Wherever a name is cut its tooltip and accessible name are all of it;
+    /// one that is only broken in two is still read as one.
+    // Mutation check: drop `in_full` from any of its callers and that one
+    // fails.
+    #[test]
+    fn a_cut_name_is_told_in_full() {
+        let long = "An application with a name that goes on well past what any row of this menu has room for";
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.index = DesktopIndex::from_entries(vec![
+            entry("long", long),
+            entry("two", "Document Viewer"),
+            entry("short", "Files"),
+        ]);
+        for id in ["long", "two", "short"] {
+            m.pins.pin(id);
+        }
+        m.tiles.ingest(long, &["long".to_string()], 2);
+        let v = view(&m);
+        let told = |v: &View<LauncherMsg>, id: &str| {
+            let node = by_id(v, id).unwrap_or_else(|| panic!("no {id}"));
+            let tooltip = node.props.str(PropName::Tooltip).map(str::to_owned);
+            let name = node.props.str(PropName::AccessibleName);
+            (tooltip, name.map(str::to_owned))
+        };
+        let both = |text: &str| (Some(text.to_owned()), Some(text.to_owned()));
+        let header = format!("tile_group_header_{long}");
+        for id in ["pinned_long", "tile_long", "app_long", header.as_str()] {
+            assert_eq!(told(&v, id), both(long), "{id}");
+        }
+        let two = Some("Document Viewer".to_owned());
+        assert_eq!(told(&v, "pinned_two"), (None, two), "shown whole");
+        for id in ["pinned_short", "app_two"] {
+            assert_eq!(told(&v, id), (None, None), "{id}");
+        }
+        for (title, subtitle, expected) in [
+            (long, "/tmp", both(&format!("{long}, /tmp"))),
+            ("a.txt", long, both(&format!("a.txt, {long}"))),
+            ("a.txt", "/tmp", (None, Some("a.txt, /tmp".to_owned()))),
+        ] {
+            let result = SearchResult {
+                kind: ProviderKind::File,
+                id: "f".into(),
+                title: title.into(),
+                subtitle: Some(subtitle.into()),
+                score: 0,
+                weight: 0,
+            };
+            let row = result_button("file", &result, false, None);
+            assert_eq!(
+                told(&row, &result_node_id(ProviderKind::File, "f")),
+                expected
+            );
+        }
     }
 
     #[test]

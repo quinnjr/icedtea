@@ -76,13 +76,18 @@ For an app id:
 3. Otherwise `application-x-executable` (the theme's generic app icon).
 
 `icedtea_icons::entry` is the one parser of `.desktop` files for icons, the
-Start menu and the taskbar's pins, and its `scan` the one rule for an app that
-has entries in several directories: the first that shows in this desktop
-counts, with or without an `Icon=`, or the first of all when none does (an app
-hidden from menus has windows too). `Hidden=true` means there is no entry. The
-Start menu's directories come first, then the rest of XDG's. The compositor's
-launch path keeps its own small parser, held to the same rules by
-`launcher_parity`.
+Start menu and the taskbar's pins, and it has the one rule for an app that has
+entries in several directories: the first counts, whatever it says. With
+`NoDisplay=true`, or an `OnlyShowIn` or `NotShowIn` that leaves this desktop
+out, the app is not in the menu and is not launched, though its windows still
+have that entry's icon; `Hidden=true` means there is no entry; with a `TryExec`
+that is not installed the app is not launched. In none of these is a later copy
+used instead. Only a copy that says nothing is passed over: one that cannot be
+read, one without a name or program (unless it hides the app), and a symlink,
+which is never launched from. If all are like that, the first that can be read
+gives the windows their icon. The Start menu's directories come first, the
+user's before the system's, then the rest of XDG's. The compositor's launch
+path keeps its own small parser, held to the same rules by `launcher_parity`.
 
 For an `Icon=` value:
 
@@ -139,9 +144,12 @@ Layout and behaviour follow the Win10 spec; the look changes:
   same place.
 - **Pinned tiles.** A 4-column grid, 8 px gap; each tile 96 px tall, `#24242c`
   with a 4 px radius, the 32 px app icon top-left and the label bottom-left
-  (single line, ellipsised). Hover lightens; keyboard selection uses the
+  (at most two lines, broken at a space where there is one, then ellipsised).
+  Hover lightens; keyboard selection uses the
   accent outline instead of today's bold blue fill. Tile groups render the
   same grid under their group header.
+- **Cut names.** Any name, group title or subtitle that is not shown whole has
+  all of it as tooltip and accessible name.
 - **Lists** (Most used, Recent, All apps, search results): 40 px rows,
   a 24 px app icon, the name; result rows keep their subtitle in secondary
   text (`#a0a0aa`). A–Z letter headers are 12 px secondary text.
@@ -153,7 +161,9 @@ Layout and behaviour follow the Win10 spec; the look changes:
 
 - **Start button:** the icedtea logo (`icedtea-start`, a symbolic SVG shipped
   in `shell/data/icons/hicolor/scalable/apps/` and installed into hicolor)
-  in place of the word `start`; the accessible name stays "Start".
+  in place of the word `start`; the accessible name stays "Start". Where the
+  logo is not installed the button says "Start", from the first answer of the
+  icon worker on, which is asked for as soon as the panel starts.
 - **Window buttons:** a 16 px app icon (section 2) before the title.
   Collapsed buttons (when the taskbar is crowded) show the icon alone, with
   the title as tooltip and accessible name; so does a title that is cut. Room
