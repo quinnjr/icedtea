@@ -113,6 +113,8 @@ pub struct TextViewC {
     pub buffer: String,
     /// The wrapped paragraph over `buffer`.
     pub layout: TextLayout,
+    /// The font it is shaped in: the view's own, from its first layout on.
+    style: TextStyle,
     /// Cursor byte offset.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -137,10 +139,9 @@ pub struct TextViewC {
 
 impl TextViewC {
     fn reshape(&mut self, cx: &mut BuildCx<'_>, width: Option<f32>) {
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         self.layout = TextLayout::build(
             &self.buffer,
-            &style,
+            &self.style,
             cx.fonts,
             width,
             self.wrap,
@@ -380,16 +381,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             let border = Node::with_classes("border", &[side]);
             node.append_child(&border);
         }
+        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         let mut this = TextViewC {
             buffer: props.str(PropName::Text).unwrap_or("").to_owned(),
-            layout: TextLayout::build(
-                "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
-                cx.fonts,
-                None,
-                WrapMode::None,
-                Ellipsize::None,
-            ),
+            layout: TextLayout::build("", &style, cx.fonts, None, WrapMode::None, Ellipsize::None),
+            style,
             cursor: 0,
             anchor: None,
             scroll: (0.0, 0.0),
@@ -550,6 +546,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.style = TextStyle::from_computed(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -579,7 +585,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             crate::widgets::edit::paint_preedit_run(
                 canvas,
                 &content,
-                style.color(),
+                style,
                 &caret,
                 self.scroll,
                 &preedit.text,

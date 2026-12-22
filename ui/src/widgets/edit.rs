@@ -170,6 +170,8 @@ pub struct TextEditState {
     pub buffer: String,
     /// The shaped single line over [`TextEditState::display`].
     pub layout: TextLayout,
+    /// The font it is shaped in: the entry's own, from its first layout on.
+    style: TextStyle,
     /// Cursor byte offset into `buffer`.
     pub cursor: usize,
     /// Selection anchor; `None` means no selection.
@@ -208,16 +210,11 @@ impl TextEditState {
         text_node.append_child(&placeholder_node);
         text_node.append_child(&Node::with_classes("undershoot", &["left"]));
         text_node.append_child(&Node::with_classes("undershoot", &["right"]));
+        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         let mut this = TextEditState {
             buffer: text.to_owned(),
-            layout: TextLayout::build(
-                "",
-                &TextStyle::from_computed(&ComputedStyle::initial(cx.env)),
-                cx.fonts,
-                None,
-                WrapMode::None,
-                Ellipsize::None,
-            ),
+            layout: TextLayout::build("", &style, cx.fonts, None, WrapMode::None, Ellipsize::None),
+            style,
             cursor: text.len(),
             anchor: None,
             scroll_offset: 0.0,
@@ -255,13 +252,17 @@ impl TextEditState {
         self.sync_selection_node();
     }
 
+    /// Take on the entry's own font. The caller reshapes.
+    pub fn restyle(&mut self, style: &ComputedStyle) {
+        self.style = TextStyle::from_computed(style);
+    }
+
     /// Reshape the layout over the currently displayed string.
     pub fn reshape(&mut self, cx: &mut BuildCx<'_>) {
-        let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
         let display = self.display();
         self.layout = TextLayout::build(
             &display,
-            &style,
+            &self.style,
             cx.fonts,
             None,
             WrapMode::None,
@@ -523,7 +524,7 @@ impl TextEditState {
         &self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
         content: &crate::layout::Rect,
-        color: crate::css::value::Rgba,
+        style: &ComputedStyle,
         cx: &mut crate::paint::PaintCx<'_>,
     ) {
         let Some(text) = self.preedit_display() else {
@@ -533,7 +534,7 @@ impl TextEditState {
         paint_preedit_run(
             canvas,
             content,
-            color,
+            style,
             &caret,
             (self.scroll_offset, 0.0),
             &text,
@@ -762,16 +763,15 @@ impl TextEditState {
 pub fn paint_preedit_run(
     canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
     content: &crate::layout::Rect,
-    color: crate::css::value::Rgba,
+    style: &ComputedStyle,
     caret: &crate::layout::Rect,
     scroll: (f32, f32),
     text: &str,
     cx: &mut crate::paint::PaintCx<'_>,
 ) {
-    let style = TextStyle::from_computed(&ComputedStyle::initial(cx.env));
     let preedit = TextLayout::build(
         text,
-        &style,
+        &TextStyle::from_computed(style),
         cx.fonts,
         None,
         WrapMode::None,
@@ -783,7 +783,7 @@ pub fn paint_preedit_run(
             content.x - scroll.0 + caret.x,
             content.y - scroll.1 + caret.y,
         ),
-        color,
+        style.color(),
     );
 }
 

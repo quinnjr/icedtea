@@ -4831,6 +4831,62 @@ mod tests {
         assert!(bold.0 > plain.0, "{bold:?} {plain:?}");
     }
 
+    /// So is what is typed into: a text view and every kind of entry. What is
+    /// typed later is shaped in the same font, before there is a new layout.
+    ///
+    /// Mutation check: drop `measure_styled` from any of them, or have `reshape`
+    /// go back to the initial style.
+    #[test]
+    fn a_text_field_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, widget};
+        use crate::view::{Kind, Prop, PropName};
+        const KINDS: [Kind; 6] = [
+            Kind::TextView,
+            Kind::Entry,
+            Kind::SearchEntry,
+            Kind::PasswordEntry,
+            Kind::SpinButton,
+            Kind::EditableLabel,
+        ];
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let column = |class: &str| {
+                    let field = |kind| widget(kind).prop(PropName::Text, Prop::Str("12345".into()));
+                    box_(
+                        crate::widgets::types::Orientation::Vertical,
+                        KINDS.map(|kind| field(kind).halign(crate::layout::Align::Start)),
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Horizontal,
+                    ["plain", "big"].map(column),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(".plain { font-size: 16px } .big { font-size: 64px }");
+        let probe = app
+            .probe(
+                (2000, 1000),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let columns = &probe.instances()[0].children;
+        let height = |column: usize, at: usize| {
+            let node = &columns[column].children[at].node;
+            probe.allocation(node).expect("laid out").border_box.height
+        };
+        for (at, kind) in KINDS.into_iter().enumerate() {
+            let (plain, big) = (height(0, at), height(1, at));
+            assert!(big > plain * 1.6, "{kind:?}: {big} {plain}");
+        }
+    }
+
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,
     /// restyle, layout — or the gate's coordinates would describe a tree
     /// nobody renders.

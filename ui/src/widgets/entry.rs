@@ -360,6 +360,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         Some((w.max(CARET_WIDTH_PX), h))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -383,7 +393,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             style.color(),
         );
         // An in-flight composition paints at the caret, ahead of it.
-        self.edit.paint_preedit(canvas, &content, style.color(), cx);
+        self.edit.paint_preedit(canvas, &content, style, cx);
         // The caret.
         let caret = self.edit.layout.caret_rect(self.edit.cursor);
         let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
