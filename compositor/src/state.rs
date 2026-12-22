@@ -1325,6 +1325,23 @@ fn is_safe_while_locked(action: &str) -> bool {
     })
 }
 
+/// Run `program` on its own.
+///
+/// `wait` must run for every child or it stays a zombie, and not on the main loop,
+/// which a long-lived app would stall.
+fn spawn_reaped(program: &str, args: &[String]) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(program).args(args).spawn()?;
+    let reaper = std::thread::Builder::new()
+        .name("spawn-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(err) = reaper {
+        tracing::warn!(%err, program, "nobody waits for its end");
+    }
+    Ok(())
+}
+
 /// Word-splits a `"spawn"` action's command string into a program plus its
 /// argument vector, for a direct (no-shell) `Command::new(program).args(..)`
 /// exec. This intentionally does NOT implement shell semantics: no pipes,
@@ -5199,27 +5216,13 @@ impl State {
                 // replies `false` having spawned nothing.
                 let ok = match self.lookup_app_exec(&app_id) {
                     Some(exec) => match parse_spawn_argv(&exec) {
-                        Some((program, args)) => {
-                            match std::process::Command::new(&program).args(&args).spawn() {
-                                Ok(child) => {
-                                    // Reaped on a tiny detached thread: `wait`
-                                    // must run for every child or it stays a
-                                    // zombie, and it must not run here or a
-                                    // long-lived app stalls the main loop.
-                                    let _ = std::thread::Builder::new()
-                                        .name(format!("spawn-reaper-{app_id}"))
-                                        .spawn(move || {
-                                            let mut child = child;
-                                            let _ = child.wait();
-                                        });
-                                    true
-                                }
-                                Err(e) => {
-                                    tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
-                                    false
-                                }
+                        Some((program, args)) => match spawn_reaped(&program, &args) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::warn!(%app_id, program = %program, %e, "SpawnApp: spawn failed");
+                                false
                             }
-                        }
+                        },
                         None => {
                             tracing::warn!(
                                 %app_id,
@@ -5818,7 +5821,9 @@ impl State {
                 let cmd = arg?;
                 match parse_spawn_argv(&cmd) {
                     Some((program, args)) => {
-                        std::process::Command::new(program).args(args).spawn().ok();
+                        if let Err(err) = spawn_reaped(&program, &args) {
+                            tracing::warn!(%err, program, "could not run what a key is bound to");
+                        }
                     }
                     None => {
                         tracing::warn!("spawn action: empty or unparseable command: {cmd:?}");
