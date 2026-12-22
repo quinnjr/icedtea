@@ -827,6 +827,8 @@ pub(crate) struct WindowState {
     /// The notches of the wheel in it, `(horizontal, vertical)`, as far as the
     /// compositor counts them.
     notches: (i32, i32),
+    /// See [`Scroll::wheel_steps`].
+    ahead: (f32, f32),
     /// Set by Task 14's popup dispatch.
     #[allow(dead_code)]
     pub(crate) popup_events: Vec<InputEvent>,
@@ -877,6 +879,7 @@ impl WindowState {
             starved: false,
             axis: None,
             notches: (0, 0),
+            ahead: (0.0, 0.0),
             popup_events: Vec::new(),
             popup_configures: Vec::new(),
             surface_targets: Vec::new(),
@@ -3355,16 +3358,15 @@ fn sync_capability<T>(
 
 /// `wl_pointer.axis_source`.
 ///
-/// An unknown source (a future protocol addition) reads as a wheel: the
-/// conservative choice, since a wheel scroll never coasts after the user
-/// stopped, while guessing `Finger` would make an unrecognised source coast
-/// forever.
+/// A source that is not known here (a future protocol addition) is not guessed: a
+/// wheel's distance is scaled, and a finger's coasts.
 fn scroll_source_of(source: WEnum<wl_pointer::AxisSource>) -> ScrollSource {
     match source {
         WEnum::Value(wl_pointer::AxisSource::Finger) => ScrollSource::Finger,
         WEnum::Value(wl_pointer::AxisSource::Continuous) => ScrollSource::Continuous,
         WEnum::Value(wl_pointer::AxisSource::WheelTilt) => ScrollSource::WheelTilt,
-        _ => ScrollSource::Wheel,
+        WEnum::Value(wl_pointer::AxisSource::Wheel) => ScrollSource::Wheel,
+        _ => ScrollSource::Unknown,
     }
 }
 
@@ -3382,7 +3384,7 @@ fn accumulate_axis(
     let scroll = pending.get_or_insert(Scroll {
         dx: 0.0,
         dy: 0.0,
-        source: ScrollSource::Wheel,
+        source: ScrollSource::Unknown,
         stop: false,
         time_ms,
     });
@@ -3477,7 +3479,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 let scroll = state.axis.get_or_insert(Scroll {
                     dx: 0.0,
                     dy: 0.0,
-                    source: ScrollSource::Finger,
+                    source: ScrollSource::Unknown,
                     stop: true,
                     time_ms: time,
                 });
@@ -3489,7 +3491,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             wl_pointer::Event::Frame => {
                 let notches = std::mem::take(&mut state.notches);
                 if let Some(mut scroll) = state.axis.take() {
-                    scroll.wheel_steps(notches);
+                    scroll.wheel_steps(notches, &mut state.ahead);
                     state.events.push(InputEvent::Scroll(scroll));
                 }
             }
@@ -4035,17 +4037,15 @@ mod tests {
             scroll_source_of(WEnum::Value(wl_pointer::AxisSource::WheelTilt)),
             ScrollSource::WheelTilt
         );
-        assert_eq!(
-            scroll_source_of(WEnum::Unknown(99)),
-            ScrollSource::Wheel,
-            "an unknown source must not coast: a wheel is the conservative reading"
-        );
+        assert_eq!(scroll_source_of(WEnum::Unknown(99)), ScrollSource::Unknown);
         let mut pending = None;
         accumulate_axis(&mut pending, WEnum::Unknown(7), 10.0, 1);
         assert!(
             pending.as_ref().is_none_or(|s| s.dx == 0.0 && s.dy == 0.0),
             "an unknown axis moved something"
         );
+        let source = pending.map(|scroll| scroll.source);
+        assert_eq!(source, Some(ScrollSource::Unknown), "none was sent");
     }
 
     #[test]
