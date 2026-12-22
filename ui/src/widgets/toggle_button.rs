@@ -6,11 +6,10 @@
 //! ╰── [label]
 //! ```
 //!
-//! A `GtkToggleButton` in a group behaves
-//! radio-like: one that is turned on turns the others of its group in the
-//! window off. The `Group` prop names the group (contract §5.2's "Switch group
-//! note"; groups are keyed by name, not by object identity, because the
-//! reactive layer has no stable handles).
+//! A `GtkToggleButton` in a group behaves radio-like: one that is turned on
+//! turns the others of its group in the window off. The `Group` prop names the
+//! group (contract §5.2's "Switch group note"; groups are keyed by name, not by
+//! object identity, because the reactive layer has no stable handles).
 
 use std::rc::Rc;
 

@@ -1305,8 +1305,9 @@ fn contrast(color: [u8; 4], background: [f32; 4]) -> f32 {
     icedtea_icons::Rgba { r, g, b, a }.contrast_on(behind)
 }
 
-/// The first of `wanted` that has [`icedtea_icons::GRAPHIC_CONTRAST`] on `background`, or else
-/// black or white: one of them has at least 4.5 on any color there is.
+/// The first of `wanted` that has [`icedtea_icons::GRAPHIC_CONTRAST`] on
+/// `background`, or else black or white: one of them has at least 4.5 on any
+/// color there is.
 fn legible_on(background: [f32; 4], wanted: [[u8; 4]; 2]) -> [u8; 4] {
     let shows = |color: &[u8; 4]| contrast(*color, background) >= icedtea_icons::GRAPHIC_CONTRAST;
     wanted.into_iter().find(shows).unwrap_or_else(|| {
@@ -3328,9 +3329,9 @@ impl State {
     }
 
     /// Make sure every symbol of a title bar's buttons has a `width x height`
-    /// raster in its color of `fg` in `button_glyph_cache`, drawing only what is not there:
-    /// the theme's icon centered in the cell, or the font glyph where the
-    /// theme has none, or not yet.
+    /// raster in its color of `fg` in `button_glyph_cache`, drawing only what
+    /// is not there: the theme's icon centered in the cell, or the font glyph
+    /// where the theme has none, or not yet.
     fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [[u8; 4]; 3], maximized: bool) {
         let symbols = button_icons(maximized).into_iter().zip(BUTTON_GLYPHS);
         for ((name, glyph), fg) in symbols.zip(fg) {
