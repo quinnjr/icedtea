@@ -6,8 +6,9 @@
 //! desktop is off every screen, and if nobody else has locked in time it takes the
 //! lock itself. The locker that comes later takes it over.
 //!
-//! It does so only if the policy says to lock before sleep and there is a locker
-//! to unlock it with.
+//! It does not if the policy says not to lock before sleep, or knows of no locker to
+//! unlock it with. As long as the policy could not be read, it locks: to have to log
+//! out, for whom has no locker, costs less than an open desktop for whom has one.
 
 use std::os::fd::OwnedFd as StdOwnedFd;
 use std::os::unix::net::UnixStream;
@@ -168,13 +169,10 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
             Some("PrepareForSleep") if sender.is_some() && sender == logind.as_deref() => {
                 match message.body().deserialize::<bool>() {
                     Ok(true) => {
-                        let policy = policy
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone();
-                        let wanted = policy.is_some_and(|power| {
-                            power.lock_before_sleep && power.locker_command.is_some()
-                        });
+                        let wanted = || {
+                            let policy = policy.lock().unwrap_or_else(PoisonError::into_inner);
+                            is_wanted(policy.as_ref())
+                        };
                         hide_desktop(ask, wanted, || crate::lock::take(socket));
                         drop(held.take());
                     }
@@ -199,9 +197,15 @@ fn hold_sleep(ask: &Loop, socket: &Path, policy: &Mutex<Option<Power>>) -> zbus:
     Err(zbus::Error::Failure("the system bus is gone".to_string()))
 }
 
+/// Whether to lock before sleep by this policy, `None` if it is not known.
+fn is_wanted(policy: Option<&Power>) -> bool {
+    policy.is_none_or(|power| power.lock_before_sleep && power.locker_command.is_some())
+}
+
 /// Return once the desktop is off every screen, or there is no point in waiting
-/// for it. `lock` is for if nobody else does it, and `wanted` whether to.
-fn hide_desktop(ask: &Loop, wanted: bool, lock: impl Fn() -> std::io::Result<()>) {
+/// for it. `lock` is for if nobody else does it, and `wanted` whether to, which may
+/// become known meanwhile.
+fn hide_desktop(ask: &Loop, wanted: impl Fn() -> bool, lock: impl Fn() -> std::io::Result<()>) {
     let announced = Instant::now();
     let mut tried = false;
     while announced.elapsed() < HOLD {
@@ -210,7 +214,7 @@ fn hide_desktop(ask: &Loop, wanted: bool, lock: impl Fn() -> std::io::Result<()>
         }
         let screen = ask.ask(|reply| DbCommand::LockScreen { reply });
         if let Some((false, _)) = screen {
-            if !wanted {
+            if !wanted() {
                 return;
             }
             if !tried && announced.elapsed() >= OWN_LOCK_AFTER {
@@ -263,10 +267,14 @@ mod tests {
                 }
             }
         });
-        hide_desktop(&Loop::new(commands, wake), wanted, || {
-            locks.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
+        hide_desktop(
+            &Loop::new(commands, wake),
+            || wanted,
+            || {
+                locks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
         (started.elapsed(), locks.load(Ordering::SeqCst))
     }
 
@@ -278,6 +286,19 @@ mod tests {
         let (took, locks) = hidden(true, None);
         assert_eq!(locks, 1);
         assert!(took >= OWN_LOCK_AFTER && took < HOLD, "{took:?}");
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_does_not_leave_the_desktop_open() {
+        assert!(is_wanted(None));
+        let locker = |command: Option<&str>, lock_before_sleep| Power {
+            locker_command: command.map(str::to_string),
+            lock_before_sleep,
+            ..Power::default()
+        };
+        assert!(is_wanted(Some(&locker(Some("swaylock"), true))));
+        assert!(!is_wanted(Some(&locker(None, true))));
+        assert!(!is_wanted(Some(&locker(Some("swaylock"), false))));
     }
 
     #[test]

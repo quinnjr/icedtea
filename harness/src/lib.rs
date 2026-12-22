@@ -311,6 +311,13 @@ impl Compositor {
     /// Boot a headless compositor on its own thread; returns once its socket
     /// exists. Panics (test context) on any boot failure.
     pub fn spawn() -> Compositor {
+        Self::spawn_with(|_| {})
+    }
+
+    /// [`Self::spawn`], with a state that `prepare` changed before the run.
+    pub fn spawn_with(
+        prepare: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static,
+    ) -> Compositor {
         ensure_headless_env();
 
         let (boot_tx, boot_rx) = crossbeam_channel::bounded::<(String, UnixStream)>(1);
@@ -464,6 +471,7 @@ impl Compositor {
                 event_tx,
             );
             state.wayland.attach(runtime.clone());
+            prepare(&mut state);
 
             // Same "harness cannot degrade" tone as the globals above, and
             // required for M4.3's screencopy tests specifically: without

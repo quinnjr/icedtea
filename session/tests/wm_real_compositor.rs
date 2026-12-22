@@ -186,7 +186,8 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
     std::thread::sleep(Duration::from_millis(300));
 
     let mut observed = false;
-    for _ in 0..5 {
+    for cycle in 0..5 {
+        assert_eq!(wm.lock_count(), Some(cycle));
         // A real client takes the real compositor's session lock.
         let mut locker = SessionLockClient::spawn(&comp.socket);
         locker.lock();
@@ -227,6 +228,7 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
             "IsLocked must follow the real unlock"
         );
         assert!(!wm.is_locked());
+        assert_eq!(wm.lock_count(), Some(cycle + 1));
 
         observed = true;
         break;

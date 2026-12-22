@@ -207,6 +207,10 @@ pub enum DbCommand {
     LockScreen {
         reply: Sender<(bool, icedtea_contract::LockScreenState)>,
     },
+    /// How often the session was locked. See `CompositorInterface::lock_count`.
+    LockCount {
+        reply: Sender<u32>,
+    },
     /// The compositor is about to lock the session itself, or is done with it.
     /// Sent by [`crate::sleep`] alone.
     OwnLock {
@@ -669,6 +673,12 @@ impl CompositorInterface {
     fn lock_screen(&self) -> zbus::fdo::Result<(bool, u8)> {
         let (locked, state) = self.ask(|reply| DbCommand::LockScreen { reply })?;
         Ok((locked, state as u8))
+    }
+    /// How often the session was locked since the compositor started. Whoever starts
+    /// a locker can tell by it, once that has ended and the session is not locked,
+    /// whether it was meanwhile. Open to the session for the same reasons.
+    fn lock_count(&self) -> zbus::fdo::Result<u32> {
+        self.ask(|reply| DbCommand::LockCount { reply })
     }
     /// The Wayland socket to connect to. A client that outlives a crash of the
     /// compositor may find the next one at another name.

@@ -1,10 +1,10 @@
 //! The `org.icedtea.Session` zbus service.
 //!
 //! Registered exactly like `clipboard/src/service.rs::spawn`: `serve_at(...)`
-//! while connecting to the session bus, and `request_name(...)` once connected. Every method answers from a trait
-//! seam ([`Logind`] for lock/power, [`WmClient`] for the compositor's lock
-//! state and `Quit`), so the whole surface is unit-testable with
-//! `RecordingLogind`/`RecordingWm` and no bus.
+//! while connecting to the session bus, and `request_name(...)` once connected.
+//! Every method answers from a trait seam ([`Logind`] for lock/power, [`WmClient`]
+//! for the compositor's lock state and `Quit`), so the whole surface is
+//! unit-testable with `RecordingLogind`/`RecordingWm` and no bus.
 //!
 //! A method never panics on a foreign (D-Bus dispatch) thread: the logind
 //! methods propagate their `io::Error` as a [`zbus::fdo::Error::Failed`] so the
@@ -370,21 +370,56 @@ impl SessionInterface {
     }
 }
 
-/// Register `org.icedtea.Session` on the ambient session bus. Returns the
-/// connection, which the caller keeps alive for the service's life. `Err` if
-/// the session bus is unavailable or the name is already owned (another daemon
-/// running) — the binary treats that as fatal.
-pub fn spawn(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Connection> {
+/// What became of taking `org.icedtea.Session`.
+pub enum Claim {
+    /// It is ours. The caller keeps the connection for the service's life.
+    Ours(Connection),
+    /// Another daemon like this one has it, and does all that there is to do.
+    OtherDaemon,
+    /// Some other program has it.
+    Taken(String),
+}
+
+/// Register `org.icedtea.Session` on the ambient session bus. `Err` if the bus is
+/// unavailable.
+///
+/// Another daemon is told from any other program by its executable, which has to be
+/// the very file that this process runs. The rest may be anything that the user
+/// runs, and must not end the locking by taking a name.
+pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
     let conn = zbus::blocking::connection::Builder::session()?
         .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?
         .build()?;
-    conn.request_name(SESSION_BUS_NAME)?;
-    Ok(conn)
+    // By default a name that is taken is waited for, and that is no error.
+    let flags = zbus::fdo::RequestNameFlags::DoNotQueue;
+    match conn.request_name_with_flags(SESSION_BUS_NAME, flags.into()) {
+        Ok(_) => return Ok(Claim::Ours(conn)),
+        Err(zbus::Error::NameTaken) => {}
+        Err(err) => return Err(err),
+    }
+    let bus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
+    // An error if it is gone again.
+    let owner = bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?)?;
+    let owner = executable(owner);
+    let own = executable(std::process::id());
+    Ok(match owner {
+        owner if owner.is_some() && owner == own => Claim::OtherDaemon,
+        Some(owner) => Claim::Taken(owner.display().to_string()),
+        None => Claim::Taken("an unknown program".to_string()),
+    })
 }
 
-/// [`spawn`] against an explicitly-addressed bus (a private test bus), so the
+/// What `pid` runs. After an update, that is the file that was there before.
+fn executable(pid: u32) -> Option<std::path::PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let path = path.into_os_string().into_string().ok()?;
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+    Some(path.into())
+}
+
+/// [`claim`] against an explicitly-addressed bus (a private test bus), so the
 /// integration tests never touch the process environment to redirect the
 /// session bus. The credential lookup follows the same address, so the
 /// same-UID gate is exercised over the private bus too.

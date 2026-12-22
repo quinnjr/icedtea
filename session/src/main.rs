@@ -1,7 +1,7 @@
 //! `icedtea-session` — the logind session/seat daemon and its CLI.
 //!
-//! With no argument it boots the daemon: it reads config, resolves this login
-//! session, opens the session bus, and registers `org.icedtea.Session`, arms
+//! With no argument it boots the daemon: it resolves this login session, opens the
+//! session bus, registers `org.icedtea.Session` or leaves if another one has, arms
 //! the logind signal/inhibitor flow, and (when `lock_idle_timeout_ms` is set)
 //! starts the `ext_idle_notifier_v1` idle→lock client. With a subcommand
 //! (`lock`, `suspend`, `hibernate`, `poweroff`, `reboot`, `logout`) it is a
@@ -17,7 +17,7 @@ use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind};
 use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
-    self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
+    self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
 use icedtea_session::wm_client::ZbusWmClient;
 
@@ -98,8 +98,8 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
 }
 
 /// Boot the daemon: resolve this login session, open the buses, register
-/// `org.icedtea.Session`, arm the idle-lock client and the compositor
-/// lock-change cross-check, then join the supervised logind signal thread.
+/// `org.icedtea.Session`, and only then, as no more than one daemon may do so, arm
+/// the idle-lock client and the compositor lock-change cross-check, then join the supervised logind signal thread.
 /// That thread runs for the daemon's lifetime and only returns if it panicked,
 /// so this returns `FAILURE` and lets systemd's `Restart=always` recover the
 /// service rather than keep running with a dead lock funnel.
@@ -127,10 +127,17 @@ fn run_daemon() -> ExitCode {
     let logind: SharedLogind = Arc::new(logind);
     let wm: SharedWm = Arc::new(wm);
 
+    let flow = Arc::new(LockFlow::without_policy(logind, Arc::clone(&wm)));
+    // Before anything that locks: two daemons would each start a locker.
+    let service = match service::claim(flow.logind(), Arc::clone(&wm)) {
+        Ok(Claim::OtherDaemon) => return leave(),
+        claim => claim,
+    };
+
     // Arm the power-key block inhibitor and the sleep delay inhibitor, then
     // drive them (and the locker funnel) from logind's signals on their own
     // thread.
-    let flow = Arc::new(LockFlow::without_policy(logind, Arc::clone(&wm)));
+    flow.arm();
     flow.adopt_lockers();
     match notice::notifier() {
         Ok(tell) => flow.tell_user_with(tell),
@@ -185,7 +192,7 @@ fn run_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if let Err(err) = serve(flow.logind(), wm) {
+    if let Err(err) = serve(service, flow, wm) {
         tracing::error!(%err, "could not serve org.icedtea.Session; exiting");
         return ExitCode::FAILURE;
     }
@@ -243,22 +250,42 @@ fn follow_policy(flow: Arc<LockFlow>, idle: idle::IdleLock) -> std::io::Result<(
     Ok(())
 }
 
-/// Serve `org.icedtea.Session`, as soon as nobody else has the name. Whoever does
-/// must not end the locking with it.
-fn serve(logind: SharedLogind, wm: SharedWm) -> std::io::Result<()> {
+/// Another daemon is there and locks. The service manager starts this one again from
+/// time to time, so that it takes over when that one ends.
+fn leave() -> ExitCode {
+    tracing::info!("another icedtea-session is running; leaving it to that");
+    ExitCode::SUCCESS
+}
+
+/// Serve `org.icedtea.Session` with what was made of it so far, or as soon as nobody
+/// else has the name. Another program that does must not end the locking with it, but
+/// the user is told.
+fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> std::io::Result<()> {
     const RETRY: Duration = Duration::from_secs(5);
+    let mut was_told = false;
     std::thread::Builder::new()
         .name("icedtea-session-service".to_string())
         .spawn(move || {
             let _service = loop {
-                match service::spawn(Arc::clone(&logind), Arc::clone(&wm)) {
-                    Ok(conn) => break conn,
+                match claim {
+                    Ok(Claim::Ours(conn)) => break conn,
+                    Ok(Claim::OtherDaemon) => {
+                        let _ = leave();
+                        std::process::exit(0);
+                    }
+                    Ok(Claim::Taken(by)) => {
+                        if !std::mem::replace(&mut was_told, true) {
+                            tracing::error!(%by, "another program has org.icedtea.Session; locking without it");
+                            flow.tell(Trouble::NameTaken);
+                        }
+                    }
                     Err(err) => tracing::error!(
                         %err,
-                        "could not register org.icedtea.Session (another daemon running?); trying again"
+                        "could not register org.icedtea.Session; trying again"
                     ),
                 }
                 std::thread::sleep(RETRY);
+                claim = service::claim(flow.logind(), Arc::clone(&wm));
             };
             tracing::info!("org.icedtea.Session registered");
             loop {
