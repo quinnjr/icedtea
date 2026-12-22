@@ -115,6 +115,8 @@ pub struct SpinButtonC {
     orientation: Orientation,
     /// The text is as the user typed it, and not written out yet.
     typed: bool,
+    /// A number was among what was typed, and is the value.
+    entered: bool,
 }
 
 /// The pixel width (horizontal form) or height (vertical form) reserved for
@@ -202,15 +204,17 @@ impl SpinButtonC {
         let text = Self::format(self.adj.value, self.digits);
         self.edit.set_text(&text, cx);
         self.typed = false;
+        self.entered = false;
     }
 
     /// Write the value out in place of what the user typed, and have it be what
     /// is written: typed digits past `digits` are not kept unseen. The text is
     /// laid out with the next `measure`, like what is typed.
     fn end_typing(&mut self) {
+        let entered = std::mem::take(&mut self.entered);
         if std::mem::take(&mut self.typed) {
             self.edit.buffer = Self::format(self.adj.value, self.digits);
-            if let Ok(written) = self.edit.buffer.parse() {
+            if entered && let Ok(written) = self.edit.buffer.parse() {
                 self.adj.set_value(written);
             }
             self.edit.cursor = self.edit.buffer.len();
@@ -286,6 +290,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             pointer: PointerState::default(),
             orientation,
             typed: false,
+            entered: false,
         };
         this.arrange(node);
         this
@@ -438,6 +443,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 let parsed = self.edit.buffer.trim().parse::<f64>().ok();
                 if let Some(value) = parsed.filter(|v| v.is_finite()) {
                     self.adj.set_value(value);
+                    self.entered = true;
                 }
                 self.tell(before, cx)
             }

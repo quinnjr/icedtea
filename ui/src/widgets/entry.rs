@@ -369,7 +369,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         // engine.
         if key.pressed
             && key.effective_mods().contains(Mods::CTRL)
-            && key.shortcut_letter().0 == xkbcommon::xkb::keysyms::KEY_v
+            && key.shortcut_letter() == (xkbcommon::xkb::keysyms::KEY_v, false)
         {
             cx.handled = true;
             return Vec::new();
@@ -551,6 +551,22 @@ mod tests {
             assert!(preedit(c.as_ref()).is_some());
             c.on_event(&end, &mut cx);
             assert_eq!(preedit(c.as_ref()), None, "after {end:?}");
+        }
+    }
+
+    /// Mutation check: do not look at `Shift`.
+    #[test]
+    fn ctrl_shift_v_is_left_to_the_application() {
+        use crate::window::keyboard::Mods;
+        for (mods, handled) in [(Mods::CTRL, true), (Mods::CTRL | Mods::SHIFT, false)] {
+            let (mut hx, built) = entry_hi();
+            let mut c = built.controller;
+            let mut cx = hx.event_cx::<String>(&built.node);
+            let mut key = Headless::key(if handled { "v" } else { "V" });
+            key.mods = mods;
+            key.consumed = Mods::SHIFT;
+            assert!(c.on_event(&Event::Key(key), &mut cx).is_empty());
+            assert_eq!(cx.handled, handled, "{mods:?}");
         }
     }
 

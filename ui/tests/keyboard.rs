@@ -113,9 +113,10 @@ fn play<Msg: Clone + Debug + 'static>(
                     // With one held that is the letter still.
                     utf8: (!mods.is_empty()).then(|| xkb::keysym_to_utf8(keysym)),
                     mods,
-                    // As xkb has it, of a letter also where neither is held.
+                    // As `Keymap::translate` has it, of a letter also where it is
+                    // not held.
                     consumed: match u8::try_from(sym) {
-                        Ok(letter) if letter.is_ascii_alphabetic() => Mods::SHIFT | Mods::CAPS,
+                        Ok(letter) if letter.is_ascii_alphabetic() => Mods::SHIFT,
                         _ => Mods::empty(),
                     },
                     pressed,
@@ -1840,6 +1841,7 @@ fn a_number_can_be_typed_into_a_spin_button() {
         let (told, _) = run(1.0, &with("1.256", then));
         assert_eq!(told, ["1.2", "1.25", "1.256", "1.26"]);
         assert_eq!(run(4.0 / 3.0, &[TAB, then]).0, [""; 0]);
+        assert_eq!(run(4.0 / 3.0, &with("x", then)).0, [""; 0], "no number");
     }
 }
 
