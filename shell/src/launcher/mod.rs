@@ -1259,12 +1259,22 @@ mod tests {
         write("terminal", "Terminal=true\n");
         write("missing", "TryExec=icedtea-no-such-binary\n");
         write("odd name", "");
+        write("odd\nname", "");
         std::os::unix::fs::symlink(dir.join("plain.desktop"), dir.join("link.desktop")).unwrap();
         write("other", "");
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o666);
         std::fs::set_permissions(dir.join("other.desktop"), mode).unwrap();
         std::os::unix::fs::symlink(dir.join("other.desktop"), dir.join("bad.desktop")).unwrap();
-        let ids = ["plain", "terminal", "missing", "odd name", "link", "bad"].map(String::from);
+        let ids = [
+            "plain",
+            "terminal",
+            "missing",
+            "odd name",
+            "odd\nname",
+            "link",
+            "bad",
+        ]
+        .map(String::from);
         let pins = resolve_taskbar_pins(&ids, std::slice::from_ref(&dir));
         let index = DesktopIndex::from_entries(DesktopIndex::scan(std::slice::from_ref(&dir)));
         let launchable = ids
@@ -1273,10 +1283,10 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&dir).unwrap();
         let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
-        assert_eq!(pinned, ["plain", "terminal", "link"]);
+        assert_eq!(pinned, ["plain", "terminal", "odd name", "link"]);
         assert_eq!(
             launchable,
-            ["plain", "terminal", "link"],
+            ["plain", "terminal", "odd name", "link"],
             "the index agrees"
         );
     }

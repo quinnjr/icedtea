@@ -20,6 +20,10 @@
 //! * **A removed association is never resurrected** — an id in
 //!   `/desktop/mime/<type>/removed` is neither re-added nor kept.
 //!
+//! A run writes nothing until it knows all it is to write. A stored value that
+//! cannot be read is left as it is, with what depends on it, and so is an entry
+//! the registry cannot hold: the summary names them, and the rest goes on.
+//!
 //! Hostile input: `Exec` is parsed, never shell-evaluated, and the only MIME
 //! source read is the line-based `globs2` text index — there is no XML parser
 //! here, so entity-expansion/XXE surface simply does not exist. Every file is
@@ -30,7 +34,10 @@ use std::path::PathBuf;
 
 pub use icedtea_desktop_entry::app_dirs;
 use icedtea_desktop_entry::{self as entry, DesktopEntry, SHOW_IN_ENV};
-use icedtea_registry::{Registry, RegistryError, Value, mime_path, scheme_path};
+use icedtea_registry::limits::check_value;
+use icedtea_registry::{
+    Registry, RegistryError, Value, app_path, autostart_path, mime_path, scheme_path, validate_path,
+};
 
 /// Largest `globs2` file read, in bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -62,13 +69,15 @@ pub struct AutostartEntry {
 }
 
 /// What one ingest run did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanSummary {
     pub apps: usize,
     pub handler_lists_changed: usize,
     pub autostart: usize,
     /// True when the run wrote nothing at all.
     pub unchanged: bool,
+    /// What was left out, each with the reason.
+    pub skipped: Vec<String>,
 }
 
 /// The XDG autostart directories, highest priority first.
@@ -327,26 +336,108 @@ fn handler_record(id: &str, source: &str) -> Value {
     ])
 }
 
-/// The value at `path`, if there is one. One that cannot be read is an error, and
-/// not none: what is then written would replace it.
-fn stored(reg: &Registry, path: &str) -> Result<Option<Value>, RegistryError> {
-    match reg.get(path) {
-        Ok((value, _)) => Ok(Some(value)),
-        Err(RegistryError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error),
+/// What a run is to write, once it knows all of it.
+struct Plan<'a> {
+    reg: &'a Registry,
+    sets: Vec<(String, Value)>,
+    unsets: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl Plan<'_> {
+    fn skip(&mut self, what: &str, why: impl std::fmt::Display) {
+        tracing::warn!(what, %why, "left out of the scan");
+        self.skipped.push(format!("{what}: {why}"));
+    }
+
+    /// The value at `path`, if there is one. `None` when it cannot be read: then
+    /// nothing is to be written there, as that would replace it. That the
+    /// registry does not answer is an error.
+    fn stored(&mut self, path: &str) -> Result<Option<Option<Value>>, RegistryError> {
+        match self.reg.get_stored(path) {
+            Ok(value) => Ok(Some(value)),
+            Err(RegistryError::Corrupt { path, reason }) => {
+                self.skip(
+                    &path,
+                    format!("unreadable, {reason}; `registry unset {path}` clears it"),
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The list at `path`, as `take` has it, or an empty one where there is none.
+    /// `None` when what is there is no such list, or cannot be read.
+    fn list<T>(
+        &mut self,
+        path: &str,
+        take: impl Fn(Value) -> Option<Vec<T>>,
+    ) -> Result<Option<Vec<T>>, RegistryError> {
+        let Some(stored) = self.stored(path)? else {
+            return Ok(None);
+        };
+        let Some(value) = stored else {
+            return Ok(Some(Vec::new()));
+        };
+        let tag = value.tag().name();
+        let list = take(value);
+        if list.is_none() {
+            let why = format!("a {tag} and not a list; `registry unset {path}` clears it");
+            self.skip(path, why);
+        }
+        Ok(list)
+    }
+
+    /// Whether the registry takes `value` at `path`. One it does not would have it
+    /// refuse all the others with it.
+    fn fits(&mut self, path: &str, value: &Value) -> bool {
+        let refused = validate_path(path).and_then(|()| check_value(value)).err();
+        if let Some(error) = &refused {
+            self.skip(path, error);
+        }
+        refused.is_none()
+    }
+
+    /// Write `desired`, which [fits](Self::fits), to `path` unless it is there.
+    fn set(&mut self, path: String, desired: Value) -> Result<(), RegistryError> {
+        if let Some(stored) = self.stored(&path)?
+            && stored.as_ref() != Some(&desired)
+        {
+            self.sets.push((path, desired));
+        }
+        Ok(())
+    }
+
+    /// Remove the vendor records under `root` that are not `present`: their
+    /// `.desktop` is gone.
+    fn unset_gone(&mut self, root: &str, present: &HashSet<String>) -> Result<(), RegistryError> {
+        for (path, _) in self.reg.list(root, false)? {
+            if !present.contains(&path)
+                && let Some(Some(Value::Record(row))) = self.stored(&path)?
+                && row_str(&row, "source").as_deref() == Some("vendor")
+            {
+                self.unsets.push(path);
+            }
+        }
+        Ok(())
     }
 }
 
 /// Ingest `.desktop`, autostart, and `globs2` inputs into `reg`. Idempotent: a
-/// second run over unchanged inputs writes nothing. It ends at the first thing it
-/// cannot read, which stays as it is.
+/// second run over unchanged inputs writes nothing. An error is that the registry
+/// does not answer, and before anything is written unless it is the writing.
 pub fn ingest(
     reg: &Registry,
     app_dirs: &[PathBuf],
     autostart_dirs: &[PathBuf],
 ) -> Result<ScanSummary, RegistryError> {
-    let mut summary = ScanSummary::default();
-    let apps = scan_applications(app_dirs);
+    let mut plan = Plan {
+        reg,
+        sets: Vec::new(),
+        unsets: Vec::new(),
+        skipped: Vec::new(),
+    };
 
     // Upsert each app record, and collect mime/scheme claims per handler list.
     let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -358,13 +449,15 @@ pub fn ingest(
             }
         }
     }
-    let mut writes: Vec<(String, Value)> = Vec::new();
-    for app in &apps {
-        let path = icedtea_registry::app_path(&app.id);
-        let desired = app_record(app);
-        if stored(reg, &path)?.as_ref() != Some(&desired) {
-            writes.push((path, desired));
+    let mut present = HashSet::new();
+    for app in scan_applications(app_dirs) {
+        let path = app_path(&app.id);
+        let desired = app_record(&app);
+        if !plan.fits(&path, &desired) {
+            continue;
         }
+        plan.set(path.clone(), desired)?;
+        present.insert(path);
         for claim in &app.mime_types {
             if let Some(target) = handler_target(claim) {
                 claims
@@ -374,113 +467,80 @@ pub fn ingest(
             }
         }
     }
-    // Remove vendor app records whose `.desktop` is gone.
-    let present: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/apps", false)? {
-        let Some(id) = path.strip_prefix("/apps/") else {
-            continue;
-        };
-        if present.contains(id) {
-            continue;
-        }
-        if let Some(Value::Record(row)) = reg.get_stored(&path)?
-            && row_str(&row, "source").as_deref() == Some("vendor")
-        {
-            writes.push((path, Value::Null));
-        }
-    }
-
-    // The mime-type index from globs2 (informational; not a handler list).
-    let mut glob_writes: Vec<(String, Value)> = Vec::new();
-    for (mime, globs) in scan_globs() {
-        let path = format!("{}/globs", mime_path(&mime));
-        let desired = str_list(&globs);
-        if stored(reg, &path)?.as_ref() != Some(&desired) {
-            glob_writes.push((path, desired));
-        }
-    }
+    let apps = present.len();
+    plan.unset_gone("/apps", &present)?;
 
     // Handler lists: merge, preserving order and the `removed` suppression.
+    let before = plan.sets.len();
     for (target, mut claimed) in claims {
         claimed.sort();
         claimed.dedup();
-        if merge_handler_list(reg, &target, &claimed)? {
-            summary.handler_lists_changed += 1;
+        merge_handler_list(&mut plan, &target, &claimed)?;
+    }
+    let handler_lists_changed = plan.sets.len() - before;
+
+    // The mime-type index from globs2 (informational; not a handler list).
+    for (mime, globs) in scan_globs() {
+        let path = format!("{}/globs", mime_path(&mime));
+        let desired = str_list(&globs);
+        if plan.fits(&path, &desired) {
+            plan.set(path, desired)?;
         }
     }
 
     // Autostart.
-    let autostart = scan_autostart(autostart_dirs);
-    for entry in &autostart {
-        let path = format!("/desktop/autostart/{}", entry.id);
-        let desired = autostart_record(entry);
-        if stored(reg, &path)?.as_ref() != Some(&desired) {
-            writes.push((path, desired));
+    let mut present = HashSet::new();
+    for entry in scan_autostart(autostart_dirs) {
+        let path = autostart_path(&entry.id);
+        let desired = autostart_record(&entry);
+        if plan.fits(&path, &desired) {
+            plan.set(path.clone(), desired)?;
+            present.insert(path);
         }
     }
-    let present: HashSet<&str> = autostart.iter().map(|a| a.id.as_str()).collect();
-    for (path, _) in reg.list("/desktop/autostart", false)? {
-        let Some(id) = path.strip_prefix("/desktop/autostart/") else {
-            continue;
-        };
-        if present.contains(id) {
-            continue;
-        }
-        if let Some(Value::Record(row)) = reg.get_stored(&path)?
-            && row_str(&row, "source").as_deref() == Some("vendor")
-        {
-            writes.push((path, Value::Null));
-        }
-    }
+    let autostart = present.len();
+    plan.unset_gone("/desktop/autostart", &present)?;
 
-    seed_daemons(reg)?;
+    seed_daemons(&mut plan)?;
 
-    let unchanged =
-        writes.is_empty() && glob_writes.is_empty() && summary.handler_lists_changed == 0;
-    apply_writes(reg, writes)?;
-    apply_writes(reg, glob_writes)?;
-
-    summary.apps = apps.len();
-    summary.autostart = autostart.len();
-    summary.unchanged = unchanged;
-    Ok(summary)
-}
-
-/// Write a batch, where a `Value::Null` means "unset this path".
-fn apply_writes(reg: &Registry, writes: Vec<(String, Value)>) -> Result<(), RegistryError> {
-    let mut sets = Vec::new();
-    let mut unsets = Vec::new();
-    for (path, value) in writes {
-        match value {
-            Value::Null => unsets.push(path),
-            value => sets.push((path, value)),
-        }
+    if !plan.sets.is_empty() {
+        reg.set_many(&plan.sets)?;
     }
-    if !sets.is_empty() {
-        reg.set_many(&sets)?;
+    if !plan.unsets.is_empty() {
+        reg.unset_many(&plan.unsets)?;
     }
-    if !unsets.is_empty() {
-        reg.unset_many(&unsets)?;
-    }
-    Ok(())
+    Ok(ScanSummary {
+        apps,
+        handler_lists_changed,
+        autostart,
+        unchanged: plan.sets.is_empty() && plan.unsets.is_empty(),
+        skipped: plan.skipped,
+    })
 }
 
 /// Merge vendor claims into one handler list. Existing entries keep their
 /// position and source; a vendor entry no longer claimed (or now `removed`) is
-/// dropped; newly claimed ids are appended. Returns whether anything changed.
+/// dropped; newly claimed ids are appended.
 fn merge_handler_list(
-    reg: &Registry,
+    plan: &mut Plan<'_>,
     target: &str,
     claimed: &[String],
-) -> Result<bool, RegistryError> {
+) -> Result<(), RegistryError> {
     let path = format!("{target}/handlers");
-    let removed = match stored(reg, &format!("{target}/removed"))? {
-        Some(Value::StrList(list)) => list,
-        _ => Vec::new(),
-    };
-    let existing = match stored(reg, &path)? {
-        Some(Value::RecordList(rows)) => rows,
-        _ => Vec::new(),
+    // An app's claim can be too long to be one.
+    if !plan.fits(&path, &Value::Null) {
+        return Ok(());
+    }
+    let removed = plan.list(&format!("{target}/removed"), |value| match value {
+        Value::StrList(list) => Some(list),
+        _ => None,
+    })?;
+    let existing = plan.list(&path, |value| match value {
+        Value::RecordList(rows) => Some(rows),
+        _ => None,
+    })?;
+    let (Some(removed), Some(existing)) = (removed, existing) else {
+        return Ok(());
     };
 
     let mut result: Vec<(String, String)> = existing
@@ -515,38 +575,30 @@ fn merge_handler_list(
             })
             .collect(),
     );
-    let current = Value::RecordList(existing);
-    if desired == current {
-        return Ok(false);
+    if desired != Value::RecordList(existing) && plan.fits(&path, &desired) {
+        plan.sets.push((path, desired));
     }
-    reg.set(&path, &desired)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Seed the DE's own service registry if a name is absent (never overwrites a
 /// user edit).
-fn seed_daemons(reg: &Registry) -> Result<(), RegistryError> {
+fn seed_daemons(plan: &mut Plan<'_>) -> Result<(), RegistryError> {
     const DAEMONS: [(&str, &str); 4] = [
         ("clipboard", "org.icedtea.Clipboard"),
         ("notifications", "org.icedtea.Notifications"),
         ("session", "org.icedtea.Session"),
         ("registry", "org.icedtea.Registry"),
     ];
-    let mut writes = Vec::new();
     for (name, bus_name) in DAEMONS {
         let path = format!("/desktop/daemons/{name}");
-        if reg.get_stored(&path)?.is_none() {
-            writes.push((
-                path,
-                record(&[
-                    ("bus_name", Value::Str(bus_name.to_string())),
-                    ("enabled", Value::Bool(true)),
-                ]),
-            ));
+        if plan.stored(&path)? == Some(None) {
+            let row = record(&[
+                ("bus_name", Value::Str(bus_name.to_string())),
+                ("enabled", Value::Bool(true)),
+            ]);
+            plan.sets.push((path, row));
         }
-    }
-    if !writes.is_empty() {
-        reg.set_many(&writes)?;
     }
     Ok(())
 }
@@ -884,12 +936,13 @@ mod tests {
         assert!(ingest(&reg, &dirs, &[]).unwrap().unchanged);
     }
 
-    /// Mutation check: take any value that cannot be read for none.
+    /// Mutation check: write the handler lists, or anything else, as the scan gets
+    /// to them; or take any value that cannot be read for none.
     #[test]
-    fn what_cannot_be_read_is_not_replaced() {
+    fn nothing_is_written_when_the_registry_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
         let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
-        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=text/html;\n";
+        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=text/html;image/png;\n";
         write_desktop(&apps, "new", body);
         write_desktop(&autostart, "new", body);
         let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
@@ -925,6 +978,7 @@ mod tests {
             ];
             ingest(&reg, dirs[0], dirs[1])
         };
+        let seq = reg.seq().unwrap();
         for failing in own.iter().map(|(path, _)| path.as_str()).chain([
             "/apps",
             "/apps/new",
@@ -934,6 +988,7 @@ mod tests {
         ]) {
             let error = run(failing).expect_err(failing);
             assert!(matches!(error, RegistryError::Unavailable(_)), "{error}");
+            assert_eq!(reg.seq().unwrap(), seq, "without {failing}");
             for (path, value) in &own {
                 assert_eq!(
                     &reg.get(path).unwrap().0,
@@ -945,6 +1000,113 @@ mod tests {
         run("").expect("nothing fails");
         assert_eq!(reg.get(&own[0].0).unwrap().0, own[0].1);
         assert!(run("").unwrap().unchanged);
+    }
+
+    /// Mutation check: end the scan at one, take one for none, or do not say so.
+    #[test]
+    fn an_unreadable_value_is_left_alone_and_the_rest_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let body = "[Desktop Entry]\nName=New\nExec=new\nMimeType=a/one;a/two;a/three;\n";
+        write_desktop(&apps, "bad", body);
+        write_desktop(&apps, "new", body);
+        write_desktop(&autostart, "bad", body);
+        write_desktop(&autostart, "new", body);
+        let store = icedtea_registry::Store::in_memory(crate::schema()).expect("store");
+        let wrong = mime_handlers_path("a/three");
+        store.set(&wrong, &Value::Str("mine".into())).unwrap();
+        // One of no known tag, an empty one, and one that is cut off.
+        let broken: [(&str, &[u8]); 6] = [
+            ("/apps/bad", &[0xEE, 1]),
+            ("/apps/gone", &[]),
+            ("/desktop/autostart/bad", &[]),
+            ("/desktop/daemons/clipboard", &[0xEE]),
+            (
+                &mime_handlers_path("a/one"),
+                &[Value::RecordList(vec![]).tag().as_u8()],
+            ),
+            (&mime_removed_path("a/two"), &[0xEE]),
+        ];
+        for (path, bytes) in broken {
+            store.set_raw(path, bytes).unwrap();
+        }
+        let reg = Registry::direct(Arc::new(Mutex::new(store)));
+        for unchanged in [false, true] {
+            let dirs = [
+                std::slice::from_ref(&apps),
+                std::slice::from_ref(&autostart),
+            ];
+            let summary = ingest(&reg, dirs[0], dirs[1]).unwrap();
+            assert_eq!(summary.unchanged, unchanged);
+            for (path, _) in broken {
+                let error = reg.get_stored(path).expect_err(path);
+                assert!(matches!(error, RegistryError::Corrupt { .. }), "{error}");
+                let clears = format!("`registry unset {path}` clears it");
+                let said = summary.skipped.iter().filter(|line| line.contains(&clears));
+                assert_eq!(said.count(), 1, "{path} in {:?}", summary.skipped);
+            }
+            assert_eq!(summary.skipped.len(), broken.len() + 1);
+        }
+        assert_eq!(reg.get(&wrong).unwrap().0, Value::Str("mine".into()));
+        for path in [
+            "/apps/new",
+            "/desktop/autostart/new",
+            "/desktop/daemons/session",
+        ] {
+            assert!(reg.get(path).is_ok(), "{path}");
+        }
+        let two = reg.get_stored(&mime_handlers_path("a/two")).unwrap();
+        assert_eq!(two, None, "what was removed there is not known");
+        // As the scan has it, once cleared.
+        reg.unset(broken[4].0).unwrap();
+        ingest(&reg, &[apps], &[autostart]).unwrap();
+        let Value::RecordList(rows) = reg.get(broken[4].0).unwrap().0 else {
+            panic!("expected a handler list");
+        };
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// Mutation check: keep an id as it is in its path, or plan what the registry
+    /// does not take.
+    #[test]
+    fn an_app_of_any_name_is_registered_or_left_out_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, autostart) = (dir.path().join("apps"), dir.path().join("autostart"));
+        let long = "x".repeat(200);
+        let body = format!("[Desktop Entry]\nName=New\nExec=new\nMimeType=a/b;a/{long};\n");
+        for dir in [&apps, &autostart] {
+            for id in ["Notepad++", "My App", "\u{e9}", "50%", &long, "plain"] {
+                write_desktop(dir, id, &body);
+            }
+        }
+        // Half the size of what is read, but more than a value may have.
+        let many = "a;".repeat(1 << 18);
+        write_desktop(&apps, "many", &format!("{body}Categories={many}\n"));
+        let reg = registry();
+        let dirs = [
+            std::slice::from_ref(&apps),
+            std::slice::from_ref(&autostart),
+        ];
+        let first = ingest(&reg, dirs[0], dirs[1]).unwrap();
+        assert_eq!((first.apps, first.autostart), (5, 5), "{:?}", first.skipped);
+        assert_eq!(first.skipped.len(), 4, "{:?}", first.skipped);
+        for path in [
+            "/apps/plain",
+            "/apps/Notepad%2B%2B",
+            "/apps/My%20App",
+            "/desktop/autostart/My%20App",
+        ] {
+            assert!(reg.get(path).is_ok(), "{path}");
+        }
+        let Value::RecordList(rows) = reg.get(&mime_handlers_path("a/b")).unwrap().0 else {
+            panic!("expected a handler list");
+        };
+        let ids: Vec<_> = rows.iter().filter_map(|row| row_str(row, "id")).collect();
+        assert_eq!(ids, ["50%", "My App", "Notepad++", "plain", "\u{e9}"]);
+        assert!(ingest(&reg, dirs[0], dirs[1]).unwrap().unchanged);
+        std::fs::remove_file(apps.join("My App.desktop")).unwrap();
+        ingest(&reg, dirs[0], dirs[1]).unwrap();
+        assert_eq!(reg.get_stored("/apps/My%20App").unwrap(), None);
     }
 
     #[test]

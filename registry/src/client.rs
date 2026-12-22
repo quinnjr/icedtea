@@ -286,7 +286,9 @@ fn unavailable(err: zbus::Error) -> RegistryError {
             let msg = detail
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| name.to_string());
-            if msg.contains("no value at") {
+            if let Some(corrupt) = RegistryError::corrupt_from(&msg) {
+                corrupt
+            } else if msg.contains("no value at") {
                 RegistryError::NotFound(msg)
             } else {
                 RegistryError::Unavailable(msg)

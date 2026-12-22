@@ -127,9 +127,7 @@ impl Store {
             Err(_) => return Ok(None),
         };
         match table.get(path).map_err(storage_err)? {
-            Some(bytes) => Value::decode(bytes.value()).map(Some).map_err(|e| {
-                RegistryError::Storage(format!("stored value at {path} is corrupt: {e}"))
-            }),
+            Some(bytes) => decode(path, bytes.value()).map(Some),
             None => Ok(None),
         }
     }
@@ -227,6 +225,9 @@ impl Store {
 
     /// Paths under `prefix` (including `prefix` itself) as `(path, tag)`.
     /// `recurse == false` yields only the immediate children.
+    ///
+    /// What is there but has no tag we know is listed as null, so that it can be
+    /// found; reading it says what is wrong.
     pub fn list(&self, prefix: &str, recurse: bool) -> Result<Vec<(String, Tag)>, RegistryError> {
         validate_path(prefix)?;
         let read = self.db.begin_read().map_err(storage_err)?;
@@ -245,12 +246,8 @@ impl Store {
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
-            let tag = Tag::from_u8(*bytes.value().first().ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} is empty"))
-            })?)
-            .ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} has an unknown tag"))
-            })?;
+            let tag = bytes.value().first().and_then(|tag| Tag::from_u8(*tag));
+            let tag = tag.unwrap_or(Tag::Null);
             out.push((path.to_string(), tag));
         }
         Ok(out)
@@ -272,9 +269,7 @@ impl Store {
             if !is_path_prefix(prefix, path) {
                 break;
             }
-            let value = Value::decode(bytes.value()).map_err(|e| {
-                RegistryError::Storage(format!("stored value at {path} is corrupt: {e}"))
-            })?;
+            let value = decode(path, bytes.value())?;
             out.push((path.to_string(), value));
         }
         Ok(out)
@@ -298,6 +293,17 @@ impl Store {
             out.push(path.to_string());
         }
         Ok(out)
+    }
+
+    /// Store `bytes` as they are, for tests of what is done with a value that
+    /// cannot be read.
+    pub fn set_raw(&self, path: &str, bytes: &[u8]) -> Result<(), RegistryError> {
+        let write = self.db.begin_write().map_err(storage_err)?;
+        {
+            let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
+            table.insert(path, bytes).map_err(storage_err)?;
+        }
+        write.commit().map_err(storage_err)
     }
 
     /// Record the schema version stamped into the store.
@@ -354,6 +360,13 @@ fn is_immediate_child(prefix: &str, path: &str) -> bool {
     };
     let rest = rest.strip_prefix('/').unwrap_or(rest);
     !rest.is_empty() && !rest.contains('/')
+}
+
+fn decode(path: &str, bytes: &[u8]) -> Result<Value, RegistryError> {
+    Value::decode(bytes).map_err(|e| RegistryError::Corrupt {
+        path: path.into(),
+        reason: e.to_string(),
+    })
 }
 
 /// redb surfaces its failures through several distinct error types

@@ -81,6 +81,9 @@ const CASES: &[(&str, Copy, Taken)] = &[
         With("[Desktop Action X]\nName=Shadow\nHidden=true\n"),
         USERS,
     ),
+    // A name the specification does not have, but apps do.
+    ("Notepad++", With(""), USERS),
+    ("My App", With(""), USERS),
     ("comment", With("\n# Hidden=true\n"), USERS),
     // Translations nobody here asked for.
     ("foreign", With("Name[xx]=Foreign\n"), USERS),

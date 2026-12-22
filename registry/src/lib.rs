@@ -26,7 +26,7 @@ pub mod value;
 pub use client::Registry;
 pub use error::RegistryError;
 pub use path::{
-    app_path, is_path_prefix, mime_handlers_path, mime_path, mime_removed_path,
+    app_path, autostart_path, is_path_prefix, mime_handlers_path, mime_path, mime_removed_path,
     scheme_handlers_path, scheme_path, validate_path,
 };
 pub use service::{Change, SpawnError};
@@ -64,8 +64,25 @@ fn config_home_from(
 /// `~/.config/icedtea/registry.redb` — the same base the old config used, with
 /// a new filename so both can coexist during the import.
 pub fn default_db_path() -> std::path::PathBuf {
-    let base = config_home().expect("HOME set");
-    base.join("icedtea").join("registry.redb")
+    let path = config_home().expect("HOME set").join(DB_FILE);
+    if let Some(old) = stray_db(std::env::var_os("XDG_CONFIG_HOME")).filter(|old| old.exists()) {
+        tracing::warn!(
+            old = %old.display(),
+            path = %path.display(),
+            "XDG_CONFIG_HOME is not an absolute path and not used any more; the settings \
+             kept there are not read, move them to keep them"
+        );
+    }
+    path
+}
+
+const DB_FILE: &str = "icedtea/registry.redb";
+
+/// Where the database was with an `$XDG_CONFIG_HOME` that is not an absolute path,
+/// before such a one was ignored.
+fn stray_db(var: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let base = std::path::PathBuf::from(var?);
+    base.is_relative().then(|| base.join(DB_FILE))
 }
 
 #[cfg(test)]
@@ -84,5 +101,15 @@ mod tests {
         assert_eq!(of(Some("conf"), Some("/home/me")), default);
         assert_eq!(of(Some("/conf"), None), Some(PathBuf::from("/conf")));
         assert_eq!(of(Some(""), None), None);
+    }
+
+    /// Mutation check: take an absolute one for a stray one.
+    #[test]
+    fn a_database_in_the_working_directory_is_a_stray_one() {
+        let of = |var: Option<&str>| super::stray_db(var.map(Into::into));
+        assert_eq!(of(Some("")), Some(PathBuf::from("icedtea/registry.redb")));
+        let conf = PathBuf::from("conf/icedtea/registry.redb");
+        assert_eq!(of(Some("conf")), Some(conf));
+        assert_eq!((of(Some("/conf")), of(None)), (None, None));
     }
 }

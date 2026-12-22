@@ -483,16 +483,15 @@ impl DesktopEntry {
     }
 }
 
-/// Whether `id` can be a launchable app's: `A-Za-z0-9-_.` and short enough to
-/// be a file name, so that it names no file outside the application dirs.
+/// Whether `id` can be a launchable app's: a file name, so that it names no file
+/// outside the application dirs, and one that can be shown in a line. Not every
+/// app keeps to the characters the specification has: `Notepad++`, `My App`.
 #[must_use]
 pub fn is_plain_id(id: &str) -> bool {
     (1..=255).contains(&id.len())
         && id != "."
         && id != ".."
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.chars().any(|c| c == '/' || c.is_control())
 }
 
 /// Whether a `TryExec` value names an executable: at that path when it has a
@@ -943,8 +942,15 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_id_is_a_file_name_of_few_characters() {
-        for id in ["foot", "org.gnome.Nautilus", "a-b_c", &"a".repeat(255)] {
+    fn a_plain_id_is_a_file_name() {
+        for id in [
+            "foot",
+            "org.gnome.Nautilus",
+            "Notepad++",
+            "My App",
+            "\u{e9}",
+            &"a".repeat(255),
+        ] {
             assert!(is_plain_id(id), "{id}");
         }
         for id in [
@@ -953,8 +959,8 @@ mod tests {
             "..",
             "../x",
             "a/b",
-            "a b",
-            "\u{e9}",
+            "a\nb",
+            "a\0b",
             &"a".repeat(256),
         ] {
             assert!(!is_plain_id(id), "{id}");

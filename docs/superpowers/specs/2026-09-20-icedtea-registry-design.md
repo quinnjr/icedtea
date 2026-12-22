@@ -285,6 +285,9 @@ Same store, same bus, `/desktop/…` and `/apps/…` roots.
 - `/apps/<app-id>` — `Record{name, icon, exec, categories, mime_types}`: what a
   `.desktop` file normalized to.
 
+In `<app-id>` and `<id>` of a path, any character a path cannot have is
+percent-encoded, as in `<type>`: files are called `My App.desktop` as well.
+
 ### Ingestion
 
 A first-party scanner reads `.desktop` files from `/usr/share/applications`,
@@ -294,6 +297,12 @@ normalized entries with `source=vendor`, merging claims into `handlers` while
 default. It is idempotent: running it twice changes nothing. Exec lines are
 parsed, never shell-evaluated, and desktop-entry escaping is validated on the way
 in — this is the one genuinely hostile input in the design.
+
+A scan reads all it needs before it writes, so one that loses the daemon halfway
+has changed nothing. An entry the registry cannot hold, and a stored value that
+cannot be read or is of another type, are left out by themselves: the value stays
+as it is, the rest is scanned, and `registry scan` names each with the reason and
+the `registry unset` that clears it.
 
 The entries are read by `icedtea-desktop-entry`, as for the Start menu and the
 compositor, so the three agree on what an app is and on which of its entries
