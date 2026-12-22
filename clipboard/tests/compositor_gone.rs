@@ -3,10 +3,18 @@
 use std::os::unix::net::UnixListener;
 use std::process::Command;
 
+#[path = "../../session/tests/support/mod.rs"]
+mod support;
+
 /// As its unit has it, see `SuccessExitStatus=`.
 // Mutation check: leave out one of the errors that a dead connection gives.
 #[test]
 fn a_compositor_that_is_gone_is_no_failure() {
+    // It takes its name on the bus, which on the user's own may be taken.
+    let Some(bus) = support::spawn() else {
+        eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
+        return;
+    };
     let dir = tempfile::tempdir().expect("a runtime dir");
     let socket = UnixListener::bind(dir.path().join("wayland-gone")).expect("a socket");
     std::thread::spawn(move || {
@@ -18,6 +26,7 @@ fn a_compositor_that_is_gone_is_no_failure() {
         .env("XDG_RUNTIME_DIR", dir.path())
         .env("WAYLAND_DISPLAY", "wayland-gone")
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
         .status()
         .expect("run it");
     assert_eq!(status.code(), Some(75), "{status}");
