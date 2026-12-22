@@ -5833,6 +5833,10 @@ impl State {
                 let _ = reply.send(());
                 return Some(());
             }
+            DbCommand::LockerDamaged(is_damaged) => {
+                self.set_locker_damaged(is_damaged);
+                return Some(());
+            }
             DbCommand::WaylandDisplay { reply } => {
                 let _ = reply.send(self.socket.clone());
                 return Some(());
