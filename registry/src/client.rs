@@ -20,13 +20,16 @@ use crate::store::Store;
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
 
+/// Whether a direct handle's call fails, given its name and path.
+type Fault = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 enum Backend {
     Daemon {
         conn: Connection,
         proxy: Proxy<'static>,
     },
-    Direct(Arc<Mutex<Store>>),
+    Direct(Arc<Mutex<Store>>, Option<Fault>),
 }
 
 /// A registry handle: daemon-backed in production, direct-backed in tests.
@@ -56,19 +59,40 @@ impl Registry {
     /// consumer unit tests hermetic.
     pub fn direct(store: Arc<Mutex<Store>>) -> Registry {
         Registry {
-            backend: Backend::Direct(store),
+            backend: Backend::Direct(store, None),
         }
     }
 
-    fn store(&self) -> Option<std::sync::MutexGuard<'_, Store>> {
+    /// As [`Registry::direct`], but a call fails, as one does while the daemon
+    /// cannot be reached, whenever `fails` says so. It is given what is called
+    /// (`"get"`, `"set_many"`) and the path, which is empty where there are
+    /// several or none.
+    pub fn direct_failing(
+        store: Arc<Mutex<Store>>,
+        fails: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Registry {
+        Registry {
+            backend: Backend::Direct(store, Some(Arc::new(fails))),
+        }
+    }
+
+    /// The store of a direct handle, for the call `call` on `path`.
+    fn store(
+        &self,
+        call: &str,
+        path: &str,
+    ) -> Result<Option<std::sync::MutexGuard<'_, Store>>, RegistryError> {
         match &self.backend {
-            Backend::Direct(store) => Some(store.lock().unwrap_or_else(|e| e.into_inner())),
-            Backend::Daemon { .. } => None,
+            Backend::Direct(_, Some(fails)) if fails(call, path) => Err(
+                RegistryError::Unavailable(format!("{call} {path} is to fail")),
+            ),
+            Backend::Direct(store, _) => Ok(Some(store.lock().unwrap_or_else(|e| e.into_inner()))),
+            Backend::Daemon { .. } => Ok(None),
         }
     }
 
     pub fn get(&self, path: &str) -> Result<(Value, bool), RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("get", path)? {
             return store.get_effective(path);
         }
         let (tag, bytes, is_default): (u8, Vec<u8>, bool) =
@@ -77,7 +101,7 @@ impl Registry {
     }
 
     pub fn get_stored(&self, path: &str) -> Result<Option<Value>, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("get_stored", path)? {
             return store.get(path);
         }
         let (present, tag, bytes): (bool, u8, Vec<u8>) = self
@@ -92,7 +116,7 @@ impl Registry {
     }
 
     pub fn set(&self, path: &str, value: &Value) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("set", path)? {
             return store.set(path, value).map(|c| c.seq);
         }
         let (tag, bytes) = encode_wire(value);
@@ -102,21 +126,21 @@ impl Registry {
     }
 
     pub fn unset(&self, path: &str) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("unset", path)? {
             return store.unset(path).map(|c| c.seq);
         }
         self.proxy().call("Unset", &(path,)).map_err(unavailable)
     }
 
     pub fn reset(&self, prefix: &str) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("reset", prefix)? {
             return store.reset(prefix).map(|(c, _)| c.seq);
         }
         self.proxy().call("Reset", &(prefix,)).map_err(unavailable)
     }
 
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("set_many", "")? {
             return store.set_many(changes).map(|c| c.seq);
         }
         let wire: Vec<(String, u8, Vec<u8>)> = changes
@@ -130,7 +154,7 @@ impl Registry {
     }
 
     pub fn unset_many(&self, paths: &[String]) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("unset_many", "")? {
             return store.unset_many(paths).map(|c| c.seq);
         }
         self.proxy()
@@ -139,7 +163,7 @@ impl Registry {
     }
 
     pub fn list(&self, prefix: &str, recurse: bool) -> Result<Vec<(String, Tag)>, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("list", prefix)? {
             return store.list(prefix, recurse);
         }
         let rows: Vec<(String, u8)> = self
@@ -156,7 +180,7 @@ impl Registry {
     }
 
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("dump", prefix)? {
             return store.dump(prefix);
         }
         let rows: Vec<(String, u8, Vec<u8>)> =
@@ -168,7 +192,7 @@ impl Registry {
 
     /// A registered key's spec as JSON, or `None` for an unregistered path.
     pub fn spec_json(&self, path: &str) -> Result<Option<String>, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("spec_json", path)? {
             let Some(spec) = store.schema().get(path) else {
                 return Ok(None);
             };
@@ -190,7 +214,7 @@ impl Registry {
 
     /// The current commit sequence (0 = nothing written yet).
     pub fn seq(&self) -> Result<u64, RegistryError> {
-        if let Some(store) = self.store() {
+        if let Some(store) = self.store("seq", "")? {
             return store.seq();
         }
         self.proxy().call("Seq", &()).map_err(unavailable)
@@ -235,7 +259,7 @@ impl Registry {
     fn proxy(&self) -> &Proxy<'static> {
         match &self.backend {
             Backend::Daemon { proxy, .. } => proxy,
-            Backend::Direct(_) => unreachable!("direct handles never reach the proxy path"),
+            Backend::Direct(..) => unreachable!("direct handles never reach the proxy path"),
         }
     }
 }

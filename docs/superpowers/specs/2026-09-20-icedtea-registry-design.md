@@ -474,6 +474,7 @@ Recorded so the design and the code agree:
 7. **`Registry::direct` and `Store::in_memory` exist for hermetic tests.** A
    `Registry` is either a daemon proxy or an in-process store, so consumer unit
    tests need no bus and no file. Production still goes through the daemon.
+   `Registry::direct_failing` is the same with calls that fail on demand.
 8. **`$ICEDTEA_REGISTRY_DB` is the spawned-binary isolation seam.** It forces
    `icedtea_registry_schema::connect()` to a direct store at that path. Without
    it a test that spawns a real binary with a temp `XDG_CONFIG_HOME` would talk

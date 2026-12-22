@@ -562,6 +562,54 @@ mod tests {
         }
     }
 
+    /// A registry that is not there for a moment costs nothing, whichever key
+    /// is being read; one that stays away is an error, not the defaults, which
+    /// could then be saved over what is stored. A key that fails alone costs
+    /// itself.
+    // Mutation check: take the default without reading a second time, or
+    // without asking for `seq` first, and a round fails.
+    #[test]
+    fn a_registry_that_fails_for_a_moment_costs_nothing() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let config = unusual();
+        config.save(&Registry::direct(store.clone())).unwrap();
+        for key in first_party_schema() {
+            // The key's reads that fail, and whether `seq` does.
+            let load = |failing: u32, seq_fails: bool| {
+                let reads = std::sync::Arc::new(AtomicU32::new(0));
+                let seen = reads.clone();
+                let reg = Registry::direct_failing(store.clone(), move |call, path| match call {
+                    "get" if path == key.path => seen.fetch_add(1, Ordering::SeqCst) < failing,
+                    "seq" => seq_fails,
+                    _ => false,
+                });
+                (Config::load(&reg), reads.load(Ordering::SeqCst))
+            };
+            let (loaded, reads) = load(0, true);
+            assert_eq!(
+                (loaded.unwrap(), reads),
+                (config.clone(), 1),
+                "{}",
+                key.path
+            );
+            let (loaded, reads) = load(1, false);
+            assert_eq!(
+                (loaded.unwrap(), reads),
+                (config.clone(), 2),
+                "{}",
+                key.path
+            );
+            let (loaded, _) = load(1, true);
+            assert!(loaded.is_err(), "{}", key.path);
+            let mut expected = fixed_entries(&config);
+            expected.insert(key.path.to_string(), key.default.clone());
+            let (loaded, _) = load(u32::MAX, false);
+            assert_eq!(fixed_entries(&loaded.unwrap()), expected, "{}", key.path);
+        }
+    }
+
     /// The same for a value no version of this could have written.
     #[test]
     fn a_key_that_does_not_decode_costs_only_itself() {
