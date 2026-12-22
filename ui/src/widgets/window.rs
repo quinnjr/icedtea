@@ -198,10 +198,13 @@ impl<Msg: Clone + 'static> crate::view::View<Msg> {
 /// What `key` does to a window.
 fn shortcut<Msg>(key: &KeyEvent) -> Option<Cmd<Msg>> {
     use xkbcommon::xkb::keysyms;
-    match (u32::from(key.keysym), key.effective_mods()) {
+    // Caps Lock and Num Lock are not held for it, and make an `h` an `H`.
+    let mods = key.effective_mods().difference(Mods::CAPS | Mods::NUM);
+    let shifted = key.mods.contains(Mods::SHIFT);
+    match (u32::from(key.keysym), mods) {
         (keysyms::KEY_F4, Mods::ALT) => Some(Cmd::CloseWindow),
         (keysyms::KEY_F10, Mods::LOGO) => Some(Cmd::ToggleMaximized),
-        (keysyms::KEY_h, Mods::ALT) => Some(Cmd::Minimize),
+        (keysyms::KEY_h | keysyms::KEY_H, Mods::ALT) if !shifted => Some(Cmd::Minimize),
         _ => None,
     }
 }
@@ -391,5 +394,24 @@ mod tests {
             &mut cx,
         );
         assert!(cx.cmds.iter().any(|c| matches!(c, Cmd::ToggleMaximized)));
+    }
+
+    /// Mutation check: compare with the locks, or leave out `KEY_H`, or `shifted`.
+    #[test]
+    fn a_lock_that_is_on_changes_no_shortcut() {
+        let of = |name, mods: &[&str]| super::shortcut::<()>(&Headless::key_with_mods(name, mods));
+        for lock in ["Lock", "NumLock"] {
+            assert!(matches!(of("F4", &["Alt", lock]), Some(Cmd::CloseWindow)));
+            let maximize = of("F10", &["Logo", lock]);
+            assert!(matches!(maximize, Some(Cmd::ToggleMaximized)));
+        }
+        assert!(matches!(of("h", &["Alt", "NumLock"]), Some(Cmd::Minimize)));
+        assert!(matches!(of("H", &["Alt", "Lock"]), Some(Cmd::Minimize)));
+        let mut shifted = Headless::key_with_mods("H", &["Alt", "Shift"]);
+        assert!(super::shortcut::<()>(&shifted).is_none());
+        shifted.consumed = crate::window::keyboard::Mods::SHIFT;
+        assert!(super::shortcut::<()>(&shifted).is_none());
+        assert!(of("F4", &["Alt", "Control"]).is_none());
+        assert!(of("F4", &["Lock"]).is_none());
     }
 }

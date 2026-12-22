@@ -200,11 +200,11 @@ impl<Msg: Clone + 'static> Controller<Msg> for SearchEntryC {
                     .map_or_else(Vec::new, |m| vec![m])
             }
             EditOutcome::Activated => {
-                cx.handled = true;
                 self.pending_since = None;
-                cx.handlers
-                    .fire_unit(EventKind::Activate)
-                    .map_or_else(Vec::new, |m| vec![m])
+                // With no use for it here it is for the default button.
+                let msg = cx.handlers.fire_unit(EventKind::Activate);
+                cx.handled = msg.is_some();
+                msg.into_iter().collect()
             }
         }
     }

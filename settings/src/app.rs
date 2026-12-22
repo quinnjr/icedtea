@@ -714,10 +714,12 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
         .displays
         .selected
         .map_or_else(|| "none".to_string(), |i| i.to_string());
+    let scale = crate::pages::displays::controls::scale_value(&m.displays);
     vec![
         format!("state displays.position {position}"),
         format!("state displays.selected {selected}"),
         format!("state displays.dirty {}", m.displays.dirty),
+        format!("state displays.scale {scale}"),
         format!("state displays.in_flight {}", m.displays_in_flight),
     ]
 }

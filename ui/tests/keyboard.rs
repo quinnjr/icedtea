@@ -1619,3 +1619,145 @@ fn a_row_scrolled_away_is_not_under_the_search_field() {
     assert!(told.is_empty(), "{told:?}");
     assert!(field(&frames, 4).is_some(), "it is open still");
 }
+
+/// Mutation check: have `AlertDialogC` not take `ActivateDefault`, or take it
+/// for the first button where there is no default one; or have one of these keep
+/// a Return it does nothing with.
+#[test]
+fn return_in_an_entry_answers_an_alert_dialog() {
+    use icedtea_ui::widgets::alert_dialog::AlertDialogExt;
+    let sheet = "button { min-height: 20px; }
+        .it { background-color: rgb(0, 0, 255); color: transparent; min-width: 40px;
+            min-height: 24px; }";
+    let answered = |first: fn() -> View<usize>, default: Option<usize>| {
+        let view = move || {
+            let dialog = w::alert_dialog("Name?").buttons(["Cancel", "OK"]);
+            let dialog = match default {
+                Some(default) => dialog.default_button(default),
+                None => dialog,
+            };
+            View::child(dialog, first().class("it")).on_response(|at| at)
+        };
+        let (x, y) = blue(&play(sheet, view, &[]).1).expect("the entry");
+        play(sheet, view, &[Do::Click(x, y), RETURN]).0
+    };
+    let all: [fn() -> View<usize>; 4] = [
+        || w::entry("abc"),
+        || w::search_entry(""),
+        || w::password_entry("abc"),
+        || w::spin_button(1.0, 0.0, 9.0),
+    ];
+    for first in all {
+        assert_eq!(answered(first, Some(1)), ["1"]);
+        assert_eq!(answered(first, None), [""; 0]);
+    }
+    let used = || w::entry("abc").on_activate(9);
+    assert_eq!(answered(used, Some(1)), ["9"], "it has its own use for it");
+}
+
+/// Mutation check: write the text out with every value the model gives back, or
+/// never, or only on one of Return and leaving; or keep it for another value.
+#[test]
+fn a_number_can_be_typed_into_a_spin_button() {
+    use icedtea_ui::widgets::spin_button::SpinButtonExt;
+    thread_local! {
+        static HELD: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    }
+    let view = || {
+        let spin = w::spin_button(HELD.get(), 0.5, 4.0).step(0.25);
+        let spin = SpinButtonExt::digits(spin, 2);
+        let spin = spin.on_value_changed(|value| {
+            // One that this application does not take.
+            HELD.set(if value == 3.0 { 2.0 } else { value });
+            value
+        });
+        let other = w::button("").on_click(0.0);
+        w::box_(Orientation::Vertical, [spin, other])
+    };
+    let sheet = "button { min-height: 20px; }";
+    let run = |start: f64, all: &[Do]| {
+        HELD.set(start);
+        play(sheet, view, all)
+    };
+    let typed = |text: &str| -> Vec<Do> {
+        let keys = text.chars().map(|c| Do::With(Mods::NUM, u32::from(c)));
+        [Do::With(Mods::CTRL, keysyms::KEY_a)]
+            .into_iter()
+            .chain(keys)
+            .collect()
+    };
+    let with = |text: &str, then: Do| [vec![TAB], typed(text), vec![then]].concat();
+    let (_, frames) = run(1.0, &with("3", END));
+    let (_, want) = run(2.0, &[TAB]);
+    let shown = changed((&frames, 3), (&want, 1));
+    assert_eq!(
+        shown, 0,
+        "another value than the typed one is shown at once"
+    );
+    // Each typed, and how it ends.
+    for (text, values, end) in [
+        ("1.25", &["1.2", "1.25"][..], 1.25),
+        ("0.75", &["0.5", "0.7", "0.75"], 0.75),
+        ("2", &["2.0"], 2.0),
+        ("x", &[], 1.0),
+        ("9", &["4.0"], 4.0),
+    ] {
+        for then in [RETURN, UP] {
+            let (told, frames) = run(1.0, &with(text, then));
+            assert_eq!(told[..values.len()], *values, "{text}");
+            if matches!(then, Do::Key(keysyms::KEY_Return)) {
+                assert_eq!(told.len(), values.len(), "{text}");
+                let (_, want) = run(end, &[TAB]);
+                let at = text.len() + 3;
+                assert_eq!(changed((&frames, at), (&want, 1)), 0, "{text}, written out");
+                if text == "9" {
+                    assert!(changed((&frames, at - 1), (&want, 1)) > 0, "until then");
+                }
+            } else if end < 4.0 {
+                assert_eq!(told.last(), Some(&format!("{:?}", end + 0.25)), "{text}");
+                let (_, want) = run(end + 0.25, &[TAB]);
+                let at = text.len() + 3;
+                assert_eq!(changed((&frames, at), (&want, 1)), 0, "{text}, and up");
+            }
+        }
+        let (_, frames) = run(1.0, &with(text, TAB));
+        let (_, want) = run(end, &[TAB, TAB]);
+        let at = text.len() + 3;
+        assert_eq!(changed((&frames, at), (&want, 2)), 0, "{text}, and left");
+    }
+}
+
+/// Mutation check: keep the tabs in the order they first came in, or a page of
+/// a tab that is gone.
+#[test]
+fn a_notebooks_tabs_and_pages_stay_together() {
+    let sheet = "tab, button { min-width: 40px; min-height: 30px; }
+        tab.a:checked, button.a { background-color: rgb(255, 0, 0); }
+        tab.b:checked, button.b { background-color: rgb(0, 255, 0); }
+        tab.c:checked, button.c { background-color: rgb(0, 0, 255); }";
+    TOLD.set(0);
+    let view = || {
+        let order = ["ab", "ba", "cba", "cb", "b"][TOLD.get().min(4)];
+        let tab = |name: char| {
+            let name = name.to_string();
+            let page = w::button("").class(&name);
+            w::notebook_tab("", page).class(&name).key(&*name)
+        };
+        w::notebook(order.chars().map(tab)).on_page_changed(|page| page)
+    };
+    let (told, frames) = play(sheet, view, &[TAB, RIGHT, LEFT, RIGHT, LEFT]);
+    assert_eq!(told, ["1", "0", "1", "0"]);
+    let shown = |at: usize| -> Vec<char> {
+        let all = [
+            ('a', (255, 0, 0, 255)),
+            ('b', (0, 255, 0, 255)),
+            ('c', (0, 0, 255, 255)),
+        ];
+        let there = all.into_iter().filter(|(_, color)| {
+            (0..SIZE.1).any(|y| (0..SIZE.0).any(|x| frames.pixel(at, x, y) == Some(*color)))
+        });
+        there.map(|(name, _)| name).collect()
+    };
+    let all: Vec<_> = (0..6).map(shown).collect();
+    assert_eq!(all, [['a'], ['a'], ['a'], ['c'], ['b'], ['b']]);
+}

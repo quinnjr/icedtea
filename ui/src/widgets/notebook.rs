@@ -158,6 +158,13 @@ impl NotebookC {
         true
     }
 
+    /// No tab is dragged any more, wherever the one that was is by now.
+    fn end_drag(&self) {
+        for tab in self.tabs.borrow().iter() {
+            tab.remove_class("dragging");
+        }
+    }
+
     /// The tab index a strip-local x falls in. See [`TAB_WIDTH`]'s doc
     /// comment for why this is a fixed partition, not a hit-test.
     fn tab_at(&self, cx: &LayoutTree, root: &Node, at: (f32, f32)) -> Option<usize> {
@@ -188,55 +195,37 @@ impl NotebookC {
     /// the way. See the module doc for why this mirrors
     /// [`super::header_bar::HeaderBarC::place`].
     ///
-    /// Idempotent, and safe to call every reconcile: a tab already sorted
-    /// has nothing of its own left to pull into `stack` (already moved),
-    /// and re-appending an already-placed node to `tabs_node`/`stack` just
-    /// re-affirms its position. That repeated work is necessary, not just
-    /// harmless -- reconcile's own attach step (`reconcile.rs`'s step 4)
-    /// re-inserts every reused child flat onto the root each frame, since
-    /// `child_index` has no memory of last frame's placement, so `place`
-    /// has to undo that every time it runs, not only the first.
+    /// The reconciler puts every tab flat onto the root again each frame, in the
+    /// order of the views, and its page back into it, since `child_index` has no
+    /// memory of where they went. So the root has all the tabs there are, and
+    /// with none there, there is nothing to sort: it was called twice, the tabs
+    /// are those of [`PropName::Pages`], or the views are gone.
     fn place(&self) {
         let Some(root) = self.header.parent().or_else(|| self.stack.parent()) else {
             return;
         };
+        let mut placed = root.children();
+        placed.retain(|child| !child.ptr_eq(&self.header) && !child.ptr_eq(&self.stack));
         let mut tabs = self.tabs.borrow_mut();
-        // Drop tabs whose `Kind::NotebookTab` view is gone from this frame:
-        // reconcile already detached the node (step 2, before `place` ever
-        // runs), so it has no parent at all any more. Its page is pruned
-        // from `stack` at the same index, keeping the two lists aligned --
-        // see the struct doc's "one `tab` node per page" ordering.
-        let mut i = 0;
-        while i < tabs.len() {
-            if tabs[i].parent().is_some() {
-                i += 1;
-                continue;
-            }
-            tabs.remove(i);
-            if let Some(page) = self.stack.children().get(i).cloned() {
+        if !placed.is_empty() || tabs.iter().any(|tab| tab.parent().is_none()) {
+            // What is left here is the page of a tab that is gone.
+            for page in self.stack.children() {
                 page.detach();
             }
-        }
-        for child in root.children() {
-            if child.ptr_eq(&self.header) || child.ptr_eq(&self.stack) {
-                continue;
+            for tab in &placed {
+                if self.reorderable {
+                    tab.add_class("reorderable-page");
+                }
+                // The tab's own child -- `notebook_tab`'s `child` -- is the
+                // page; the tab keeps nothing but the label text its own
+                // `GenericC` already shaped.
+                if let Some(page) = tab.children().first().cloned() {
+                    page.detach();
+                    self.stack.append_child(&page);
+                }
+                self.tabs_node.append_child(tab);
             }
-            if self.reorderable {
-                child.add_class("reorderable-page");
-            }
-            // The tab's own child -- `notebook_tab`'s `child`, already
-            // built and attached under it by its own recursive reconcile,
-            // since `Kind::NotebookTab` has no `child_slot` entry either --
-            // is the page; move it into `stack` and leave the tab carrying
-            // nothing but the label text its own `GenericC` already shaped.
-            if let Some(page) = child.children().first().cloned() {
-                page.detach();
-                self.stack.append_child(&page);
-            }
-            self.tabs_node.append_child(&child);
-            if !tabs.iter().any(|tab| tab.ptr_eq(&child)) {
-                tabs.push(child);
-            }
+            *tabs = placed;
         }
         let count = tabs.len();
         if count > 0 && self.page.get() >= count {
@@ -480,13 +469,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for NotebookC {
                 }
             }
             Event::PointerCancel => {
-                if let Some((from, _)) = self.drag.take() {
-                    self.tabs.borrow()[from].remove_class("dragging");
+                if self.drag.take().is_some() {
+                    self.end_drag();
                 }
             }
             Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((from, _)) = self.drag.take() {
-                    self.tabs.borrow()[from].remove_class("dragging");
+                    self.end_drag();
                     if let Some(to) = self.tab_at(cx.tree, cx.node, *local)
                         && to != from
                         && let Some(msg) = cx.handlers.fire_indices(EventKind::Reordered, from, to)

@@ -182,6 +182,16 @@ impl ColumnViewC {
         (column, next)
     }
 
+    /// Whether the header shows `column` as the sorted one: a click made it so.
+    fn says_sorted(&self, column: usize) -> bool {
+        let columns = self.columns.borrow();
+        columns.get(column).is_some_and(|column| {
+            let classes = column.node.classes();
+            let mut classes = classes.iter().map(|class| class.as_str());
+            classes.any(|class| matches!(class, "ascending" | "descending"))
+        })
+    }
+
     /// Re-sort the embedded list's model by `column`'s comparator (falling
     /// back to [`Sorter::by_label`] when the column has none of its own --
     /// GTK still lets a click sort an otherwise-plain column by its cell
@@ -306,6 +316,13 @@ impl<Msg: Clone + 'static> Controller<Msg> for ColumnViewC {
                     value,
                     cx,
                 );
+                // As the header says they are.
+                if name == PropName::Model
+                    && let Some((column, order)) = self.sort
+                    && self.says_sorted(column)
+                {
+                    self.apply_sort(column, order);
+                }
             }
             PropName::ItemFactory => {}
             other => {
@@ -505,5 +522,39 @@ mod tests {
             ColumnViewC::sort_of(&*built.controller),
             Some((1, SortOrder::Descending))
         );
+    }
+
+    /// Mutation check: leave the rows as they come, or sort them by an order that
+    /// only the application has shown.
+    #[test]
+    fn new_rows_are_in_the_order_the_header_shows() {
+        use crate::view::{ListItem, Prop, PropName};
+        let mut props = Props::default();
+        props.set(PropName::SortColumn, Prop::Int(0));
+        let built = build_widget::<()>(Kind::ColumnView, &props);
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        for (clicks, want) in [(0, "bca"), (1, "cba"), (1, "abc")] {
+            hx.place_columns(&built.node, 120.0);
+            for _ in 0..clicks {
+                let press = Event::PointerDown {
+                    button: 0x110,
+                    local: (10.0, 5.0),
+                    serial: 1,
+                };
+                c.on_event(&press, &mut hx.event_cx(&built.node));
+            }
+            let items = (0..).zip(["b", "c", "a"]).map(|(id, text)| ListItem {
+                id,
+                text: text.into(),
+                subtitle: None,
+                icon: None,
+            });
+            let model = Prop::Items(items.collect());
+            c.set_prop(&built.node, PropName::Model, &model, &mut hx.cx());
+            let any: &dyn std::any::Any = c.as_ref();
+            let me = any.downcast_ref::<ColumnViewC>().expect("a column view");
+            let rows: String = me.list.model.iter().map(|item| &*item.text).collect();
+            assert_eq!(rows, want);
+        }
     }
 }

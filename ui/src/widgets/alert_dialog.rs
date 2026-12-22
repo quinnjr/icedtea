@@ -250,6 +250,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for AlertDialogC {
             cx.handled = true;
             msgs.extend(cx.handlers.fire_index(EventKind::Response, at));
         }
+        // Return, in something in the dialog that has no use for it.
+        if matches!(ev, Event::ActivateDefault)
+            && !cx.handled
+            && let Some(at) = self.default_button
+        {
+            cx.handled = true;
+            msgs.extend(cx.handlers.fire_index(EventKind::Response, at));
+        }
         if let Event::Key(key) = ev
             && own
             && let Some(at) = self.current()

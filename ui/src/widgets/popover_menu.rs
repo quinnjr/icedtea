@@ -249,6 +249,7 @@ impl PopoverMenuC {
         }
         self.items.clear();
         if self.labels.is_empty() {
+            self.cursor = None;
             return;
         }
         let orientation = if self.hint == DisplayHint::Normal {
@@ -278,6 +279,8 @@ impl PopoverMenuC {
         }
         self.sections
             .push((Rc::clone(&self.section_name), section_box));
+        let last = self.items.len() - 1;
+        self.go_to(self.cursor.map(|at| at.min(last)));
     }
 
     /// Take the keyboard to `item`.
@@ -557,5 +560,35 @@ mod tests {
             assert_eq!(item(held, Mods::empty()), Some(2), "{held:?}");
         }
         assert_eq!(item(Mods::ALT, Mods::ALT), Some(2), "it made the letter");
+    }
+
+    /// Mutation check: leave the cursor as it was, or do not show where it is.
+    #[test]
+    fn the_keyboard_stays_in_a_menu_that_gets_shorter() {
+        use crate::css::node::PseudoStates;
+        let menus = |labels: &[&str]| Prop::Classes(labels.iter().map(|s| (*s).into()).collect());
+        let built = build_widget::<usize>(Kind::PopoverMenu, &Props::default());
+        let (mut c, mut hx) = (built.controller, Headless::new());
+        for (labels, then) in [
+            (&["a", "b", "c", "d", "e"][..], None),
+            (&["a", "b"], Some(1)),
+            (&[], None),
+            (&["a", "b", "c"], None),
+        ] {
+            c.set_prop(&built.node, PropName::Menus, &menus(labels), &mut hx.cx());
+            let mut cx = hx.event_cx_with_handlers(&built.node, |h| {
+                h.set(EventKind::Activate, Handler::Index(std::rc::Rc::new(|i| i)));
+            });
+            let any: &dyn std::any::Any = c.as_ref();
+            let menu = any.downcast_ref::<PopoverMenuC>().expect("the menu");
+            let focused =
+                |item: &crate::css::node::Node| item.states().contains(PseudoStates::FOCUS);
+            assert_eq!(menu.items.iter().position(focused), then, "{labels:?}");
+            let said = c.on_event(&Event::Key(Headless::key("Return")), &mut cx);
+            assert_eq!(said, Vec::from_iter(then), "{labels:?}");
+            for _ in labels {
+                c.on_event(&Event::Key(Headless::key("Down")), &mut cx);
+            }
+        }
     }
 }

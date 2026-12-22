@@ -113,6 +113,8 @@ pub struct SpinButtonC {
     direction: i32,
     pointer: PointerState,
     orientation: Orientation,
+    /// The text is as the user typed it, and not written out yet.
+    typed: bool,
 }
 
 /// The pixel width (horizontal form) or height (vertical form) reserved for
@@ -199,6 +201,17 @@ impl SpinButtonC {
     fn sync_text(&mut self, cx: &mut BuildCx<'_>) {
         let text = Self::format(self.adj.value, self.digits);
         self.edit.set_text(&text, cx);
+        self.typed = false;
+    }
+
+    /// Write the value out in place of what the user typed. It is laid out with
+    /// the next `measure`, like what is typed.
+    fn end_typing(&mut self) {
+        if std::mem::take(&mut self.typed) {
+            self.edit.buffer = Self::format(self.adj.value, self.digits);
+            self.edit.cursor = self.edit.buffer.len();
+            self.edit.anchor = None;
+        }
     }
 
     /// The `up`/`down` stepper hit boxes, in the root node's own border-box
@@ -268,6 +281,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             direction: 0,
             pointer: PointerState::default(),
             orientation,
+            typed: false,
         };
         this.arrange(node);
         this
@@ -276,7 +290,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
     fn set_prop(&mut self, node: &Node, name: PropName, value: &Prop, cx: &mut BuildCx<'_>) {
         match (name, value) {
             (PropName::Value, Prop::Float(v)) => {
+                let before = self.adj.value;
                 self.adj.set_value(*v);
+                // The model repeats what is being typed, which is not done yet.
+                if self.typed && self.adj.value == before {
+                    return;
+                }
             }
             (PropName::Lower, Prop::Float(v)) => self.adj.lower = *v,
             (PropName::Upper, Prop::Float(v)) => self.adj.upper = *v,
@@ -327,6 +346,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // means (contract §11 E — `FocusRing` only moves from a click,
         // `Cmd::Focus`, or a keyboard binding).
         focus_on_press(ev, cx);
+        if matches!(ev, Event::FocusOut) {
+            self.end_typing();
+        }
         let stepper_rects = cx
             .tree
             .allocation(cx.node)
@@ -351,6 +373,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                         REPEAT_INTERVAL,
                         self.climb,
                     ));
+                    self.end_typing();
                     let before = self.adj.value;
                     self.step_by(direction, false);
                     cx.handled = true;
@@ -376,6 +399,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
                 return Vec::new();
             }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
+            self.end_typing();
             let before = self.adj.value;
             self.step_by(steps, false);
             cx.handled = true;
@@ -393,6 +417,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             _ => None,
         };
         if let Some((steps, page)) = steps {
+            self.end_typing();
             let before = self.adj.value;
             self.step_by(steps, page);
             cx.handled = true;
@@ -400,15 +425,21 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         }
         // Typing edits the text; the model re-parses it on `Change`.
         match self.edit.key(key, cx) {
-            EditOutcome::Changed | EditOutcome::Activated => {
+            outcome @ (EditOutcome::Changed | EditOutcome::Activated) => {
                 cx.handled = true;
+                self.typed |= outcome == EditOutcome::Changed;
+                let before = self.adj.value;
                 let parsed = self.edit.buffer.trim().parse::<f64>().ok();
                 if let Some(value) = parsed.filter(|v| v.is_finite()) {
-                    let before = self.adj.value;
                     self.adj.set_value(value);
-                    return self.tell(before, cx);
                 }
-                Vec::new()
+                let said = self.tell(before, cx);
+                if outcome == EditOutcome::Activated {
+                    self.end_typing();
+                    // Of no more use here: it is for the default button.
+                    cx.handled = !said.is_empty();
+                }
+                said
             }
             EditOutcome::Moved => {
                 cx.handled = true;

@@ -132,7 +132,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for ShortcutsWindowC {
                 if let Some(m) = cx.handlers.fire_unit(EventKind::Close) {
                     msgs.push(m);
                 }
-            } else if sym == keysyms::KEY_f && key.effective_mods() == Mods::CTRL {
+            } else if matches!(sym, keysyms::KEY_f | keysyms::KEY_F)
+                && !key.mods.contains(Mods::SHIFT)
+                && key.effective_mods().difference(Mods::CAPS | Mods::NUM) == Mods::CTRL
+            {
                 cx.handled = true;
                 if let Some(m) = cx.handlers.fire_text(EventKind::Search, &self.search) {
                     msgs.push(m);
@@ -195,6 +198,15 @@ mod tests {
             ),
             vec![String::new()]
         );
+        // Mutation check: count a lock as held.
+        let mut with =
+            |c: &mut Box<dyn crate::view::controller::Controller<String>>, name, mods| {
+                c.on_event(&Event::Key(Headless::key_with_mods(name, mods)), &mut cx)
+            };
+        let found = vec![String::new()];
+        assert_eq!(with(&mut c, "F", &["Control", "Lock"]), found);
+        assert_eq!(with(&mut c, "f", &["Control", "NumLock"]), found);
+        assert!(with(&mut c, "F", &["Control", "Shift"]).is_empty());
     }
 
     #[test]

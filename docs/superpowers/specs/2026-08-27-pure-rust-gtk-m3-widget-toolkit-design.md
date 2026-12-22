@@ -239,10 +239,8 @@ it: a text, an icon, a colour (`set_text`, `set_icon`, `set_fill`). A controller
 that makes such nodes counts them in `reserved_total`, or the reconciler takes
 them away.
 
-Not there: the triangle of a popover, the subtitle of a header bar, the contents
-of the menus of a `PopoverMenuBar` (its builder takes only their names), and the
-dialogs of `ColorDialogButton` and `FontDialogButton`, which only say that they
-were clicked.
+Not there: the dialogs of `ColorDialogButton` and `FontDialogButton`, which only
+say that they were clicked.
 
 ## Section 6 — Icon & cursor theming (P7)
 

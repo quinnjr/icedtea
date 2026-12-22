@@ -407,3 +407,54 @@ fn a_drop_down_list_fits_inside_the_settings_window() {
         list.h
     );
 }
+
+/// A scale is typed one key at a time, and the model repeats each value it gets;
+/// one that it changes itself is shown.
+///
+/// Mutation check: have `SpinButtonC` write out every value it is given.
+#[test]
+fn a_scale_can_be_typed_and_reverted() {
+    const BACKSPACE: u32 = 14;
+    const END: u32 = 107;
+    let mut driver = SettingsDriver::open(TEST_THEME, "displays");
+    assert!(driver.wait_state("displays.scale", "1", REACT));
+    let scale = driver.alloc("displays_scale");
+    // The text alone: a stepper shows where the pointer is. The page is not
+    // always at the same height.
+    let text = |driver: &mut SettingsDriver| -> Vec<_> {
+        let scale = driver.alloc("displays_scale");
+        let frame = driver.capture();
+        (scale.y + 2..scale.y + scale.h - 2)
+            .flat_map(|y| (scale.x + 4..scale.x + scale.w / 2).map(move |x| (x as u32, y as u32)))
+            .map(|(x, y)| support::pixel_at(&frame, x, y))
+            .collect()
+    };
+    let before = text(&mut driver);
+    driver.click(scale.x + 10, scale.y + scale.h / 2);
+    driver.keyboard.key_press(END);
+    for _ in 0.."1.00".len() {
+        driver.keyboard.key_press(BACKSPACE);
+    }
+    // 1 . 2 5, with time for the model to answer each.
+    for (key, value) in [(2, "1"), (52, "1"), (3, "1.2"), (6, "1.25")] {
+        driver.keyboard.key_press(key);
+        assert!(
+            driver.wait_state("displays.scale", value, REACT),
+            "{value} was not typed: {:?}",
+            driver.state("displays.scale")
+        );
+    }
+    let typed = text(&mut driver);
+    let revert = driver.alloc("displays_revert");
+    driver.click(revert.x + revert.w / 2, revert.y + revert.h / 2);
+    assert!(driver.wait_state("displays.scale", "1", REACT));
+    let deadline = std::time::Instant::now() + REACT;
+    assert_ne!(typed, before);
+    while text(&mut driver) != before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the scale still shows what was typed"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
