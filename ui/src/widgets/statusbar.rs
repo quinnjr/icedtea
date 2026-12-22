@@ -119,6 +119,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for StatusbarC {
         Controller::<Msg>::measure(&mut self.inner, available, cx)
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        Controller::<Msg>::measure_styled(&mut self.inner, available, style, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut Canvas<'_>,

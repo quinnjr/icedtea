@@ -19,7 +19,9 @@
 use icedtea_ui::gallery::{Options, print_list};
 
 fn main() {
+    // stdout is the data the print modes are asked for.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

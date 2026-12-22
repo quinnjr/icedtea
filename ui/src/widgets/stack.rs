@@ -364,15 +364,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for StackC {
         Vec::new()
     }
 
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.started.map(|s| {
-            let end = s + Duration::from_millis(u64::from(self.active_ms));
-            if now >= end {
-                Duration::ZERO
-            } else {
-                end - now
-            }
-        })
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        self.started.map(|_| Duration::ZERO)
     }
 
     fn reserved_total(&self, view_count: usize) -> usize {

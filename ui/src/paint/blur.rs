@@ -256,6 +256,17 @@ pub fn blurred_image(
     sigma: f32,
     draw: impl FnOnce(&mut Canvas<'_>),
 ) -> Option<Image> {
+    blurred_image_cut(width, height, sigma, draw, |_| {})
+}
+
+/// [`blurred_image`], with `cut` drawn over the result once it is blurred.
+pub(crate) fn blurred_image_cut(
+    width: i32,
+    height: i32,
+    sigma: f32,
+    draw: impl FnOnce(&mut Canvas<'_>),
+    cut: impl FnOnce(&mut Canvas<'_>),
+) -> Option<Image> {
     if width <= 0 || height <= 0 {
         return None;
     }
@@ -267,6 +278,7 @@ pub fn blurred_image(
     }
     let stride = surface.row_bytes();
     blur_premul_rgba(surface.pixels_mut(), width, height, stride, sigma);
+    cut(&mut surface.canvas());
     surface.make_image_snapshot()
 }
 

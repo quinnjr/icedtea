@@ -97,12 +97,32 @@ fn clock_tick(tx: InboxSender<Msg>) -> std::thread::JoinHandle<()> {
     })
 }
 
+/// The settings, which are read once for the whole session. So a daemon that does not
+/// answer yet gets a little time.
+fn load_config(registry: &icedtea_registry::Registry) -> icedtea_registry_schema::Config {
+    let deadline = std::time::Instant::now() + CONFIG_BUDGET;
+    loop {
+        match icedtea_registry_schema::Config::load(registry) {
+            Ok(config) => return config,
+            Err(err) => tracing::warn!(%err, "cannot read the settings"),
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::error!("using the default configuration");
+            return icedtea_registry_schema::default_config();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// How long [`load_config`] tries. There is no bar until then.
+const CONFIG_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // B1 Task 3: the anchored edge follows `Appearance.bar_position`.
     // An unreachable registry or a missing value reads as the default, so the
     // bar always opens.
     let config = match icedtea_registry_schema::connect() {
-        Ok(registry) => icedtea_registry_schema::Config::load_or_default(&registry),
+        Ok(registry) => load_config(&registry),
         Err(err) => {
             tracing::warn!(%err, "registry unavailable; using the default configuration");
             icedtea_registry_schema::default_config()
@@ -143,7 +163,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // starts no worker at all. Spawning a worker anyway would run a
     // `Connection::session()` that fails the very same way — and the compositor
     // worker's `process::exit(1)` (finding F7) would then crash-loop the whole
-    // panel under systemd `Restart=always`, taking the working clipboard half
+    // panel under systemd `Restart=on-failure`, taking the working clipboard half
     // down with it, instead of degrading gracefully behind `Offline`.
     let wm: Rc<dyn CompositorCommands> = match CompositorProxy::new() {
         Ok(proxy) => {
@@ -265,7 +285,7 @@ mod tests {
     /// Finding F7 is an architectural invariant, not a style preference: the
     /// shell and compositor marshal the contract types independently, so a
     /// `SignatureMismatch` on `GetState` must take the process down —
-    /// `Restart=always` in `shell/systemd/icedtea-shell.service` is what then
+    /// `Restart=on-failure` in `session/launch/units/icedtea-shell.service` then
     /// replaces the stale binary with a matching build. Logging and continuing
     /// would leave a permanently stale taskbar that systemd never restarts.
     /// A source-level assertion because the call path needs a live session bus
@@ -303,5 +323,27 @@ mod tests {
             "the forward thread must end once the inbox is gone"
         );
         handle.join().expect("forward thread");
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use icedtea_registry::{Registry, Schema, Store};
+
+    /// A registry of a schema that a test chooses.
+    fn registry(specs: Vec<icedtea_registry::KeySpec>) -> Registry {
+        let store = Store::in_memory(Schema::new(specs).expect("schema")).expect("store");
+        Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_tried_again_for_a_while() {
+        let start = std::time::Instant::now();
+        super::load_config(&registry(icedtea_registry_schema::first_party_schema()));
+        assert!(start.elapsed() < super::CONFIG_BUDGET, "control");
+        let start = std::time::Instant::now();
+        let config = super::load_config(&registry(Vec::new()));
+        assert!(start.elapsed() >= super::CONFIG_BUDGET);
+        assert_eq!(config, icedtea_registry_schema::default_config());
     }
 }

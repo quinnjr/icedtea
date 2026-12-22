@@ -11,6 +11,7 @@
 //! `Err`, so `open` and every read path catch the unwind and degrade to the
 //! caller's fallback instead of propagating a panic.
 
+use std::collections::BTreeSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
@@ -24,6 +25,9 @@ use crate::value::{Tag, Value};
 
 const DB_KEYS: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("keys");
 const DB_META: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("meta");
+/// What was put back to its default, or replaced as a whole, before the settings
+/// from before the registry were imported. See [`Store::was_changed`].
+const DB_RESET: TableDefinition<&'static str, ()> = TableDefinition::new("reset");
 const KEY_SEQ: &str = "seq";
 const KEY_SCHEMA_VERSION: &str = "schema_version";
 
@@ -49,19 +53,19 @@ impl Store {
             let _ = std::fs::create_dir_all(dir);
         }
         let owned = db_path.to_path_buf();
-        let db = match catch_unwind_silently(move || Database::create(&owned)) {
-            Ok(Ok(db)) => db,
-            Ok(Err(err)) => return Err(RegistryError::Storage(err.to_string())),
-            Err(payload) => {
-                return Err(RegistryError::Storage(format!(
-                    "redb panicked while opening the database: {}",
-                    panic_message(&payload)
-                )));
-            }
-        };
-        let store = Store { db, schema };
-        store.ensure_tables()?;
-        Ok(store)
+        // The first use of the tables can find what opening the file did not.
+        let opened = catch_unwind_silently(AssertUnwindSafe(move || {
+            let db = Database::create(&owned).map_err(storage_err)?;
+            let store = Store { db, schema };
+            store.ensure_tables()?;
+            Ok(store)
+        }));
+        opened.unwrap_or_else(|payload| {
+            Err(RegistryError::Storage(format!(
+                "redb panicked while opening the database: {}",
+                panic_message(&*payload)
+            )))
+        })
     }
 
     /// An in-memory store with the same semantics as [`Store::open`] — the
@@ -155,24 +159,48 @@ impl Store {
     /// Set many keys in one transaction. Every path and value is validated
     /// **before** the transaction opens, so a rejected batch writes nothing.
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<Commit, RegistryError> {
-        let mut new_keys = 0u64;
+        self.replace(&[], changes).map(|(commit, _)| commit)
+    }
+
+    /// Would [`Store::set`] take this? One value that it refuses fails a whole
+    /// [`Store::set_many`].
+    pub fn check(&self, path: &str, value: &Value) -> Result<(), RegistryError> {
+        validate_path(path)?;
+        limits::check_value(value)?;
+        self.schema.validate_write(path, value)
+    }
+
+    /// Set `changes` and remove everything else under `roots`, in one
+    /// transaction: nobody ever sees a kept key missing, not even after a
+    /// crash. The removed paths are returned, for the caller to signal.
+    ///
+    /// Rows are found by key alone, so one that no longer decodes is replaced
+    /// or removed like any other.
+    pub fn replace(
+        &self,
+        roots: &[String],
+        changes: &[(String, Value)],
+    ) -> Result<(Commit, Vec<String>), RegistryError> {
+        for root in roots {
+            validate_path(root)?;
+        }
         for (path, value) in changes {
-            validate_path(path)?;
-            limits::check_value(value)?;
-            self.schema.validate_write(path, value)?;
-            if self.get(path)?.is_none() {
-                new_keys += 1;
-            }
+            self.check(path, value)?;
         }
-        if self.key_count()? + new_keys > limits::MAX_KEY_COUNT {
-            return Err(RegistryError::LimitExceeded(format!(
-                "store would exceed {} keys",
-                limits::MAX_KEY_COUNT
-            )));
+        let kept: BTreeSet<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
+        let mut removed = BTreeSet::new();
+        for root in roots {
+            removed.extend(self.matching(root)?);
         }
+        removed.retain(|path| !kept.contains(path.as_str()));
+
         let write = self.db.begin_write().map_err(storage_err)?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
+            for path in &removed {
+                table.remove(path.as_str()).map_err(storage_err)?;
+            }
+            let before = table.len().map_err(storage_err)?;
             for (path, value) in changes {
                 let mut buf = Vec::new();
                 value.encode(&mut buf);
@@ -180,10 +208,19 @@ impl Store {
                     .insert(path.as_str(), buf.as_slice())
                     .map_err(storage_err)?;
             }
+            // Returning drops the transaction, which undoes it.
+            let after = table.len().map_err(storage_err)?;
+            if after > before && after > limits::MAX_KEY_COUNT {
+                return Err(RegistryError::LimitExceeded(format!(
+                    "store would exceed {} keys",
+                    limits::MAX_KEY_COUNT
+                )));
+            }
         }
+        mark_reset(&write, roots.iter().map(String::as_str))?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
-        Ok(Commit { seq })
+        Ok((Commit { seq }, removed.into_iter().collect()))
     }
 
     /// Remove one key (reverting it to its default).
@@ -197,12 +234,17 @@ impl Store {
             validate_path(path)?;
         }
         let write = self.db.begin_write().map_err(storage_err)?;
+        let mut reset = Vec::new();
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             for path in paths {
-                table.remove(path.as_str()).map_err(storage_err)?;
+                let was_set = table.remove(path.as_str()).map_err(storage_err)?.is_some();
+                if was_set || self.schema.get(path).is_some() {
+                    reset.push(path.as_str());
+                }
             }
         }
+        mark_reset(&write, reset)?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok(Commit { seq })
@@ -220,6 +262,7 @@ impl Store {
                 table.remove(path.as_str()).map_err(storage_err)?;
             }
         }
+        mark_reset(&write, [prefix])?;
         let seq = bump_seq(&write)?;
         write.commit().map_err(storage_err)?;
         Ok((Commit { seq }, removed))
@@ -235,28 +278,25 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
-            let tag = Tag::from_u8(*bytes.value().first().ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} is empty"))
-            })?)
-            .ok_or_else(|| {
-                RegistryError::Storage(format!("stored value at {path} has an unknown tag"))
-            })?;
+            // One row from a newer build, or a damaged one, does not hide the
+            // rest. `Store::replace` and `Store::reset` still remove it.
+            let Some(tag) = bytes.value().first().copied().and_then(Tag::from_u8) else {
+                tracing::warn!(path, "skipping a registry row of an unknown type");
+                continue;
+            };
             out.push((path.to_string(), tag));
         }
         Ok(out)
     }
 
-    /// Like [`Store::list`] but decodes values too — the daemon's `Dump`.
+    /// Like [`Store::list`] but decodes values too — the daemon's `Dump`. Skips
+    /// the rows it cannot, as that does.
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
         validate_path(prefix)?;
         let read = self.db.begin_read().map_err(storage_err)?;
@@ -265,17 +305,13 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
+            match Value::decode(bytes.value()) {
+                Ok(value) => out.push((path.to_string(), value)),
+                Err(err) => tracing::warn!(path, %err, "skipping an unreadable registry row"),
             }
-            let value = Value::decode(bytes.value()).map_err(|e| {
-                RegistryError::Storage(format!("stored value at {path} is corrupt: {e}"))
-            })?;
-            out.push((path.to_string(), value));
         }
         Ok(out)
     }
@@ -288,19 +324,38 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, _) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             out.push(path.to_string());
         }
         Ok(out)
     }
 
-    /// Record the schema version stamped into the store.
+    /// Whether someone chose what `path` is: it is set, or was put back to its
+    /// default while the settings from before the registry were not imported yet.
+    /// An import leaves it alone.
+    pub fn was_changed(&self, path: &str) -> Result<bool, RegistryError> {
+        let read = self.db.begin_read().map_err(storage_err)?;
+        if let Ok(table) = read.open_table(DB_KEYS)
+            && table.get(path).map_err(storage_err)?.is_some()
+        {
+            return Ok(true);
+        }
+        let Ok(table) = read.open_table(DB_RESET) else {
+            return Ok(false);
+        };
+        for row in table.iter().map_err(storage_err)? {
+            let (root, _) = row.map_err(storage_err)?;
+            if is_path_prefix(root.value(), path) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record the schema version of the settings that were imported, which ends
+    /// the keeping of what is reset.
     pub fn stamp_schema_version(&self, version: u64) -> Result<(), RegistryError> {
         let write = self.db.begin_write().map_err(storage_err)?;
         {
@@ -308,6 +363,7 @@ impl Store {
             meta.insert(KEY_SCHEMA_VERSION, version.to_le_bytes().as_slice())
                 .map_err(storage_err)?;
         }
+        write.delete_table(DB_RESET).map_err(storage_err)?;
         write.commit().map_err(storage_err)?;
         Ok(())
     }
@@ -325,6 +381,51 @@ impl Store {
             None => Ok(None),
         }
     }
+}
+
+type Row<'t> = (
+    redb::AccessGuard<'t, &'static str>,
+    redb::AccessGuard<'t, &'static [u8]>,
+);
+
+/// The rows of `prefix` and of everything below it.
+///
+/// They are not one run of the table: `-`, `.` and `%` sort before `/`, so
+/// `/a/b-c` comes between `/a/b` and `/a/b/c`.
+fn subtree<'t>(
+    table: &'t redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    prefix: &'t str,
+) -> Result<impl Iterator<Item = Result<Row<'t>, redb::StorageError>> + use<'t>, RegistryError> {
+    Ok(table
+        .range(prefix..)
+        .map_err(storage_err)?
+        .take_while(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.value().starts_with(prefix))
+        })
+        .filter(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| is_path_prefix(prefix, key.value()))
+        }))
+}
+
+/// Remember that `roots` were reset, unless there is nothing left to import.
+fn mark_reset<'a>(
+    write: &redb::WriteTransaction,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RegistryError> {
+    let meta = write.open_table(DB_META).map_err(storage_err)?;
+    if meta.get(KEY_SCHEMA_VERSION).map_err(storage_err)?.is_some() {
+        return Ok(());
+    }
+    let mut table = write.open_table(DB_RESET).map_err(storage_err)?;
+    for root in roots {
+        if table.len().map_err(storage_err)? >= limits::MAX_KEY_COUNT {
+            break;
+        }
+        table.insert(root, ()).map_err(storage_err)?;
+    }
+    Ok(())
 }
 
 /// Read the current `seq`, write `seq + 1`, return the new value — inside the
@@ -369,7 +470,7 @@ static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Run `f` with a no-op panic hook installed, restoring the previous hook
 /// before returning. Mirrors `icedtea-config`'s helper: an expected redb panic
 /// must not print a raw backtrace that reads like an unhandled crash.
-fn catch_unwind_silently<F, R>(f: F) -> std::thread::Result<R>
+pub fn catch_unwind_silently<F, R>(f: F) -> std::thread::Result<R>
 where
     F: FnOnce() -> R + panic::UnwindSafe,
 {
@@ -381,7 +482,7 @@ where
     result
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -430,6 +531,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_is_a_choice_until_the_import() {
+        let store = Store::in_memory(schema()).unwrap();
+        let (height, position) = (
+            "/org/icedtea/appearance/bar_height",
+            "/org/icedtea/appearance/bar_position",
+        );
+        assert!(!store.was_changed(height).unwrap());
+        store.set(height, &Value::Uint(40)).unwrap();
+        assert!(store.was_changed(height).unwrap());
+        store.unset(height).unwrap();
+        assert!(store.was_changed(height).unwrap(), "back to the default");
+        assert!(!store.was_changed(position).unwrap());
+        store.reset("/org/icedtea").unwrap();
+        assert!(store.was_changed(position).unwrap(), "with all the others");
+        store.unset("/org/unknown").unwrap();
+        assert!(!store.was_changed("/org/unknown").unwrap());
+
+        store.stamp_schema_version(1).unwrap();
+        store.reset("/org/icedtea").unwrap();
+        assert!(!store.was_changed(height).unwrap());
+    }
+
+    /// redb asserts on a file like this one.
+    #[test]
+    fn the_message_of_a_panic_is_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.redb");
+        drop(Store::open(&path, schema()).unwrap());
+        let good = std::fs::read(&path).unwrap();
+        let mut messages = Vec::new();
+        for start in (0..good.len().min(8192)).step_by(16) {
+            let mut bad = good.clone();
+            bad[start..start + 16].fill(0xa5);
+            std::fs::write(&path, bad).unwrap();
+            if let Err(err) = Store::open(&path, schema()) {
+                messages.push(err.to_string());
+            }
+        }
+        messages.retain(|message| message.contains("redb panicked"));
+        assert!(!messages.is_empty(), "nothing made redb panic");
+        for message in messages {
+            assert!(!message.contains("non-string"), "{message}");
+        }
+    }
+
+    #[test]
     fn unset_registered_key_reads_as_default() {
         let (_dir, store) = store();
         let (value, is_default) = store
@@ -455,6 +602,94 @@ mod tests {
             .unwrap();
         assert_eq!(value, Value::Uint(48));
         assert!(!is_default);
+    }
+
+    /// Put bytes no `Value` encodes to at `path`.
+    fn damage(store: &Store, path: &str, bytes: &[u8]) {
+        let write = store.db.begin_write().unwrap();
+        write
+            .open_table(DB_KEYS)
+            .unwrap()
+            .insert(path, bytes)
+            .unwrap();
+        write.commit().unwrap();
+    }
+
+    #[test]
+    fn replace_sets_and_removes_in_one_commit() {
+        let (_dir, store) = store();
+        for path in ["/apps/x/a", "/apps/x/b/c", "/apps/xy", "/apps/z"] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        let before = store.seq().unwrap();
+        let (commit, removed) = store
+            .replace(
+                &["/apps/x".into()],
+                &[
+                    ("/apps/x/a".into(), Value::Uint(2)),
+                    ("/apps/new".into(), Value::Uint(3)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(commit.seq, before + 1, "one commit");
+        assert_eq!(removed, ["/apps/x/b/c"]);
+        assert_eq!(store.get("/apps/x/a").unwrap(), Some(Value::Uint(2)));
+        assert_eq!(store.get("/apps/new").unwrap(), Some(Value::Uint(3)));
+        assert_eq!(store.get("/apps/xy").unwrap(), Some(Value::Uint(1)));
+        assert_eq!(store.get("/apps/z").unwrap(), Some(Value::Uint(1)));
+    }
+
+    #[test]
+    fn a_batch_past_the_key_limit_writes_nothing() {
+        let store = Store::in_memory(schema()).unwrap();
+        let row = |n: u64| (format!("/apps/x/{n}"), Value::Null);
+        let mut rows: Vec<_> = (0..=limits::MAX_KEY_COUNT).map(row).collect();
+        let err = store.set_many(&rows).unwrap_err();
+        assert!(matches!(err, RegistryError::LimitExceeded(_)), "{err}");
+        assert_eq!((store.key_count().unwrap(), store.seq().unwrap()), (0, 0));
+
+        // What a replace removes makes room for what it sets.
+        rows.pop();
+        store.set_many(&rows).unwrap();
+        store
+            .replace(&["/apps/x".into()], &[("/apps/y".into(), Value::Null)])
+            .unwrap();
+        assert_eq!(store.key_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_refused_replace_removes_nothing() {
+        let (_dir, store) = store();
+        store.set("/apps/x/a", &Value::Uint(1)).unwrap();
+        store
+            .replace(
+                &["/apps/x".into()],
+                &[(
+                    "/org/icedtea/appearance/bar_height".into(),
+                    Value::Str("tall".into()),
+                )],
+            )
+            .unwrap_err();
+        assert_eq!(store.get("/apps/x/a").unwrap(), Some(Value::Uint(1)));
+    }
+
+    #[test]
+    fn a_row_that_does_not_decode_is_listed_past_and_replaced() {
+        let (_dir, store) = store();
+        store.set("/apps/x/good", &Value::Uint(1)).unwrap();
+        damage(&store, "/apps/x/empty", &[]);
+        damage(&store, "/apps/x/newer", &[250, 1, 2]);
+        let listed = store.list("/apps/x", true).unwrap();
+        assert_eq!(listed, [("/apps/x/good".to_string(), Tag::Uint)]);
+
+        store
+            .replace(
+                &["/apps/x".into()],
+                &[("/apps/x/newer".into(), Value::Uint(2))],
+            )
+            .unwrap();
+        assert_eq!(store.key_count().unwrap(), 1, "the empty one is gone");
+        assert_eq!(store.get("/apps/x/newer").unwrap(), Some(Value::Uint(2)));
     }
 
     #[test]
@@ -575,6 +810,57 @@ mod tests {
         let mut paths: Vec<_> = deep.iter().map(|(p, _)| p.clone()).collect();
         paths.sort();
         assert_eq!(paths, vec!["/apps/a/one", "/apps/a/two", "/apps/ab"]);
+    }
+
+    /// `-`, `.` and `%` sort before `/`, so these siblings come between a node
+    /// and its children.
+    #[test]
+    fn a_sibling_that_sorts_first_hides_no_subtree() {
+        let (_dir, store) = store();
+        for path in [
+            "/apps/x",
+            "/apps/x-y",
+            "/apps/x.z",
+            "/apps/x%20",
+            "/apps/x/a",
+        ] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        let subtree = ["/apps/x", "/apps/x/a"];
+        let listed = store.list("/apps/x", true).unwrap();
+        assert_eq!(listed.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        let dumped = store.dump("/apps/x").unwrap();
+        assert_eq!(dumped.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        assert_eq!(store.list("/apps/x", false).unwrap().len(), 1);
+
+        let (_, removed) = store.replace(&["/apps/x".to_string()], &[]).unwrap();
+        assert_eq!(removed, subtree);
+        store.set("/apps/x/a", &Value::Uint(1)).unwrap();
+        assert_eq!(store.reset("/apps/x").unwrap().1, ["/apps/x/a"]);
+        assert_eq!(store.list("/apps", true).unwrap().len(), 3);
+    }
+
+    /// What this build cannot read is left out of a dump, and does not keep the
+    /// rest from it.
+    #[test]
+    fn a_dump_passes_over_what_it_cannot_decode() {
+        let (_dir, store) = store();
+        store.set("/apps/a", &Value::Uint(1)).unwrap();
+        store.set("/apps/z", &Value::Uint(2)).unwrap();
+        let write = store.db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(DB_KEYS).unwrap();
+            table.insert("/apps/m", [250u8, 1].as_slice()).unwrap();
+            table.insert("/apps/n", [].as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+        assert_eq!(
+            store.dump("/").unwrap(),
+            [
+                ("/apps/a".to_string(), Value::Uint(1)),
+                ("/apps/z".to_string(), Value::Uint(2)),
+            ]
+        );
     }
 
     #[test]

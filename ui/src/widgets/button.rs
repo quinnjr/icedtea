@@ -282,7 +282,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
         Vec::new()
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.activating_until
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        self.activating_until.map(|until| until.saturating_sub(now))
     }
 }

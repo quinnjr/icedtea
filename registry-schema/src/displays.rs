@@ -148,14 +148,10 @@ impl DisplayConfig {
         Ok(rows.into_iter().map(|(_, display)| display).collect())
     }
 
-    /// Persist the whole display set, replacing the subtree so a removed output
-    /// leaves nothing behind.
+    /// Persist these displays. Others that are saved stay: one that is not connected
+    /// now may be again.
     pub fn save_all(reg: &Registry, displays: &[DisplayConfig]) -> Result<u64, RegistryError> {
-        reg.reset(ROOT)?;
         let entries: Vec<(String, Value)> = displays.iter().flat_map(|d| d.entries()).collect();
-        if entries.is_empty() {
-            return reg.seq();
-        }
         reg.set_many(&entries)
     }
 }
@@ -163,4 +159,31 @@ impl DisplayConfig {
 /// Dynamic domain — no static specs.
 pub fn specs() -> Vec<KeySpec> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_save_leaves_the_displays_that_it_does_not_name() {
+        let store = icedtea_registry::Store::in_memory(crate::schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let display = |name: &str, scale| DisplayConfig {
+            name: name.to_string(),
+            enabled: true,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            x: 0,
+            y: 0,
+            scale,
+            transform: 0,
+        };
+        let (docked, panel) = (display("DP-1", 1.0), display("eDP-1", 1.0));
+        DisplayConfig::save_all(&reg, &[docked.clone(), panel]).unwrap();
+        let panel = display("eDP-1", 2.0);
+        DisplayConfig::save_all(&reg, std::slice::from_ref(&panel)).unwrap();
+        assert_eq!(DisplayConfig::load_all(&reg).unwrap(), [docked, panel]);
+    }
 }

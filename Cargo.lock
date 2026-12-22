@@ -1404,6 +1404,7 @@ dependencies = [
  "icedtea-shell",
  "image",
  "rustix 1.1.6",
+ "serde",
  "signal-hook",
  "tempfile",
  "tracing",
@@ -1500,9 +1501,12 @@ dependencies = [
  "crossbeam-channel",
  "icedtea-registry",
  "icedtea-registry-schema",
+ "redb",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]
@@ -3942,11 +3946,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wlr"
-version = "0.20.39"
+version = "0.20.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd235fd301c2c6d78b039ba9a1d167cde2fedeb851b7ed4fb65494654bc1e699"
+checksum = "d44b83636edb1fa206e3572ba88ffee60102662fc7ad65ef411005cbcd373d48"
 dependencies = [
  "pkg-config",
+ "wayland-sys",
  "wlr-sys",
  "xkbcommon-sys",
 ]

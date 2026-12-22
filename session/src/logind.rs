@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -681,7 +682,7 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// `events`.
 ///
 /// The thread is supervised, not detached into silence: whenever
-/// [`run_signal_loop`] returns — including a *clean* stream end, which would
+/// a subscription ends — including a *clean* stream end, which would
 /// otherwise leave the process alive and registered while the only
 /// locker-spawn site (the `Lock` handler) can never run — the loop logs an
 /// error, re-subscribes with exponential backoff, and after
@@ -689,21 +690,41 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// [`std::process::exit`] so the systemd unit's `Restart=always` recovers the
 /// daemon. The returned [`JoinHandle`] is for the caller to monitor; the
 /// thread itself exits the process rather than completing.
+///
+/// This returns once it is subscribed. What comes from then on is kept, and
+/// forwarded once something is sent to the returned [`Sender`], or it is dropped.
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
     events: SharedLogindEvents,
-) -> io::Result<JoinHandle<()>> {
-    std::thread::Builder::new()
+) -> io::Result<(JoinHandle<()>, Sender<()>)> {
+    let (subscribed, is_subscribed) = mpsc::channel();
+    let (start, started) = mpsc::channel();
+    let handle = std::thread::Builder::new()
         .name("icedtea-session-logind".to_string())
-        .spawn(move || supervise_signal_loop(session_path, events))
+        .spawn(move || supervise_signal_loop(session_path, events, subscribed, started))?;
+    // The process ends if it cannot be.
+    is_subscribed.recv().map_err(io::Error::other)?;
+    Ok((handle, start))
 }
 
-/// Keep [`run_signal_loop`] subscribed, or terminate the process so systemd
+/// Keep the signal loop subscribed, or terminate the process so systemd
 /// restarts it. Never returns.
-fn supervise_signal_loop(session_path: OwnedObjectPath, events: SharedLogindEvents) -> ! {
+fn supervise_signal_loop(
+    session_path: OwnedObjectPath,
+    events: SharedLogindEvents,
+    subscribed: Sender<()>,
+    started: Receiver<()>,
+) -> ! {
     supervise_with(
         SUPERVISE_POLICY,
-        || zbus::block_on(run_signal_loop(&session_path, events.clone())),
+        || {
+            let conn = zbus::blocking::Connection::system()?;
+            let stream = zbus::block_on(subscribe(conn.inner()))?;
+            // Both fail at once when it subscribes again later.
+            let _ = subscribed.send(());
+            let _ = started.recv();
+            zbus::block_on(dispatch(stream, &session_path, events.clone()))
+        },
         exit_process,
     );
     unreachable!("supervise_with returns only after calling exit, which does not return")
@@ -771,32 +792,34 @@ fn supervise_with(
     }
 }
 
-async fn run_signal_loop(
-    session_path: &OwnedObjectPath,
-    events: SharedLogindEvents,
-) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
-    run_signal_loop_on(conn, session_path, events).await
-}
-
-/// [`run_signal_loop`] over a caller-supplied connection. Production passes a
-/// system-bus connection; the fake-logind integration test passes a private
-/// session bus so the dispatch of real `PrepareForSleep`/`Lock`/`Unlock`
-/// signals is exercised end to end without touching `systemd-logind`.
+/// The signal loop over a caller-supplied connection. The fake-logind integration
+/// test passes a private session bus so the dispatch of real
+/// `PrepareForSleep`/`Lock`/`Unlock` signals is exercised end to end without
+/// touching `systemd-logind`.
 pub async fn run_signal_loop_on(
     conn: zbus::Connection,
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    use futures_util::StreamExt as _;
+    dispatch(subscribe(&conn).await?, session_path, events).await
+}
 
+async fn subscribe(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
     // One rule per connection: logind sends both Manager and Session signals
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.login1")?
         .build();
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+    zbus::MessageStream::for_match_rule(rule, conn, None).await
+}
+
+async fn dispatch(
+    mut stream: zbus::MessageStream,
+    session_path: &OwnedObjectPath,
+    events: SharedLogindEvents,
+) -> zbus::Result<()> {
+    use futures_util::StreamExt as _;
 
     while let Some(message) = stream.next().await {
         let message = match message {

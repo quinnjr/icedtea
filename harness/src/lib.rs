@@ -103,6 +103,13 @@ use wayland_protocols_wlr::gamma_control::v1::client::{
     zwlr_gamma_control_manager_v1, zwlr_gamma_control_v1,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::output_management::v1::client::{
+    zwlr_output_configuration_head_v1, zwlr_output_configuration_v1, zwlr_output_head_v1,
+    zwlr_output_manager_v1, zwlr_output_mode_v1,
+};
+use wayland_protocols_wlr::output_power_management::v1::client::{
+    zwlr_output_power_manager_v1, zwlr_output_power_v1,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
@@ -304,6 +311,13 @@ impl Compositor {
     /// Boot a headless compositor on its own thread; returns once its socket
     /// exists. Panics (test context) on any boot failure.
     pub fn spawn() -> Compositor {
+        Self::spawn_with(|_| {})
+    }
+
+    /// [`Self::spawn`], with a state that `prepare` changed before the run.
+    pub fn spawn_with(
+        prepare: impl FnOnce(&mut icedtea_compositor::state::State) + Send + 'static,
+    ) -> Compositor {
         ensure_headless_env();
 
         let (boot_tx, boot_rx) = crossbeam_channel::bounded::<(String, UnixStream)>(1);
@@ -457,6 +471,7 @@ impl Compositor {
                 event_tx,
             );
             state.wayland.attach(runtime.clone());
+            prepare(&mut state);
 
             // Same "harness cannot degrade" tone as the globals above, and
             // required for M4.3's screencopy tests specifically: without
@@ -468,7 +483,8 @@ impl Compositor {
             // with a mode arrives; `new_output` resizes it) and the same
             // "lowered now so nothing later has to remember to" reasoning.
             let background = runtime
-                .add_rect(
+                .add_rect_in_band(
+                    wlr::Band::Background,
                     1,
                     1,
                     icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -744,15 +760,16 @@ impl Compositor {
             .expect("compositor never answered PopupsDismissed")
     }
 
-    /// Whether the session is currently locked, via
-    /// `wlr::Runtime::is_session_locked`. Blocks on the reply -- see
+    /// Whether the session is locked, though the desktop may still be on a
+    /// screen for a frame. Blocks on the reply -- see
     /// [`Self::inject_touch_down`]'s doc.
     pub fn session_locked(&self) -> bool {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(DbCommand::SessionLocked { reply: reply_tx });
-        reply_rx
+        self.send(DbCommand::LockScreen { reply: reply_tx });
+        let (locked, _) = reply_rx
             .recv_timeout(timeout())
-            .expect("compositor never answered SessionLocked")
+            .expect("compositor never answered LockScreen");
+        locked
     }
 
     /// Whether an IME is currently activated for a focused+enabled
@@ -1228,6 +1245,8 @@ struct ClientState {
 
     // --- screencopy (M4.3) ---
     output: Option<WlOutput>,
+    /// Every advertised one, in that order; `output` is the last.
+    outputs: Vec<wl_output::WlOutput>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     /// Screencopy frame bookkeeping, filled by the frame's event dispatch.
     screencopy_frame: ScreencopyFrameState,
@@ -1521,7 +1540,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClientState {
                     state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_output" => {
-                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                    let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, ());
+                    state.outputs.push(output.clone());
+                    state.output = Some(output);
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -2237,6 +2258,10 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ()> for Clie
             return;
         };
         surface.ack_configure(serial);
+        // As swaylock does: there is nothing to draw on an output without a size.
+        if width == 0 || height == 0 {
+            return;
+        }
         let Some(entry) = state
             .lock_surfaces
             .iter_mut()
@@ -2828,6 +2853,17 @@ fn connect_and_bind(
     let path = runtime_dir().join(socket);
     let stream = UnixStream::connect(&path)
         .unwrap_or_else(|e| panic!("connecting to {}: {e}", path.display()));
+    bind(stream)
+}
+
+fn bind(
+    stream: UnixStream,
+) -> (
+    Connection,
+    EventQueue<ClientState>,
+    QueueHandle<ClientState>,
+    ClientState,
+) {
     let conn = Connection::from_socket(stream).expect("wayland connection");
 
     let mut queue = conn.new_event_queue::<ClientState>();
@@ -3194,9 +3230,25 @@ impl ScreencopyClient {
         }
     }
 
+    /// Capture every output that is on, in the order they were advertised.
+    pub fn capture_all(&mut self) -> Vec<CapturedFrame> {
+        let outputs = self.state.outputs.clone();
+        let mut frames = Vec::new();
+        for output in outputs {
+            self.state.output = Some(output);
+            frames.extend(self.try_capture());
+        }
+        frames
+    }
+
     /// Capture the output into a `wl_shm` buffer and return its pixels.
     /// Panics on `failed`, on a missing `buffer` event, or on timeout.
     pub fn capture(&mut self) -> CapturedFrame {
+        self.try_capture().expect("screencopy sent no buffer event")
+    }
+
+    /// `None` for an output that is off.
+    fn try_capture(&mut self) -> Option<CapturedFrame> {
         let manager = self.state.screencopy_manager.clone().unwrap();
         let output = self.state.output.clone().unwrap();
         self.state.screencopy_frame = ScreencopyFrameState::default();
@@ -3210,16 +3262,12 @@ impl ScreencopyClient {
             self.queue
                 .roundtrip(&mut self.state)
                 .expect("roundtrip buffer");
-            if self.state.screencopy_frame.params.is_some() {
+            if self.state.screencopy_frame.params.is_some() || self.state.screencopy_frame.failed {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let (format, width, height, stride) = self
-            .state
-            .screencopy_frame
-            .params
-            .expect("screencopy sent no buffer event");
+        let (format, width, height, stride) = self.state.screencopy_frame.params?;
 
         // Allocate a matching shm buffer, zero-filled, and request the copy.
         let (mmap_file, pool, buffer) = create_shm_buffer_format(
@@ -3273,13 +3321,13 @@ impl ScreencopyClient {
         frame.destroy();
         self.conn.flush().expect("flush destroy");
 
-        CapturedFrame {
+        Some(CapturedFrame {
             width,
             height,
             stride,
             format,
             bytes,
-        }
+        })
     }
 }
 
@@ -5429,12 +5477,12 @@ impl SessionLockClient {
     /// Connect and bind. Panics if the compositor did not advertise
     /// `ext_session_lock_manager_v1` or a `wl_output`.
     pub fn spawn(socket: &str) -> SessionLockClient {
-        let (conn, queue, qh, state) = connect_and_bind(socket);
+        let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
+        let (conn, queue, qh, state) = bind(stream);
         assert!(
             state.session_lock_manager.is_some(),
             "compositor did not advertise ext_session_lock_manager_v1"
         );
-        assert!(state.output.is_some(), "compositor advertised no wl_output");
         SessionLockClient {
             conn,
             queue,
@@ -5457,19 +5505,9 @@ impl SessionLockClient {
             .session_lock_manager
             .clone()
             .expect("no ext_session_lock_manager_v1");
-        let compositor = self.state.compositor.clone().expect("no wl_compositor");
-        let output = self.state.output.clone().expect("no wl_output");
 
-        let lock = manager.lock(&self.qh, ());
-        let wl_surface = compositor.create_surface(&self.qh, ());
-        let lock_surface = lock.get_lock_surface(&wl_surface, &output, &self.qh, ());
-        self.state.lock_surfaces.push(LockSurfaceEntry {
-            lock_surface,
-            wl_surface,
-            _buffer_keepalive: None,
-        });
-        self.lock = Some(lock);
-        self.conn.flush().expect("flush lock");
+        self.lock = Some(manager.lock(&self.qh, ()));
+        self.cover_outputs();
 
         // Pump until the lock surface's configure has round-tripped through
         // (ack + attach + commit happen inside its own Dispatch handler).
@@ -5486,17 +5524,67 @@ impl SessionLockClient {
         }
     }
 
-    /// Pump until the `locked` event arrives, bounded by `TIMEOUT`. Returns
-    /// whether it did.
+    /// Take the lock, and do nothing more.
+    pub fn lock_without_covering(mut self) -> Self {
+        let manager = self.state.session_lock_manager.clone();
+        self.lock = manager.map(|manager| manager.lock(&self.qh, ()));
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        self
+    }
+
+    /// Create a lock surface for the output that was announced first, only.
+    pub fn cover_one(&mut self) {
+        let others = self.state.outputs.split_off(1);
+        self.cover_outputs();
+        for _ in 0..3 {
+            self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        }
+        self.state.outputs = others;
+    }
+
+    /// Create a lock surface for every output that has none yet.
+    fn cover_outputs(&mut self) {
+        let lock = self.lock.clone().expect("not locked");
+        let compositor = self.state.compositor.clone().expect("no wl_compositor");
+        for output in self.state.outputs.split_off(0) {
+            let wl_surface = compositor.create_surface(&self.qh, ());
+            let lock_surface = lock.get_lock_surface(&wl_surface, &output, &self.qh, ());
+            self.state.lock_surfaces.push(LockSurfaceEntry {
+                lock_surface,
+                wl_surface,
+                _buffer_keepalive: None,
+            });
+        }
+        self.conn.flush().expect("flush lock surfaces");
+    }
+
+    /// Destroy the lock surface that was made first, as a locker does when its
+    /// output goes.
+    pub fn uncover_first(&mut self) {
+        let entry = self.state.lock_surfaces.remove(0);
+        entry.lock_surface.destroy();
+        entry.wl_surface.destroy();
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Pump until the `locked` event arrives and every lock surface is drawn, bounded
+    /// by `TIMEOUT`. Returns whether that was so.
     pub fn wait_locked(&mut self) -> bool {
         let deadline = Instant::now() + timeout();
-        while !self.state.session_locked {
+        let is_drawn = |state: &ClientState| {
+            let mut surfaces = state.lock_surfaces.iter();
+            surfaces.all(|surface| surface._buffer_keepalive.is_some())
+        };
+        while !self.state.session_locked || !is_drawn(&self.state) {
             if Instant::now() >= deadline {
                 return false;
             }
+            self.cover_outputs();
             let _ = self.queue.roundtrip(&mut self.state);
             std::thread::sleep(Duration::from_millis(5));
         }
+        // What it drew last has arrived.
+        let _ = self.queue.roundtrip(&mut self.state);
         true
     }
 
@@ -5551,6 +5639,330 @@ impl SessionLockClient {
         }
         self.conn.flush().expect("flush unlock");
         let _ = self.queue.roundtrip(&mut self.state);
+    }
+}
+
+/// What an [`OutputManagerClient`] can ask of an output.
+#[derive(Debug, Clone, Copy)]
+pub enum OutputChange {
+    Enable,
+    Disable,
+    /// To a size and to one frame a second.
+    Slow,
+    Resize(i32, i32),
+    Scale(f64),
+    Move(i32, i32),
+    /// Upside down, which changes neither its size nor its place.
+    TurnAround,
+}
+
+/// How an output is, by [`OutputManagerClient::outputs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputInfo {
+    pub name: String,
+    pub enabled: bool,
+    pub position: (i32, i32),
+    pub scale: f64,
+}
+
+#[derive(Debug, Default)]
+struct OutputManagerState {
+    manager: Option<zwlr_output_manager_v1::ZwlrOutputManagerV1>,
+    heads: Vec<OutputHead>,
+    serial: Option<u32>,
+    result: Option<bool>,
+}
+
+#[derive(Debug)]
+struct OutputHead {
+    head: zwlr_output_head_v1::ZwlrOutputHeadV1,
+    info: OutputInfo,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for OutputManagerState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+            && interface == "zwlr_output_manager_v1"
+        {
+            state.manager = Some(registry.bind(name, 1, qh, ()));
+        }
+    }
+}
+
+impl Dispatch<zwlr_output_manager_v1::ZwlrOutputManagerV1, ()> for OutputManagerState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_output_manager_v1::ZwlrOutputManagerV1,
+        event: zwlr_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_manager_v1::Event::Head { head } => state.heads.push(OutputHead {
+                head,
+                info: OutputInfo {
+                    name: String::new(),
+                    enabled: false,
+                    position: (0, 0),
+                    scale: 0.0,
+                },
+            }),
+            zwlr_output_manager_v1::Event::Done { serial } => state.serial = Some(serial),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(OutputManagerState, zwlr_output_manager_v1::ZwlrOutputManagerV1, [
+        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (zwlr_output_head_v1::ZwlrOutputHeadV1, ()),
+    ]);
+}
+
+impl Dispatch<zwlr_output_head_v1::ZwlrOutputHeadV1, ()> for OutputManagerState {
+    fn event(
+        state: &mut Self,
+        proxy: &zwlr_output_head_v1::ZwlrOutputHeadV1,
+        event: zwlr_output_head_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(head) = state.heads.iter_mut().find(|head| head.head == *proxy) else {
+            return;
+        };
+        match event {
+            zwlr_output_head_v1::Event::Name { name } => head.info.name = name,
+            zwlr_output_head_v1::Event::Enabled { enabled } => head.info.enabled = enabled != 0,
+            zwlr_output_head_v1::Event::Position { x, y } => head.info.position = (x, y),
+            zwlr_output_head_v1::Event::Scale { scale } => head.info.scale = scale,
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(OutputManagerState, zwlr_output_head_v1::ZwlrOutputHeadV1, [
+        zwlr_output_head_v1::EVT_MODE_OPCODE => (zwlr_output_mode_v1::ZwlrOutputModeV1, ()),
+    ]);
+}
+
+impl Dispatch<zwlr_output_configuration_v1::ZwlrOutputConfigurationV1, ()> for OutputManagerState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
+        event: zwlr_output_configuration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.result = Some(matches!(
+            event,
+            zwlr_output_configuration_v1::Event::Succeeded
+        ));
+    }
+}
+
+delegate_noop!(OutputManagerState: ignore zwlr_output_mode_v1::ZwlrOutputModeV1);
+delegate_noop!(OutputManagerState: zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1);
+
+/// A `zwlr_output_manager_v1` client, like `wlr-randr`.
+pub struct OutputManagerClient;
+
+impl OutputManagerClient {
+    fn connect(socket: &str) -> (EventQueue<OutputManagerState>, OutputManagerState) {
+        let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
+        let conn = Connection::from_socket(stream).expect("wayland connection");
+        let mut queue = conn.new_event_queue::<OutputManagerState>();
+        let mut state = OutputManagerState::default();
+        conn.display().get_registry(&queue.handle(), ());
+        for _ in 0..3 {
+            queue.roundtrip(&mut state).expect("roundtrip");
+        }
+        (queue, state)
+    }
+
+    /// The outputs there are, the ones that are off included.
+    pub fn outputs(socket: &str) -> Vec<OutputInfo> {
+        let (_, state) = Self::connect(socket);
+        state.heads.into_iter().map(|head| head.info).collect()
+    }
+
+    /// Change the output of that name, and leave the others as they are. Panics
+    /// if the compositor refuses.
+    pub fn apply(socket: &str, name: &str, change: OutputChange) {
+        let (mut queue, mut state) = Self::connect(socket);
+        let qh = queue.handle();
+        let manager = state.manager.clone().expect("no zwlr_output_manager_v1");
+        let serial = state.serial.expect("no output state");
+        let config = manager.create_configuration(serial, &qh, ());
+        let mut found = false;
+        for head in &state.heads {
+            let this = head.info.name == name;
+            found |= this;
+            let enabled = match change {
+                OutputChange::Enable if this => true,
+                OutputChange::Disable if this => false,
+                _ => head.info.enabled,
+            };
+            if !enabled {
+                config.disable_head(&head.head);
+                continue;
+            }
+            let head = config.enable_head(&head.head, &qh, ());
+            if !this {
+                continue;
+            }
+            match change {
+                OutputChange::Enable | OutputChange::Disable => {}
+                OutputChange::Resize(width, height) => head.set_custom_mode(width, height, 0),
+                OutputChange::Slow => head.set_custom_mode(800, 600, 1000),
+                OutputChange::Scale(scale) => head.set_scale(scale),
+                OutputChange::Move(x, y) => head.set_position(x, y),
+                OutputChange::TurnAround => {
+                    head.set_transform(wayland_client::protocol::wl_output::Transform::_180);
+                }
+            }
+        }
+        assert!(found, "no output {name}: {:?}", state.heads);
+        config.apply();
+        let deadline = Instant::now() + timeout();
+        while state.result.is_none() {
+            assert!(Instant::now() < deadline, "no answer to {change:?}");
+            queue.roundtrip(&mut state).expect("roundtrip");
+        }
+        assert_eq!(state.result, Some(true), "{name}: {change:?}");
+    }
+}
+
+#[derive(Default)]
+struct OutputPowerState {
+    manager: Option<zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1>,
+    outputs: Vec<(wl_output::WlOutput, String)>,
+    /// What the compositor last said the output is.
+    on: Option<bool>,
+    failed: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for OutputPowerState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "zwlr_output_power_manager_v1" => {
+                    state.manager = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wl_output" => {
+                    let output = registry.bind(name, 4, qh, ());
+                    state.outputs.push((output, String::new()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for OutputPowerState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(output) = state.outputs.iter_mut().find(|(o, _)| o == proxy)
+        {
+            output.1 = name;
+        }
+    }
+}
+
+impl Dispatch<zwlr_output_power_v1::ZwlrOutputPowerV1, ()> for OutputPowerState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_output_power_v1::ZwlrOutputPowerV1,
+        event: zwlr_output_power_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_power_v1::Event::Mode { mode } => {
+                state.on = Some(mode == WEnum::Value(zwlr_output_power_v1::Mode::On));
+            }
+            zwlr_output_power_v1::Event::Failed => state.failed = true,
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(OutputPowerState: zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1);
+
+/// A `zwlr_output_power_manager_v1` client for one output, like `wlopm` or an
+/// idle daemon that switches the screens off.
+pub struct OutputPowerClient {
+    queue: EventQueue<OutputPowerState>,
+    state: OutputPowerState,
+    power: zwlr_output_power_v1::ZwlrOutputPowerV1,
+}
+
+impl OutputPowerClient {
+    pub fn spawn(socket: &str, name: &str) -> Self {
+        let stream = UnixStream::connect(runtime_dir().join(socket)).expect("connect");
+        let conn = Connection::from_socket(stream).expect("wayland connection");
+        let mut queue = conn.new_event_queue::<OutputPowerState>();
+        let mut state = OutputPowerState::default();
+        conn.display().get_registry(&queue.handle(), ());
+        for _ in 0..3 {
+            queue.roundtrip(&mut state).expect("roundtrip");
+        }
+        let manager = state.manager.as_ref().expect("no output power manager");
+        let output = state.outputs.iter().find(|(_, n)| n == name);
+        let (output, _) = output.expect("no output of that name");
+        let power = manager.get_output_power(output, &queue.handle(), ());
+        queue.roundtrip(&mut state).expect("roundtrip");
+        Self {
+            queue,
+            state,
+            power,
+        }
+    }
+
+    /// Ask for it to be on or off, and wait until the compositor has heard.
+    pub fn ask(&mut self, on: bool) {
+        self.power.set_mode(match on {
+            true => zwlr_output_power_v1::Mode::On,
+            false => zwlr_output_power_v1::Mode::Off,
+        });
+        self.queue.roundtrip(&mut self.state).expect("roundtrip");
+    }
+
+    /// Switch it on or off, and wait until the compositor says it is.
+    pub fn set(&mut self, on: bool) {
+        self.ask(on);
+        let deadline = Instant::now() + timeout();
+        while self.state.on != Some(on) {
+            assert!(!self.state.failed, "the compositor gave up on the output");
+            assert!(Instant::now() < deadline, "never switched, on: {on}");
+            self.queue.roundtrip(&mut self.state).expect("roundtrip");
+        }
     }
 }
 

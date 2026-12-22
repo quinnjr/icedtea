@@ -129,6 +129,17 @@ pub fn connect() -> Result<Registry, RegistryError> {
     }
 }
 
+/// The daemon and nothing else, whether it is there yet or not: for a process that
+/// outlives a daemon which comes late, and must not keep it from its own file.
+///
+/// `$ICEDTEA_REGISTRY_DB` works as in [`connect`].
+pub fn connect_to_daemon() -> Result<Registry, RegistryError> {
+    match std::env::var_os("ICEDTEA_REGISTRY_DB") {
+        Some(_) => connect(),
+        None => Registry::connect(),
+    }
+}
+
 fn direct_store() -> Result<Registry, RegistryError> {
     let store = icedtea_registry::Store::open(&icedtea_registry::default_db_path(), schema())?;
     Ok(Registry::direct(std::sync::Arc::new(
@@ -166,32 +177,30 @@ impl Config {
     }
 
     /// Persist every section. The dynamic subtrees (keybindings, displays, and
-    /// launcher recency) are reset first, so a removed action/display/app
+    /// launcher recency) are replaced, so a removed action/display/app
     /// leaves no stale row — the registry equivalent of the old `save` wiping
     /// its keybindings table.
     pub fn save(&self, reg: &Registry) -> Result<(), String> {
-        reg.reset(displays::ROOT).map_err(|e| e.to_string())?;
-        reg.reset(launcher::RECENCY_ROOT)
-            .map_err(|e| e.to_string())?;
         let mut entries = self.launcher.entries();
         entries.extend(self.displays.iter().flat_map(|d| d.entries()));
-        self.write_user_settings(reg, entries)
+        self.write_user_settings(reg, &[displays::ROOT, launcher::RECENCY_ROOT], entries)
     }
 
     /// Persist the sections a user edits as settings, and neither read nor
     /// touch the two other processes own: the compositor's displays and the
     /// shell's launcher (the settings app's scoped write).
     pub fn save_user_settings(&self, reg: &Registry) -> Result<(), String> {
-        self.write_user_settings(reg, Vec::new())
+        self.write_user_settings(reg, &[], Vec::new())
     }
 
-    /// Write the settings sections, and `entries` in the same batch.
+    /// Write the settings sections, and `entries` in the same batch, which are
+    /// all there is to be under `roots`.
     fn write_user_settings(
         &self,
         reg: &Registry,
+        roots: &[&str],
         mut entries: Vec<(String, Value)>,
     ) -> Result<(), String> {
-        reg.reset(keybindings::ROOT).map_err(|e| e.to_string())?;
         entries.extend(self.appearance.entries());
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
@@ -202,12 +211,18 @@ impl Config {
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        reg.set_many(&entries)
+        let roots: Vec<String> = [&[keybindings::ROOT], roots]
+            .concat()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        reg.replace(&roots, &entries)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
-    /// Persist only the displays section (the compositor's scoped write).
+    /// Persist only these displays, and leave any other that is saved (the
+    /// compositor's scoped write).
     pub fn save_displays(&self, reg: &Registry) -> Result<(), String> {
         DisplayConfig::save_all(reg, &self.displays)
             .map(|_| ())
@@ -381,10 +396,15 @@ pub(crate) fn rows<T>(
         else {
             continue;
         };
-        let (value, _) = reg.get(&path)?;
-        let parsed = match value {
-            Value::Record(row) => parse(name, row, &path),
-            other => Err(RegistryError::TypeMismatch {
+        let parsed = match reg.get(&path) {
+            Ok((Value::Record(row), _)) => parse(name, row, &path),
+            // The row, or the registry? What is taken for missing here is
+            // removed by the next save, so only the row's own fault counts.
+            Err(err) => {
+                reg.seq()?;
+                Err(err)
+            }
+            Ok((other, _)) => Err(RegistryError::TypeMismatch {
                 path: path.clone(),
                 expected: icedtea_registry::Tag::Record,
                 got: other.tag(),
@@ -415,6 +435,51 @@ fn wrong(path: &str, expected: &str, got: Value) -> RegistryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row left by a newer build used to fail every load, which means
+    /// defaults, and then every save that would have repaired it.
+    #[test]
+    fn a_row_that_does_not_decode_costs_only_itself_and_the_next_save_drops_it() {
+        const KEYS: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("keys");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.redb");
+        let open = || {
+            let store = icedtea_registry::Store::open(&file, schema()).unwrap();
+            Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)))
+        };
+        let mut config = Config::default();
+        config.launcher.recency.insert("foot".into(), (3, 4));
+        config.save(&open()).unwrap();
+
+        let bad = [
+            (format!("{}/newer", launcher::RECENCY_ROOT), vec![250, 1]),
+            // A known type, cut short.
+            (
+                format!("{}/short", launcher::RECENCY_ROOT),
+                vec![icedtea_registry::Tag::Record.as_u8()],
+            ),
+            (format!("{}/empty", keybindings::ROOT), vec![]),
+        ];
+        let db = redb::Database::open(&file).unwrap();
+        let write = db.begin_write().unwrap();
+        for (path, bytes) in &bad {
+            write
+                .open_table(KEYS)
+                .unwrap()
+                .insert(path.as_str(), bytes.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        drop(db);
+
+        let reg = open();
+        let loaded = Config::load(&reg).unwrap();
+        assert_eq!(loaded, config);
+        loaded.save(&reg).unwrap();
+        for (path, _) in &bad {
+            assert_eq!(reg.get_stored(path).unwrap(), None, "{path} is still there");
+        }
+    }
 
     #[test]
     fn the_first_party_schema_compiles_without_duplicates() {

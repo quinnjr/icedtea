@@ -34,7 +34,7 @@ fn daemon_captures_a_copy_and_repastes_it() {
     let dconn = daemon_connection(&comp.socket);
     let snap = snapshot.clone();
     let daemon = std::thread::spawn(move || {
-        manager::run(dconn, History::new(50), cmd_rx, chg_tx, wake_read, snap);
+        manager::run(dconn, History::new(50), cmd_rx, chg_tx, wake_read, snap)
     });
 
     // A client copies two distinct payloads in turn. `app` must keep
@@ -134,5 +134,41 @@ fn daemon_captures_a_copy_and_repastes_it() {
         let mut w = &wake_write;
         let _ = w.write_all(&[1]);
     }
-    let _ = daemon.join();
+    daemon
+        .join()
+        .expect("the daemon does not panic")
+        .expect("it was told to quit, which is no failure");
+}
+
+/// The socket of a compositor that is gone reports itself ready forever. The
+/// daemon gives up on it, so that its unit can start another, rather than ask
+/// again and again.
+#[test]
+fn the_daemon_fails_when_its_compositor_goes_away() {
+    let comp = Compositor::spawn();
+    let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
+    let (chg_tx, _chg_rx) = crossbeam_channel::unbounded();
+    let (wake_read, _wake_write) = UnixStream::pair().expect("wake pipe");
+    let dconn = daemon_connection(&comp.socket);
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = manager::run(
+            dconn,
+            History::new(50),
+            cmd_rx,
+            chg_tx,
+            wake_read,
+            Arc::default(),
+        );
+        let _ = ended_tx.send(ended);
+    });
+    assert!(
+        ended_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the daemon ended with its compositor still there"
+    );
+    drop(comp);
+    let ended = ended_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the daemon is still polling a dead connection");
+    assert!(ended.is_err(), "a lost connection is a failure");
 }

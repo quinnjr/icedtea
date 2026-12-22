@@ -1119,6 +1119,12 @@ pub struct TextLayout {
     line_display: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many paragraphs have been laid out.
+    pub(crate) static LAYOUTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TextLayout {
     /// Lay `text` out.
     ///
@@ -1134,6 +1140,8 @@ impl TextLayout {
         wrap: WrapMode,
         ellipsize: Ellipsize,
     ) -> Self {
+        #[cfg(test)]
+        LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
         let limit = width.filter(|w| w.is_finite() && *w > 0.0);
         let face = fonts.match_face(&style.query());
         let mut layout = TextLayout {

@@ -74,11 +74,19 @@ pub struct SettingsModel {
     pub workers: crate::ipc::WorkerHandles,
 }
 
+/// What there is to say as long as the working copy is the defaults only because
+/// the saved settings could not be read.
+const NOT_LOADED: &str = "Could not read your saved settings. Revert to try again before you apply";
+
 impl SettingsModel {
     /// Load the working copy from the registry.
     #[must_use]
     pub fn new(registry: icedtea_registry::Registry, workers: crate::ipc::WorkerHandles) -> Self {
         let model = crate::model::Model::load(&registry);
+        let status = match model.is_loaded {
+            true => String::new(),
+            false => NOT_LOADED.to_string(),
+        };
         let wallpaper_text = model
             .working
             .appearance
@@ -91,7 +99,7 @@ impl SettingsModel {
             registry,
             page: PageId::Appearance,
             worker_warning: worker_warning(&workers),
-            status: String::new(),
+            status,
             capturing: None,
             conflicts,
             wallpaper_text,
@@ -334,6 +342,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.capturing = None;
             Cmd::None
         }
+        Msg::Apply if !m.model.is_loaded => {
+            m.status = NOT_LOADED.to_string();
+            Cmd::None
+        }
         Msg::Apply => {
             let cfg = m.model.working.clone();
             let registry = m.registry.clone();
@@ -354,6 +366,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::ConfigLoaded(Ok(cfg)) => {
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
+            m.model.is_loaded = true;
             m.wallpaper_text = m
                 .model
                 .working
@@ -934,6 +947,7 @@ pub(crate) mod tests {
             model: crate::model::Model {
                 working: cfg.clone(),
                 saved: cfg,
+                is_loaded: true,
             },
             registry: direct_registry(),
             page: crate::pages::PageId::Appearance,
@@ -1060,6 +1074,24 @@ pub(crate) mod tests {
         workers.settle(&mut m);
         assert!(!m.is_dirty(), "Revert reloads both halves from disk");
         assert_eq!(m.status, "");
+    }
+
+    /// The working copy is the defaults then. Applied, they would replace all that
+    /// the user has saved.
+    #[test]
+    fn settings_that_could_not_be_read_are_not_applied_over() {
+        let (mut m, _dir, workers) = model();
+        let mut saved = icedtea_registry_schema::default_config();
+        saved.workspace_names = vec!["mine".to_string()];
+        crate::model::apply(&saved, &m.registry).expect("save");
+        m.model.is_loaded = false;
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        assert_eq!(m.status, super::NOT_LOADED);
+        run_task(&update(&mut m, Msg::Revert));
+        workers.settle(&mut m);
+        assert_eq!(m.model.working.workspace_names, ["mine"]);
+        assert_eq!(m.status, "");
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
     }
 
     /// The three Apply outcomes are the three `main.rs:136-158` shipped.

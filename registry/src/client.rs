@@ -119,14 +119,24 @@ impl Registry {
         if let Some(store) = self.store() {
             return store.set_many(changes).map(|c| c.seq);
         }
-        let wire: Vec<(String, u8, Vec<u8>)> = changes
-            .iter()
-            .map(|(path, value)| {
-                let (tag, bytes) = encode_wire(value);
-                (path.clone(), tag, bytes)
-            })
-            .collect();
-        self.proxy().call("SetMany", &(wire,)).map_err(unavailable)
+        self.proxy()
+            .call("SetMany", &(encode_changes(changes),))
+            .map_err(unavailable)
+    }
+
+    /// Set `changes` and remove everything else under `roots`, as one commit
+    /// (see [`Store::replace`]).
+    pub fn replace(
+        &self,
+        roots: &[String],
+        changes: &[(String, Value)],
+    ) -> Result<u64, RegistryError> {
+        if let Some(store) = self.store() {
+            return store.replace(roots, changes).map(|(c, _)| c.seq);
+        }
+        self.proxy()
+            .call("Replace", &(roots, encode_changes(changes)))
+            .map_err(unavailable)
     }
 
     pub fn unset_many(&self, paths: &[String]) -> Result<u64, RegistryError> {
@@ -240,6 +250,16 @@ impl Registry {
     }
 }
 
+fn encode_changes(changes: &[(String, Value)]) -> Vec<(String, u8, Vec<u8>)> {
+    changes
+        .iter()
+        .map(|(path, value)| {
+            let (tag, bytes) = encode_wire(value);
+            (path.clone(), tag, bytes)
+        })
+        .collect()
+}
+
 fn encode_wire(value: &Value) -> (u8, Vec<u8>) {
     let mut bytes = Vec::new();
     value.encode(&mut bytes);
@@ -258,6 +278,15 @@ fn decode_wire(tag: u8, bytes: &[u8]) -> Result<Value, RegistryError> {
 
 fn unavailable(err: zbus::Error) -> RegistryError {
     match err {
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+        {
+            RegistryError::Unavailable(
+                "the running registry daemon is older than this program: \
+                 log out and in again to restart it"
+                    .to_string(),
+            )
+        }
         zbus::Error::MethodError(name, detail, _) => {
             let msg = detail
                 .map(|d| d.to_string())
@@ -269,5 +298,26 @@ fn unavailable(err: zbus::Error) -> RegistryError {
             }
         }
         other => RegistryError::Unavailable(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unavailable;
+
+    /// The daemon runs until the session ends, so an upgrade leaves the old one.
+    #[test]
+    fn a_daemon_from_before_an_upgrade_is_named_as_such() {
+        let call = zbus::message::Message::method_call("/", "Replace")
+            .and_then(|call| call.build(&()))
+            .expect("a message");
+        let name = "org.freedesktop.DBus.Error.UnknownMethod";
+        let err = zbus::Error::MethodError(
+            name.try_into().expect("an error name"),
+            Some("Unknown method 'Replace'".to_string()),
+            call,
+        );
+        let said = unavailable(err).to_string();
+        assert!(said.contains("log out and in again"), "{said}");
     }
 }

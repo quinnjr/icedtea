@@ -6,6 +6,7 @@
 //! adapter over `zbus::blocking::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
+use icedtea_contract::LockScreenState;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -40,6 +41,13 @@ const IS_LOCKED_MEMBER: &str = "IsLocked";
 /// `compositor/src/dbus.rs`'s `Quit` introspection test.
 const QUIT_MEMBER: &str = "Quit";
 
+/// Wire members for [`WmClient::lock_screen`] and
+/// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
+const LOCK_SCREEN_MEMBER: &str = "LockScreen";
+const WAYLAND_DISPLAY_MEMBER: &str = "WaylandDisplay";
+const LOCKER_DISPLAY_MEMBER: &str = "LockerDisplay";
+const LOCK_COUNT_MEMBER: &str = "LockCount";
+
 /// Wire member for the compositor's `SessionLockChanged(bool)` signal
 /// (`(seq, locked)` on the wire, `compositor/src/dbus.rs`'s emitter arm).
 /// Named so the subscription's match rule and the pin test below agree; the
@@ -62,12 +70,23 @@ pub enum LockState {
     Unreachable,
 }
 
+/// Whether the session is locked, and what its lock screen is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockScreen {
+    Unlocked,
+    Locked(LockScreenState),
+    /// The compositor did not answer. It says nothing about the lock: a
+    /// compositor that is started again comes back locked.
+    Unreachable,
+}
+
 /// The compositor operations the session daemon needs, abstracted so the
 /// service depends on behavior a test can record rather than a live session
 /// bus.
 pub trait WmClient {
-    /// Whether the session is currently locked (`org.icedtea.Compositor`'s
-    /// `IsLocked`). Every failure collapses to `false`, never a panic on a
+    /// Whether the session is currently locked, and the desktop off every screen
+    /// (`org.icedtea.Compositor`'s `IsLocked`). [`Self::lock_screen`] tells of a
+    /// lock before that. Every failure collapses to `false`, never a panic on a
     /// foreign dispatch thread.
     fn is_locked(&self) -> bool;
     /// A tri-state lock-state read. The provided default delegates to
@@ -81,6 +100,30 @@ pub trait WmClient {
         } else {
             LockState::Unlocked
         }
+    }
+    /// [`Self::lock_state`], and whether there is a lock screen. A double that
+    /// does not model one has it.
+    fn lock_screen(&self) -> LockScreen {
+        match self.lock_state() {
+            LockState::Locked => LockScreen::Locked(LockScreenState::Shown),
+            LockState::Unlocked => LockScreen::Unlocked,
+            LockState::Unreachable => LockScreen::Unreachable,
+        }
+    }
+    /// The Wayland socket of the compositor that is running now. This daemon
+    /// outlives a compositor that crashes, and the next one may have found the
+    /// old name still taken.
+    fn wayland_display(&self) -> Option<String> {
+        None
+    }
+    /// The socket by which it knows this daemon's lockers, for them alone.
+    fn locker_display(&self) -> Option<String> {
+        None
+    }
+    /// How often it was locked since that compositor started. `None` if it does not
+    /// tell.
+    fn lock_count(&self) -> Option<u32> {
+        None
     }
     /// End the session through the compositor's `Quit` path. Returns whether
     /// the call was issued: a dead bus means the session is already going away
@@ -218,6 +261,46 @@ impl WmClient for ZbusWmClient {
                 LockState::Unreachable
             }
         }
+    }
+
+    fn lock_screen(&self) -> LockScreen {
+        let state = self
+            .call(LOCK_SCREEN_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<(bool, u8)>());
+        match state {
+            Ok((false, _)) => LockScreen::Unlocked,
+            Ok((true, state)) => match LockScreenState::from_wire(state) {
+                Some(state) => LockScreen::Locked(state),
+                None => LockScreen::Unreachable,
+            },
+            Err(err) => {
+                tracing::debug!(%err, "the compositor does not tell whether it is locked");
+                LockScreen::Unreachable
+            }
+        }
+    }
+
+    fn wayland_display(&self) -> Option<String> {
+        let name = self
+            .call(WAYLAND_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        name.inspect_err(|err| tracing::warn!(%err, "the compositor does not tell its socket"))
+            .ok()
+    }
+
+    fn locker_display(&self) -> Option<String> {
+        let path = self
+            .call(LOCKER_DISPLAY_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<String>());
+        path.inspect_err(|err| tracing::warn!(%err, "no socket for the locker"))
+            .ok()
+    }
+
+    fn lock_count(&self) -> Option<u32> {
+        self.call(LOCK_COUNT_MEMBER)
+            .and_then(|reply| reply.body().deserialize::<u32>())
+            .inspect_err(|err| tracing::warn!(%err, "the compositor does not count its locks"))
+            .ok()
     }
 
     fn quit(&self) -> bool {

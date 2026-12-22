@@ -404,8 +404,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             .map_or_else(Vec::new, |m| vec![m])
     }
 
-    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
-        self.repeat.as_ref().map(RepeatTimer::deadline)
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        let repeat = self.repeat.as_ref()?;
+        Some(repeat.deadline().saturating_sub(now))
     }
 
     fn measure(
@@ -424,6 +425,16 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             Orientation::Horizontal => (text_w + 2.0 * STEPPER_SIZE, text_h.max(STEPPER_SIZE)),
             Orientation::Vertical => (text_w.max(STEPPER_SIZE), text_h + 2.0 * STEPPER_SIZE),
         })
+    }
+
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        self.edit.layouts.restyle(style);
+        Controller::<Msg>::measure(self, available, cx)
     }
 
     fn paint(

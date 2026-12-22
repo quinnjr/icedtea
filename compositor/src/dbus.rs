@@ -196,12 +196,31 @@ pub enum DbCommand {
     PopupsDismissed {
         reply: Sender<usize>,
     },
-    /// Read `wlr::Runtime::is_session_locked` via `wayland`'s runtime handle.
+    /// Whether the session is locked, and the desktop off every screen.
     /// Backs both `CompositorInterface::is_locked` (the production `IsLocked()`
-    /// D-Bus method) and the test harness's `session_locked()` round-trip. The
-    /// variant shape is unchanged from its original test-only form.
+    /// D-Bus method).
     SessionLocked {
         reply: Sender<bool>,
+    },
+    /// Whether the session is locked, and what its lock screen is doing. Backs
+    /// `CompositorInterface::lock_screen`.
+    LockScreen {
+        reply: Sender<(bool, icedtea_contract::LockScreenState)>,
+    },
+    /// How often the session was locked. See `CompositorInterface::lock_count`.
+    LockCount {
+        reply: Sender<u32>,
+    },
+    /// The compositor is about to lock the session itself, or is done with it.
+    /// Sent by [`crate::sleep`] alone.
+    OwnLock {
+        expected: bool,
+        reply: Sender<()>,
+    },
+    /// The name of the Wayland socket. Backs
+    /// `CompositorInterface::wayland_display`.
+    WaylandDisplay {
+        reply: Sender<Option<String>>,
     },
     /// Test-only: read `wlr::Runtime::input_method_active` via `wayland`'s
     /// runtime handle. Not reachable from `CompositorInterface` -- only the
@@ -456,12 +475,55 @@ pub struct CompositorInterface {
     /// a regression reverting `is_locked` to an unbounded `recv()` would not
     /// have caught). Production always builds this from the constant.
     reply_budget: Duration,
+    /// See [`Self::locker_display`].
+    locker_socket: std::sync::Mutex<Option<crate::lock::ContextSocket>>,
 }
 
 impl CompositorInterface {
     fn send(&self, cmd: DbCommand) {
         let _ = self.cmd_tx.send(cmd);
         crate::backend::wake(&self.wake);
+    }
+
+    /// Have the loop answer a command, within the budget.
+    fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> DbCommand) -> zbus::fdo::Result<T> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.send(command(reply_tx));
+        reply_rx
+            .recv_timeout(self.reply_budget)
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
+    }
+
+    /// The path of the socket for lockers, which is opened if it is not there.
+    fn open_locker_socket(&self) -> zbus::fdo::Result<String> {
+        let failed = |why: String| zbus::fdo::Error::Failed(why);
+        let name = self
+            .ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| failed("no Wayland socket".into()))?;
+        let mut opened = self
+            .locker_socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if opened
+            .as_ref()
+            .is_some_and(|socket| !socket.path().exists())
+        {
+            // Before there is another, whose file it would remove.
+            *opened = None;
+        }
+        let socket = match opened.take() {
+            Some(socket) => socket,
+            None => {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .ok_or_else(|| failed("no runtime directory".into()))?;
+                let common = std::path::Path::new(&dir).join(name);
+                crate::lock::open_locker_socket(&common).map_err(|err| failed(err.to_string()))?
+            }
+        };
+        let path = opened.insert(socket).path();
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| failed("a path that is no text".into()))
     }
 
     /// The `SessionLocked` round-trip body used by the `IsLocked` wire
@@ -637,6 +699,40 @@ impl CompositorInterface {
     fn is_locked(&self) -> bool {
         self.is_locked_within(self.reply_budget)
     }
+    /// Whether the session is locked, and whether a lock screen is there to
+    /// unlock it, or no output to have one on. One that is locked without is waiting for the session daemon
+    /// to start one. Unlike `is_locked`, no answer from the loop is an error:
+    /// who starts lock screens must not take it for unlocked. Open to the
+    /// session for the same reasons.
+    fn lock_screen(&self) -> zbus::fdo::Result<(bool, u8)> {
+        let (locked, state) = self.ask(|reply| DbCommand::LockScreen { reply })?;
+        Ok((locked, state as u8))
+    }
+    /// How often the session was locked since the compositor started. Whoever starts
+    /// a locker can tell by it, once that has ended and the session is not locked,
+    /// whether it was meanwhile. Open to the session for the same reasons.
+    fn lock_count(&self) -> zbus::fdo::Result<u32> {
+        self.ask(|reply| DbCommand::LockCount { reply })
+    }
+    /// The Wayland socket to connect to. A client that outlives a crash of the
+    /// compositor may find the next one at another name.
+    fn wayland_display(&self) -> zbus::fdo::Result<String> {
+        self.ask(|reply| DbCommand::WaylandDisplay { reply })?
+            .ok_or_else(|| zbus::fdo::Error::Failed("no Wayland socket".into()))
+    }
+    /// The Wayland socket for the lockers of the session daemon, by its path. A lock
+    /// that is held already is only given to who comes through this one, so it is
+    /// not for everyone, though every program of the user's can ask. See "Who may
+    /// lock" in `docs/superpowers/specs/2026-09-19-de-session-vm-design.md`.
+    fn locker_display(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !caller_is_self(&header) {
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
+        }
+        self.open_locker_socket()
+    }
     fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         if !caller_is_self(&header) {
             return;
@@ -806,15 +902,18 @@ pub fn spawn_service(
     quit_signal: Arc<AtomicBool>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
-    let conn = Connection::session().expect("session bus available");
     let iface = CompositorInterface {
         cmd_tx,
         wake: cmd_wake,
         reply_budget: SESSION_LOCK_REPLY_BUDGET,
+        locker_socket: Default::default(),
     };
-    conn.object_server()
-        .at(COMPOSITOR_PATH, iface)
-        .expect("register org.icedtea.Compositor interface");
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, iface))
+        .and_then(|builder| builder.build())
+        .expect("session bus available");
     conn.request_name(COMPOSITOR_BUS_NAME).unwrap_or_else(|err| {
         panic!(
             "failed to acquire the {COMPOSITOR_BUS_NAME} bus name -- is another icedtea-compositor \
@@ -838,6 +937,22 @@ pub fn spawn_service(
     });
 
     (conn, handle)
+}
+
+/// Open the socket for lockers without being asked, as soon as the loop runs: a
+/// locker that keeps trying since before a crash finds it again by itself.
+pub(crate) fn open_locker_socket(conn: &Connection) {
+    let conn = conn.clone();
+    std::thread::spawn(move || {
+        let opened = conn
+            .object_server()
+            .interface::<_, CompositorInterface>(COMPOSITOR_PATH)
+            .map_err(zbus::fdo::Error::from)
+            .and_then(|iface| iface.get().open_locker_socket());
+        if let Err(err) = opened {
+            tracing::warn!(%err, "no socket for lockers until one is asked for");
+        }
+    });
 }
 
 #[cfg(test)]
@@ -979,6 +1094,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1013,6 +1129,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1041,6 +1158,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
         let mut xml = String::new();
         iface.introspect_to_writer(&mut xml, 0);
@@ -1074,6 +1192,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
         };
 
         let answer =
@@ -1106,6 +1225,7 @@ mod tests {
             cmd_tx,
             wake,
             reply_budget: Duration::from_millis(50),
+            locker_socket: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -1157,6 +1277,7 @@ mod tests {
                     cmd_tx,
                     wake,
                     reply_budget: SESSION_LOCK_REPLY_BUDGET,
+                    locker_socket: Default::default(),
                 },
             )
             .expect("register CompositorInterface at COMPOSITOR_PATH")

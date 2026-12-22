@@ -5,7 +5,7 @@
 **Parent:** `2026-08-20-icedtea-de-roadmap.md`.
 **Decisions of record:** DE startup moves into the repo as systemd `--user`
 units (approach A); readiness by a repo-owned wait helper, not `Type=notify`;
-the session target `Requires` the compositor and the other five units are
+the session target `Requires` the compositor and the other six units are
 `Wants` (best-effort); the wallpaper falls back to an installed default asset
 rather than seeding the VM's redb config; the panel clock ticks from a
 shell-side timer thread, not a new toolkit wake API; one time crate is added
@@ -33,7 +33,7 @@ Two outcomes define success:
 
 - No new display manager, greeter, or login UI. The DE ships **one
   display-manager-agnostic session entry** (a freedesktop `.desktop`, offered
-  to both X11 and Wayland sessions) that runs the session target; the VM's
+  as a Wayland session) that runs the session target; the VM's
   existing display manager (`wdm`, a Wayland DM) lists it and runs the same
   target bare metal would. Which DM runs, and how this particular container
   logs into it, is harness detail, not DE architecture.
@@ -105,20 +105,232 @@ systemd user unit files, and a small wait helper.
 
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
-| `icedtea-compositor.service` | seat + DRM | `Requires=`d by the target; owns `wayland-0` and `org.icedtea.Compositor` |
-| `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
+| `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
+| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon opens `registry.redb` itself and locks out the rest |
+| `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
 | `icedtea-session.target` | — | `Wants=` the six; the single entry point |
+| `icedtea-session-end.service` | — | oneshot, stops the session target; what the compositor starts when it is given up on |
 
-Every unit is `Type=simple` (the oneshot publisher excepted), `Restart=on-failure`
-with a bounded `StartLimitBurst`, and logs to the journal. The target
-`Requires`ing the compositor is deliberate: a desktop without a compositor is not a
-degraded session, it is no session, so its exit stops the target and its own
-restart policy drives recovery. The other units are `Wants` so that a crashing
-shell cannot take the compositor (and with it the session) down.
+Every service is `Type=simple` (the two oneshots and the registry daemon excepted), `Restart=on-failure`
+with a bounded `StartLimitBurst` (the session daemon excepted, which locks the
+screen: `Restart=always`, without a limit), and logs to the journal. A desktop without a
+compositor is not a degraded session, it is no session, so the target
+`Requires=` it and its exit for good ends the target. The other units are
+`Wants` so that a crashing shell cannot take the compositor (and with it the
+session) down.
+
+**Lifecycle.** What each event does to the session:
+
+| Event | Outcome | By |
+|---|---|---|
+| Logout (the compositor exits by itself), apps running or not | the session ends and the greeter is back at once; apps get 10 s to leave, and a login in that time waits for them | `ExecStop=`, which systemd runs after a clean exit and not after a crash |
+| Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
+| Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
+| Another service crashes | that service alone is restarted | `Wants=` |
+| Another service reaches its start limit | it stays `failed`; the session goes on without it. The session daemon has none | `Wants=` |
+| The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
+| An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
+| Login from an X11 display manager | not offered | no entry in `xsessions/` |
+| The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
+| Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
+
+The apps the compositor starts live in its cgroup, so its crash still takes them
+along; a scope of their own would let native clients at least outlive it.
+
+**Locking.** Once the session is locked, no crash, restart or replacement of any
+process shows the desktop, or leaves the user without a way on.
+
+*States.* Whether the session is locked, and what its lock screen is doing, are
+two questions with one owner each. The compositor alone knows both, and answers
+with `LockScreen()`; everyone else asks it, each time, and remembers nothing.
+
+| State | Is it when | Decided by | What happens |
+|---|---|---|---|
+| unlocked | no lock was asked for, or a lock screen unlocked | the compositor, from the locker's own request | a lock that was asked for is started; a locker that has not asked for the lock yet may take 60 s, for one that dims the screen first |
+| locked, *absent* | the locker is gone, or none asked for this lock | the compositor: no lock surface | black; the session daemon starts one, or gives the one that is starting its 60 s |
+| locked, *blank* | a locker asked for the lock, and shows nothing yet | the compositor: asked, no lock surface | black; the daemon replaces its locker after 5 s, longer each time |
+| locked, *shown* | there is a lock surface, or no output for one | the compositor: a mapped lock surface | left alone |
+| locked, *broken* | there is one, but it cannot be used | the user | the daemon replaces its locker at once, then with a backoff |
+
+That a lock screen is there does not show that it works, and nothing can judge
+that but the person in front of it. So what the user can do does not depend on it:
+
+- Ctrl+Alt+Delete, while locked, always brings up a notice over whatever is
+  there. In it, Ctrl+Alt+Delete again declares the lock screen broken, which has
+  it replaced and loses nothing. Ctrl+Alt+Backspace logs out, which loses unsaved
+  work, and so takes two different key combinations. Esc, any other key, or 30 s
+  go back to the lock screen.
+- The same notice comes up by itself when no lock screen works after 4 s. It
+  does not log out on the first key press either.
+- Keys that are bound to something that is safe while locked still work. That is
+  a property of the action and not of the key: `icedtea-session
+  lock|suspend|hibernate`, the volume, mute and playback commands of `wpctl`,
+  `pactl` and `playerctl`, and `pamixer`, `amixer`, `brightnessctl` and `light`. None of them opens a window, shows content or takes a picture.
+  Whatever else is bound does not run, `poweroff` and `reboot` included: they
+  throw work away at one key press.
+
+*Who does what.*
+
+- *The compositor* writes `locked` to its `RuntimeDirectory=` before the lock is
+  announced, and `unlocked` only for a real unlock. systemd keeps that directory
+  over a restart and removes it with the session. A record that cannot be read
+  counts as locked. A compositor that cannot write one does not start, and one
+  that finds the session locked takes the lock itself, through a private socket,
+  before it opens the one for clients.
+- While locked no part of the desktop is drawn, on any output, rather than covered:
+  `wlr` sees to that.
+- `IsLocked` and `SessionLockChanged` tell of the lock once every output that is
+  on has presented a frame without the desktop, which is also when the locker is
+  told. An output in front of which another console is does not count: wlroots
+  takes it away.
+- *The session daemon* has a locker started whenever the session is locked and
+  its lock screen is absent, on the socket of the compositor that runs now. One
+  that somebody else started gets a second to show. It takes the compositor's word
+  for whether a locker unlocked, not the exit code: an unlocked session after a
+  locker ended means that it unlocked only if the compositor locked in the meantime,
+  which it counts (`LockCount()`). A locker that ended in good order without that may
+  have left a process in the background that is yet to lock, and has the same 60 s
+  for it. Lockers that put themselves in
+  the background stay its children, so that it can end them too. One that it did
+  not start it cannot end: there the ways out are that program and logging out,
+  which the notice says.
+- *One daemon per session.* A daemon locks nothing, adopts nothing and holds no
+  inhibitor before it knows who has the bus name. If the owner runs the very same
+  executable, it is another session daemon and does all this, so this one exits
+  cleanly, and systemd starts it again to look. Any other owner is a program that
+  took the name. That must not switch locking off, so the daemon goes on without the
+  name, tells the user, and takes the name once it is free. If the bus does not
+  answer, it goes on as well.
+- *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
+  compositor hold a delay inhibitor, so that neither has to be running for the
+  other. The daemon asks for the lock and waits up to 3 s. If nothing has locked
+  1.5 s after sleep was announced, because the daemon is down or the locker is
+  slow, the compositor takes the lock itself, and the locker takes over from it
+  after the resume. Once its 3 s are over the daemon lets go of its inhibitor
+  before it asks anything more. That bounds a pre-sleep lock. An idle lock is bounded by the
+  60 s above, five times over, after which the user is told.
+- *The policy* (`locker_command` and the rest) is read by both, again whenever it
+  changes, and until it could be read. Not to know it is not to know of no
+  locker: a locked session goes on waiting for it, and before sleep the compositor
+  locks. A user with neither a locker nor readable settings has to log out then, by
+  the notice, and may lose unsaved work. The other choice is to leave the desktop of
+  everyone whose registry is down open to whoever opens the lid. Known to have no
+  locker, the session is not locked, as nothing could unlock it.
+- *If locking is not available*, the user gets a notification that stays: when a
+  lock was asked for and there is no locker, when the policy cannot be read, when
+  a locker does not lock, when another program has the daemon's name, and when the
+  machine slept unlocked. One that no notification daemon took is tried again until
+  one does; of several, the last.
+  It is on the screen once the shell draws notifications (B3); until then only
+  the notification daemon has it.
+- If logind does not take `Session.Lock`, the daemon locks without it.
+- A lock that is asked for while the daemon starts is kept until the daemon is ready:
+  it listens to logind before it has its name. One that comes by `loginctl` while no
+  daemon runs is lost, as logind keeps none.
+- The session daemon is restarted however it ended and however often, up to 30 s
+  apart.
+
+| Event | Outcome |
+|---|---|
+| The locker crashes, exits 1, exits 0 without unlocking, or is killed | black, then a new locker |
+| It exits 0 and never locked | a failure to lock, after the 60 s that one in the background has |
+| It asked for the lock and shows nothing for 5 s, longer each time | ended, then a new one |
+| It hangs with its lock screen up | Ctrl+Alt+Delete twice: a new one |
+| It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
+| It fails before it has locked | tried again, five times in all, then the user is told; the desktop is still open |
+| The user comes back before an idle lock has locked, which ends a locker that dims the screen first | nothing, until the next idle timeout. If the locker failed within a second, or had to be ended, the user is told. A lock that anything else asked for as well, like the user or sleep, is tried again as above |
+| `loginctl unlock-session` before it has locked | the locker is ended, and that lock is off, whoever asked for it |
+| The compositor crashes while locked or while locking | it comes back locked, black, and gets a locker |
+| It crashes while unlocking | unlocked if the unlock got as far as the record, else locked |
+| It keeps crashing | the session ends |
+| The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
+| A second session daemon is started | it exits, and the first goes on |
+| Another program has its bus name | it locks all the same, and the user is told |
+| The registry is down when it starts | it waits for it, and has a locked session's locker started then |
+| Suspend before the settings could be read | locked, with the notice if no locker comes |
+| Suspend while the desktop is still on a screen | waits for it to be gone |
+| Suspend during any of these | the same after the resume, which does not wait for the backoff |
+| `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
+| An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |
+| The output whose lock screen has the keyboard is unplugged or powered off | the lock screen on another output has it |
+| An output was off when the session was locked, or cannot be lit | it stays so, and the locker does not wait for it |
+| No frame gets to an output that is on | not told of as locked; after 4 s a notice with its name, over the lock screen, until it works, is off or is unplugged |
+| An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
+
+*Outputs.* An output is off for one of three reasons, which are recorded with it:
+the user disabled it in the settings, it was powered off, or it could not be
+switched on. A power request lights the last two only. There is one way to switch
+one on: the preferred mode, or else any other that it has; then the saved mode,
+scale, transform and position, each of which may fail by itself. Whatever switches
+one on or off is told to the clients that arrange outputs.
+
+- One that is disabled in the settings is not lit at login either. A client that
+  enables it then has to name a mode, as the settings app does, for it never had
+  one: `wlr-randr --on` fails without `--preferred`, inside `wlr`.
+- Disabling one that is powered off is saved like any other. A client that changes
+  one output has to repeat the state of all of them, so an output that is only
+  repeated as off, along with a change to another, stays powered off.
+- When no output is on, as after the last one that was is unplugged, one that is off
+  is switched on: one that was powered off, or else one that could not be switched on
+  before, or else one that is disabled. The last kind only stands in: it goes off again
+  once there is another, and that is not saved. If none can be lit, it is tried again
+  for as long as none is on, after 1 s at first and every 30 s in the end. The last output that is on cannot be
+  disabled or powered off. The compositor does not know of a laptop's lid, so it may
+  light the panel of a closed one.
+- What is saved is read once at the start, or once the registry is there. Until then
+  nothing is saved. What the user or a tool changes about an output in the meantime
+  stays as it is and is saved afterwards; all others then become what was saved for
+  them, but for one that is off, which only gets it once it is switched on. To save
+  never removes a display that is not connected.
+- The settings app does not apply over settings that it could not read, and the shell,
+  which reads its own only once, tries for 5 s.
+
+*What is left to `wlr`.* It has no way to start out locked, hence the private
+client. Nothing is painted before that has the lock.
+
+*Who may lock.* Whoever holds the lock can end it without a password, so the
+compositor refuses a lock that it does not want. The rule:
+
+- An app in a sandbox, which is a client with a security context, may never lock.
+- A session that is not locked may be locked by any other client. So `swaylock`
+  from a key binding or a terminal works as before, and can unlock what it locked.
+- A session that is locked already is only given to the compositor itself, which
+  locks before sleep and after a crash, and to a client that comes through the socket
+  for lockers. A locker that was started by hand and crashed is replaced by the
+  configured one, and not by another that is started by hand.
+
+The socket for lockers is a second one, `icedtea-locker-wayland-0` for `wayland-0`,
+which the compositor opens as it starts, and whose path `LockerDisplay()` tells. It
+has a security context of its own by which the compositor knows who came through it,
+with a random number in it, as anyone can give theirs any name. `locker_command` finds
+it as its `WAYLAND_DISPLAY`. So it may be a script, or `chayang -d 10 && swaylock`:
+each program in it comes through that socket. Only a command that has something else
+start the locker, like `systemd-run` or the bus, does not get there. That one can lock
+an open session, but not take over after a crash or the compositor's own lock.
+A sandboxed app that is started from there, as in `swaylock; flatpak run …`, gets no
+Wayland, as there is no context within another. It needs the ordinary socket:
+`WAYLAND_DISPLAY=${WAYLAND_DISPLAY##*icedtea-locker-}` in front of the command.
+
+**This does not keep out a program that runs as the user outside of any sandbox.** Such
+a one can connect to the socket as well, and so take over a lock whose
+locker has died and unlock. It could also change `locker_command`. The same goes for
+whatever the locker itself starts, and for an app in a sandbox that gets to see the
+runtime directory itself, and not only a socket of its own in it. A sandbox that sets no
+security context counts as no sandbox at all.
+
+A sandboxed app is refused the lock and nothing else. It finds the same protocols as
+any other client, also those to take pictures of the screen, to read the clipboard, to
+type and point, to draw over everything, and to arrange the outputs: `wlr` offers no
+filter for them yet.
+
+*A display that does not show the lock.* As long as one that is on has not shown a
+frame without the desktop, the session does not count as locked for anyone who asks,
+and no locker is told that it is, and one that is not may not unlock. After 4 s a
+notice says so and names the display, or all that it may be. To switch it off or to unplug it helps.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why
@@ -142,11 +354,12 @@ compositor won `wayland-0`.
 
 **Trigger.** The DE ships a single **display-manager-agnostic session entry**
 (`session/launch/icedtea.desktop`) — a freedesktop `.desktop` with
-`Exec=icedtea-session-start` and `Type=Application` — installed to *both*
-`/usr/share/wayland-sessions/` and `/usr/share/xsessions/` so any session
-manager can offer it and the file contents are identical whichever way a
-particular DM would launch it (a display manager pointing `Exec` at the
-systemd-target launcher is the same command on every DM). The VM's DM is
+`Exec=icedtea-session-start` and `Type=Application` — installed to
+`/usr/share/wayland-sessions/`, where any display manager that starts Wayland
+sessions finds it. It is not offered as an X11 session: the X server has the
+seat then, and the compositor's unit drops `DISPLAY`, which after a crash names
+its own dead Xwayland. In a window on an X11 desktop the compositor is run by
+hand, for development (see the README). The VM's DM is
 `wdm` (a Wayland DM on VT 7; `wdm-wayland`, `wdm-greeter` and
 `wdm-webkit-greeter`, which provisioning builds from AUR when the box lacks
 them — the public generic/arch box does); provisioning enables `wdm.service`
@@ -156,11 +369,11 @@ and provides wdm's own config (`session/launch/wdm.toml`,
 alongside the entry only because the VM installs from the repo.
 `icedtea-session-start` imports the
 graphical/session variables the user manager needs (`systemctl --user
-import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
+import-environment XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
 greeter when it exits, so the command must block for the session's lifetime.
-The target already stops when the compositor stops (`Requires=`, D3), so the
+The target already stops when the compositor exits for good (D3), so the
 command returns on logout or on the compositor's bounded restart giving up.
 This is the same command a display manager runs on bare metal: the VM's boot
 path and the DE's real boot path are one artifact.
@@ -236,8 +449,8 @@ generated, redistributable image kept in the repo.
 
 - **Provisioning** (`vagrant/provision-system.sh`, `Vagrantfile`): install the
   wait helper, the units to the systemd user unit path, and the wallpaper
-  asset; install the DM-agnostic session entry under *both*
-  `/usr/share/wayland-sessions/` and `/usr/share/xsessions/`; install wdm's
+  asset; install the DM-agnostic session entry under
+  `/usr/share/wayland-sessions/`; install wdm's
   container config (`wdm.toml`) under `/etc/wdm/` and **enable**
   `wdm.service` (never disable `display-manager.service`); drop the
   guest-only renderer environment drop-in; remove the old
@@ -272,12 +485,12 @@ generated, redistributable image kept in the repo.
 |---|---|---|
 | D1 | systemd `--user` units, not a shell script | Matches how real DEs start; gives ordering, bounded restart, and journal logs — the "trust" half — and is the same artifact on bare metal |
 | D2 | Readiness by `icedtea-wait` helper + an env-publisher unit, not `Type=notify` | No libsystemd dependency, no compositor change; the helper also covers bus-name waits the current script fakes with `sleep`, and publishing `WAYLAND_DISPLAY` is the only way separate client units can learn a runtime-chosen socket name |
-| D3 | target `Requires` the compositor; others `Wants` | No compositor means no session; a broken shell must not kill the compositor |
+| D3 | target `Requires` the compositor, which ends it when it exits for good; others `Wants` | No compositor means no session, but one that is about to be restarted is not gone (`BindsTo=` took it to be); a broken shell must not kill the compositor |
 | D4 | Wallpaper: installed default + fallback, not redb seeding | Fixes every fresh install, keeps appearance out of VM-only setup |
 | D5 | Clock: shell timer thread, not toolkit `next_wake()` | Smallest change; reuses existing worker/wake patterns; no toolkit surface change |
 | D6 | Add one time crate for local-time formatting | The workspace has none; local time (not UTC) is required for a desktop clock |
 | D7 | Screenshot assertions as the acceptance gate | Turns "silent death"/black desktop into a loud, automated failure — the fidelity claim is proven, not assumed |
-| D8 | The VM's display manager is the login path, not a tty1 autologin; the DE ships one DM-agnostic session entry installed to both `wayland-sessions/` and `xsessions/`, and provisioning enables the DM | A real display manager makes the VM's login path the one bare metal has, instead of a VM-only bypass that also disabled the DM; keeping the entry a standard `.desktop` (not a wdm- or Wayland-specific file) keeps the DE's session definition display-manager- and protocol-agnostic |
+| D8 | The VM's display manager is the login path, not a tty1 autologin; the DE ships one DM-agnostic session entry installed to `wayland-sessions/`, and provisioning enables the DM | A real display manager makes the VM's login path the one bare metal has, instead of a VM-only bypass that also disabled the DM; keeping the entry a standard `.desktop` (not a wdm-specific file) keeps the DE's session definition display-manager-agnostic |
 | D9 | Automated verification logs in by typing at the greeter with `VBoxManage keyboardputscancode` | The container's DM has no autologin (no config key, no PAM module), so a fully automated gate must drive the greeter; the alternative was a manual login step that is not a one-command gate |
 | D10 | The DM binary/config and the login sequence are **container harness**, not DE architecture | Which display manager the VM runs (wdm), its `wdm.toml`, and the scancode login are properties of this container; they live in `vagrant/`/`session/launch/` for installation only, and nothing in the DE's session layer (the units, the entry, `icedtea-session-start`) names a specific DM |
 
@@ -286,7 +499,7 @@ generated, redistributable image kept in the repo.
 - A unit that exits non-zero is restarted (`Restart=on-failure`), bounded by
   `StartLimitBurst`/`StartLimitIntervalSec`, after which systemd stops trying
   and the unit is visibly `failed` — not silently gone.
-- The compositor's failure stops `icedtea-session.target` (D3); the verification
+- Giving up on the compositor stops `icedtea-session.target` (D3); the verification
   script reports the inactive unit and its journal tail.
 - `icedtea-wait` failing exits the dependent unit non-zero, so a missing
   Wayland socket or bus name surfaces as a failed unit with a timeout message

@@ -648,6 +648,8 @@ impl ComputedStyle {
         env: &ResolveEnv,
         cx: &mut MatchCx,
     ) -> ComputedStyle {
+        #[cfg(test)]
+        RESOLVES.with(|n| n.set(n.get() + 1));
         let root = ComputedStyle::initial(env);
         let parent = parent.unwrap_or(&root);
         let cascaded = cascade(sheet, node, cx);
@@ -780,6 +782,12 @@ impl ComputedStyle {
         }
         style.expect("the chain always contains the node itself")
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many styles have been resolved, each a whole cascade.
+    pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One longhand's computed value: the inheritance rule, the wide keywords and

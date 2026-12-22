@@ -60,13 +60,16 @@ pub fn spawn(
     wake: UnixStream,
     changes: Receiver<Change>,
 ) -> zbus::Result<Connection> {
-    let conn = Connection::session()?;
     let service = ClipboardService {
         snapshot,
         commands,
         wake,
     };
-    conn.object_server().at(CLIP_PATH, service)?;
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()?
+        .serve_at(CLIP_PATH, service)?
+        .build()?;
     conn.request_name(CLIP_BUS_NAME)?;
 
     let emitter = conn.clone();

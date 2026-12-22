@@ -743,7 +743,7 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
     fn measure(
         &mut self,
         node: &Node,
-        _style: &crate::css::computed::ComputedStyle,
+        style: &crate::css::computed::ComputedStyle,
         known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>,
     ) -> taffy::Size<f32> {
@@ -768,11 +768,11 @@ impl<Msg: Clone + 'static> Measure for ControllerMeasure<'_, Msg> {
             .iter_mut()
             .find_map(|root| root.find_mut(node))
         {
-            Some(instance) => instance.controller.measure(room, &mut cx),
+            Some(instance) => instance.controller.measure_styled(room, style, &mut cx),
             // No instance owns this node: a recycling view's pooled row, which
             // is a bare `Node` by design. Its text lives on the row-binding
             // side table instead (`widgets::measure_row`).
-            None => crate::widgets::measure_row(node, room, &mut cx),
+            None => crate::widgets::measure_row(node, style, room, &mut cx),
         };
         match measured {
             Some((w, h)) => taffy::Size {
@@ -2761,14 +2761,143 @@ fn frame_deadline<T>(
     window: Option<Duration>,
     animation: Option<Duration>,
     timers: &[(Duration, T)],
-    controllers: Option<Duration>,
     now: Duration,
 ) -> Option<Duration> {
     let soonest_timer = timers.iter().map(|(at, _)| at.saturating_sub(now)).min();
-    [window, animation, soonest_timer, controllers]
+    [window, animation, soonest_timer]
         .into_iter()
         .flatten()
         .min()
+}
+
+/// What decides when the loop paints, and how long it may sleep.
+///
+/// A paint asks for a `wl_surface.frame` callback, and the callback wakes the
+/// loop: painting on every wakeup is therefore a loop that never sleeps. So a
+/// wakeup has to give a reason. There are three: something happened
+/// ([`FramePump::changed`]), something is due to move, or the last frame moved
+/// the layout, which controllers only get to see on their next tick.
+#[derive(Debug, Default, Clone, Copy)]
+struct FramePump {
+    /// There is something on screen that is out of date. Outlives a paint that
+    /// was deferred for want of a buffer.
+    dirty: bool,
+    /// The last frame was painted for a reason, so one more is owed: its
+    /// layout is what the controllers' next tick reads (a scrollbar's slider,
+    /// a list's row height), and an animation that ended with it still has its
+    /// end to show. Repeats for as long as the layout keeps moving.
+    settle: bool,
+    /// The surface whose `wl_surface.frame` callback the next frame of an
+    /// animation waits for. All surfaces are painted together, and the callback
+    /// of each would make the loop run once for every one of them per refresh.
+    /// And when that was committed.
+    awaiting_frame: Option<(SurfaceTarget, Duration)>,
+    /// When the first thing on screen that moves by itself, an animation or a
+    /// controller, has something new to show.
+    due_at: Option<Duration>,
+}
+
+/// How long an animation waits for a frame callback that does not come, as it
+/// does not for a surface nobody can see, before it moves on without.
+const FRAME_LOST: Duration = Duration::from_millis(100);
+
+impl FramePump {
+    /// How long the loop may sleep for what is animating: `soonest` is how long
+    /// until the first of it changes, `Duration::ZERO` being "on the next
+    /// frame".
+    fn wait(&self, soonest: Option<Duration>) -> Option<Duration> {
+        let soonest = if self.settle {
+            Some(Duration::ZERO)
+        } else {
+            soonest
+        };
+        match soonest {
+            // The callback is the wakeup. Nor would a paint that found no
+            // buffer find one by being repeated: its release wakes the loop.
+            Some(Duration::ZERO) if self.awaiting_frame.is_some() || self.dirty => Some(FRAME_LOST),
+            other => other,
+        }
+    }
+
+    /// Something happened that the screen may not show yet.
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether this wakeup, at `now`, is one to update and paint for.
+    ///
+    /// What moves, and what is owed, waits for the frame callback: until then a
+    /// wakeup is for something else.
+    fn begin(&mut self, now: Duration) -> bool {
+        let is_early = |(_, at): (_, Duration)| now < at.saturating_add(FRAME_LOST);
+        if !self.dirty && self.awaiting_frame.is_some_and(is_early) {
+            return false;
+        }
+        let due = self.due_at.is_some_and(|at| now >= at);
+        // Nothing is owed for a frame that was itself only owed.
+        let owed = std::mem::take(&mut self.settle);
+        let reason = self.dirty || due;
+        self.settle = reason;
+        self.dirty = reason || owed;
+        self.dirty
+    }
+
+    /// The frame of `now` was drawn; `committed` says whether it got a buffer, and
+    /// `moving` which surface has the animation, if any.
+    fn painted(&mut self, committed: bool, moving: SurfaceTarget, now: Duration) {
+        if committed {
+            self.awaiting_frame = Some((moving, now));
+        }
+        self.dirty = !committed;
+    }
+
+    /// The compositor is ready for another frame of `target`.
+    fn frame_done(&mut self, target: SurfaceTarget) {
+        if self.awaiting_frame.is_some_and(|(of, _)| of == target) {
+            self.awaiting_frame = None;
+        }
+    }
+}
+
+/// The surface to pace the frames by: one that moves, the window first.
+fn moving_surface<Msg: Clone + 'static>(rt: &Runtime<Msg>, now: Duration) -> SurfaceTarget {
+    let moves = |anims: &Animations, instances| {
+        anims.next_deadline(now).is_some() || next_controller_deadline(instances, now).is_some()
+    };
+    if moves(&rt.anims, &rt.instances) {
+        return SurfaceTarget::Window;
+    }
+    rt.popups
+        .iter()
+        .find(|popup| moves(&popup.anims, &popup.instances))
+        .map_or(SurfaceTarget::Window, |popup| {
+            SurfaceTarget::Popup(popup.key)
+        })
+}
+
+/// When the first of the animations on the app's surfaces has something to show
+/// that was not there at `shown`, the time of the last frame: `shown` itself
+/// for one that was running then.
+///
+/// Asked of the last frame rather than of now, when one may be over that no
+/// frame has shown the end of: a transition of no length after a delay is never
+/// running at all.
+fn animations_due<'a>(
+    surfaces: impl Iterator<Item = &'a Animations>,
+    shown: Duration,
+) -> Option<Duration> {
+    surfaces
+        .filter_map(|anims| anims.next_deadline(shown))
+        .min()
+        .map(|wait| shown.saturating_add(wait))
+}
+
+/// Where every node of every surface is, to tell whether a frame moved any.
+fn geometry<Msg>(rt: &Runtime<Msg>) -> Vec<Option<crate::layout::Allocation>> {
+    std::iter::once((&rt.root, &rt.layout))
+        .chain(rt.popups.iter().map(|popup| (&popup.root, &popup.layout)))
+        .flat_map(|(root, layout)| root.descendants().map(|node| layout.allocation(&node)))
+        .collect()
 }
 
 /// Append `lines` to `path`, under a `frame <n>` marker, when they differ
@@ -2946,33 +3075,58 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
         // `Window::open`, so the window never paints its first frame. A
         // zero-duration wait on the first iteration only turns that block
         // into an immediate, empty poll -- the rest of the iteration runs
-        // exactly as it would after any other real wakeup, restyles and
-        // paints once, and `paint_with`'s own `wl_surface.frame` request
-        // arms every iteration after this one.
+        // exactly as it would after any other real wakeup, and paints: the
+        // window has shown nothing yet, which is reason enough.
         let mut first_iteration = true;
+        let mut pump = FramePump::default();
+        pump.changed();
+        let mut shown_geometry = Vec::new();
         // Input that waits for what came before it: see below.
         let mut backlog: VecDeque<InputEvent> = VecDeque::new();
         // When the last paint was done.
         let mut last_paint = Duration::ZERO;
+        // The time that what is on screen was animated to.
+        let mut shown_at = Duration::ZERO;
         while !rt.quit && !window.is_closed() {
             let now = clock.now();
+            let controllers = std::iter::once(&rt.instances)
+                .chain(rt.popups.iter().map(|popup| &popup.instances))
+                .filter_map(|instances| next_controller_deadline(instances, now))
+                .min();
+            pump.due_at = [
+                controllers.map(|wait| now.saturating_add(wait)),
+                animations_due(
+                    std::iter::once(&rt.anims).chain(rt.popups.iter().map(|popup| &popup.anims)),
+                    shown_at,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let mut wait = frame_deadline(
                 window.next_deadline(),
-                rt.anims.next_deadline(now),
+                pump.wait(pump.due_at.map(|at| at.saturating_sub(now))),
                 &rt.timers,
-                std::iter::once(&rt.instances)
-                    .chain(rt.popups.iter().map(|popup| &popup.instances))
-                    .filter_map(|instances| next_controller_deadline(instances, now))
-                    .min(),
                 now,
             );
-            if std::mem::take(&mut first_iteration) {
-                wait = Some(wait.unwrap_or(Duration::ZERO));
-            }
-            if !backlog.is_empty() {
+            // What the last pass left for this one is not to be slept on.
+            if std::mem::take(&mut first_iteration)
+                || !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty())
+            {
                 wait = Some(Duration::ZERO);
             }
             let events = window.pump(wait)?;
+            if window.repaint_due() {
+                pump.changed();
+            }
+            for event in &events {
+                match event {
+                    InputEvent::Frame { target, .. } => pump.frame_done(*target),
+                    // Its messages, if any, are the news.
+                    InputEvent::FdReady(_) => {}
+                    _ => pump.changed(),
+                }
+            }
 
             // M5-D2 §3: inbox first, then `on_fd`, then the input batch.
             drain_inbox(&self, &mut rt);
@@ -3045,6 +3199,16 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fired.into_iter().map(|(_, f)| f()).collect()
             };
             rt.queue.extend(due);
+
+            if !(backlog.is_empty() && rt.queue.is_empty() && rt.cmds.is_empty()) {
+                pump.changed();
+            }
+            // Woken for nothing, as by the callback of the last frame there
+            // was a reason for: go back to sleep, and leave what is on screen.
+            if !pump.begin(now) {
+                continue;
+            }
+            shown_at = now;
 
             let ticked = tick_surfaces(
                 &mut rt,
@@ -3207,6 +3371,12 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 write_probe_report(path, &lines, &mut reported, &mut probe_frame);
             }
 
+            let now_geometry = geometry(&rt);
+            if now_geometry != shown_geometry {
+                shown_geometry = now_geometry;
+                pump.settle = true;
+            }
+
             let styles = &rt.styles;
             let layout = &rt.layout;
             let anims = &mut rt.anims;
@@ -3216,7 +3386,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             let env = &rt.env;
             let fonts_ref = &mut fonts;
             let icons_ref = &mut icons;
-            window.paint_with(|surface| {
+            let mut committed = window.paint_with(|surface| {
                 let mut cx = PaintCx {
                     env,
                     colors: &sheet.colors,
@@ -3253,7 +3423,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 let popup = &mut rt.popups[index];
                 let fonts_ref = &mut fonts;
                 let icons_ref = &mut icons;
-                window.paint_popup_with(key, |surface| {
+                committed &= window.paint_popup_with(key, |surface| {
                     let mut cx = PaintCx {
                         env,
                         colors: &sheet.colors,
@@ -3283,6 +3453,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             last_paint = clock.now();
+            pump.painted(committed, moving_surface(&rt, now), now);
 
             if let Some(hook) = self.frame_hook.as_mut() {
                 // `Window::probe_points`/`allocation` read `Window`'s own
@@ -3971,6 +4142,73 @@ mod tests {
             ))
     }
 
+    /// A repaint costs one style for each node, however often the layout has a
+    /// node measured, and never a pass over the whole surface for a box on it.
+    ///
+    /// A popover of thirty such rows once took four seconds to repaint.
+    // Mutation check: resolve the style in `measure_row`, build every layout in
+    // `Layouts::fit`, or clip in `paint_layer`, `paint_outset`, `paint_inset` or
+    // `paint_borders`.
+    #[test]
+    fn repainting_a_list_of_rows_repeats_no_work() {
+        const ROWS: usize = 10;
+        let sheet = "window { background-color: #ffffff; }
+            button {
+                border: 1px solid #000000; border-bottom: 2px solid #ff0000;
+                border-radius: 5px; padding: 3px;
+                background-image: linear-gradient(#ffffff, #aaaaaa), image(#dddddd);
+                box-shadow: 0 1px 4px #000000, 0 1px #888888, inset 0 1px 3px #ffffff,
+                            inset 0 1px #eeeeee;
+            }";
+        let counts = || {
+            (
+                crate::css::computed::RESOLVES.get(),
+                crate::text::LAYOUTS_BUILT.get(),
+                crate::paint::geometry::SURFACE_CLIPS.get(),
+            )
+        };
+        let view = |_: &Model| {
+            (0..ROWS).fold(
+                crate::view::builders::box_::<Count>(
+                    crate::widgets::Orientation::Vertical,
+                    Vec::new(),
+                ),
+                |list, row| {
+                    list.child(crate::view::builders::box_(
+                        crate::widgets::Orientation::Horizontal,
+                        vec![
+                            crate::view::builders::button(&format!("button {row}")),
+                            crate::view::builders::label(&format!("a label for row {row}")),
+                        ],
+                    ))
+                },
+            )
+        };
+        let run = |frames: usize| {
+            let before = counts();
+            App::new(Model { n: 0 }, update, view)
+                .with_sheet(CompiledSheet::compile(sheet))
+                .with_fonts(crate::text::FontDatabase::probe_only())
+                .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                    "hicolor",
+                    vec![],
+                ))
+                .run_offscreen(
+                    (200, 400),
+                    Rc::new(crate::anim::ManualClock::new()),
+                    (0..frames).map(|_| ScriptStep::Capture).collect(),
+                )
+                .expect("the offscreen loop runs");
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        };
+        let (one, two) = (run(1), run(2));
+        // The window, the list, and a row, a button, its label and a label.
+        assert_eq!(two.0 - one.0, 2 + ROWS * 4, "styles resolved");
+        assert_eq!(two.1 - one.1, 0, "paragraphs laid out");
+        assert_eq!(two.2, 0, "clips over the whole surface");
+    }
+
     #[test]
     fn a_scripted_message_folds_through_update_and_reaches_the_view() {
         let clock = Rc::new(crate::anim::ManualClock::new());
@@ -4165,9 +4403,9 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_deadline_folds_animations_timers_and_controllers() {
+    fn the_frame_deadline_folds_the_window_animations_and_timers() {
         // `App::run`'s wait is `min(window deadline, animation deadline,
-        // timer deadline, controller deadline)`. The pure computation is
+        // timer deadline)`, controllers being animations here. The pure computation is
         // exercised here; the socket half is Task 18's e2e.
         let now = Duration::from_millis(100);
         assert_eq!(
@@ -4175,7 +4413,6 @@ mod tests {
                 Some(Duration::from_millis(16)),
                 Some(Duration::from_millis(8)),
                 &[(Duration::from_millis(150), ())],
-                Some(Duration::from_millis(30)),
                 now,
             ),
             Some(Duration::from_millis(8))
@@ -4183,11 +4420,131 @@ mod tests {
         // A timer already due is "now", not "spin": ZERO is a legitimate
         // answer and the loop must not treat it as an error.
         assert_eq!(
-            frame_deadline(None, None, &[(Duration::from_millis(50), ())], None, now),
+            frame_deadline(None, None, &[(Duration::from_millis(50), ())], now),
             Some(Duration::ZERO)
         );
         // Nothing pending: block until an event arrives.
-        assert_eq!(frame_deadline::<()>(None, None, &[], None, now), None);
+        assert_eq!(frame_deadline::<()>(None, None, &[], now), None);
+    }
+
+    #[test]
+    fn a_frame_nobody_has_a_reason_for_is_not_painted() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now), "the change is painted");
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(now), "and the layout it left is settled");
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(!pump.begin(now), "and that is all");
+        assert_eq!(pump.wait(None), None, "with nothing left to wake up for");
+    }
+
+    #[test]
+    fn an_animation_is_paced_by_the_frame_callback_and_painted_to_its_end() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        pump.due_at = Some(now);
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        assert_eq!(
+            pump.wait(Some(Duration::ZERO)),
+            Some(FRAME_LOST),
+            "the callback wakes the loop, not a zero wait"
+        );
+        // It ends between two frames: the end is still to be shown.
+        pump.due_at = None;
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(!pump.begin(now));
+    }
+
+    /// As by the callback of another surface, or a message that says nothing.
+    #[test]
+    fn a_wakeup_for_nothing_does_not_paint_an_animation_ahead_of_its_frame() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump {
+            due_at: Some(now),
+            ..FramePump::default()
+        };
+        assert!(pump.begin(now));
+        pump.painted(true, SurfaceTarget::Window, now);
+        let soon = now + Duration::from_millis(5);
+        assert!(!pump.begin(soon), "its frame is not over");
+        assert!(!pump.begin(soon), "nor is what is owed for it");
+        // What happened is shown at once.
+        pump.changed();
+        assert!(pump.begin(soon));
+        pump.painted(true, SurfaceTarget::Window, soon);
+        assert!(!pump.begin(soon));
+        let mut lost = pump;
+        pump.frame_done(SurfaceTarget::Window);
+        assert!(pump.begin(soon), "the next frame");
+        assert!(lost.begin(soon + FRAME_LOST), "no callback comes");
+    }
+
+    /// The callbacks of the others come at the same refresh, or at that of
+    /// another monitor.
+    #[test]
+    fn only_the_surface_that_moves_paces_an_animation() {
+        let popup = SurfaceTarget::Popup(PopupKey(1));
+        for (moving, other) in [
+            (SurfaceTarget::Window, popup),
+            (popup, SurfaceTarget::Window),
+        ] {
+            let mut pump = FramePump::default();
+            pump.changed();
+            pump.begin(Duration::ZERO);
+            pump.painted(true, moving, Duration::ZERO);
+            pump.frame_done(other);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(FRAME_LOST));
+            pump.frame_done(moving);
+            assert_eq!(pump.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+        }
+    }
+
+    /// However long the frame before it took to paint.
+    #[test]
+    fn the_end_of_an_animation_is_due_though_it_is_over() {
+        let sheet = CompiledSheet::compile(
+            "button { color: #000; transition: color 0s 300ms; } button.on { color: #f00; }",
+        );
+        let env = ResolveEnv::default();
+        let button = Node::new("button");
+        let mut styles = crate::view::render::StyleMap::new();
+        let mut anims = Animations::new();
+        let toggled = Duration::from_secs(1);
+        for (class, now) in [(None, Duration::ZERO), (Some("on"), toggled)] {
+            if let Some(class) = class {
+                button.add_class(class);
+            }
+            crate::view::render::restyle_tree(&button, &sheet, &env, &mut styles, &mut anims, now);
+        }
+        let end = toggled + Duration::from_millis(300);
+        assert_eq!(anims.next_deadline(end), None, "it never runs");
+        let mut pump = FramePump {
+            due_at: animations_due(std::iter::once(&anims), toggled),
+            ..FramePump::default()
+        };
+        assert_eq!(pump.due_at, Some(end));
+        assert!(!pump.begin(end - Duration::from_millis(1)));
+        assert!(pump.begin(end + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_paint_that_found_no_buffer_is_owed_until_one_is_free() {
+        let now = Duration::from_millis(100);
+        let mut pump = FramePump::default();
+        pump.changed();
+        assert!(pump.begin(now));
+        pump.painted(false, SurfaceTarget::Window, now);
+        assert_ne!(pump.wait(None), Some(Duration::ZERO), "without spinning");
+        assert!(pump.begin(now), "still owed");
     }
 
     #[test]
@@ -4240,6 +4597,133 @@ mod tests {
             whole(1),
             "the click never incremented the counter"
         );
+    }
+
+    /// A label is shaped with its node's own font: size and weight from CSS,
+    /// its own or inherited, change its box.
+    ///
+    /// Mutation check: have `ControllerMeasure::measure` call `measure`
+    /// instead of `measure_styled`; every label is the same size. Restore.
+    #[test]
+    fn a_label_is_as_big_as_its_css_font() {
+        use crate::view::builders::{box_, label};
+        let app = App::new(
+            (),
+            |_m: &mut (), _msg: ()| Cmd::None,
+            |_m: &()| {
+                let row = |class: &str| {
+                    box_(
+                        crate::widgets::types::Orientation::Horizontal,
+                        [label("the same words").id(class)],
+                    )
+                    .class(class)
+                };
+                box_(
+                    crate::widgets::types::Orientation::Vertical,
+                    ["plain", "small", "big", "bold"].map(row),
+                )
+            },
+        );
+        let sheet = CompiledSheet::compile(
+            "label { font-size: 16px } #small { font-size: 0.5em } \
+             #big { font-size: 32px } #bold { font-weight: bold }",
+        );
+        let probe = app
+            .probe(
+                (600, 400),
+                sheet,
+                FontDatabase::new(),
+                IconTheme::with_name_and_roots("hicolor", Vec::new()),
+                Rc::new(ManualClock::new()),
+            )
+            .expect("probe lays out");
+        let rows = &probe.instances()[0].children;
+        let size = |row: usize| {
+            let node = &rows[row].children[0].node;
+            let b = probe.allocation(node).expect("laid out").border_box;
+            (b.width, b.height)
+        };
+        let (plain, small, big, bold) = (size(0), size(1), size(2), size(3));
+        assert!(
+            small.0 < plain.0 * 0.7 && small.1 < plain.1,
+            "{small:?} {plain:?}"
+        );
+        assert!(
+            big.0 > plain.0 * 1.6 && big.1 > plain.1 * 1.6,
+            "{big:?} {plain:?}"
+        );
+        assert!(bold.0 > plain.0, "{bold:?} {plain:?}");
+    }
+
+    /// Whatever is typed into is laid out in the font of its node, and once: not
+    /// for every width the layout tries, nor again in the next frame.
+    // Mutation check: build every layout in `Layouts::fit`, or drop one of the
+    // `measure_styled`s.
+    #[test]
+    fn an_edited_text_is_shaped_in_its_css_font_and_only_when_it_changes() {
+        use crate::view::builders::{
+            editable_label, entry, password_entry, search_entry, spin_button, text_view,
+        };
+        type Widget = fn() -> View<()>;
+        let widgets: [(&str, Widget); 6] = [
+            ("entry", || entry("some text")),
+            ("search", || search_entry("some text")),
+            ("password", || password_entry("some text")),
+            ("spin", || spin_button(1234.0, 0.0, 9999.0)),
+            ("editable", || editable_label("some text")),
+            ("text", || {
+                text_view("some text that is long enough to wrap")
+                    .prop(PropName::Wrap, crate::view::Prop::Enum(1))
+            }),
+        ];
+        for (name, widget) in widgets {
+            let app = || {
+                App::new(
+                    (),
+                    |(): &mut (), (): ()| Cmd::None,
+                    move |(): &()| {
+                        crate::view::builders::box_(
+                            crate::widgets::Orientation::Vertical,
+                            vec![crate::view::builders::box_(
+                                crate::widgets::Orientation::Horizontal,
+                                vec![widget().id("it")],
+                            )],
+                        )
+                    },
+                )
+            };
+            let icons = || IconTheme::with_name_and_roots("hicolor", Vec::new());
+            let height = |size: u32| {
+                let sheet = CompiledSheet::compile(&format!("window {{ font-size: {size}px; }}"));
+                let clock = Rc::new(ManualClock::new());
+                let probe = app()
+                    .probe((200, 400), sheet, FontDatabase::new(), icons(), clock)
+                    .expect("probe lays out");
+                let it = probe
+                    .root()
+                    .descendants()
+                    .find(|node| node.id().is_some_and(|id| id.as_str() == "it"))
+                    .expect("the widget");
+                probe.allocation(&it).expect("laid out").border_box.height
+            };
+            assert!(height(40) > height(20) * 1.5, "{name} ignores its font");
+
+            let built = |frames: usize| {
+                let before = crate::text::LAYOUTS_BUILT.get();
+                app()
+                    .with_sheet(CompiledSheet::compile("window { font-size: 20px; }"))
+                    .with_fonts(FontDatabase::new())
+                    .with_icons(icons())
+                    .run_offscreen(
+                        (200, 400),
+                        Rc::new(ManualClock::new()),
+                        (0..frames).map(|_| ScriptStep::Capture).collect(),
+                    )
+                    .expect("the offscreen loop runs");
+                crate::text::LAYOUTS_BUILT.get() - before
+            };
+            assert_eq!(built(3), built(1), "{name} is shaped again every frame");
+        }
     }
 
     /// `probe` must run the *same* pipeline `run` does — view, reconcile,

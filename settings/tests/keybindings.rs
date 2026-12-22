@@ -542,6 +542,9 @@ fn escape_cancels_a_capture() {
                 s.lines().join("\n")
             )
         });
+    // Cancelled before its frame, the capture would leave no change of layout to
+    // wait for below.
+    s.wait_for_layout_after("msg CaptureArmed(\"close\")");
     s.keyboard.key_press(KEY_ESC);
     s.keyboard.pump();
 

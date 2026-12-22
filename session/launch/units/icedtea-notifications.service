@@ -1,6 +1,8 @@
 [Unit]
 Description=icedtea notification daemon (org.freedesktop.Notifications)
 Documentation=https://github.com/quinnjr/icedtea
+# Ends with the session.
+PartOf=icedtea-session.target
 StartLimitBurst=5
 StartLimitIntervalSec=60
 

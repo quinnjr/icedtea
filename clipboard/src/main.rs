@@ -6,6 +6,7 @@
 //! thread and the zbus service on its own, message-passing only.
 
 use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use icedtea_clipboard::{history, manager, service};
@@ -14,7 +15,7 @@ use wayland_client::Connection;
 /// Max unpinned history entries kept.
 const HISTORY_MAX: usize = 50;
 
-fn main() {
+fn main() -> ExitCode {
     let conn = Connection::connect_to_env().expect("no Wayland display (is WAYLAND_DISPLAY set?)");
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -26,8 +27,10 @@ fn main() {
     let _dbus = service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx)
         .expect("failed to register org.icedtea.Clipboard (session bus? another daemon?)");
 
-    // Runs until the Wayland connection dies.
-    manager::run(
+    // Runs until the Wayland connection dies. That is a failure, whatever the
+    // compositor went away for: the unit restarts only what failed, and waits
+    // for the next compositor before it does.
+    let ended = manager::run(
         conn,
         history::History::new(HISTORY_MAX),
         cmd_rx,
@@ -35,4 +38,9 @@ fn main() {
         wake_read,
         snapshot,
     );
+    if let Err(err) = ended {
+        eprintln!("icedtea-clipboard: the Wayland connection ended: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

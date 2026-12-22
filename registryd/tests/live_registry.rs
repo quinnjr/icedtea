@@ -179,6 +179,37 @@ fn live_set_get_watch_and_spec() {
         }
     }
 
+    // A replace is one commit and one signal, which names what it removed.
+    let before = registry.seq().expect("seq");
+    let seq = registry
+        .replace(
+            &["/apps/icedtea-registry-test".to_string()],
+            &[("/apps/icedtea-registry-test/thing".into(), Value::Uint(2))],
+        )
+        .expect("replace");
+    assert_eq!(seq, before + 1);
+    let (mut changes, _seq) = rx
+        .recv_timeout(SIGNAL_TIMEOUT)
+        .expect("a Changed signal for the replace");
+    changes.sort();
+    assert_eq!(
+        changes,
+        [
+            ("/apps/icedtea-registry-test/other".to_string(), false),
+            ("/apps/icedtea-registry-test/thing".to_string(), true),
+        ]
+    );
+
+    // A second daemon leaves the name alone, and cleanly: its unit restarts
+    // what failed. The same user's, so it is after the same file.
+    let status = Command::new(daemon_binary())
+        .env("XDG_CONFIG_HOME", config_home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run a second icedtea-registryd");
+    assert_eq!(status.code(), Some(0));
+
     // Clean up the test's own keys.
     let _ = registry.reset("/apps/icedtea-registry-test");
 }

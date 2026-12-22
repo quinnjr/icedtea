@@ -108,10 +108,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinnerC {
         Vec::new()
     }
 
-    /// One frame while spinning; nothing at all when stopped. `Duration::ZERO`
-    /// is never returned — a stopped spinner must not pin the event loop.
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.spinning.then(|| now + Duration::from_millis(16))
+    /// Every frame while spinning; nothing at all when stopped.
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        self.spinning.then_some(Duration::ZERO)
     }
 
     fn on_event(&mut self, _ev: &Event, _cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

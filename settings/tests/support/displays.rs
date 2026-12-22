@@ -61,7 +61,7 @@ pub const REACT: Duration = Duration::from_secs(60);
 pub const BOOT: Duration = Duration::from_secs(60);
 
 /// How long a polling loop sleeps between samples.
-const POLL: Duration = Duration::from_millis(25);
+pub const POLL: Duration = Duration::from_millis(25);
 
 /// One `probe <label> <x> <y>` line.
 #[derive(Clone, Debug, PartialEq, Eq)]

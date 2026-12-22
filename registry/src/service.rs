@@ -155,19 +155,26 @@ impl RegistryIface {
 
     /// Atomic batch set — one transaction, one `seq`, one `Changed`.
     fn set_many(&self, changes: Vec<(String, u8, Vec<u8>)>) -> Result<u64, zbus::fdo::Error> {
-        let store = self.store();
-        let mut decoded = Vec::with_capacity(changes.len());
-        for (path, tag, value) in &changes {
-            decoded.push((path.clone(), decode_checked(value, *tag).map_err(to_fdo)?));
-        }
-        let commit = store.set_many(&decoded).map_err(to_fdo)?;
-        let paths = changes.into_iter().map(|(p, _, _)| (p, true)).collect();
-        drop(store);
-        let _ = self.changes.send(Change {
-            seq: commit.seq,
-            changes: paths,
-        });
-        Ok(commit.seq)
+        self.replace(Vec::new(), changes)
+    }
+
+    /// Atomic batch set that also removes everything else under `roots` — one
+    /// transaction, one `seq`, one `Changed`.
+    fn replace(
+        &self,
+        roots: Vec<String>,
+        changes: Vec<(String, u8, Vec<u8>)>,
+    ) -> Result<u64, zbus::fdo::Error> {
+        self.commit((|| {
+            let mut decoded = Vec::with_capacity(changes.len());
+            for (path, tag, value) in changes {
+                decoded.push((path, decode_checked(&value, tag)?));
+            }
+            let (commit, removed) = self.store().replace(&roots, &decoded)?;
+            let set = decoded.into_iter().map(|(path, _)| (path, true));
+            let gone = removed.into_iter().map(|path| (path, false));
+            Ok((commit, set.chain(gone).collect()))
+        })())
     }
 
     /// Atomic batch unset.
@@ -220,6 +227,13 @@ impl RegistryIface {
     }
 }
 
+/// Whether a registry daemon is on the session bus already.
+pub fn is_served() -> zbus::Result<bool> {
+    let conn = Connection::session()?;
+    let name = zbus::names::BusName::try_from(REGISTRY_BUS_NAME)?;
+    Ok(zbus::blocking::fdo::DBusProxy::new(&conn)?.name_has_owner(name)?)
+}
+
 /// Register the interface, claim [`REGISTRY_BUS_NAME`], and start the emitter
 /// thread. Name conflict is fatal-but-clean (mirrors the notifications daemon).
 pub fn spawn(
@@ -227,13 +241,15 @@ pub fn spawn(
     changes_rx: crossbeam_channel::Receiver<Change>,
     changes_tx: Sender<Change>,
 ) -> Result<Connection, SpawnError> {
-    let conn = Connection::session()?;
     let iface = RegistryIface {
         store,
         changes: changes_tx,
     };
-    conn.object_server()
-        .at(REGISTRY_PATH, iface)
+    // `serve_at`, not `object_server().at()`: calls that came right after the name
+    // was claimed could get lost with that, and their callers wait for ever.
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.serve_at(REGISTRY_PATH, iface))
+        .and_then(|builder| builder.build())
         .map_err(SpawnError::Bus)?;
 
     let name_taken = || {

@@ -98,7 +98,8 @@ fn a_headless_compositor_boots_runs_and_stops() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),
@@ -977,7 +978,8 @@ fn a_decoded_wallpaper_gets_one_buffer_node_per_output() {
     state.wayland.attach(runtime.clone());
 
     let background = runtime
-        .add_rect(
+        .add_rect_in_band(
+            wlr::Band::Background,
             1,
             1,
             icedtea_compositor::render::wallpaper_color(&state.config.appearance),

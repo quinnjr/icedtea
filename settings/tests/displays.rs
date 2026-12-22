@@ -107,15 +107,25 @@ fn displays_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme() {
 fn the_canvas_paints_its_own_backdrop() {
     let mut driver = SettingsDriver::open(TEST_THEME, "displays");
     assert!(driver.wait_state("displays.dirty", "false", REACT));
-    let canvas = driver.alloc("displays_canvas");
-    let footer = driver.alloc("displays_footer");
+    let expected = canvas_bg_rgb();
     // Just inside the canvas rect's top-left corner: within the margin band
     // every layout leaves around the content (`state::CANVAS_MARGIN`, 16
     // canvas px), so no head tile ever reaches it regardless of how many
     // heads the harness advertises.
-    let expected = canvas_bg_rgb();
+    //
+    // Where that is gets read again for every look: the page moves down as its
+    // first frames settle, and the canvas is no longer where the first had it.
+    let started = std::time::Instant::now();
+    let inside = loop {
+        let canvas = driver.alloc("displays_canvas");
+        let inside = driver.pixel(canvas.x + 4, canvas.y + 4);
+        if support::matches(inside, expected) || started.elapsed() >= REACT {
+            break inside;
+        }
+        std::thread::sleep(support::POLL);
+    };
+    let footer = driver.alloc("displays_footer");
     let page = driver.pixel(footer.x + 2, footer.y + footer.h / 2);
-    let inside = driver.pixel(canvas.x + 4, canvas.y + 4);
     assert!(
         support::matches(inside, expected),
         "the canvas backdrop {inside:?} does not match CANVAS_BG {expected:?} \

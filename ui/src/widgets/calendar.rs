@@ -34,6 +34,8 @@
 
 use crate::css::node::{Node, PseudoStates};
 use crate::layout::Rect;
+use crate::paint::fill_paint;
+use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Kind, Prop, PropName, Props, View};
 use crate::widgets::{PointerState, content_rect_local, shift_event};
@@ -95,6 +97,30 @@ pub const HEADER_HEIGHT: f32 = 32.0;
 /// One day cell's side, in px — GTK's own `GtkCalendar` day-cell minimum.
 pub const DAY_CELL: f32 = 24.0;
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The texts of a calendar, laid out: what they were laid out for, the header's
+/// and one per day.
+struct Texts {
+    style: TextStyle,
+    shown: (i32, u32),
+    header: TextLayout,
+    days: Vec<TextLayout>,
+}
+
 /// `Kind::Calendar`'s controller.
 pub struct CalendarC {
     /// The `(year, month)` currently displayed.
@@ -118,6 +144,8 @@ pub struct CalendarC {
     /// actually pressed would never see `was == true`. A latch per cell is
     /// also what GTK has, one gesture per day widget.
     pointers: Vec<PointerState>,
+    /// What was painted last.
+    texts: Option<Texts>,
 }
 
 impl CalendarC {
@@ -256,6 +284,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
             grid,
             day_nodes: Vec::new(),
             pointers: Vec::new(),
+            texts: None,
         };
         this.rebuild();
         this
@@ -300,6 +329,82 @@ impl<Msg: Clone + 'static> Controller<Msg> for CalendarC {
         )]
         let height = HEADER_HEIGHT + self.week_rows() as f32 * DAY_CELL;
         Some((7.0 * DAY_CELL, height))
+    }
+
+    fn paint(
+        &mut self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        alloc: &crate::layout::Allocation,
+        style: &crate::css::computed::ComputedStyle,
+        cx: &mut crate::view::controller::PaintCx<'_>,
+    ) -> bool {
+        // The header and the day labels have no box of their own (see
+        // `measure`), so this is the only place that draws them, in the
+        // widget's own colour and in the cells that `on_event` hit-tests.
+        let content = alloc.content_box;
+        if content.is_empty() {
+            return false;
+        }
+        let font = TextStyle::from_computed(style);
+        let texts = match self.texts.take() {
+            Some(texts) if texts.style == font && texts.shown == self.shown => texts,
+            _ => {
+                let mut lay_out = |text: &str| {
+                    TextLayout::build(text, &font, cx.fonts, None, WrapMode::None, Ellipsize::None)
+                };
+                let (year, month) = self.shown;
+                let name = MONTHS[(month.clamp(1, 12) - 1) as usize];
+                Texts {
+                    header: lay_out(&format!("{name} {year}")),
+                    days: (1..=Self::days_in_month(year, month))
+                        .map(|day| lay_out(&day.to_string()))
+                        .collect(),
+                    shown: self.shown,
+                    style: font,
+                }
+            }
+        };
+        let color = style.color();
+        let mut centred = |text: &TextLayout, cell: Rect| {
+            let (width, height) = text.size();
+            let at = (
+                cell.x + (cell.width - width) / 2.0,
+                cell.y + (cell.height - height) / 2.0,
+            );
+            text.draw(canvas, at, color);
+        };
+        let header = Rect::new(
+            content.x,
+            content.y,
+            content.width,
+            HEADER_HEIGHT.min(content.height),
+        );
+        centred(&texts.header, header);
+        for (day, text) in (1..).zip(&texts.days) {
+            let Some(cell) = self.day_cell(content, day) else {
+                continue;
+            };
+            centred(text, cell);
+        }
+        for (day, node) in (1..).zip(&self.day_nodes) {
+            let Some(cell) = self.day_cell(content, day) else {
+                continue;
+            };
+            if node.states().contains(PseudoStates::SELECTED) {
+                let tint = crate::css::value::Rgba {
+                    a: color.a * 0.3,
+                    ..color
+                };
+                canvas.draw_rect(&cell.to_skia(), &fill_paint(tint));
+            }
+            // Adwaita's `label.today { box-shadow: inset 0 -2px }`.
+            if (self.marks >> day) & 1 == 1 {
+                let line = Rect::new(cell.x, cell.bottom() - 2.0, cell.width, 2.0);
+                canvas.draw_rect(&line.to_skia(), &fill_paint(color));
+            }
+        }
+        self.texts = Some(texts);
+        true
     }
 
     fn on_event(&mut self, ev: &Event, cx: &mut EventCx<'_, Msg>) -> Vec<Msg> {

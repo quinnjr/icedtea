@@ -3,6 +3,9 @@ Description=icedtea shell (panel)
 Documentation=https://github.com/quinnjr/icedtea
 After=icedtea-wayland-env.service icedtea-clipboard.service
 Wants=icedtea-wayland-env.service icedtea-clipboard.service
+# Ends with the session: left behind, it would be restarted without a
+# compositor, and bring that up again where there is nobody logged in.
+PartOf=icedtea-session.target
 StartLimitBurst=5
 StartLimitIntervalSec=60
 

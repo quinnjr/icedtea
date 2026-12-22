@@ -64,12 +64,17 @@ fn the_target_pulls_in_every_component() {
     let target =
         std::fs::read_to_string(units_dir().join("icedtea-session.target")).expect("target file");
     // The compositor is the one hard dependency: a desktop without a
-    // compositor is no session, so its exit stops the target.
+    // compositor is no session. Not BindsTo=, which ends the target while a
+    // crashed compositor's apps are being killed, before its restart.
     assert!(
-        target.contains("Requires=icedtea-compositor.service"),
-        "the session target must hard-require the compositor"
+        target
+            .lines()
+            .any(|line| line == "Requires=icedtea-compositor.service")
+            && !target.lines().any(|line| line.starts_with("BindsTo=")),
+        "the session target must need the compositor, and outlive its crash"
     );
     for unit in [
+        "icedtea-registryd.service",
         "icedtea-wayland-env.service",
         "icedtea-notifications.service",
         "icedtea-clipboard.service",
@@ -79,6 +84,103 @@ fn the_target_pulls_in_every_component() {
         assert!(
             target.contains(&format!("Wants={unit}")),
             "the session target must want {unit}"
+        );
+    }
+}
+
+/// Logging out is the compositor exiting: the target ends with it, and
+/// everything else with the target. A service left behind restarts, for want of
+/// a compositor, and its dependencies bring one up with nobody logged in.
+#[test]
+fn everything_ends_with_the_session() {
+    for file in unit_files() {
+        let unit = std::fs::read_to_string(&file).expect("unit file");
+        assert!(
+            file.extension().is_some_and(|ext| ext == "target")
+                // What ends it.
+                || file.ends_with("icedtea-session-end.service")
+                || unit
+                    .lines()
+                    .any(|line| line == "PartOf=icedtea-session.target"),
+            "{} outlives the session",
+            file.display()
+        );
+    }
+    let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("compositor unit");
+    let has = |unit: &str, line: &str| unit.lines().any(|l| l == line);
+    // A logout: the compositor exits by itself, and $MAINPID is gone.
+    assert!(has(
+        &compositor,
+        "ExecStop=-/bin/sh -c '[ -n \"$$MAINPID\" ] || \
+         exec systemctl --user --no-block stop icedtea-session.target'"
+    ));
+    // Giving up, but not the pause before a restart.
+    assert!(has(&compositor, "OnFailure=icedtea-session-end.service"));
+    assert!(has(&compositor, "RestartMode=direct"));
+    let end =
+        std::fs::read_to_string(units_dir().join("icedtea-session-end.service")).expect("end unit");
+    // An app that had to be killed is no reason to end the next login.
+    assert!(has(
+        &end,
+        "ExecStart=/bin/sh -c '[ \"$$MONITOR_SERVICE_RESULT\" = timeout ] || \
+         exec systemctl --user --no-block stop icedtea-session.target'"
+    ));
+    // It gives up on slow crashes too: a core to dump, an app to kill.
+    assert!(has(&compositor, "StartLimitBurst=5"));
+    assert!(has(&compositor, "StartLimitIntervalSec=180"));
+    // The name published for the clients is still there at a restart.
+    assert!(has(
+        &compositor,
+        "UnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY"
+    ));
+    // Neither end nor restart waits 90 s for an app that ignores SIGTERM.
+    assert!(has(&compositor, "TimeoutStopSec=10"));
+    // Nor 10 s for every open terminal: an interactive shell ignores it.
+    assert!(has(&compositor, "SendSIGHUP=yes"));
+}
+
+/// The compositor takes the seat, which an X server would have, and its unit
+/// drops `DISPLAY`.
+#[test]
+fn no_x11_display_manager_offers_the_session() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vagrant/provision-system.sh");
+    let script = std::fs::read_to_string(script).expect("provisioning script");
+    let uses: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.starts_with('#') && line.contains("xsessions"))
+        .collect();
+    assert_eq!(uses, ["rm -f /usr/share/xsessions/icedtea.desktop"]);
+}
+
+#[test]
+fn the_registry_is_served_before_anything_opens_it() {
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-registryd.service"))
+        .expect("registryd unit");
+    // Whoever finds no daemon opens the store itself and locks out the rest:
+    // the compositor did, and the shell lost every pin. `Before=` alone only
+    // orders the forks; the bus name is what a client looks for.
+    assert!(unit.contains("Type=dbus"), "readiness must be the bus name");
+    assert!(
+        unit.contains(&format!("BusName={}", icedtea_registry::REGISTRY_BUS_NAME)),
+        "the unit must wait for the registry's real bus name"
+    );
+    let before = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Before="))
+        .expect("an ordering");
+    for file in unit_files() {
+        let name = file.file_name().expect("a name").to_string_lossy();
+        let is_client = name.ends_with(".service")
+            && !matches!(
+                &*name,
+                "icedtea-registryd.service"
+                    | "icedtea-wayland-env.service"
+                    | "icedtea-session-end.service"
+            );
+        assert!(
+            !is_client || before.split_whitespace().any(|unit| unit == name),
+            "{name} may start before the registry daemon"
         );
     }
 }
@@ -101,6 +203,20 @@ fn the_session_daemon_waits_for_the_compositor_bus_name() {
     );
 }
 
+/// Nothing else locks the screen. However it ends, and however often, it is back.
+#[test]
+fn the_session_daemon_is_never_given_up_on() {
+    let unit =
+        std::fs::read_to_string(units_dir().join("icedtea-session.service")).expect("session unit");
+    for line in [
+        "Restart=always",
+        "StartLimitIntervalSec=0",
+        "RestartMaxDelaySec=30",
+    ] {
+        assert!(unit.lines().any(|found| found == line), "{line}");
+    }
+}
+
 #[test]
 fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
     let unit = std::fs::read_to_string(units_dir().join("icedtea-wayland-env.service"))
@@ -116,4 +232,30 @@ fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
         unit.contains("ExecStop=") && unit.contains("unset-environment WAYLAND_DISPLAY"),
         "the publisher must clear the stale WAYLAND_DISPLAY on stop"
     );
+    // systemd does not tell PartOf= units of a direct restart, which is how the
+    // compositor recovers from a crash.
+    let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("compositor unit");
+    assert!(
+        compositor
+            .lines()
+            .any(|line| line.starts_with("ExecStartPost=-")
+                && line.ends_with("--no-block try-restart icedtea-wayland-env.service")),
+        "a compositor that crashed must have its new socket published"
+    );
+}
+
+/// Where the compositor records that the session is locked: kept while it is
+/// restarted, gone with the session, and nobody else's to change.
+#[test]
+fn the_lock_record_outlives_a_compositor_and_not_a_session() {
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("read the compositor's unit");
+    for line in [
+        "RuntimeDirectory=icedtea-compositor",
+        "RuntimeDirectoryMode=0700",
+        "RuntimeDirectoryPreserve=restart",
+    ] {
+        assert!(unit.lines().any(|l| l == line), "{line}");
+    }
 }

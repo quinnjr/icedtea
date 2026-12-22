@@ -265,15 +265,8 @@ impl<Msg: Clone + 'static> Controller<Msg> for ExpanderC {
         Vec::new()
     }
 
-    fn next_deadline(&self, now: Duration) -> Option<Duration> {
-        self.started.map(|started| {
-            let end = started + DURATION;
-            if now >= end {
-                Duration::ZERO
-            } else {
-                end - now
-            }
-        })
+    fn next_deadline(&self, _now: Duration) -> Option<Duration> {
+        self.started.map(|_| Duration::ZERO)
     }
 }
 

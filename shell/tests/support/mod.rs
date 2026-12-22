@@ -173,11 +173,59 @@ impl Drop for TempDir {
     }
 }
 
+/// Wait until `commits` has stood still for much longer than a frame takes, and
+/// return it.
+///
+/// How long that is is measured, as a debug build can take seconds to paint the
+/// launcher: a pause between two frames is not the end of them.
+///
+/// # Panics
+///
+/// If it never does: whatever counts there repaints with nothing to show.
+#[must_use]
+pub fn settled(commits: &AtomicU64) -> u64 {
+    let start = Instant::now();
+    let (mut seen, mut at) = (commits.load(Ordering::Relaxed), start);
+    let mut slowest = Duration::from_millis(200);
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = commits.load(Ordering::Relaxed);
+        if now != seen {
+            slowest = slowest.max(at.elapsed());
+            (seen, at) = (now, Instant::now());
+        } else if seen > 0 && at.elapsed() > slowest * 3 {
+            return seen;
+        }
+        assert!(
+            start.elapsed() < timeout() * 2,
+            "still committing: {seen} so far"
+        );
+    }
+}
+
+/// Wait for a commit past the `before` there were, then until it is settled:
+/// for something that changes what is shown, which a busy host may take longer
+/// to get to than [`settled`] waits for another frame.
+///
+/// # Panics
+///
+/// If nothing is committed, or it never settles.
+#[must_use]
+pub fn settled_past(commits: &AtomicU64, before: u64) -> u64 {
+    let start = Instant::now();
+    while commits.load(Ordering::Relaxed) == before {
+        assert!(start.elapsed() < timeout(), "nothing was committed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settled(commits)
+}
+
 /// One compositor, one running panel, one pointer and one screencopy client.
 pub struct Panel {
     pub wm: MockWm,
     pub clip: MockClip,
     tx: InboxSender<Msg>,
+    commits: Arc<AtomicU64>,
     pointer: VirtualPointerClient,
     screencopy: ScreencopyClient,
     report: PathBuf,
@@ -223,7 +271,7 @@ impl Panel {
 
         let wm = MockWm::default();
         let clip = MockClip::default();
-        let (handshake_tx, handshake_rx) = mpsc::channel::<InboxSender<Msg>>();
+        let (handshake_tx, handshake_rx) = mpsc::channel::<(InboxSender<Msg>, Arc<AtomicU64>)>();
 
         let thread_wm = wm.clone();
         let thread_clip = clip.clone();
@@ -245,7 +293,7 @@ impl Panel {
             };
             let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
             let width_tx = tx.clone();
-            if handshake_tx.send(tx).is_err() {
+            if handshake_tx.send((tx, window.commits())).is_err() {
                 return;
             }
             let model = PanelModel::new(
@@ -283,7 +331,7 @@ impl Panel {
                 .run(window);
         });
 
-        let tx = handshake_rx
+        let (tx, commits) = handshake_rx
             .recv_timeout(timeout())
             .expect("the panel never opened its window");
         let screencopy = ScreencopyClient::spawn(&socket);
@@ -293,6 +341,7 @@ impl Panel {
             wm,
             clip,
             tx,
+            commits,
             pointer,
             screencopy,
             report,
@@ -305,7 +354,17 @@ impl Panel {
             _panel: panel_thread,
             compositor,
         };
-        let _ = panel.wait_for("alloc bar ");
+        // Settled, not merely shown: the first frame lays the bar out before
+        // it knows how wide the output is, and a gate that reads a button's
+        // place from that one clicks where the button no longer is.
+        panel.wait_until(
+            |lines| {
+                let bar = lines.iter().rev().find(|l| l.starts_with("alloc bar "));
+                bar.and_then(|line| line.split_whitespace().nth(4)?.parse::<f32>().ok())
+                    .is_some_and(|width| (width - output.0 as f32).abs() <= 2.0)
+            },
+            "the bar spanned the output",
+        );
 
         // The panel's own chrome colour, sampled *inside* the layer surface —
         // never a point outside it. `output.0 - 3, output.1 - 3` (the bottom
@@ -339,6 +398,12 @@ impl Panel {
         panel.background =
             pixel(&frame, sample_x, sample_y).expect("the background probe is inside the frame");
         panel
+    }
+
+    /// How many buffers the panel has committed.
+    #[must_use]
+    pub fn commits(&self) -> &AtomicU64 {
+        &self.commits
     }
 
     /// Push a message onto the panel's inbox — what a D-Bus worker does.

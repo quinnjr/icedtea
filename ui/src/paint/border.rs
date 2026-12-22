@@ -5,7 +5,7 @@
 //! different widths, four colours and four corner radii meeting on the
 //! diagonals, which is exactly what GTK draws.
 
-use skia_rs_safe::canvas::{Canvas, ClipOp};
+use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::core::IRect;
 use skia_rs_safe::path::{DashEffect, PathEffectRef};
 
@@ -14,7 +14,9 @@ use crate::css::value::{
 };
 use crate::layout::{Allocation, Rect};
 use crate::paint::background::{drawable_bounds, intersect};
-use crate::paint::geometry::{Side, inner_radii, rounded_ring_path, side_wedge_path};
+use crate::paint::geometry::{
+    Side, clamp_radii, draw_clipped_to_path, inner_radii, polygon, rounded_ring_path, side_wedge,
+};
 use crate::paint::{PaintCx, fill_paint, rounded_rect_path};
 
 /// Whether a `border-style` keyword paints anything at all.
@@ -44,6 +46,9 @@ pub fn paint_borders(
     }
 
     let outer = alloc.border_box;
+    // The inner curve is what the borders leave of the curve in use, not of
+    // one that was too big for the box.
+    let radii = &clamp_radii(outer, *radii);
     let inner = outer.inset(used);
     let inner_r = inner_radii(radii, used);
     let ring = rounded_ring_path(outer, radii, inner, &inner_r);
@@ -66,23 +71,19 @@ pub fn paint_borders(
         if used[index] <= 0.0 {
             continue;
         }
-        let save = canvas.save();
-        canvas.clip_path(
-            &side_wedge_path(outer, inner, side),
-            ClipOp::Intersect,
-            true,
-        );
-        paint_one_side(
-            canvas,
-            &ring,
-            outer,
-            used,
-            index,
-            colors[index],
-            styles[index],
-            radii,
-        );
-        canvas.restore_to_count(save);
+        let (wedge, strip) = polygon(&side_wedge(outer, used, radii, side));
+        draw_clipped_to_path(canvas, &wedge, strip, |canvas| {
+            paint_one_side(
+                canvas,
+                &ring,
+                outer,
+                used,
+                index,
+                colors[index],
+                styles[index],
+                radii,
+            );
+        });
     }
 }
 
@@ -666,6 +667,79 @@ mod tests {
         assert_eq!(pixel(&surface, 20, 1), Color(0xFFFF_0000), "top is red");
         assert_eq!(pixel(&surface, 38, 10), Color(0xFF00_00FF), "right is blue");
         assert_eq!(pixel(&surface, 1, 10), Color(0xFFFF_0000), "left is red");
+    }
+
+    /// Where a border bends around a corner it is as whole as one of a single
+    /// colour, and each half of the bend is in the colour of its own side.
+    // Mutation check: end the wedges at the inner corner, or make the strips as
+    // wide as the borders.
+    #[test]
+    fn differing_borders_leave_no_gap_in_a_rounded_corner() {
+        const SIDES: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 0, 0]];
+        let colors = SIDES.map(|[r, g, b]| rgba(r, g, b));
+        let clips = || crate::paint::geometry::SURFACE_CLIPS.get();
+        let before = clips();
+        for widths in [
+            [1.0; 4],
+            [1.0, 1.0, 2.0, 1.0],
+            [4.0, 1.0, 2.0, 3.0],
+            [0.0, 1.0, 3.0, 0.0],
+            [6.0, 6.0, 0.0, 1.0],
+        ] {
+            for radius in [[0.0, 0.0], [3.0, 3.0], [5.0, 5.0], [9.0, 6.0], [99.0, 99.0]] {
+                let radii = [radius; 4];
+                let whole = {
+                    let mut surface = Surface::new_raster_n32_premul(40, 20).expect("surface");
+                    let mut canvas = surface.canvas();
+                    canvas.clear(Color::TRANSPARENT);
+                    let outer = Rect::new(0.0, 0.0, 40.0, 20.0);
+                    let used = super::clamp_radii(outer, radii);
+                    let ring = super::rounded_ring_path(
+                        outer,
+                        &used,
+                        outer.inset(widths),
+                        &super::inner_radii(&used, widths),
+                    );
+                    canvas.draw_path(&ring, &super::fill_paint(rgba(0, 0, 0)));
+                    drop(canvas);
+                    surface
+                };
+                let ours = painted(widths, colors, [Keyword::Solid; 4], radii);
+                for (x, y) in (0..20).flat_map(|y| (0..40).map(move |x| (x, y))) {
+                    let (want, got) = (pixel(&whole, x, y).alpha(), pixel(&ours, x, y).alpha());
+                    // Two sides that share a pixel each cover part of it, one
+                    // over the other: a quarter shows through at the worst.
+                    assert!(
+                        f32::from(got) + 4.0 >= f32::from(want) * 0.7
+                            && got <= want.saturating_add(8),
+                        "{widths:?} {radius:?}: ({x}, {y}) is {got}, of {want}"
+                    );
+                }
+            }
+        }
+        assert_eq!(clips(), before, "clips over the whole surface");
+
+        // On the bend of a 9px corner, to either side of the diagonal.
+        let bend = painted([2.0; 4], colors, [Keyword::Solid; 4], [[9.0, 9.0]; 4]);
+        for (x, y, side) in [
+            (5, 1, 0),
+            (34, 1, 0),
+            (38, 5, 1),
+            (38, 14, 1),
+            (34, 18, 2),
+            (5, 18, 2),
+            (1, 5, 3),
+            (1, 14, 3),
+        ] {
+            let got = pixel(&bend, x, y);
+            let [r, g, b] = SIDES[side];
+            assert!(got.alpha() > 128, "({x}, {y}) is bare");
+            let near = |a: u8, b: u8| a.abs_diff(b) <= 255 - got.alpha();
+            assert!(
+                near(got.red(), r) && near(got.green(), g) && near(got.blue(), b),
+                "({x}, {y}) is {got:?}, not side {side}'s"
+            );
+        }
     }
 
     #[test]

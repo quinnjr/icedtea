@@ -1988,8 +1988,8 @@ fn session_lock_locks_isolates_input_and_unlocks() {
     let pre_lock_keys = app.key_events();
 
     // A3: the harness's lock-state read, sent straight onto `cmd_tx` as
-    // `DbCommand::SessionLocked` (the same command the production
-    // `IsLocked()` wire method forwards), must report false before any
+    // `DbCommand::LockScreen` (the same command the production
+    // `LockScreen()` wire method forwards), must report false before any
     // locker takes the lock. This path does NOT exercise zbus serialization
     // or dispatch -- that is covered by `dbus.rs`'s live-bus
     // `is_locked_and_session_lock_changed_round_trip_over_a_session_bus`.
@@ -2024,6 +2024,15 @@ fn session_lock_locks_isolates_input_and_unlocks() {
         "app received a keyboard key while the session was locked -- \
          input isolation broken"
     );
+    // Nor do the compositor's own bindings act on the desktop: this one closes
+    // the window that has the focus.
+    vk.key_down(125); // KEY_LEFTMETA
+    vk.key_press(16); // KEY_Q
+    vk.key_up(125);
+    vk.pump();
+    comp.settle();
+    app.pump();
+    assert!(!app.closed(), "a binding closed a window behind the lock");
 
     locker.unlock();
     // A3: the unlock transition reaches the in-process `SeqEvent` channel as

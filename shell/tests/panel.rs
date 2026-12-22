@@ -9,6 +9,8 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use icedtea_contract::WorkspaceInfo;
 use icedtea_harness::{TestClient, VirtualKeyboardClient};
@@ -16,7 +18,7 @@ use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::panel::{self, Msg};
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::gallery::Theme;
-use support::{Panel, clip_entry, snapshot, win};
+use support::{Panel, clip_entry, settled, settled_past, snapshot, win};
 
 /// The scaffolding's own smoke test: booting `Panel` runs the real
 /// `panel::view`/`update` on a layer surface under the harness compositor and
@@ -37,13 +39,8 @@ use support::{Panel, clip_entry, snapshot, win};
 ///   actually pins it.
 /// * The layer surface *is* anchored left+right and spans the output — the
 ///   synthetic `root` the app fills reports its centre at the output centre
-///   below — but on the bare, unseeded panel this test spawns, `#bar` itself
-///   still has not converged on `root`'s width yet (`panel::PanelModel`'s
-///   `bar_width`, via its `Msg::SurfaceWidth` round trip, needs a frame
-///   beyond the very first one `Panel::spawn` waits for), so asserting a
-///   span here, before that message has had a chance to land, would be
-///   exactly the kind of race `the_bar_spans_the_output_and_fits_its_surface`
-///   is careful to wait out instead.
+///   below. That `#bar` does too is for
+///   `the_bar_spans_the_output_and_fits_its_surface` to pin.
 ///
 /// What is asserted instead is exactly what proves the scaffolding, non-
 /// vacuously: the panel joined *this* compositor (not the developer's live
@@ -193,28 +190,8 @@ fn the_bar_spans_the_output_and_fits_its_surface() {
     let (out_w, _) = panel.output();
     let out_w = out_w as i32;
 
-    // The panel's own `Msg::SurfaceWidth` round trip (`on_frame` reads the
-    // surface's just-configured width, sends it in, `update` folds it into
-    // the model, and only *then* does `view` re-run with the corrected
-    // `width_request`) takes one extra frame beyond the very first one
-    // `Panel::spawn` already waited for -- so this waits for the bar's width
-    // to actually converge instead of reading whatever the first frame
-    // happened to publish.
-    panel.wait_until(
-        |lines| {
-            lines
-                .iter()
-                .rev()
-                .find(|l| l.starts_with("alloc bar "))
-                .is_some_and(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    let width: f32 = f[4].parse().unwrap_or(0.0);
-                    (width - out_w as f32).abs() <= 2.0
-                })
-        },
-        "the bar's width converged on the output width",
-    );
-
+    // The bar gets its width from a message (`Msg::SurfaceWidth`), a frame after
+    // the first; `Panel::spawn` returns once it has it.
     let (_, _, bar_w, bar_h) = panel.allocation("bar");
 
     assert!(
@@ -792,4 +769,24 @@ fn spec_anchors_the_configured_edge_with_an_identical_exclusive_zone() {
         panel::BAR_HEIGHT,
         "the exclusive zone is the identical BAR_HEIGHT on a top bar"
     );
+}
+
+/// Nothing happening, the panel shows the same thing and commits nothing: a
+/// repaint per frame callback is a core kept busy for as long as the session.
+#[test]
+fn an_idle_panel_stops_committing() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let panel = Panel::spawn(theme);
+        let before = settled(panel.commits());
+        panel.send(Msg::Compositor(Arc::new(CompositorUpdate::Snapshot(
+            snapshot(vec![win(1, "Terminal"), win(2, "Editor")], Vec::new()),
+        ))));
+        let commits = settled_past(panel.commits(), before);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            panel.commits().load(Ordering::Relaxed),
+            commits,
+            "an idle {theme:?} panel committed again"
+        );
+    }
 }

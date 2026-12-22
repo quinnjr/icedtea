@@ -26,7 +26,7 @@ use icedtea_ui::view::app::{Frames, Probe};
 use icedtea_ui::view::{App, ScriptStep};
 use icedtea_ui::window::InputEvent;
 use icedtea_ui::window::pointer::{BTN_LEFT, Scroll, ScrollSource};
-use support::TempDir;
+use support::{TempDir, settled};
 
 /// A recording [`CompositorCommands`]. Single-threaded (`RefCell`, not
 /// `Mutex`): the offscreen loop runs on this thread.
@@ -1897,5 +1897,39 @@ fn typing_goes_on_at_the_end_of_the_search() {
         log.last().map(String::as_str),
         Some(r#"SearchChanged("abc")"#),
         "{log:?}"
+    );
+}
+
+/// The open menu, with nobody touching it, commits nothing either. Its focused
+/// search box has no blinking caret, so not even at a blink's rate.
+#[test]
+fn an_open_launcher_nobody_touches_stops_committing() {
+    let compositor = icedtea_harness::Compositor::spawn();
+    let socket = compositor.socket_path().to_path_buf();
+    let (hello, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let window = icedtea_ui::window::Window::open_at_path(
+            &socket,
+            launcher_view::spec("bottom"),
+            style::sheet_for(Theme::Dark),
+            FontDatabase::new(),
+        )
+        .expect("the launcher opens");
+        hello.send(window.commits()).expect("the test waits");
+        let dir = app_dir();
+        let (model, _wm) = seeded_model(&dir);
+        let _ = App::new(model, launcher_view::update, launcher_view::view)
+            .with_autofocus_first(true)
+            .run(window);
+    });
+    let commits = ready
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the launcher never opened");
+    let count = settled(&commits);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(
+        commits.load(std::sync::atomic::Ordering::Relaxed),
+        count,
+        "an idle launcher committed again"
     );
 }
