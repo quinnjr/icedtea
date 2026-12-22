@@ -2882,8 +2882,9 @@ impl State {
         }
     }
 
-    /// The bars to hide: those on an output that a fullscreen window is on, as
-    /// far as `behavior.hide_bar_on_fullscreen` says so.
+    /// The bars to hide: those on an output whose topmost window is fullscreen, as
+    /// far as `behavior.hide_bar_on_fullscreen` says so. A dialog of an X11 window
+    /// counts as that window. Which Wayland window one belongs to is not known here.
     ///
     /// A bar is a surface of the top layer that windows make room for. So
     /// neither a notification nor a menu is one, and whatever is on the overlay
@@ -2892,18 +2893,41 @@ impl State {
         if !self.config.behavior.hide_bar_on_fullscreen {
             return HashSet::new();
         }
-        let covered: HashSet<u32> = self
-            .window_manager
-            .windows()
-            .filter(|w| w.fullscreen && self.window_manager.is_visible(w))
-            .filter_map(|w| self.output_for_window(w.geometry))
-            .collect();
+        let mut covered: HashMap<u32, bool> = HashMap::new();
+        for window in self.window_manager.visible_windows() {
+            if let Some(output) = self.output_for_window(window.geometry) {
+                covered
+                    .entry(output)
+                    .or_insert_with(|| self.is_of_fullscreen(window));
+            }
+        }
         self.layers
             .iter()
             .filter(|(_, e)| e.mapped && e.layer == wlr::Layer::Top && e.exclusive > 0)
-            .filter(|(_, e)| covered.contains(&e.output))
+            .filter(|(_, e)| covered.get(&e.output) == Some(&true))
             .map(|(&id, _)| id)
             .collect()
+    }
+
+    /// Whether `window` is fullscreen, or a dialog, or one of a dialog, of an X11
+    /// window that is and can be seen.
+    fn is_of_fullscreen(&self, window: &crate::window::Window) -> bool {
+        // As deep as anyone nests them: clients may name each other as parents.
+        const DEEPEST: usize = 8;
+        let parent = |window: &&crate::window::Window| {
+            let (surface, _) = self
+                .xwayland_windows
+                .iter()
+                .find(|(_, id)| **id == window.id)?;
+            let parent = self.wayland.runtime()?.xwayland_surface_parent(*surface)?;
+            let parent = self
+                .window_manager
+                .get(*self.xwayland_windows.get(&parent)?)?;
+            self.window_manager.is_visible(parent).then_some(parent)
+        };
+        std::iter::successors(Some(window), parent)
+            .take(DEEPEST)
+            .any(|window| window.fullscreen)
     }
 
     /// Hide and show the bars after whatever has changed.
@@ -16519,7 +16543,7 @@ mod tests {
     /// The bar is gone while a fullscreen window is on its output and to be seen,
     /// if that is wanted; nothing but the bar.
     // Mutation check: ignore the setting, the output, the layer or the room it takes,
-    // or the workspace.
+    // or the workspace, or hide it for a fullscreen window that is not the topmost.
     #[test]
     fn a_fullscreen_window_hides_the_bar_of_its_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -16573,6 +16597,25 @@ mod tests {
         assert_eq!(state.hidden_bars, shown, "another workspace");
         state.apply_action("workspace:1").unwrap();
         assert_eq!(state.hidden_bars, hidden);
+
+        let second = state.window_manager.add_window("b", "b", 1, window);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "a window over it");
+        state.window_manager.focus(first);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, hidden, "raised over that");
+        state.window_manager.focus(second);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, shown, "below again");
+        let aside = Rectangle { x: 900, ..window };
+        state.window_manager.set_geometry(second, aside);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, hidden, "that is on another output");
+        state.window_manager.set_geometry(second, window);
+        state.window_manager.set_minimized(second, true);
+        state.emit_pending();
+        assert_eq!(state.hidden_bars, hidden, "that is minimized");
+        state.window_manager.focus(first);
 
         let mut config = state.config.clone();
         config.behavior.hide_bar_on_fullscreen = false;
