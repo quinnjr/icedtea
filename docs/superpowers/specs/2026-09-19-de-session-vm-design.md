@@ -207,6 +207,8 @@ that but the person in front of it. So what the user can do does not depend on i
 - *If locking is not available*, the user gets a notification that stays: when a
   lock was asked for and there is no locker, when the policy cannot be read, when
   a locker does not lock, and when the machine slept unlocked.
+  It is on the screen once the shell draws notifications (B3); until then only
+  the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
 - The session daemon is restarted however it ended and however often, up to 30 s
   apart.
