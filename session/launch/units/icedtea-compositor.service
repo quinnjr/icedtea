@@ -8,7 +8,9 @@ Before=icedtea-wayland-env.service
 # Ends with the session, whichever way that ends.
 PartOf=icedtea-session.target
 StartLimitBurst=5
-StartLimitIntervalSec=60
+# A crash can take 20 s, with a core to dump and an app to kill, and five of them
+# have to fit: a slower loop than that would never be given up on.
+StartLimitIntervalSec=180
 
 [Service]
 # With a display in its environment wlroots opens a window on it. After a crash
