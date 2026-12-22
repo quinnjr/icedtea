@@ -10,25 +10,28 @@
 //! through to the system entry on the compositor side (`lookup_app_exec`)
 //! and the launcher-side index resolves the same entry (`DesktopIndex`).
 
-use icedtea_compositor::state::{self, State};
+use icedtea_compositor::state::{self, LaunchEntry, State};
 use icedtea_registry_schema::default_config;
 
 mod support;
 
 use support::{assert_quiescent, spawn_app, tmpdir, wait_for, write_entry};
 
-/// Shell-side decision for one file's text: the raw `Exec` iff the entry
+/// Shell-side decision for one file's text: what launching it takes iff the entry
 /// parses, is visible in this desktop and counts as launchable, which is what
 /// the launcher offers to pin to the taskbar.
-fn shell_decision(id: &str, text: &str) -> Option<String> {
+fn shell_decision(id: &str, text: &str) -> Option<LaunchEntry> {
     icedtea_shell::launcher::parse_entry_with_id(id, text)
         .filter(|entry| entry.visible_in(icedtea_shell::launcher::SHOW_IN_ENV))
         .filter(|entry| entry.launchable())
-        .map(|entry| entry.exec)
+        .map(|entry| LaunchEntry {
+            exec: entry.exec,
+            terminal: entry.terminal,
+        })
 }
 
 /// Compositor-side decision for the same input.
-fn compositor_decision(text: &str) -> Option<String> {
+fn compositor_decision(text: &str) -> Option<LaunchEntry> {
     state::parse_desktop_exec(text)
 }
 
@@ -95,8 +98,10 @@ fn parse_decisions_agree_on_both_sides() {
             "[Desktop Entry]\nType=Application\nName=T\nExec=t\n",
             Some("t".to_string()),
         ),
-        // No terminal to run these in.
-        ("[Desktop Entry]\nName=T\nExec=t\nTerminal=TRUE\n", None),
+        (
+            "[Desktop Entry]\nName=T\nExec=vi\nTerminal=TRUE\n",
+            Some("vi".to_string()),
+        ),
         (
             "[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n",
             Some("t".to_string()),
@@ -125,6 +130,10 @@ fn parse_decisions_agree_on_both_sides() {
         ),
     ];
     for (i, (text, expected)) in cases.iter().enumerate() {
+        let expected = &expected.as_ref().map(|exec| LaunchEntry {
+            exec: exec.clone(),
+            terminal: exec == "vi",
+        });
         assert_eq!(
             &shell_decision("app", text),
             expected,

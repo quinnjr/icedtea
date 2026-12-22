@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
-use icedtea_icons::desktop::AppIcon;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
@@ -1116,10 +1115,12 @@ pub struct State {
     /// holds one entry per symbol and text color, shared by every window.
     /// A palette change empties it.
     button_glyph_cache: HashMap<ButtonGlyphKey, ButtonGlyphEntry>,
-    /// The icon theme behind the title bars' icons. A palette change makes it
-    /// read the theme again and advances `icon_generation`.
+    /// The icon theme behind the title bars' icons, and the worker that reads
+    /// it. A palette change makes it read the theme again.
     title_icons: crate::icons::TitleIcons,
-    icon_generation: u64,
+    /// The fd source the worker nudges after each answer; its write half is
+    /// `title_icons`'.
+    icon_wake_source: Option<wlr::SourceId>,
     /// The title-bar button, if any, the pointer currently sits over --
     /// `(window, button index)`, `decoration::button_at`'s own index order.
     /// Recomputed on every pointer motion (`update_ssd_hover`); scene-only
@@ -1210,9 +1211,8 @@ pub struct State {
 /// re-uses the raster, while one that changed `palette.foreground`
 /// invalidates it even if the reload someday stops destroying every window.
 ///
-/// The app icon is drawn into the same raster, so it is part of the key, with
-/// the generation of the theme it was drawn from.
-type TitleRasterKey = (String, Option<(AppIcon, u64)>, i32, [u8; 4]);
+/// The app icon is drawn into the same raster, so it is part of the key.
+type TitleRasterKey = (String, crate::icons::Shown, i32, [u8; 4]);
 
 /// A rasterized title's pixels: `(width, height, premultiplied RGBA)`.
 type TitlePixels = (i32, i32, Vec<u8>);
@@ -1430,7 +1430,7 @@ fn strip_exec_field_codes(raw: &str) -> String {
     stripped.replace(ESCAPED, "%")
 }
 
-/// Parse one `.desktop` file's text down to its raw `Exec` value, mirroring
+/// Parse one `.desktop` file's text down to what launching it takes, mirroring
 /// the Task 1 entry rules (`shell/src/launcher/entry.rs`): requires a
 /// `[Desktop Entry]` group with a non-empty `Name` (any `Name[locale]`
 /// variant counts) and a non-empty `Exec` (first occurrence of each plain
@@ -1438,7 +1438,7 @@ fn strip_exec_field_codes(raw: &str) -> String {
 /// gating against [`SHOW_IN_ENV`]. Returns `None` for anything hidden or
 /// malformed -- the `SpawnApp` caller must then spawn nothing.
 /// `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
-pub fn parse_desktop_exec(text: &str) -> Option<String> {
+pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
     let mut in_entry_group = false;
     let mut seen_entry_group = false;
     let mut locale_name: Option<String> = None;
@@ -1509,17 +1509,6 @@ pub fn parse_desktop_exec(text: &str) -> Option<String> {
     if listed("NotShowIn").contains(&SHOW_IN_ENV) {
         return None;
     }
-    // No terminal routing in v1: a `Terminal=true` entry cannot be honored
-    // (there is no terminal emulator to host it), so refuse -- with a warn,
-    // since this is a real app the user asked for -- rather than spawn its
-    // program detached from any terminal.
-    if values
-        .get("Terminal")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        tracing::warn!("SpawnApp: refusing Terminal=true entry (no terminal routing in v1)");
-        return None;
-    }
     // A `TryExec` binary that is not installed means the entry is stale --
     // skip it (silently: stale files are routine, not suspicious) rather
     // than hand `Command::spawn` a program that is not there.
@@ -1529,7 +1518,19 @@ pub fn parse_desktop_exec(text: &str) -> Option<String> {
     {
         return None;
     }
-    Some(exec)
+    let terminal = values
+        .get("Terminal")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    Some(LaunchEntry { exec, terminal })
+}
+
+/// What launching one `.desktop` entry takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchEntry {
+    /// The `Exec` value.
+    pub exec: String,
+    /// Whether the program runs in a terminal (`Terminal=true`).
+    pub terminal: bool,
 }
 
 impl State {
@@ -1598,7 +1599,7 @@ impl State {
             fonts: std::cell::OnceCell::new(),
             title_rasters: HashMap::new(),
             title_icons: crate::icons::TitleIcons::from_env(),
-            icon_generation: 0,
+            icon_wake_source: None,
             next_title_generation: 0,
             pending_decorations: HashMap::new(),
             layers: HashMap::new(),
@@ -3158,6 +3159,7 @@ impl State {
             // (review finding M1): the row vanished without going through
             // it, so the raster it left behind has to be collected here.
             self.title_rasters.remove(&id);
+            self.title_icons.forget_window(id);
             if self.ssd_hover.is_some_and(|(hid, _)| hid == id) {
                 self.ssd_hover = None;
             }
@@ -3169,6 +3171,62 @@ impl State {
         let (geo, fullscreen, maximized, focused) =
             (w.geometry, w.fullscreen, w.maximized, w.focused);
         let minimized = w.minimized;
+        let visible = self.window_manager.is_visible(w);
+        // Re-review finding New-4: the model's geometry is the *frame*; an
+        // SSD window's client owns only the band below the title bar.
+        let ssd = crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, fullscreen);
+        let content = crate::decoration::content_rect(geo, ssd);
+        self.sync_decoration(id);
+
+        self.wayland.set_visible(id, visible);
+        // Reflect the minimized flag to the client (X11 `_NET_WM_STATE_HIDDEN`;
+        // a no-op for xdg, whose hide is carried entirely by `set_visible`), so
+        // a WM-initiated minimize is observable to an X11 app, not just a scene
+        // hide the client never learns about.
+        self.wayland.set_minimized(id, minimized);
+        if visible {
+            self.wayland.set_position(id, content.x, content.y);
+            // Ledger item 28 / recommendation 4: `behavior.raise_on_focus`
+            // decides whether a focus change alone may restack. With it off a
+            // focused window is still activated and configured, it just keeps
+            // its place in the stack.
+            //
+            // LEDGER DECISION (task 8): the pre-port smithay code also raised
+            // on *any* geometry change, with no `raise_on_focus` check at
+            // all -- `Space::map_element` was both the move and the raise in
+            // one call, so every move restacked whether or not the mover was
+            // the focused window. That does not return here. It was an
+            // artifact of `map_element`'s API shape, not a documented
+            // behavior the seam owes: a pure move not restacking is the
+            // better floating-WM behavior, and it is what `raise_on_focus`'s
+            // own name promises -- a knob that says "raise on focus," not
+            // "raise on focus or move." Reintroducing moved-implies-raise
+            // would make the knob lie for drag-move, which is by far the most
+            // common source of geometry changes.
+            if focused && self.config.behavior.raise_on_focus {
+                self.wayland.raise(id);
+            }
+        }
+        self.wayland
+            .configure(id, content, focused && visible, maximized, fullscreen);
+
+        // Keyboard focus is the other half of "focus reached the client".
+        self.sync_seat_focus();
+
+        // A window that moved or resized moved its popups' constraint box
+        // with it. Reactive popups asked to be re-placed when that happens;
+        // the rest are left where the client put them.
+        self.reconstrain_popups(PopupRoot::Window(id));
+    }
+
+    /// Paint (or hide) the title bar of `id`, and nothing else: the client is
+    /// told nothing, and the focus stays where it is.
+    fn sync_decoration(&mut self, id: WindowId) {
+        let Some(w) = self.window_manager.get(id) else {
+            return;
+        };
+        let (geo, fullscreen, maximized, focused) =
+            (w.geometry, w.fullscreen, w.maximized, w.focused);
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
@@ -3262,46 +3320,6 @@ impl State {
             button_glyph_px,
             active_button,
         );
-
-        self.wayland.set_visible(id, visible);
-        // Reflect the minimized flag to the client (X11 `_NET_WM_STATE_HIDDEN`;
-        // a no-op for xdg, whose hide is carried entirely by `set_visible`), so
-        // a WM-initiated minimize is observable to an X11 app, not just a scene
-        // hide the client never learns about.
-        self.wayland.set_minimized(id, minimized);
-        if visible {
-            self.wayland.set_position(id, content.x, content.y);
-            // Ledger item 28 / recommendation 4: `behavior.raise_on_focus`
-            // decides whether a focus change alone may restack. With it off a
-            // focused window is still activated and configured, it just keeps
-            // its place in the stack.
-            //
-            // LEDGER DECISION (task 8): the pre-port smithay code also raised
-            // on *any* geometry change, with no `raise_on_focus` check at
-            // all -- `Space::map_element` was both the move and the raise in
-            // one call, so every move restacked whether or not the mover was
-            // the focused window. That does not return here. It was an
-            // artifact of `map_element`'s API shape, not a documented
-            // behavior the seam owes: a pure move not restacking is the
-            // better floating-WM behavior, and it is what `raise_on_focus`'s
-            // own name promises -- a knob that says "raise on focus," not
-            // "raise on focus or move." Reintroducing moved-implies-raise
-            // would make the knob lie for drag-move, which is by far the most
-            // common source of geometry changes.
-            if focused && self.config.behavior.raise_on_focus {
-                self.wayland.raise(id);
-            }
-        }
-        self.wayland
-            .configure(id, content, focused && visible, maximized, fullscreen);
-
-        // Keyboard focus is the other half of "focus reached the client".
-        self.sync_seat_focus();
-
-        // A window that moved or resized moved its popups' constraint box
-        // with it. Reactive popups asked to be re-placed when that happens;
-        // the rest are left where the client put them.
-        self.reconstrain_popups(PopupRoot::Window(id));
     }
 
     /// The three title-bar button colors, in `decoration::button_rects`'
@@ -3379,16 +3397,11 @@ impl State {
 
         let fg = self.title_fg(focused);
 
-        let icon = self
-            .window_manager
-            .get(id)
-            .map(|w| self.title_icons.app_icon(&w.app_id));
-        let key: TitleRasterKey = (
-            title,
-            icon.map(|icon| (icon, self.icon_generation)),
-            width,
-            fg,
-        );
+        let icon = match self.window_manager.get(id) {
+            Some(w) => self.title_icons.app_icon(id, &w.app_id, fg),
+            None => crate::icons::Shown::Missing,
+        };
+        let key: TitleRasterKey = (title, icon, width, fg);
         if self
             .title_rasters
             .get(&id)
@@ -3409,27 +3422,24 @@ impl State {
         let Some((fonts, swash)) = self.fonts.get_mut() else {
             return;
         };
-        let icon = key
-            .1
-            .as_ref()
-            .and_then(|(icon, _)| self.title_icons.pixels(icon, fg));
-        // The text follows the icon at the inset the icon has from the edge.
-        let pad_x = if icon.is_some() {
-            TITLE_PAD_X + crate::icons::ICON_PX + TITLE_PAD_X
-        } else {
+        // The text follows the icon at the inset the icon has from the edge,
+        // one that is still to come included.
+        let pad_x = if key.1 == crate::icons::Shown::Missing {
             TITLE_PAD_X
+        } else {
+            TITLE_PAD_X + crate::icons::ICON_PX + TITLE_PAD_X
         };
         let text = crate::text::rasterize_title(fonts, swash, &key.0, width, height, pad_x, fg);
-        let pixels = match icon {
-            Some(icon) => {
+        let pixels = match &key.1 {
+            crate::icons::Shown::Icon(icon, _) => {
                 // An untitled window still has its icon.
                 let mut band =
                     text.unwrap_or_else(|| vec![0; (width as usize) * (height as usize) * 4]);
                 let y = (height - crate::icons::ICON_PX) / 2;
-                crate::icons::blit(&mut band, (width, height), &icon, (TITLE_PAD_X, y));
+                crate::icons::blit(&mut band, (width, height), icon, (TITLE_PAD_X, y));
                 Some(band)
             }
-            None => text,
+            _ => text,
         }
         .map(|pixels| (width, height, pixels));
         // A fresh generation for fresh pixels: this is what tells the seam
@@ -3451,17 +3461,16 @@ impl State {
     /// Make sure every symbol of a title bar's buttons has a `width x height`
     /// raster in `fg` in `button_glyph_cache`, drawing only the missing ones:
     /// the theme's icon centered in the cell, or the font glyph where the
-    /// theme has none.
+    /// theme has none, or not yet: [`drain_title_icons`](Self::drain_title_icons)
+    /// drops what an answer replaces.
     fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [u8; 4], maximized: bool) {
         for (name, glyph) in button_icons(maximized).into_iter().zip(BUTTON_GLYPHS) {
             let key = (name, width, height, fg);
             if self.button_glyph_cache.contains_key(&key) {
                 continue;
             }
-            let icon = self
-                .title_icons
-                .pixels(&AppIcon::Named(name.to_owned()), fg);
-            let pixels = if let Some(icon) = icon {
+            let icon = self.title_icons.icon(name, fg);
+            let pixels = if let crate::icons::Shown::Icon(icon, _) = icon {
                 let mut cell = vec![0; (width as usize) * (height as usize) * 4];
                 let px = crate::icons::ICON_PX;
                 let corner = ((width - px) / 2, (height - px) / 2);
@@ -3486,6 +3495,35 @@ impl State {
             self.button_glyph_cache
                 .insert(key, ButtonGlyphEntry { generation, pixels });
         }
+    }
+
+    /// Take in the icons the worker has found since, and draw the title bars
+    /// that waited for them.
+    pub fn drain_title_icons(&mut self) {
+        let news = self.title_icons.drain();
+        if news.symbols {
+            // Unlike a title, a symbol is not compared with the icon it shows.
+            self.button_glyph_cache.clear();
+        }
+        // Whatever is locked away is drawn when it comes back, as ever.
+        if !news.titles || self.session_locked {
+            return;
+        }
+        // Only the title bars: an icon is no reason to configure a client,
+        // which may be on its way out, or to move the focus.
+        let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
+        for id in ids {
+            if self.wayland.is_backed(id) {
+                self.sync_decoration(id);
+            }
+        }
+        self.restack();
+    }
+
+    /// Wire the pipe [`crate::icons::TitleIcons`]' worker wakes the loop with.
+    pub fn set_icon_wake(&mut self, write: std::os::unix::net::UnixStream, id: wlr::SourceId) {
+        self.title_icons.set_wake(write);
+        self.icon_wake_source = Some(id);
     }
 
     /// The active workspace's focused window id, if any. Callers capture this
@@ -3711,6 +3749,13 @@ impl State {
         for id in &ids {
             self.sync_window_to_scene(*id);
         }
+        self.restack();
+        self.sync_seat_focus();
+    }
+
+    /// Put the title bars back into the windows' stacking order, after more
+    /// than one was synced.
+    fn restack(&mut self) {
         // Review finding #1: a managed X11 window's SSD nodes are `Band::Toplevel`
         // siblings that `sync_ssd` rebuilds at the *top* of the band on every
         // sync (unlike an xdg toplevel, whose decoration rides its own per-window
@@ -3730,7 +3775,6 @@ impl State {
                 self.wayland.raise(id);
             }
         }
-        self.sync_seat_focus();
     }
 
     /// The visible windows in bottom-to-top stacking order — reverse focus-MRU,
@@ -3772,9 +3816,7 @@ impl State {
     /// moves: an action right after a close must not no-op on a dangling
     /// focus pointer).
     fn forget_window(&mut self, id: WindowId) {
-        if let Some(w) = self.window_manager.get(id) {
-            self.title_icons.forget_app(&w.app_id);
-        }
+        self.title_icons.forget_window(id);
         self.wayland.forget(id);
         self.window_manager.remove_window(id);
         self.fullscreen_saved_geometry.remove(&id);
@@ -5001,7 +5043,7 @@ impl State {
     /// cache would need an invalidation story (installs/uninstalls land at
     /// any time) that belongs to that same cached-index design, not to a
     /// bolt-on here.
-    fn lookup_app_exec(&self, app_id: &str) -> Option<String> {
+    fn lookup_app_exec(&self, app_id: &str) -> Option<LaunchEntry> {
         // `NAME_MAX` (255) bound: `<app_id>.desktop` must fit in one path
         // component, so anything longer can never resolve -- reject it
         // before touching the filesystem rather than after a failed join.
@@ -5048,11 +5090,28 @@ impl State {
             // order, and a hit that parses to hidden/malformed keeps
             // looking -- a user overlay shadows a system file only when it
             // itself resolves.
-            if let Some(exec) = parse_desktop_exec(&text) {
-                return Some(strip_exec_field_codes(&exec));
+            if let Some(entry) = parse_desktop_exec(&text) {
+                return Some(LaunchEntry {
+                    exec: strip_exec_field_codes(&entry.exec),
+                    ..entry
+                });
             }
         }
         None
+    }
+
+    /// The program and arguments that launch `entry`: its own, or the
+    /// configured terminal's (`behavior.terminal`) with its own after them.
+    /// Every word stays one argument; no shell reads any of it.
+    fn launch_argv(&self, entry: &LaunchEntry) -> Option<(String, Vec<String>)> {
+        let (program, args) = parse_spawn_argv(&entry.exec)?;
+        if !entry.terminal {
+            return Some((program, args));
+        }
+        let (terminal, mut words) = parse_spawn_argv(&self.config.behavior.terminal)?;
+        words.push(program);
+        words.extend(args);
+        Some((terminal, words))
     }
 
     pub fn handle_command(&mut self, cmd: crate::dbus::DbCommand) -> Option<()> {
@@ -5132,7 +5191,7 @@ impl State {
                 // config keybinding. An unknown id or an unparseable `Exec`
                 // replies `false` having spawned nothing.
                 let ok = match self.lookup_app_exec(&app_id) {
-                    Some(exec) => match parse_spawn_argv(&exec) {
+                    Some(entry) => match self.launch_argv(&entry) {
                         Some((program, args)) => {
                             match std::process::Command::new(&program).args(&args).spawn() {
                                 Ok(child) => {
@@ -5157,7 +5216,7 @@ impl State {
                         None => {
                             tracing::warn!(
                                 %app_id,
-                                "SpawnApp: unparseable Exec; spawning nothing"
+                                "SpawnApp: unparseable Exec or terminal; spawning nothing"
                             );
                             false
                         }
@@ -6008,7 +6067,6 @@ impl State {
         // changed with it. Other reloads keep every raster.
         if self.config.appearance.palette != cfg.appearance.palette {
             self.title_icons.refresh();
-            self.icon_generation += 1;
             self.button_glyph_cache.clear();
         }
         self.config = cfg;
@@ -7646,6 +7704,11 @@ impl wlr::FdHandler for State {
         if Some(source) == self.wallpaper_wake_source {
             let _ = rustix::io::read(fd, &mut buf);
             self.drain_wallpaper();
+            return;
+        }
+        if Some(source) == self.icon_wake_source {
+            let _ = rustix::io::read(fd, &mut buf);
+            self.drain_title_icons();
         }
     }
 }
@@ -7668,6 +7731,7 @@ impl wlr::LoopHandler for State {
         // result that arrived while something unrelated woke the loop must
         // not sit past this turn just because it wasn't *this* wake source.
         self.drain_wallpaper();
+        self.drain_title_icons();
         self.quitting
     }
 }
@@ -9892,7 +9956,7 @@ mod tests {
     fn parse_desktop_exec_empty_locale_name_does_not_shadow_plain_name() {
         assert_eq!(
             parse_desktop_exec("[Desktop Entry]\nName[de]=\nName=Files\nExec=files\n"),
-            Some("files".to_string())
+            plain("files")
         );
         assert_eq!(
             parse_desktop_exec("[Desktop Entry]\nName[de]=\nExec=files\n"),
@@ -9924,21 +9988,40 @@ mod tests {
         assert_eq!(strip_exec_field_codes("foo \"a  b\" %f"), "foo \"a  b\" ");
     }
 
-    // Review: `Terminal=true` has no terminal to route to in v1, so the
-    // entry refuses (with a warn); `Terminal=false` (or absent) resolves.
+    /// What `text` parses to when its program needs no terminal.
+    fn plain(exec: &str) -> Option<LaunchEntry> {
+        Some(LaunchEntry {
+            exec: exec.to_string(),
+            terminal: false,
+        })
+    }
+
+    // Mutation check: drop the `terminal` branch of `launch_argv`, or join its
+    // words into one, and the argv differs.
     #[test]
-    fn parse_desktop_exec_refuses_terminal_entries() {
+    fn a_terminal_app_is_handed_to_the_terminal_word_by_word() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let entry = parse_desktop_exec(
+            "[Desktop Entry]\nName=T\nExec=vim \"a b\" $HOME;x\nTerminal=TRUE\n",
+        )
+        .expect("an entry");
+        assert!(entry.terminal);
+        let argv = |state: &State| {
+            let (program, args) = state.launch_argv(&entry)?;
+            Some([vec![program], args].concat())
+        };
+        assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
+        state.config.behavior.terminal = "'/opt/my term' -e".into();
         assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=true\n"),
-            None
+            argv(&state).unwrap(),
+            ["/opt/my term", "-e", "vim", "a b", "$HOME;x"]
         );
-        assert_eq!(
-            parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=TRUE\n"),
-            None
-        );
+        state.config.behavior.terminal = " ".into();
+        assert_eq!(argv(&state), None, "no terminal, nothing to run it in");
         assert_eq!(
             parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n"),
-            Some("t".to_string())
+            plain("t")
         );
     }
 
@@ -9960,7 +10043,7 @@ mod tests {
         );
         assert_eq!(
             parse_desktop_exec(&present),
-            Some("a".to_string()),
+            plain("a"),
             "installed TryExec binary resolves"
         );
         assert_eq!(
@@ -10001,7 +10084,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.set_app_dirs(vec![dir.path().to_path_buf()]);
-        assert_eq!(state.lookup_app_exec("ok"), Some("ok".to_string()));
+        assert_eq!(state.lookup_app_exec("ok"), plain("ok"));
         assert_eq!(state.lookup_app_exec(&"a".repeat(256)), None);
     }
 
@@ -10033,7 +10116,7 @@ mod tests {
         assert_eq!(state.lookup_app_exec("link"), None);
         assert_eq!(
             state.lookup_app_exec("good"),
-            Some("good  %".to_string()),
+            plain("good  %"),
             "real file resolves with field codes stripped and %% unescaped"
         );
     }
@@ -12675,12 +12758,20 @@ mod tests {
         )
         .expect("write the entry");
         let dir = dir.to_path_buf();
-        crate::icons::TitleIcons::new(Box::new(move || {
-            (
-                icedtea_icons::desktop::AppIcons::new(vec![dir.clone()]),
+        crate::icons::TitleIcons::new(std::sync::Arc::new(move || {
+            icedtea_icons::desktop::AppIcons::new(
+                vec![dir.clone()],
                 icedtea_icons::IconTheme::with_name_and_roots("T", vec![dir.clone()]),
             )
         }))
+    }
+
+    /// Draw a title and the button symbols with the icons they asked for in.
+    fn draw_with_icons(state: &mut State, draw: impl Fn(&mut State)) {
+        draw(state);
+        state.title_icons.settle();
+        state.button_glyph_cache.clear();
+        draw(state);
     }
 
     /// One pixel of a `width` px wide raster.
@@ -12708,7 +12799,9 @@ mod tests {
             .window_manager
             .add_window("plain.app", "MMMM", 1, geometry);
         let bar = crate::decoration::title_bar_rect(geometry);
-        state.ensure_title_raster(id, "MMMM".into(), bar, true);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "MMMM".into(), bar, true);
+        });
         let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
         let inked = |x: i32| (0..h).any(|y| raster_px(&px, w, x, y)[3] != 0);
         assert!((0..8).all(|x| !inked(x)), "8px clear of the edge");
@@ -12741,7 +12834,17 @@ mod tests {
             names.sort_unstable();
             names
         };
+        // Until the theme has been read, there are the font's.
         state.ensure_button_glyphs(40, 28, fg, false);
+        assert!(
+            state
+                .button_glyph_cache
+                .values()
+                .all(|e| e.pixels.is_some())
+        );
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, fg, false);
+        });
         assert_eq!(
             names(&state),
             [
@@ -12768,7 +12871,9 @@ mod tests {
         );
 
         let dim = [0x20, 0x40, 0x60, 0x80];
-        state.ensure_button_glyphs(40, 28, dim, false);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, dim, false);
+        });
         let px = state.button_glyph_cache[&("window-close-symbolic", 40, 28, dim)]
             .pixels
             .clone()
@@ -12786,13 +12891,15 @@ mod tests {
     fn a_missing_icon_theme_falls_back_to_glyphs() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        state.title_icons = crate::icons::TitleIcons::new(Box::new(|| {
-            (
-                icedtea_icons::desktop::AppIcons::new(vec![]),
+        state.title_icons = crate::icons::TitleIcons::new(std::sync::Arc::new(|| {
+            icedtea_icons::desktop::AppIcons::new(
+                vec![],
                 icedtea_icons::IconTheme::with_name_and_roots("none", vec![]),
             )
         }));
-        state.ensure_button_glyphs(40, 28, [255; 4], false);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_button_glyphs(40, 28, [255; 4], false);
+        });
         assert_eq!(state.button_glyph_cache.len(), 3);
         assert!(
             state
@@ -12822,8 +12929,10 @@ mod tests {
             .window_manager
             .add_window("plain.app", "title", 1, geometry);
         let bar = crate::decoration::title_bar_rect(geometry);
-        state.ensure_title_raster(id, "title".into(), bar, true);
-        state.ensure_button_glyphs(40, 28, [255; 4], false);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+            state.ensure_button_glyphs(40, 28, [255; 4], false);
+        });
         let before = state.title_rasters[&id].pixels.clone();
         let generation = state.title_rasters[&id].generation;
 
@@ -12844,7 +12953,9 @@ mod tests {
         cfg.appearance.palette.background = "#010203".into();
         let _ = state.apply_config(cfg);
         assert!(state.button_glyph_cache.is_empty());
-        state.ensure_title_raster(id, "title".into(), bar, true);
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+        });
         assert_ne!(state.title_rasters[&id].pixels, before, "the new icon");
 
         // What the app calls its icon is read again too.
@@ -12856,10 +12967,13 @@ mod tests {
         let mut cfg = default_config();
         cfg.appearance.palette.background = "#040506".into();
         let _ = state.apply_config(cfg);
-        assert_eq!(
-            state.title_icons.app_icon("plain.app"),
-            AppIcon::Named("window-close-symbolic".into())
-        );
+        draw_with_icons(&mut state, |state| {
+            state.ensure_title_raster(id, "title".into(), bar, true);
+            state.ensure_button_glyphs(40, 28, [255; 4], false);
+        });
+        // The close button is the same icon, in the text's color there too.
+        let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
+        assert_eq!(raster_px(&px, w, 16, h / 2), state.title_fg(true));
     }
 
     /// M3 preserve contract: a reload keeps every window row, so it must

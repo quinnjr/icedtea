@@ -140,7 +140,8 @@ fn render_raster_file(path: &Path, px: i32) -> Option<Image> {
     resample(&image, px)
 }
 
-/// Scale `image` to `px × px`.
+/// Scale `image` to fit `px × px`, centred, with nothing drawn where it is
+/// not square.
 ///
 /// `Canvas::draw_image_rect` takes the nearest pixel, which leaves out every
 /// third row and column of a 48 px icon drawn at 32 px and with them the thin
@@ -154,14 +155,17 @@ fn resample(image: &Image, px: i32) -> Option<Image> {
         usize::try_from(image.height()).ok()?,
     );
     let size = usize::try_from(px).ok()?;
-    let columns = tents(width, size);
-    let rows = tents(height, size);
+    let longer = width.max(height).max(1);
+    let fit = |side: usize| ((side * size + longer / 2) / longer).clamp(1, size.max(1));
+    let (left, top) = ((size - fit(width)) / 2, (size - fit(height)) / 2);
+    let columns = tents(width, fit(width));
+    let rows = tents(height, fit(height));
 
     // Across first, and then down: each pass only looks along one axis.
     let mut across = vec![[0.0_f32; 4]; size * height];
     for (y, line) in source.chunks_exact(width * 4).enumerate() {
         for (x, (first, weights)) in columns.iter().enumerate() {
-            let out = &mut across[y * size + x];
+            let out = &mut across[y * size + left + x];
             for (pixel, weight) in line.as_chunks::<4>().0.iter().skip(*first).zip(weights) {
                 for (sum, channel) in out.iter_mut().zip(pixel) {
                     *sum += f32::from(*channel) * weight;
@@ -170,6 +174,7 @@ fn resample(image: &Image, px: i32) -> Option<Image> {
         }
     }
     let mut pixels = Vec::with_capacity(size * size * 4);
+    pixels.resize(top * size * 4, 0);
     for (first, weights) in &rows {
         for x in 0..size {
             let mut out = [0.0_f32; 4];
@@ -183,6 +188,7 @@ fn resample(image: &Image, px: i32) -> Option<Image> {
             pixels.extend(out.map(|channel| channel.round().clamp(0.0, 255.0) as u8));
         }
     }
+    pixels.resize(size * size * 4, 0);
     let info = ImageInfo::new(px, px, ColorType::Rgba8888, AlphaType::Premul);
     Image::from_raster_data_owned(info, pixels, size * 4)
 }
@@ -215,9 +221,7 @@ fn tents(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
 /// A decode failure resolves to `image-missing` and is **logged once per
 /// path**.
 ///
-/// `IconFormat::Xpm` is always `None`: the spec's search finds `.xpm` files
-/// and `skia-rs-codec` has no XPM decoder, so the caller falls through to
-/// `image-missing` exactly as it does for a corrupt PNG.
+/// `IconFormat::Xpm` is always `None`, as `skia-rs-codec` has no XPM decoder.
 #[must_use]
 pub fn render(file: &IconFile, size: u32, scale: u32, palette: &Palette) -> Option<Image> {
     let px = pixel_size(size, scale);
@@ -642,6 +646,35 @@ mod tests {
         for x in 0..16 {
             let (left, right) = (pixel(&half, x, 16), pixel(&half, 31 - x, 16));
             assert_eq!(u32::from(left.alpha()) + u32::from(right.alpha()), 255);
+        }
+    }
+
+    // Mutation check: use `size` for both of `fit`'s results and the first
+    // pixel is the image's.
+    #[test]
+    fn an_image_that_is_not_square_keeps_its_shape() {
+        let solid = |width: i32, height: i32| {
+            let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+            let row = usize::try_from(width).unwrap() * 4;
+            let len = row * usize::try_from(height).unwrap();
+            Image::from_raster_data_owned(info, vec![255; len], row).expect("an image")
+        };
+        let bare = Color::TRANSPARENT;
+        for (width, height) in [(48, 24), (24, 48), (10, 5), (4096, 1)] {
+            let image = resample(&solid(width, height), 16).expect("resampled");
+            assert_eq!((image.width(), image.height()), (16, 16));
+            let across = |along: i32, depth: i32| {
+                if width > height {
+                    pixel(&image, along, depth)
+                } else {
+                    pixel(&image, depth, along)
+                }
+            };
+            for along in [0, 8, 15] {
+                assert_eq!(across(along, 0), bare, "{width}x{height}");
+                assert_eq!(across(along, 15), bare, "{width}x{height}");
+                assert_eq!(across(along, 7), Color::WHITE, "{width}x{height}");
+            }
         }
     }
 }

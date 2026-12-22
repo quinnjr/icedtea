@@ -686,6 +686,7 @@ mod tests {
                 terminal: false,
                 try_exec: None,
                 symlink: false,
+                image: None,
             },
             DesktopEntry {
                 id: "firetrap".to_string(),
@@ -701,6 +702,7 @@ mod tests {
                 terminal: false,
                 try_exec: None,
                 symlink: false,
+                image: None,
             },
         ]);
         let mut recency = RecencyStore::default();

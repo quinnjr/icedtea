@@ -23,6 +23,8 @@ unicode-width = "0.2.3"
 [dev-dependencies]
 tempfile = "3"
 icedtea-harness = { path = "../harness" }
+# The table of app icons the taskbar and the Start menu are tested against.
+icedtea-icons = { path = "../icons" }
 icedtea-clipboard = { path = "../clipboard" }
 icedtea-notifications = { path = "../notifications" }
 serde.workspace = true

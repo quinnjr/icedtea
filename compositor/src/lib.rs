@@ -277,6 +277,10 @@ pub fn run() {
     // pattern `config_reload_wake`/`spawn_config_reload` already use.
     state.set_wallpaper_wake(wallpaper_wake_write);
 
+    let (icon_wake_write, icon_wake_id) =
+        backend::wake_source(&runtime).expect("failed to register the title-icon wake pipe");
+    state.set_icon_wake(icon_wake_write, icon_wake_id);
+
     let socket = display
         .add_socket_auto()
         .expect("failed to create a wayland socket; is XDG_RUNTIME_DIR set?");

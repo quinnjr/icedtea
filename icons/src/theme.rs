@@ -1,7 +1,7 @@
 //! The icon theme handle: which theme, where its roots are, and what it
 //! inherits from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -102,6 +102,25 @@ fn mtime_of(path: &Path) -> Option<u64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let since = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     u64::try_from(since.as_nanos()).ok()
+}
+
+/// What an [`IconTheme`] had on disk when it was asked.
+pub struct IconListing {
+    /// The name of every icon that can be drawn.
+    pub names: HashSet<Box<str>>,
+    /// Every dir an icon could be added to or removed from, and when that
+    /// last happened.
+    watched: Vec<(PathBuf, Option<u64>)>,
+}
+
+impl IconListing {
+    /// Whether icons were added or removed since.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.watched
+            .iter()
+            .any(|(dir, time)| mtime_of(dir) != *time)
+    }
 }
 
 /// One icon theme, its inheritance chain, its search roots and its caches.
@@ -245,6 +264,7 @@ impl IconTheme {
     /// Walk `Inherits=` breadth-first into [`chain`](Self::chain), stopping
     /// at [`MAX_CHAIN`], never revisiting a theme, and appending `hicolor`.
     fn resolve_chain(&mut self) {
+        self.indexes.clear();
         let mut chain: Vec<Rc<str>> = Vec::new();
         let mut queue: Vec<Rc<str>> = vec![Rc::clone(&self.name)];
         while let Some(theme) = queue.first().cloned() {
@@ -285,7 +305,7 @@ impl IconTheme {
     }
 
     /// The spec's `FindIcon`: per theme in the chain, try each `Directories`
-    /// (+ `ScaledDirectories`) subdir for `name.{png,svg,xpm}` where
+    /// (+ `ScaledDirectories`) subdir for `name.{png,svg}` where
     /// `DirectoryMatchesSize(subdir, size, scale)`; if none matched, take that
     /// theme's minimum `DirectorySizeDistance` candidate **before** moving to
     /// the next theme; finally `/usr/share/pixmaps`.
@@ -330,22 +350,51 @@ impl IconTheme {
     /// The name of every icon this theme chain has and can draw, which
     /// leaves out the ones that are only an `.xpm`.
     ///
-    /// For a caller with many names and its own answer to a missing one:
+    /// For a caller with many names, or its own answer to a missing one:
     /// [`lookup`](Self::lookup) never says that it fell back to
     /// `image-missing`, and probes every directory to find out. This lists
     /// each directory once.
     #[must_use]
-    pub fn installed_names(&self) -> std::collections::HashSet<String> {
-        let themed = self.chain.iter().flat_map(|theme| {
-            let dirs = self.index(theme).map_or(&[][..], |index| &index.dirs);
-            dirs.iter().flat_map(move |dir| {
-                self.roots
-                    .iter()
-                    .map(move |root| root.join(&**theme).join(&*dir.path))
+    pub fn listing(&self) -> IconListing {
+        let mut watched = self.roots.clone();
+        let mut holders = Vec::new();
+        for root in &self.roots {
+            for theme in &self.chain {
+                let home = root.join(&**theme);
+                // A theme that arrives in this root changes the root.
+                if !home.is_dir() {
+                    continue;
+                }
+                watched.push(home.join("index.theme"));
+                let index = self.index(theme).map_or(&[][..], |index| &index.dirs);
+                for dir in index {
+                    // The dirs it is in too: one that is not there yet
+                    // appears in the last of them that is.
+                    let mut above = Path::new(&*dir.path).ancestors().skip(1);
+                    watched.extend(above.by_ref().map(|dir| home.join(dir)));
+                    holders.push(home.join(&*dir.path));
+                }
+            }
+        }
+        holders.extend(self.pixmaps.iter().cloned());
+        holders.sort();
+        holders.dedup();
+        watched.extend(holders.iter().cloned());
+        watched.sort();
+        watched.dedup();
+        // The times before the names: a change in between then shows.
+        let watched: Vec<_> = watched
+            .into_iter()
+            .map(|dir| {
+                let time = mtime_of(&dir);
+                (dir, time)
             })
-        });
-        themed
-            .chain(self.pixmaps.iter().cloned())
+            .filter(|(dir, time)| {
+                time.is_some() || self.roots.contains(dir) || self.pixmaps.contains(dir)
+            })
+            .collect();
+        let names = holders
+            .iter()
             .filter_map(|dir| std::fs::read_dir(dir).ok())
             .flatten()
             .filter_map(Result::ok)
@@ -355,9 +404,10 @@ impl IconTheme {
                 if format == IconFormat::Xpm {
                     return None;
                 }
-                Some(path.file_stem()?.to_str()?.to_owned())
+                Some(path.file_stem()?.to_str()?.into())
             })
-            .collect()
+            .collect();
+        IconListing { names, watched }
     }
 
     /// Empty every memo table.
@@ -369,6 +419,12 @@ impl IconTheme {
         self.lookups.clear();
         self.renders.clear();
         self.doms.clear();
+    }
+
+    /// Read the themes themselves again, and forget everything found in them.
+    pub fn reload(&mut self) {
+        self.resolve_chain();
+        self.clear_caches();
     }
 
     /// How many lookups are remembered. Test observability only; nothing
@@ -417,7 +473,13 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let file = self.lookup(name, size, scale, symbolic)?;
+        let mut file = self.lookup(name, size, scale, symbolic)?;
+        if mtime_of(&file.path).is_none() {
+            // Gone since it was found: an update may have put another in its
+            // place.
+            self.lookups.clear();
+            file = self.lookup(name, size, scale, symbolic)?;
+        }
         if let Some(image) = self.render_file(&file, size, scale, palette) {
             return Some(image);
         }

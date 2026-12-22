@@ -61,18 +61,32 @@ The crate's API:
 
 ### 2. App id to icon
 
-`app_icon(app_id) -> Option<String>` in a new `shell/src/apps.rs`, shared by
-the launcher, panel and notifications:
+`icedtea_icons::desktop::AppIcons` is the one place that turns an app id or an
+`Icon=` value into something to draw. The taskbar, the Start menu and the title
+bars all ask it, so an app looks the same in each; one table of cases
+(`icons/tests/support/app_icon_cases.rs`) is drawn through all three.
+
+For an app id:
 
 1. A `.desktop` entry whose id matches `app_id` (case-insensitive, with
    `.desktop` stripped), or whose `StartupWMClass` matches: its `Icon=`.
-2. Otherwise `app_id` itself if the theme has an icon by that name
-   (`foot`, `org.gnome.Nautilus`).
+2. Otherwise, or when that `Icon=` cannot be drawn, `app_id` itself if the
+   theme has an icon by that name (`foot`, `org.gnome.Nautilus`).
 3. Otherwise `application-x-executable` (the theme's generic app icon).
 
-It reuses `DesktopIndex` (`shell/src/launcher/mod.rs`), which gains
-`StartupWMClass` parsing. The panel holds its own `DesktopIndex`, rescanned
-on the same XDG-directory mtime trigger the launcher uses.
+For an `Icon=` value:
+
+- An absolute path is that file, if it can be drawn. It keeps its own colours
+  unless its name ends in `-symbolic`.
+- Anything else is a theme icon name. A trailing `.png`, `.svg` or `.xpm` is
+  not part of the name.
+- XPM is not decoded, so an `.xpm` counts as no icon.
+- An image that is not square is fitted by its longer side and centred.
+
+`AppIcons::refresh` notices apps and icons installed, updated or removed, from
+the times of their files and directories. Each user calls it when it has a
+reason to, never on a timer: the panel and the title bars when a window opens,
+the panel also when a pin is added, the Start menu when it opens.
 
 ### 3. Start menu (Option A)
 
@@ -103,7 +117,7 @@ Layout and behaviour follow the Win10 spec; the look changes:
   (single line, ellipsised). Hover lightens; keyboard selection uses the
   accent outline instead of today's bold blue fill. Tile groups render the
   same grid under their group header.
-- **Lists** (Most used, Recently added, All apps, search results): 40 px rows,
+- **Lists** (Most used, Recent, All apps, search results): 40 px rows,
   a 24 px app icon, the name; result rows keep their subtitle in secondary
   text (`#a0a0aa`). A–Z letter headers are 12 px secondary text.
 - **Flat controls.** Every launcher control is styled by the shell
@@ -117,8 +131,14 @@ Layout and behaviour follow the Win10 spec; the look changes:
   in place of the word `start`; the accessible name stays "Start".
 - **Window buttons:** a 16 px app icon (section 2) before the title.
   Collapsed buttons (when the taskbar is crowded) show the icon alone, with
-  the title as tooltip and accessible name.
+  the title as tooltip and accessible name; so does a title that is cut. Room
+  is counted in text cells, of which a CJK character takes two.
 - **Clipboard:** `edit-paste-symbolic` in place of `clip`.
+- **Tooltips** are drawn by `icedtea-ui`: any widget's `.tooltip()` shows
+  after the pointer has been on it for 500 ms, in a popup that takes neither
+  input nor a grab, below the widget or above it at the edge of the output.
+  Leaving, a press, a key or a scroll hides it. The one timer is the wait for
+  a tooltip to show.
 
 ### 5. Title bars (compositor)
 
@@ -126,12 +146,15 @@ Layout and behaviour follow the Win10 spec; the look changes:
   `window-maximize-symbolic`/`window-restore-symbolic` and
   `window-close-symbolic`, rendered through `icedtea-icons` at 16 px and
   recoloured to the title text colour (focused and unfocused).
-- A 16 px app icon (the same lookup, compositor side: `DesktopIndex`'s parser
-  moves into `icedtea-icons` as `desktop::app_icon`, so the shell and
-  compositor share one implementation) sits 8 px from the left of the title
-  bar, the title text shifted to follow it.
-- Rasters are memoised like `title_rasters`, keyed additionally by icon name
-  and colour; a theme change (palette reload) invalidates them.
+- A 16 px app icon (section 2) sits 8 px from the left of the title bar, the
+  title text shifted to follow it.
+- Icons are found and drawn on a worker thread: the compositor's own never
+  reads an icon or a directory. Until the answer is in, a title bar shows the
+  generic icon, or the last colour's pixels, and font glyphs for buttons.
+  Each window has at most one question out, so a client that keeps changing
+  its app id cannot queue up work.
+- Rasters are memoised like `title_rasters`, keyed additionally by the icon
+  shown and the text colour; a theme change (palette reload) invalidates them.
 
 ### 6. Notifications (B3 branch)
 
@@ -147,7 +170,7 @@ order reversed. The B3 review loop is not interrupted for it.
 - `icedtea-icons`: the existing icon tests move with the code. New tests
   cover the cache key (a recolour is a different entry) and the
   `StartupWMClass` match.
-- `app_icon`: a desktop id match, a WM class match, an `app_id` that is
+- `AppIcons`: the table above; a desktop id match, a WM class match, an `app_id` that is
   itself an icon name, and the generic fallback (fixture XDG dirs).
 - Launcher: view tests assert the rail has four icon buttons with accessible
   names, the power flyout lists five actions and dispatches each, tiles carry
@@ -163,7 +186,7 @@ order reversed. The B3 review loop is not interrupted for it.
 ## Order of work
 
 1. Extract `icedtea-icons` (no behaviour change; the whole suite stays green).
-2. `app_icon` and `StartupWMClass`.
+2. `AppIcons` and `StartupWMClass`.
 3. Start menu restyle and power flyout.
 4. Panel and taskbar icons.
 5. Compositor title-bar icons.

@@ -6,7 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use icedtea_shell::app_icon::{BarIcons, IconSource};
+use icedtea_shell::app_icon::BarIcons;
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
@@ -191,7 +191,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &config.launcher.taskbar_pinned,
         &icedtea_shell::launcher::default_dirs(),
     );
-    model.icons = BarIcons::new(IconSource::from_env());
+    model.icons = BarIcons::new(icedtea_ui::icons::desktop::AppIcons::from_env());
     panel::sync_icons(&mut model);
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();

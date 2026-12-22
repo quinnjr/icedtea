@@ -37,7 +37,11 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
+use icedtea_ui::icons::desktop::AppIcons;
+
+use crate::app_icon::app_image;
 use crate::compositor_client::CompositorCommands;
+use crate::launcher::entry::try_exec_resolves;
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
@@ -307,7 +311,7 @@ pub const SECTION_CAP: usize = 6;
 /// One derived section in the empty-query `Pinned` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSection {
-    /// `"Recently added"` or `"Most used"`.
+    /// `"Recent"` or `"Most used"`.
     pub title: &'static str,
     /// Member app ids, best first.
     pub ids: Vec<String>,
@@ -376,7 +380,7 @@ impl TaskbarPins {
 /// `wm` is `Rc`, not `Arc`: like the panel's, it never crosses a thread —
 /// `update` runs on the launcher loop's thread, and so does `Cmd::Task`.
 pub struct LauncherModel {
-    index: DesktopIndex,
+    pub(crate) index: DesktopIndex,
     pins: PinStore,
     tiles: TileStore,
     recency: RecencyStore,
@@ -420,9 +424,12 @@ pub struct LauncherModel {
     /// Counts the keys that set the selection. Each scrolls to it, though it
     /// may be the row it already was and the list scrolled away since.
     selections: i64,
-    /// The icons the theme has, so a scan can drop the ones it has not.
-    /// `None`, where nothing has asked the theme, keeps every name.
-    pub icon_names: Option<std::collections::HashSet<String>>,
+    /// The terminal apps that need one open in: the compositor's setting, which
+    /// this only reads to explain a launch that failed.
+    pub terminal: String,
+    /// Resolves each scanned app's icon. `None` (unit tests) leaves them all
+    /// the generic one.
+    pub icons: Option<AppIcons>,
     open: bool,
     status: Option<String>,
     /// Logout needs a confirm press: the first `Power(Logout)` arms (with
@@ -618,7 +625,8 @@ impl LauncherModel {
             selected: None,
             selected_pane: Section::All,
             selections: 0,
-            icon_names: None,
+            terminal: icedtea_registry_schema::behavior::DEFAULT_TERMINAL.to_string(),
+            icons: None,
             open: false,
             status: None,
             logout_armed: false,
@@ -658,13 +666,12 @@ impl LauncherModel {
     /// runs only when [`fingerprint`] moved (spec §Index).
     pub fn open(&mut self) {
         let current = fingerprint(&self.dirs);
-        if self.scanned != current {
+        let icons_changed = self.icons.as_mut().is_some_and(AppIcons::refresh);
+        if self.scanned != current || icons_changed {
             let mut entries = DesktopIndex::scan(&self.dirs);
-            if let Some(installed) = &self.icon_names {
-                // An icon the theme lacks would paint as a broken image; with
-                // none, `entry_icon` shows the app's initial instead.
+            if let Some(icons) = &mut self.icons {
                 for entry in &mut entries {
-                    entry.icon.take_if(|icon| !installed.contains(icon));
+                    entry.image = Some(icons.icon_for_entry(&entry.id, entry.icon.as_deref()));
                 }
             }
             if entries.is_empty() {
@@ -758,7 +765,7 @@ impl LauncherModel {
         used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         vec![
             AppSection {
-                title: "Recently added",
+                title: "Recent",
                 ids: recent
                     .into_iter()
                     .take(SECTION_CAP)
@@ -844,53 +851,67 @@ impl LauncherModel {
         rank_results(results)
     }
 
-    /// The keyboard's one index space, in visual order: the pinned tiles,
-    /// then the tile groups' tiles (group and member order — the exact order
-    /// [`tiles_pane`] renders), then every All row. A result can render
-    /// in several panes at once (a pinned tile appears three times), so one
-    /// result index may own several visual rows; each row carries its pane
-    /// and its result index.
-    fn visual_rows(&self, results: &[SearchResult]) -> Vec<(Section, usize)> {
-        let mut rows = Vec::new();
-        if self.mode() == Mode::AllApps {
-            // One pane, in the order the A–Z list shows it.
-            return self
-                .alphabet()
-                .iter()
-                .flat_map(|(_, ids)| ids)
-                .filter_map(|id| results.iter().position(|result| &result.id == id))
-                .map(|i| (Section::All, i))
-                .collect();
-        }
-        rows.extend(
+    /// The lines of tiles on show, in visual order: the pinned apps', then each
+    /// tile group's, packed as [`pack_tiles`] packs them.
+    fn tile_lines(&self, results: &[SearchResult]) -> Vec<Line> {
+        let app = |id: &str| {
             results
                 .iter()
-                .enumerate()
-                .filter(|(_, result)| {
-                    result.kind == ProviderKind::App && self.pins.is_pinned(&result.id)
-                })
-                .map(|(i, _)| (Section::Pinned, i)),
-        );
+                .position(|result| result.kind == ProviderKind::App && result.id == id)
+        };
+        let pinned = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| {
+                result.kind == ProviderKind::App && self.pins.is_pinned(&result.id)
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let mut lines = grid_lines(Section::Pinned, 1, &pinned);
         for group in self.tiles.groups() {
-            for id in &group.ids {
-                if let Some(i) = results
-                    .iter()
-                    .position(|result| result.kind == ProviderKind::App && &result.id == id)
-                {
-                    rows.push((Section::Tiled, i));
-                }
-            }
+            let members: Vec<usize> = group.ids.iter().filter_map(|id| app(id)).collect();
+            lines.extend(grid_lines(Section::Tiled, group.size, &members));
         }
-        rows.extend((0..results.len()).map(|i| (Section::All, i)));
-        rows
+        lines
+    }
+
+    /// The keyboard's map of the view: every line a selection can be on, in
+    /// visual order. The tiles come first, then the All pane, a list with one
+    /// row a line, or, with nothing pinned, tiles itself ([`all_tiles`]). An
+    /// app can be in several panes at once, so one result index may have
+    /// several places; the pane tells them apart.
+    fn lines(&self, results: &[SearchResult]) -> Vec<Line> {
+        let list = |rows: &mut dyn Iterator<Item = usize>| -> Vec<Line> {
+            rows.map(|i| Line {
+                pane: Section::All,
+                grid: false,
+                cells: vec![(0, i)],
+            })
+            .collect()
+        };
+        if self.mode() == Mode::AllApps {
+            // One pane, in the order the A–Z list shows it.
+            return list(
+                &mut self
+                    .alphabet()
+                    .iter()
+                    .flat_map(|(_, ids)| ids)
+                    .filter_map(|id| results.iter().position(|result| &result.id == id)),
+            );
+        }
+        let mut lines = self.tile_lines(results);
+        if self.mode() == Mode::Pinned && lines.is_empty() {
+            let all: Vec<usize> = (0..results.len()).collect();
+            return grid_lines(Section::All, 1, &all);
+        }
+        lines.extend(list(&mut (0..results.len())));
+        lines
     }
 
     /// Whether the Pinned view has a tile to show: a pinned app, or a member
     /// of a tile group. A pin whose app is gone is not one.
     fn has_tiles(&self, results: &[SearchResult]) -> bool {
-        self.visual_rows(results)
-            .iter()
-            .any(|(section, _)| *section != Section::All)
+        !self.tile_lines(results).is_empty()
     }
 
     /// Activate one result by kind: an app launches, a settings page asks the
@@ -908,17 +929,33 @@ impl LauncherModel {
     /// on failure (or an unknown id) a status line explains, and the menu
     /// stays open.
     fn launch(&mut self, id: &str) -> Cmd<LauncherMsg> {
-        let Some(name) = self.index.find(id).map(|entry| entry.name.clone()) else {
+        let Some(entry) = self.index.find(id) else {
             self.status = Some(format!("Unknown application: {id}"));
             return Cmd::None;
         };
+        let (name, terminal) = (entry.name.clone(), entry.terminal);
         if self.wm.spawn_app(id) {
             self.recency.record(id);
             self.close()
         } else {
-            self.status = Some(format!("Could not launch {name}"));
+            self.status = Some(match self.missing_terminal() {
+                Some(missing) if terminal => format!("{name} needs a terminal, and {missing}"),
+                _ => format!("Could not launch {name}"),
+            });
             Cmd::None
         }
+    }
+
+    /// Why no app that needs a terminal can start, when that is because the
+    /// configured one is not there.
+    fn missing_terminal(&self) -> Option<String> {
+        // The compositor splits the setting as a command line; a quoted
+        // program is not worth doing that here too, for a message.
+        let Some(program) = self.terminal.split_whitespace().next() else {
+            return Some("none is set".to_string());
+        };
+        let quoted = program.contains(['"', '\'', '\\']);
+        (!quoted && !try_exec_resolves(program)).then(|| format!("{program} is not installed"))
     }
 
     /// Spawn the settings app through the same compositor path as an app.
@@ -1155,7 +1192,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             move_vertical(m, matches!(msg, LauncherMsg::MoveUp))
         }
         LauncherMsg::MoveLeft | LauncherMsg::MoveRight => {
-            move_pane(m, matches!(msg, LauncherMsg::MoveRight))
+            move_across(m, matches!(msg, LauncherMsg::MoveRight))
         }
         LauncherMsg::ActivateResult { kind, id } => {
             // A menu's Open item folds this too: a failed launch must still
@@ -1404,75 +1441,130 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
     }
 }
 
-/// Left/Right across panes (extracted from [`update`]): jump between the
-/// section starts of [`LauncherModel::visual_rows`] — pinned tiles, then
-/// the tile groups, then All-apps — so the tiles pane is reachable even when
-/// every tile is also pinned. The selection stays a result index (what Up/Down,
-/// launch and highlight all address) plus the pane it landed in; every
-/// occurrence of an app shares one id, so all of them light together.
-fn move_pane(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    let rows = m.visual_rows(&results);
-    if rows.is_empty() {
-        m.selected = None;
-        return Cmd::None;
-    }
-    let mut starts = vec![0usize];
-    for i in 1..rows.len() {
-        if rows[i].0 != rows[i - 1].0 {
-            starts.push(i);
-        }
-    }
-    let current = m
-        .selected
-        .and_then(|selected| {
-            rows.iter()
-                .position(|&row| row == (m.selected_pane, selected))
-                .or_else(|| rows.iter().position(|&(_, i)| i == selected))
+/// One line of the keyboard's map: a list row, or a row of tiles.
+#[derive(Debug, PartialEq, Eq)]
+struct Line {
+    pane: Section,
+    /// Whether the line is of a tile grid, and not a list's.
+    grid: bool,
+    /// Each cell's first column, and the result it shows.
+    cells: Vec<(u32, usize)>,
+}
+
+/// `members` as the lines [`pack_tiles`] makes of them.
+fn grid_lines(pane: Section, size: u32, members: &[usize]) -> Vec<Line> {
+    let span = tile_span(size);
+    members
+        .chunks(tiles_per_row(span))
+        .map(|row| Line {
+            pane,
+            grid: true,
+            cells: (0u32..)
+                .map(|i| i * span)
+                .zip(row.iter().copied())
+                .collect(),
         })
-        .unwrap_or(0);
-    // Past the last pane on either side the selection stays where it is.
-    let own = starts.iter().rposition(|&s| s <= current).unwrap_or(0);
-    let landing = if right {
-        starts.get(own + 1)
-    } else {
-        own.checked_sub(1).and_then(|pane| starts.get(pane))
+        .collect()
+}
+
+/// Where the selection is in `lines`: its line, and its place on it. The pane
+/// may have lost it to a new query; then its first place anywhere.
+fn place(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
+    let selected = m.selected?;
+    let find = |pane: Option<Section>| {
+        lines.iter().enumerate().find_map(|(at, line)| {
+            let cell = line.cells.iter().position(|&(_, i)| i == selected)?;
+            (pane.is_none() || pane == Some(line.pane)).then_some((at, cell))
+        })
+    };
+    find(Some(m.selected_pane)).or_else(|| find(None))
+}
+
+/// Select the cell at `(line, cell)` of `lines`, or nothing.
+fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> Cmd<LauncherMsg> {
+    let found = at.and_then(|(line, cell)| {
+        let line = lines.get(line)?;
+        Some((line.pane, line.cells.get(cell)?.1))
+    });
+    if let Some((pane, _)) = found {
+        m.selected_pane = pane;
     }
-    .copied()
-    .unwrap_or(current);
-    m.selected_pane = rows[landing].0;
-    m.selected = Some(rows[landing].1);
+    m.selected = found.map(|(_, index)| index);
     m.selections += 1;
     Cmd::None
 }
 
-/// Up/Down within the selection's pane, clamped at both ends (extracted from
-/// [`update`]: pure selection fold, no behavior of its own). With nothing
+/// Left/Right (extracted from [`update`]). Among tiles they go one tile back
+/// or on, from line to line and, at the ends of a pane, into the next one. In
+/// a list, where there is nothing beside a row, they go to the start of the
+/// pane before or after it. The selection stays a result index (what launch
+/// and highlight address) plus the pane it is in; every occurrence of an app
+/// shares one id, so all of them light together.
+fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place(m, &lines) else {
+        return select(m, &lines, Some((0, 0)));
+    };
+    let here = &lines[line];
+    let to = if here.grid {
+        if right && cell + 1 < here.cells.len() {
+            Some((line, cell + 1))
+        } else if right {
+            (line + 1 < lines.len()).then_some((line + 1, 0))
+        } else if cell > 0 {
+            Some((line, cell - 1))
+        } else {
+            line.checked_sub(1)
+                .map(|above| (above, lines[above].cells.len() - 1))
+        }
+    } else if right {
+        lines
+            .iter()
+            .skip(line)
+            .position(|other| other.pane != here.pane)
+            .map(|on| (line + on, 0))
+    } else {
+        lines[..line]
+            .iter()
+            .rfind(|other| other.pane != here.pane)
+            .and_then(|before| lines.iter().position(|other| other.pane == before.pane))
+            .map(|start| (start, 0))
+    };
+    // Past either end the selection stays where it is.
+    select(m, &lines, to.or(Some((line, cell))))
+}
+
+/// Up/Down (extracted from [`update`]). Among tiles they go to the tile above
+/// or below, the last one where that line is shorter, and from a pane's edge
+/// into the next pane; a list keeps them, clamped at both ends. With nothing
 /// selected they enter the All pane, from its near end.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    if m.selected.is_none() {
-        m.selected_pane = Section::All;
-    }
-    let pane: Vec<usize> = m
-        .visual_rows(&results)
-        .into_iter()
-        .filter(|(section, _)| *section == m.selected_pane)
-        .map(|(_, index)| index)
-        .collect();
-    let last = pane.len().saturating_sub(1);
-    let current = m
-        .selected
-        .and_then(|selected| pane.iter().position(|&index| index == selected));
-    let next = match (current, up) {
-        (Some(row), true) => row.saturating_sub(1),
-        (Some(row), false) => (row + 1).min(last),
-        (None, true) => last,
-        (None, false) => 0,
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place(m, &lines) else {
+        let all = |line: &Line| line.pane == Section::All;
+        let to = if up {
+            lines.iter().rposition(all)
+        } else {
+            lines.iter().position(all)
+        };
+        let to = to.map(|line| (line, if up { lines[line].cells.len() - 1 } else { 0 }));
+        return select(m, &lines, to);
     };
-    m.selected = pane.get(next).copied();
-    m.selections += 1;
-    Cmd::None
+    let here = &lines[line];
+    let next = if up {
+        line.checked_sub(1)
+    } else {
+        Some(line + 1)
+    };
+    let to = next
+        .and_then(|next| Some((next, lines.get(next)?)))
+        .filter(|(_, other)| here.grid || other.pane == here.pane)
+        .map(|(next, other)| {
+            let column = here.cells[cell].0;
+            let cell = other.cells.iter().rposition(|&(at, _)| at <= column);
+            (next, cell.unwrap_or(0))
+        });
+    select(m, &lines, to.or(Some((line, cell))))
 }
 
 /// The `.desktop` world's fingerprint: the file count paired with the
@@ -1778,6 +1870,7 @@ fn user_chip() -> View<LauncherMsg> {
     .id("launcher_user")
     .class("rail")
     .tooltip(&user)
+    .accessible_name(&user)
     .halign(Align::Fill)
     .on_click(LauncherMsg::OpenSettings)
 }
@@ -2229,6 +2322,17 @@ fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<Lau
     )
 }
 
+/// How many of [`TILE_COLUMNS`] columns a tile of a group of `size` takes: at
+/// least one, whatever the config says.
+fn tile_span(size: u32) -> u32 {
+    size.clamp(1, MAX_TILE_SPAN)
+}
+
+/// How many tiles `span` columns wide a row has.
+fn tiles_per_row(span: u32) -> usize {
+    (TILE_COLUMNS / span).max(1) as usize
+}
+
 /// [`tile_grid`]'s packing under any ids: `grid_id` for the grid and
 /// `row_id(i)` for its `i`th row. Rows and tiles are [`TILE_GAP_PX`] apart.
 fn pack_tiles(
@@ -2237,20 +2341,13 @@ fn pack_tiles(
     size: u32,
     members: Vec<View<LauncherMsg>>,
 ) -> View<LauncherMsg> {
-    let span = size.clamp(1, MAX_TILE_SPAN);
+    let per_row = tiles_per_row(tile_span(size));
     let mut rows: Vec<Vec<View<LauncherMsg>>> = Vec::new();
-    let mut row: Vec<View<LauncherMsg>> = Vec::new();
-    let mut used = 0u32;
     for tile in members {
-        if !row.is_empty() && used.saturating_add(span) > TILE_COLUMNS {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
+        match rows.last_mut() {
+            Some(row) if row.len() < per_row => row.push(tile),
+            _ => rows.push(vec![tile]),
         }
-        row.push(tile);
-        used = used.saturating_add(span);
-    }
-    if !row.is_empty() {
-        rows.push(row);
     }
     let rows: Vec<View<LauncherMsg>> = rows
         .into_iter()
@@ -2275,7 +2372,7 @@ enum RowKind {
     /// A row of the A–Z list: an `All` row with the whole column to itself.
     Index,
     /// A row inside a derived section. The prefix is per-section
-    /// (`section_recently_added` / `section_most_used`) because the same app
+    /// (`section_recent` / `section_most_used`) because the same app
     /// can list in both sections: one shared `"section"` prefix would still
     /// emit a duplicate node id on the empty-query view.
     Section(String),
@@ -2301,22 +2398,27 @@ const RESULT_SUBTITLE_CHARS: usize = 28;
 /// Characters of a name each unit of a tile's width shows.
 const TILE_UNIT_CHARS: usize = 12;
 
+/// How wide `text` is, in the width of a narrow character: a full-width one is
+/// two, a control or combining one nothing.
+pub(crate) fn text_cells(text: &str) -> usize {
+    text.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
 /// `text` cut to `max` characters, with an ellipsis where it was longer. A
 /// full-width character counts as the two it is as wide as.
 ///
 /// A list is as wide as its widest row, so one unbounded name (a file's, say)
 /// would push the tiles, and every other row's centred text, off the panel.
 pub(crate) fn row_text(text: &str, max: usize) -> String {
-    let cells = |c: char| c.width().unwrap_or(0);
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
-    if text.chars().map(cells).sum::<usize>() <= max {
+    if text_cells(&text) <= max {
         return text;
     }
     let mut used = 1; // the ellipsis
     let mut out: String = text
         .chars()
         .take_while(|&c| {
-            used += cells(c);
+            used += c.width().unwrap_or(0);
             used <= max
         })
         .collect();
@@ -2324,38 +2426,13 @@ pub(crate) fn row_text(text: &str, max: usize) -> String {
     out
 }
 
-/// The icon for one entry at `px`: a themed `image` for a non-empty `Icon`
-/// name, else a single-letter text glyph so a missing icon is never an empty
-/// box.
-///
-/// `.desktop` files carry either a theme name or an absolute path; this
-/// pass renders the theme-name case (`image_named`) and falls back to the
-/// glyph for everything else, including an absolute path — decoding an
-/// arbitrary path through the toolkit is a separate concern with its own
-/// error path, and the glyph is always correct, never blank.
+/// The icon for one entry at `px`, as [`LauncherModel::open`] resolved it.
 ///
 /// `prefix` is the owning row's id namespace (`app`, `pinned`, `tile`,
 /// `section_…`): the same app renders in several panes at once, so the icon
 /// node must carry the row's prefix or the empty-query view repeats ids.
-fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<LauncherMsg> {
-    match entry.icon.as_deref() {
-        Some(name) if !name.is_empty() && !name.contains('/') => image_named(name)
-            .pixel_size(px)
-            .id(&format!("{prefix}_{}_image", entry.id)),
-        _ => {
-            let glyph = entry
-                .name
-                .chars()
-                .next()
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or('?');
-            badge(&glyph.to_string())
-                .id(&format!("{prefix}_{}_glyph", entry.id))
-                .class("app-glyph")
-                .width_request(px)
-                .height_request(px)
-        }
-    }
+pub(crate) fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<LauncherMsg> {
+    app_image(entry.image.as_ref(), px).id(&format!("{prefix}_{}_image", entry.id))
 }
 
 /// One letter centred in a box, for whoever sizes and colours it.
@@ -2964,7 +3041,13 @@ fn run_surface(
         }
     };
     model.seed(&launcher_config);
-    model.icon_names = Some(icedtea_ui::icons::IconTheme::from_env().installed_names());
+    if let Some(registry) = &registry {
+        match icedtea_registry_schema::Behavior::load(registry) {
+            Ok(behavior) => model.terminal = behavior.terminal,
+            Err(err) => tracing::warn!(%err, "the terminal setting is unreadable"),
+        }
+    }
+    model.icons = Some(AppIcons::from_env());
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
@@ -3150,6 +3233,7 @@ mod tests {
             terminal: false,
             try_exec: None,
             symlink: false,
+            image: None,
         }
     }
 
@@ -3193,6 +3277,8 @@ mod tests {
             _ => false,
         }
     }
+
+    use icedtea_ui::icons::desktop::{AppIcon, GENERIC_APP_ICON};
 
     /// The theme icon name an `image` view shows.
     fn icon_name(v: &View<LauncherMsg>) -> Option<String> {
@@ -3303,7 +3389,7 @@ mod tests {
         let mut entries = Vec::new();
         for n in 0..6 {
             let mut app = entry(&format!("app{n}"), &format!("App {n}"));
-            app.icon = Some("utilities-terminal".to_string());
+            app.image = Some(AppIcon::Named("utilities-terminal".to_string()));
             entries.push(app);
         }
         m.index = DesktopIndex::from_entries(entries);
@@ -3684,43 +3770,15 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_an_icon_renders_an_image_and_a_fallback_still_renders() {
-        let wm = Rc::new(MockWm::ok());
-        let mut m = LauncherModel::new(wm);
+    fn a_row_shows_its_icon_and_the_generic_one_until_it_has_one() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
         let mut with_icon = entry("a", "Alpha");
-        with_icon.icon = Some("firefox".into());
-        let mut absolute_path = entry("c", "Gamma");
-        absolute_path.icon = Some("/usr/share/icons/hicolor/48x48/apps/x.png".into());
-        let mut empty_name = entry("d", "Delta");
-        empty_name.icon = Some(String::new());
-        m.index = DesktopIndex::from_entries(vec![
-            with_icon,
-            entry("b", "Beta"),
-            absolute_path,
-            empty_name,
-        ]);
+        with_icon.image = Some(AppIcon::Named("firefox".into()));
+        m.index = DesktopIndex::from_entries(vec![with_icon, entry("b", "Beta")]);
         let v = view(&m);
-        assert!(
-            has_id(&v, "app_a_image"),
-            "an icon name renders an image node"
-        );
-        assert_eq!(
-            by_id(&v, "app_a_image").map(|node| node.kind),
-            Some(icedtea_ui::view::Kind::Image),
-            "the themed-icon case renders a Kind::Image, not a label"
-        );
-        assert!(
-            has_id(&v, "app_b_glyph"),
-            "an entry with no icon renders a text glyph"
-        );
-        assert!(
-            has_id(&v, "app_c_glyph"),
-            "an absolute-path icon falls back to the glyph"
-        );
-        assert!(
-            has_id(&v, "app_d_glyph"),
-            "an empty icon name falls back to the glyph"
-        );
+        let shown = |id: &str| by_id(&v, id).and_then(icon_name);
+        assert_eq!(shown("app_a_image").as_deref(), Some("firefox"));
+        assert_eq!(shown("app_b_image").as_deref(), Some(GENERIC_APP_ICON));
         // The class the launcher sheet's inset/gap rule targets; dropping it
         // silently returns rows to the 9px base padding and zero icon gap.
         assert!(
@@ -3820,6 +3878,10 @@ mod tests {
                 Some(name),
                 "#{id}'s name"
             );
+            if icon.is_none() {
+                // Its own text is only the initial.
+                assert_eq!(button.props.str(PropName::AccessibleName), Some(name));
+            }
             if let Some(icon) = icon {
                 assert_eq!(
                     icon_name(&button.children[0]),
@@ -4397,27 +4459,26 @@ mod tests {
         let mut m = LauncherModel::new(wm);
         m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha")]);
         m.recency.record("a");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_some());
         // A section row is not a top hit: it never carries `.suggested-action`.
         assert!(
-            !classes(&view(&m), "section_recently_added_a")
-                .contains(&"suggested-action".to_string()),
+            !classes(&view(&m), "section_recent_a").contains(&"suggested-action".to_string()),
             "section rows do not inherit the top-hit class"
         );
         // The reachable path: typing sets the query and enters `Results`, so
         // the sections disappear.
         let _ = update(&mut m, LauncherMsg::SearchChanged("al".into()));
         assert_eq!(m.mode(), Mode::Results, "typing enters Results");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_none());
         // The query is the gate, not the mode: a directly-set query on Pinned
         // is equally section-free.
         m.mode = Mode::Pinned;
         m.query = "al".into();
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_none());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_none());
         // Clearing the query returns to Pinned with the sections back.
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
         assert_eq!(m.mode(), Mode::Pinned, "clearing the query leaves Results");
-        assert!(by_id(&view(&m), "launcher_section_Recently added").is_some());
+        assert!(by_id(&view(&m), "launcher_section_Recent").is_some());
     }
 
     #[test]
@@ -4717,7 +4778,7 @@ mod tests {
         );
         // An app the bar could not launch can only be taken off it.
         m.index = DesktopIndex::from_entries(vec![DesktopEntry {
-            terminal: true,
+            symlink: true,
             ..entry("firefox", "Firefox")
         }]);
         m.dirs = vec![std::env::temp_dir().join(format!("icedtea-menu-{}", std::process::id()))];
@@ -5440,7 +5501,7 @@ mod tests {
         }
         let sections = m.sections();
         assert_eq!(sections.len(), 2, "two headers once recency exists");
-        assert_eq!(sections[0].title, "Recently added");
+        assert_eq!(sections[0].title, "Recent");
         assert_eq!(sections[1].title, "Most used");
         let most_used: Vec<&str> = sections[1].ids.iter().map(String::as_str).collect();
         assert_eq!(
@@ -5748,8 +5809,6 @@ mod tests {
         assert_eq!(at(&m), "app_firefox");
         let _ = update(&mut m, LauncherMsg::MoveLeft);
         assert_eq!(at(&m), "tile_firefox");
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(at(&m), "tile_firefox", "one tile: Down stays in its pane");
         let _ = update(&mut m, LauncherMsg::MoveLeft);
         assert_eq!(at(&m), "pinned_firefox", "Left must not stick on the tiles");
         let _ = update(&mut m, LauncherMsg::MoveRight);
@@ -5785,7 +5844,7 @@ mod tests {
         let v = view(&m);
         let key = |id: &str| by_id(&v, id).expect("a section row").key.clone();
         let (recent, used) = (
-            key("section_recently_added_firefox"),
+            key("section_recent_firefox"),
             key("section_most_used_firefox"),
         );
         assert!(recent.is_some() && recent != used, "{recent:?} / {used:?}");
@@ -5869,25 +5928,138 @@ mod tests {
         assert!(m.sections().is_empty(), "no bare headers");
     }
 
+    /// The menu's own scan and the resolver's agree, and an icon installed
+    /// between two opens shows in the second.
+    // Mutation check: rescan only when the desktop files changed and the last
+    // assertion still sees the generic icon.
     #[test]
-    fn an_icon_the_theme_lacks_becomes_a_letter() {
-        let dir = std::env::temp_dir().join(format!("icedtea-icons-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        for id in ["here", "gone"] {
-            std::fs::write(
-                dir.join(format!("{id}.desktop")),
-                format!("[Desktop Entry]\nName={id}\nExec=true\nIcon={id}\n"),
-            )
-            .expect("fixture");
-        }
+    fn opening_the_menu_resolves_every_icon_again_when_they_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = dir.path().join("hicolor/48x48/apps");
+        std::fs::create_dir_all(&theme).expect("a theme");
+        std::fs::write(
+            dir.path().join("hicolor/index.theme"),
+            "[Icon Theme]\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\n",
+        )
+        .expect("the theme's index");
+        std::fs::write(
+            dir.path().join("late.desktop"),
+            "[Desktop Entry]\nName=Late\nExec=true\nIcon=late\n",
+        )
+        .expect("an entry");
         let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
-        m.dirs = vec![dir.clone()];
-        m.icon_names = Some(["here".to_string()].into());
+        m.dirs = vec![dir.path().to_path_buf()];
+        m.icons = Some(AppIcons::new(
+            m.dirs.clone(),
+            icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", m.dirs.clone()),
+        ));
         m.open();
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-        let v = view(&m);
-        assert!(by_id(&v, "app_here_image").is_some());
-        assert!(by_id(&v, "app_gone_glyph").is_some());
+        let shown = |m: &LauncherModel| by_id(&view(m), "app_late_image").and_then(icon_name);
+        assert_eq!(shown(&m).as_deref(), Some(GENERIC_APP_ICON));
+        std::fs::write(theme.join("late.svg"), "<svg/>").expect("install the icon");
+        m.open();
+        assert_eq!(shown(&m).as_deref(), Some("late"));
+    }
+
+    /// Tiles move the selection in two dimensions, from pane to pane at their
+    /// edges; a list keeps Up and Down to itself.
+    // Mutation check: step Down by one tile, wrap Right within the line, or
+    // pick the first tile of a shorter line, and a step below lands elsewhere.
+    #[test]
+    fn the_arrows_go_through_tiles_as_they_are_laid_out() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        let ids: Vec<String> = (0..10).map(|n| format!("a{n}")).collect();
+        m.index = DesktopIndex::from_entries(ids.iter().map(|id| entry(id, id)).collect());
+        let walk = |m: &mut LauncherModel, from: &str, steps: &[(LauncherMsg, &str)]| {
+            let mut at = from.to_string();
+            for (msg, want) in steps {
+                let _ = update(m, msg.clone());
+                let now = selected_node_id(m, &m.results()).expect("a selection");
+                assert_eq!(&now, want, "{msg:?} from {at}");
+                at = now;
+            }
+        };
+        use LauncherMsg::{MoveDown as D, MoveLeft as L, MoveRight as R, MoveUp as U};
+        // Nothing pinned: every app in one grid, two lines of four and one of
+        // two.
+        walk(
+            &mut m,
+            "nothing",
+            &[
+                (D, "app_a0"),
+                (R, "app_a1"),
+                (R, "app_a2"),
+                (D, "app_a6"),
+                (D, "app_a9"),
+                (D, "app_a9"),
+                (R, "app_a9"),
+                (U, "app_a5"),
+                (L, "app_a4"),
+                (L, "app_a3"),
+                (R, "app_a4"),
+                (U, "app_a0"),
+                (U, "app_a0"),
+                (L, "app_a0"),
+            ],
+        );
+        // Five pinned, then a group of three tiles two columns wide.
+        for id in &ids[..5] {
+            m.pins.pin(id);
+        }
+        m.tiles.ingest("Wide", &ids[5..8], 2);
+        m.selected = None;
+        walk(
+            &mut m,
+            "nothing",
+            &[
+                (R, "pinned_a0"),
+                (R, "pinned_a1"),
+                (R, "pinned_a2"),
+                (R, "pinned_a3"),
+                (D, "pinned_a4"),
+                (R, "tile_a5"),
+                (L, "pinned_a4"),
+                (U, "pinned_a0"),
+                (L, "pinned_a0"),
+                (D, "pinned_a4"),
+                (D, "tile_a5"),
+                (R, "tile_a6"),
+                (D, "tile_a7"),
+                (U, "tile_a5"),
+                (D, "tile_a7"),
+                (D, "app_a0"),
+                (D, "app_a1"),
+                (R, "app_a1"),
+                (U, "app_a0"),
+                (U, "app_a0"),
+                (L, "tile_a5"),
+            ],
+        );
+    }
+
+    /// The menu says when an app cannot start for want of a terminal.
+    // Mutation check: always say "Could not launch" and the first two fail.
+    #[test]
+    fn a_terminal_app_without_a_terminal_says_so() {
+        let mut m = LauncherModel::new(Rc::new(MockWm::failing()));
+        let mut vim = entry("vim", "Vim");
+        vim.terminal = true;
+        m.index = DesktopIndex::from_entries(vec![vim, entry("files", "Files")]);
+        let mut status = |id: &str, terminal: &str| {
+            m.terminal = terminal.into();
+            let _ = m.launch(id);
+            m.status.take().expect("a status")
+        };
+        assert_eq!(
+            status("vim", "icedtea-no-such-terminal -e"),
+            "Vim needs a terminal, and icedtea-no-such-terminal is not installed"
+        );
+        assert_eq!(status("vim", ""), "Vim needs a terminal, and none is set");
+        assert_eq!(status("vim", "sh"), "Could not launch Vim");
+        assert_eq!(
+            status("files", "icedtea-no-such-terminal"),
+            "Could not launch Files"
+        );
     }
 
     /// Enter must not launch a row chosen in a list that is gone, or before

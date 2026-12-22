@@ -239,14 +239,6 @@ window.launcher-surface {
     border-color: rgba(255, 255, 255, 0.12);
 }
 
-/* An icon the theme lacks: the name's initial on a square. */
-#launcher .app-glyph {
-    background-color: #3a3a46;
-    border-radius: 5px;
-    color: #ffffff;
-    font-weight: 600;
-}
-
 /* The top hit and the keyboard selection: the accent outline, not a fill,
    so the selection reads on a tile and a row alike. */
 #launcher button.suggested-action {

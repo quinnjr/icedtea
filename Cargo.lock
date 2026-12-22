@@ -1568,6 +1568,7 @@ dependencies = [
  "icedtea-clipboard",
  "icedtea-contract",
  "icedtea-harness",
+ "icedtea-icons",
  "icedtea-notifications",
  "icedtea-registry",
  "icedtea-registry-schema",

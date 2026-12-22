@@ -73,6 +73,7 @@ impl Default for Config {
                 raise_on_focus: true,
                 hide_bar_on_fullscreen: true,
                 snap_enabled: true,
+                terminal: behavior::DEFAULT_TERMINAL.into(),
             },
             power: Power::default(),
             workspace_names: vec!["1".into(), "2".into(), "3".into(), "4".into()],

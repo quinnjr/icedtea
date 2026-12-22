@@ -154,3 +154,47 @@ fn spawn_app_rejects_traversal_and_non_stem_ids_without_spawning() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An app that needs a terminal starts in the configured one, which gets the
+/// program and each argument as they are.
+// Mutation check: spawn the entry's own program and the log is never written.
+#[test]
+fn spawn_app_opens_a_terminal_app_in_the_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmpdir("terminal");
+    let log = dir.join("argv");
+    let term = dir.join("term");
+    std::fs::write(
+        &term,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.new\" && mv \"{0}.new\" \"{0}\"\n",
+            log.display()
+        ),
+    )
+    .expect("a terminal");
+    std::fs::set_permissions(&term, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    std::fs::write(
+        dir.join("vim.desktop"),
+        "[Desktop Entry]\nName=Vim\nExec=vim \"a  b;\" %F\nTerminal=true\n",
+    )
+    .expect("seed vim.desktop");
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut config = default_config();
+    config.behavior.terminal = format!("\"{}\" -e", term.display());
+    let mut state = State::new(config, tx);
+    state.set_app_dirs(vec![dir.to_path_buf()]);
+    assert!(spawn_app(&mut state, "vim"));
+    wait_for(&log);
+    assert_eq!(
+        std::fs::read_to_string(&log).expect("the argv"),
+        "-e\nvim\na  b;\n"
+    );
+
+    let mut config = default_config();
+    config.behavior.terminal = "icedtea-no-such-terminal".into();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut state = State::new(config, tx);
+    state.set_app_dirs(vec![dir.to_path_buf()]);
+    assert!(!spawn_app(&mut state, "vim"), "no terminal, no launch");
+    let _ = std::fs::remove_dir_all(&dir);
+}

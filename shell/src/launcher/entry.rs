@@ -47,6 +47,8 @@ pub struct DesktopEntry {
     /// Whether the file is a symlink; the text cannot say, so whoever reads
     /// the file sets it.
     pub symlink: bool,
+    /// What `icon` stands for, once the launcher has resolved it.
+    pub image: Option<icedtea_ui::icons::desktop::AppIcon>,
 }
 
 /// Field codes stripped for display (kept raw in [`DesktopEntry::exec`]).
@@ -121,8 +123,8 @@ impl DesktopEntry {
     }
 
     /// Whether the compositor would launch this entry. It refuses more than
-    /// [`visible_in`](Self::visible_in) hides: programs that need a terminal
-    /// or are not installed, symlinked files, and ids that are not plain file
+    /// [`visible_in`](Self::visible_in) hides: programs that are not
+    /// installed, symlinked files, and ids that are not plain file
     /// names. Looks for `TryExec` on disk, so ask when it matters, not for
     /// every row.
     // SYNC: mirrors `parse_desktop_exec` and `lookup_app_exec` in
@@ -136,16 +138,13 @@ impl DesktopEntry {
                 .id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-        plain_id
-            && !self.terminal
-            && !self.symlink
-            && self.try_exec.as_deref().is_none_or(try_exec_resolves)
+        plain_id && !self.symlink && self.try_exec.as_deref().is_none_or(try_exec_resolves)
     }
 }
 
 /// Whether a `TryExec` value names an executable: at that path when it has a
 /// `/`, else on `PATH`. An empty value constrains nothing.
-fn try_exec_resolves(program: &str) -> bool {
+pub(crate) fn try_exec_resolves(program: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         std::fs::metadata(path)
@@ -280,6 +279,7 @@ pub fn parse_entry_with_id_and_locale(
             .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         try_exec: values.get("TryExec").cloned(),
         symlink: false,
+        image: None,
     })
 }
 

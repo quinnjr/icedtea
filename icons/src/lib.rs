@@ -33,7 +33,7 @@ use std::rc::Rc;
 
 pub use color::Rgba;
 pub use theme::{
-    DirKind, IconEnv, IconFile, IconTheme, Palette, SubDir, ThemeIndex,
+    DirKind, IconEnv, IconFile, IconListing, IconTheme, Palette, SubDir, ThemeIndex,
     theme_name_from_settings_ini,
 };
 
@@ -192,9 +192,9 @@ pub enum IconFormat {
     Svg,
     /// Raster.
     Png,
-    /// Looked up for spec fidelity, never decoded: `skia-rs-codec` has no
-    /// XPM decoder, so [`render::render`] returns `None` for it and the
-    /// caller falls through to `image-missing`.
+    /// Named by old desktop entries, never searched for or decoded:
+    /// `skia-rs-codec` has no XPM decoder, so [`render::render`] returns
+    /// `None` for it.
     Xpm,
 }
 
@@ -224,9 +224,10 @@ impl IconFormat {
     }
 }
 
-/// The extensions the spec searches, in its own order.
-pub(crate) const SEARCH_EXTENSIONS: [IconFormat; 3] =
-    [IconFormat::Png, IconFormat::Svg, IconFormat::Xpm];
+/// The extensions searched, in the spec's order. The spec's third, `.xpm`, is
+/// left out: nothing here decodes it, and finding one would hide a `.png` of
+/// the same icon in another directory.
+pub(crate) const SEARCH_EXTENSIONS: [IconFormat; 2] = [IconFormat::Png, IconFormat::Svg];
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -271,7 +272,7 @@ mod mod_tests {
         assert_eq!(IconSize::Large.pixels(24), 32);
     }
 
-    // The spec searches `png`, `svg`, `xpm`, in that order and no other.
+    // The spec has `png`, `svg` and `xpm`, and no other.
     // Mutation check: make `from_extension` case-sensitive and the
     // `"SVG"` assertion fails.
     #[test]

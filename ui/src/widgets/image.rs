@@ -63,9 +63,8 @@ impl<Msg: Clone + 'static> ImageExt<Msg> for View<Msg> {
     fn file(self, path: &Path) -> Self {
         self.prop(
             PropName::Icon,
-            Prop::Icon(IconRef::Recolor {
-                url: Rc::from(path.to_string_lossy().as_ref()),
-                palette: None,
+            Prop::Icon(IconRef::File {
+                path: Rc::from(path),
             }),
         )
     }
@@ -128,6 +127,10 @@ impl ImageC {
             IconRef::Theme { name } => {
                 let symbolic = name.ends_with("-symbolic");
                 cx.icons.render(name, size, scale, symbolic, &palette)
+            }
+            IconRef::File { path } => {
+                cx.icons
+                    .render_path(path.to_path_buf(), size, scale, false, &palette)
             }
             IconRef::Recolor { url, .. } => {
                 let path = std::path::PathBuf::from(url.as_ref());

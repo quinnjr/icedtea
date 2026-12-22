@@ -140,6 +140,10 @@ fn resolve_inner(
             let symbolic = wants_symbolic(style, name);
             cx.icons.render(name, size, scale, symbolic, palette)
         }
+        IconRef::File { path } => {
+            cx.icons
+                .render_path(path.to_path_buf(), size, scale, false, palette)
+        }
         IconRef::Recolor {
             url,
             palette: overrides,
@@ -225,11 +229,14 @@ pub fn paint_icon_image(
         return;
     };
     let size = dst.width().max(1.0) as u32;
-    let symbolic = matches!(icon, IconRef::Recolor { .. })
-        || matches!(icon, IconRef::Theme { name } if name.ends_with("-symbolic"));
+    let symbolic = matches!(icon, IconRef::Theme { name } if name.ends_with("-symbolic"));
     let scale = cx.icons.scale();
     let image = match icon {
         IconRef::Theme { name } => cx.icons.render(name, size, scale, symbolic, palette),
+        IconRef::File { path } => {
+            cx.icons
+                .render_path(path.to_path_buf(), size, scale, false, palette)
+        }
         IconRef::Recolor {
             url,
             palette: overrides,

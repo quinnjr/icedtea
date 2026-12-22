@@ -506,24 +506,23 @@ fn launcher_rows_restore_the_text_button_inset_and_icon_label_gap() {
         "a list row is 40px tall: {:?}",
         alloc.border_box
     );
-    // The fixture has no `Icon=`, so the row's content is a glyph label
-    // then the name label, 12px apart.
+    // The row's content is the icon, then the name label, 12px apart.
     let content = row.children();
     assert_eq!(content.len(), 1, "a row's content is one box");
     let children = content[0].children();
-    assert_eq!(children.len(), 3, "a row is icon/glyph, name, filler");
+    assert_eq!(children.len(), 3, "a row is icon, name, filler");
     assert_eq!(children[1].name().as_ref(), "label", "the name is a label");
-    let glyph = probe
+    let icon = probe
         .allocation(&children[0])
-        .expect("the row's glyph has an allocation")
+        .expect("the row's icon has an allocation")
         .border_box;
     let name = probe
         .allocation(&children[1])
         .expect("the row's name label has an allocation")
         .border_box;
     assert!(
-        name.x - glyph.right() >= 12.0,
-        "the name must keep a 12px gap from the icon: {glyph:?} then {name:?}"
+        name.x - icon.right() >= 12.0,
+        "the name must keep a 12px gap from the icon: {icon:?} then {name:?}"
     );
 }
 

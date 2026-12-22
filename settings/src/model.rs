@@ -282,6 +282,7 @@ mod tests {
             raise_on_focus: !cfg.behavior.raise_on_focus,
             hide_bar_on_fullscreen: !cfg.behavior.hide_bar_on_fullscreen,
             snap_enabled: !cfg.behavior.snap_enabled,
+            terminal: "alacritty -e".into(),
         };
         cfg.workspace_names = vec!["alpha".to_string(), "beta".to_string()];
         cfg.keybindings.insert(

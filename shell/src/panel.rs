@@ -29,7 +29,7 @@ use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::TaskbarPin;
-use crate::launcher_view::row_text;
+use crate::launcher_view::{row_text, text_cells};
 use crate::taskbar::{CompositorUpdate, TaskbarModel};
 
 /// The bar's committed height, and its exclusive zone.
@@ -264,9 +264,10 @@ impl PanelModel {
 /// Resolve the icons of every app the bar shows; call when the windows or
 /// the pins change.
 pub fn sync_icons(m: &mut PanelModel) {
-    let windows = m.taskbar.windows.iter().map(|w| w.app_id.as_str());
+    let windows = m.taskbar.windows.iter();
     let pins = m.taskbar_pinned.iter().map(|pin| pin.id.as_str());
-    m.icons.sync(windows.chain(pins));
+    m.icons
+        .sync(windows.map(|w| (w.id.0, w.app_id.as_str())), pins);
 }
 
 #[derive(Clone, Debug)]
@@ -726,12 +727,13 @@ const BAR_ICON_PX: i32 = 16;
 /// button's padding, border and margin (`#bar button` in `style.css`).
 const APP_BUTTON_CHROME_PX: i32 = BAR_ICON_PX + 6 + 16 + 2 + 4;
 
-/// Px per title character, on the wide side of the theme's 11pt font.
-const TITLE_CHAR_PX: i32 = 8;
+/// Px per cell of a title ([`text_cells`]), on the wide side of the theme's
+/// 11pt font.
+const TITLE_CELL_PX: i32 = 8;
 
-/// The fewest title characters worth showing; with room for less, the icon
+/// The fewest cells of a title worth showing; with room for less, the icon
 /// alone says more.
-const MIN_TITLE_CHARS: i32 = 6;
+const MIN_TITLE_CELLS: i32 = 6;
 
 /// What the bar keeps for everything but the app buttons: the Start button
 /// and the end group with every indicator showing.
@@ -745,30 +747,30 @@ const WORKSPACE_PX: i32 = 40;
 enum LabelFit {
     /// Every title, whole.
     Whole,
-    /// Titles cut to this many characters.
+    /// Titles cut to this many cells.
     Cut(usize),
     /// None: the icons alone.
     IconOnly,
 }
 
 /// Share the row out: whole titles while they all fit, then an equal cut,
-/// then icons alone. An estimate from character counts, since `view` cannot
-/// measure text; [`TITLE_CHAR_PX`] errs towards cutting.
+/// then icons alone. An estimate from cell counts, since `view` cannot
+/// measure text; [`TITLE_CELL_PX`] errs towards cutting.
 fn label_fit(m: &PanelModel) -> LabelFit {
-    let chars = |s: &str| i32::try_from(s.chars().count().min(256)).unwrap_or(256);
+    let cells = |s: &str| i32::try_from(text_cells(s).min(256)).unwrap_or(256);
     let widths: Vec<i32> = m
         .taskbar_pinned
         .iter()
         .filter(|pin| !m.taskbar.windows.iter().any(|w| pin.owns(&w.app_id)))
-        .map(|pin| chars(&pin.id))
+        .map(|pin| cells(&pin.id))
         .chain(m.taskbar.windows.iter().map(|w| {
-            chars(if w.title.is_empty() {
+            cells(if w.title.is_empty() {
                 &w.app_id
             } else {
                 &w.title
             })
         }))
-        .map(|chars| APP_BUTTON_CHROME_PX + chars * TITLE_CHAR_PX)
+        .map(|cells| APP_BUTTON_CHROME_PX + cells * TITLE_CELL_PX)
         .collect();
     let workspaces = i32::try_from(m.taskbar.workspaces.len()).unwrap_or(i32::MAX);
     let room = m
@@ -779,8 +781,8 @@ fn label_fit(m: &PanelModel) -> LabelFit {
         return LabelFit::Whole;
     }
     let each = room / i32::try_from(widths.len().max(1)).unwrap_or(i32::MAX);
-    let fits = (each - APP_BUTTON_CHROME_PX) / TITLE_CHAR_PX;
-    if fits < MIN_TITLE_CHARS {
+    let fits = (each - APP_BUTTON_CHROME_PX) / TITLE_CELL_PX;
+    if fits < MIN_TITLE_CELLS {
         return LabelFit::IconOnly;
     }
     LabelFit::Cut(usize::try_from(fits).unwrap_or(0))
@@ -793,12 +795,13 @@ fn icon_button(name: &str) -> View<Msg> {
 }
 
 /// A window's or pin's button: its app's icon, then as much of `title` as
-/// `fit` allows. A title not shown whole is the button's tooltip.
+/// `fit` allows. A title not shown whole is the button's tooltip, and its
+/// accessible name.
 fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg> {
     let icon = m.icons.image(app, BAR_ICON_PX);
     let shown = match fit {
         LabelFit::Whole => title.to_owned(),
-        LabelFit::Cut(chars) => row_text(title, chars),
+        LabelFit::Cut(cells) => row_text(title, cells),
         LabelFit::IconOnly => return button_from(icon).tooltip(title),
     };
     let view = button_from(
@@ -811,7 +814,7 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
     if shown == title {
         view
     } else {
-        view.tooltip(title)
+        view.tooltip(title).accessible_name(title)
     }
 }
 
@@ -1535,7 +1538,7 @@ mod tests {
     }
 
     /// The mini theme and an app dir where `firefox` has `document-open`.
-    fn icon_source(dir: &std::path::Path) -> crate::app_icon::IconSource {
+    fn icon_source(dir: &std::path::Path) -> icedtea_ui::icons::desktop::AppIcons {
         std::fs::write(
             dir.join("firefox.desktop"),
             "[Desktop Entry]\nName=Firefox\nIcon=document-open\n",
@@ -1550,8 +1553,8 @@ mod tests {
         )
         .expect("write the theme index");
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        crate::app_icon::IconSource::new(
-            icedtea_ui::icons::desktop::AppIcons::new(vec![dir.to_path_buf()]),
+        icedtea_ui::icons::desktop::AppIcons::new(
+            vec![dir.to_path_buf()],
             icedtea_ui::icons::IconTheme::with_name_and_roots(
                 "MiniTheme",
                 vec![
@@ -1639,17 +1642,46 @@ mod tests {
             (
                 text(button).map(str::to_owned),
                 button.props.str(PropName::Tooltip).map(str::to_owned),
+                button
+                    .props
+                    .str(PropName::AccessibleName)
+                    .map(str::to_owned),
             )
         };
-        assert_eq!(shown(2), (Some(title.to_owned()), None), "room for two");
-        let (cut, tooltip) = shown(6);
+        assert_eq!(
+            shown(2),
+            (Some(title.to_owned()), None, None),
+            "room for two"
+        );
+        let (cut, tooltip, name) = shown(6);
         let cut = cut.expect("a cut title");
         assert!(
             cut.ends_with('\u{2026}') && cut.len() < title.len(),
             "{cut}"
         );
         assert_eq!(tooltip.as_deref(), Some(title));
-        assert_eq!(shown(20), (None, Some(title.to_owned())), "icons alone");
+        assert_eq!(name, tooltip, "a screen reader hears all of it");
+        let (label, tooltip, _) = shown(20);
+        assert_eq!((label, tooltip.as_deref()), (None, Some(title)), "icons");
+    }
+
+    /// A CJK character is two cells wide, so half as many fit.
+    // Mutation check: count characters in `label_fit` and four titles of 20
+    // are drawn whole, twice as wide as the row.
+    #[test]
+    fn a_wide_title_takes_the_room_it_is_drawn_in() {
+        let (mut m, _, _) = panel();
+        m.bar_width = 1280;
+        let mut fit = |title: &str| {
+            m.taskbar.windows = (1..=4).map(|id| win(id, title)).collect();
+            label_fit(&m)
+        };
+        assert_eq!(fit(&"a".repeat(16)), LabelFit::Whole);
+        let LabelFit::Cut(cells) = fit(&"漢".repeat(16)) else {
+            panic!("32 cells each do not fit");
+        };
+        assert!(cells < 32 && text_cells(&row_text(&"漢".repeat(16), cells)) <= cells);
+        assert_eq!(fit(&"漢".repeat(8)), fit(&"a".repeat(16)));
     }
 
     fn seeded() -> (PanelModel, Rc<MockWm>, Rc<MockClip>) {

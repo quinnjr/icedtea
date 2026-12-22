@@ -655,6 +655,7 @@ mod tests {
             terminal: false,
             try_exec: None,
             symlink: false,
+            image: None,
         }
     }
 
@@ -1341,7 +1342,7 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&dir).unwrap();
         let pinned: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
-        assert_eq!(pinned, ["plain"]);
-        assert_eq!(launchable, ["plain"], "the index agrees");
+        assert_eq!(pinned, ["plain", "terminal"]);
+        assert_eq!(launchable, ["plain", "terminal"], "the index agrees");
     }
 }

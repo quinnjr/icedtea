@@ -421,15 +421,15 @@ mod tests {
     #[test]
     fn installed_names_are_the_ones_a_search_finds() {
         let mut theme = IconTheme::with_name_roots_and_pixmaps("hicolor", roots(), pixmaps());
-        let names = theme.installed_names();
+        let names = theme.listing().names;
         assert!(names.len() > 1, "{names:?}");
         for name in &names {
             let found = theme.lookup(name, 16, 1, false).expect("an installed icon");
-            assert_eq!(found.path.file_stem().unwrap().to_str().unwrap(), name);
+            assert_eq!(found.path.file_stem().unwrap().to_str().unwrap(), &**name);
         }
         assert!(!names.contains("no-such-icon"));
 
-        // An `.xpm` is found by a search but has no decoder.
+        // An `.xpm` has no decoder, so neither finds it.
         let dir = tempfile::tempdir().unwrap();
         for file in ["only.xpm", "both.xpm", "both.png"] {
             std::fs::write(dir.path().join(file), b"").unwrap();
@@ -439,6 +439,9 @@ mod tests {
             Vec::new(),
             vec![dir.path().to_path_buf()],
         );
-        assert_eq!(theme.installed_names(), ["both".to_string()].into());
+        assert_eq!(theme.listing().names, ["both".into()].into());
+        let found = |name| lookup_uncached(&theme, name, 16, 1, false).map(|file| file.format);
+        assert_eq!(found("both"), Some(IconFormat::Png));
+        assert_eq!(found("only"), None);
     }
 }
