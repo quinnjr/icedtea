@@ -1,8 +1,9 @@
 [Unit]
 Description=icedtea compositor (Wayland/DRM)
 Documentation=https://github.com/quinnjr/icedtea
-# The session target is bound to this unit, so its exit stops the session;
-# its own restart policy drives recovery.
+# A crash is recovered from here (Restart=); the session goes on around it. It
+# ends when this unit gives up (OnFailure=) or exits by itself (ExecStop=).
+OnFailure=icedtea-session-end.target
 Before=icedtea-wayland-env.service
 # Ends with the session, whichever way that ends.
 PartOf=icedtea-session.target
@@ -14,9 +15,16 @@ Type=simple
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-compositor
 Restart=on-failure
-# A crash that is about to be restarted is not the end of the session: without
-# this the target, bound to this unit, would stop in between.
+# A crash that is about to be restarted is not a failure yet: without this,
+# OnFailure= would end the session in between.
 RestartMode=direct
+# Logging out is the compositor exiting. systemd runs ExecStop= then, but not
+# after a crash, and before it waits for the apps that are left: the clients
+# that lost their display are restarting by then, and would bring the compositor
+# up again. With a $MAINPID it is being stopped or restarted from outside.
+ExecStop=-/bin/sh -c '[ -n "$$MAINPID" ] || exec systemctl --user --no-block stop icedtea-session.target'
+# An app that ignores SIGTERM holds up the next start, or the greeter.
+TimeoutStopSec=10
 # The same goes for every other unit: a direct restart does not reach them
 # through PartOf=. So have the new socket published from here. Nothing to do on
 # the first start, when the publisher is yet to run.

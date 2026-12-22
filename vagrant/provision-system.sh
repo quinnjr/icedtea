@@ -69,7 +69,7 @@ usermod -aG seat,video,input vagrant
 # same session artifacts bare metal would.
 mkdir -p /etc/systemd/user /usr/share/icedtea
 install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/*.service /etc/systemd/user/
-install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/icedtea-session.target /etc/systemd/user/
+install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/*.target /etc/systemd/user/
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/bin/icedtea-wait
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
 install -m 0644 /home/vagrant/icedtea-wm/session/assets/default-wallpaper.png /usr/share/icedtea/default-wallpaper.png

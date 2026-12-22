@@ -5,7 +5,7 @@
 **Parent:** `2026-08-20-icedtea-de-roadmap.md`.
 **Decisions of record:** DE startup moves into the repo as systemd `--user`
 units (approach A); readiness by a repo-owned wait helper, not `Type=notify`;
-the session target `BindsTo` the compositor and the other six units are
+the session target `Requires` the compositor and the other six units are
 `Wants` (best-effort); the wallpaper falls back to an installed default asset
 rather than seeding the VM's redb config; the panel clock ticks from a
 shell-side timer thread, not a new toolkit wake API; one time crate is added
@@ -105,7 +105,7 @@ systemd user unit files, and a small wait helper.
 
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
-| `icedtea-compositor.service` | seat + DRM | `BindsTo=` by the target; owns `wayland-0` and `org.icedtea.Compositor` |
+| `icedtea-compositor.service` | seat + DRM | `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
 | `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon opens `registry.redb` itself and locks out the rest |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
@@ -113,13 +113,30 @@ systemd user unit files, and a small wait helper.
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
 | `icedtea-session.target` | — | `Wants=` the six; the single entry point |
+| `icedtea-session-end.target` | — | `Conflicts=` the session target; what the compositor starts when it is given up on |
 
 Every unit is `Type=simple` (the oneshot publisher and the registry daemon excepted), `Restart=on-failure`
-with a bounded `StartLimitBurst`, and logs to the journal. The target
-`BindsTo=` the compositor is deliberate: a desktop without a compositor is not a
-degraded session, it is no session, so its exit stops the target and its own
-restart policy drives recovery. The other units are `Wants` so that a crashing
-shell cannot take the compositor (and with it the session) down.
+with a bounded `StartLimitBurst`, and logs to the journal. A desktop without a
+compositor is not a degraded session, it is no session, so the target
+`Requires=` it and its exit for good ends the target. The other units are
+`Wants` so that a crashing shell cannot take the compositor (and with it the
+session) down.
+
+**Lifecycle.** What each event does to the session:
+
+| Event | Outcome | By |
+|---|---|---|
+| Logout (the compositor exits by itself), apps running or not | the session ends at once; the greeter is back when the last app is gone, after 10 s at most | `ExecStop=`, which systemd runs after a clean exit and not after a crash |
+| Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
+| Compositor crash, apps or Xwayland still running | the same, once they are killed: in 10 s at most | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
+| Another service crashes | that service alone is restarted | `Wants=` |
+| Another service reaches its start limit | it stays `failed`; the session goes on without it | `Wants=` |
+| The compositor never starts, or reaches its start limit | the session ends and the greeter is back | `OnFailure=icedtea-session-end.target`; `RestartMode=direct` keeps it from running before a restart |
+| The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
+| Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
+
+The apps the compositor starts live in its cgroup, so its crash still takes them
+along; a scope of their own would let native clients at least outlive it.
 
 **Readiness (the one real wrinkle).** `Type=simple` orders *exec*, not socket
 readiness; the compositor's Wayland socket appears asynchronously, which is why
@@ -161,7 +178,7 @@ import-environment DISPLAY XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
 greeter when it exits, so the command must block for the session's lifetime.
-The target already stops when the compositor stops (`BindsTo=`, D3), so the
+The target already stops when the compositor exits for good (D3), so the
 command returns on logout or on the compositor's bounded restart giving up.
 This is the same command a display manager runs on bare metal: the VM's boot
 path and the DE's real boot path are one artifact.
@@ -273,7 +290,7 @@ generated, redistributable image kept in the repo.
 |---|---|---|
 | D1 | systemd `--user` units, not a shell script | Matches how real DEs start; gives ordering, bounded restart, and journal logs — the "trust" half — and is the same artifact on bare metal |
 | D2 | Readiness by `icedtea-wait` helper + an env-publisher unit, not `Type=notify` | No libsystemd dependency, no compositor change; the helper also covers bus-name waits the current script fakes with `sleep`, and publishing `WAYLAND_DISPLAY` is the only way separate client units can learn a runtime-chosen socket name |
-| D3 | target `BindsTo` the compositor; others `Wants` | No compositor means no session; a broken shell must not kill the compositor |
+| D3 | target `Requires` the compositor, which ends it when it exits for good; others `Wants` | No compositor means no session, but one that is about to be restarted is not gone (`BindsTo=` took it to be); a broken shell must not kill the compositor |
 | D4 | Wallpaper: installed default + fallback, not redb seeding | Fixes every fresh install, keeps appearance out of VM-only setup |
 | D5 | Clock: shell timer thread, not toolkit `next_wake()` | Smallest change; reuses existing worker/wake patterns; no toolkit surface change |
 | D6 | Add one time crate for local-time formatting | The workspace has none; local time (not UTC) is required for a desktop clock |
@@ -287,7 +304,7 @@ generated, redistributable image kept in the repo.
 - A unit that exits non-zero is restarted (`Restart=on-failure`), bounded by
   `StartLimitBurst`/`StartLimitIntervalSec`, after which systemd stops trying
   and the unit is visibly `failed` — not silently gone.
-- The compositor's failure stops `icedtea-session.target` (D3); the verification
+- Giving up on the compositor stops `icedtea-session.target` (D3); the verification
   script reports the inactive unit and its journal tail.
 - `icedtea-wait` failing exits the dependent unit non-zero, so a missing
   Wayland socket or bus name surfaces as a failed unit with a timeout message

@@ -201,10 +201,9 @@ fn live_set_get_watch_and_spec() {
     );
 
     // A second daemon leaves the name alone, and cleanly: its unit restarts
-    // what failed.
-    let second_home = tempfile::tempdir().expect("tempdir");
+    // what failed. The same user's, so it is after the same file.
     let status = Command::new(daemon_binary())
-        .env("XDG_CONFIG_HOME", second_home.path())
+        .env("XDG_CONFIG_HOME", config_home.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

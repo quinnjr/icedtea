@@ -64,10 +64,14 @@ fn the_target_pulls_in_every_component() {
     let target =
         std::fs::read_to_string(units_dir().join("icedtea-session.target")).expect("target file");
     // The compositor is the one hard dependency: a desktop without a
-    // compositor is no session, so its exit stops the target.
+    // compositor is no session. Not BindsTo=, which ends the target while a
+    // crashed compositor's apps are being killed, before its restart.
     assert!(
-        target.contains("BindsTo=icedtea-compositor.service"),
-        "the session target must end with the compositor"
+        target
+            .lines()
+            .any(|line| line == "Requires=icedtea-compositor.service")
+            && !target.lines().any(|line| line.starts_with("BindsTo=")),
+        "the session target must need the compositor, and outlive its crash"
     );
     for unit in [
         "icedtea-registryd.service",
@@ -102,8 +106,23 @@ fn everything_ends_with_the_session() {
     }
     let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
         .expect("compositor unit");
-    // Not in the pause before a restart, though.
-    assert!(compositor.lines().any(|line| line == "RestartMode=direct"));
+    let has = |unit: &str, line: &str| unit.lines().any(|l| l == line);
+    // A logout: the compositor exits by itself, and $MAINPID is gone.
+    assert!(has(
+        &compositor,
+        "ExecStop=-/bin/sh -c '[ -n \"$$MAINPID\" ] || \
+         exec systemctl --user --no-block stop icedtea-session.target'"
+    ));
+    // Giving up, but not the pause before a restart.
+    assert!(has(&compositor, "OnFailure=icedtea-session-end.target"));
+    assert!(has(&compositor, "RestartMode=direct"));
+    let end = std::fs::read_to_string(units_dir().join("icedtea-session-end.target"))
+        .expect("end target");
+    assert!(has(&end, "Conflicts=icedtea-session.target"));
+    // Neither end nor restart waits 90 s for an app that ignores SIGTERM.
+    assert!(has(&compositor, "TimeoutStopSec=10"));
+    // Left active, it would only be started once.
+    assert!(has(&end, "StopWhenUnneeded=yes"));
 }
 
 #[test]

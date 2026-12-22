@@ -227,6 +227,13 @@ impl RegistryIface {
     }
 }
 
+/// Whether a registry daemon is on the session bus already.
+pub fn is_served() -> zbus::Result<bool> {
+    let conn = Connection::session()?;
+    let name = zbus::names::BusName::try_from(REGISTRY_BUS_NAME)?;
+    Ok(zbus::blocking::fdo::DBusProxy::new(&conn)?.name_has_owner(name)?)
+}
+
 /// Register the interface, claim [`REGISTRY_BUS_NAME`], and start the emitter
 /// thread. Name conflict is fatal-but-clean (mirrors the notifications daemon).
 pub fn spawn(

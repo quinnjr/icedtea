@@ -262,13 +262,9 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             if !recurse && !is_immediate_child(prefix, path) {
                 continue;
             }
@@ -283,7 +279,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Like [`Store::list`] but decodes values too — the daemon's `Dump`.
+    /// Like [`Store::list`] but decodes values too — the daemon's `Dump`. Skips
+    /// the rows it cannot, as that does.
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
         validate_path(prefix)?;
         let read = self.db.begin_read().map_err(storage_err)?;
@@ -292,17 +289,13 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, bytes) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
+            match Value::decode(bytes.value()) {
+                Ok(value) => out.push((path.to_string(), value)),
+                Err(err) => tracing::warn!(path, %err, "skipping an unreadable registry row"),
             }
-            let value = Value::decode(bytes.value()).map_err(|e| {
-                RegistryError::Storage(format!("stored value at {path} is corrupt: {e}"))
-            })?;
-            out.push((path.to_string(), value));
         }
         Ok(out)
     }
@@ -315,13 +308,9 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
-        let cursor = table.range(prefix..).map_err(storage_err)?;
-        for entry in cursor {
+        for entry in subtree(&table, prefix)? {
             let (key, _) = entry.map_err(storage_err)?;
             let path = key.value();
-            if !is_path_prefix(prefix, path) {
-                break;
-            }
             out.push(path.to_string());
         }
         Ok(out)
@@ -352,6 +341,32 @@ impl Store {
             None => Ok(None),
         }
     }
+}
+
+type Row<'t> = (
+    redb::AccessGuard<'t, &'static str>,
+    redb::AccessGuard<'t, &'static [u8]>,
+);
+
+/// The rows of `prefix` and of everything below it.
+///
+/// They are not one run of the table: `-`, `.` and `%` sort before `/`, so
+/// `/a/b-c` comes between `/a/b` and `/a/b/c`.
+fn subtree<'t>(
+    table: &'t redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    prefix: &'t str,
+) -> Result<impl Iterator<Item = Result<Row<'t>, redb::StorageError>> + use<'t>, RegistryError> {
+    Ok(table
+        .range(prefix..)
+        .map_err(storage_err)?
+        .take_while(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.value().starts_with(prefix))
+        })
+        .filter(move |row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| is_path_prefix(prefix, key.value()))
+        }))
 }
 
 /// Read the current `seq`, write `seq + 1`, return the new value — inside the
@@ -690,6 +705,57 @@ mod tests {
         let mut paths: Vec<_> = deep.iter().map(|(p, _)| p.clone()).collect();
         paths.sort();
         assert_eq!(paths, vec!["/apps/a/one", "/apps/a/two", "/apps/ab"]);
+    }
+
+    /// `-`, `.` and `%` sort before `/`, so these siblings come between a node
+    /// and its children.
+    #[test]
+    fn a_sibling_that_sorts_first_hides_no_subtree() {
+        let (_dir, store) = store();
+        for path in [
+            "/apps/x",
+            "/apps/x-y",
+            "/apps/x.z",
+            "/apps/x%20",
+            "/apps/x/a",
+        ] {
+            store.set(path, &Value::Uint(1)).unwrap();
+        }
+        let subtree = ["/apps/x", "/apps/x/a"];
+        let listed = store.list("/apps/x", true).unwrap();
+        assert_eq!(listed.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        let dumped = store.dump("/apps/x").unwrap();
+        assert_eq!(dumped.iter().map(|(p, _)| p).collect::<Vec<_>>(), subtree);
+        assert_eq!(store.list("/apps/x", false).unwrap().len(), 1);
+
+        let (_, removed) = store.replace(&["/apps/x".to_string()], &[]).unwrap();
+        assert_eq!(removed, subtree);
+        store.set("/apps/x/a", &Value::Uint(1)).unwrap();
+        assert_eq!(store.reset("/apps/x").unwrap().1, ["/apps/x/a"]);
+        assert_eq!(store.list("/apps", true).unwrap().len(), 3);
+    }
+
+    /// What this build cannot read is left out of a dump, and does not keep the
+    /// rest from it.
+    #[test]
+    fn a_dump_passes_over_what_it_cannot_decode() {
+        let (_dir, store) = store();
+        store.set("/apps/a", &Value::Uint(1)).unwrap();
+        store.set("/apps/z", &Value::Uint(2)).unwrap();
+        let write = store.db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(DB_KEYS).unwrap();
+            table.insert("/apps/m", [250u8, 1].as_slice()).unwrap();
+            table.insert("/apps/n", [].as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+        assert_eq!(
+            store.dump("/").unwrap(),
+            [
+                ("/apps/a".to_string(), Value::Uint(1)),
+                ("/apps/z".to_string(), Value::Uint(2)),
+            ]
+        );
     }
 
     #[test]
