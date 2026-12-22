@@ -507,6 +507,83 @@ fn an_upgrade_keeps_removed_shortcuts_off() {
     }
 }
 
+/// The next version already stored a row for each removed shortcut, but no note of it.
+/// One without a row is there by the user's wish.
+// Mutation check: go by the note alone.
+#[test]
+fn a_default_that_the_user_put_back_stays() {
+    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    let Some(desk) = Desk::new() else { return };
+    let most: Vec<(String, Value)> = default_bindings()
+        .iter()
+        .filter(|(action, _)| action != "close")
+        .map(|(action, combo)| (path_for(action), Value::Record(combo.record())))
+        .collect();
+    desk.store().set_many(&most).expect("set");
+    desk.store().stamp_schema_version(2).expect("stamp");
+    drop(desk.serve(&[]));
+    assert!(shortcuts(&desk).contains_key("close"));
+}
+
+/// Shortcuts that were lost to an earlier import are still due after `--import` of a
+/// file that has none, and one that has some brings its own.
+// Mutation check: count them as restored after any `--import`, or keep the defaults.
+#[test]
+fn another_import_does_not_give_up_on_lost_shortcuts() {
+    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    let own = r#"{"close":{"modifiers":["SUPER"],"key":"KEY_x"}}"#;
+    for (other, expected) in [
+        (vec![("workspaces", r#"["web"]"#)], "SUPER+KEY_w"),
+        (vec![("meta", "2"), ("keybindings", own)], "SUPER+KEY_x"),
+    ] {
+        let Some(desk) = Desk::new() else { return };
+        old_config(&desk.path("config.redb"), OLD_VERSIONS[1]);
+        old_config(&desk.path("other.redb"), &other);
+        let lost: Vec<(String, Value)> = default_bindings()
+            .iter()
+            .map(|(action, combo)| (path_for(action), Value::Record(combo.record())))
+            .collect();
+        desk.store().set_many(&lost).expect("set");
+        desk.store().stamp_schema_version(1).expect("stamp");
+        let file = desk.path("other.redb");
+        drop(desk.serve(&["--import", file.to_str().unwrap()]));
+        drop(desk.serve(&[]));
+        assert_eq!(shortcuts(&desk)["close"], expected);
+    }
+}
+
+/// Nobody knows what the old locker was, so the user has to hear of it: an empty setting
+/// would say that they want none. One that was set since is not touched.
+// Mutation check: take an unreadable section for a missing one, or write over the new one.
+#[test]
+fn an_old_locker_that_cannot_be_read_is_damaged() {
+    use icedtea_registry_schema::{damaged, power::LOCKER_COMMAND};
+    let long = format!(
+        r#"{{"locker_command":"{}","lock_idle_timeout_ms":null,"lock_before_sleep":true}}"#,
+        "x".repeat(5_000_000)
+    );
+    for power in ["not json", r#"{"locker_command":[7]}"#, &long] {
+        for own in [None, Some(Value::Str("mine".to_string()))] {
+            let Some(desk) = Desk::new() else { return };
+            old_config(&desk.path("config.redb"), &[("power", power)]);
+            if let Some(own) = &own {
+                desk.store().set(LOCKER_COMMAND, own).expect("set");
+            }
+            drop(desk.serve(&[]));
+            if own.is_some() {
+                assert_eq!(desk.stored(LOCKER_COMMAND), own);
+                continue;
+            }
+            let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+            let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
+            assert_eq!(damaged, [LOCKER_COMMAND]);
+            // It can be set again, as in Settings.
+            let new = Value::Str("new".to_string());
+            desk.store().set(LOCKER_COMMAND, &new).expect("set");
+        }
+    }
+}
+
 /// What is stored but cannot be read is not lost to an import, nor does it stop
 /// one. A row of a list stands for the whole list, readable or not.
 // Mutation check: have `Store::was_changed` or `Store::list` pass over such a value.

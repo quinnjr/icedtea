@@ -379,8 +379,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Store `bytes` as they are, for tests of what is done with a value that
-    /// cannot be read.
+    /// Store `bytes` as they are, whatever the schema says: for a value that is known
+    /// to be damaged, and for tests of what is done with one.
     pub fn set_raw(&self, path: &str, bytes: &[u8]) -> Result<(), RegistryError> {
         let write = self.db.begin_write().map_err(storage_err)?;
         {

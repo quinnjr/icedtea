@@ -46,6 +46,9 @@ const A3_SCHEMA_VERSION: u64 = 2;
 /// Read a whole `config.redb` into registry entries. They are never empty: a
 /// file that is missing, broken or without any settings is an error.
 ///
+/// A shortcut, or the locker, that is there and cannot be read has neither its default
+/// nor none: it is a record without anything in it, which is damaged at both places.
+///
 /// The file itself is only read. redb repairs one that was not closed properly,
 /// so it is given a copy to work on.
 pub fn import_config_db(path: &Path) -> Result<Vec<(String, Value)>, RegistryError> {
@@ -76,8 +79,10 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
     if let Some(b) = read_json::<behavior::Behavior>(&read, T_BEHAVIOR, "behavior")? {
         entries.extend(b.entries());
     }
-    if let Some(p) = read_json::<power::Power>(&read, T_POWER, "power")? {
-        entries.extend(p.entries());
+    match read_section::<power::Power>(&read, T_POWER, "power")? {
+        Some(Ok(p)) => entries.extend(p.entries()),
+        Some(Err(())) => entries.push((power::LOCKER_COMMAND.to_string(), damaged())),
+        None => {}
     }
     if let Some(names) = read_json::<Vec<String>>(&read, T_WORKSPACES, "workspaces")?
         && !names.is_empty()
@@ -108,11 +113,8 @@ fn read_config(bytes: &[u8]) -> Result<Vec<(String, Value)>, RegistryError> {
         keybindings::entries(bindings.iter().map(|(action, combo)| (action, combo)))
             .into_iter()
             .collect();
-    // Neither its default nor unbound: a row without a key is damaged, of which the
-    // user hears.
     for action in &unreadable {
-        let damaged = Value::Record(BTreeMap::new());
-        rows.insert(keybindings::path_for(action), damaged);
+        rows.insert(keybindings::path_for(action), damaged());
     }
     entries.extend(rows);
 
@@ -216,11 +218,25 @@ fn normalized(combo: &keybindings::KeyCombo) -> Vec<String> {
     mods
 }
 
+fn damaged() -> Value {
+    Value::Record(BTreeMap::new())
+}
+
+/// The section, if it can be read.
 fn read_json<T: serde::de::DeserializeOwned>(
     read: &redb::ReadTransaction,
     table: TableDefinition<&'static str, &'static [u8]>,
     key: &'static str,
 ) -> Result<Option<T>, RegistryError> {
+    Ok(read_section(read, table, key)?.and_then(Result::ok))
+}
+
+/// The section, if it is there. One that cannot be read is logged.
+fn read_section<T: serde::de::DeserializeOwned>(
+    read: &redb::ReadTransaction,
+    table: TableDefinition<&'static str, &'static [u8]>,
+    key: &'static str,
+) -> Result<Option<Result<T, ()>>, RegistryError> {
     let table = match read.open_table(table) {
         Ok(table) => table,
         Err(TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -230,10 +246,10 @@ fn read_json<T: serde::de::DeserializeOwned>(
         return Ok(None);
     };
     match serde_json::from_slice(bytes.value()) {
-        Ok(section) => Ok(Some(section)),
+        Ok(section) => Ok(Some(Ok(section))),
         Err(err) => {
             tracing::error!(section = key, %err, "old settings cannot be read; their defaults apply");
-            Ok(None)
+            Ok(Some(Err(())))
         }
     }
 }
