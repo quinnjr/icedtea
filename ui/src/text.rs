@@ -1604,15 +1604,14 @@ impl TextLayout {
         }
     }
 
-    /// Which line `byte` sits on. Clamped to the last line.
+    /// Which line a caret at `byte` sits on. The end of a line, and a space or
+    /// newline a break swallowed, belong to that line; where a break swallowed
+    /// nothing, the byte is the next line's start. Clamped to the last line.
     #[must_use]
     pub fn line_of(&self, byte: usize) -> usize {
-        for (index, line) in self.lines.iter().enumerate() {
-            if byte < line.range.end {
-                return index;
-            }
-        }
-        self.lines.len().saturating_sub(1)
+        self.lines
+            .partition_point(|line| line.range.start <= byte)
+            .saturating_sub(1)
     }
 
     /// The caret rectangle for `byte`: a zero-width, line-box-tall sliver at
@@ -3988,6 +3987,35 @@ mod tests {
             "below everything is the last byte"
         );
         assert_eq!(layout.line_of(4), 1, "byte 4 is on the second line");
+    }
+
+    /// The caret is drawn on the line that was clicked, past its end too.
+    ///
+    /// Mutation check: have `line_of` ask for `line.range.end > byte`.
+    #[test]
+    fn a_caret_at_the_end_of_a_line_is_on_that_line() {
+        let style = ui_style("label { font-size: 14px; }");
+        let mut db = FontDatabase::new();
+        let mut build = |text: &str, width, wrap| {
+            super::TextLayout::build(text, &style, &mut db, width, wrap, super::Ellipsize::None)
+        };
+        let layout = build("a\n\nb\n", None, super::WrapMode::None);
+        let lines: Vec<usize> = (0..=5).map(|byte| layout.line_of(byte)).collect();
+        assert_eq!(lines, [0, 0, 1, 2, 2, 3]);
+        let layout = build("mum mum mum\nmum", Some(40.0), super::WrapMode::Word);
+        assert!(layout.line_count() > 2, "it wraps");
+        for index in 0..layout.line_count() {
+            let line = &layout.lines[index];
+            let byte = layout.byte_at((10_000.0, line.top + 1.0));
+            assert_eq!(byte, line.range.end);
+            let caret = layout.caret_rect(byte);
+            assert_eq!((caret.y, caret.x), (line.top, line.width), "line {index}");
+        }
+        // Nothing between the lines: one byte, two places; it is the start.
+        let layout = build("mmmmmmmmmmmm", Some(40.0), super::WrapMode::Char);
+        let second = layout.lines[1].range.start;
+        assert_eq!(layout.lines[0].range.end, second);
+        assert_eq!(layout.line_of(second), 1);
     }
 
     #[test]
