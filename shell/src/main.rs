@@ -179,12 +179,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // stack's. Notifications are non-critical: whatever fails here, a bus that
     // cannot be reached or a thread that cannot be started, the bar runs on.
     let (notif_tx, notif_rx) = std::sync::mpsc::channel::<NotifUpdate>();
-    let notifier = Arc::new(NotifierProxy::new(Bus::Session, notif_tx.clone()));
-    let bridge = notif_view::Bridge::new(notifier.clone(), notif_tx);
-    if notif_view::start(bridge, notif_rx, &notif_view::spawn_named)
-        && let Err(err) = notifier.connect()
-    {
-        tracing::error!(%err, "the notification link could not start; popups disabled");
+    match NotifierProxy::new(Bus::Session, notif_tx.clone()).map(Arc::new) {
+        Ok(notifier) => {
+            let bridge = notif_view::Bridge::new(notifier.clone(), notif_tx);
+            if notif_view::start(bridge, notif_rx, &notif_view::spawn_named)
+                && let Err(err) = notifier.connect()
+            {
+                tracing::error!(%err, "the notification link could not start; popups disabled");
+            }
+        }
+        Err(err) => tracing::error!(%err, "no notification link; popups disabled"),
     }
 
     // The clock thread wakes the panel on every minute boundary; the

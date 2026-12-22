@@ -4,9 +4,7 @@
 //! hid the shipping bug where the shell called snake_case members while
 //! zbus exposes PascalCase. The member-name pin tests in `notif_client.rs`
 //! prove the constant strings appear in the daemon source; this test proves
-//! the proxy sends them on the right interface with the right bodies: if
-//! `CloseNotification` moved interfaces or an `(id,)` body became `(id,
-//! key)`, this fails.
+//! the proxy sends them on the right interface with the right bodies.
 //!
 //! Skipped (visibly) only when the session bus is unavailable or
 //! `org.freedesktop.Notifications` is already owned (a real daemon — mako,
@@ -17,17 +15,19 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use icedtea_contract::NOTIF_BUS_NAME;
-use icedtea_notifications::service;
+use icedtea_contract::{MAX_NOTIFICATIONS, NOTIF_BUS_NAME, Notification, NotificationKey};
 use icedtea_notifications::store::Store;
-use icedtea_notifications::{expiry, store::HISTORY_MAX};
+use icedtea_notifications::{expiry, service};
 use icedtea_shell::bus_link::{Bus, CALL_TIMEOUT};
-use icedtea_shell::notif_client::{NotifUpdate, NotifierCommands, NotifierProxy, Unreachable};
+use icedtea_shell::notif_client::{
+    NotifUpdate, NotifierCommands, NotifierProxy, Snapshot, Unreachable, mk_test_notification,
+    test_key,
+};
 
 /// A proxy for the daemon on `bus`, connecting, and what it reports.
 fn connect(bus: Bus) -> (NotifierProxy, Receiver<NotifUpdate>) {
     let (tx, rx) = channel();
-    let proxy = NotifierProxy::new(bus, tx);
+    let proxy = NotifierProxy::new(bus, tx).expect("a thread");
     proxy.connect().expect("a thread");
     (proxy, rx)
 }
@@ -72,16 +72,16 @@ fn notify(conn: &zbus::blocking::Connection, summary: &str) -> u32 {
 
 #[test]
 fn notifier_proxy_commands_reach_the_real_service() {
-    let store = Arc::new(Mutex::new(Store::new(HISTORY_MAX)));
+    let store = Arc::new(Mutex::new(Store::new(MAX_NOTIFICATIONS)));
     let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
-    let (tick_tx, tick_rx) = crossbeam_channel::unbounded();
+    let (wake, woken) = crossbeam_channel::bounded(1);
     std::thread::spawn({
         let store = store.clone();
         let chg_tx = chg_tx.clone();
-        move || expiry::run(store, tick_rx, chg_tx)
+        move || expiry::run(store, woken, chg_tx)
     });
 
-    let _daemon = match service::spawn(store, chg_tx, chg_rx, tick_tx) {
+    let _daemon = match service::spawn(store, chg_tx, chg_rx, wake) {
         Ok(conn) => conn,
         Err(err) => {
             // SKIP only for environmental conditions (no bus, name taken by
@@ -108,72 +108,73 @@ fn notifier_proxy_commands_reach_the_real_service() {
     let (proxy, updates) = connect(Bus::Session);
     wait_for(&updates, &NotifUpdate::Up);
 
-    // DND round-trips through the daemon flag, not just the mock.
+    let conn = zbus::blocking::Connection::session().expect("session bus");
+    let state = || proxy.get_state().expect("GetState must succeed");
+
+    // A card posted while DND is on is hidden, and shows once that lifts.
     proxy.set_dnd(true);
-    assert_eq!(proxy.get_dnd(), Some(true));
-
-    // A card posted while DND is on stays out of the active set but the
-    // daemon still answers for it; the proxy's GetActive proves the member
-    // and interface are right.
-    let id = notify(
-        &zbus::blocking::Connection::session().expect("session bus"),
-        "live card",
-    );
-    let active = proxy.get_active().expect("GetActive must succeed");
-    assert!(
-        !active.iter().any(|n| n.id == id),
-        "DND-suppressed card must not be active"
-    );
-
+    let id = notify(&conn, "live card");
+    let Snapshot {
+        dnd,
+        active,
+        hidden,
+        held,
+    } = state();
+    assert!(dnd && active.is_empty() && held.is_empty());
+    let [key] = hidden[..] else {
+        panic!("one hidden card: {hidden:?}");
+    };
+    assert_eq!(key.id, id);
+    assert_eq!(proxy.get_notification(key), Ok(None), "hidden");
     proxy.set_dnd(false);
-    assert_eq!(proxy.get_dnd(), Some(false));
-    let active = proxy.get_active().expect("GetActive must succeed");
-    assert!(active.iter().any(|n| n.id == id));
+    wait_for(&updates, &NotifUpdate::Added(key));
 
     // A hold stops the daemon's clock for the card, and releasing it starts
     // it again: with neither, the deadline would stay as it was.
-    let deadline = || {
+    let card = || {
         proxy
-            .get_notification(id)
+            .get_notification(key)
             .expect("reachable")
             .expect("live")
-            .expire_at_ms
     };
-    assert!(deadline().is_some());
-    proxy.hold_expiry(id, true);
-    assert_eq!(deadline(), None, "held");
-    proxy.hold_expiry(id, false);
-    assert!(deadline().is_some(), "counting again");
-    // All of it at once: DND, what is active, what DND hides, what we hold.
-    proxy.hold_expiry(id, true);
-    let state = proxy.get_state().expect("GetState must succeed");
-    assert!(!state.dnd && state.active.iter().any(|n| n.id == id));
-    assert_eq!((state.hidden, state.held), (Some(Vec::new()), vec![id]));
-    proxy.hold_expiry(id, false);
-    proxy.set_dnd(true);
-    let state = proxy.get_state().expect("GetState must succeed");
-    assert!(state.dnd && state.active.is_empty() && state.held.is_empty());
-    let hidden = state.hidden.expect("this daemon can say");
-    assert_eq!(hidden.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
-    proxy.set_dnd(false);
-
-    // Actions and dismissal reach the service: invoking the default action
-    // on a non-resident card removes it (daemon `invoke_action` semantics).
-    proxy.invoke_action(id, "default");
-    let active = proxy.get_active().expect("GetActive must succeed");
-    assert!(!active.iter().any(|n| n.id == id));
-
-    // Close-by-id works too, and the closed card lands in GetHistory (the
-    // daemon's closed ring) — proving both members at once.
-    let id2 = notify(
-        &zbus::blocking::Connection::session().expect("session bus"),
-        "second card",
+    assert!(card().expire_at_ms.is_some());
+    proxy.hold_expiry(key, true);
+    assert_eq!(card().expire_at_ms, None, "held");
+    assert_eq!(
+        state(),
+        Snapshot {
+            dnd: false,
+            active: vec![card()],
+            hidden: Vec::new(),
+            held: vec![key],
+        }
     );
-    proxy.close_notification(id2);
-    let active = proxy.get_active().expect("GetActive must succeed");
-    assert!(!active.iter().any(|n| n.id == id2));
+    proxy.hold_expiry(key, false);
+    assert!(card().expire_at_ms.is_some(), "counting again");
+
+    // Actions and dismissal reach the service, and end the card; what is
+    // meant for one it does not have, by the same id, does not.
+    let stranger = NotificationKey {
+        instance: !key.instance,
+        ..key
+    };
+    proxy.invoke_action(stranger, "default");
+    proxy.dismiss(stranger);
+    assert_eq!(state().active.len(), 1);
+    proxy.invoke_action(key, "default");
+    wait_for(&updates, &NotifUpdate::Removed(key));
+    let second = notify(&conn, "second card");
+    let second = state()
+        .active
+        .iter()
+        .map(|n| n.key)
+        .find(|k| k.id == second);
+    proxy.dismiss(second.expect("active"));
+    wait_for(&updates, &NotifUpdate::Removed(second.expect("active")));
+    assert!(state().active.is_empty());
     let history = proxy.get_history().expect("GetHistory must succeed");
-    assert!(history.iter().any(|n| n.id == id2));
+    let history: Vec<_> = history.iter().map(|n| n.key).collect();
+    assert_eq!(history, [key, second.expect("active")]);
 }
 
 /// A message bus of the test's own, which it can stop and start again at the
@@ -244,18 +245,28 @@ impl Drop for PrivateBus {
 }
 
 /// A daemon that lists the cards it was given.
-struct Listing(Vec<icedtea_contract::Notification>);
+struct Listing(Vec<Notification>);
 
 #[zbus::interface(name = "org.icedtea.Notifications")]
 impl Listing {
-    fn get_active(&self) -> Vec<icedtea_contract::Notification> {
-        self.0.clone()
+    fn get_state(
+        &self,
+    ) -> (
+        bool,
+        Vec<Notification>,
+        Vec<NotificationKey>,
+        Vec<NotificationKey>,
+    ) {
+        (false, self.0.clone(), Vec::new(), Vec::new())
     }
 }
 
 fn listing(bus: &PrivateBus, id: u32) -> zbus::blocking::Connection {
     bus.builder()
-        .serve_at(icedtea_contract::NOTIF_PATH, Listing(vec![old_card(id)]))
+        .serve_at(
+            icedtea_contract::NOTIF_PATH,
+            Listing(vec![mk_test_notification("app", id)]),
+        )
         .expect("serve")
         .name(NOTIF_BUS_NAME)
         .expect("name")
@@ -276,8 +287,8 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
     };
     let (proxy, updates) = connect(Bus::At(bus.address()));
     let active = |proxy: &NotifierProxy| {
-        let cards = proxy.get_active()?;
-        Some(cards.iter().map(|n| n.id).collect::<Vec<_>>())
+        let state = proxy.get_state().ok()?;
+        Some(state.active.iter().map(|n| n.key.id).collect::<Vec<_>>())
     };
 
     // Connected, and no daemon yet.
@@ -285,10 +296,9 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
     assert_eq!(updates.try_recv().ok(), None, "nothing to say");
     assert_eq!(active(&proxy), None);
     assert_eq!(proxy.get_history(), None);
-    assert_eq!(proxy.get_dnd(), None);
     assert_eq!(proxy.get_state(), Err(Unreachable));
     assert_eq!(
-        proxy.get_notification(7),
+        proxy.get_notification(test_key(7)),
         Err(Unreachable),
         "not the same as a card that is gone"
     );
@@ -326,7 +336,7 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
             icedtea_contract::NOTIF_PATH,
             "org.icedtea.Notifications",
             "NotificationAdded",
-            &(id,),
+            &(test_key(id),),
         )
         .expect("sent");
     };
@@ -337,124 +347,7 @@ fn the_proxy_finds_the_daemon_again_whatever_was_lost() {
     added(&third, 9);
     assert_eq!(
         updates.recv_timeout(Duration::from_secs(10)),
-        Ok(NotifUpdate::Added(9))
-    );
-}
-
-/// An older daemon, still running after an upgrade restarted the shell: it
-/// has `GetActive`, `GetDoNotDisturb` and the standard `CloseNotification`,
-/// but none of `GetState`, `GetNotification` and `Dismiss`.
-#[derive(Default)]
-struct OldDaemon {
-    dnd: std::sync::atomic::AtomicBool,
-    /// DND is toggled right after the next read of the active set.
-    toggle: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[zbus::interface(name = "org.icedtea.Notifications")]
-impl OldDaemon {
-    fn get_active(&self) -> Vec<icedtea_contract::Notification> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.toggle.swap(false, SeqCst) {
-            self.dnd.fetch_xor(true, SeqCst);
-        }
-        vec![old_card(7), old_card(9)]
-    }
-    fn get_do_not_disturb(&self) -> bool {
-        self.dnd.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-struct OldStandard {
-    closed: Arc<Mutex<Vec<u32>>>,
-}
-
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl OldStandard {
-    fn close_notification(&self, id: u32) {
-        if let Ok(mut closed) = self.closed.lock() {
-            closed.push(id);
-        }
-    }
-}
-
-fn old_card(id: u32) -> icedtea_contract::Notification {
-    icedtea_contract::Notification {
-        id,
-        app_name: "old".into(),
-        icon: icedtea_contract::IconSource::None,
-        summary: format!("card {id}"),
-        body: String::new(),
-        actions: Vec::new(),
-        urgency: icedtea_contract::Urgency::Normal,
-        category: None,
-        resident: false,
-        transient: false,
-        created_at_ms: 1,
-        expire_at_ms: None,
-        suppressed: false,
-    }
-}
-
-/// The proxy against an older daemon: a card it cannot fetch by id is read
-/// from the active set, and a dismissal it has no method for is sent as a
-/// close, instead of new popups silently stopping and dismissed cards
-/// coming back.
-#[test]
-fn the_proxy_falls_back_on_an_older_daemon() {
-    let Some(bus) = PrivateBus::new("old") else {
-        return;
-    };
-    let closed = Arc::new(Mutex::new(Vec::new()));
-    let old = OldDaemon::default();
-    let toggle = Arc::clone(&old.toggle);
-    let _daemon = bus
-        .builder()
-        .serve_at(icedtea_contract::NOTIF_PATH, old)
-        .expect("serve the extension interface")
-        .serve_at(
-            icedtea_contract::NOTIF_PATH,
-            OldStandard {
-                closed: closed.clone(),
-            },
-        )
-        .expect("serve the standard interface")
-        .name(NOTIF_BUS_NAME)
-        .expect("name")
-        .build()
-        .expect("old daemon connects");
-    let (proxy, updates) = connect(Bus::At(bus.address()));
-    wait_for(&updates, &NotifUpdate::Up);
-
-    let card = proxy.get_notification(9);
-    let unknown = proxy.get_notification(8);
-    // Nothing to fall back to: the calls just do nothing.
-    proxy.hold_expiry(9, true);
-    proxy.dismiss(7);
-    let state = proxy.get_state().expect("read in parts");
-    // DND toggled between the parts: they are of two moments, so no state.
-    toggle.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(proxy.get_state(), Err(Unreachable));
-    let toggled = proxy.get_state().expect("settled again");
-    // A read drains the command queue, so the dismissal has been answered.
-    let got = closed.lock().map(|c| c.clone()).unwrap_or_default();
-    assert_eq!(
-        card.map(|c| c.map(|c| c.id)),
-        Ok(Some(9)),
-        "fetched from the active set"
-    );
-    assert_eq!(unknown, Ok(None), "an id the active set lacks is gone");
-    assert_eq!(state.active.len(), 2);
-    assert_eq!(
-        state.hidden, None,
-        "it cannot say, which is not an empty list"
-    );
-    assert_eq!((state.dnd, toggled.dnd), (false, true));
-    assert_eq!(got, vec![7], "the dismissal reaches the daemon as a close");
-    assert_eq!(
-        updates.try_recv().ok(),
-        None,
-        "a missing method is an answer"
+        Ok(NotifUpdate::Added(test_key(9)))
     );
 }
 
@@ -463,10 +356,10 @@ struct StuckDaemon;
 
 #[zbus::interface(name = "org.icedtea.Notifications")]
 impl StuckDaemon {
-    async fn get_active(&self) -> Vec<icedtea_contract::Notification> {
+    async fn get_history(&self) -> Vec<Notification> {
         std::future::pending().await
     }
-    async fn hold_expiry(&self, _id: u32, _hold: bool) {
+    async fn hold_expiry(&self, _key: NotificationKey, _hold: bool) {
         std::future::pending().await
     }
 }
@@ -493,7 +386,7 @@ fn calls_to_a_stuck_daemon_give_up() {
     let (proxy, updates) = connect(Bus::At(bus.address()));
     wait_for(&updates, &NotifUpdate::Up);
     let started = Instant::now();
-    proxy.hold_expiry(7, true);
+    proxy.hold_expiry(test_key(7), true);
     assert_eq!(
         updates.recv_timeout(CALL_TIMEOUT + Duration::from_secs(10)),
         Ok(NotifUpdate::Stale)
@@ -505,7 +398,7 @@ fn calls_to_a_stuck_daemon_give_up() {
     );
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let _ = tx.send(proxy.get_active());
+        let _ = tx.send(proxy.get_history());
     });
     let read = rx.recv_timeout(CALL_TIMEOUT + Duration::from_secs(10));
     assert_eq!(read, Ok(None), "the read must give up, not hang");

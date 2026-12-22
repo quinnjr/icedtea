@@ -22,20 +22,12 @@ use skia_rs_safe::core::{AlphaType, ColorType};
 use crate::icons::MAX_ICON_PX;
 
 /// The largest side a source image from another process may have before it is
-/// scaled down. Its pixels often come from outside (a notification's
-/// `image-data`, an icon file it names), so the size is bounded before
-/// anything is allocated: by side, and by [`MAX_SOURCE_PIXELS`] in all.
-pub const MAX_SOURCE_SIDE: u32 = 8192;
+/// scaled down (a notification names icon files): bounded before anything is
+/// allocated, by side, and by [`MAX_SOURCE_PIXELS`] in all.
+pub(crate) const MAX_SOURCE_SIDE: u32 = 8192;
 
 /// The most pixels a source image may have (64 MiB as RGBA).
-pub const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
-
-/// Whether a `width` x `height` source from another process is within the
-/// bounds this crate decodes.
-#[must_use]
-pub fn source_fits(width: u32, height: u32) -> bool {
-    Bounds::UNTRUSTED.fit(width, height)
-}
+const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// The largest image a caller will have decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +37,7 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
-    /// For a file another process names ([`source_fits`]).
+    /// For a file another process names.
     pub(crate) const UNTRUSTED: Bounds = Bounds {
         side: MAX_SOURCE_SIDE,
         pixels: MAX_SOURCE_PIXELS,

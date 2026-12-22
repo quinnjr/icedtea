@@ -149,6 +149,13 @@ fn find_one(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<Icon
     find_pixmap(theme, name, size)
 }
 
+/// `name`, or `<name>-symbolic`, and no other: see [`IconTheme::find`].
+pub(crate) fn find(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<IconFile> {
+    let (size, scale) = (size.clamp(1, MAX_ICON_PX), scale.clamp(1, 4));
+    find_one(theme, name, size, scale)
+        .or_else(|| find_one(theme, &format!("{name}-symbolic"), size, scale))
+}
+
 /// The spec's `FindIcon`, plus GTK's symbolic preference and the
 /// `image-missing` backstop.
 ///
@@ -195,7 +202,7 @@ pub(crate) fn lookup_uncached(
 
 #[cfg(test)]
 mod tests {
-    use super::{MISSING_ICON, is_safe_icon_name, lookup_uncached};
+    use super::{MISSING_ICON, find, is_safe_icon_name, lookup_uncached};
     use crate::icons::test_support::{pixmaps, roots};
     use crate::icons::{DirKind, IconFormat, IconTheme};
 
@@ -313,6 +320,21 @@ mod tests {
         let file = lookup_uncached(&theme, "document-open", 16, 1, true).expect("found");
         assert_eq!(name_of(&file.path), "document-open-symbolic.svg");
         assert!(file.symbolic);
+    }
+
+    // For an app's own choice of name (`find`): its icon if there is one, in
+    // colour or not, and nothing in its place if there is none.
+    // Mutation check: drop the `-symbolic` name, or fall back to image-missing.
+    #[test]
+    fn an_exact_find_takes_the_symbolic_variant_for_want_of_another_and_no_stand_in() {
+        let theme = mini();
+        let found = |name| find(&theme, name, 16, 1).map(|file| name_of(&file.path));
+        assert_eq!(found("document-open").as_deref(), Some("document-open.png"));
+        assert_eq!(
+            found("only-in-symbolic").as_deref(),
+            Some("only-in-symbolic-symbolic.svg")
+        );
+        assert_eq!(found("no-such-icon"), None);
     }
 
     // ... and falls back to the plain name when there is no symbolic variant.

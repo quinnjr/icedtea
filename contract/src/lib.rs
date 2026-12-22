@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod event;
 pub mod notifications;
+pub mod pixels;
 pub mod types;
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
@@ -54,6 +55,8 @@ pub const COMPOSITOR_CONTRACT_VERSION: u32 = 7;
 pub use clipboard::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind};
 pub use event::{Event, SeqEvent};
 pub use notifications::{
-    CloseReason, IconSource, NOTIF_BUS_NAME, NOTIF_PATH, Notification, NotificationAction, Urgency,
+    CloseReason, DEFAULT_ACTION, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
+    NotificationAction, NotificationKey, Urgency,
 };
+pub use pixels::Pixels;
 pub use types::*;

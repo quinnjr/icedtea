@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use icedtea_contract::{IconSource, Notification, NotificationAction, Urgency};
+use icedtea_contract::{Icon, Notification, NotificationAction, Pixels, Urgency};
 use icedtea_harness::VirtualPointerClient;
 use icedtea_harness::{CapturedFrame, Compositor, LayerPanelClient, ScreencopyClient, TestClient};
 use icedtea_shell::notif_client::{MockNotifier, NotifUpdate, mk_test_notification};
@@ -106,8 +106,8 @@ impl Stack {
             let model = NotifView::new(Rc::new(thread_mock)).with_timeouts(|_| None);
             // The stack's own frame hook, recording which layout each run
             // covered.
-            let mut hook = notif_view::frame_hook();
-            let _ = notif_view::build_app(model, inbox)
+            let mut hook = notif_view::frame_hook(|_| ());
+            let _ = notif_view::build_app(model, inbox, |_| ())
                 .on_frame(move |w| {
                     hook(w);
                     let n = |v: f32| v.round() as i32;
@@ -376,7 +376,7 @@ fn critical(app: &str, id: u32) -> Notification {
 fn plain(app: &str, id: u32) -> Notification {
     let mut n = mk_test_notification(app, id);
     n.actions.clear();
-    n.icon = IconSource::Named("dialog-information".into());
+    n.icon = Icon::named("dialog-information");
     n.body.clear();
     n
 }
@@ -384,15 +384,7 @@ fn plain(app: &str, id: u32) -> Notification {
 /// A card whose icon is raw `image-data`: a solid red square.
 fn with_pixels(app: &str, id: u32) -> Notification {
     let mut n = mk_test_notification(app, id);
-    n.icon = IconSource::Pixels {
-        width: 8,
-        height: 8,
-        rowstride: 8 * 4,
-        has_alpha: true,
-        bits_per_sample: 8,
-        channels: 4,
-        data: [0xe0, 0x20, 0x20, 0xff].repeat(64),
-    };
+    n.icon.pixels = Pixels::new(8, 8, [0xe0, 0x20, 0x20, 0xff].repeat(64));
     n
 }
 
@@ -697,10 +689,10 @@ fn an_action_button_invokes_its_action() {
     assert_eq!(stack.mock.invoked(), vec![(9, "reply".to_string())]);
     // The daemon closes a non-resident card after its action; the stack
     // sends no close of its own.
-    assert!(stack.mock.closed().is_empty() && stack.mock.dismissed().is_empty());
+    assert!(stack.mock.dismissed().is_empty());
 }
 
-/// The close button dismisses: the daemon hears a dismissal, not a close.
+/// The close button dismisses.
 #[test]
 fn the_close_button_dismisses() {
     let mut stack = Stack::spawn(Theme::Dark);
@@ -712,7 +704,6 @@ fn the_close_button_dismisses() {
         "a dismissal",
     );
     assert_eq!(stack.mock.dismissed(), vec![5]);
-    assert!(stack.mock.closed().is_empty());
 }
 
 /// A link in a body takes its own click; it must still activate the card.

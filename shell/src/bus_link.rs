@@ -21,14 +21,18 @@
 //!   another process by now. Subscribed before the owner is asked for, it
 //!   misses none after.
 //! - [`LinkEvent::Stale`] says the same without a break in the connection: a
-//!   command got no answer, so whether it was carried out is not known.
+//!   command got no answer, so whether it was carried out is not known; or it
+//!   was dropped, behind too many others.
+//!
+//! A command goes to whoever owns the name when its turn comes, which may be
+//! another process than its caller had in mind. So what it says must hold for
+//! any: see `icedtea_contract::NotificationKey`.
 //!
 //! What to do with an `Up` or a `Stale` (read the service's state again) is
 //! the owner's to decide; for notifications see `notif_view::Forwarder`.
 //! Nothing here is about notifications: the name, path and signals are the
 //! owner's, so the shell's other clients can move onto it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -57,6 +61,12 @@ pub fn next_pause(last: Duration) -> Duration {
     (last * 2).clamp(RETRY_FIRST, RETRY_MAX)
 }
 
+/// The most commands waiting their turn: room for one about each of the 200
+/// notifications there can be, twice over (all of one daemon's holds let go
+/// of, and all of the next one's taken), and clicks besides. More wait only for
+/// a service that has stopped answering.
+const MAX_COMMANDS: usize = 512;
+
 const BUS: &str = "org.freedesktop.DBus";
 
 /// Which bus to connect to.
@@ -72,7 +82,7 @@ pub enum Bus {
 pub enum LinkEvent {
     Up,
     Down,
-    /// A command got no answer.
+    /// A command got no answer, or was not sent.
     Stale,
     /// A signal from the name's owner, on the service's path. (Whatever any
     /// other process sends with that path is dropped.)
@@ -92,9 +102,7 @@ pub struct Service {
 /// See the module's own doc.
 pub struct BusLink {
     line: Arc<Line>,
-    /// `None` when its thread could not start, and commands then run on the
-    /// caller.
-    commands: Option<CommandQueue>,
+    commands: CommandQueue,
 }
 
 /// What the link's threads share: the connection, as it is right now.
@@ -103,8 +111,6 @@ pub struct Line {
     service: Service,
     sink: Sink,
     conn: Mutex<Option<zbus::blocking::Connection>>,
-    /// Counts the changes of owner.
-    epoch: AtomicU64,
 }
 
 /// One command: what it calls, and whether that worked.
@@ -112,23 +118,24 @@ type Command = Box<dyn FnOnce(&Line) -> zbus::Result<()> + Send>;
 
 impl BusLink {
     /// A link to `service`, not connected before [`BusLink::connect`].
-    #[must_use]
+    ///
+    /// # Errors
+    /// When its command thread cannot be started.
     pub fn new(
         bus: Bus,
         service: Service,
         sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let line = Arc::new(Line {
             bus,
             service,
             sink: Box::new(sink),
             conn: Mutex::new(None),
-            epoch: AtomicU64::new(0),
         });
-        BusLink {
-            commands: CommandQueue::spawn(Arc::clone(&line)),
+        Ok(BusLink {
+            commands: CommandQueue::spawn(Arc::clone(&line))?,
             line,
-        }
+        })
     }
 
     /// Start connecting, and keep at it, on a thread of its own.
@@ -154,55 +161,31 @@ impl BusLink {
         A: serde::Serialize + zbus::zvariant::DynamicType,
         T: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
-        if let Some(commands) = &self.commands {
-            commands.drain();
-        }
+        self.commands.drain();
         self.line.call(iface, member, args)?.body().deserialize()
     }
 
     /// Queue `command` and return at once. Commands run one at a time, in
     /// order, on a thread of their own; a failure is logged there, and one
-    /// for want of an answer is a [`LinkEvent::Stale`]. One whose turn comes
-    /// after the name has changed hands is dropped: it was meant for the last
-    /// owner, and the ids in it are another's by now.
+    /// for want of an answer is a [`LinkEvent::Stale`]. So is one there is no
+    /// room for ([`MAX_COMMANDS`]), which is dropped.
     pub fn command(
         &self,
         what: &'static str,
         command: impl FnOnce(&Line) -> zbus::Result<()> + Send + 'static,
     ) {
-        let epoch = self.line.epoch.load(Ordering::SeqCst);
-        let command: Command = Box::new(move |line| {
-            if line.epoch.load(Ordering::SeqCst) != epoch {
-                tracing::debug!(what, "a command for an earlier owner; dropped");
-                return Ok(());
-            }
+        let queued = self.commands.push(Box::new(move |line| {
             let done = command(line);
             if let Err(err) = &done {
                 tracing::warn!(?err, what, "a command failed");
             }
             done
-        });
-        let unqueued = match &self.commands {
-            Some(commands) => commands.push(command).err(),
-            None => Some(command),
-        };
-        // No command thread: run it here, blocking, rather than drop it.
-        if let Some(command) = unqueued {
-            self.line.obey(command);
+        }));
+        if !queued {
+            tracing::warn!(what, "too many commands are waiting; dropped");
+            self.line.tell(LinkEvent::Stale);
         }
     }
-}
-
-/// Whether a call failed because the service has no such method (or
-/// interface): an older one, not an unreachable one.
-#[must_use]
-pub fn is_unknown_method(err: &zbus::Error) -> bool {
-    matches!(
-        err,
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-                || name.as_str() == "org.freedesktop.DBus.Error.UnknownInterface"
-    )
 }
 
 impl Line {
@@ -240,9 +223,6 @@ impl Line {
 
     /// Pass `event` on; `false` once nobody listens.
     fn tell(&self, event: LinkEvent) -> bool {
-        if matches!(event, LinkEvent::Up | LinkEvent::Down) {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-        }
         (self.sink)(event)
     }
 
@@ -394,7 +374,7 @@ fn sort(msg: &Message, name: &str, owner: Option<&str>) -> Heard {
 /// Commands run one at a time, in order, on a thread of their own, with a
 /// count of those not yet done (so a read can wait for them first).
 struct CommandQueue {
-    tx: std::sync::mpsc::Sender<Command>,
+    tx: std::sync::mpsc::SyncSender<Command>,
     pending: Pending,
 }
 
@@ -424,39 +404,31 @@ fn run_command(pending: &Pending, command: impl FnOnce()) {
 }
 
 impl CommandQueue {
-    fn spawn(line: Arc<Line>) -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Command>();
+    fn spawn(line: Arc<Line>) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Command>(MAX_COMMANDS);
         let pending: Pending = Arc::default();
         let done = Arc::clone(&pending);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("bus-commands".into())
             .spawn(move || {
                 // Ends when the link (the only sender) is dropped.
                 while let Ok(command) = rx.recv() {
                     run_command(&done, || line.obey(command));
                 }
-            });
-        match spawned {
-            Ok(_) => Some(CommandQueue { tx, pending }),
-            Err(err) => {
-                tracing::warn!(%err, "no command thread; commands will block");
-                None
-            }
-        }
+            })?;
+        Ok(CommandQueue { tx, pending })
     }
 
-    /// Queue `command`; `Err` gives it back when the thread has gone.
-    fn push(&self, command: Command) -> Result<(), Command> {
+    /// Queue `command`, if there is room.
+    fn push(&self, command: Command) -> bool {
         let (count, _) = &*self.pending;
-        if let Ok(mut count) = count.lock() {
-            *count += 1;
-        }
-        self.tx.send(command).map_err(|err| {
-            if let Ok(mut count) = count.lock() {
-                *count = count.saturating_sub(1);
-            }
-            err.0
-        })
+        let Ok(mut count) = count.lock() else {
+            return false;
+        };
+        // Counted before its turn can come: that takes the same lock.
+        let queued = self.tx.try_send(command).is_ok();
+        *count += usize::from(queued);
+        queued
     }
 
     /// Wait until every command queued so far has run.
@@ -535,16 +507,17 @@ mod tests {
         assert_eq!(pauses, [250, 500, 1000, 2000, 4000, 5000, 5000]);
     }
 
+    fn link(sink: impl Fn(LinkEvent) -> bool + Send + Sync + 'static) -> BusLink {
+        let service = Service {
+            name: NAME,
+            path: "/org/example",
+        };
+        BusLink::new(Bus::At("unix:path=/nowhere".into()), service, sink).expect("a thread")
+    }
+
     #[test]
     fn a_panicking_command_is_counted_done_and_the_queue_lives_on() {
-        let link = BusLink::new(
-            Bus::At("unix:path=/nowhere".into()),
-            Service {
-                name: NAME,
-                path: "/org/example",
-            },
-            |_| true,
-        );
+        let link = link(|_| true);
         let ran = Arc::new(Mutex::new(false));
         let later = Arc::clone(&ran);
         link.command("panic", |_| panic!("a zbus bug"));
@@ -552,32 +525,24 @@ mod tests {
             *later.lock().expect("flag") = true;
             Ok(())
         });
-        let commands = link.commands.as_ref().expect("a command thread");
         let started = Instant::now();
-        drain(&commands.pending, Duration::from_secs(5));
+        drain(&link.commands.pending, Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(*commands.pending.0.lock().expect("count"), 0);
+        assert_eq!(*link.commands.pending.0.lock().expect("count"), 0);
         assert!(
             *ran.lock().expect("flag"),
             "the command after the panic ran"
         );
     }
 
-    /// Mutation check: have `obey` run whatever it is given, or report an
-    /// error reply as `Stale` (a refused command would be repeated forever).
+    /// Mutation check: report an error reply as `Stale` (a refused command
+    /// would be repeated forever), or say nothing of a dropped one.
     #[test]
-    fn a_command_without_an_answer_is_reported_and_one_for_another_owner_dropped() {
+    fn a_command_without_an_answer_is_reported_and_so_is_one_too_many() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let link = BusLink::new(
-            Bus::At("unix:path=/nowhere".into()),
-            Service {
-                name: NAME,
-                path: "/org/example",
-            },
-            move |event| tx.send(matches!(event, LinkEvent::Stale)).is_ok(),
-        );
+        let link = link(move |event| tx.send(matches!(event, LinkEvent::Stale)).is_ok());
         let settle = || {
-            link.commands.as_ref().expect("a command thread").drain();
+            link.commands.drain();
             rx.try_iter().collect::<Vec<bool>>()
         };
         // Not connected.
@@ -589,21 +554,25 @@ mod tests {
             Err(zbus::Error::MethodError(name, None, msg))
         });
         assert!(settle().is_empty(), "refused is an answer");
-        // Another owner takes over while a command waits its turn.
+        // One that takes its time, and more behind it than there is room for.
+        let (started, running) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         link.command("slow", move |_| {
+            let _ = started.send(());
             let _ = wait.recv();
             Ok(())
         });
-        let ran = Arc::new(Mutex::new(false));
-        let late = Arc::clone(&ran);
-        link.command("late", move |_| {
-            *late.lock().expect("flag") = true;
-            Ok(())
-        });
-        link.line.tell(LinkEvent::Up);
+        running.recv().expect("its turn");
+        let ran = Arc::new(Mutex::new(0));
+        for _ in 0..MAX_COMMANDS + 3 {
+            let ran = Arc::clone(&ran);
+            link.command("late", move |_| {
+                *ran.lock().expect("count") += 1;
+                Ok(())
+            });
+        }
         go.send(()).expect("the slow command waits");
-        assert_eq!(settle(), [false]);
-        assert!(!*ran.lock().expect("flag"), "meant for the last owner");
+        assert_eq!(settle(), [true; 3]);
+        assert_eq!(*ran.lock().expect("count"), MAX_COMMANDS);
     }
 }

@@ -13,25 +13,22 @@
 
 use std::sync::{Arc, Mutex};
 
-use icedtea_contract::NOTIF_BUS_NAME;
+use icedtea_contract::{MAX_NOTIFICATIONS, NOTIF_BUS_NAME};
 use icedtea_notifications::service::SpawnError;
 use icedtea_notifications::{expiry, service, store::Store};
 
-/// Bound on the closed-history ring (see `store::HISTORY_MAX`'s doc).
-const HISTORY_MAX: usize = icedtea_notifications::store::HISTORY_MAX;
-
 fn main() {
-    let store = Arc::new(Mutex::new(Store::new(HISTORY_MAX)));
+    let store = Arc::new(Mutex::new(Store::new(MAX_NOTIFICATIONS)));
     let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
-    let (tick_tx, tick_rx) = crossbeam_channel::unbounded();
+    let (wake, woken) = crossbeam_channel::bounded(1);
 
     std::thread::spawn({
         let store = store.clone();
         let chg_tx = chg_tx.clone();
-        move || expiry::run(store, tick_rx, chg_tx)
+        move || expiry::run(store, woken, chg_tx)
     });
 
-    let _dbus = match service::spawn(store, chg_tx, chg_rx, tick_tx) {
+    let _dbus = match service::spawn(store, chg_tx, chg_rx, wake) {
         Ok(conn) => conn,
         Err(SpawnError::NameTaken(msg)) => {
             // Decision 6: a bus-name conflict is fatal and loud — but NOT a

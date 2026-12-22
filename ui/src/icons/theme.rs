@@ -327,6 +327,13 @@ impl IconTheme {
         found
     }
 
+    /// The file [`lookup`](Self::lookup) finds for `name` itself, or failing
+    /// that for `<name>-symbolic`: never `image-missing`. Not memoised.
+    #[must_use]
+    pub fn find(&self, name: &str, size: u32, scale: u32) -> Option<IconFile> {
+        super::lookup::find(self, name, size, scale)
+    }
+
     /// The name of every icon this theme chain has and can draw, which
     /// leaves out the ones that are only an `.xpm`.
     ///
