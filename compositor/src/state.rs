@@ -1363,7 +1363,7 @@ pub fn default_app_dirs() -> Vec<PathBuf> {
 /// Desktop environment name the `SpawnApp` resolver shows up as for
 /// `OnlyShowIn`/`NotShowIn`, mirroring `icedtea-shell`'s
 /// `launcher::SHOW_IN_ENV`.
-// SYNC: mirrored in shell/src/launcher/mod.rs; launcher_parity test is the sync gate
+// SYNC: mirrored in icons/src/entry.rs; launcher_parity test is the sync gate
 const SHOW_IN_ENV: &str = "icedtea";
 
 /// Whether a `.desktop` `TryExec` value names a binary that is actually
@@ -1431,10 +1431,10 @@ fn strip_exec_field_codes(raw: &str) -> String {
 }
 
 /// Parse one `.desktop` file's text down to what launching it takes, mirroring
-/// the Task 1 entry rules (`shell/src/launcher/entry.rs`): requires a
+/// the Task 1 entry rules (`icons/src/entry.rs`): requires a
 /// `[Desktop Entry]` group with a non-empty `Name` (any `Name[locale]`
 /// variant counts) and a non-empty `Exec` (first occurrence of each plain
-/// key wins); honors `NoDisplay=true` and the `OnlyShowIn`/`NotShowIn`
+/// key wins); honors `NoDisplay=true`, `Hidden=true` and the `OnlyShowIn`/`NotShowIn`
 /// gating against [`SHOW_IN_ENV`]. Returns `None` for anything hidden or
 /// malformed -- the `SpawnApp` caller must then spawn nothing.
 /// `pub` for the cross-crate parity test (`tests/launcher_parity.rs`).
@@ -1485,10 +1485,12 @@ pub fn parse_desktop_exec(text: &str) -> Option<LaunchEntry> {
         .get("Exec")
         .cloned()
         .filter(|exec| !exec.is_empty())?;
-    if values
-        .get("NoDisplay")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
+    let hidden = ["NoDisplay", "Hidden"].into_iter().any(|key| {
+        values
+            .get(key)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    });
+    if hidden {
         return None;
     }
     let listed = |key: &str| -> Vec<&str> {

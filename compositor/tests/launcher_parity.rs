@@ -48,6 +48,8 @@ fn parse_decisions_agree_on_both_sides() {
             "[Desktop Entry]\nName=Hidden\nExec=h\nNoDisplay=true\n",
             None,
         ),
+        // So does Hidden, which counts the entry as deleted.
+        ("[Desktop Entry]\nName=Gone\nExec=h\nHidden=true\n", None),
         // OnlyShowIn gates on this desktop's name.
         ("[Desktop Entry]\nName=G\nExec=g\nOnlyShowIn=GNOME;\n", None),
         (

@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use skia_rs_safe::codec::Image;
 use skia_rs_safe::svg::SvgDom;
@@ -68,6 +69,10 @@ pub(crate) const MAX_RENDER_CACHE: usize = 256;
 /// The most parsed `SvgDom`s remembered at once.
 pub(crate) const MAX_DOM_CACHE: usize = 128;
 
+/// The size at which an icon is tried out: whether a file decodes does not
+/// depend on it.
+pub(crate) const PROBE_SIZE: u32 = 48;
+
 /// A rasterisation's cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RenderKey {
@@ -98,7 +103,7 @@ struct DomKey {
 /// `None` is not "never changed": it makes the key differ from a keyed entry
 /// only if the mtime later becomes readable, which is the conservative
 /// direction — a re-render, never a stale one.
-fn mtime_of(path: &Path) -> Option<u64> {
+pub(crate) fn mtime_of(path: &Path) -> Option<u64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let since = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     u64::try_from(since.as_nanos()).ok()
@@ -106,7 +111,7 @@ fn mtime_of(path: &Path) -> Option<u64> {
 
 /// What an [`IconTheme`] had on disk when it was asked.
 pub struct IconListing {
-    /// The name of every icon that can be drawn.
+    /// The name of every icon there is a file for.
     pub names: HashSet<Box<str>>,
     /// Every dir an icon could be added to or removed from, and when that
     /// last happened.
@@ -123,6 +128,28 @@ impl IconListing {
     }
 }
 
+/// How long a name without an icon is taken to have none. A search that finds
+/// nothing costs a walk through every directory, too much for each frame; an
+/// icon that is installed later must still show.
+const MISS_TTL: Duration = Duration::from_secs(1);
+
+/// Counts the changes seen to the icon themes on disk ([`note_change`]).
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Tell every [`IconTheme`] of the process that the themes on disk changed:
+/// each reads them again at its next lookup.
+pub(crate) fn note_change() {
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What a search for one name came to.
+#[derive(Debug, Clone)]
+enum Searched {
+    Found(IconFile),
+    /// The theme has none, as of then.
+    Missed(Instant),
+}
+
 /// One icon theme, its inheritance chain, its search roots and its caches.
 ///
 /// Construct once per application and keep it: the caches are what make an
@@ -136,7 +163,9 @@ pub struct IconTheme {
     chain_hash: u64,
     indexes: HashMap<Rc<str>, ThemeIndex>,
     scale: u32,
-    lookups: HashMap<LookupKey, Option<IconFile>>,
+    lookups: HashMap<LookupKey, Searched>,
+    /// The [`CHANGES`] these are from.
+    changes: u64,
     renders: HashMap<RenderKey, Rc<Image>>,
     doms: HashMap<DomKey, Rc<SvgDom>>,
 }
@@ -182,6 +211,7 @@ impl IconTheme {
             indexes: HashMap::new(),
             scale: 1,
             lookups: HashMap::new(),
+            changes: CHANGES.load(Ordering::Relaxed),
             renders: HashMap::new(),
             doms: HashMap::new(),
         };
@@ -312,12 +342,12 @@ impl IconTheme {
     /// `symbolic` prefers `<name>-symbolic` and falls back to `<name>`;
     /// a total miss falls back to `image-missing`, and only then to `None`.
     ///
-    /// Memoised on `(chain, name, size, scale, symbolic)`, misses included:
-    /// an application that asks for an icon it does not have every frame must
-    /// not walk every directory of every theme every frame. The table is
+    /// Memoised on `(chain, name, size, scale, symbolic)`. A miss is, too,
+    /// for a moment (`MISS_TTL`): an application that asks for an icon it does
+    /// not have every frame must not walk every directory of every theme every
+    /// frame. The fallback is remembered under its own name only. The table is
     /// capped at `MAX_LOOKUP_CACHE` and emptied by
-    /// [`clear_caches`](Self::clear_caches) — which is also how a theme
-    /// edited on disk is picked up.
+    /// [`clear_caches`](Self::clear_caches).
     pub fn lookup(
         &mut self,
         name: &str,
@@ -325,6 +355,20 @@ impl IconTheme {
         scale: u32,
         symbolic: bool,
     ) -> Option<IconFile> {
+        self.find(name, size, scale, symbolic)
+            .or_else(|| self.find(super::lookup::MISSING_ICON, size, scale, symbolic))
+    }
+
+    /// Read the themes again if they changed ([`note_change`]).
+    fn catch_up(&mut self) {
+        if self.changes != CHANGES.load(Ordering::Relaxed) {
+            self.reload();
+        }
+    }
+
+    /// [`lookup`](Self::lookup) without the fallback.
+    fn find(&mut self, name: &str, size: u32, scale: u32, symbolic: bool) -> Option<IconFile> {
+        self.catch_up();
         let key = LookupKey {
             chain: self.chain_hash,
             name: Rc::from(name),
@@ -332,10 +376,12 @@ impl IconTheme {
             scale,
             symbolic,
         };
-        if let Some(found) = self.lookups.get(&key) {
-            return found.clone();
+        match self.lookups.get(&key) {
+            Some(Searched::Found(file)) => return Some(file.clone()),
+            Some(Searched::Missed(at)) if at.elapsed() < MISS_TTL => return None,
+            _ => {}
         }
-        let found = super::lookup::lookup_uncached(self, name, size, scale, symbolic);
+        let found = super::lookup::find(self, name, size, scale, symbolic);
         if self.lookups.len() >= MAX_LOOKUP_CACHE {
             // Whole-table eviction rather than an LRU: an icon set that
             // overflows this is one that changed wholesale (a file manager
@@ -343,19 +389,25 @@ impl IconTheme {
             // one directory walk per icon actually on screen.
             self.lookups.clear();
         }
-        self.lookups.insert(key, found.clone());
+        let searched = match &found {
+            Some(file) => Searched::Found(file.clone()),
+            None => Searched::Missed(Instant::now()),
+        };
+        self.lookups.insert(key, searched);
         found
     }
 
-    /// The name of every icon this theme chain has and can draw, which
-    /// leaves out the ones that are only an `.xpm`.
+    /// The name of every icon this theme chain has a file for, not counting
+    /// `.xpm` ones, which nothing here can draw. Whether the file is any good
+    /// is not known until it is drawn ([`render_named`](Self::render_named)).
     ///
     /// For a caller with many names, or its own answer to a missing one:
     /// [`lookup`](Self::lookup) never says that it fell back to
     /// `image-missing`, and probes every directory to find out. This lists
     /// each directory once.
     #[must_use]
-    pub fn listing(&self) -> IconListing {
+    pub fn listing(&mut self) -> IconListing {
+        self.catch_up();
         let mut watched = self.roots.clone();
         let mut holders = Vec::new();
         for root in &self.roots {
@@ -400,10 +452,11 @@ impl IconTheme {
             .filter_map(Result::ok)
             .filter_map(|file| {
                 let path = file.path();
-                let format = IconFormat::from_extension(path.extension()?.to_str()?)?;
-                if format == IconFormat::Xpm {
-                    return None;
-                }
+                // As `lookup` spells them.
+                let ext = path.extension()?.to_str()?;
+                super::SEARCH_EXTENSIONS
+                    .iter()
+                    .find(|format| format.extension() == ext && **format != IconFormat::Xpm)?;
                 Some(path.file_stem()?.to_str()?.into())
             })
             .collect();
@@ -423,6 +476,7 @@ impl IconTheme {
 
     /// Read the themes themselves again, and forget everything found in them.
     pub fn reload(&mut self) {
+        self.changes = CHANGES.load(Ordering::Relaxed);
         self.resolve_chain();
         self.clear_caches();
     }
@@ -463,8 +517,8 @@ impl IconTheme {
     /// Memoised on `(path, mtime, size, scale, palette)`, so a palette change
     /// therefore costs a re-render and never a re-parse, while a repeated
     /// frame costs a hash probe. A file that will not render falls through
-    /// to `image-missing`, exactly as a miss does — one corrupt PNG in a
-    /// theme must not paint a hole.
+    /// to another size of the same icon, and then to `image-missing`, exactly
+    /// as a miss does — one corrupt PNG in a theme must not paint a hole.
     pub fn render(
         &mut self,
         name: &str,
@@ -473,21 +527,64 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let mut file = self.lookup(name, size, scale, symbolic)?;
-        if mtime_of(&file.path).is_none() {
-            // Gone since it was found: an update may have put another in its
-            // place.
-            self.lookups.clear();
-            file = self.lookup(name, size, scale, symbolic)?;
+        self.render_named(name, size, scale, symbolic, palette)
+            .or_else(|| {
+                let missing = super::lookup::MISSING_ICON;
+                self.render_named(missing, size, scale, symbolic, palette)
+            })
+    }
+
+    /// [`render`](Self::render), but `None` when the theme has no such icon or
+    /// none that decodes.
+    pub fn render_named(
+        &mut self,
+        name: &str,
+        size: u32,
+        scale: u32,
+        symbolic: bool,
+        palette: &Palette,
+    ) -> Option<Rc<Image>> {
+        let (file, _) = self.find_live(name, size, scale, symbolic)?;
+        self.render_file(&file, size, scale, palette).or_else(|| {
+            let other = self.find(name, PROBE_SIZE, 1, symbolic)?;
+            if other.path == file.path {
+                return None;
+            }
+            self.render_file(&other, size, scale, palette)
+        })
+    }
+
+    /// [`find`](Self::find), of a file that is still there, and when it last
+    /// changed.
+    fn find_live(
+        &mut self,
+        name: &str,
+        size: u32,
+        scale: u32,
+        symbolic: bool,
+    ) -> Option<(IconFile, Option<u64>)> {
+        let file = self.find(name, size, scale, symbolic)?;
+        let mtime = mtime_of(&file.path);
+        if mtime.is_some() {
+            return Some((file, mtime));
         }
-        if let Some(image) = self.render_file(&file, size, scale, palette) {
-            return Some(image);
-        }
-        if file.path.file_stem().and_then(|s| s.to_str()) == Some(super::lookup::MISSING_ICON) {
-            return None;
-        }
-        let fallback = self.lookup(super::lookup::MISSING_ICON, size, scale, false)?;
-        self.render_file(&fallback, size, scale, palette)
+        // Gone since it was found: an update may have put another in its
+        // place.
+        self.lookups.clear();
+        let file = self.find(name, size, scale, symbolic)?;
+        let mtime = mtime_of(&file.path);
+        Some((file, mtime))
+    }
+
+    /// The file `name` is drawn from at [`PROBE_SIZE`], when that changed, and
+    /// whether it decodes. If it does, every other size can be drawn, from it
+    /// if need be.
+    pub(crate) fn probe(&mut self, name: &str) -> Option<(PathBuf, Option<u64>, bool)> {
+        let (file, mtime) = self.find_live(name, PROBE_SIZE, 1, false)?;
+        let drawn = self
+            .render_file(&file, PROBE_SIZE, 1, &Palette::black())
+            .is_some();
+        Some((file.path, mtime, drawn))
     }
 
     /// Rasterise the file at `path` directly, bypassing theme lookup.
@@ -1162,6 +1259,16 @@ impl Palette {
         }
     }
 
+    /// [`for_color`](Self::for_color) black, for a drawing nobody sees.
+    pub(crate) const fn black() -> Palette {
+        Palette::for_color(Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        })
+    }
+
     /// The four slots packed as `0xAARRGGBB`, for use as a cache key.
     ///
     /// `Palette` holds `f32`s and so is neither `Eq` nor `Hash`; the packed
@@ -1803,9 +1910,10 @@ Size=16
     fn a_miss_is_cached_as_a_miss() {
         let mut theme = IconTheme::with_name_and_roots("MiniTheme", Vec::new());
         assert!(theme.lookup("nothing-here", 16, 1, false).is_none());
-        assert_eq!(theme.lookup_cache_len(), 1);
+        // The name and the fallback, each as itself.
+        assert_eq!(theme.lookup_cache_len(), 2);
         assert!(theme.lookup("nothing-here", 16, 1, false).is_none());
-        assert_eq!(theme.lookup_cache_len(), 1);
+        assert_eq!(theme.lookup_cache_len(), 2);
     }
 
     // Every part of the key separates entries -- a size, a scale and the

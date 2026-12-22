@@ -24,6 +24,7 @@
 
 mod color;
 pub mod desktop;
+pub mod entry;
 pub mod lookup;
 pub mod render;
 pub mod symbolic;

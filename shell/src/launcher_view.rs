@@ -37,17 +37,16 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
-use icedtea_ui::icons::desktop::AppIcons;
+use icedtea_ui::icons::entry::{desktop_paths, read_entry, try_exec_resolves};
 
-use crate::app_icon::app_image;
+use crate::app_icon::{IconClient, IconWorker, Resolved, app_image};
 use crate::compositor_client::CompositorCommands;
-use crate::launcher::entry::try_exec_resolves;
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
-    RecencyStore, SHOW_IN_ENV, SearchProvider, SearchResult, SettingsProvider, TileStore,
-    default_dirs, desktop_paths, parse_entry_with_id, power_argv, power_error_message,
-    rank_results, resolve_taskbar_pins, run_power_command as core_run_power_command,
+    RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
+    power_argv, power_error_message, rank_results, resolve_taskbar_pins,
+    run_power_command as core_run_power_command,
 };
 
 /// The launcher panel's size: a Win10-Start-shaped menu. Fixed so the
@@ -272,6 +271,8 @@ pub enum LauncherMsg {
     MenuPopupDismissed(PopupKey),
     /// The menu's popup could not be opened, so there is no menu.
     MenuPopupFailed,
+    /// The icons [`LauncherModel::open`] asked for.
+    IconsResolved(Resolved),
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -429,7 +430,7 @@ pub struct LauncherModel {
     pub terminal: String,
     /// Resolves each scanned app's icon. `None` (unit tests) leaves them all
     /// the generic one.
-    pub icons: Option<AppIcons>,
+    pub icons: Option<IconClient>,
     open: bool,
     status: Option<String>,
     /// Logout needs a confirm press: the first `Power(Logout)` arms (with
@@ -663,17 +664,12 @@ impl LauncherModel {
 
     /// Open (or re-open) the menu: mtime-gated rescan, then a blank query,
     /// no selection, no status. Steady-state opens do no I/O: the rescan
-    /// runs only when [`fingerprint`] moved (spec §Index).
+    /// runs only when [`fingerprint`] moved (spec §Index). The icons are those
+    /// last known, until [`LauncherMsg::IconsResolved`].
     pub fn open(&mut self) {
         let current = fingerprint(&self.dirs);
-        let icons_changed = self.icons.as_mut().is_some_and(AppIcons::refresh);
-        if self.scanned != current || icons_changed {
-            let mut entries = DesktopIndex::scan(&self.dirs);
-            if let Some(icons) = &mut self.icons {
-                for entry in &mut entries {
-                    entry.image = Some(icons.icon_for_entry(&entry.id, entry.icon.as_deref()));
-                }
-            }
+        if self.scanned != current {
+            let entries = DesktopIndex::scan(&self.dirs);
             if entries.is_empty() {
                 // Nothing parseable came back: say how many `.desktop`
                 // files the scan read, so an empty menu points at its
@@ -687,6 +683,11 @@ impl LauncherModel {
             }
             self.index = DesktopIndex::from_entries(entries);
             self.scanned = current;
+        }
+        if let Some(icons) = &self.icons {
+            self.index.set_icons(|id| icons.known(id));
+            let apps = self.index.apps().iter().map(|app| app.id.clone());
+            icons.ask(apps.collect(), true);
         }
         self.query.clear();
         self.mode = Mode::Pinned;
@@ -1039,10 +1040,7 @@ impl LauncherModel {
     fn open_file_location(&mut self, id: &str) -> Cmd<LauncherMsg> {
         let Some(path) = desktop_paths(&self.dirs).into_iter().find(|path| {
             path.file_stem().is_some_and(|stem| stem == id)
-                && std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| parse_entry_with_id(id, &text))
-                    .is_some_and(|entry| entry.visible_in(SHOW_IN_ENV))
+                && read_entry(id, path).is_some_and(|entry| entry.shown())
         }) else {
             self.status = Some(format!("No .desktop file for {id}"));
             return Cmd::None;
@@ -1156,7 +1154,9 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // arming can never surprise a later menu. The prompt goes with it. A moved
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
-        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) => true,
+        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) | LauncherMsg::IconsResolved(_) => {
+            true
+        }
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
     };
@@ -1355,6 +1355,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.menu_pending.borrow_mut().take();
                 m.menu_open.set(false);
             }
+            Cmd::None
+        }
+        LauncherMsg::IconsResolved(found) => {
+            m.index.set_icons(|id| found.icon(id));
             Cmd::None
         }
         LauncherMsg::PinToTaskbar(id) => {
@@ -2880,6 +2884,7 @@ pub fn supervise(
     rx: std::sync::mpsc::Receiver<bool>,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: String,
+    icons: IconWorker,
 ) {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
@@ -2915,13 +2920,13 @@ pub fn supervise(
                 }
                 // This spawn consumes a fresh `true` or a waiting reopen.
                 pending_open = false;
-                spawn_menu(&panel_tx, &bar_position, &mut running);
+                spawn_menu(&panel_tx, &bar_position, &icons, &mut running);
             }
             Err(RecvTimeoutError::Timeout) => {
                 reap(&mut running);
                 if pending_open && running.is_none() {
                     pending_open = false;
-                    spawn_menu(&panel_tx, &bar_position, &mut running);
+                    spawn_menu(&panel_tx, &bar_position, &icons, &mut running);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -2944,6 +2949,7 @@ pub fn supervise(
 fn spawn_menu(
     panel_tx: &icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: &str,
+    icons: &IconWorker,
     running: &mut Option<LiveMenu>,
 ) {
     let (inbox, stop) = match icedtea_ui::view::Inbox::<LauncherMsg>::new() {
@@ -2955,11 +2961,12 @@ fn spawn_menu(
         }
     };
     let position = bar_position.to_string();
+    let icons = icons.clone();
     let closed = panel_tx.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     match std::thread::Builder::new()
         .name("launcher-surface".into())
-        .spawn(move || run_surface(&position, closed, inbox, done_tx))
+        .spawn(move || run_surface(&position, &icons, closed, inbox, done_tx))
     {
         Ok(handle) => {
             *running = Some(LiveMenu {
@@ -3004,6 +3011,7 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
 /// one can safely overlap.
 fn run_surface(
     bar_position: &str,
+    icons: &IconWorker,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     inbox: icedtea_ui::view::Inbox<LauncherMsg>,
     done: std::sync::mpsc::Sender<()>,
@@ -3047,7 +3055,10 @@ fn run_surface(
             Err(err) => tracing::warn!(%err, "the terminal setting is unreadable"),
         }
     }
-    model.icons = Some(AppIcons::from_env());
+    let icons_tx = inbox.sender();
+    model.icons = Some(icons.client(move |found| {
+        let _ = icons_tx.send(LauncherMsg::IconsResolved(found));
+    }));
     // The files provider is a runtime-only, bounded, read-only index of the
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
@@ -3150,6 +3161,7 @@ fn run_surface(
 
 #[cfg(test)]
 mod tests {
+    use icedtea_ui::icons::desktop::AppIcons;
     use icedtea_ui::view::{Kind, PropName};
 
     use super::*;
@@ -3203,6 +3215,15 @@ mod tests {
         }
     }
 
+    fn no_icons() -> IconWorker {
+        IconWorker::new(|| {
+            AppIcons::new(
+                Vec::new(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("none", Vec::new()),
+            )
+        })
+    }
+
     /// A power runner that always succeeds, standing in for the real
     /// `icedtea-session` CLI (which no test may execute).
     fn ok_power(_program: &str, _args: &[&str]) -> std::io::Result<()> {
@@ -3227,6 +3248,7 @@ mod tests {
             categories: Vec::new(),
             keywords: Vec::new(),
             nodisplay: false,
+            hidden: false,
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             wm_class: None,
@@ -5422,7 +5444,8 @@ mod tests {
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let handle = std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string()));
+        let handle =
+            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && Instant::now() < deadline {
@@ -5441,7 +5464,8 @@ mod tests {
         let (_inbox, panel_tx) =
             icedtea_ui::view::Inbox::<crate::panel::Msg>::new().expect("panel inbox");
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let handle = std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string()));
+        let handle =
+            std::thread::spawn(move || supervise(rx, panel_tx, "bottom".to_string(), no_icons()));
         tx.send(false).expect("control channel");
         std::thread::sleep(Duration::from_millis(200));
         assert!(
@@ -5930,8 +5954,8 @@ mod tests {
 
     /// The menu's own scan and the resolver's agree, and an icon installed
     /// between two opens shows in the second.
-    // Mutation check: rescan only when the desktop files changed and the last
-    // assertion still sees the generic icon.
+    // Mutation check: do not look for changes when asking, or drop the
+    // `IconsResolved` fold, and the last assertion sees the generic icon.
     #[test]
     fn opening_the_menu_resolves_every_icon_again_when_they_changed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5949,15 +5973,25 @@ mod tests {
         .expect("an entry");
         let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
         m.dirs = vec![dir.path().to_path_buf()];
-        m.icons = Some(AppIcons::new(
-            m.dirs.clone(),
-            icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", m.dirs.clone()),
-        ));
+        let dirs = m.dirs.clone();
+        let (client, answer) = crate::app_icon::test_client(move || {
+            AppIcons::new(
+                dirs.clone(),
+                icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", dirs.clone()),
+            )
+        });
+        m.icons = Some(client);
         m.open();
+        let _ = update(&mut m, LauncherMsg::IconsResolved(answer()));
         let shown = |m: &LauncherModel| by_id(&view(m), "app_late_image").and_then(icon_name);
         assert_eq!(shown(&m).as_deref(), Some(GENERIC_APP_ICON));
-        std::fs::write(theme.join("late.svg"), "<svg/>").expect("install the icon");
+        std::fs::write(
+            theme.join("late.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+        )
+        .expect("install the icon");
         m.open();
+        let _ = update(&mut m, LauncherMsg::IconsResolved(answer()));
         assert_eq!(shown(&m).as_deref(), Some("late"));
     }
 

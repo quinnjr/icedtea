@@ -1,11 +1,15 @@
 //! App icons for the bar and the Start menu: which icon each app has, and
 //! the view that shows it.
 //!
-//! `view` is a pure function of the model, and resolving an app reads the
-//! application dirs, so `update` resolves the apps on the bar when they
-//! change and `view` only looks them up.
+//! Resolving an app reads the application dirs and draws the icon to see that
+//! it can be, which neither surface's thread must wait for: one worker does it
+//! for both. Each asks when its apps change, shows the last answer there was
+//! (or the generic icon), and gets the new one as a message.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use icedtea_ui::icons::desktop::{AppIcon, AppIcons, GENERIC_APP_ICON};
 use icedtea_ui::view::View;
@@ -25,23 +29,167 @@ pub fn app_image<Msg: Clone + 'static>(icon: Option<&AppIcon>, px: i32) -> View<
     .pixel_size(px)
 }
 
+/// The most answers kept. App ids are the windows' own claims, so there is no
+/// end to them.
+const MAX_KNOWN: usize = 4096;
+
+/// What the worker found.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    icons: Arc<HashMap<String, AppIcon>>,
+    logo: bool,
+}
+
+impl Resolved {
+    /// The icon of `app`, if it was asked for.
+    #[must_use]
+    pub fn icon(&self, app: &str) -> Option<AppIcon> {
+        self.icons.get(app).cloned()
+    }
+}
+
+type Reply = Arc<dyn Fn(Resolved) + Send + Sync>;
+
+struct Request {
+    apps: Vec<String>,
+    recheck: bool,
+    reply: Reply,
+}
+
+type Known = Arc<Mutex<HashMap<String, AppIcon>>>;
+
+/// The thread that resolves app icons, and what it has found. It ends with the
+/// last clone of this.
+#[derive(Clone)]
+pub struct IconWorker {
+    requests: Sender<Request>,
+    known: Known,
+}
+
+impl IconWorker {
+    /// A worker over `source`, which it calls itself.
+    #[must_use]
+    pub fn new(source: impl Fn() -> AppIcons + Send + 'static) -> IconWorker {
+        let (requests, inbox) = channel();
+        let known = Known::default();
+        let shared = Arc::clone(&known);
+        let spawned = std::thread::Builder::new()
+            .name("app-icons".into())
+            .spawn(move || work(&source, &inbox, &shared));
+        if let Err(err) = spawned {
+            tracing::warn!(%err, "no thread to look for icons; every app has the generic one");
+        }
+        IconWorker { requests, known }
+    }
+
+    /// This worker, telling `reply` (on its own thread) what it finds.
+    #[must_use]
+    pub fn client(&self, reply: impl Fn(Resolved) + Send + Sync + 'static) -> IconClient {
+        IconClient {
+            worker: self.clone(),
+            reply: Arc::new(reply),
+        }
+    }
+}
+
+/// One surface's end of an [`IconWorker`].
+#[derive(Clone)]
+pub struct IconClient {
+    worker: IconWorker,
+    reply: Reply,
+}
+
+impl IconClient {
+    /// The last answer for `app`, to whoever asked.
+    #[must_use]
+    pub fn known(&self, app: &str) -> Option<AppIcon> {
+        let known = self.worker.known.lock();
+        known
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(app)
+            .cloned()
+    }
+
+    /// Ask for the icon of each of `apps`. With `recheck`, look first whether
+    /// apps or icons were installed or updated since.
+    pub fn ask(&self, apps: Vec<String>, recheck: bool) {
+        // It fails only without a thread, which was reported.
+        let _ = self.worker.requests.send(Request {
+            apps,
+            recheck,
+            reply: Arc::clone(&self.reply),
+        });
+    }
+}
+
+/// The worker: answer each request in turn until nobody can ask any more.
+fn work(source: &dyn Fn() -> AppIcons, requests: &Receiver<Request>, known: &Known) {
+    let mut loaded: Option<AppIcons> = None;
+    // The files are anyone's: one that trips the decoder costs its icon, not
+    // every later one.
+    let mut guarded = |of: &mut dyn FnMut(&mut AppIcons)| {
+        let run = || of(loaded.get_or_insert_with(source));
+        if catch_unwind(AssertUnwindSafe(run)).is_err() {
+            loaded = None;
+        }
+    };
+    let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
+    for request in requests {
+        if request.recheck {
+            guarded(&mut |icons| {
+                if icons.refresh() {
+                    known().clear();
+                }
+            });
+        }
+        let mut found = HashMap::new();
+        for app in request.apps {
+            let mut icon = known().get(&app).cloned();
+            if icon.is_none() {
+                guarded(&mut |icons| icon = Some(icons.icon_for(&app)));
+            }
+            let icon = icon.unwrap_or_else(|| AppIcon::Named(GENERIC_APP_ICON.to_owned()));
+            let mut known = known();
+            if known.len() >= MAX_KNOWN {
+                known.clear();
+            }
+            known.insert(app.clone(), icon.clone());
+            found.insert(app, icon);
+        }
+        let mut logo = false;
+        guarded(&mut |icons| logo = icons.has(START_ICON));
+        (request.reply)(Resolved {
+            icons: Arc::new(found),
+            logo,
+        });
+    }
+}
+
 /// The icon of every app on the bar, by app id.
 #[derive(Default)]
 pub struct BarIcons {
-    icons: Option<AppIcons>,
+    client: Option<IconClient>,
     resolved: HashMap<String, AppIcon>,
-    /// The windows and pins there were at the last `sync`.
+    /// The windows and pins there were at the last `sync`, and their apps.
     windows: HashSet<u32>,
     pins: HashSet<String>,
+    apps: HashSet<String>,
     logo: bool,
+    /// Whether an answer is still to come. One question is out at a time,
+    /// however often a window changes its app id.
+    asked: bool,
+    /// The question to ask then, and whether to look for changes.
+    owed: Option<bool>,
 }
 
 impl BarIcons {
     #[must_use]
-    pub fn new(mut icons: AppIcons) -> BarIcons {
+    pub fn new(client: IconClient) -> BarIcons {
         BarIcons {
-            logo: icons.has(START_ICON),
-            icons: Some(icons),
+            client: Some(client),
+            // The shell brings it along; an answer that it is not there takes
+            // it back.
+            logo: true,
             ..BarIcons::default()
         }
     }
@@ -54,36 +202,58 @@ impl BarIcons {
 
     /// Keep exactly the icons of the apps of `windows` (by window id) and of
     /// the pinned `pins`. A new window or pin is also when to look for apps
-    /// and icons installed or updated since: every icon is then resolved
-    /// again if there were any.
+    /// and icons installed or updated since.
     pub fn sync<'a>(
         &mut self,
         windows: impl Iterator<Item = (u32, &'a str)> + Clone,
         pins: impl Iterator<Item = &'a str> + Clone,
     ) {
-        let Some(icons) = self.icons.as_mut() else {
+        let Some(client) = &self.client else {
             return;
         };
         let appeared = windows.clone().any(|(id, _)| !self.windows.contains(&id))
             || pins.clone().any(|pin| !self.pins.contains(pin));
         self.windows = windows.clone().map(|(id, _)| id).collect();
         self.pins = pins.clone().map(str::to_owned).collect();
-        if appeared && icons.refresh() {
-            self.resolved.clear();
-            self.logo = icons.has(START_ICON);
-        }
-        let mut next = HashMap::new();
-        for app in windows.map(|(_, app)| app).chain(pins) {
-            if next.contains_key(app) {
-                continue;
+        self.apps = windows
+            .map(|(_, app)| app)
+            .chain(pins)
+            .map(str::to_owned)
+            .collect();
+        self.resolved.retain(|app, _| self.apps.contains(app));
+        for app in &self.apps {
+            if !self.resolved.contains_key(app)
+                && let Some(icon) = client.known(app)
+            {
+                self.resolved.insert(app.clone(), icon);
             }
-            let icon = self
-                .resolved
-                .remove(app)
-                .unwrap_or_else(|| icons.icon_for(app));
-            next.insert(app.to_owned(), icon);
         }
-        self.resolved = next;
+        if appeared || self.resolved.len() < self.apps.len() {
+            self.ask(appeared);
+        }
+    }
+
+    fn ask(&mut self, recheck: bool) {
+        if self.asked {
+            self.owed = Some(recheck || self.owed == Some(true));
+        } else if let Some(client) = &self.client {
+            self.asked = true;
+            client.ask(self.apps.iter().cloned().collect(), recheck);
+        }
+    }
+
+    /// Take in an answer.
+    pub fn take(&mut self, found: &Resolved) {
+        self.asked = false;
+        self.logo = found.logo;
+        for app in &self.apps {
+            if let Some(icon) = found.icon(app) {
+                self.resolved.insert(app.clone(), icon);
+            }
+        }
+        if let Some(recheck) = self.owed.take() {
+            self.ask(recheck);
+        }
     }
 
     /// The `px`-sized icon of `app`: the generic one until it is resolved.
@@ -91,6 +261,22 @@ impl BarIcons {
     pub fn image<Msg: Clone + 'static>(&self, app: &str, px: i32) -> View<Msg> {
         app_image(self.resolved.get(app), px)
     }
+}
+
+/// A client over `source` for a test, and where its answers arrive.
+#[cfg(test)]
+pub(crate) fn test_client(
+    source: impl Fn() -> AppIcons + Send + 'static,
+) -> (IconClient, impl Fn() -> Resolved) {
+    let (tx, rx) = channel();
+    let client = IconWorker::new(source).client(move |found| {
+        let _ = tx.send(found);
+    });
+    let answer = move || {
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("an answer")
+    };
+    (client, answer)
 }
 
 #[cfg(test)]
@@ -110,7 +296,7 @@ mod tests {
     use icedtea_ui::widgets::Orientation;
 
     use super::*;
-    use crate::launcher_view::{LauncherModel, entry_icon};
+    use crate::launcher_view::{LauncherModel, LauncherMsg, entry_icon, update};
 
     const PX: u32 = 24;
 
@@ -170,20 +356,24 @@ mod tests {
         cases::write_entries(dir.path());
         let px = i32::try_from(PX).expect("small");
 
-        let mut bar = BarIcons::new(cases::app_icons(dir.path()));
+        let path = dir.path().to_path_buf();
+        let (client, answer) = test_client(move || cases::app_icons(&path));
+        let mut bar = BarIcons::new(client.clone());
         bar.sync(
             (1..).zip(cases::CASES).map(|(id, case)| (id, case.id)),
             std::iter::empty(),
         );
+        bar.take(&answer());
         check_table(&drawn(move || {
             let icons = cases::CASES.iter();
             icons.map(|case| bar.image::<()>(case.id, px)).collect()
         }));
 
         let mut menu = LauncherModel::new(Rc::new(NoWm));
-        menu.dirs = vec![dir.path().to_path_buf()];
-        menu.icons = Some(cases::app_icons(dir.path()));
+        menu.dirs = cases::dirs(dir.path());
+        menu.icons = Some(client);
         menu.open();
+        let _ = update(&mut menu, LauncherMsg::IconsResolved(answer()));
         check_table(&drawn(move || {
             let entries = cases::CASES
                 .iter()
@@ -193,15 +383,20 @@ mod tests {
     }
 
     /// A pinned app updated while the session runs has its icon at the next
-    /// window, whichever app that is of.
-    // Mutation check: keep `resolved` when `refresh` found a change.
+    /// window, whichever app that is of, and whoever noticed first.
+    // Mutation check: keep `known` when `refresh` found a change, or ask only
+    // for the apps without an icon.
     #[test]
     fn a_pinned_app_gets_its_new_icon() {
         let dir = tempfile::tempdir().expect("tempdir");
         cases::write_entries(dir.path());
-        let mut bar = BarIcons::new(cases::app_icons(dir.path()));
+        let path = dir.path().to_path_buf();
+        let (client, answer) = test_client(move || cases::app_icons(&path));
+        let mut bar = BarIcons::new(client.clone());
         let pins = ["absent"];
         bar.sync(std::iter::empty(), pins.into_iter());
+        assert!(bar.resolved.is_empty(), "generic until there is an answer");
+        bar.take(&answer());
         assert_eq!(
             bar.resolved["absent"],
             AppIcon::Named(GENERIC_APP_ICON.into())
@@ -211,7 +406,42 @@ mod tests {
             "[Desktop Entry]\nName=Absent\nExec=absent\nIcon=themed\n",
         )
         .expect("update the entry");
+        // The Start menu is opened in between.
+        client.ask(vec!["named".into()], true);
+        answer();
         bar.sync([(1, "named")].into_iter(), pins.into_iter());
+        assert!(bar.resolved.contains_key("named"), "known already");
+        bar.take(&answer());
         assert_eq!(bar.resolved["absent"], AppIcon::Named("themed".into()));
+    }
+
+    /// However often a window changes its app id, one question is out.
+    // Mutation check: ignore `asked` and there are four answers; drop `owed`
+    // and the last app has none.
+    #[test]
+    fn one_question_is_out_at_a_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cases::write_entries(dir.path());
+        let path = dir.path().to_path_buf();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let (tx, rx) = channel();
+        let client = IconWorker::new(move || cases::app_icons(&path)).client(move |found| {
+            let mut apps: Vec<_> = found.icons.keys().cloned().collect();
+            apps.sort();
+            seen.lock().expect("no panic").push(apps);
+            let _ = tx.send(found);
+        });
+        let mut bar = BarIcons::new(client);
+        for app in ["path", "xpm", "absent", "named"] {
+            bar.sync([(1, app)].into_iter(), std::iter::empty());
+        }
+        for _ in 0..2 {
+            let found = rx.recv_timeout(std::time::Duration::from_secs(20));
+            bar.take(&found.expect("an answer"));
+        }
+        assert_eq!(bar.resolved["named"], AppIcon::Named("themed".into()));
+        assert!(!bar.asked);
+        assert_eq!(*asked.lock().expect("no panic"), [["path"], ["named"]]);
     }
 }

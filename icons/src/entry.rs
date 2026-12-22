@@ -1,20 +1,122 @@
-//! `.desktop` entry model and file parser.
+//! `.desktop` entry model, file parser, and which of an app's entries counts:
+//! the Start menu, the taskbar and the app icons ([`crate::desktop`]) all take
+//! them from here.
 //!
-//! Parsing does no I/O and needs no Wayland: every malformed input
-//! yields `None` (total parse, never panics).
+//! Every malformed input yields `None` (total parse, never panics), and every
+//! read is bounded: a hostile or huge file costs a skipped entry, not memory.
 //!
 //! Accepted keys inside the `[Desktop Entry]` group: `Name`, `Name[xx]`
 //! (an exact `$LANG`/`$LANGUAGE` match wins, else the first variant, else
 //! plain `Name`), `Exec`, `Icon`,
-//! `Categories`, `Keywords`, `NoDisplay`, `OnlyShowIn`, `NotShowIn`,
+//! `Categories`, `Keywords`, `NoDisplay`, `Hidden`, `OnlyShowIn`, `NotShowIn`,
 //! `StartupWMClass`, `Terminal`, `TryExec`.
 //! Everything else (including `Type`) is ignored leniently: an entry with a
 //! non-empty `Name` and `Exec` parses regardless of `Type`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// A single launchable application parsed from a `.desktop` file.
+use crate::desktop::AppIcon;
+
+/// Desktop name this session shows up as for `OnlyShowIn`/`NotShowIn`.
+// SYNC: mirrored in compositor/src/state.rs; launcher_parity test is the sync gate.
+pub const SHOW_IN_ENV: &str = "icedtea";
+
+/// The most bytes read from one `.desktop` file. Real entries are a few KiB,
+/// even with every translation.
+const MAX_ENTRY_BYTES: u64 = 256 * 1024;
+
+/// The most `.desktop` files looked at across all dirs.
+pub(crate) const MAX_ENTRIES: usize = 8192;
+
+/// The application dirs the Start menu lists, and so the ones the compositor
+/// launches from, in precedence order: the user's, then the system's.
+#[must_use]
+pub fn launch_dirs() -> Vec<PathBuf> {
+    let user = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("~"))
+        .join(".local/share/applications");
+    vec![user, PathBuf::from("/usr/share/applications")]
+}
+
+/// Every `*.desktop` path under `dirs`, in dir order and by name within one.
+/// Unreadable dirs are skipped, never fatal.
+#[must_use]
+pub fn desktop_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "desktop"))
+            .collect();
+        paths.sort();
+        out.append(&mut paths);
+    }
+    out.truncate(MAX_ENTRIES);
+    out
+}
+
+/// Every app under `dirs`, once each, in the order they are found.
+///
+/// An app may have an entry in several dirs. The one that counts is the first
+/// that shows in this desktop (what the compositor launches), or, when none
+/// does, the first of all: an app that is hidden from menus has windows too.
+#[must_use]
+pub fn scan(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
+    let mut apps: Vec<DesktopEntry> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for path in desktop_paths(dirs) {
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let known = at.get(id).copied();
+        if known.is_some_and(|known| apps[known].shown()) {
+            continue;
+        }
+        // A `Hidden` one counts as deleted.
+        let Some(entry) = read_entry(id, &path).filter(|entry| !entry.hidden) else {
+            continue;
+        };
+        match known {
+            Some(known) if entry.shown() => {
+                apps[known] = entry;
+            }
+            Some(_) => {}
+            None => {
+                at.insert(id.to_owned(), apps.len());
+                apps.push(entry);
+            }
+        }
+    }
+    apps
+}
+
+/// Read and parse one `.desktop` file, which may lack what a launchable one
+/// needs ([`DesktopEntry::shown`]).
+#[must_use]
+pub fn read_entry(id: &str, path: &Path) -> Option<DesktopEntry> {
+    use std::io::Read;
+    // Before it is opened: opening a pipe waits for its other end.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_ENTRY_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut entry = parse_any(id, &text, locale_from_env().as_ref())?;
+    entry.symlink = path.is_symlink();
+    Some(entry)
+}
+
+/// An application, as its `.desktop` file has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEntry {
     /// App id, normally the `.desktop` file stem (e.g. `"firefox"`).
@@ -25,7 +127,7 @@ pub struct DesktopEntry {
     /// Raw `Exec` value, field codes included. Kept verbatim for launch;
     /// use [`DesktopEntry::display_exec`] for a human-readable form.
     pub exec: String,
-    /// Raw `Icon` value (theme name or absolute path).
+    /// Raw `Icon` value (theme name or absolute path), if there is any.
     pub icon: Option<String>,
     /// `Categories` (`;`-separated in the file).
     pub categories: Vec<String>,
@@ -33,6 +135,8 @@ pub struct DesktopEntry {
     pub keywords: Vec<String>,
     /// Parsed `NoDisplay` value.
     pub nodisplay: bool,
+    /// Parsed `Hidden` value: the entry is to count as deleted.
+    pub hidden: bool,
     /// Parsed `OnlyShowIn` list (`;`-separated in the file).
     pub only_show_in: Vec<String>,
     /// Parsed `NotShowIn` list (`;`-separated in the file).
@@ -48,7 +152,7 @@ pub struct DesktopEntry {
     /// the file sets it.
     pub symlink: bool,
     /// What `icon` stands for, once the launcher has resolved it.
-    pub image: Option<icedtea_ui::icons::desktop::AppIcon>,
+    pub image: Option<AppIcon>,
 }
 
 /// Field codes stripped for display (kept raw in [`DesktopEntry::exec`]).
@@ -106,11 +210,22 @@ impl DesktopEntry {
             .to_string()
     }
 
+    /// Whether the Start menu lists this entry: it has a name and a program
+    /// ([`parse_entry`]'s condition) and is visible here.
+    #[must_use]
+    pub fn shown(&self) -> bool {
+        self.is_complete() && self.visible_in(SHOW_IN_ENV)
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.name.is_empty() && !self.exec.is_empty()
+    }
+
     /// Visibility of this entry in the desktop named `env`
-    /// (e.g. `"icedtea"`): false when `NoDisplay`, when a non-empty
+    /// (e.g. `"icedtea"`): false when `NoDisplay` or `Hidden`, when a non-empty
     /// `OnlyShowIn` omits `env`, or when `NotShowIn` contains `env`.
     pub fn visible_in(&self, env: &str) -> bool {
-        if self.nodisplay {
+        if self.nodisplay || self.hidden {
             return false;
         }
         if !self.only_show_in.is_empty() && !self.only_show_in.iter().any(|e| e == env) {
@@ -144,7 +259,8 @@ impl DesktopEntry {
 
 /// Whether a `TryExec` value names an executable: at that path when it has a
 /// `/`, else on `PATH`. An empty value constrains nothing.
-pub(crate) fn try_exec_resolves(program: &str) -> bool {
+#[must_use]
+pub fn try_exec_resolves(program: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         std::fs::metadata(path)
@@ -188,6 +304,12 @@ pub fn parse_entry_with_id_and_locale(
     text: &str,
     locale: Option<&Locale>,
 ) -> Option<DesktopEntry> {
+    parse_any(id, text, locale).filter(DesktopEntry::is_complete)
+}
+
+/// [`parse_entry_with_id_and_locale`], but an entry without a `Name` or `Exec`
+/// has an empty one.
+fn parse_any(id: &str, text: &str, locale: Option<&Locale>) -> Option<DesktopEntry> {
     let mut in_entry_group = false;
     let mut seen_entry_group = false;
     // Every `Name[locale]` variant in file order: (locale, value).
@@ -233,12 +355,9 @@ pub fn parse_entry_with_id_and_locale(
     }
     let name = select_locale_name(&locale_names, locale)
         .or_else(|| values.get("Name").cloned())
-        .filter(|name| !name.is_empty())?;
-    let exec = values
-        .get("Exec")
-        .cloned()
-        .filter(|exec| !exec.is_empty())?;
-    let icon = values.get("Icon").cloned();
+        .unwrap_or_default();
+    let exec = values.get("Exec").cloned().unwrap_or_default();
+    let icon = values.get("Icon").filter(|icon| !icon.is_empty()).cloned();
     let categories = values
         .get("Categories")
         .map(|value| split_list(value))
@@ -251,6 +370,9 @@ pub fn parse_entry_with_id_and_locale(
         .get("NoDisplay")
         .map(|value| value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let hidden = values
+        .get("Hidden")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
     let only_show_in = values
         .get("OnlyShowIn")
         .map(|value| split_list(value))
@@ -268,6 +390,7 @@ pub fn parse_entry_with_id_and_locale(
         categories,
         keywords,
         nodisplay,
+        hidden,
         only_show_in,
         not_show_in,
         wm_class: values

@@ -67,7 +67,7 @@ Three outcomes define success:
   `PowerAction` + `power_argv`, and `run_power_command`'s bounded runner.
 - `launcher/provider.rs`: `ProviderKind { App, Settings, File }` and
   `SearchResult { kind, id, title, subtitle, score }` — **no icon field**.
-- `launcher/entry.rs`: `DesktopEntry { id, name, exec, icon: Option<String>,
+- `icedtea-icons`' `entry.rs`: `DesktopEntry { id, name, exec, icon: Option<String>,
   categories, keywords, nodisplay, only_show_in, not_show_in }`. The `icon`
   name is parsed and **never drawn**.
 - `registry-schema/src/launcher.rs`: `LauncherConfig { pinned: Vec<String>, tile_groups:

@@ -6,7 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use icedtea_shell::app_icon::BarIcons;
+use icedtea_shell::app_icon::{BarIcons, IconWorker};
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
 use icedtea_shell::clipboard::ClipUpdate;
 use icedtea_shell::compositor_client::{self, CompositorCommands, CompositorProxy};
@@ -135,8 +135,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (launcher_tx, launcher_rx) = std::sync::mpsc::channel::<bool>();
     let launcher_panel_tx = tx.clone();
     let launcher_bar = bar_position.clone();
+    let icons = IconWorker::new(icedtea_ui::icons::desktop::AppIcons::from_env);
+    let launcher_icons = icons.clone();
     std::thread::spawn(move || {
-        launcher_view::supervise(launcher_rx, launcher_panel_tx, launcher_bar);
+        launcher_view::supervise(launcher_rx, launcher_panel_tx, launcher_bar, launcher_icons);
     });
 
     // Each client's proxy, forward thread and worker are created together: when
@@ -191,7 +193,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &config.launcher.taskbar_pinned,
         &icedtea_shell::launcher::default_dirs(),
     );
-    model.icons = BarIcons::new(icedtea_ui::icons::desktop::AppIcons::from_env());
+    let icons_tx = tx.clone();
+    model.icons = BarIcons::new(icons.client(move |found| {
+        let _ = icons_tx.send(Msg::IconsResolved(found));
+    }));
     panel::sync_icons(&mut model);
     let clip_rect = model.clip_rect.clone();
     let open_popover = model.open_popover_cell.clone();

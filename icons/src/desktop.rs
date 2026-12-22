@@ -9,43 +9,36 @@
 //!    `org.gnome.Nautilus.desktop`), ASCII-case-insensitively;
 //! 2. the entry whose `StartupWMClass` is `app_id`, for apps whose window
 //!    class is not their desktop id;
-//! 3. `app_id` itself, when the theme has an icon by that name (`foot`);
-//! 4. [`GENERIC_APP_ICON`].
+//! 3. [`GENERIC_APP_ICON`].
+//!
+//! An app without an entry, or whose entry names no icon that can be drawn,
+//! has the theme's icon called like its desktop id, if there is one (`foot`),
+//! as written or in lower case (`Gimp` → `gimp`).
+//!
+//! Which copy of an entry counts when several dirs have one is
+//! [`entry::scan`](crate::entry::scan)'s rule, the Start menu's as well.
 //!
 //! [`AppIcons`] is also the only place that says what an `Icon=` value means:
 //! an absolute path is that file, anything else a theme name, whose `.png`,
 //! `.svg` or `.xpm` ending is dropped (old entries have one). A value nothing
 //! can draw (a name the theme lacks or has only as `.xpm`, a file that is
-//! gone or broken) counts as no match.
+//! gone or broken) counts as no match. That is found out by drawing it, so
+//! none of this is for a thread that has a user waiting.
 //!
 //! What was read is kept until [`AppIcons::refresh`] sees that an application
-//! or icon dir changed. Nothing here polls: call it when an app appears.
-//!
-//! Only the keys this needs are read (`Icon`, `StartupWMClass`, `Hidden`),
-//! and every read is bounded: a hostile or huge file in a data dir costs a
-//! skipped entry, never memory.
+//! or icon dir, or one of the icons, changed. Nothing here polls: call it when
+//! an app appears.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::IconFormat;
-use crate::Rgba;
-use crate::theme::{IconListing, IconTheme, Palette};
+use crate::entry::{self, MAX_ENTRIES};
+use crate::theme::{IconListing, IconTheme, PROBE_SIZE, Palette, mtime_of, note_change};
 
 /// The theme's generic application icon, the last resort.
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
-
-/// The most bytes read from one `.desktop` file. Real entries are a few KiB,
-/// even with every translation.
-const MAX_ENTRY_BYTES: u64 = 256 * 1024;
-
-/// The most `.desktop` files indexed across all dirs.
-const MAX_ENTRIES: usize = 8192;
-
-/// The size an absolute path is test-drawn at. Any size works: a file that
-/// draws at one draws at every other.
-const PROBE_SIZE: u32 = 48;
 
 /// What stands for an app.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -67,9 +60,10 @@ impl AppIcon {
     }
 }
 
-/// The XDG application dirs, user first, as the launcher and compositor
-/// search them: `$XDG_DATA_HOME/applications` (default
-/// `~/.local/share/applications`), then each `$XDG_DATA_DIRS` entry's
+/// Every application dir there is: the Start menu's ([`entry::launch_dirs`])
+/// first, so that an app has the same entry here as there, then the rest of
+/// XDG's, whose apps have windows too: `$XDG_DATA_HOME/applications` (default
+/// `~/.local/share/applications`) and each `$XDG_DATA_DIRS` entry's
 /// `applications` (default `/usr/local/share:/usr/share`).
 #[must_use]
 pub fn default_app_dirs() -> Vec<PathBuf> {
@@ -82,7 +76,8 @@ pub fn default_app_dirs() -> Vec<PathBuf> {
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    data_home
+    let mut dirs = entry::launch_dirs();
+    let xdg = data_home
         .into_iter()
         .chain(
             data_dirs
@@ -90,66 +85,13 @@ pub fn default_app_dirs() -> Vec<PathBuf> {
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute()),
         )
-        .map(|dir| dir.join("applications"))
-        .collect()
-}
-
-/// The two keys an entry contributes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    icon: Option<String>,
-    wm_class: Option<String>,
-}
-
-/// `Icon` and `StartupWMClass` from a `.desktop` file's `[Desktop Entry]`
-/// group, or `None` for a `Hidden=true` entry (a deleted one, per the spec).
-fn parse(text: &str) -> Option<Entry> {
-    let mut in_entry = false;
-    let mut entry = Entry {
-        icon: None,
-        wm_class: None,
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let (key, value) = (key.trim(), value.trim());
-        if value.is_empty() {
-            continue;
-        }
-        match key {
-            "Icon" => {
-                entry.icon = Some(value.to_owned());
-            }
-            "StartupWMClass" => {
-                entry.wm_class = Some(value.to_owned());
-            }
-            "Hidden" if value.eq_ignore_ascii_case("true") => {
-                return None;
-            }
-            _ => {}
+        .map(|dir| dir.join("applications"));
+    for dir in xdg {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
-    Some(entry)
-}
-
-fn read_bounded(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(MAX_ENTRY_BYTES).read_to_string(&mut text).ok()?;
-    Some(text)
+    dirs
 }
 
 /// A hash of every file name, size and modification time in `dirs`: it changes
@@ -192,17 +134,41 @@ pub struct AppIcons {
     theme: IconTheme,
     /// The icon names the theme has; read when first needed.
     icons: Option<IconListing>,
+    /// The icons tried out so far.
+    probes: HashMap<AppIcon, Probe>,
     /// `fingerprint(dirs)` when they were read; `None` until then.
     scanned: Option<u64>,
-    /// Lower-cased desktop id → `Icon`.
-    by_id: HashMap<String, String>,
-    /// Lower-cased `StartupWMClass` → `Icon`.
-    by_wm_class: HashMap<String, String>,
+    /// Desktop id, as written and lower-cased → the app.
+    by_id: HashMap<String, App>,
+    /// Lower-cased `StartupWMClass` → the app.
+    by_wm_class: HashMap<String, App>,
+}
+
+/// What an entry says about its app's icon.
+#[derive(Debug, Clone)]
+struct App {
+    id: String,
+    /// The `Icon=` value.
+    icon: Option<String>,
+}
+
+/// Whether an icon could be drawn.
+struct Probe {
+    drawn: bool,
+    /// The file it is drawn from, and when that last changed.
+    file: PathBuf,
+    mtime: Option<u64>,
+}
+
+impl Probe {
+    fn is_stale(&self) -> bool {
+        mtime_of(&self.file) != self.mtime
+    }
 }
 
 impl AppIcons {
     /// A resolver over `dirs`, in precedence order (the first dir's copy of
-    /// a desktop id wins), and `theme`. Nothing is read until the first
+    /// a desktop id that shows wins), and `theme`. Nothing is read until the first
     /// lookup.
     #[must_use]
     pub fn new(dirs: Vec<PathBuf>, theme: IconTheme) -> AppIcons {
@@ -210,6 +176,7 @@ impl AppIcons {
             dirs,
             theme,
             icons: None,
+            probes: HashMap::new(),
             scanned: None,
             by_id: HashMap::new(),
             by_wm_class: HashMap::new(),
@@ -224,7 +191,8 @@ impl AppIcons {
 
     /// Forget what was read if the application or icon dirs changed since.
     /// Returns whether they did, and so whether an earlier answer may now be
-    /// another. Costs a `stat` per desktop entry and per icon dir.
+    /// another. Costs a `stat` per desktop entry, per icon dir and per icon
+    /// asked for.
     pub fn refresh(&mut self) -> bool {
         let apps = self
             .scanned
@@ -232,10 +200,13 @@ impl AppIcons {
         if apps {
             self.scanned = None;
         }
-        let icons = self.icons.as_ref().is_some_and(IconListing::is_stale);
+        let icons = self.icons.as_ref().is_some_and(IconListing::is_stale)
+            || self.probes.values().any(Probe::is_stale);
         if icons {
             self.icons = None;
-            self.theme.reload();
+            self.probes.clear();
+            // Whoever draws the answers has a theme of its own.
+            note_change();
         }
         apps || icons
     }
@@ -250,42 +221,22 @@ impl AppIcons {
         self.scanned = Some(fingerprint(&self.dirs));
         self.by_id.clear();
         self.by_wm_class.clear();
-        let mut seen = 0usize;
-        for dir in &self.dirs {
-            let Ok(read) = std::fs::read_dir(dir) else {
-                continue;
+        for entry in entry::scan(&self.dirs) {
+            let app = App {
+                id: entry.id,
+                icon: entry.icon,
             };
-            let mut paths: Vec<PathBuf> = read
-                .flatten()
-                .map(|item| item.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "desktop"))
-                .collect();
-            paths.sort();
-            for path in paths {
-                if seen >= MAX_ENTRIES {
-                    return;
-                }
-                seen += 1;
-                let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                    continue;
-                };
-                let id = id.to_ascii_lowercase();
-                if self.by_id.contains_key(&id) {
-                    continue;
-                }
-                let Some(entry) = read_bounded(&path).and_then(|text| parse(&text)) else {
-                    continue;
-                };
-                let Some(icon) = entry.icon else {
-                    continue;
-                };
-                if let Some(class) = entry.wm_class {
-                    self.by_wm_class
-                        .entry(class.to_ascii_lowercase())
-                        .or_insert_with(|| icon.clone());
-                }
-                self.by_id.insert(id, icon);
+            if let Some(class) = entry.wm_class {
+                self.by_wm_class
+                    .entry(class.to_ascii_lowercase())
+                    .or_insert_with(|| app.clone());
             }
+            self.by_id
+                .entry(app.id.to_ascii_lowercase())
+                .or_insert_with(|| app.clone());
+            // An id that is all lower case is its own, whatever else is
+            // called the same but for that.
+            self.by_id.insert(app.id.clone(), app);
         }
     }
 
@@ -295,24 +246,25 @@ impl AppIcons {
         self.scan();
         let bare = app_id.strip_suffix(".desktop").unwrap_or(app_id);
         let key = bare.to_ascii_lowercase();
-        let value = self
+        let app = self
             .by_id
-            .get(&key)
+            .get(bare)
+            .or_else(|| self.by_id.get(&key))
             .or_else(|| self.by_wm_class.get(&key))
             .cloned();
-        self.icon_for_entry(bare, value.as_deref())
-    }
-
-    /// [`icon_for`](Self::icon_for) the app `id` whose desktop entry the
-    /// caller has read: `icon` is its `Icon=` value.
-    pub fn icon_for_entry(&mut self, id: &str, icon: Option<&str>) -> AppIcon {
-        if let Some(icon) = icon.and_then(|value| self.resolve(value)) {
+        let (id, icon) = match app {
+            Some(app) => (app.id, app.icon),
+            None => (bare.to_owned(), None),
+        };
+        if let Some(icon) = icon.and_then(|value| self.resolve(&value)) {
             return icon;
         }
-        if self.has(id) {
-            return AppIcon::Named(id.to_owned());
-        }
-        AppIcon::Named(GENERIC_APP_ICON.to_owned())
+        let lower = id.to_ascii_lowercase();
+        let name = [id, lower]
+            .into_iter()
+            .find(|name| self.has(name))
+            .unwrap_or_else(|| GENERIC_APP_ICON.to_owned());
+        AppIcon::Named(name)
     }
 
     /// What the `Icon=` value `value` names, or `None` when that cannot be
@@ -321,20 +273,8 @@ impl AppIcons {
         let value = value.trim();
         let path = Path::new(value);
         if path.is_absolute() {
-            // Drawn, not only looked for: a caller has nothing else to show
-            // when the file turns out broken. The theme keeps the document.
-            let black = Palette::for_color(Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 1.0,
-            });
-            let drawn = path.is_file()
-                && self
-                    .theme
-                    .render_path(path.to_path_buf(), PROBE_SIZE, 1, false, &black)
-                    .is_some();
-            return drawn.then(|| AppIcon::Path(path.to_path_buf()));
+            let icon = AppIcon::Path(path.to_path_buf());
+            return self.is_drawable(&icon).then_some(icon);
         }
         // As it is first: `.svg` may be the end of a reverse-DNS name.
         [value, strip_extension(value)]
@@ -345,10 +285,44 @@ impl AppIcons {
 
     /// Whether the theme has an icon called `name` that can be drawn.
     pub fn has(&mut self, name: &str) -> bool {
+        // Most names asked for are of no icon, which this is quicker to tell.
         self.icons
             .get_or_insert_with(|| self.theme.listing())
             .names
             .contains(name)
+            && self.is_drawable(&AppIcon::Named(name.to_owned()))
+    }
+
+    /// Whether drawing `icon` gives a picture, found out by drawing it once.
+    /// A file is timed before it is read: a change in between is then seen by
+    /// the next `refresh`, not lost.
+    fn is_drawable(&mut self, icon: &AppIcon) -> bool {
+        if let Some(probe) = self.probes.get(icon) {
+            return probe.drawn;
+        }
+        let (file, mtime, drawn) = match icon {
+            AppIcon::Named(name) => {
+                let Some(probe) = self.theme.probe(name) else {
+                    return false;
+                };
+                probe
+            }
+            AppIcon::Path(file) => {
+                let mtime = mtime_of(file);
+                let drawn = file.is_file()
+                    && self
+                        .theme
+                        .render_path(file.clone(), PROBE_SIZE, 1, false, &Palette::black())
+                        .is_some();
+                (file.clone(), mtime, drawn)
+            }
+        };
+        if self.probes.len() >= MAX_ENTRIES {
+            self.probes.clear();
+        }
+        self.probes
+            .insert(icon.clone(), Probe { drawn, file, mtime });
+        drawn
     }
 
     /// The theme the answers are drawn with.
@@ -444,6 +418,7 @@ mod tests {
         let mut icons = AppIcons::new(vec![dir.path().to_path_buf()], theme());
         assert_eq!(icons.icon_for("tool"), AppIcon::Path(file.clone()));
         std::fs::remove_file(&file).expect("remove the icon");
+        assert!(icons.refresh(), "an icon's own file counts");
         assert_eq!(
             icons.icon_for("tool"),
             AppIcon::Named(GENERIC_APP_ICON.into())
@@ -498,9 +473,169 @@ mod tests {
     // Keys outside `[Desktop Entry]` (an action group) are not the app's.
     #[test]
     fn keys_outside_the_entry_group_are_ignored() {
-        let entry = parse("[Desktop Action new]\nIcon=action\n[Desktop Entry]\nName=A\n")
-            .expect("not hidden");
-        assert_eq!(entry.icon, None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "app.desktop",
+            "[Desktop Action new]\nIcon=dual\n[Desktop Entry]\nName=A\n",
+        );
+        let mut icons = AppIcons::new(vec![dir.path().to_path_buf()], theme());
+        assert_eq!(
+            icons.icon_for("app"),
+            AppIcon::Named(GENERIC_APP_ICON.into())
+        );
+    }
+
+    // The user's copy counts though it names no icon, as in the Start menu;
+    // one that is hidden from menus does not hide the system's.
+    // Mutation check: skip entries without an `Icon=` in `entry::scan`, or
+    // keep the first copy whether it shows or not.
+    #[test]
+    fn the_entry_that_counts_is_the_one_the_start_menu_shows() {
+        let user = tempfile::tempdir().expect("tempdir");
+        let system = tempfile::tempdir().expect("tempdir");
+        let full = |keys: &str| format!("[Desktop Entry]\nName=A\nExec=a\n{keys}");
+        write(user.path(), "plain.desktop", &full(""));
+        write(system.path(), "plain.desktop", &full("Icon=dual\n"));
+        for (name, key) in [("off", "NoDisplay=true"), ("gone", "Hidden=true")] {
+            let file = format!("{name}.desktop");
+            write(user.path(), &file, &full(&format!("Icon=dual\n{key}\n")));
+            write(system.path(), &file, &full("Icon=document-open\n"));
+        }
+        // Hidden everywhere, but it may have a window.
+        write(
+            system.path(),
+            "helper.desktop",
+            &full("Icon=dual\nNoDisplay=true\n"),
+        );
+        let dirs = vec![user.path().to_path_buf(), system.path().to_path_buf()];
+        let mut icons = AppIcons::new(dirs, theme());
+        for (app, icon) in [
+            ("plain", GENERIC_APP_ICON),
+            ("off", "document-open"),
+            ("gone", "document-open"),
+            ("helper", "dual"),
+        ] {
+            assert_eq!(icons.icon_for(app), AppIcon::Named(icon.into()), "{app}");
+        }
+    }
+
+    // Two apps may have ids that differ by case only; a window's id need not
+    // be written as either.
+    // Mutation check: key `by_id` by the lower-cased id alone.
+    #[test]
+    fn an_exact_id_beats_one_in_another_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "App.desktop", "[Desktop Entry]\nIcon=dual\n");
+        write(
+            dir.path(),
+            "app.desktop",
+            "[Desktop Entry]\nIcon=document-open\n",
+        );
+        let mut icons = AppIcons::new(vec![dir.path().to_path_buf()], theme());
+        assert_eq!(icons.icon_for("App"), AppIcon::Named("dual".into()));
+        assert_eq!(
+            icons.icon_for("app"),
+            AppIcon::Named("document-open".into())
+        );
+    }
+
+    /// A theme of one 48px dir under `root`, and that dir.
+    fn small_theme(root: &Path) -> (IconTheme, PathBuf) {
+        let apps = root.join("hicolor/48x48/apps");
+        std::fs::create_dir_all(&apps).expect("theme dirs");
+        write(
+            &root.join("hicolor"),
+            "index.theme",
+            "[Icon Theme]\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\n",
+        );
+        let theme = IconTheme::with_name_and_roots("hicolor", vec![root.to_path_buf()]);
+        (theme, apps)
+    }
+
+    // An icon that is overwritten in place changes no dir.
+    // Mutation check: leave the probes out of `refresh`, or answer `has` from
+    // the listing.
+    #[test]
+    fn an_icon_counts_once_it_decodes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (theme, apps) = small_theme(root.path());
+        let file = apps.join("late.png");
+        std::fs::write(&file, "half of an icon").expect("a broken icon");
+        let mut icons = AppIcons::new(Vec::new(), theme);
+        assert_eq!(
+            icons.icon_for("late"),
+            AppIcon::Named(GENERIC_APP_ICON.into())
+        );
+        assert!(!icons.refresh(), "nothing changed");
+        std::fs::copy(roots()[0].join("MiniTheme/16x16/actions/dual.png"), &file)
+            .expect("the whole icon");
+        assert!(icons.refresh());
+        assert_eq!(icons.icon_for("late"), AppIcon::Named("late".into()));
+    }
+
+    // One bad size does not cost the icon, which was tried at another.
+    // Mutation check: let `render_named` give up on the first file.
+    #[test]
+    fn an_icon_with_one_broken_size_is_drawn_from_another() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let hicolor = root.path().join("hicolor");
+        for dir in ["16x16", "48x48"] {
+            std::fs::create_dir_all(hicolor.join(dir)).expect("theme dirs");
+        }
+        write(
+            &hicolor,
+            "index.theme",
+            "[Icon Theme]\nDirectories=16x16,48x48\n[16x16]\nSize=16\n[48x48]\nSize=48\n",
+        );
+        write(&hicolor, "16x16/app.png", "not a png");
+        let art = roots()[0].join("MiniTheme/16x16/actions/dual.png");
+        std::fs::copy(art, hicolor.join("48x48/app.png")).expect("the good one");
+        let theme = IconTheme::with_name_and_roots("hicolor", vec![root.path().to_path_buf()]);
+        let mut icons = AppIcons::new(Vec::new(), theme);
+        assert_eq!(icons.icon_for("app"), AppIcon::Named("app".into()));
+        let drawn = icons.theme().render("app", 16, 1, false, &Palette::black());
+        assert_eq!(drawn.expect("the 48px one").width(), 16);
+    }
+
+    // The theme that draws the answers is another than the one that found
+    // them.
+    // Mutation check: drop `note_change` from `refresh`, and the painter
+    // keeps the old file; remember the fallback in `lookup` under `app`, and
+    // it has the fallback for good.
+    #[test]
+    fn an_app_updated_under_the_painter_has_its_new_icon() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (theme, apps) = small_theme(root.path());
+        let (mut painter, _) = small_theme(root.path());
+        let art = roots()[0].join("MiniTheme/16x16/actions/dual.png");
+        std::fs::copy(&art, apps.join("app.png")).expect("the icon");
+        std::fs::copy(&art, apps.join("image-missing.png")).expect("the fallback");
+        let path_of =
+            |painter: &mut IconTheme| painter.lookup("app", 48, 1, false).expect("found").path;
+        let mut icons = AppIcons::new(Vec::new(), theme);
+        icons.icon_for("app");
+        assert_eq!(path_of(&mut painter), apps.join("app.png"));
+
+        std::fs::remove_file(apps.join("app.png")).expect("the old version goes");
+        painter.render("app", 48, 1, false, &Palette::black());
+        assert_eq!(path_of(&mut painter), apps.join("image-missing.png"));
+        std::fs::write(
+            apps.join("app.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+        )
+        .expect("the new one");
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        assert_eq!(
+            path_of(&mut painter),
+            apps.join("app.svg"),
+            "even if nobody refreshes"
+        );
+        // A better file for the same name, while the first is still there.
+        std::fs::copy(&art, apps.join("app.png")).expect("a png again");
+        assert_eq!(path_of(&mut painter), apps.join("app.svg"));
+        assert!(icons.refresh());
+        assert_eq!(path_of(&mut painter), apps.join("app.png"));
     }
 
     // An app installed after the first lookup is found after a refresh.
@@ -553,12 +688,7 @@ mod tests {
         std::fs::create_dir_all(hicolor.join("16x16/apps")).expect("theme dir");
         assert!(icons.refresh(), "a new dir is a change");
         icons.icon_for("late");
-        let palette = Palette::for_color(Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        });
+        let palette = Palette::black();
         assert!(
             icons
                 .theme()

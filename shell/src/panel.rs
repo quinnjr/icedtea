@@ -24,7 +24,7 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, PopupKey, Positioner};
 use icedtea_ui::window::{LayerSpec, Role, SurfaceSpec, Window};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::app_icon::{BarIcons, START_ICON};
+use crate::app_icon::{BarIcons, Resolved, START_ICON};
 use crate::clip_client::ClipCommands;
 use crate::clipboard::{ClipUpdate, ClipboardModel};
 use crate::compositor_client::CompositorCommands;
@@ -261,7 +261,7 @@ impl PanelModel {
     }
 }
 
-/// Resolve the icons of every app the bar shows; call when the windows or
+/// Ask for the icons of every app the bar shows; call when the windows or
 /// the pins change.
 pub fn sync_icons(m: &mut PanelModel) {
     let windows = m.taskbar.windows.iter();
@@ -281,6 +281,8 @@ pub enum Msg {
     SurfaceWidth(i32),
     /// One clipboard history update, from the inbox.
     Clip(Arc<ClipUpdate>),
+    /// The icons [`sync_icons`] asked for, from the inbox.
+    IconsResolved(Resolved),
 
     WorkspaceClicked(u32),
     WindowClicked(u32),
@@ -391,6 +393,10 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
             sync_icons(m);
+            Cmd::None
+        }
+        Msg::IconsResolved(found) => {
+            m.icons.take(&found);
             Cmd::None
         }
         Msg::SurfaceWidth(w) => {
@@ -1537,6 +1543,14 @@ mod tests {
         }
     }
 
+    /// Give `m` the icons of [`icon_source`].
+    fn with_icons(m: &mut PanelModel, dir: &std::path::Path) -> impl Fn() -> Resolved + use<> {
+        let dir = dir.to_path_buf();
+        let (client, answer) = crate::app_icon::test_client(move || icon_source(&dir));
+        m.icons = BarIcons::new(client);
+        answer
+    }
+
     /// The mini theme and an app dir where `firefox` has `document-open`.
     fn icon_source(dir: &std::path::Path) -> icedtea_ui::icons::desktop::AppIcons {
         std::fs::write(
@@ -1580,7 +1594,7 @@ mod tests {
         assert_eq!(clip.props.str(PropName::Tooltip), Some("Clipboard"));
 
         let dir = tempfile::tempdir().expect("tempdir");
-        m.icons = BarIcons::new(icon_source(dir.path()));
+        let _answer = with_icons(&mut m, dir.path());
         let v = view(&m);
         let start = by_id(&v, "start").expect("start");
         assert_eq!(icon(start), Some("icedtea-start-symbolic"));
@@ -1596,7 +1610,7 @@ mod tests {
     fn a_window_button_carries_its_apps_icon() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut m, _, _) = panel();
-        m.icons = BarIcons::new(icon_source(dir.path()));
+        let answer = with_icons(&mut m, dir.path());
         let mut firefox = win(1, "Page");
         firefox.app_id = "firefox".into();
         let mut other = win(2, "Other");
@@ -1608,6 +1622,14 @@ mod tests {
                 vec![],
             )))),
         );
+        let button = view(&m);
+        let button = by_id(&button, "window_1").expect("window_1");
+        assert_eq!(
+            icon(button),
+            Some("application-x-executable"),
+            "until there is an answer"
+        );
+        let _ = update(&mut m, Msg::IconsResolved(answer()));
         let v = view(&m);
         let button = by_id(&v, "window_1").expect("window_1");
         assert_eq!(icon(button), Some("document-open"));

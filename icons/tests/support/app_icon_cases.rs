@@ -53,6 +53,15 @@ pub const CASES: &[Case] = &[
     case("path-broken", "FILES/broken.png", GENERIC),
     // The theme has an icon called like the app.
     case("by-id", "no-such-icon", Some([0x80, 0, 0x80])),
+    // So it has when the names differ by case.
+    case("By-ID", "no-such-icon", Some([0x80, 0, 0x80])),
+    // Listed, but not to be drawn: a broken file, and one lookup never finds.
+    case("broken", "themed-broken", GENERIC),
+    case("upper", "upper", GENERIC),
+    // The first of two values counts.
+    case("twice", "themed\nIcon=old", THEMED),
+    // The user's copy is without an icon: the system's does not stand in.
+    case("user-copy", "", GENERIC),
 ];
 
 fn fixtures() -> PathBuf {
@@ -62,6 +71,11 @@ fn fixtures() -> PathBuf {
 /// The table's icon theme.
 pub fn theme() -> IconTheme {
     IconTheme::with_name_and_roots("hicolor", vec![fixtures().join("icons")])
+}
+
+/// The application dirs under `dir`, the user's first.
+pub fn dirs(dir: &Path) -> Vec<PathBuf> {
+    vec![dir.to_path_buf(), dir.join("system")]
 }
 
 /// Every app's desktop entry, written to `dir`.
@@ -75,11 +89,18 @@ pub fn write_entries(dir: &Path) {
         );
         std::fs::write(dir.join(format!("{}.desktop", case.id)), text).expect("write an entry");
     }
+    let system = dir.join("system");
+    std::fs::create_dir_all(&system).expect("the system's dir");
+    std::fs::write(
+        system.join("user-copy.desktop"),
+        "[Desktop Entry]\nName=System\nExec=system\nIcon=themed\n",
+    )
+    .expect("write an entry");
 }
 
 /// The resolver over [`write_entries`]'s `dir` and [`theme`].
 pub fn app_icons(dir: &Path) -> AppIcons {
-    AppIcons::new(vec![dir.to_path_buf()], theme())
+    AppIcons::new(dirs(dir), theme())
 }
 
 /// Check one drawn case: `pixel(x, y)` is its RGBA at a place given in

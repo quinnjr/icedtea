@@ -149,16 +149,15 @@ fn find_one(theme: &IconTheme, name: &str, size: u32, scale: u32) -> Option<Icon
     find_pixmap(theme, name, size)
 }
 
-/// The spec's `FindIcon`, plus GTK's symbolic preference and the
-/// `image-missing` backstop.
+/// The spec's `FindIcon`, plus GTK's symbolic preference.
 ///
 /// `size`/`scale` are clamped into `1..=MAX_ICON_PX` / `1..=4`: both come
 /// from CSS, where `-gtk-icon-size: 0` and `-gtk-icon-size: 1e9px` are legal
 /// declarations.
 ///
-/// `None` means the icon, *and* `image-missing`, are absent everywhere — the
-/// caller draws nothing rather than a made-up path.
-pub(crate) fn lookup_uncached(
+/// `None` means that no theme in the chain has it; `IconTheme::lookup` then
+/// falls back to `image-missing`.
+pub(crate) fn find(
     theme: &IconTheme,
     name: &str,
     size: u32,
@@ -167,35 +166,23 @@ pub(crate) fn lookup_uncached(
 ) -> Option<IconFile> {
     let size = size.clamp(1, MAX_ICON_PX);
     let scale = scale.clamp(1, 4);
-
-    let mut names: Vec<String> = Vec::with_capacity(4);
-    if symbolic && !name.ends_with("-symbolic") {
-        names.push(format!("{name}-symbolic"));
+    let variant = (symbolic && !name.ends_with("-symbolic")).then(|| format!("{name}-symbolic"));
+    let found = variant
+        .and_then(|variant| find_one(theme, &variant, size, scale))
+        .or_else(|| find_one(theme, name, size, scale));
+    if found.is_none() {
+        tracing::debug!(
+            icon = name,
+            theme = theme.name(),
+            "icon not found in any theme in the chain"
+        );
     }
-    names.push(name.to_owned());
-    if name != MISSING_ICON {
-        if symbolic {
-            names.push(format!("{MISSING_ICON}-symbolic"));
-        }
-        names.push(MISSING_ICON.to_owned());
-    }
-
-    for candidate in &names {
-        if let Some(file) = find_one(theme, candidate, size, scale) {
-            return Some(file);
-        }
-    }
-    tracing::debug!(
-        icon = name,
-        theme = theme.name(),
-        "icon not found in any theme in the chain, and neither is image-missing"
-    );
-    None
+    found
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MISSING_ICON, is_safe_icon_name, lookup_uncached};
+    use super::{MISSING_ICON, is_safe_icon_name};
     use crate::test_support::{pixmaps, roots};
     use crate::{DirKind, IconFormat, IconTheme};
 
@@ -214,8 +201,8 @@ mod tests {
     // returns nothing (16x16/actions has no SVG at all).
     #[test]
     fn an_exact_size_match_wins() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "document-open", 16, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("document-open", 16, 1, false).expect("found");
         assert_eq!(name_of(&file.path), "document-open.png");
         assert_eq!(file.format, IconFormat::Png);
         assert_eq!(file.nominal_size, 16);
@@ -234,8 +221,8 @@ mod tests {
     // returns the 16px PNG.
     #[test]
     fn a_scalable_directory_serves_a_size_the_fixed_one_cannot() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "document-open", 128, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("document-open", 128, 1, false).expect("found");
         assert_eq!(name_of(&file.path), "document-open.svg");
         assert_eq!(file.format, IconFormat::Svg);
     }
@@ -246,8 +233,8 @@ mod tests {
     // distance one and this returns the PNG.
     #[test]
     fn with_no_exact_match_the_closest_size_in_that_theme_wins() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "document-open", 4, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("document-open", 4, 1, false).expect("found");
         assert_eq!(name_of(&file.path), "document-open.svg");
     }
 
@@ -259,8 +246,8 @@ mod tests {
     // instead of per theme and MiniParent's exact 24px file wins.
     #[test]
     fn a_wrong_size_icon_in_this_theme_beats_a_right_size_one_in_a_parent() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "dual", 24, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("dual", 24, 1, false).expect("found");
         assert!(
             file.path
                 .ends_with("root-a/MiniTheme/16x16/actions/dual.png"),
@@ -274,8 +261,8 @@ mod tests {
     // image-missing.
     #[test]
     fn an_icon_only_the_parent_theme_has_is_found_through_inherits() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "parent-only", 24, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("parent-only", 24, 1, false).expect("found");
         assert!(
             file.path
                 .ends_with("root-a/MiniParent/24x24/actions/parent-only.png")
@@ -296,8 +283,8 @@ mod tests {
     // this returns image-missing.
     #[test]
     fn an_icon_file_is_searched_across_every_root() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "only-in-root-b", 16, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("only-in-root-b", 16, 1, false).expect("found");
         assert!(
             file.path
                 .ends_with("root-b/MiniTheme/16x16/actions/only-in-root-b.png")
@@ -309,8 +296,8 @@ mod tests {
     // full-colour PNG, whose recolour would then be a no-op.
     #[test]
     fn a_symbolic_request_prefers_the_symbolic_variant() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "document-open", 16, 1, true).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("document-open", 16, 1, true).expect("found");
         assert_eq!(name_of(&file.path), "document-open-symbolic.svg");
         assert!(file.symbolic);
     }
@@ -320,8 +307,8 @@ mod tests {
     // image-missing.
     #[test]
     fn a_symbolic_request_falls_back_to_the_regular_icon() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "dual", 16, 1, true).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("dual", 16, 1, true).expect("found");
         assert_eq!(name_of(&file.path), "dual.png");
         assert!(!file.symbolic);
     }
@@ -332,8 +319,8 @@ mod tests {
     // fails, and every widget with a bad icon name paints nothing at all.
     #[test]
     fn a_total_miss_falls_back_to_image_missing() {
-        let theme = mini();
-        let file = lookup_uncached(&theme, "no-such-icon", 48, 1, false).expect("found");
+        let mut theme = mini();
+        let file = theme.lookup("no-such-icon", 48, 1, false).expect("found");
         assert_eq!(name_of(&file.path), "image-missing.png");
         assert!(
             file.path
@@ -346,9 +333,9 @@ mod tests {
     // Mutation check: return a synthesised path and `is_none` fails.
     #[test]
     fn with_no_roots_at_all_everything_misses() {
-        let theme = IconTheme::with_name_and_roots("MiniTheme", Vec::new());
-        assert!(lookup_uncached(&theme, "document-open", 16, 1, false).is_none());
-        assert!(lookup_uncached(&theme, MISSING_ICON, 16, 1, false).is_none());
+        let mut theme = IconTheme::with_name_and_roots("MiniTheme", Vec::new());
+        assert!(theme.lookup("document-open", 16, 1, false).is_none());
+        assert!(theme.lookup(MISSING_ICON, 16, 1, false).is_none());
     }
 
     // The flat /usr/share/pixmaps last resort, exercised hermetically.
@@ -358,13 +345,13 @@ mod tests {
     // `document-open` still comes from the theme.
     #[test]
     fn a_flat_pixmap_is_the_last_resort_after_every_theme() {
-        let theme = IconTheme::with_name_roots_and_pixmaps("MiniTheme", roots(), pixmaps());
-        let file = lookup_uncached(&theme, "flat-only", 16, 1, false).expect("found");
+        let mut theme = IconTheme::with_name_roots_and_pixmaps("MiniTheme", roots(), pixmaps());
+        let file = theme.lookup("flat-only", 16, 1, false).expect("found");
         assert!(file.path.ends_with("pixmaps/flat-only.png"));
         assert_eq!(file.nominal_size, 16);
         assert_eq!(file.kind, DirKind::Fixed { size: 16 });
 
-        let themed = lookup_uncached(&theme, "document-open", 16, 1, false).expect("found");
+        let themed = theme.lookup("document-open", 16, 1, false).expect("found");
         assert!(
             themed
                 .path
@@ -378,7 +365,7 @@ mod tests {
     // to a path outside the fixture.
     #[test]
     fn hostile_names_sizes_and_scales_never_panic_and_never_escape() {
-        let theme = IconTheme::with_name_roots_and_pixmaps("MiniTheme", roots(), pixmaps());
+        let mut theme = IconTheme::with_name_roots_and_pixmaps("MiniTheme", roots(), pixmaps());
         for name in [
             "",
             "/etc/passwd",
@@ -391,7 +378,7 @@ mod tests {
             "document-open.png",
             &"x".repeat(4096),
         ] {
-            let found = lookup_uncached(&theme, name, 16, 1, false);
+            let found = theme.lookup(name, 16, 1, false);
             if let Some(file) = found {
                 assert!(
                     file.path.ends_with("image-missing.png"),
@@ -411,8 +398,8 @@ mod tests {
             (u32::MAX, 1),
             (1, u32::MAX),
         ] {
-            let _ = lookup_uncached(&theme, "document-open", size, scale, false);
-            let _ = lookup_uncached(&theme, "document-open", size, scale, true);
+            let _ = theme.lookup("document-open", size, scale, false);
+            let _ = theme.lookup("document-open", size, scale, true);
         }
     }
 
@@ -434,13 +421,13 @@ mod tests {
         for file in ["only.xpm", "both.xpm", "both.png"] {
             std::fs::write(dir.path().join(file), b"").unwrap();
         }
-        let theme = IconTheme::with_name_roots_and_pixmaps(
+        let mut theme = IconTheme::with_name_roots_and_pixmaps(
             "hicolor",
             Vec::new(),
             vec![dir.path().to_path_buf()],
         );
         assert_eq!(theme.listing().names, ["both".into()].into());
-        let found = |name| lookup_uncached(&theme, name, 16, 1, false).map(|file| file.format);
+        let mut found = |name| theme.lookup(name, 16, 1, false).map(|file| file.format);
         assert_eq!(found("both"), Some(IconFormat::Png));
         assert_eq!(found("only"), None);
     }

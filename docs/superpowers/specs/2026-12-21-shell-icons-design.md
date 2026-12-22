@@ -70,9 +70,19 @@ For an app id:
 
 1. A `.desktop` entry whose id matches `app_id` (case-insensitive, with
    `.desktop` stripped), or whose `StartupWMClass` matches: its `Icon=`.
-2. Otherwise, or when that `Icon=` cannot be drawn, `app_id` itself if the
-   theme has an icon by that name (`foot`, `org.gnome.Nautilus`).
+2. Otherwise, or when that `Icon=` cannot be drawn, the desktop id (`app_id`
+   without an entry) if the theme has an icon by that name, as written or in
+   lower case (`foot`, `Gimp` for `gimp`).
 3. Otherwise `application-x-executable` (the theme's generic app icon).
+
+`icedtea_icons::entry` is the one parser of `.desktop` files for icons, the
+Start menu and the taskbar's pins, and its `scan` the one rule for an app that
+has entries in several directories: the first that shows in this desktop
+counts, with or without an `Icon=`, or the first of all when none does (an app
+hidden from menus has windows too). `Hidden=true` means there is no entry. The
+Start menu's directories come first, then the rest of XDG's. The compositor's
+launch path keeps its own small parser, held to the same rules by
+`launcher_parity`.
 
 For an `Icon=` value:
 
@@ -82,11 +92,23 @@ For an `Icon=` value:
   not part of the name.
 - XPM is not decoded, so an `.xpm` counts as no icon.
 - An image that is not square is fitted by its longer side and centred.
+- "Can be drawn" means it was: the file is decoded once and the answer kept. An
+  icon with one broken size is drawn from another.
+
+Resolving therefore reads and decodes files, and is done on a worker thread:
+one in the compositor (section 5) and one in the shell, which the panel and the
+Start menu share. Both show the last answer there was, or the generic icon,
+until the new one arrives as a message. The panel has one question out at a
+time.
 
 `AppIcons::refresh` notices apps and icons installed, updated or removed, from
-the times of their files and directories. Each user calls it when it has a
+the times of their files and directories. Each user asks for it when it has a
 reason to, never on a timer: the panel and the title bars when a window opens,
-the panel also when a pin is added, the Start menu when it opens.
+the panel also when a pin is added, the Start menu when it opens. A change also
+makes every `IconTheme` of the process, the toolkit's own included, read the
+themes again. An `IconTheme` remembers that a name has no icon for one second
+only, and never records the `image-missing` fallback under another name, so an
+app that is painted in the middle of its update gets its icon afterwards.
 
 ### 3. Start menu (Option A)
 
