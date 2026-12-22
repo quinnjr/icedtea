@@ -707,6 +707,55 @@ fn clicks_pass_through_everywhere_but_the_cards() {
 /// the first pixels of a card, from the top and from the right, are
 /// [`EDGE_MARGIN`] in.
 ///
+/// Short text begins where long text does, and the letter of an app without an icon is
+/// in the middle of where the icon would be.
+// Mutation check: leave the text of the card to be centred, or draw the letter as a
+// label that is as large as the icon.
+#[test]
+fn short_text_and_a_missing_icon_are_where_they_belong() {
+    let mut stack = Stack::spawn(Theme::Dark);
+    let mut long = with_pixels("Files", 1);
+    long.body = "A very long body that goes on and on. ".repeat(8);
+    let mut short = mk_test_notification("Chat", 2);
+    short.icon = Icon::default();
+    short.body = "He is waiting".into();
+    stack.show(vec![long, short]);
+    let (x, _, w, _) = stack.wait_for_alloc("notif_text_1");
+    let (short_x, _, short_w, _) = stack.wait_for_alloc("notif_text_2");
+    assert_eq!((short_x, short_w), (x, w));
+
+    let inside = |card: &str, part: &str| {
+        let (cx, cy, ..) = stack.wait_for_alloc(card);
+        let (x, y, w, h) = stack.wait_for_alloc(part);
+        // Twice its middle, for an icon is as high as the header.
+        (2 * (x - cx) + w, 2 * (y - cy) + h, w)
+    };
+    let icon = inside("notif_1", "notif_icon_1");
+    assert_eq!(inside("notif_2", "notif_glyph_2"), icon);
+    stack.wait_for_paint("notif_glyph_2");
+    let (x, y, w, h) = stack.alloc("notif_glyph_2").expect("laid out");
+    let frame = stack.capture_settled();
+    if let Some(dir) = std::env::var_os("ICEDTEA_SHOTS") {
+        support::write_ppm(
+            &frame,
+            &std::path::Path::new(&dir).join("notifications.ppm"),
+        );
+    }
+    let bright = |x: i32, y: i32| {
+        support::pixel(&frame, x as u32, y as u32).is_some_and(|(r, _, _)| r > 140)
+    };
+    let of = |list: Vec<i32>| (list[0], list[list.len() - 1]);
+    let (top, bottom) = of((y..y + h)
+        .filter(|&y| (x..x + w).any(|x| bright(x, y)))
+        .collect());
+    let (left, right) = of((x..x + w)
+        .filter(|&x| (y..y + h).any(|y| bright(x, y)))
+        .collect());
+    let off = |from: i32, to: i32, start: i32, size: i32| (from + to + 1 - 2 * start - size).abs();
+    assert!(off(top, bottom, y, h) <= 5, "{top}..{bottom} in {y}+{h}");
+    assert!(off(left, right, x, w) <= 4, "{left}..{right} in {x}+{w}");
+}
+
 /// Mutation check: ask for no margin in `notif_view::spec`.
 #[test]
 fn the_stack_stands_off_the_outputs_edges() {
@@ -780,15 +829,9 @@ fn a_press_counts_if_what_was_pressed_is_still_there_at_the_release() {
             stack.point_at(x, y);
             stack.button(true);
             // The press has to be in before the change is.
-            stack.capture_settled();
-            let frames = |s: &Stack| {
-                let lines = s.report();
-                lines.iter().filter(|l| l.starts_with("frame ")).count()
-            };
-            let before = frames(&stack);
+            let before = stack.capture_settled();
             let clicks = (stack.mock.invoked().len(), stack.mock.dismissed().len());
             change(&mut card);
-            // Of another width: a frame laid out as the last is not reported.
             card.summary = "Another".into();
             card.body = "50%".into();
             card.key.seq = seq + 2;
@@ -800,10 +843,11 @@ fn a_press_counts_if_what_was_pressed_is_still_there_at_the_release() {
             } else {
                 stack.show(with(Some(&card)));
             }
-            stack.wait(
-                |s| (frames(s) > before).then_some(()),
-                &format!("a frame with the change ({what}, {part})"),
-            );
+            let deadline = Instant::now() + timeout();
+            while stack.screencopy.capture().bytes == before.bytes {
+                assert!(Instant::now() < deadline, "no change ({what}, {part})");
+                std::thread::sleep(POLL);
+            }
             if moves {
                 stack.wait(
                     |s| {

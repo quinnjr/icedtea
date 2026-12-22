@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 
 use icedtea_ui::icons::Look;
 use icedtea_ui::icons::desktop::{AppIcon, AppIcons, Found, GENERIC_APP_ICON};
+use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{ImageExt, image_named};
+use icedtea_ui::view::builders::{ImageExt, box_, image_named, label};
+use icedtea_ui::widgets::Orientation;
 
 /// The Start logo's icon name (`shell/data/icons/`).
 pub const START_ICON: &str = "icedtea-start-symbolic";
@@ -395,6 +397,15 @@ pub(crate) fn test_client(
 #[cfg(test)]
 #[path = "../../icons/tests/support/app_icon_cases.rs"]
 pub(crate) mod cases;
+
+/// One letter centred in a box, for whoever sizes and colours it.
+pub(crate) fn badge<Msg: Clone + 'static>(letter: &str) -> View<Msg> {
+    box_(
+        Orientation::Horizontal,
+        [label(letter).valign(Align::Center)],
+    )
+    .valign(Align::Center)
+}
 
 #[cfg(test)]
 mod tests {

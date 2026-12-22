@@ -802,7 +802,7 @@ fn shown_pins(m: &PanelModel) -> impl Iterator<Item = &TaskbarPin> {
 fn label_fit(m: &PanelModel) -> LabelFit {
     let cells = |s: &str| i32::try_from(text_cells(s).min(256)).unwrap_or(256);
     let widths: Vec<i32> = shown_pins(m)
-        .map(|pin| cells(&pin.id))
+        .map(|pin| cells(&pin.name))
         .chain(m.taskbar.windows.iter().map(|w| {
             cells(if w.title.is_empty() {
                 &w.app_id
@@ -870,11 +870,10 @@ fn windows(m: &PanelModel) -> View<Msg> {
     let fit = label_fit(m);
     for pin in shown_pins(m) {
         let id = &pin.id;
-        // The label is the app id itself, not a display name: the panel has no
-        // desktop index to resolve one. It is clamped like every other
-        // config/client string before text-shaping (see `clamp_label`).
+        // Clamped like every other string from outside before text-shaping (see
+        // `clamp_label`).
         buttons.push(
-            app_button(m, id, &clamp_label(id), fit)
+            app_button(m, id, &clamp_label(&pin.name), fit)
                 // Its own node, or a pin leaving the row mid-click hands its
                 // press to the next one.
                 .key(id.as_str())
@@ -1027,8 +1026,8 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
                 ],
             )
             .key(id)
-            .halign(Align::Fill)
             .id(&format!("history_{id}"))
+            .halign(Align::Fill)
         })
         .collect();
     box_(
@@ -1053,8 +1052,8 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             button("Clear").id("clip_clear").on_click(Msg::ClipCleared),
         ],
     )
-    .halign(Align::Fill)
     .id("popover")
+    .halign(Align::Fill)
     .vexpand(true)
 }
 
@@ -1419,6 +1418,19 @@ mod tests {
         );
     }
 
+    /// Mutation check: label it with the id.
+    #[test]
+    fn a_pin_is_labelled_with_the_apps_name() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = vec![TaskbarPin {
+            name: "Foot".into(),
+            ..TaskbarPin::from("foot")
+        }];
+        let view = windows(&m);
+        let pin = by_id(&view, "pinned_foot").expect("the pin");
+        assert_eq!(text(pin), Some("Foot"));
+    }
+
     #[test]
     fn a_pinned_label_is_clamped_like_every_other_client_string() {
         let (mut m, _wm, _clip) = panel();
@@ -1742,8 +1754,8 @@ mod tests {
         let (mut m, _, _) = panel();
         m.bar_width = 1280;
         let pin = |id: &str| TaskbarPin {
-            id: id.into(),
-            wm_class: None,
+            name: id.into(),
+            ..TaskbarPin::from(id)
         };
         m.taskbar.windows = (1..=2)
             .map(|id| win(id, "A fairly long window title"))

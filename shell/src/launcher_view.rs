@@ -39,7 +39,7 @@ use xkbcommon::xkb;
 use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
 use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolves};
 
-use crate::app_icon::{IconClient, IconWorker, Resolved, app_image};
+use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
@@ -2443,15 +2443,6 @@ fn tile_lines(name: &str, max: usize) -> Vec<String> {
 /// node must carry the row's prefix or the empty-query view repeats ids.
 pub(crate) fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<LauncherMsg> {
     app_image(entry.image.as_ref(), px).id(&format!("{prefix}_{}_image", entry.id))
-}
-
-/// One letter centred in a box, for whoever sizes and colours it.
-fn badge(letter: &str) -> View<LauncherMsg> {
-    box_(
-        Orientation::Horizontal,
-        [label(letter).valign(Align::Center)],
-    )
-    .valign(Align::Center)
 }
 
 /// A list row's content: the 24 px icon, then the name. The second value is
