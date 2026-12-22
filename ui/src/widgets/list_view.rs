@@ -154,7 +154,9 @@ impl ListViewC {
     /// survive scrolling. A no-op while real metrics are not yet known (see
     /// the module doc); use [`ListViewC::set_metrics`] to establish them.
     pub fn rebind(&mut self, viewport: f32) {
-        if self.row_height <= 0.0 || !self.row_height.is_finite() {
+        // No items, no rows, whatever their height would be.
+        let measured = self.row_height > 0.0 && self.row_height.is_finite();
+        if !measured && !self.model.is_empty() {
             return;
         }
         let range = self.visible_range(viewport);

@@ -40,6 +40,19 @@ pub struct PanedC {
     universal: Universal,
 }
 
+/// Lay `node`'s two children out along `orientation`.
+fn set_direction(node: &Node, orientation: Orientation) {
+    set_container(
+        node,
+        Container::Box {
+            direction: match orientation {
+                Orientation::Horizontal => BoxDirection::Row,
+                Orientation::Vertical => BoxDirection::Column,
+            },
+        },
+    );
+}
+
 impl PanedC {
     /// The current divider offset -- the test hook.
     ///
@@ -93,15 +106,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
     fn build(node: &Node, props: &Props, _cx: &mut BuildCx<'_>) -> Self {
         let orientation =
             Orientation::from_prop(props.get(PropName::Orientation), Orientation::Horizontal);
-        set_container(
-            node,
-            Container::Box {
-                direction: match orientation {
-                    Orientation::Horizontal => BoxDirection::Row,
-                    Orientation::Vertical => BoxDirection::Column,
-                },
-            },
-        );
+        set_direction(node, orientation);
         // `build` runs before the reconciler attaches this view's own
         // children (`view::reconcile::build_instance`'s own order: controller
         // first, `reconcile` over `view.children` after), so `node` has none
@@ -160,6 +165,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PanedC {
             }
             PropName::Orientation => {
                 self.orientation = Orientation::from_prop(Some(value), Orientation::Horizontal);
+                set_direction(node, self.orientation);
             }
             PropName::ResizeStart => self.resize.0 = prop_bool(value, true),
             PropName::ResizeEnd => self.resize.1 = prop_bool(value, true),

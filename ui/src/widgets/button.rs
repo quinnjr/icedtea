@@ -192,23 +192,19 @@ impl<Msg: Clone + 'static> Controller<Msg> for ButtonC {
             (PropName::Label, Prop::Str(text)) => {
                 if self.label.is_none() {
                     let label = Node::new("label");
-                    node.append_child(&label);
+                    // Before any view child: `child_index` counts it so.
+                    node.insert_child(self.chrome_count(), &label);
                     self.label = Some(label);
                 }
                 if let Some(label) = self.label.as_ref() {
                     crate::widgets::set_text(label, text);
                 }
             }
-            // A Label set to a non-string value (absent, or the reconciler's
-            // `Prop::None`) clears the text rather than leaving the last one
-            // on the subnode. The label node itself stays attached -- chrome
-            // subnodes are attached once and never detached, since
-            // `child_index`/`reserved_total` count them for the reconciler's
-            // trim step -- so this clears the glyphs; the (now empty) label
-            // keeps `chrome_count` honest.
+            // Without the property there is no label, as `build` has it. The
+            // reconciler counts the chrome subnodes after this.
             (PropName::Label, _) => {
-                if let Some(label) = self.label.as_ref() {
-                    crate::widgets::set_text(label, "");
+                if let Some(label) = self.label.take() {
+                    label.detach();
                 }
             }
             (PropName::ShowArrow, Prop::Bool(on)) => {

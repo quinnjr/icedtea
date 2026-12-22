@@ -47,6 +47,9 @@ use crate::widgets::{
 /// `gtk-titlebar-double-click`'s default action window.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
+/// The layout without a [`PropName::Decoration`].
+pub(crate) const DEFAULT_LAYOUT: &str = "icon:minimize,maximize,close";
+
 /// `GtkHeaderBar`.
 pub struct HeaderBarC {
     /// `box.start`.
@@ -248,11 +251,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for HeaderBarC {
         // codebase yet (`Frame`'s `label`, `Expander`'s `label`, ...); the
         // `label` node exists purely for the fixture/CSS shape, so `Title`
         // and `Subtitle` are recorded on nothing further than that shape.
-        let layout: Rc<str> = Rc::from(
-            props
-                .str(PropName::Decoration)
-                .unwrap_or("icon:minimize,maximize,close"),
-        );
+        let layout: Rc<str> = Rc::from(props.str(PropName::Decoration).unwrap_or(DEFAULT_LAYOUT));
         let mut me = Self {
             start,
             end,
