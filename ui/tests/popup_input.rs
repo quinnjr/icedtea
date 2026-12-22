@@ -533,11 +533,17 @@ fn a_popup_button_stops_looking_pressed_after_a_key_press() {
     assert!(popup(0) == popup(2), "and wears off");
 }
 
-/// A spin button is not told that the focus is in a popup. It is scrolled over meanwhile,
-/// which it does not take for a part of the notch from before.
-// Mutation check: forget that part at `FocusOut` only.
+/// A spin button is not told that the focus is in a popup. It may be scrolled over
+/// meanwhile. What comes after is no part of the notch from before.
+// Mutation check: forget that part at `FocusOut` only, or when it is scrolled over only.
 #[test]
 fn a_notch_begun_before_a_popup_took_the_focus_is_over() {
+    for meanwhile in [Some(1.0), None] {
+        turn_around_a_popup(meanwhile);
+    }
+}
+
+fn turn_around_a_popup(meanwhile: Option<f32>) {
     use icedtea_ui::layout::Align::Fill;
     use icedtea_ui::window::keyboard::{KeyEvent, Mods};
     use icedtea_ui::window::pointer::{Scroll, ScrollSource};
@@ -612,7 +618,7 @@ fn a_notch_begun_before_a_popup_took_the_focus_is_over() {
                 serial: 0,
                 time_ms: 0,
             })),
-            wheel(1.0),
+            meanwhile.map_or(ScriptStep::Advance(Duration::from_millis(16)), wheel),
             ScriptStep::Event(InputEvent::PopupDone(popup)),
             keyboard(SurfaceTarget::Window),
             ScriptStep::Advance(Duration::from_millis(16)),
@@ -623,5 +629,5 @@ fn a_notch_begun_before_a_popup_took_the_focus_is_over() {
         ],
     )
     .expect("offscreen run");
-    assert_eq!(*values.borrow(), [0, 49], "it has the focus again");
+    assert_eq!(*values.borrow(), [0, 49], "{meanwhile:?}");
 }
