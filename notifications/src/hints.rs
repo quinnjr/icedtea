@@ -133,6 +133,12 @@ impl<'de> Deserialize<'de> for Hint<'de> {
                     Signature::U16 => Hint::Number(value::<_, u16>(&mut seq)?.into()),
                     Signature::I32 => Hint::Number(value::<_, i32>(&mut seq)?.into()),
                     Signature::U32 => Hint::Number(value::<_, u32>(&mut seq)?.into()),
+                    Signature::I64 => Hint::Number(value(&mut seq)?),
+                    // One past `i64` is past every number a hint can be, too.
+                    Signature::U64 => {
+                        let number = value::<_, u64>(&mut seq)?;
+                        Hint::Number(i64::try_from(number).unwrap_or(i64::MAX))
+                    }
                     image if image == *<ImageData<'_> as Type>::SIGNATURE => {
                         Hint::Image(value(&mut seq)?)
                     }
@@ -196,6 +202,23 @@ mod tests {
         let unusable = [("image-data", image(1, 16)), ("image_data", image(2, 8))];
         assert_eq!(read(&unusable).image_data, grey(2));
         assert_eq!(read(&[]), Hints::default());
+    }
+
+    /// Mutation check: leave out `I64` or `U64`, or read a `u64` past `i64` as
+    /// nothing.
+    #[test]
+    fn a_number_is_read_at_any_width() {
+        for critical in [Value::from(2i64), Value::from(2u64)] {
+            assert_eq!(read(&[("urgency", critical)]).urgency, Some(2));
+        }
+        for set in [Value::from(1i64), Value::from(u64::MAX)] {
+            assert!(read(&[("transient", set)]).transient);
+        }
+        for out_of_range in [Value::from(-1i64), Value::from(u64::MAX)] {
+            let hints = read(&[("urgency", out_of_range), ("category", "im".into())]);
+            assert_eq!(hints.urgency, None);
+            assert_eq!(hints.category.as_deref(), Some("im"));
+        }
     }
 
     /// Whatever stands between two hints, the second is read.
