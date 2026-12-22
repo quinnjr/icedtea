@@ -5225,12 +5225,7 @@ impl State {
                 return Some(());
             }
             DbCommand::SessionLocked { reply } => {
-                let locked = self
-                    .wayland
-                    .runtime()
-                    .map(|rt| rt.is_session_locked())
-                    .unwrap_or(false);
-                let _ = reply.send(locked);
+                let _ = reply.send(self.is_locked());
                 return Some(());
             }
             DbCommand::LockScreen { reply } => {
@@ -6938,6 +6933,7 @@ impl wlr::OutputHandler for State {
 
     fn frame(&mut self, output: &wlr::Output<'_>) {
         self.frames += 1;
+        self.output_asks_for_frame(output.id());
         // See `pending_test_action`'s own doc: this is the only place
         // after boot with a live `&wlr::Output` to run a deferred test
         // probe on. `take` first so a rejected probe still consumes the
@@ -7487,6 +7483,9 @@ impl wlr::OutputHandler for State {
     ) {
         self.last_commit.insert(output.id(), (fields, when));
         self.record_commit(output.id(), CommitEvent::Commit { fields, when });
+        if fields.contains(wlr::CommittedFields::BUFFER) {
+            self.output_has_committed(output.id());
+        }
         if !fields.contains(wlr::CommittedFields::MODE) {
             return;
         }
@@ -9264,7 +9263,11 @@ impl wlr::SeatHandler for State {
             self.leave_lock();
         }
         self.session_locked = locked;
-        self.emit(Event::SessionLockChanged(locked));
+        if locked {
+            self.report_lock();
+        } else {
+            self.emit(Event::SessionLockChanged(false));
+        }
         // Findings F5/F15, still needed after `wlr` 0.20.26: the crate drops
         // a named shape on a pointer-*focus* change, and a lock engaging (or
         // releasing) under a stationary pointer is not one -- no pointer

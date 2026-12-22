@@ -153,7 +153,8 @@ standalone daemon crate, a small compositor-side D-Bus addition, and a new
    protocol round-trips) until it reports `true` or a bounded deadline
    (comfortably under 5s, e.g. 3s) elapses; either way, close the inhibitor
    fd to let sleep proceed — **never block indefinitely**: a broken locker
-   must not hang the whole machine's suspend. On `PrepareForSleep(false)`
+   must not hang the whole machine's suspend. `IsLocked()` is true only once no
+   screen shows the desktop any more. On `PrepareForSleep(false)`
    (resume): re-acquire a fresh delay inhibitor for the next sleep cycle
    (delay inhibitors are one-shot, consumed by closing the fd).
 6. **`org.icedtea.WM` gains a real, non-test `IsLocked() -> bool` method and

@@ -260,9 +260,43 @@ const DESKTOP: [wlr::Band; 5] = [
     wlr::Band::Overlay,
 ];
 
+/// The outputs that may still show the desktop, although it is not drawn any
+/// more: until they have presented a frame since. Hiding it damages all of them,
+/// so each gets one.
+///
+/// `wlr` 0.20.39 does not pass on when a frame is presented. But it is known: an
+/// output asks for its next frame once the one that was committed is on the
+/// screen. Replace this when `wlr` tells, by itself or by when it announces the
+/// lock.
+#[derive(Debug, Default)]
+struct Showing(HashMap<wlr::OutputId, bool>);
+
+impl Showing {
+    fn hidden(&mut self, outputs: impl IntoIterator<Item = wlr::OutputId>) {
+        self.0 = outputs.into_iter().map(|id| (id, false)).collect();
+    }
+
+    fn committed(&mut self, id: wlr::OutputId) {
+        if let Some(committed) = self.0.get_mut(&id) {
+            *committed = true;
+        }
+    }
+
+    fn asks_for_frame(&mut self, id: wlr::OutputId) {
+        if self.0.get(&id) == Some(&true) {
+            self.0.remove(&id);
+        }
+    }
+}
+
 /// The compositor's own part of a locked session.
 #[derive(Default)]
 pub(crate) struct LockScreen {
+    /// Whether the desktop is hidden, and where that is yet to be seen.
+    hidden: bool,
+    showing: Showing,
+    /// Whether the bus is yet to be told that the session is locked.
+    unreported: bool,
     record: LockRecord,
     /// Until the running display has seen its request.
     boot: Option<BootLock>,
@@ -355,7 +389,13 @@ impl State {
     pub(crate) fn enter_lock(&mut self) {
         // First of all: a crash from here on must not unlock.
         self.lock_screen.record.set(true);
-        self.draw_desktop(false);
+        if !self.lock_screen.hidden {
+            self.lock_screen.hidden = true;
+            self.draw_desktop(false);
+            let lit = self.output_ids.keys().copied();
+            self.lock_screen.showing.hidden(lit);
+        }
+        self.lock_screen.unreported = true;
         self.lock_screen.announced = false;
         // That is the lock of a client, which now asks what outputs there are.
         if self.lock_screen.boot.is_none() {
@@ -368,8 +408,45 @@ impl State {
         self.lock_screen.record.set(false);
         self.lock_screen.surfaces.clear();
         self.hide_lock_notice();
+        self.lock_screen.hidden = false;
+        self.lock_screen.showing.0.clear();
+        self.lock_screen.unreported = false;
         self.draw_desktop(true);
         self.rest_outputs();
+    }
+
+    /// Whether the session is locked and no output shows the desktop any more.
+    /// This is what others are told, who may put the machine to sleep on it.
+    pub(crate) fn is_locked(&self) -> bool {
+        self.session_locked && self.lock_screen.showing.0.is_empty()
+    }
+
+    pub(crate) fn output_has_committed(&mut self, id: wlr::OutputId) {
+        self.lock_screen.showing.committed(id);
+    }
+
+    /// Call this before the frame that `id` asks for is committed.
+    pub(crate) fn output_asks_for_frame(&mut self, id: wlr::OutputId) {
+        self.lock_screen.showing.asks_for_frame(id);
+        self.report_lock();
+    }
+
+    /// Tell the bus of the lock once it is there to see.
+    pub(crate) fn report_lock(&mut self) {
+        if !self.lock_screen.unreported {
+            return;
+        }
+        // One that was switched off or unplugged shows nothing.
+        let lit = &self.output_ids;
+        self.lock_screen
+            .showing
+            .0
+            .retain(|id, _| lit.contains_key(id));
+        if self.is_locked() {
+            self.lock_screen.unreported = false;
+            self.emit(icedtea_contract::Event::SessionLockChanged(true));
+            self.emit_pending();
+        }
     }
 
     /// Light the outputs that are off, for the moment until the locker is told
@@ -413,7 +490,11 @@ impl State {
     }
 
     /// Take in what the last turn of the loop did to the lock screen.
+    ///
+    /// A `wlr` that announces the lock without waiting for its surfaces has done
+    /// so by the time that this finds them, and needs no [`Self::wake_outputs`].
     pub(crate) fn settle_lock_screen(&mut self) {
+        self.report_lock();
         if !self.session_locked || self.lock_screen.announced {
             return;
         }
@@ -571,6 +652,21 @@ mod tests {
 
     fn reopened(dir: &Path) -> bool {
         LockRecord::open(Some(dir)).1
+    }
+
+    /// A frame that was asked for before the lock says nothing of what is on the
+    /// screen now.
+    #[test]
+    fn an_output_shows_the_desktop_until_it_asks_for_the_frame_after_the_next() {
+        let id = wlr::OutputId::dangling_for_test();
+        let mut showing = Showing::default();
+        showing.hidden([id]);
+        showing.asks_for_frame(id);
+        assert!(!showing.0.is_empty(), "nothing was committed");
+        showing.committed(id);
+        assert!(!showing.0.is_empty(), "nothing was presented");
+        showing.asks_for_frame(id);
+        assert!(showing.0.is_empty());
     }
 
     #[test]

@@ -44,10 +44,8 @@ pub enum Event {
         lid_closed: bool,
     },
     /// A3: the session lock state changed. `true` means the session is now
-    /// locked, `false` that it unlocked. Emitted by the consumer's
-    /// `SeatHandler::session_lock_changed`, the same callback that tracks
-    /// `State::session_locked`, so a session daemon can subscribe instead of
-    /// polling.
+    /// locked and no screen shows the desktop any more, `false` that it unlocked.
+    /// A session daemon can subscribe to it instead of polling.
     ///
     /// Intended consumer: the session daemon's `WmClient`, built by a sibling
     /// (it currently subscribes to the D-Bus `SessionLockChanged` signal
