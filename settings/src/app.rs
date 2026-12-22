@@ -61,6 +61,8 @@ pub struct SettingsModel {
     /// a second, unprompted dialog once the first closed — the same latch
     /// `displays_in_flight` is for the Displays page.
     pub browse_in_flight: bool,
+    /// What was sent to be written and is not answered for yet, the oldest first.
+    pub applying: Vec<icedtea_registry_schema::Config>,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
@@ -78,13 +80,26 @@ pub struct SettingsModel {
 /// the saved settings could not be read.
 const NOT_LOADED: &str = "Could not read your saved settings. Revert to try again before you apply";
 
+/// What there is to say of the settings that are damaged, if any are. No other program
+/// that reads them has a place to say so: the display they are of comes up as if it was
+/// never set up, or the app is gone from the launcher's.
+fn damage_text(damaged: &[String]) -> String {
+    if damaged.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Damaged, and so neither used nor saved over: {} (`registry unset` clears it)",
+        damaged.join(", ")
+    )
+}
+
 impl SettingsModel {
     /// Load the working copy from the registry.
     #[must_use]
     pub fn new(registry: icedtea_registry::Registry, workers: crate::ipc::WorkerHandles) -> Self {
         let model = crate::model::Model::load(&registry);
         let status = match model.is_loaded {
-            true => String::new(),
+            true => damage_text(&model.damaged),
             false => NOT_LOADED.to_string(),
         };
         let wallpaper_text = model
@@ -106,6 +121,7 @@ impl SettingsModel {
             wallpaper_error: None,
             portal_available: workers.portal_available(),
             browse_in_flight: false,
+            applying: Vec::new(),
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
@@ -162,10 +178,11 @@ pub enum Msg {
         result: Result<(ReloadOutcome, Vec<String>), String>,
     },
     /// The filesystem worker's answer to a Revert read of the config store:
-    /// `Ok` with the loaded config (or defaults, for a genuinely absent store),
+    /// `Ok` with the loaded config (or defaults, for a genuinely absent store) and
+    /// what of it is damaged,
     /// or `Err` with a message when the store is present but unreadable
     /// (corrupt/IO/locked) — in which case the saved copy is kept, not wiped.
-    ConfigLoaded(Result<std::sync::Arc<icedtea_registry_schema::Config>, String>),
+    ConfigLoaded(Result<crate::model::Loaded, String>),
     /// The compositor emitted `ConfigReloaded`.
     ConfigReloaded,
 
@@ -351,11 +368,15 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::Apply => {
             let cfg = m.model.working.clone();
+            // What an earlier Apply has written by the time of this one is not known.
+            let mut since = m.applying.clone();
+            since.push(m.model.saved.clone());
+            m.applying.push(cfg.clone());
             let registry = m.registry.clone();
             let workers = m.workers.clone();
             m.status = "Applying\u{2026}".to_string();
             Cmd::Task(Rc::new(move || {
-                workers.apply(cfg.clone(), registry.clone())
+                workers.apply(cfg.clone(), since.clone(), registry.clone())
             }))
         }
         Msg::Revert => {
@@ -366,7 +387,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             let registry = m.registry.clone();
             Cmd::Task(Rc::new(move || handles.load_config(registry.clone())))
         }
-        Msg::ConfigLoaded(Ok(cfg)) => {
+        Msg::ConfigLoaded(Ok((cfg, damaged))) => {
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
             m.model.is_loaded = true;
@@ -379,7 +400,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 .unwrap_or_default();
             m.wallpaper_error = None;
             m.conflicts = crate::model::duplicate_bindings(&m.model.working);
-            m.status = String::new();
+            m.status = damage_text(&damaged);
+            m.model.damaged = damaged;
             // Displays is deliberately not reverted: it owns its own Revert
             // and never routes through this working copy (main.rs:165-174).
             Cmd::None
@@ -394,6 +416,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::Applied { shipped, result } => {
+            // They are answered in the order they were asked for.
+            if !m.applying.is_empty() {
+                m.applying.remove(0);
+            }
             match result {
                 // `saved` is re-baselined from the snapshot the worker really
                 // wrote, not from the current working copy: an edit folded
@@ -947,9 +973,9 @@ pub(crate) mod tests {
                                 .map(|path| path.display().to_string()),
                         }
                     }
-                    crate::ipc::fs::FsRequest::LoadConfig { registry } => Msg::ConfigLoaded(
-                        icedtea_registry_schema::Config::load(&registry).map(std::sync::Arc::new),
-                    ),
+                    crate::ipc::fs::FsRequest::LoadConfig { registry } => {
+                        Msg::ConfigLoaded(crate::model::load(&registry))
+                    }
                 };
                 update(m, msg);
             }
@@ -967,6 +993,7 @@ pub(crate) mod tests {
                 working: cfg.clone(),
                 saved: cfg,
                 is_loaded: true,
+                damaged: Vec::new(),
             },
             registry: direct_registry(),
             page: crate::pages::PageId::Appearance,
@@ -978,6 +1005,7 @@ pub(crate) mod tests {
             wallpaper_error: None,
             portal_available: true,
             browse_in_flight: false,
+            applying: Vec::new(),
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1102,7 +1130,7 @@ pub(crate) mod tests {
         let (mut m, _dir, workers) = model();
         let mut saved = icedtea_registry_schema::default_config();
         saved.workspace_names = vec!["mine".to_string()];
-        crate::model::apply(&saved, &m.registry).expect("save");
+        saved.save(&m.registry).expect("save");
         m.model.is_loaded = false;
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
         assert_eq!(m.status, super::NOT_LOADED);
@@ -1187,13 +1215,22 @@ pub(crate) mod tests {
         }
         let (workers, _reload, _portal, _fs) = crate::ipc::handles_for_test();
         let mut m = SettingsModel::new(registry.clone(), workers);
+        for path in &damaged {
+            assert!(m.status.contains(path), "{path} in {}", m.status);
+        }
         m.model.working.appearance.palette.accent = "#ff00aa".to_string();
+        m.model.working.behavior.terminal = "mine".to_string();
         m.model.working.keybindings.remove("close").expect("bound");
 
         let shipped = std::sync::Arc::new(m.model.working.clone());
         let nowhere = Some("unix:path=/nonexistent/icedtea-no-such-bus");
         let client = crate::compositor_reload::ReloadClient::on_bus(nowhere);
-        let result = crate::compositor_reload::apply_and_reload(&shipped, &registry, &client);
+        let result = crate::compositor_reload::apply_and_reload(
+            &shipped,
+            &[&m.model.saved],
+            &registry,
+            &client,
+        );
         update(&mut m, Msg::Applied { shipped, result });
 
         assert!(!m.is_dirty(), "there is nothing left to save");
@@ -1202,6 +1239,7 @@ pub(crate) mod tests {
         assert!(status.contains(&damaged[0]), "{status}");
         assert!(!status.contains(&damaged[1]), "it had nothing to write");
         let stored = Config::load(&registry).expect("it loads");
+        m.model.working.behavior.terminal = behavior::DEFAULT_TERMINAL.to_string();
         assert_eq!(stored, m.model.working);
         assert_eq!(stored.appearance.palette.accent, "#ff00aa");
         assert!(!stored.keybindings.contains_key("close"));
@@ -1248,6 +1286,59 @@ pub(crate) mod tests {
             m.is_dirty(),
             "the toggle folded during the write never reached disk, so it is unsaved"
         );
+    }
+
+    /// Settings are changed elsewhere while the window is open. Apply writes what the
+    /// user has changed in it, the same setting included, and nothing else; and what
+    /// they put back while an Apply was under way is put back.
+    // Mutation check: send all but the saved copy as `since`, or no earlier Apply.
+    #[test]
+    fn an_apply_leaves_what_was_changed_outside() {
+        use icedtea_registry_schema::Config;
+        let (mut m, _dir, workers) = model();
+        let set = |change: &dyn Fn(&mut Config)| {
+            let before = Config::load(&m.registry).expect("load");
+            let mut after = before.clone();
+            change(&mut after);
+            after.save_changes(&[&before], &m.registry).expect("save");
+        };
+        set(&|config| {
+            config.power.locker_command = Some("their-locker".to_string());
+            config.appearance.palette.accent = "#111111".to_string();
+            config.appearance.bar_height = 60;
+        });
+        let registry = m.registry.clone();
+        let stored = || Config::load(&registry).expect("load");
+        let work = |m: &mut SettingsModel| {
+            let Ok(crate::ipc::reload::ReloadRequest::Apply { cfg, since, .. }) =
+                workers.reload.try_recv()
+            else {
+                panic!("no Apply was queued");
+            };
+            let since: Vec<_> = since.iter().collect();
+            let result = crate::model::apply(&cfg, &since, &registry);
+            let result = result.map(|left| (ReloadOutcome::Reloaded, left));
+            let shipped = std::sync::Arc::from(cfg);
+            update(m, Msg::Applied { shipped, result });
+        };
+        let bar_height = m.model.working.appearance.bar_height;
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        run_task(&update(&mut m, Msg::Apply));
+        // The worker is still at it.
+        update(&mut m, Msg::BarHeightChanged(f64::from(bar_height)));
+        run_task(&update(&mut m, Msg::Apply));
+        work(&mut m);
+        assert_eq!(
+            stored().appearance.bar_height,
+            50,
+            "the user has the last word"
+        );
+        work(&mut m);
+        let stored = stored();
+        assert_eq!(stored.appearance.bar_height, bar_height);
+        assert_eq!(stored.power.locker_command.as_deref(), Some("their-locker"));
+        assert_eq!(stored.appearance.palette.accent, "#111111");
+        assert!(m.applying.is_empty() && !m.is_dirty());
     }
 
     /// The status line is what the app has to say, and it outranks the

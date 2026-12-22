@@ -127,16 +127,17 @@ fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
         .ok_or(())
 }
 
-/// Persist `cfg` to the registry (via [`crate::model::apply`]) then ask the
+/// Persist what differs in `cfg` from `since` to the registry (via [`crate::model::apply`]) then ask the
 /// compositor to reload. The write is unconditional; the reload is
 /// best-effort and never turns a successful write into an `Err`. With the
 /// outcome come the paths that [`crate::model::apply`] did not write.
 pub fn apply_and_reload(
     cfg: &Config,
+    since: &[&Config],
     registry: &Registry,
     client: &ReloadClient,
 ) -> Result<(ReloadOutcome, Vec<String>), String> {
-    let left = crate::model::apply(cfg, registry)?;
+    let left = crate::model::apply(cfg, since, registry)?;
     Ok((client.reload(), left))
 }
 

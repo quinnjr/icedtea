@@ -14,12 +14,14 @@ use crate::compositor_reload::{ReloadClient, apply_and_reload};
 
 /// What the loop thread asks the worker for.
 pub enum ReloadRequest {
-    /// Write `cfg` to `db_path`, then best-effort `ReloadConfig`.
+    /// Write what differs in `cfg` from any of `since`, then best-effort
+    /// `ReloadConfig`.
     ///
     /// `Box`ed: a `Config` is a few hundred bytes and `Shutdown` carries
     /// none, so an unboxed variant would make every queued request that size.
     Apply {
         cfg: Box<icedtea_registry_schema::Config>,
+        since: Vec<icedtea_registry_schema::Config>,
         registry: icedtea_registry::Registry,
     },
     /// Stop, once everything already queued has been served. `ipc::Workers::
@@ -112,12 +114,16 @@ pub fn spawn_worker_on_bus(
         .spawn(move || {
             let client = ReloadClient::on_bus(address.as_deref());
             while let Ok(request) = rx.recv() {
-                let (cfg, registry) = match request {
+                let (cfg, since, registry) = match request {
                     ReloadRequest::Shutdown => return,
-                    ReloadRequest::Apply { cfg, registry } => (*cfg, registry),
+                    ReloadRequest::Apply {
+                        cfg,
+                        since,
+                        registry,
+                    } => (*cfg, since, registry),
                 };
-                let result =
-                    apply_and_reload(&cfg, &registry, &client).map_err(|err| err.to_string());
+                let since: Vec<_> = since.iter().collect();
+                let result = apply_and_reload(&cfg, &since, &registry, &client);
                 // The snapshot travels back with the answer: `update`
                 // re-baselines `saved` from *this* config, not from whatever
                 // the working copy has become while the write was in flight.

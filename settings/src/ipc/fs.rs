@@ -44,9 +44,9 @@ pub fn spawn(
                         result: crate::model::validate_wallpaper(&text)
                             .map(|path| path.display().to_string()),
                     },
-                    FsRequest::LoadConfig { registry } => Msg::ConfigLoaded(
-                        icedtea_registry_schema::Config::load(&registry).map(std::sync::Arc::new),
-                    ),
+                    FsRequest::LoadConfig { registry } => {
+                        Msg::ConfigLoaded(crate::model::load(&registry))
+                    }
                 };
                 if tx.send(msg).is_err() {
                     // Every Inbox is gone: the app exited.

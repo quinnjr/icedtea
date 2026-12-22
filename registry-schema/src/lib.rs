@@ -25,10 +25,10 @@ pub mod power;
 pub mod scan;
 pub mod workspaces;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use icedtea_registry::{KeySpec, Registry, RegistryError, Schema, Value};
+use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Schema, Value};
 
 pub use appearance::{Appearance, Palette};
 pub use behavior::Behavior;
@@ -188,14 +188,63 @@ impl Config {
             .map(|_| ())
     }
 
-    /// Persist the sections a user edits as settings, and neither read nor
-    /// touch the two other processes own: the compositor's displays and the
-    /// shell's launcher (the settings app's scoped write).
+    /// Persist what a user has changed in the settings `since`, or since any of these
+    /// where it is not known which are saved by now. Nothing else is touched: it may have
+    /// been changed by someone else meanwhile, and so may the displays and the launcher,
+    /// which are the compositor's and the shell's (the settings app's scoped write).
     ///
     /// Returns the paths that were left as they are: what is stored there
     /// cannot be read.
-    pub fn save_user_settings(&self, reg: &Registry) -> Result<Vec<String>, String> {
-        self.write_user_settings(reg, &[], Vec::new())
+    pub fn save_changes(&self, since: &[&Config], reg: &Registry) -> Result<Vec<String>, String> {
+        let before: Vec<BTreeMap<String, Value>> = since
+            .iter()
+            .map(|config| config.user_entries().into_iter().collect())
+            .collect();
+        let now: BTreeMap<String, Value> = self.user_entries().into_iter().collect();
+        let is_changed = |path: &str, value: &Value| {
+            let mut before = before.iter();
+            before.any(|before| before.get(path) != Some(value))
+        };
+        let mut batch = Batch::default();
+        for (path, value) in &now {
+            if is_changed(path, value) {
+                batch.set.push((path.clone(), value.clone()));
+            }
+        }
+        let known: BTreeSet<&String> = before.iter().flat_map(BTreeMap::keys).collect();
+        // Of these there is a varying number only of the keybindings.
+        let gone = known.into_iter().filter(|path| !now.contains_key(*path));
+        batch.unset = gone.cloned().collect();
+        if batch == Batch::default() {
+            return Ok(Vec::new());
+        }
+
+        let bindings = format!("{}/", keybindings::ROOT);
+        let set = batch.set.iter().map(|(path, _)| path);
+        if !set.chain(&batch.unset).any(|p| p.starts_with(&bindings)) {
+            return commit(reg, batch).map_err(|e| e.to_string());
+        }
+        // Without any stored the defaults are what there is, and with the first one
+        // stored they are not. So that one takes the others along.
+        for _ in 0..MAX_TRIES {
+            let mut batch = batch.clone();
+            batch.since = Some(reg.seq().map_err(|e| e.to_string())?);
+            let stored = keybindings::load_all(reg).map_err(|e| e.to_string())?;
+            if stored.is_empty() {
+                for (action, combo) in keybindings::default_bindings() {
+                    let path = keybindings::path_for(&action);
+                    let is_set = batch.set.iter().any(|(set, _)| *set == path);
+                    if !is_set && !batch.unset.contains(&path) {
+                        batch.set.push((path, Value::Record(combo.record())));
+                    }
+                }
+            }
+            match commit(reg, batch) {
+                Err(RegistryError::Stale) => {}
+                result => return result.map_err(|e| e.to_string()),
+            }
+        }
+        Err(RegistryError::Stale.to_string())
     }
 
     /// Write the settings sections, and `entries` in the same batch, which are
@@ -206,7 +255,14 @@ impl Config {
         roots: &[&str],
         mut entries: Vec<(String, Value)>,
     ) -> Result<Vec<String>, String> {
-        entries.extend(self.appearance.entries());
+        entries.extend(self.user_entries());
+        let roots = [&[keybindings::ROOT], roots].concat();
+        write(reg, &roots, entries).map_err(|e| e.to_string())
+    }
+
+    /// The sections a user edits as settings, as what stores them.
+    fn user_entries(&self) -> Vec<(String, Value)> {
+        let mut entries = self.appearance.entries();
         entries.extend(self.behavior.entries());
         entries.extend(self.power.entries());
         entries.push((
@@ -216,8 +272,7 @@ impl Config {
         for (action, combo) in &self.keybindings {
             entries.push((keybindings::path_for(action), Value::Record(combo.record())));
         }
-        let roots = [&[keybindings::ROOT], roots].concat();
-        write(reg, &roots, entries).map_err(|e| e.to_string())
+        entries
     }
 
     /// Persist only these displays, and leave any other that is saved (the
@@ -421,19 +476,31 @@ pub(crate) fn fixed<T>(
 pub(crate) fn write(
     reg: &Registry,
     roots: &[&str],
-    mut entries: Vec<(String, Value)>,
+    entries: Vec<(String, Value)>,
 ) -> Result<Vec<String>, RegistryError> {
-    let roots: Vec<String> = roots.iter().map(|root| root.to_string()).collect();
+    let batch = Batch {
+        roots: roots.iter().map(|root| root.to_string()).collect(),
+        set: entries,
+        ..Batch::default()
+    };
+    commit(reg, batch)
+}
+
+/// How often a save looks again because the registry was changed meanwhile.
+const MAX_TRIES: usize = 5;
+
+/// Do `batch`, but for what [`write`] leaves alone, which is returned.
+fn commit(reg: &Registry, mut batch: Batch) -> Result<Vec<String>, RegistryError> {
     let mut left = Vec::new();
     loop {
-        let refused = match reg.replace(&roots, &entries) {
+        let refused = match reg.commit(&batch) {
             Ok(_) => return Ok(left),
             Err(err) => err,
         };
-        let count = entries.len();
+        let count = batch.set.len();
         if let RegistryError::Corrupt { path, reason } = &refused {
-            entries.retain(|(entry, _)| entry != path);
-            if entries.len() < count {
+            batch.set.retain(|(entry, _)| entry != path);
+            if batch.set.len() < count {
                 tracing::warn!(
                     %path, %reason,
                     "not saved over an unreadable registry value; `registry unset` clears it"
@@ -445,6 +512,27 @@ pub(crate) fn write(
         return Err(refused);
     }
 }
+
+/// The paths of all settings, whosever they are, that are stored but cannot be read, for
+/// the user to hear of. Whoever loads them goes without, and saves around them.
+pub fn damaged(reg: &Registry) -> Result<Vec<String>, RegistryError> {
+    let mut paths = Vec::new();
+    let listed = reg.list(ROOT, true)?;
+    let read = reg.dump(ROOT)?;
+    let read: BTreeSet<&str> = read.iter().map(|(path, _)| path.as_str()).collect();
+    for (path, _) in listed {
+        // Or it was unset meanwhile.
+        if !read.contains(path.as_str())
+            && let Err(RegistryError::Corrupt { .. }) = reg.get_stored(&path)
+        {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// What all settings are under.
+const ROOT: &str = "/org/icedtea";
 
 /// Every row directly under a dynamic `root`, as `(name, parsed)`.
 ///
@@ -780,13 +868,19 @@ mod tests {
             expected.launcher.recency.remove("a");
             let mut loaded = Config::load(&reg).unwrap();
             assert_eq!(loaded, expected, "{bytes:?}");
+            let mut said = super::damaged(&reg).unwrap();
+            said.sort();
+            let mut all = damaged.clone();
+            all.sort();
+            assert_eq!(said, all, "{bytes:?}");
+            let opened = loaded.clone();
 
-            loaded.behavior.terminal = "foot".into();
+            loaded.behavior.terminal = "mine".into();
             loaded.behavior.snap_enabled = !loaded.behavior.snap_enabled;
             let bound = loaded.keybindings["reload"].clone();
             loaded.keybindings.remove("reload");
             loaded.keybindings.insert("close".into(), bound);
-            let left = loaded.save_user_settings(&reg).unwrap();
+            let left = loaded.save_changes(&[&opened], &reg).unwrap();
             assert_eq!(left.len(), 2, "{left:?}");
             assert!(damaged[..2].iter().all(|path| left.contains(path)));
             loaded.displays = vec![display("DP-1", 2.0), display("DP-2", 2.0)];
@@ -827,8 +921,101 @@ mod tests {
         next.launcher.recency.clear();
         next.appearance.bar_position = "nowhere".into();
         next.save(&reg).expect_err("no such place");
-        next.save_user_settings(&reg).expect_err("no such place");
+        next.save_changes(&[&config], &reg)
+            .expect_err("no such place");
         assert_eq!(Config::load(&reg).unwrap(), config);
+    }
+
+    /// What was changed by someone else since it was loaded, or since it was last saved,
+    /// stays, unless the user has changed the same setting.
+    // Mutation check: write every entry, replace the keybindings, or unset what is not
+    // known here.
+    #[test]
+    fn a_save_of_changes_writes_nothing_else() {
+        let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        unusual().save(&reg).unwrap();
+        let opened = Config::load(&reg).unwrap();
+        let seq = reg.seq().unwrap();
+        assert!(opened.save_changes(&[&opened], &reg).unwrap().is_empty());
+        assert_eq!(reg.seq().unwrap(), seq, "nothing to write");
+
+        // From outside: one setting of each kind, and two that the user changes too.
+        let mut outside = opened.clone();
+        let combo = |key: &str| KeyCombo {
+            modifiers: vec![],
+            key: key.into(),
+        };
+        outside.power.locker_command = Some("theirs".into());
+        outside.appearance.palette.accent = "#111111".into();
+        outside.appearance.bar_height = 60;
+        outside.workspace_names = vec!["theirs".into()];
+        outside.launcher.pinned = vec!["theirs".into()];
+        for action in ["close", "quit", "theirs"] {
+            outside.keybindings.insert(action.into(), combo("KEY_F1"));
+        }
+        outside.keybindings.remove("snap:up");
+        outside.save(&reg).unwrap();
+
+        let mut mine = opened.clone();
+        mine.appearance.bar_height = 50;
+        mine.behavior.terminal = "mine".into();
+        mine.keybindings.insert("close".into(), combo("KEY_F2"));
+        mine.keybindings.insert("mine".into(), combo("KEY_F3"));
+        mine.keybindings.remove("reload");
+        let seq = reg.seq().unwrap();
+        assert!(mine.save_changes(&[&opened], &reg).unwrap().is_empty());
+        assert_eq!(reg.seq().unwrap(), seq + 1, "one commit");
+
+        let mut expected = outside;
+        expected.appearance.bar_height = 50;
+        expected.behavior.terminal = "mine".into();
+        for action in ["close", "mine"] {
+            let combo = mine.keybindings[action].clone();
+            expected.keybindings.insert(action.into(), combo);
+        }
+        expected.keybindings.remove("reload");
+        assert_eq!(Config::load(&reg).unwrap(), expected);
+
+        // While it is not known whether that was saved, what is put back is a change.
+        let mut back = mine.clone();
+        back.appearance.bar_height = opened.appearance.bar_height;
+        back.keybindings.remove("mine");
+        back.save_changes(&[&opened, &mine], &reg).unwrap();
+        expected.appearance.bar_height = opened.appearance.bar_height;
+        expected.keybindings.remove("mine");
+        assert_eq!(Config::load(&reg).unwrap(), expected);
+    }
+
+    /// The first keybinding that is changed does not cost the user the defaults, nor
+    /// does one that is removed; also when someone resets them just then.
+    // Mutation check: write only the changed one, or do so whatever was committed
+    // meanwhile.
+    #[test]
+    fn the_first_changed_keybinding_keeps_the_defaults() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for resets_meanwhile in [false, true] {
+            let store = icedtea_registry::Store::in_memory(schema()).unwrap();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+            let user = Registry::direct(store.clone());
+            if resets_meanwhile {
+                default_config().save(&user).unwrap();
+            }
+            let (other, done) = (user.clone(), AtomicBool::new(!resets_meanwhile));
+            let reg = Registry::direct_failing(store, move |call, _| {
+                if call == "commit" && !done.swap(true, Ordering::SeqCst) {
+                    other.reset(keybindings::ROOT).unwrap();
+                }
+                false
+            });
+            let opened = Config::load(&user).unwrap();
+            let mut mine = opened.clone();
+            let changed = mine.keybindings["quit"].clone();
+            mine.keybindings.insert("close".into(), changed);
+            mine.keybindings.remove("reload");
+            mine.save_changes(&[&opened], &reg).unwrap();
+            assert_eq!(Config::load(&user).unwrap(), mine, "{resets_meanwhile}");
+        }
     }
 
     /// A row that is unset between the listing and the reading is not there; one

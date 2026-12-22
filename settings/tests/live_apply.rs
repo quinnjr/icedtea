@@ -215,13 +215,14 @@ fn apply_reloads_the_running_compositor() {
 
     // load -> set accent -> apply -> ReloadConfig, all through the daemon.
     let registry = icedtea_registry_schema::connect().expect("connect to the registry daemon");
-    let mut cfg = icedtea_registry_schema::Config::load_or_default(&registry);
+    let opened = icedtea_registry_schema::Config::load_or_default(&registry);
+    let mut cfg = opened.clone();
     assert_ne!(
         cfg.appearance.palette.accent, NEW_ACCENT,
         "test is only non-vacuous if the accent actually changes from the default"
     );
     cfg.appearance.palette.accent = NEW_ACCENT.to_string();
-    model::apply(&cfg, &registry).expect("save the edited config to the temp registry");
+    model::apply(&cfg, &[&opened], &registry).expect("save the edited config to the temp registry");
 
     let client = ReloadClient::new();
     assert_eq!(

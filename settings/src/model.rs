@@ -20,6 +20,18 @@ pub struct Model {
     /// Whether these came from the registry. If not they are the defaults, which
     /// must not replace what is saved there.
     pub is_loaded: bool,
+    /// The paths of what was found damaged then, whether or not it is edited here.
+    pub damaged: Vec<String>,
+}
+
+/// The saved settings, with the paths of those that are stored but cannot be read.
+pub type Loaded = (std::sync::Arc<Config>, Vec<String>);
+
+/// Read the saved settings. An error is that the registry does not answer.
+pub fn load(registry: &Registry) -> Result<Loaded, String> {
+    let config = Config::load(registry)?;
+    let damaged = icedtea_registry_schema::damaged(registry).map_err(|err| err.to_string())?;
+    Ok((std::sync::Arc::new(config), damaged))
 }
 
 impl Model {
@@ -27,14 +39,16 @@ impl Model {
     /// unreachable) into a fresh working copy whose `saved` snapshot matches,
     /// so a freshly-loaded `Model` is never dirty.
     pub fn load(registry: &Registry) -> Self {
-        let loaded = Config::load(registry)
+        let loaded = load(registry)
             .inspect_err(|err| tracing::error!(%err, "cannot read the saved settings"));
         let is_loaded = loaded.is_ok();
-        let cfg = loaded.unwrap_or_default();
+        let (cfg, damaged) = loaded.unwrap_or_default();
+        let cfg = (*cfg).clone();
         Self {
             working: cfg.clone(),
             saved: cfg,
             is_loaded,
+            damaged,
         }
     }
 
@@ -51,15 +65,13 @@ impl Model {
     }
 }
 
-/// Persist `cfg` to `db_path`. On success the caller is expected to snapshot
-/// `saved = working` (this function only writes -- it doesn't own `Model`,
-/// so it can't do that itself).
+/// Persist what differs in `cfg` from `since`, which is what was saved, or, while the
+/// answer to an earlier Apply is due, all that may be. On success the caller is
+/// expected to snapshot `saved = working` (this function only writes -- it doesn't
+/// own `Model`, so it can't do that itself).
 ///
-/// The store is opened through [`icedtea_registry_schema::connect`] (not
-/// `redb::Database::create` directly) so its `catch_unwind` guard + parent
-/// `create_dir_all` apply: a corrupt config file returns `Err` here ("Failed
-/// to save") instead of tripping an internal redb `assert!` and panicking the
-/// settings app.
+/// Whatever the user did not change here is left alone: it may have been changed
+/// elsewhere while the window was open, by `registry set` or a second window.
 ///
 /// `cfg.displays` is deliberately **not** written from the caller's working
 /// copy. The Displays page never routes through this working-copy `Config`:
@@ -74,8 +86,8 @@ impl Model {
 ///
 /// Returns the paths of what was not written, as what is stored there cannot be
 /// read.
-pub fn apply(cfg: &Config, registry: &Registry) -> Result<Vec<String>, String> {
-    cfg.save_user_settings(registry)
+pub fn apply(cfg: &Config, since: &[&Config], registry: &Registry) -> Result<Vec<String>, String> {
+    cfg.save_changes(since, registry)
 }
 
 /// Toolkit-free stand-in for a raw key-event modifier mask -- the
@@ -308,7 +320,8 @@ mod tests {
         let registry = direct();
         let cfg = non_default_config();
 
-        apply(&cfg, &registry).unwrap();
+        let opened = Config::load(&registry).unwrap();
+        apply(&cfg, &[&opened], &registry).unwrap();
         let loaded = Config::load(&registry).unwrap();
 
         assert_eq!(loaded, cfg);
@@ -504,10 +517,11 @@ mod tests {
         // The settings app loaded its Config at startup, then edits a
         // non-display field. Simulate a *stale* working copy whose displays no
         // longer match disk (here: empty, as a fresh default would be).
-        let mut working = icedtea_registry_schema::default_config();
+        let opened = icedtea_registry_schema::default_config();
+        let mut working = opened.clone();
         working.displays.clear();
         working.appearance.palette.accent = "#ff00aa".to_string();
-        apply(&working, &registry).unwrap();
+        apply(&working, &[&opened], &registry).unwrap();
 
         // The non-display edit landed, but the compositor-owned displays are
         // intact -- not overwritten by the working copy's stale empty list.
@@ -532,16 +546,13 @@ mod tests {
     #[test]
     fn model_dirty_tracking_and_revert() {
         let registry = direct();
-        let cfg = icedtea_registry_schema::default_config();
-        apply(&cfg, &registry).unwrap();
-
         let mut model = Model::load(&registry);
         assert!(!model.is_dirty());
 
         model.working.behavior.snap_enabled = !model.working.behavior.snap_enabled;
         assert!(model.is_dirty());
 
-        apply(&model.working, &registry).unwrap();
+        apply(&model.working, &[&model.saved], &registry).unwrap();
         model.saved = model.working.clone();
         assert!(!model.is_dirty());
 
@@ -561,32 +572,38 @@ mod tests {
         let mut on_disk = stale.clone();
         on_disk.launcher.taskbar_pinned = vec!["firefox".into()];
         on_disk.save(&registry).unwrap();
-        apply(&stale, &registry).unwrap();
+        let mut working = stale.clone();
+        working.behavior.terminal = "mine".to_string();
+        apply(&working, &[&stale], &registry).unwrap();
         let after = Config::load(&registry).unwrap();
         assert_eq!(after.launcher.taskbar_pinned, ["firefox"]);
     }
 
-    /// An unreadable value never stops Apply: one in a section it writes is
-    /// replaced, one in a section it does not is left for its owner.
+    /// A value of another type never stops Apply: one that the user sets anew is
+    /// replaced, any other is left alone.
     #[test]
     fn apply_works_around_unreadable_values() {
         use icedtea_registry::Value;
         use icedtea_registry_schema::{displays, keybindings};
 
         let registry = direct();
-        let cfg = icedtea_registry_schema::default_config();
+        let opened = icedtea_registry_schema::default_config();
+        opened.save(&registry).unwrap();
         let junk = Value::Str("not a record".into());
         let display = format!("{}/DP-1", displays::ROOT);
         registry.set(&display, &junk).unwrap();
-        registry
-            .set(&keybindings::path_for("close"), &junk)
-            .unwrap();
-        apply(&cfg, &registry).unwrap();
-        assert_eq!(
-            keybindings::load_all(&registry).unwrap().len(),
-            cfg.keybindings.len()
-        );
-        assert_eq!(registry.get(&display).unwrap().0, junk);
+        let paths = ["close", "quit"].map(keybindings::path_for);
+        for path in &paths {
+            registry.set(path, &junk).unwrap();
+        }
+        let opened = Config::load(&registry).unwrap();
+        let mut cfg = opened.clone();
+        let combo = cfg.keybindings["reload"].clone();
+        cfg.keybindings.insert("close".to_string(), combo);
+        apply(&cfg, &[&opened], &registry).unwrap();
+        for path in [&display, &paths[1]] {
+            assert_eq!(registry.get(path).unwrap().0, junk);
+        }
         // And what was saved is what the next start reads.
         assert_eq!(Config::load(&registry).unwrap(), cfg);
     }

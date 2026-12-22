@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use icedtea_registry::{Registry, Value};
+use icedtea_registry::{Batch, Registry, RegistryError, Value};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,14 +236,35 @@ fn live_set_get_watch_and_spec() {
 
     // A save over the bus learns which value it is that it has to leave alone.
     let mut config = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    let opened = config.clone();
     config.workspace_names = vec!["one".to_string()];
+    let terminal = std::mem::replace(&mut config.behavior.terminal, "mine".to_string());
     let left = config
-        .save_user_settings(&registry)
+        .save_changes(&[&opened], &registry)
         .expect("the rest is saved");
     assert_eq!(left, [damaged]);
+    let all = icedtea_registry_schema::damaged(&registry).expect("it answers");
+    assert_eq!(all, [damaged]);
     let saved = icedtea_registry_schema::Config::load(&registry).expect("it loads");
+    config.behavior.terminal = terminal;
     assert_eq!(saved, config);
     registry.get_stored(damaged).expect_err("left as it was");
+
+    // A commit on what is no longer so is told from one that failed, and does nothing.
+    let seq = registry.seq().expect("seq");
+    let mut batch = Batch {
+        set: vec![entry("last")],
+        unset: vec![entry("new").0],
+        since: Some(seq - 1),
+        ..Batch::default()
+    };
+    assert_eq!(registry.commit(&batch), Err(RegistryError::Stale));
+    assert_eq!(registry.seq(), Ok(seq));
+    batch.since = Some(seq);
+    assert_eq!(registry.commit(&batch), Ok(seq + 1));
+    let left = registry.list(&root, true).expect("list");
+    let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left, [entry("last").0, entry("other").0]);
 
     // Clean up the test's own keys.
     let _ = registry.reset("/apps/icedtea-registry-test");

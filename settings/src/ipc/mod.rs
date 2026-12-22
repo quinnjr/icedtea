@@ -81,12 +81,14 @@ impl WorkerHandles {
     pub fn apply(
         &self,
         cfg: icedtea_registry_schema::Config,
+        since: Vec<icedtea_registry_schema::Config>,
         registry: icedtea_registry::Registry,
     ) {
         if self
             .reload
             .send(reload::ReloadRequest::Apply {
                 cfg: Box::new(cfg),
+                since,
                 registry,
             })
             .is_err()
@@ -269,12 +271,13 @@ mod tests {
     #[test]
     fn an_apply_reaches_the_worker_with_the_config_and_the_registry() {
         let (handles, reload_rx, _portal_rx, _fs_rx) = super::handles_for_test();
-        let mut cfg = icedtea_registry_schema::default_config();
+        let since = icedtea_registry_schema::default_config();
+        let mut cfg = since.clone();
         cfg.appearance.palette.accent = "#ff00aa".to_string();
-        handles.apply(cfg, crate::app::tests::direct_registry());
+        handles.apply(cfg, vec![since], crate::app::tests::direct_registry());
 
         match reload_rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(super::reload::ReloadRequest::Apply { cfg, registry }) => {
+            Ok(super::reload::ReloadRequest::Apply { cfg, registry, .. }) => {
                 assert_eq!(cfg.appearance.palette.accent, "#ff00aa");
                 assert!(
                     registry.seq().is_ok(),
@@ -313,6 +316,7 @@ mod tests {
         req_tx
             .send(super::reload::ReloadRequest::Apply {
                 cfg: Box::new(cfg),
+                since: vec![icedtea_registry_schema::default_config()],
                 registry: registry.clone(),
             })
             .expect("queue the apply");
