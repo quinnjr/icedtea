@@ -183,7 +183,7 @@ fn cut_path(canvas: &mut Canvas<'_>, shape: &Path, op: ClipOp, area: Rect) {
 
 /// Run `draw`, which stays within `area`, clipped as [`clip_rounded`] would.
 ///
-/// See [`draw_clipped_to_path`].
+/// See [`draw_trimmed`].
 pub(crate) fn draw_clipped(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -192,7 +192,23 @@ pub(crate) fn draw_clipped(
     area: Rect,
     draw: impl FnOnce(&mut Canvas<'_>),
 ) {
-    draw_clipped_to_path(canvas, &rounded_rect_path(rect, radii), op, area, draw);
+    let shape = rounded_rect_path(rect, radii);
+    let clip = |canvas: &mut Canvas<'_>| clip_rounded(canvas, rect, radii, op);
+    draw_trimmed(canvas, &shape, op, area, clip, draw);
+}
+
+/// Run `draw`, which stays within `area`, clipped to `shape`.
+///
+/// See [`draw_trimmed`].
+pub(crate) fn draw_clipped_to_path(
+    canvas: &mut Canvas<'_>,
+    shape: &Path,
+    area: Rect,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    let op = ClipOp::Intersect;
+    let clip = |canvas: &mut Canvas<'_>| clip_to_path(canvas, shape, op);
+    draw_trimmed(canvas, shape, op, area, clip, draw);
 }
 
 /// Run `draw`, which stays within `area`, clipped to `shape`, or to all but
@@ -201,12 +217,14 @@ pub(crate) fn draw_clipped(
 /// At the cost of the box rather than of the surface: the drawing goes to an
 /// offscreen no larger than what of `area` is visible, which is then trimmed.
 /// Only for drawing that blends as `SrcOver`, which is what makes drawing it
-/// apart the same thing.
-pub(crate) fn draw_clipped_to_path(
+/// apart the same thing. Where an offscreen would not line up with the
+/// canvas's pixels, `clip` is what does it.
+fn draw_trimmed(
     canvas: &mut Canvas<'_>,
     shape: &Path,
     op: ClipOp,
     area: Rect,
+    clip: impl FnOnce(&mut Canvas<'_>),
     draw: impl FnOnce(&mut Canvas<'_>),
 ) {
     let Some(visible) = crate::paint::background::drawable_bounds(canvas)
@@ -225,7 +243,7 @@ pub(crate) fn draw_clipped_to_path(
         .flatten();
     let Some(mut offscreen) = offscreen else {
         let save = canvas.save();
-        clip_to_path(canvas, shape, op);
+        clip(canvas);
         draw(canvas);
         canvas.restore_to_count(save);
         return;
@@ -307,43 +325,78 @@ pub fn rounded_ring_path(
     path
 }
 
-/// The mitred trapezoid covering one side's share of a border ring.
+/// One side's share of a border ring: the ring is `sides` wide (top, right,
+/// bottom, left) and has the outer corners `radii`.
 ///
-/// Intersecting the ring with this wedge is how each side gets its own
+/// Intersecting the ring with this quadrilateral is how each side gets its own
 /// width and colour while still meeting its neighbours on the diagonal,
 /// exactly as GTK draws a mixed border. Stroking cannot express that.
+///
+/// A square corner is divided from the outer corner to the inner one. The band
+/// of a rounded one bends around the inner corner, so there the line goes on,
+/// until it has left the box the corner's curves are in.
 #[must_use]
-pub fn side_wedge_path(outer: Rect, inner: Rect, side: Side) -> Path {
+pub fn side_wedge(
+    outer: Rect,
+    sides: [f32; 4],
+    radii: &[[f32; 2]; 4],
+    side: Side,
+) -> [(f32, f32); 4] {
     let ox = if outer.x.is_finite() { outer.x } else { 0.0 };
     let oy = if outer.y.is_finite() { outer.y } else { 0.0 };
-    let or = ox + sane(outer.width);
-    let ob = oy + sane(outer.height);
-    let ix = if inner.x.is_finite() { inner.x } else { ox };
-    let iy = if inner.y.is_finite() { inner.y } else { oy };
-    let ir = ix + sane(inner.width);
-    let ib = iy + sane(inner.height);
-
-    let quad = match side {
-        Side::Top => [(ox, oy), (or, oy), (ir, iy), (ix, iy)],
-        Side::Right => [(or, oy), (or, ob), (ir, ib), (ir, iy)],
-        Side::Bottom => [(or, ob), (ox, ob), (ix, ib), (ir, ib)],
-        Side::Left => [(ox, ob), (ox, oy), (ix, iy), (ix, ib)],
+    let (or, ob) = (ox + sane(outer.width), oy + sane(outer.height));
+    let [top, right, bottom, left] = sides.map(sane);
+    let r = clamp_radii(outer, *radii);
+    // How far in the dividing line of a corner ends.
+    let reach = |dx: f32, dy: f32, [rx, ry]: [f32; 2]| {
+        let steps = |radius: f32, step: f32| {
+            if step > 0.0 {
+                radius / step
+            } else {
+                f32::INFINITY
+            }
+        };
+        let t = steps(rx, dx).min(steps(ry, dy));
+        let t = if t.is_finite() { t.max(1.0) } else { 1.0 };
+        (dx * t, dy * t)
     };
+    let tl = reach(left, top, r[0]);
+    let tr = reach(right, top, r[1]);
+    let br = reach(right, bottom, r[2]);
+    let bl = reach(left, bottom, r[3]);
+    let (tl, tr) = ((ox + tl.0, oy + tl.1), (or - tr.0, oy + tr.1));
+    let (br, bl) = ((or - br.0, ob - br.1), (ox + bl.0, ob - bl.1));
+    match side {
+        Side::Top => [(ox, oy), (or, oy), tr, tl],
+        Side::Right => [(or, oy), (or, ob), br, tr],
+        Side::Bottom => [(or, ob), (ox, ob), bl, br],
+        Side::Left => [(ox, ob), (ox, oy), tl, bl],
+    }
+}
 
+/// The closed path through `points`, and the box it fills.
+pub(crate) fn polygon(points: &[(f32, f32)]) -> (Path, Rect) {
     let mut b = PathBuilder::new();
-    b.move_to(quad[0].0, quad[0].1);
-    for point in &quad[1..] {
-        b.line_to(point.0, point.1);
+    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    for (index, &(x, y)) in points.iter().enumerate() {
+        if index == 0 {
+            b.move_to(x, y);
+        } else {
+            b.line_to(x, y);
+        }
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
     }
     b.close();
-    b.build()
+    let bounds = Rect::new(lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1);
+    (b.build(), bounds)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Side, clamp_radii, clip_rounded, inner_radii, rounded_rect_path, rounded_ring_path,
-        side_wedge_path,
+        Side, clamp_radii, clip_rounded, inner_radii, polygon, rounded_rect_path,
+        rounded_ring_path, side_wedge,
     };
     use crate::layout::Rect;
     use skia_rs_safe::core::Point;
@@ -352,7 +405,7 @@ mod tests {
     const SQUARE: [[f32; 2]; 4] = [[0.0, 0.0]; 4];
 
     /// Trimming a drawing to a shape leaves what clipping it to that would.
-    // Mutation check: skip the cut in `draw_clipped_to_path`, or cut for the
+    // Mutation check: skip the cut in `draw_trimmed`, or cut for the
     // other operation.
     #[test]
     fn a_trimmed_drawing_covers_what_a_clipped_one_does() {
@@ -397,6 +450,27 @@ mod tests {
                     .max();
                 assert!(worst <= Some(24), "{op:?} {rect:?}: off by {worst:?}");
             }
+        }
+    }
+
+    /// Under a transform an offscreen would be resampled, so the canvas is
+    /// clipped; a square box still at the price of a rectangle.
+    // Mutation check: have `draw_clipped` clip to its path.
+    #[test]
+    fn a_square_box_off_the_pixel_grid_is_clipped_as_a_rectangle() {
+        use skia_rs_safe::canvas::{ClipOp, Surface};
+        let rect = Rect::new(3.0, 4.0, 10.0, 8.0);
+        let mut surface = Surface::new_raster_n32_premul(20, 20).expect("surface");
+        let mut canvas = surface.canvas();
+        canvas.scale(0.8, 0.8);
+        for (radii, clips) in [(SQUARE, 0), ([[3.0, 3.0]; 4], 1)] {
+            let before = super::SURFACE_CLIPS.get();
+            let mut drawn = false;
+            super::draw_clipped(&mut canvas, rect, &radii, ClipOp::Intersect, rect, |_| {
+                drawn = true;
+            });
+            assert!(drawn);
+            assert_eq!(super::SURFACE_CLIPS.get() - before, clips, "{radii:?}");
         }
     }
 
@@ -549,9 +623,8 @@ mod tests {
         // mitred trapezoid puts (1, 1) inside BOTH the top and the left
         // wedge, so adjacent border colours would overdraw each other.
         let outer = Rect::new(0.0, 0.0, 40.0, 20.0);
-        let inner = Rect::new(4.0, 4.0, 32.0, 12.0);
-        let top = side_wedge_path(outer, inner, Side::Top);
-        let left = side_wedge_path(outer, inner, Side::Left);
+        let top = polygon(&side_wedge(outer, [4.0; 4], &SQUARE, Side::Top)).0;
+        let left = polygon(&side_wedge(outer, [4.0; 4], &SQUARE, Side::Left)).0;
         assert!(top.contains(Point::new(20.0, 1.0)));
         assert!(!top.contains(Point::new(1.0, 10.0)));
         assert!(left.contains(Point::new(1.0, 10.0)));
@@ -581,7 +654,7 @@ mod tests {
             let _ = rounded_rect_path(rect, &radii);
             let _ = rounded_ring_path(rect, &radii, rect, &radii);
             for side in [Side::Top, Side::Right, Side::Bottom, Side::Left] {
-                let _ = side_wedge_path(rect, rect, side);
+                let _ = polygon(&side_wedge(rect, [v; 4], &radii, side));
             }
         }
     }

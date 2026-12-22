@@ -90,19 +90,17 @@ fn paint_layer(
     if tile.rect.is_empty() {
         return;
     }
-    let rects = tile_positions(&tile, clip_rect, layer.repeat);
     let blend = blend_mode_for(layer.blend);
     let clip_radii = radii_for_box(radii, alloc, layer.clip);
 
     // One colour over the whole box, which is what most of a theme's
     // backgrounds are, is the box in that colour: nothing to clip.
-    if let (Image::Solid(color), [rect]) = (&layer.image, rects.as_slice())
-        && rect.x <= clip_rect.x
-        && rect.y <= clip_rect.y
-        && rect.right() >= clip_rect.right()
-        && rect.bottom() >= clip_rect.bottom()
+    if let Image::Solid(color) = &layer.image
+        && tiles_cover(&tile, clip_rect, layer.repeat)
     {
-        if let Some(rgba) = color.resolve(&cx.color_ctx(current)) {
+        if let Some(rgba) = color.resolve(&cx.color_ctx(current))
+            && (rgba.a > 0.0 || blend != BlendMode::SrcOver)
+        {
             let mut paint = fill_paint(rgba);
             paint.set_blend_mode(blend);
             canvas.draw_path(&rounded_rect_path(clip_rect, &clip_radii), &paint);
@@ -110,6 +108,7 @@ fn paint_layer(
         return;
     }
 
+    let rects = tile_positions(&tile, clip_rect, layer.repeat);
     let mut draw = |canvas: &mut Canvas<'_>| {
         paint_tiles(canvas, layer, &rects, clip_rect, cx, current, blend);
     };
@@ -612,6 +611,17 @@ pub fn tile_positions(tile: &Tile, clip: Rect, repeat: RepeatStyle) -> Vec<Rect>
     out
 }
 
+/// Whether the copies of `tile` leave nothing of `clip` bare.
+///
+/// They do not have to be counted for that: `repeat` and `round` put them edge
+/// to edge for as far as the box goes.
+fn tiles_cover(tile: &Tile, clip: Rect, repeat: RepeatStyle) -> bool {
+    let endless = |axis: Keyword| matches!(axis, Keyword::Repeat | Keyword::Round);
+    let Rect { x, y, .. } = tile.rect;
+    (endless(repeat.x) || (x <= clip.x && tile.rect.right() >= clip.right()))
+        && (endless(repeat.y) || (y <= clip.y && tile.rect.bottom() >= clip.bottom()))
+}
+
 /// CSS `background-blend-mode` keyword -> `skia-rs` blend mode.
 #[must_use]
 pub fn blend_mode_for(keyword: Keyword) -> BlendMode {
@@ -657,6 +667,42 @@ mod tests {
     use skia_rs_safe::core::Color;
     use skia_rs_safe::paint::BlendMode;
 
+    /// What a solid layer is drawn with, by its `background-repeat`.
+    // Mutation check: take the shortcut for one tile only, for `space`, or for
+    // any number of tiles.
+    #[test]
+    fn a_colour_whose_tiles_cover_the_box_is_drawn_as_the_box() {
+        use skia_rs_safe::canvas::{Canvas, DrawCommand};
+        let commands = |css: &str| {
+            let mut commands = Vec::new();
+            paint_css(
+                &mut Canvas::new_recording(&mut commands, 40, 20),
+                css,
+                [4.0; 4],
+                [4.0; 4],
+            );
+            commands
+        };
+        let image = "button { border-radius: 5px; background-image: image(#f00);";
+        for repeat in ["", "background-repeat: round;", "background-size: 3px 50%;"] {
+            let drawn = commands(&format!("{image} {repeat} }}"));
+            assert!(
+                matches!(drawn.as_slice(), [DrawCommand::DrawPath { .. }]),
+                "{repeat:?}: {drawn:?}"
+            );
+        }
+        for repeat in ["no-repeat", "repeat-x", "space"] {
+            let css = format!("{image} background-size: 7px 7px; background-repeat: {repeat}; }}");
+            let drawn = commands(&css);
+            assert!(
+                !matches!(drawn.as_slice(), [DrawCommand::DrawPath { .. }]),
+                "{repeat} leaves some of the box bare: {drawn:?}"
+            );
+        }
+        let clear = commands("button { background-image: image(transparent); }");
+        assert!(clear.is_empty(), "{clear:?}");
+    }
+
     /// A 40x20 node with a 4px border and 4px padding, painted from `css`.
     fn painted(css: &str) -> Surface {
         painted_with(css, [4.0; 4], [4.0; 4])
@@ -676,6 +722,18 @@ mod tests {
     }
 
     fn painted_with(css: &str, border: [f32; 4], padding: [f32; 4]) -> Surface {
+        let mut surface = Surface::new_raster_n32_premul(40, 20).expect("raster surface");
+        surface.canvas().clear(Color::TRANSPARENT);
+        paint_css(&mut surface.canvas(), css, border, padding);
+        surface
+    }
+
+    fn paint_css(
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        css: &str,
+        border: [f32; 4],
+        padding: [f32; 4],
+    ) {
         let sheet = CompiledSheet::compile(css);
         let window = Node::new("window");
         let button = Node::new("button");
@@ -705,21 +763,15 @@ mod tests {
             icons: &mut icons,
             text: None,
         };
-        let mut surface = Surface::new_raster_n32_premul(40, 20).expect("raster surface");
-        surface.canvas().clear(Color::TRANSPARENT);
-        {
-            let mut canvas = surface.canvas();
-            paint_backgrounds(
-                &mut canvas,
-                style.get::<Rgba>(Prop::BackgroundColor),
-                style.color(),
-                &layers,
-                &alloc,
-                &radii,
-                &mut paint_cx,
-            );
-        }
-        surface
+        paint_backgrounds(
+            canvas,
+            style.get::<Rgba>(Prop::BackgroundColor),
+            style.color(),
+            &layers,
+            &alloc,
+            &radii,
+            &mut paint_cx,
+        );
     }
 
     fn pixel(surface: &Surface, x: i32, y: i32) -> Color {

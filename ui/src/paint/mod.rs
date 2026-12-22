@@ -36,7 +36,7 @@ pub(crate) use background::paint_backgrounds;
 pub use border::{is_visible_border_style, paint_border_image, paint_borders};
 pub use effects::{begin_effects, end_effects};
 pub use geometry::{
-    Side, clamp_radii, inner_radii, rounded_rect_path, rounded_ring_path, side_wedge_path,
+    Side, clamp_radii, inner_radii, rounded_rect_path, rounded_ring_path, side_wedge,
 };
 pub use icon::{
     icon_size_px, paint_builtin, paint_icon, paint_icon_image, paint_icon_source, resolve_icon,
