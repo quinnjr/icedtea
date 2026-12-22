@@ -985,12 +985,21 @@ fn a_header_bar_has_a_subtitle_under_the_title() {
     assert!(inked(&frames, 2, RED).0 > 2 * inked(&frames, 3, RED).0);
     assert_eq!(changed((&frames, 1), (&frames, 4)), 0);
     // A widget in the title's place has all of it.
+    TOLD.set(0);
     let own = move || {
-        let bar = w::HeaderBarExt::subtitle(w::header_bar(), "HHHH");
-        w::HeaderBarExt::title_widget(bar, w::label("mine"))
+        let subtitle = ["HHHH", "", "HH"][TOLD.get().min(2)];
+        let bar = w::HeaderBarExt::subtitle(w::header_bar(), subtitle);
+        let bar = w::HeaderBarExt::title_widget(bar, w::label("mine"));
+        let next = w::button("").on_click(());
+        w::box_(Orientation::Vertical, [bar.width_request(280), next])
     };
-    let (_, frames) = play::<()>(sheet, own, &[]);
-    assert_eq!(inked(&frames, 0, RED).0, 0);
+    let (_, frames) = play(sheet, own, &[TAB, SPACE, SPACE]);
+    let mine = inked(&frames, 0, blue);
+    assert!(mine.0 > 8);
+    for at in [0, 2, 3] {
+        assert_eq!(inked(&frames, at, RED).0, 0, "after step {at}");
+        assert_eq!(inked(&frames, at, blue), mine, "after step {at}");
+    }
 }
 
 /// Mutation check: do not draw the icons, or make no room for them, or take a
@@ -1022,6 +1031,24 @@ fn an_entry_has_its_icons() {
     assert!(left > plain + 20 && right > plain + 20);
     assert_eq!((with_left - end, with_right), (22, start));
     assert!(far > end + 60, "{far} {end}");
+
+    // One no wider than it has to be has room for them, too.
+    let narrow = move || {
+        let icon = w::EntryExt::icon_right(w::entry("IIIIIIII"), icon());
+        w::box_(Orientation::Vertical, [icon.halign(Align::Center)])
+    };
+    let bare = || {
+        let entry = w::entry::<()>("IIIIIIII").halign(Align::Center);
+        w::box_(Orientation::Vertical, [entry])
+    };
+    let sheet_of_text = "entry { color: rgb(255, 0, 0); }";
+    let wide = |frames: &Frames| {
+        let (_, [left, _, right, _]) = inked(frames, 0, RED);
+        right - left
+    };
+    let with = wide(&play::<()>(sheet_of_text, narrow, &[]).1);
+    let without = wide(&play::<()>(sheet_of_text, bare, &[]).1);
+    assert!(with > without + 14, "{with} {without}");
 
     // Where the icons are, and beside the text.
     let y = f64::from(SIZE.1) / 2.0;

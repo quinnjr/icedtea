@@ -545,6 +545,31 @@ mod tests {
         }
     }
 
+    /// Mutation check: leave the inset out of `ime_sync_cmd`.
+    #[test]
+    fn the_input_method_is_told_where_the_text_is_beside_an_icon() {
+        let caret = |icon: bool| {
+            let mut props = Props::default();
+            props.set(PropName::Text, Prop::Str("hi".into()));
+            if icon {
+                let name = Rc::from("edit-find-symbolic");
+                props.set(PropName::Icon, Prop::Icon(super::IconRef::Theme { name }));
+            }
+            let built = build_widget::<String>(Kind::Entry, &props);
+            let mut controller = built.controller;
+            let mut hx = Headless::new();
+            hx.place_row(&built.node, 40.0);
+            let mut cx = hx.event_cx::<String>(&built.node);
+            controller.on_event(&Event::TextInputEnter, &mut cx);
+            let sent = cx.cmds.iter().find_map(|cmd| match cmd {
+                Cmd::ImeSync(snapshot) => Some(snapshot.cursor_rect.0),
+                _ => None,
+            });
+            sent.expect("a snapshot")
+        };
+        assert_eq!(caret(true) - caret(false), 22);
+    }
+
     #[test]
     fn focus_out_disables_ime() {
         // mutation: drop the `FocusOut` arm and the IME session leaks across

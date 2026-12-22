@@ -221,12 +221,11 @@ impl HeaderBarC {
                 }
                 "title" => {
                     let mut title = self.title.borrow_mut();
-                    if title.ptr_eq(&child) {
-                        continue;
-                    }
-                    let idx = title.index_in_parent().unwrap_or(0);
+                    // It is back in the root after every reconcile, the one
+                    // that has the title's place already, too.
                     title.detach();
-                    self.row.insert_child(idx, &child);
+                    let index = self.start.index_in_parent().map_or(0, |at| at + 1);
+                    self.row.insert_child(index, &child);
                     *title = child;
                 }
                 _ => self.start.append_child(&child),
