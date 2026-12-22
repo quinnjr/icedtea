@@ -179,6 +179,18 @@ fn an_icon_only_button_is_named_by_its_tooltip() {
     assert_eq!(save.role(), Role::Button);
 }
 
+/// A name given outright wins over what the button shows and its tooltip.
+// Mutation check: drop the `AccessibleName` arm and "Ada" has no node.
+#[test]
+fn an_accessible_name_wins_over_the_text() {
+    let mut hx = Harness::new();
+    let avatar = button("A").tooltip("Your account").accessible_name("Ada");
+    let (_root, instances) = build_all(&mut hx, vec![avatar]);
+    let update = A11yTree::new().build_full(&instances, None);
+    let (_, ada) = node_with_label(&update, "Ada");
+    assert_eq!(ada.role(), Role::Button);
+}
+
 #[test]
 fn focus_disabled_checked_transitions_update_the_tree() {
     let mut hx = Harness::new();

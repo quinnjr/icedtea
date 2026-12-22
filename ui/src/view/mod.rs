@@ -279,6 +279,9 @@ pub enum PropName {
     /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
     /// same id scrolled out of view since.
     ScrollRequest,
+    /// `Prop::Str`: what an assistive technology calls the widget, when that is
+    /// not the text it shows.
+    AccessibleName,
 }
 
 impl PropName {
@@ -1624,6 +1627,13 @@ impl<Msg: Clone + 'static> View<Msg> {
     #[must_use]
     pub fn focusable(self, on: bool) -> Self {
         self.prop(PropName::Focusable, on)
+    }
+
+    /// The widget's name for assistive technologies, for one whose text says
+    /// less: a cut title, an initial.
+    #[must_use]
+    pub fn accessible_name(self, name: &str) -> Self {
+        self.prop(PropName::AccessibleName, name)
     }
 
     /// Tooltip text.
