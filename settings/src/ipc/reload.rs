@@ -6,28 +6,68 @@
 //! arrives here as a [`ReloadRequest`] and every answer leaves as a
 //! `Msg::Applied` on the inbox.
 
+use std::sync::Arc;
+
 use icedtea_contract::COMPOSITOR_IFACE;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
-use crate::compositor_reload::{ReloadClient, apply_and_reload};
+use crate::compositor_reload::{ReloadClient, ReloadOutcome, apply_and_reload};
 
 /// What the loop thread asks the worker for.
 pub enum ReloadRequest {
     /// Write what differs in `cfg` from any of `since`, then best-effort
     /// `ReloadConfig`.
-    ///
-    /// `Box`ed: a `Config` is a few hundred bytes and `Shutdown` carries
-    /// none, so an unboxed variant would make every queued request that size.
     Apply {
-        cfg: Box<icedtea_registry_schema::Config>,
+        cfg: Arc<icedtea_registry_schema::Config>,
         since: Vec<icedtea_registry_schema::Config>,
         registry: icedtea_registry::Registry,
+        answer: Answer,
     },
     /// Stop, once everything already queued has been served. `ipc::Workers::
     /// shutdown` sends this and waits: an Apply in flight is a `redb` write
     /// the app must not exit out from under.
     Shutdown,
+}
+
+/// The one answer to an Apply. If it is dropped before it was given, as when the worker is
+/// gone or dies over it, that is the answer.
+pub struct Answer {
+    /// `None` once it was given, and in tests that do not want one.
+    to: Option<InboxSender<Msg>>,
+    cfg: Arc<icedtea_registry_schema::Config>,
+    /// Whether the worker has begun to write.
+    may_be_stored: bool,
+}
+
+impl Answer {
+    #[must_use]
+    pub fn new(to: Option<InboxSender<Msg>>, cfg: Arc<icedtea_registry_schema::Config>) -> Self {
+        Self {
+            to,
+            cfg,
+            may_be_stored: false,
+        }
+    }
+
+    /// Returns whether there is still an app to give it to.
+    fn give(mut self, result: Result<(ReloadOutcome, Vec<String>), String>) -> bool {
+        let shipped = Arc::clone(&self.cfg);
+        let answer = Msg::Applied { shipped, result };
+        self.to.take().is_none_or(|to| to.send(answer).is_ok())
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(to) = self.to.take() {
+            tracing::warn!("the reload worker is gone; an Apply was dropped");
+            let _ = to.send(Msg::ApplyDropped {
+                cfg: Arc::clone(&self.cfg),
+                may_be_stored: self.may_be_stored,
+            });
+        }
+    }
 }
 
 /// The signal member name is **not** PascalCase — zbus exposes `#[interface]`
@@ -56,12 +96,11 @@ pub fn spawn(
     rx: crossbeam_channel::Receiver<ReloadRequest>,
     tx: InboxSender<Msg>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let signal_tx = tx.clone();
     // The signal subscription is its own thread so a long blocking
     // `ReloadConfig` cannot delay a `ConfigReloaded` and vice versa.
-    spawn_watch_on_bus(signal_tx, None);
+    spawn_watch_on_bus(tx, None);
 
-    spawn_worker(rx, tx)
+    spawn_worker(rx)
 }
 
 /// Spawn the `ConfigReloaded` watcher thread, against `address` when named or
@@ -89,9 +128,8 @@ pub fn spawn_watch_on_bus(
 /// signal subscription on the developer's live session bus (finding 15).
 pub fn spawn_worker(
     rx: crossbeam_channel::Receiver<ReloadRequest>,
-    tx: InboxSender<Msg>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    spawn_worker_on_bus(rx, tx, None)
+    spawn_worker_on_bus(rx, None)
 }
 
 /// [`spawn_worker`], against one named bus address — `portal::spawn_on_bus`'s
@@ -106,7 +144,6 @@ pub fn spawn_worker(
 /// the whole write path and answers `CompositorAbsent`.
 pub fn spawn_worker_on_bus(
     rx: crossbeam_channel::Receiver<ReloadRequest>,
-    tx: InboxSender<Msg>,
     address: Option<String>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -114,21 +151,21 @@ pub fn spawn_worker_on_bus(
         .spawn(move || {
             let client = ReloadClient::on_bus(address.as_deref());
             while let Ok(request) = rx.recv() {
-                let (cfg, since, registry) = match request {
-                    ReloadRequest::Shutdown => return,
-                    ReloadRequest::Apply {
-                        cfg,
-                        since,
-                        registry,
-                    } => (*cfg, since, registry),
+                let ReloadRequest::Apply {
+                    cfg,
+                    since,
+                    registry,
+                    mut answer,
+                } = request
+                else {
+                    return;
                 };
                 let since: Vec<_> = since.iter().collect();
-                let result = apply_and_reload(&cfg, &since, &registry, &client);
+                answer.may_be_stored = true;
                 // The snapshot travels back with the answer: `update`
                 // re-baselines `saved` from *this* config, not from whatever
                 // the working copy has become while the write was in flight.
-                let shipped = std::sync::Arc::new(cfg);
-                if tx.send(Msg::Applied { shipped, result }).is_err() {
+                if !answer.give(apply_and_reload(&cfg, &since, &registry, &client)) {
                     // Every Inbox is gone: the app exited.
                     return;
                 }
@@ -137,8 +174,8 @@ pub fn spawn_worker_on_bus(
         // Fix wave: `.expect` here panicked the whole app at boot under
         // thread exhaustion, while §2.4 asks this worker to degrade — the
         // same shape, and the same handling, as the portal worker's own
-        // spawn. Without a worker the `Sender` the caller keeps simply never
-        // answers, and the window stays usable.
+        // spawn. Without a worker each Apply is dropped, which answers it, and
+        // the window stays usable.
         .map_err(|err| tracing::warn!(%err, "no settings reload worker thread"))
         .ok()
 }

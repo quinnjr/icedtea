@@ -199,8 +199,11 @@ pub enum Msg {
         /// read.
         result: Result<(ReloadOutcome, Vec<String>), String>,
     },
-    /// An Apply could not be sent, as the worker is gone.
-    ApplyNotSent,
+    /// The worker is gone, and did not finish this Apply. It may be stored if it was begun.
+    ApplyDropped {
+        cfg: std::sync::Arc<icedtea_registry_schema::Config>,
+        may_be_stored: bool,
+    },
     /// The filesystem worker's answer to a Revert read of the config store:
     /// `Ok` with the loaded config (or defaults, for a genuinely absent store) and
     /// what of it is damaged,
@@ -484,10 +487,17 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
             Cmd::None
         }
-        Msg::ApplyNotSent => {
-            // Nor is any before it answered for that is not by now.
-            m.maybe_applied.append(&mut m.applying);
-            m.warn("Your changes were not saved. Restart Settings to be able to save");
+        Msg::ApplyDropped { cfg, may_be_stored } => {
+            // One that could not be sent may be answered before those that wait.
+            if let Some(i) = m.applying.iter().position(|sent| *sent == *cfg) {
+                m.applying.remove(i);
+            }
+            if may_be_stored {
+                m.maybe_applied.push((*cfg).clone());
+                m.warn("Your changes may not be saved. Restart Settings to be able to save");
+            } else {
+                m.warn("Your changes were not saved. Restart Settings to be able to save");
+            }
             Cmd::None
         }
         Msg::ConfigReloaded => {
@@ -770,7 +780,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
-        | Msg::ApplyNotSent
+        | Msg::ApplyDropped { .. }
         | Msg::ConfigLoaded(_)
         | Msg::ConfigReloaded
         | Msg::ColorPickerOpened(_)
@@ -1354,7 +1364,7 @@ pub(crate) mod tests {
         let cmd = update(&mut m, Msg::Apply);
         run_task(&cmd);
         let shipped = match workers.reload.try_recv() {
-            Ok(crate::ipc::reload::ReloadRequest::Apply { cfg, .. }) => std::sync::Arc::from(cfg),
+            Ok(crate::ipc::reload::ReloadRequest::Apply { cfg, .. }) => cfg,
             other => panic!("expected a queued Apply, got one: {}", other.is_ok()),
         };
 
@@ -1409,7 +1419,7 @@ pub(crate) mod tests {
             let since: Vec<_> = since.iter().collect();
             let result = crate::model::apply(&cfg, &since, &registry);
             let result = result.map(|left| (ReloadOutcome::Reloaded, left));
-            let shipped = std::sync::Arc::from(cfg);
+            let shipped = cfg;
             update(m, Msg::Applied { shipped, result });
         };
         let bar_height = m.model.working.appearance.bar_height;
@@ -1449,7 +1459,7 @@ pub(crate) mod tests {
             };
             let since: Vec<_> = since.iter().collect();
             let left = crate::model::apply(&cfg, &since, &registry).expect("apply");
-            (std::sync::Arc::from(cfg), left)
+            (cfg, left)
         };
         let before = m.model.working.appearance.bar_height;
         update(&mut m, Msg::BarHeightChanged(50.0));
