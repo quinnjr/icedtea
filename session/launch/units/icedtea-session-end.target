@@ -1,7 +1,0 @@
-[Unit]
-Description=End of the icedtea desktop session
-Documentation=https://github.com/quinnjr/icedtea
-# Started when the compositor is not coming back: it takes the session down,
-# and is gone itself at once, so that the next login finds nothing in its way.
-Conflicts=icedtea-session.target
-StopWhenUnneeded=yes

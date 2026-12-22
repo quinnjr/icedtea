@@ -113,9 +113,9 @@ systemd user unit files, and a small wait helper.
 | `icedtea-session.service` | bus, `XDG_SESSION_ID`, `org.icedtea.Compositor` | `After`/`Wants` `icedtea-wayland-env` |
 | `icedtea-shell.service` | compositor socket, `org.icedtea.Clipboard` | `After`/`Wants` `icedtea-wayland-env` + clipboard |
 | `icedtea-session.target` | — | `Wants=` the six; the single entry point |
-| `icedtea-session-end.target` | — | `Conflicts=` the session target; what the compositor starts when it is given up on |
+| `icedtea-session-end.service` | — | oneshot, stops the session target; what the compositor starts when it is given up on |
 
-Every unit is `Type=simple` (the oneshot publisher and the registry daemon excepted), `Restart=on-failure`
+Every service is `Type=simple` (the two oneshots and the registry daemon excepted), `Restart=on-failure`
 with a bounded `StartLimitBurst`, and logs to the journal. A desktop without a
 compositor is not a degraded session, it is no session, so the target
 `Requires=` it and its exit for good ends the target. The other units are
@@ -126,12 +126,12 @@ session) down.
 
 | Event | Outcome | By |
 |---|---|---|
-| Logout (the compositor exits by itself), apps running or not | the session ends at once; the greeter is back when the last app is gone, after 10 s at most | `ExecStop=`, which systemd runs after a clean exit and not after a crash |
+| Logout (the compositor exits by itself), apps running or not | the session ends and the greeter is back at once; apps get 10 s to leave, and a login in that time waits for them | `ExecStop=`, which systemd runs after a clean exit and not after a crash |
 | Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
-| Compositor crash, apps or Xwayland still running | the same, once they are killed: in 10 s at most | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
+| Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
 | Another service crashes | that service alone is restarted | `Wants=` |
 | Another service reaches its start limit | it stays `failed`; the session goes on without it | `Wants=` |
-| The compositor never starts, or reaches its start limit | the session ends and the greeter is back | `OnFailure=icedtea-session-end.target`; `RestartMode=direct` keeps it from running before a restart |
+| The compositor never starts, or reaches its start limit | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`; `RestartMode=direct` keeps it from running before a restart |
 | The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
 | Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
 
