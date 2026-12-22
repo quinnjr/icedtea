@@ -244,6 +244,8 @@ impl SettingsDriver {
             .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
             .env("XDG_CONFIG_HOME", home.path())
+            // No registry daemon is on that bus, and nothing else is read in its place.
+            .env("ICEDTEA_REGISTRY_DB", home.path().join("registry.redb"))
             .env("ICEDTEA_UI_THEME", &theme_path)
             .env("ICEDTEA_SETTINGS_PAGE", page)
             .env("ICEDTEA_PROBE_REPORT", &report)
