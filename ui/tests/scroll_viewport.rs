@@ -539,8 +539,8 @@ fn a_focused_spin_button_steps_once_for_each_notch() {
 }
 
 /// What was turned of a notch counts no more once the page was scrolled in between, with
-/// the pointer still on the button.
-// Mutation check: keep it over that.
+/// the pointer still on the button, nor if only the focus was elsewhere.
+// Mutation check: keep it over either.
 #[test]
 fn a_notch_begun_in_a_spin_button_is_over_without_the_focus() {
     let shape = |_: &Model| {
@@ -567,27 +567,30 @@ fn a_notch_begun_in_a_spin_button_is_over_without_the_focus() {
             time_ms: 0,
         }))
     };
-    let steps = steps(vec![
-        settle(),
-        vec![
-            ScriptStep::Event(InputEvent::pointer_enter(20.0, 60.0, 1)),
-            press(true),
-            press(false),
-            wheel(30.0),
-            tab(Mods::empty()),
-            wheel(1.0),
-            tab(Mods::SHIFT),
-            wheel(40.0),
-        ],
-        settle(),
-        vec![wheel(80.0)],
-        settle(),
-    ]);
-    let (_, seen, _) = run(shape, steps);
+    let steps = |elsewhere: Vec<_>| {
+        steps(vec![
+            settle(),
+            vec![
+                ScriptStep::Event(InputEvent::pointer_enter(20.0, 60.0, 1)),
+                press(true),
+                press(false),
+                wheel(30.0),
+                tab(Mods::empty()),
+            ],
+            elsewhere,
+            vec![tab(Mods::SHIFT), wheel(40.0)],
+            settle(),
+            vec![wheel(80.0)],
+            settle(),
+        ])
+    };
+    let (_, seen, _) = run(shape, steps(vec![wheel(1.0)]));
     // The page moved, so the button had no focus then. It has it again, which moves the
     // page back, and takes 120 px in two parts for two steps, not 150.
     let expected = [Msg::Scrolled(1.0), Msg::Scrolled(0.0), Msg::Clicked(48)];
     assert_eq!(seen, expected);
+    let (_, seen, _) = run(shape, steps(vec![]));
+    assert_eq!(seen, [Msg::Clicked(48)]);
 }
 
 /// New content in a scroller starts at its top, not where the old one was.

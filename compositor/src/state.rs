@@ -2887,7 +2887,8 @@ impl State {
     /// there that is.
     ///
     /// A dialog of a Wayland window brings the bar back, as wlr does not say which
-    /// window it belongs to.
+    /// window it belongs to. So does that of an X11 window which names its window only
+    /// once it is mapped, until something else changes, as wlr does not tell of that.
     ///
     /// A bar is a surface of the top layer that windows make room for. So
     /// neither a notification nor a menu is one, and whatever is on the overlay

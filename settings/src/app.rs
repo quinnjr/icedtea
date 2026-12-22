@@ -82,6 +82,8 @@ pub struct SettingsModel {
     pub workers: crate::ipc::WorkerHandles,
 }
 
+const APPLYING: &str = "Applying\u{2026}";
+
 /// What there is to say as long as the working copy is the defaults only because
 /// the saved settings could not be read.
 const NOT_LOADED: &str = "Could not read your saved settings. Revert to try again before you apply";
@@ -197,6 +199,8 @@ pub enum Msg {
         /// read.
         result: Result<(ReloadOutcome, Vec<String>), String>,
     },
+    /// An Apply could not be sent, as the worker is gone.
+    ApplyNotSent,
     /// The filesystem worker's answer to a Revert read of the config store:
     /// `Ok` with the loaded config (or defaults, for a genuinely absent store) and
     /// what of it is damaged,
@@ -394,7 +398,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.applying.push(cfg.clone());
             let registry = m.registry.clone();
             let workers = m.workers.clone();
-            m.say("Applying\u{2026}");
+            m.say(APPLYING);
             Cmd::Task(Rc::new(move || {
                 workers.apply(cfg.clone(), since.clone(), registry.clone())
             }))
@@ -458,7 +462,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                             "Saved; will apply when the compositor starts"
                         }
                     };
-                    if left.is_empty() {
+                    if !m.applying.is_empty() {
+                        // The next one leaves out the same.
+                        m.say(APPLYING);
+                    } else if left.is_empty() {
                         m.say(done);
                     } else {
                         m.warn(format!(
@@ -475,6 +482,12 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                     m.warn(format!("Failed to save: {err}"));
                 }
             }
+            Cmd::None
+        }
+        Msg::ApplyNotSent => {
+            // Nor is any before it answered for that is not by now.
+            m.maybe_applied.append(&mut m.applying);
+            m.warn("Your changes were not saved. Restart Settings to be able to save");
             Cmd::None
         }
         Msg::ConfigReloaded => {
@@ -757,6 +770,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Apply
         | Msg::Revert
         | Msg::Applied { .. }
+        | Msg::ApplyNotSent
         | Msg::ConfigLoaded(_)
         | Msg::ConfigReloaded
         | Msg::ColorPickerOpened(_)
@@ -1703,12 +1717,18 @@ pub(crate) mod tests {
         let (mut m, _dir, _workers) = model();
         update(&mut m, Msg::Apply);
         update(&mut m, Msg::Apply);
-        for left in ["Applying\u{2026}", "Compositor reloaded its configuration"] {
-            let done = applied(&m, reloaded, &[]);
+        update(&mut m, Msg::Apply);
+        // The first two are not the last word.
+        for (left, says) in [
+            (&[terminal][..], ["Applying\u{2026}"; 2]),
+            (&[], ["Applying\u{2026}"; 2]),
+            (&[], ["Applied", "Compositor reloaded its configuration"]),
+        ] {
+            let done = applied(&m, reloaded, left);
             update(&mut m, done);
-            m.say("Applying\u{2026}");
+            assert_eq!(m.status, says[0]);
             update(&mut m, Msg::ConfigReloaded);
-            assert_eq!(m.status, left);
+            assert_eq!(m.status, says[1]);
         }
     }
 

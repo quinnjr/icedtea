@@ -211,7 +211,8 @@ that but the person in front of it. So what the user can do does not depend on i
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
   after the resume. Once its 3 s are over the daemon lets go of its inhibitor
-  before it asks anything more. That bounds a pre-sleep lock. An idle lock is bounded by the
+  before it asks anything more. In time means before the machine slept, which the
+  clocks tell, as the resume is heard of only later. That bounds a pre-sleep lock. An idle lock is bounded by the
   60 s above, five times over, after which the user is told.
 - *The policy* (`locker_command` and the rest) is read by both, again whenever it
   changes, and until it could be read. Not to know it is not to know of no
@@ -263,7 +264,10 @@ that but the person in front of it. So what the user can do does not depend on i
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
 | Suspend while the desktop is still on a screen | waits for it to be gone |
-| Suspend that nothing could hold up | locked as soon as it can be, and the user is told if that took more than 3 s |
+| Suspend that nothing could hold up | locked as soon as it can be, and the user is told if it slept before that |
+| Suspend that is called off | the lock goes on, and nothing is told of the suspend |
+| Suspend whose resume was missed | the next one takes its place and its inhibitor |
+| Another locker is set while the old one is tried | that one has all five attempts |
 | Suspend during any of these | the same after the resume, which does not wait for the backoff |
 | `loginctl unlock-session` while locked | nothing: only the lock screen can unlock |
 | An output is plugged in, switched on, resized, rescaled or moved, with a locker that covers it, is slow to, or is gone | black, or the lock screen, or the notice |

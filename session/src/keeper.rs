@@ -318,6 +318,12 @@ impl Keeper {
         }
     }
 
+    /// There is a locker that was not tried yet: what others did says nothing about it.
+    pub fn start_afresh(&mut self) {
+        self.attempts = if self.attempts > 0 { LOCK_ATTEMPTS } else { 0 };
+        self.has_failed = false;
+    }
+
     /// Whether the lock that is or was tried last is only that of the idle timeout.
     pub fn is_idle(&self) -> bool {
         self.is_idle
@@ -754,6 +760,21 @@ mod tests {
         assert_eq!(next, Next::End);
         let next = keeper.next(LockScreen::Unlocked, false, later);
         assert_eq!(next, Next::GiveUp);
+    }
+
+    #[test]
+    fn a_locker_that_was_not_tried_is_not_the_broken_one() {
+        let now = Instant::now();
+        let mut keeper = idle_locker_ended(Duration::ZERO, now);
+        keeper.hear(&user_back(), now);
+        keeper.start_afresh();
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(next, Next::Wait(None), "the user is back");
+        // It asks for no lock by itself.
+        let mut keeper = Keeper::default();
+        keeper.start_afresh();
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(next, Next::Wait(None));
     }
 
     #[test]
