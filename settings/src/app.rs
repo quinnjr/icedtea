@@ -458,7 +458,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::ConfigReloaded => {
-            m.status = "Compositor reloaded its configuration".to_string();
+            // An Apply causes it as well, and what that said is not over with it.
+            if m.status.is_empty() {
+                m.status = "Compositor reloaded its configuration".to_string();
+            }
             Cmd::None
         }
         Msg::BarPositionSelected(index) => {
@@ -1274,6 +1277,9 @@ pub(crate) mod tests {
         assert!(status.starts_with("Saved; will apply"), "{status}");
         assert!(status.contains(&damaged[0]), "{status}");
         assert!(!status.contains(&damaged[1]), "it had nothing to write");
+        let status = status.to_string();
+        update(&mut m, Msg::ConfigReloaded);
+        assert_eq!(footer_text(&m), status, "the reload it caused hides it");
         let stored = Config::load(&registry).expect("it loads");
         m.model.working.behavior.terminal = behavior::DEFAULT_TERMINAL.to_string();
         assert_eq!(stored, m.model.working);

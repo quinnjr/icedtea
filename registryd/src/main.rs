@@ -74,7 +74,11 @@ fn main() {
             std::process::exit(1);
         }
     } else if is_default_db {
-        migrate(&store, &db_path.with_file_name("config.redb"));
+        let config_db = db_path.with_file_name("config.redb");
+        migrate(&store, &config_db);
+        if let Err(err) = restore_keybindings(&store, &config_db) {
+            tracing::warn!(%err, "could not look for lost keybindings; the next start tries again");
+        }
     }
 
     let store = Arc::new(Mutex::new(store));
@@ -132,27 +136,25 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
     Ok(import)
 }
 
-/// The version of the settings in which a keybinding that was removed has a row.
-/// Fixed, whatever version is current.
-const UNBOUND_VERSION: u64 = 2;
+/// The step that gives each keybinding that was removed a row.
+const UNBOUND: &str = "unbound-keybindings";
 
 /// Bring settings that an earlier version of the registry stored up to this one.
-/// Those that were never stamped, or not readably, are not touched.
+///
+/// Not by the schema version: that is of the import, and is missing for as long as
+/// the import fails, or from what an earlier version stored without one.
 fn upgrade(store: &Store) -> Result<(), RegistryError> {
-    let Some(version) = store.schema_version()? else {
-        return Ok(());
-    };
-    if version >= UNBOUND_VERSION {
+    if store.is_done(UNBOUND)? {
         return Ok(());
     }
-    let listed = store.list(keybindings::ROOT, true)?;
+    let listed = store.list(icedtea_registry_schema::ROOT, true)?;
     let stored: Vec<String> = listed.into_iter().map(|(path, _)| path).collect();
     let removed = keybindings::removed_before_unbound(&stored);
     if !removed.is_empty() {
         store.set_many(&removed)?;
         tracing::info!(count = removed.len(), "kept the removed keybindings off");
     }
-    store.stamp_schema_version(UNBOUND_VERSION)
+    store.mark_done(UNBOUND)
 }
 
 /// Take over the settings from before the registry, unless that is done. Whatever
@@ -181,6 +183,31 @@ fn migrate(store: &Store, config_db: &Path) {
     if let Err(err) = import(store, config_db) {
         tracing::warn!(%from, %err, "could not take over the old settings; the next start tries again");
     }
+}
+
+/// The step that has the old keybindings in the registry.
+const KEYBINDINGS: &str = "imported-keybindings";
+
+/// Take over the old keybindings if an earlier version did not: its import took them all
+/// for the defaults. If any was changed since, they are left alone.
+fn restore_keybindings(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
+    if store.schema_version()?.is_none() || store.is_done(KEYBINDINGS)? {
+        return Ok(());
+    }
+    let mut defaults = keybindings::entries(
+        keybindings::default_bindings()
+            .iter()
+            .map(|(action, combo)| (action, combo)),
+    );
+    defaults.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if store.dump(keybindings::ROOT)? == defaults && config_db.try_exists().unwrap_or(true) {
+        let mut old = icedtea_registry_schema::import::import_config_db(config_db)?;
+        let root = format!("{}/", keybindings::ROOT);
+        old.retain(|(path, value)| path.starts_with(&root) && store.check(path, value).is_ok());
+        store.set_many(&old)?;
+        tracing::info!(count = old.len(), "took over the old keybindings");
+    }
+    store.mark_done(KEYBINDINGS)
 }
 
 /// Write the old settings into the registry, but for those that were changed in
@@ -220,6 +247,7 @@ fn import(store: &Store, config_db: &Path) -> Result<(), RegistryError> {
     if !missing.is_empty() {
         store.set_many(&missing)?;
     }
+    store.mark_done(KEYBINDINGS)?;
     store.stamp_schema_version(SCHEMA_VERSION)?;
     let from = config_db.display();
     tracing::info!(%from, imported = missing.len(), kept, "took over the old settings");

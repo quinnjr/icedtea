@@ -703,10 +703,6 @@ fn clicks_pass_through_everywhere_but_the_cards() {
     );
 }
 
-/// The stack keeps its distance from the output's corner, by what is drawn:
-/// the first pixels of a card, from the top and from the right, are
-/// [`EDGE_MARGIN`] in.
-///
 /// Short text begins where long text does, and the letter of an app without an icon is
 /// in the middle of where the icon would be.
 // Mutation check: leave the text of the card to be centred, or draw the letter as a
@@ -756,6 +752,10 @@ fn short_text_and_a_missing_icon_are_where_they_belong() {
     assert!(off(left, right, x, w) <= 4, "{left}..{right} in {x}+{w}");
 }
 
+/// The stack keeps its distance from the output's corner, by what is drawn:
+/// the first pixels of a card, from the top and from the right, are
+/// [`EDGE_MARGIN`] in.
+///
 /// Mutation check: ask for no margin in `notif_view::spec`.
 #[test]
 fn the_stack_stands_off_the_outputs_edges() {

@@ -415,6 +415,13 @@ const MISSING: [&str; 2] = [
     "This session is locked, but its lock screen is not working.",
     "It is being started again. If it does not appear, press Ctrl+Alt+Delete.",
 ];
+/// Instead, if the setting that names the locker is damaged: none is started then.
+const DAMAGED: [&str; 4] = [
+    "This session is locked, but there is no lock screen, as the lock command that is set is damaged.",
+    "To get out, press Ctrl+Alt+Delete and then Ctrl+Alt+Backspace. That logs you out and closes all apps.",
+    "Then run “registry unset /org/icedtea/power/locker_command”, and set the lock command again.",
+    "To keep unsaved work, do so from another computer instead: the lock screen appears once it is set.",
+];
 const ASKED: [&str; 4] = [
     "This session is locked. Press Esc to go back to the lock screen.",
     "If the lock screen does not work, press Ctrl+Alt+Delete again to have it replaced.",
@@ -476,6 +483,8 @@ pub(crate) struct LockScreen {
     asked: bool,
     /// The mapped lock surfaces.
     surfaces: HashSet<wlr::SurfaceId>,
+    /// Whether what names the locker is damaged.
+    locker_damaged: bool,
     /// Whether the user said that the lock screen is of no use.
     broken: bool,
     timer: Option<(OwnedFd, wlr::SourceId)>,
@@ -866,12 +875,20 @@ impl State {
         }
     }
 
+    pub(crate) fn set_locker_damaged(&mut self, is_damaged: bool) {
+        if std::mem::replace(&mut self.lock_screen.locker_damaged, is_damaged) != is_damaged {
+            self.remove_notice_nodes();
+            self.place_lock_notice();
+        }
+    }
+
     /// Put the notice, if there is one, in the middle of every output there is
     /// now. Call this when they changed.
     pub(crate) fn place_lock_notice(&mut self) {
         let not_everywhere;
         let text: &[&str] = match self.lock_screen.notice {
             Notice::None => return,
+            Notice::Missing if self.lock_screen.locker_damaged => &DAMAGED,
             Notice::Missing => &MISSING,
             Notice::NotEverywhere => {
                 not_everywhere = format!("{NOT_EVERYWHERE}{}.", self.displays_not_locked());
@@ -1007,6 +1024,27 @@ mod tests {
         crate::state::with_headless_outputs(2, lock, |state, _| {
             assert_eq!(state.lock_screen.notice_backs.len(), 2);
         });
+    }
+
+    /// None is started again if it is not known which.
+    #[test]
+    fn a_damaged_locker_is_said_on_the_locked_screen() {
+        crate::state::with_headless_outputs(
+            1,
+            |state| {
+                state.session_locked = true;
+                state.enter_lock();
+                state.set_notice(Notice::Missing);
+            },
+            |state, _| {
+                let lines = |state: &State| state.lock_screen.notice_nodes.len();
+                assert_eq!(lines(state), MISSING.len(), "control");
+                state.handle_command(crate::dbus::DbCommand::LockerDamaged(true));
+                assert_eq!(lines(state), DAMAGED.len());
+                state.handle_command(crate::dbus::DbCommand::LockerDamaged(false));
+                assert_eq!(lines(state), MISSING.len(), "it is repaired");
+            },
+        );
     }
 
     /// Before it has the lock, `wlr` would paint the desktop.

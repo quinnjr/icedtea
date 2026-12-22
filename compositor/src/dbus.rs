@@ -217,6 +217,9 @@ pub enum DbCommand {
         expected: bool,
         reply: Sender<()>,
     },
+    /// Whether the setting that names the locker is damaged, so that there is none.
+    /// Sent by [`crate::sleep`] alone.
+    LockerDamaged(bool),
     /// The name of the Wayland socket. Backs
     /// `CompositorInterface::wayland_display`.
     WaylandDisplay {

@@ -292,10 +292,13 @@ functions in the daemon. The A3 power-key backfill becomes registry migration #1
 The never-panic/never-lose-data contract carries over: a corrupt file degrades to
 schema defaults with a warning, never a crash.
 
-Version 2 gave removed keybindings their row. Before, the defaults counted only while no
-keybinding was stored, and Settings stored all there were. So where at least half of the
-defaults are stored, the upgrade adds the row for each that is missing. Where fewer are,
-they were set one by one, and the defaults come back.
+Removed keybindings got their row later. Before, the defaults counted only while no
+keybinding was stored, and Settings and the import stored all there were. So the daemon
+adds the row for each default that is missing from such a whole set: one with at least
+half of the defaults, or with at least half of the appearance and behavior settings
+beside it, which both wrote as well. Other keybindings were set one by one, and the
+defaults come back. This is done once, and recorded in `meta` by itself, not by
+`schema_version`: a registry whose import still fails has none.
 
 ## Registrations
 

@@ -345,7 +345,7 @@ mod tests {
         let logind = Arc::new(RecordingLogind::new("/session"));
         let wm = Arc::new(RecordingWm::new(false));
         let flow = Arc::new(LockFlow::without_policy(logind, wm));
-        let told = Arc::<Mutex<Vec<Trouble>>>::default();
+        let told = Arc::<Mutex<Vec<Option<Trouble>>>>::default();
         let sink = Arc::clone(&told);
         flow.tell_user_with(Box::new(move |trouble| sink.lock().unwrap().push(trouble)));
         let started = Instant::now() - POLICY_BUDGET;
@@ -370,26 +370,30 @@ mod tests {
             })
         };
         let idle = power::LOCK_IDLE_TIMEOUT_MS;
+        // `Some(None)` is that there is none any more.
         for (heard, news) in [
-            (away(), Some(NoPolicy)),
+            (away(), Some(Some(NoPolicy))),
             (away(), None),
-            (damaged(), Some(LockerDamaged)),
+            (damaged(), Some(Some(LockerDamaged))),
             (damaged(), None),
             (away(), None),
             (damaged(), None),
-            (policy(mine, None, &[]), None),
-            (damaged(), Some(LockerDamaged)),
-            (policy(mine, None, &[idle]), Some(PolicyDamaged)),
+            (policy(mine, None, &[]), Some(None)),
+            (damaged(), Some(Some(LockerDamaged))),
+            (policy(mine, None, &[idle]), Some(Some(PolicyDamaged))),
             (policy(mine, Some(1), &[idle]), None),
             (
                 policy(mine, None, &[power::LOCKER_COMMAND, idle]),
-                Some(LockerRemembered),
+                Some(Some(LockerRemembered)),
             ),
             (away(), None),
-            (policy(None, Some(1), &[]), Some(NoLocker)),
+            (policy(None, Some(1), &[]), Some(Some(NoLocker))),
             (policy(None, Some(2), &[]), None),
             (policy(None, None, &[]), None),
-            (policy(None, Some(2), &[]), Some(NoLocker)),
+            (policy(None, Some(2), &[]), Some(Some(NoLocker))),
+            (policy(mine, Some(2), &[]), Some(None)),
+            (damaged(), Some(Some(LockerDamaged))),
+            (policy(None, None, &[]), Some(None)),
         ] {
             let what = format!("{heard:?}");
             hear(heard);

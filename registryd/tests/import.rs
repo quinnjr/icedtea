@@ -1,6 +1,7 @@
 //! Taking over the settings from before the registry, by the real daemon on a
 //! bus of its own. Whatever happens, the old file stays as it was.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -127,13 +128,35 @@ impl Desk {
 }
 
 /// An old file with these sections, each `(table, JSON)`.
+/// The settings of the program before the registry, as it wrote them, by all its versions:
+/// a JSON text per section, under its own name, and one per keybinding.
 fn old_config(path: &Path, sections: &[(&str, &str)]) {
     let db = redb::Database::create(path).expect("create");
     let write = db.begin_write().expect("begin");
     for (name, json) in sections {
         let table = redb::TableDefinition::<&str, &[u8]>::new(name);
         let mut table = write.open_table(table).expect("table");
-        table.insert(*name, json.as_bytes()).expect("insert");
+        if *name == "keybindings" {
+            let rows: BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(json).expect("an object");
+            let count = rows.len().to_string();
+            table
+                .insert("action_count", count.as_bytes())
+                .expect("insert");
+            for (action, combo) in rows {
+                let key = format!("action:{action}");
+                table
+                    .insert(key.as_str(), combo.get().as_bytes())
+                    .expect("insert");
+            }
+            continue;
+        }
+        let key = if *name == "meta" {
+            "schema_version"
+        } else {
+            name
+        };
+        table.insert(key, json.as_bytes()).expect("insert");
     }
     write.commit().expect("commit");
 }
@@ -271,45 +294,217 @@ fn removed_shortcuts_and_displays_do_not_come_back() {
     );
 }
 
-/// A registry from before there were rows for removed shortcuts: those that Settings
-/// saved without stay removed, also after that, and a single one set by hand does not
-/// count as all there are.
-// Mutation check: do not upgrade, or do so at every start.
+/// What `Config::save` of the retired `icedtea-config` wrote, at its first version and at
+/// its last, for a user with three shortcuts of their own, copied from its files.
+const OLD_VERSIONS: [&[(&str, &str)]; 2] = [
+    &[
+        ("meta", "1"),
+        (
+            "appearance",
+            r##"{"bar_position":"bottom","bar_height":42,"corner_radius":8,"snap_gap":8,"palette":{"background":"#1e1e2e","foreground":"#cdd6f4","accent":"#89b4fa"},"wallpaper":null}"##,
+        ),
+        (
+            "behavior",
+            r#"{"raise_on_focus":true,"hide_bar_on_fullscreen":true,"snap_enabled":true}"#,
+        ),
+        ("workspaces", r#"["1","2","3","4"]"#),
+        ("keybindings", OLD_SHORTCUTS),
+    ],
+    &[
+        ("meta", "2"),
+        (
+            "appearance",
+            r##"{"bar_position":"bottom","bar_height":42,"corner_radius":8,"snap_gap":8,"palette":{"background":"#1e1e2e","foreground":"#cdd6f4","accent":"#89b4fa"},"wallpaper":null}"##,
+        ),
+        (
+            "behavior",
+            r#"{"raise_on_focus":true,"hide_bar_on_fullscreen":true,"snap_enabled":true}"#,
+        ),
+        (
+            "power",
+            r#"{"locker_command":null,"lock_idle_timeout_ms":null,"lock_before_sleep":true}"#,
+        ),
+        ("workspaces", r#"["1","2","3","4"]"#),
+        ("displays", "[]"),
+        ("launcher", r#"{"pinned":[],"tile_groups":[],"recency":{}}"#),
+        ("keybindings", OLD_SHORTCUTS),
+    ],
+];
+const OLD_SHORTCUTS: &str = r#"{"close":{"modifiers":["SUPER"],"key":"KEY_w"},"spawn:foot":{"modifiers":["SUPER","SHIFT"],"key":"KEY_t"},"spawn:terminal":{"modifiers":["SUPER"],"key":"KEY_Return"}}"#;
+
+/// The shortcuts there are.
+fn shortcuts(desk: &Desk) -> BTreeMap<String, String> {
+    let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+    let bound =
+        icedtea_registry_schema::keybindings::load(&icedtea_registry::Registry::direct(store));
+    let bound = bound.expect("load").into_iter();
+    bound
+        .map(|(action, combo)| {
+            (
+                action,
+                format!("{}+{}", combo.modifiers.join("+"), combo.key),
+            )
+        })
+        .collect()
+}
+
+/// Mutation check: take the count for eight raw bytes.
 #[test]
-fn an_upgrade_keeps_removed_shortcuts_off() {
-    use icedtea_registry_schema::keybindings::{default_bindings, load, path_for, set};
+fn the_old_shortcuts_are_taken_over_from_every_version() {
+    let mine = [
+        ("close", "SUPER+KEY_w"),
+        ("spawn:foot", "SUPER+SHIFT+KEY_t"),
+        ("spawn:terminal", "SUPER+KEY_Return"),
+    ];
+    let power = [
+        ("spawn:icedtea-session hibernate", "+XF86_Hibernate"),
+        ("spawn:icedtea-session lock", "+XF86_PowerOff"),
+        ("spawn:icedtea-session suspend", "+XF86_Sleep"),
+    ];
+    for (version, sections) in OLD_VERSIONS.iter().enumerate() {
+        let Some(desk) = Desk::new() else { return };
+        old_config(&desk.path("config.redb"), sections);
+        drop(desk.serve(&[]));
+        let added = if version == 0 { &power[..] } else { &[] };
+        let expected: BTreeMap<String, String> = mine
+            .iter()
+            .chain(added)
+            .map(|(action, keys)| ((*action).to_string(), (*keys).to_string()))
+            .collect();
+        assert_eq!(shortcuts(&desk), expected, "version {}", version + 1);
+    }
+}
+
+/// An unreadable shortcut has neither its default nor none: the user is told of it. Nor
+/// does an unreadable version bring back what was removed, and a key has two names.
+// Mutation check: drop the shortcut, or take the version for a missing one, or compare
+// the names.
+#[test]
+fn what_cannot_be_read_of_the_old_shortcuts_is_not_taken_for_missing() {
+    use icedtea_registry_schema::{damaged, keybindings::path_for};
     let Some(desk) = Desk::new() else { return };
-    let load = || {
-        let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
-        load(&icedtea_registry::Registry::direct(store)).expect("load")
-    };
-    for (action, combo) in default_bindings() {
-        if action != "close" {
-            let row = Value::Record(combo.record());
-            desk.store().set(&path_for(&action), &row).expect("set");
+    let broken = r#"{"close":[7],"reload":{"modifiers":["SUPER"],"key":"KEY_w"}}"#;
+    let sections = [("meta", "?"), ("keybindings", broken)];
+    old_config(&desk.path("config.redb"), &sections);
+    drop(desk.serve(&[]));
+    let bound = shortcuts(&desk);
+    assert_eq!(bound.into_keys().collect::<Vec<_>>(), ["reload"]);
+    let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+    let damaged = damaged(&icedtea_registry::Registry::direct(store)).expect("read");
+    assert_eq!(damaged, [path_for("close")]);
+
+    let Some(desk) = Desk::new() else { return };
+    let taken = r#"{"spawn:foot":{"modifiers":[],"key":"KEY_XF86PowerOff"}}"#;
+    old_config(&desk.path("config.redb"), &[("keybindings", taken)]);
+    drop(desk.serve(&[]));
+    assert!(!shortcuts(&desk).contains_key("spawn:icedtea-session lock"));
+}
+
+/// An earlier version took over the defaults in place of the old shortcuts. They come
+/// back, once, but not over what was changed since.
+// Mutation check: leave them, or restore them whatever there is.
+#[test]
+fn shortcuts_lost_to_an_earlier_import_come_back_unless_changed() {
+    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    for change in [false, true] {
+        let Some(desk) = Desk::new() else { return };
+        old_config(&desk.path("config.redb"), OLD_VERSIONS[1]);
+        let lost: Vec<(String, Value)> = default_bindings()
+            .iter()
+            .map(|(action, combo)| (path_for(action), Value::Record(combo.record())))
+            .collect();
+        desk.store().set_many(&lost).expect("set");
+        desk.store().stamp_schema_version(1).expect("stamp");
+        if change {
+            let other = lost[0].1.clone();
+            desk.store().set(&path_for("reload"), &other).expect("set");
+        }
+        drop(desk.serve(&[]));
+        let expected = if change { default_bindings().len() } else { 3 };
+        assert_eq!(shortcuts(&desk).len(), expected, "changed: {change}");
+        if !change {
+            desk.store().reset("/org").expect("reset");
+            desk.store().set_many(&lost).expect("set");
+            drop(desk.serve(&[]));
+            assert_eq!(shortcuts(&desk).len(), default_bindings().len(), "once");
         }
     }
-    desk.store().stamp_schema_version(1).expect("stamp");
-    assert!(load().contains_key("close"), "nothing says it was removed");
-    drop(desk.serve(&[]));
-    let bound = load();
-    assert!(!bound.contains_key("close"));
-    assert_eq!(bound.len(), default_bindings().len() - 1);
+}
 
-    // By now unset means the default.
-    desk.store().unset(&path_for("close")).expect("unset");
-    drop(desk.serve(&[]));
-    assert!(load().contains_key("close"));
+/// A registry from before there were rows for removed shortcuts, by all that wrote
+/// one, and each with and without the stamp of an import. Those that were missing from
+/// a whole set stay removed, however small it is; one set by hand says nothing of the
+/// others. That is settled once.
+// Mutation check: go by the stamp, by the number of shortcuts alone, or upgrade at
+// every start.
+#[test]
+fn an_upgrade_keeps_removed_shortcuts_off() {
+    use icedtea_registry_schema::keybindings::{default_bindings, path_for};
+    use icedtea_registry_schema::{Config, appearance, behavior};
+    let defaults = default_bindings();
+    let all: Vec<&str> = defaults.iter().map(|(action, _)| action.as_str()).collect();
+    let most: Vec<&str> = all.iter().copied().filter(|a| *a != "close").collect();
+    let few = ["spawn:foot", "close", "reload"];
+    // The shortcuts there are, whether the other settings are there too, and whether
+    // the missing ones were removed.
+    let origins: [(&str, &[&str], bool, bool); 6] = [
+        ("Settings, or an import", &most, true, true),
+        ("the same of few shortcuts", &few, true, true),
+        ("most of them, and nothing else", &most, false, true),
+        ("`registry set`", &["spawn:foot"], false, false),
+        ("some more of those", &few, false, false),
+        ("no shortcut", &[], true, false),
+    ];
+    let combo = |action: &str| {
+        let default = defaults.iter().find(|(a, _)| a == action);
+        Value::Record(default.unwrap_or(&defaults[0]).1.record())
+    };
+    for (origin, stored, with_settings, removes) in origins {
+        for stamped in [true, false] {
+            let what = format!("{origin}, stamped: {stamped}");
+            let Some(desk) = Desk::new() else { return };
+            let bound = || {
+                let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
+                let config = Config::load(&icedtea_registry::Registry::direct(store));
+                let mut bound: Vec<String> =
+                    config.expect("load").keybindings.into_keys().collect();
+                bound.sort();
+                bound
+            };
+            let mut rows: Vec<(String, Value)> =
+                stored.iter().map(|a| (path_for(a), combo(a))).collect();
+            if with_settings {
+                let specs = appearance::specs().into_iter().chain(behavior::specs());
+                rows.extend(specs.map(|spec| (spec.path.to_string(), spec.default)));
+            }
+            if !rows.is_empty() {
+                desk.store().set_many(&rows).expect("store");
+            }
+            if stamped {
+                desk.store().stamp_schema_version(1).expect("stamp");
+            } else {
+                // The import keeps failing, up to the end.
+                std::fs::write(desk.path("config.redb"), "unreadable").unwrap();
+            }
+            let mut expected: Vec<String> = stored.iter().map(|a| (*a).to_string()).collect();
+            if !removes {
+                expected.extend(all.iter().map(|a| (*a).to_string()));
+            }
+            expected.sort();
+            expected.dedup();
+            drop(desk.serve(&[]));
+            assert_eq!(bound(), expected, "{what}");
 
-    desk.store().reset("/org").expect("reset");
-    let (_, combo) = default_bindings().remove(0);
-    let store = std::sync::Arc::new(std::sync::Mutex::new(desk.store()));
-    let direct = icedtea_registry::Registry::direct(store);
-    set(&direct, "spawn:foot", &combo).expect("set");
-    drop(direct);
-    desk.store().stamp_schema_version(1).expect("stamp");
-    drop(desk.serve(&[]));
-    assert_eq!(load().len(), default_bindings().len() + 1);
+            // By now unset means the default, also once something can be imported.
+            desk.store().unset(&path_for("workspace:3")).expect("unset");
+            if !stamped {
+                std::fs::remove_file(desk.path("config.redb")).unwrap();
+            }
+            drop(desk.serve(&[]));
+            drop(desk.serve(&[]));
+            assert!(bound().contains(&"workspace:3".to_string()), "{what}");
+        }
+    }
 }
 
 /// What is stored but cannot be read is not lost to an import, nor does it stop

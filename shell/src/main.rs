@@ -19,8 +19,9 @@ use icedtea_shell::panel::{self, Msg, Offline, PanelModel};
 use icedtea_shell::style;
 use icedtea_shell::taskbar::CompositorUpdate;
 use icedtea_ui::text::FontDatabase;
+use icedtea_ui::view::app::AppError;
 use icedtea_ui::view::{App, Inbox, InboxSender, PopupEvent};
-use icedtea_ui::window::Window;
+use icedtea_ui::window::{SurfaceError, Window};
 
 fn main() {
     // Before anything else: this process may be a helper, for one icon.
@@ -32,9 +33,25 @@ fn main() {
         )
         .init();
     if let Err(err) = run() {
+        if is_disconnect(err.as_ref()) {
+            tracing::info!(%err, "the compositor is gone; icedtea-shell ends");
+            std::process::exit(COMPOSITOR_GONE);
+        }
         tracing::error!(%err, "icedtea-shell exited");
         std::process::exit(1);
     }
+}
+
+/// The exit status if the compositor is gone, as it is after a logout. The unit takes it
+/// for no failure, but starts the shell again: after a crash there is another one.
+const COMPOSITOR_GONE: i32 = 75;
+
+fn is_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
+    let surface = match err.downcast_ref::<AppError>() {
+        Some(AppError::Surface(err)) => Some(err),
+        _ => err.downcast_ref::<SurfaceError>(),
+    };
+    surface.is_some_and(SurfaceError::is_disconnect)
 }
 
 /// Drain `rx` on its own thread, wrapping each value into a `Msg` for the

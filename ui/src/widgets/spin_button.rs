@@ -409,6 +409,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             if !cx.focus.focus().is_some_and(|node| node.ptr_eq(cx.node)) {
                 return Vec::new();
             }
+            // Sideways, or the end of a gesture.
+            if scroll.dy == 0.0 {
+                return Vec::new();
+            }
             let steps = if scroll.dy > 0.0 { -1 } else { 1 };
             let before = self.adj.value;
             self.end_typing();

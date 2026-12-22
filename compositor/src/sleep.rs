@@ -75,6 +75,12 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
     let reload = ask.commands.clone();
     let wake = ask.wake.try_clone();
     let followed = icedtea_registry_schema::power::follow(registry, move |policy| {
+        if let Some(is_damaged) = is_locker_damaged(&policy) {
+            let _ = reload.send(DbCommand::LockerDamaged(is_damaged));
+            if let Ok(wake) = &wake {
+                crate::backend::wake(wake);
+            }
+        }
         if learn(&known, policy) && !std::mem::replace(&mut has_config, true) {
             let _ = reload.send(DbCommand::ReloadConfig);
             if let Ok(wake) = &wake {
@@ -218,6 +224,14 @@ fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) ->
     }
 }
 
+/// Whether there is no locker because what names it is damaged, if that is known.
+fn is_locker_damaged(policy: &Result<Policy, RegistryError>) -> Option<bool> {
+    match policy {
+        Ok(_) => Some(false),
+        Err(err) => is_damage(err).then_some(true),
+    }
+}
+
 /// Whether to lock before sleep by this policy, `None` if it is not known.
 fn is_wanted(policy: Option<&Power>) -> bool {
     policy.is_none_or(|power| power.lock_before_sleep && power.locker_command.is_some())
@@ -320,6 +334,8 @@ mod tests {
         assert!(is_wanted(Some(&locker(Some("swaylock"), true))));
         assert!(!is_wanted(Some(&locker(None, true))));
         assert!(!is_wanted(Some(&locker(Some("swaylock"), false))));
+        let away = Err(RegistryError::Unavailable("away".to_string()));
+        assert_eq!(is_locker_damaged(&away), None, "what was known holds");
     }
 
     /// The machine does not sleep with the desktop on its screens for a setting that is
@@ -355,6 +371,9 @@ mod tests {
                 };
                 if !is_later {
                     damage();
+                    let policy = Policy::load(&registry, None);
+                    let is_locker = Some(path == LOCKER_COMMAND);
+                    assert_eq!(is_locker_damaged(&policy), is_locker, "{path}");
                 }
                 // As `follow` does it, which would look again only after a while: nobody
                 // says of this store that it has changed.

@@ -1589,6 +1589,35 @@ fn managed_transient_dialog_is_centered_over_its_parent() {
         parent_geo
     );
 
+    // The bar is hidden while the parent is fullscreen, and its dialog, which is on
+    // top of it, does not bring the bar back.
+    // Mutation check: have `State::is_of_fullscreen` look at the dialog alone.
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut at_the_top = |before: Option<[u8; 3]>| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let now = screen.capture().rgb(5, 5);
+            if Some(now) != before || Instant::now() > deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let without = at_the_top(None);
+    let _bar = TestClient::map_layer_panel(&comp.socket, 30);
+    let bar = at_the_top(Some(without));
+    assert_ne!(bar, without);
+    comp.send(DbCommand::Fullscreen(parent_win.id, true));
+    comp.send(DbCommand::Focus(dialog_win.id));
+    assert_ne!(at_the_top(Some(bar)), bar, "the bar is over the parent");
+    std::thread::sleep(Duration::from_millis(500));
+    let dialog_now = poll_named_window(&comp, DIALOG_TITLE, Duration::from_secs(15));
+    assert!(
+        dialog_now.is_some_and(|w| w.focused),
+        "the dialog is on top"
+    );
+    assert_ne!(at_the_top(Some(bar)), bar, "the dialog brings the bar back");
+
     conn.destroy_window(dialog).expect("destroy dialog");
     conn.destroy_window(parent).expect("destroy parent");
     conn.flush().expect("flush destroy");
