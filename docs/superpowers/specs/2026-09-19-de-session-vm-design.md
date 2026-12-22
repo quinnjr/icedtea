@@ -166,6 +166,7 @@ process shows the desktop, or leaves the user without a way on.
 | Event | Outcome |
 |---|---|
 | The locker crashes, exits 1, exits 0 without unlocking, or is killed | black, then a new locker |
+| It runs and shows nothing for 5 s, longer each time | ended, then a new one |
 | It cannot be started, or none is configured | black, then the notice; attempts go on if there is one to start |
 | It fails before it has locked | tried again, five times in all; the desktop is still open |
 | The compositor crashes while locked or while locking | it comes back locked, black, and gets a locker |
@@ -183,7 +184,8 @@ process shows the desktop, or leaves the user without a way on.
 a locker that the session is locked only when every output is covered, those that
 are off included, hence the lighting; that goes once `wlr` leaves them out. Nor does
 it pass on when a frame is presented: the compositor takes that from an output
-asking for the next one. It also draws every lock surface at the origin of the layout and in physical pixels,
+asking for the next one. And it never tells a locker that asked while there was
+no output, as when another console is in front, which hence hangs. It also draws every lock surface at the origin of the layout and in physical pixels,
 which only `wlr` can change: with several outputs, or a scale, the lock screen
 works but is misplaced.
 

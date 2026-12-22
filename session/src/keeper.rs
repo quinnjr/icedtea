@@ -15,9 +15,10 @@ use crate::wm_client::LockScreen;
 
 /// How often to look for a compositor that is being restarted.
 const RECONNECT_POLL: Duration = Duration::from_secs(1);
-/// How often to look after a lock screen that is not our child, like one that
-/// put itself in the background, whose end nobody tells us about.
-const FOREIGN_POLL: Duration = Duration::from_secs(5);
+/// How often to look after a lock screen. One that is not our child, like one
+/// that put itself in the background, may end, and any may stop to show.
+const SHOWN_POLL: Duration = Duration::from_secs(5);
+const SHOWN: LockScreen = LockScreen::Locked { shown: true };
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A lock screen that lasted this long did start.
@@ -25,6 +26,10 @@ const STARTED: Duration = Duration::from_secs(10);
 /// How often to try to lock a session that was to be locked and is not. An
 /// already locked one is never given up on.
 const LOCK_ATTEMPTS: u32 = 5;
+/// How long a locker may run without a lock screen before it is taken to hang.
+/// Each time that it was too short for one, the next gets twice as long.
+const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE_MAX: Duration = Duration::from_secs(40);
 
 /// What happened since the last look.
 #[derive(Debug, Default)]
@@ -102,6 +107,8 @@ impl Bell {
 pub enum Next {
     /// Start a locker, then look again.
     Spawn,
+    /// End the locker that is running, which hangs, then look again.
+    End,
     /// Look again when something happens, or after this long.
     Wait(Option<Duration>),
 }
@@ -116,6 +123,9 @@ pub struct Keeper {
     unreachable: bool,
     failures: u32,
     retry_at: Option<Instant>,
+    /// Since when a locker of ours runs that shows nothing.
+    blank_since: Option<Instant>,
+    patience: Duration,
 }
 
 impl Default for Keeper {
@@ -126,6 +136,8 @@ impl Default for Keeper {
             unreachable: false,
             failures: 0,
             retry_at: None,
+            blank_since: None,
+            patience: PATIENCE,
         }
     }
 }
@@ -169,6 +181,19 @@ impl Keeper {
         self.retry_at = Some(now + backoff.min(BACKOFF_MAX));
     }
 
+    /// What to do about a locker that runs and shows nothing.
+    fn blank(&mut self, now: Instant) -> Next {
+        let since = *self.blank_since.get_or_insert(now);
+        let left = self.patience.saturating_sub(now - since);
+        if !left.is_zero() {
+            return Next::Wait(Some(left));
+        }
+        tracing::error!("the locker runs and shows nothing; ending it");
+        self.blank_since = None;
+        self.patience = (self.patience * 2).min(PATIENCE_MAX);
+        Next::End
+    }
+
     /// Decide. `running` is whether a locker of ours is.
     pub fn next(&mut self, screen: LockScreen, running: bool, now: Instant) -> Next {
         if screen == LockScreen::Unreachable {
@@ -184,11 +209,17 @@ impl Keeper {
             .retry_at
             .map(|at| at.saturating_duration_since(now))
             .filter(|wait| !wait.is_zero());
+        if !running || screen == SHOWN {
+            self.blank_since = None;
+        }
         match screen {
             LockScreen::Unreachable | LockScreen::Unlocked => {
                 self.may_be_locked = false;
-                if running || self.attempts == 0 {
+                if self.attempts == 0 {
                     return Next::Wait(None);
+                }
+                if running {
+                    return self.blank(now);
                 }
                 if due.is_some() {
                     return Next::Wait(due);
@@ -203,10 +234,11 @@ impl Keeper {
             LockScreen::Locked { shown } => {
                 self.may_be_locked = true;
                 self.attempts = 0;
-                if running {
-                    Next::Wait(None)
-                } else if shown {
-                    Next::Wait(Some(FOREIGN_POLL))
+                if shown {
+                    self.patience = PATIENCE;
+                    Next::Wait(Some(SHOWN_POLL))
+                } else if running {
+                    self.blank(now)
                 } else if due.is_some() {
                     Next::Wait(due)
                 } else {
@@ -222,7 +254,6 @@ mod tests {
     use super::*;
 
     const LOCKED: LockScreen = LockScreen::Locked { shown: false };
-    const SHOWN: LockScreen = LockScreen::Locked { shown: true };
 
     fn exited(keeper: &mut Keeper, lived: Duration, now: Instant) {
         let news = News {
@@ -237,7 +268,7 @@ mod tests {
         let mut keeper = Keeper::default();
         let mut now = Instant::now();
         assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
-        assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(None));
+        assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(Some(PATIENCE)));
         let mut waits = Vec::new();
         for _ in 0..12 {
             exited(&mut keeper, Duration::ZERO, now);
@@ -263,6 +294,40 @@ mod tests {
         assert_eq!(keeper.next(LockScreen::Unlocked, false, now), Next::Spawn);
     }
 
+    /// `wlr` 0.20.39 never tells a locker of its lock that asked while there was
+    /// no output, as when another console is in front.
+    #[test]
+    fn a_locker_that_shows_nothing_is_ended_with_growing_patience() {
+        let request = News {
+            lock_requested: true,
+            ..News::default()
+        };
+        for screen in [LOCKED, LockScreen::Unlocked] {
+            let mut keeper = Keeper::default();
+            keeper.hear(&request, Instant::now());
+            let mut now = Instant::now();
+            for patience in [5, 10, 20, 40, 40].map(Duration::from_secs) {
+                let wait = Next::Wait(Some(patience));
+                assert_eq!(keeper.next(screen, true, now), wait);
+                now += patience;
+                assert_eq!(keeper.next(screen, true, now), Next::End);
+                assert_eq!(keeper.next(screen, false, now), Next::Spawn);
+                keeper.hear(&request, now);
+            }
+            // One that shows is left alone, and what it was before is forgotten.
+            let poll = Next::Wait(Some(SHOWN_POLL));
+            assert_eq!(
+                keeper.next(LOCKED, true, now),
+                Next::Wait(Some(PATIENCE_MAX))
+            );
+            now += PATIENCE;
+            assert_eq!(keeper.next(SHOWN, true, now), poll);
+            now += PATIENCE_MAX;
+            assert_eq!(keeper.next(SHOWN, true, now), poll);
+            assert_eq!(keeper.next(LOCKED, true, now), Next::Wait(Some(PATIENCE)));
+        }
+    }
+
     #[test]
     fn a_locker_that_did_run_is_replaced_at_once() {
         let mut keeper = Keeper::default();
@@ -276,7 +341,7 @@ mod tests {
     fn a_compositor_that_comes_back_is_waited_for_and_starts_afresh() {
         let mut keeper = Keeper::default();
         let now = Instant::now();
-        assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(None));
+        assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
         for _ in 0..8 {
             keeper.failed(now);
         }
@@ -337,7 +402,7 @@ mod tests {
     fn a_locker_in_the_background_is_watched() {
         let mut keeper = Keeper::default();
         let now = Instant::now();
-        let poll = Next::Wait(Some(FOREIGN_POLL));
+        let poll = Next::Wait(Some(SHOWN_POLL));
         assert_eq!(keeper.next(SHOWN, false, now), poll);
         assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
     }

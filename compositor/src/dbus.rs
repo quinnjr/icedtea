@@ -656,7 +656,7 @@ impl CompositorInterface {
         self.is_locked_within(self.reply_budget)
     }
     /// Whether the session is locked, and whether a lock screen is there to
-    /// unlock it. One that is locked without is waiting for the session daemon
+    /// unlock it, or no output to have one on. One that is locked without is waiting for the session daemon
     /// to start one. Unlike `is_locked`, no answer from the loop is an error:
     /// who starts lock screens must not take it for unlocked. Open to the
     /// session for the same reasons.

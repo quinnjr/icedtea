@@ -637,6 +637,13 @@ impl LockFlow {
         let screen = self.wm.lock_screen();
         match keeper.next(screen, self.locker_running(), Instant::now()) {
             Next::Wait(timeout) => timeout,
+            Next::End => {
+                let slot = self.state().locker.take();
+                if let Some(mut slot) = slot {
+                    self.terminate_locker(&mut *slot.child);
+                }
+                Some(Duration::ZERO)
+            }
             Next::Spawn if self.locker_command.is_none() => {
                 tracing::error!(
                     "the session is locked, and there is no locker_command to unlock it with"

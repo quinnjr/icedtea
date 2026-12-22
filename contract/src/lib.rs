@@ -42,7 +42,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   `SessionLockChanged(bool)` signal. Both shipped additively at revision
 ///   `6` (which deliberately did not bump for them); this revision only
 ///   records them in the ledger so a client can discover the surface.
-/// * `8` -- `LockScreen()->(bb)` (locked, and a lock screen is shown) and
+/// * `8` -- `LockScreen()->(bb)` (locked, and a lock screen is shown or no output is on) and
 ///   `WaylandDisplay()->(s)`, for a session daemon that outlives a compositor.
 ///   `IsLocked` and `SessionLockChanged(true)` wait until no screen shows the
 ///   desktop any more; `LockScreen` tells of the lock from its request on.

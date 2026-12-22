@@ -5447,7 +5447,6 @@ impl SessionLockClient {
             state.session_lock_manager.is_some(),
             "compositor did not advertise ext_session_lock_manager_v1"
         );
-        assert!(state.output.is_some(), "compositor advertised no wl_output");
         SessionLockClient {
             conn,
             queue,

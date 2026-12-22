@@ -158,6 +158,14 @@ fn a_locker_that_is_killed_from_outside_is_replaced() {
 
 /// Each compositor that is started again may have another socket.
 #[test]
+fn a_locker_that_hangs_is_replaced() {
+    let session = Session::new(LOCKED, "exec sleep 60");
+    session.wait_for_lockers(2);
+    session.wm.set(SHOWN);
+    assert_eq!(session.unlocks(), 0);
+}
+
+#[test]
 fn a_restarted_compositor_gets_a_locker_on_its_own_socket() {
     let session = Session::new(LOCKED, "exec sleep 60");
     let first = session.wait_for_lockers(1);
