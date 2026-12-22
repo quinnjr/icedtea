@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH};
 use icedtea_settings::app::Msg;
-use icedtea_settings::ipc::reload::spawn_watch_on_bus;
+use icedtea_settings::ipc::reload::{
+    Answer, ReloadRequest, spawn_watch_on_bus, spawn_worker_on_bus,
+};
 use icedtea_ui::view::Inbox;
 
 /// How long a freshly spawned `dbus-daemon` gets to print its address.
@@ -198,4 +200,75 @@ fn a_signal_with_a_different_member_is_not_forwarded() {
         inbox.try_recv().is_none(),
         "a non-ConfigReloaded member must not be forwarded"
     );
+}
+
+/// Tells of each `ReloadConfig`, and answers it when it is let.
+struct SlowCompositor(
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+);
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl SlowCompositor {
+    fn reload_config(&self) {
+        let _ = self.0.send(());
+        let _ = self.1.recv();
+    }
+}
+
+/// The window is closed while the compositor does not answer: what waits is saved before
+/// it is asked again, which it is once.
+// Mutation check: reload after each.
+#[test]
+fn what_waits_when_the_window_is_closed_is_saved_before_the_next_reload() {
+    let Some(bus) = PrivateBus::spawn() else {
+        eprintln!("LEXSKIP: no dbus-daemon");
+        return;
+    };
+    let (called, is_called) = crossbeam_channel::unbounded();
+    let (answer, may_answer) = crossbeam_channel::unbounded();
+    let _compositor = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .and_then(|it| it.serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer)))
+        .and_then(|it| it.name(COMPOSITOR_BUS_NAME))
+        .and_then(|it| it.build())
+        .expect("a compositor");
+    let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+    let store = std::sync::Mutex::new(store.expect("a store"));
+    let registry = icedtea_registry::Registry::direct(std::sync::Arc::new(store));
+    let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
+    let (requests, received) = crossbeam_channel::unbounded();
+    let worker = spawn_worker_on_bus(received, Some(bus.address.clone())).expect("a worker");
+    let mut cfg = icedtea_registry_schema::default_config();
+    let mut apply = |accent: &str| {
+        let since = vec![cfg.clone()];
+        cfg.appearance.palette.accent = accent.to_string();
+        let cfg = std::sync::Arc::new(cfg.clone());
+        let request = ReloadRequest::Apply {
+            answer: Answer::new(Some(tx.clone()), cfg.clone()),
+            cfg,
+            since,
+            registry: registry.clone(),
+        };
+        requests.send(request).expect("queue it");
+    };
+    apply("#000001");
+    is_called.recv_timeout(REACT).expect("the first reload");
+    apply("#000002");
+    apply("#000003");
+    requests.send(ReloadRequest::Shutdown).expect("queue it");
+    answer.send(()).expect("answer");
+    is_called.recv_timeout(REACT).expect("the last reload");
+    let stored = icedtea_registry_schema::Config::load(&registry).expect("read back");
+    assert_eq!(stored.appearance.palette.accent, "#000003");
+    // Whatever else it asks for.
+    drop(answer);
+    worker.join().expect("it stops");
+    assert!(is_called.is_empty(), "one reload for all that waited");
+    for _ in 0..3 {
+        let answer = inbox.try_recv();
+        assert!(
+            matches!(answer, Some(Msg::Applied { result: Ok(_), .. })),
+            "{answer:?}"
+        );
+    }
 }

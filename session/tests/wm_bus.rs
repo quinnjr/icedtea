@@ -21,10 +21,14 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
-use icedtea_session::wm_client::{LockState, WmClient, ZbusWmClient, version_mismatch};
+use icedtea_session::wm_client::{
+    COMPOSITOR_CALL_TIMEOUT, LockState, WmClient, ZbusWmClient, version_mismatch,
+};
 
 /// How long a freshly spawned `dbus-daemon` gets to print its address.
 const BUS_BOOT: Duration = Duration::from_secs(5);
+/// The version of a compositor that does not answer when it is asked for it.
+const STALLS: u32 = u32::MAX;
 const NO_BUS: &str = "no dbus-daemon (could not start a private session bus)";
 
 /// A private session-bus instance this test owns outright, killed on drop.
@@ -81,7 +85,10 @@ impl CompositorStub {
     }
 
     #[zbus(property)]
-    fn version(&self) -> u32 {
+    async fn version(&self) -> u32 {
+        if self.version == STALLS {
+            std::future::pending::<()>().await;
+        }
         self.version
     }
 }
@@ -174,6 +181,25 @@ fn wait_until(
         emit();
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The daemon starts all the same.
+// Mutation check: read the version through a proxy that caches.
+#[test]
+fn a_compositor_that_stalls_does_not_block_the_daemon() {
+    let test = "a_compositor_that_stalls_does_not_block_the_daemon";
+    let Some(fake) = fake_compositor(test, STALLS, true) else {
+        return;
+    };
+    let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
+        .and_then(|bus| bus.method_timeout(COMPOSITOR_CALL_TIMEOUT).build())
+        .expect("build the client connection");
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(ZbusWmClient::with_connection(conn).is_locked());
+    });
+    let is_locked = is_done.recv_timeout(Duration::from_secs(10));
+    assert_eq!(is_locked, Ok(true));
 }
 
 /// A retained subscriber records the compositor's changes in order, and a

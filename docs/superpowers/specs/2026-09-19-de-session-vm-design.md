@@ -213,7 +213,9 @@ that but the person in front of it. So what the user can do does not depend on i
   again, with a growing delay, but not during a suspend. If nothing has locked
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
-  after the resume. The daemon always asks for the lock, looks for it, and only then
+  after the resume. If logind waits for less than usual, so does the compositor: for a
+  third of what is left after that half second, so that its lock is on the screen in
+  time. The daemon always asks for the lock, looks for it, and only then
   lets go of its inhibitor, also if it has no thread to wait on. That bounds a
   pre-sleep lock. An idle lock is bounded by the 60 s above, five times over, after
   which the user is told.

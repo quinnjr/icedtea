@@ -16,6 +16,7 @@ use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
 use zbus::blocking::Connection;
+use zbus::zvariant::OwnedValue;
 
 /// First delay between lock-change re-subscription attempts.
 const LOCK_CHANGED_BACKOFF: Duration = Duration::from_millis(500);
@@ -210,14 +211,17 @@ impl ZbusWmClient {
     /// property is absent or unreadable — itself reported as a mismatch by
     /// [`version_mismatch`].
     pub fn read_contract_version(&self) -> Option<u32> {
-        let proxy = zbus::blocking::Proxy::new(
-            &self.conn,
-            COMPOSITOR_BUS_NAME,
+        // Not through a proxy that caches: to fill that takes a call without a time limit.
+        let get = (COMPOSITOR_IFACE, "Version");
+        let reply = self.conn.call_method(
+            Some(COMPOSITOR_BUS_NAME),
             COMPOSITOR_PATH,
-            COMPOSITOR_IFACE,
-        )
-        .ok()?;
-        proxy.get_property::<u32>("Version").ok()
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &get,
+        );
+        let version = reply.ok()?.body().deserialize::<OwnedValue>().ok()?;
+        version.try_into().ok()
     }
 
     fn call(&self, member: &str) -> zbus::Result<zbus::Message> {

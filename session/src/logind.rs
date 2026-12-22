@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::blocking::Connection;
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
 /// Named the daemon claims in the `who` field of every `Inhibit` call.
@@ -40,12 +42,7 @@ pub const POWER_ACTION_INTERACTIVE: bool = false;
 /// in-flight `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
 pub const LOGIND_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 
-/// How long logind waits for a `delay` inhibitor (`InhibitDelayMaxSec`), if it does not
-/// say. Then it sleeps all the same.
-pub const INHIBIT_DELAY_MAX: Duration = Duration::from_secs(5);
-/// How much sooner than that an inhibitor counts as of no use any more: logind began to
-/// count before we heard of the sleep.
-pub const INHIBIT_MARGIN: Duration = Duration::from_millis(500);
+pub use icedtea_registry_schema::power::{INHIBIT_DELAY_MAX, INHIBIT_MARGIN};
 
 /// `what` for the sleep delay inhibitor (spec Decision 5).
 pub const SLEEP_INHIBIT_WHAT: &str = "sleep";
@@ -236,7 +233,7 @@ impl SleepInhibitor {
     pub fn acquire(logind: &(dyn Logind + Send + Sync)) -> io::Result<Self> {
         Ok(Self {
             _fd: logind.inhibit(SLEEP_INHIBIT_WHAT, SLEEP_INHIBIT_WHY, InhibitMode::Delay)?,
-            holds_for: logind.inhibit_delay_max().saturating_sub(INHIBIT_MARGIN),
+            holds_for: inhibitor_holds_for(logind.inhibit_delay_max()),
         })
     }
 }
@@ -303,7 +300,10 @@ impl ZbusLogind {
     }
 
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
-        ManagerProxyBlocking::new(&self.conn)
+        // To fill the cache takes a call that has no time limit.
+        ManagerProxyBlocking::builder(&self.conn)
+            .cache_properties(CacheProperties::No)
+            .build()
     }
 
     fn session(&self) -> zbus::Result<SessionProxyBlocking<'_>> {
@@ -756,7 +756,9 @@ fn supervise_signal_loop(
     supervise_with(
         SUPERVISE_POLICY,
         || {
-            let conn = zbus::blocking::Connection::system()?;
+            let conn = zbus::blocking::connection::Builder::system()?
+                .method_timeout(LOGIND_CALL_TIMEOUT)
+                .build()?;
             let stream = zbus::block_on(subscribe(conn.inner()))?;
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());

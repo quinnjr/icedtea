@@ -23,7 +23,7 @@ use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
 
 use crate::logind::Logind;
-use crate::wm_client::{LockState, WmClient};
+use crate::wm_client::{COMPOSITOR_CALL_TIMEOUT, LockState, WmClient};
 
 /// How long `Lock()` waits for the compositor to confirm the session actually
 /// locked before replying with an error. `Session.Lock` only *sets*
@@ -117,12 +117,11 @@ impl BusCallerAuth {
 
     /// Open a short-lived connection to resolve a caller's credentials.
     fn open(&self) -> zbus::Result<Connection> {
-        match &self.address {
-            Some(address) => {
-                zbus::blocking::connection::Builder::address(address.as_str())?.build()
-            }
-            None => Connection::session(),
-        }
+        let bus = match &self.address {
+            Some(address) => zbus::blocking::connection::Builder::address(address.as_str())?,
+            None => zbus::blocking::connection::Builder::session()?,
+        };
+        bus.method_timeout(COMPOSITOR_CALL_TIMEOUT).build()
     }
 }
 
@@ -390,6 +389,7 @@ pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
     // `serve_at`, not `object_server().at()`: calls that came right after the name
     // was claimed could get lost with that, and their callers wait for ever.
     let conn = zbus::blocking::connection::Builder::session()?
+        .method_timeout(COMPOSITOR_CALL_TIMEOUT)
         .serve_at(SESSION_PATH, SessionInterface::new(logind, wm))?
         .build()?;
     // By default a name that is taken is waited for, and that is no error.

@@ -1400,7 +1400,9 @@ impl LockFlow {
                 state.sleep_retry = Some((failures.saturating_add(1), Instant::now() + wait));
                 tracing::warn!(
                     %err,
-                    "could not take the sleep delay inhibitor; lock-before-sleep is off until then"
+                    ?wait,
+                    "could not take the sleep delay inhibitor; asking for it again after that, \
+                     and lock-before-sleep is off until then"
                 );
                 Some(wait)
             }
@@ -2631,6 +2633,7 @@ mod tests {
     fn a_refused_inhibitor_is_asked_for_again() {
         let logind = Arc::new(FaultyLogind::new(RecordingLogind::new("/session")));
         logind.fail_delay_inhibits(2);
+        let start = Instant::now();
         let flow = Arc::new(LockFlow::with_timing(
             logind.clone(),
             Arc::new(RecordingWm::new(false)),
@@ -2642,9 +2645,8 @@ mod tests {
         flow.keep_locked().expect("the keeper");
         let asked = || inhibit_count(&logind.calls(), InhibitMode::Delay);
         let is_armed = || flow.state().sleep.is_some();
-        let start = Instant::now();
         assert!(wait_until(is_armed, Duration::from_secs(10)));
-        assert!(start.elapsed() >= Duration::from_millis(1400));
+        assert!(start.elapsed() >= Duration::from_millis(1500));
         flow.bell.look();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(asked(), 3);

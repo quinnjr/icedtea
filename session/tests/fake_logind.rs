@@ -15,13 +15,13 @@
 //! — **CI must provide `dbus-daemon` for these to run**.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_session::logind::{
-    INHIBIT_DELAY_MAX, INHIBIT_WHO, InhibitMode, Logind, LogindEvents, SharedLogindEvents,
-    ZbusLogind, run_signal_loop_on,
+    INHIBIT_DELAY_MAX, INHIBIT_MARGIN, INHIBIT_WHO, InhibitMode, LOGIND_CALL_TIMEOUT, Logind,
+    LogindEvents, SharedLogindEvents, SleepInhibitor, ZbusLogind, run_signal_loop_on,
 };
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
 
@@ -46,6 +46,8 @@ struct Recorded {
     unlocks: AtomicUsize,
     /// `None` is a logind that does not say.
     inhibit_delay_max_usec: Mutex<Option<u64>>,
+    /// It does not answer when it is asked for that.
+    stalls: AtomicBool,
 }
 
 /// `org.freedesktop.login1.Manager` at [`MANAGER_PATH`].
@@ -89,7 +91,10 @@ impl ManagerIface {
     }
 
     #[zbus(property, name = "InhibitDelayMaxUSec")]
-    fn inhibit_delay_max_usec(&self) -> zbus::fdo::Result<u64> {
+    async fn inhibit_delay_max_usec(&self) -> zbus::fdo::Result<u64> {
+        if self.recorded.stalls.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let max = *self.recorded.inhibit_delay_max_usec.lock().unwrap();
         max.ok_or_else(|| zbus::fdo::Error::UnknownProperty("no such".to_string()))
     }
@@ -338,6 +343,32 @@ fn how_long_sleep_can_be_held_up_is_asked_each_time() {
         *fake.recorded.inhibit_delay_max_usec.lock().unwrap() = says;
         assert_eq!(logind.inhibit_delay_max(), max);
     }
+}
+
+/// It grants the inhibitor, and then answers nothing more.
+// Mutation check: let the proxy cache.
+#[test]
+fn a_logind_that_stalls_does_not_block_the_daemon() {
+    let Some(fake) = fake_logind("a_logind_that_stalls_does_not_block_the_daemon") else {
+        return;
+    };
+    fake.recorded.stalls.store(true, Ordering::SeqCst);
+    let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
+        .and_then(|bus| bus.method_timeout(LOGIND_CALL_TIMEOUT).build())
+        .expect("build the client connection");
+    let logind = ZbusLogind::with_connection(conn, None, 4242).expect("resolve the session");
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let inhibitor = SleepInhibitor::acquire(&logind);
+        let _ = done.send(inhibitor.map(|inhibitor| inhibitor.holds_for));
+    });
+    let holds_for = is_done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("it is not waited for without end");
+    assert_eq!(
+        holds_for.expect("it is held"),
+        INHIBIT_DELAY_MAX - INHIBIT_MARGIN
+    );
 }
 
 /// All four power actions reach logind with `interactive == false`: a change
