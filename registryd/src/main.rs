@@ -37,6 +37,17 @@ fn main() {
         .map(|w| PathBuf::from(&w[1]))
         .unwrap_or_else(default_db_path);
 
+    // Before the store: the daemon that serves it keeps the file locked, so that
+    // opening it would fail, and a failure is restarted.
+    match service::is_served() {
+        Ok(false) => {}
+        Ok(true) => already_served(),
+        Err(err) => {
+            eprintln!("icedtea-registryd: fatal D-Bus error: {err}");
+            std::process::exit(1);
+        }
+    }
+
     let store = match Store::open(&db_path, icedtea_registry_schema::schema()) {
         Ok(store) => store,
         Err(err) => {
@@ -64,10 +75,8 @@ fn main() {
     let _dbus = match service::spawn(store, changes_rx, changes_tx) {
         Ok(conn) => conn,
         Err(SpawnError::NameTaken(msg)) => {
-            // A second registry daemon is already serving. Fatal but clean:
-            // exit 0 so systemd does not respawn us into a crash loop.
-            eprintln!("icedtea-registryd: {msg}");
-            std::process::exit(0);
+            tracing::debug!("{msg}");
+            already_served();
         }
         Err(SpawnError::Bus(err)) => {
             eprintln!("icedtea-registryd: fatal D-Bus error: {err}");
@@ -78,6 +87,13 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+/// Another registry daemon is serving. Fatal but clean: exit 0 so systemd does
+/// not respawn us into a crash loop.
+fn already_served() -> ! {
+    eprintln!("icedtea-registryd: another registry daemon is already serving");
+    std::process::exit(0);
 }
 
 fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
