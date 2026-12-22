@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use icedtea_contract::ClipEntry;
 use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
-    BoxExt, ImageExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from, center_box,
-    image_named, label, scrolled_window, search_entry,
+    BoxExt, ImageExt, LabelExt, ScrolledWindowExt, SearchEntryExt, box_, button, button_from,
+    center_box, image_named, label, scrolled_window, search_entry,
 };
 use icedtea_ui::view::{Cmd, InboxSender, View};
 use icedtea_ui::widgets::{Orientation, Policy};
@@ -527,7 +528,8 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         Msg::PopoverOpened(key) => {
             m.open_popover = Some(key);
             m.open_popover_cell.set(Some(key));
-            Cmd::None
+            // The popover has the keyboard: typing searches from the start.
+            Cmd::FocusId(CLIP_SEARCH.to_owned())
         }
         Msg::PopoverDismissed(key) => {
             // Only for the key that was dismissed: a stale `popup_done` for a
@@ -748,6 +750,9 @@ pub fn next_minute_wait(second: u8) -> u64 {
         n => n,
     }
 }
+
+/// The clipboard popover's search field.
+const CLIP_SEARCH: &str = "clip_search";
 
 /// The size of every icon on the bar, in px.
 const BAR_ICON_PX: i32 = 16;
@@ -1001,11 +1006,15 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
             box_(
                 Orientation::Horizontal,
                 [
-                    button(&preview)
-                        .id(&format!("history_open_{id}"))
-                        .hexpand(true)
-                        .halign(Align::Start)
-                        .on_click(Msg::ClipActivated(id)),
+                    button_from(
+                        label(&preview)
+                            .ellipsize(Ellipsize::End)
+                            .xalign(0.0)
+                            .hexpand(true),
+                    )
+                    .id(&format!("history_open_{id}"))
+                    .hexpand(true)
+                    .on_click(Msg::ClipActivated(id)),
                     button(if pinned { "unpin" } else { "pin" })
                         .id(&format!("history_pin_{id}"))
                         .on_click(Msg::ClipPinToggled {
@@ -1018,6 +1027,7 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
                 ],
             )
             .key(id)
+            .halign(Align::Fill)
             .id(&format!("history_{id}"))
         })
         .collect();
@@ -1025,19 +1035,25 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
         Orientation::Vertical,
         [
             search_entry(query)
-                .id("clip_search")
+                .id(CLIP_SEARCH)
                 .placeholder("Search clipboard")
                 .on_change(|text: &str| Msg::ClipSearch(text.to_owned())),
-            scrolled_window(box_(Orientation::Vertical, rows).id("history"))
-                .id("history_scroller")
-                .hscrollbar_policy(Policy::Never)
-                .vscrollbar_policy(Policy::Automatic)
-                .scroll_reset(query)
-                .halign(Align::Fill)
-                .vexpand(true),
+            scrolled_window(
+                box_(Orientation::Vertical, rows)
+                    .id("history")
+                    .halign(Align::Fill)
+                    .valign(Align::Start),
+            )
+            .id("history_scroller")
+            .hscrollbar_policy(Policy::Never)
+            .vscrollbar_policy(Policy::Automatic)
+            .scroll_reset(query)
+            .halign(Align::Fill)
+            .vexpand(true),
             button("Clear").id("clip_clear").on_click(Msg::ClipCleared),
         ],
     )
+    .halign(Align::Fill)
     .id("popover")
     .vexpand(true)
 }
@@ -2191,10 +2207,7 @@ mod tests {
         assert!(by_id(&body, "history_10").is_some());
         assert!(by_id(&body, "history_11").is_some());
         assert_eq!(
-            by_id(&body, "history_open_10")
-                .expect("row 10's paste button")
-                .props
-                .str(PropName::Label),
+            text(by_id(&body, "history_open_10").expect("row 10's paste button")),
             Some("copied text")
         );
         assert_eq!(

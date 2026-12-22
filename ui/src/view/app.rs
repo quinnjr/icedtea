@@ -1745,6 +1745,9 @@ fn popup_surface<Msg: Clone + 'static>(
         size,
         view: Rc::clone(view),
     };
+    // A popup is as large as whoever opened it said. What does not fit has to
+    // wrap or be shortened: laid out wider, it is cut off at the surface edge.
+    surface.layout.set_root_width_capped(true);
     let described = view();
     let mut cx = BuildCx {
         sheet,
@@ -2974,9 +2977,11 @@ fn drain<M: 'static, Msg: Clone + 'static>(
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
             Cmd::FocusId(id) => {
-                let node = rt
-                    .root
-                    .descendants()
+                // The popup on top first: it is what the user is looking at.
+                let popups = rt.popups.iter().rev().map(|popup| &popup.root);
+                let node = popups
+                    .chain([&rt.root])
+                    .flat_map(Node::descendants)
                     .find(|node| node.id().is_some_and(|have| have.as_str() == id));
                 match node {
                     Some(node) => rt

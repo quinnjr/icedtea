@@ -100,6 +100,11 @@ pub fn restyle(
     styles.clear();
     tree.sync(root)?;
     let mut cx = crate::css::select::MatchCx::new();
+    let definite = |space: taffy::AvailableSpace| match space {
+        taffy::AvailableSpace::Definite(v) => Some(v),
+        _ => None,
+    };
+    let mut room = (definite(available.width), definite(available.height));
     let mut stack: Vec<(Node, Option<std::rc::Rc<ComputedStyle>>)> = vec![(root.clone(), None)];
     while let Some((node, parent)) = stack.pop() {
         let mut computed = ComputedStyle::resolve(sheet, &node, parent.as_deref(), env, &mut cx);
@@ -116,14 +121,16 @@ pub fn restyle(
         // declares the same floor; one that does not now gets it for free,
         // which is the point.
         if parent.is_none() {
+            // On the content box, so without the root's padding and border.
+            room = crate::layout::room_inside(&computed, room);
             let mut root_floor = crate::anim::Overrides::default();
-            if let taffy::AvailableSpace::Definite(w) = available.width {
+            if let Some(w) = room.0 {
                 root_floor.set(
                     crate::css::registry::Prop::MinWidth,
                     crate::css::value::Value::Length(crate::css::value::Length::px(w)),
                 );
             }
-            if let taffy::AvailableSpace::Definite(h) = available.height {
+            if let Some(h) = room.1 {
                 root_floor.set(
                     crate::css::registry::Prop::MinHeight,
                     crate::css::value::Value::Length(crate::css::value::Length::px(h)),
@@ -161,11 +168,7 @@ pub fn restyle(
     // the width only and for a tree that opts in: see
     // `view::render::layout_tree`, which says why the height is then open.
     let mut available = available;
-    let width = match available.width {
-        taffy::AvailableSpace::Definite(v) => Some(v),
-        _ => None,
-    };
-    let cap = tree.root_width_cap(width);
+    let cap = tree.root_width_cap(room.0);
     tree.set_size_cap(root, cap, None);
     if cap.is_some() {
         available.height = taffy::AvailableSpace::MaxContent;

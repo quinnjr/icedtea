@@ -312,6 +312,10 @@ pub struct Viewport {
     pub min_content: (f32, f32),
     /// `max-content-width`/`max-content-height`, px: a cap on a propagating
     /// axis.
+    /// Whether the content is never wider than the viewport: what cannot be
+    /// scrolled sideways (`Policy::Never`) has to shorten its text instead.
+    /// Its natural width is still asked of the parent.
+    pub fit_width: bool,
     pub max_content: (Option<f32>, Option<f32>),
     /// Space kept clear of the content for classic (non-overlay) bars: the
     /// vertical bar's width and the horizontal bar's height, px.
@@ -473,6 +477,23 @@ pub struct LayoutTree {
     /// two different `Node` trees (one torn down, a new one built, its
     /// internal generation counter happening to reach the same value the
     /// old tree was last synced at), which would make `is_synced` wrongly
+/// What a surface of size `surface` leaves inside the padding and border of
+/// its root, which has `style`: the surface is the root's border box, and the
+/// minimums and caps that hold the root to it are on its content box.
+pub(crate) fn room_inside(
+    style: &ComputedStyle,
+    surface: (Option<f32>, Option<f32>),
+) -> (Option<f32>, Option<f32>) {
+    let [top, right, bottom, left] = style.padding(surface.0.unwrap_or(0.0));
+    let border = style.border_widths();
+    let across = left + right + border[1] + border[3];
+    let down = top + bottom + border[0] + border[2];
+    (
+        surface.0.map(|w| (w - across).max(0.0)),
+        surface.1.map(|h| (h - down).max(0.0)),
+    )
+}
+
     /// report the new, never-mirrored tree as already synced.
     synced_generation: Option<(u64, u64)>,
     env: ResolveEnv,
@@ -683,7 +704,8 @@ impl LayoutTree {
     }
 
     /// The anonymous frame: one grid cell that is the viewport's size or the
-    /// content's minimum, whichever is larger.
+    /// content's minimum, whichever is larger; no wider than the viewport if
+    /// it says so ([`Viewport::fit_width`]).
     ///
     /// What differs per axis is what the frame asks of its parent. An axis
     /// that propagates keeps the frame in flow, so the content's size reaches
@@ -697,7 +719,11 @@ impl LayoutTree {
         );
         let mut style = Style {
             display: Display::Grid,
-            grid_template_columns: vec![minmax(min_content(), fr(1.0))],
+            grid_template_columns: vec![if spec.fit_width {
+                minmax(length(0.0), fr(1.0))
+            } else {
+                minmax(min_content(), fr(1.0))
+            }],
             grid_template_rows: vec![minmax(min_content(), fr(1.0))],
             overflow: taffy::geometry::Point {
                 x: taffy::style::Overflow::Scroll,
@@ -1034,7 +1060,8 @@ impl LayoutTree {
     }
 
     /// The width cap [`LayoutTree::set_root_width_capped`] puts on the
-    /// root, for `available`: `None` when the tree has not opted in.
+    /// root, for the `available` room there is in it ([`room_inside`]):
+    /// `None` when the tree has not opted in.
     #[must_use]
     pub fn root_width_cap(&self, available: Option<f32>) -> Option<f32> {
         available.filter(|_| self.root_width_capped)

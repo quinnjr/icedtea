@@ -472,6 +472,109 @@ fn typing_in_the_clipboard_popover_searches_the_history() {
     window.detach();
 }
 
+/// The popover is on the screen whole, whatever was copied: every entry's buttons are
+/// in one line down it, and "Clear" is in the middle. Typing searches from the start.
+// Mutation check: lay a popup out at its content's width, or leave the focus out.
+#[test]
+fn a_long_clipboard_entry_does_not_widen_the_popover() {
+    // "sec", which only the second entry has.
+    const KEY_S: u32 = 31;
+    const KEY_E: u32 = 18;
+    const KEY_C: u32 = 46;
+    for scale in [1.0, 1.25] {
+        let mut panel = Panel::spawn_scaled(Theme::Dark, scale);
+        let mut keyboard = VirtualKeyboardClient::spawn(&panel.compositor.socket);
+        let long = "a sentence that goes on for much longer than the popover is wide ".repeat(4);
+        panel.send(Msg::Clip(Arc::new(ClipUpdate::History(vec![
+            clip_entry(10, &long),
+            clip_entry(11, "second"),
+        ]))));
+        panel.open_clipboard("history_open_10");
+        let width = panel.output().0 as i32;
+        let x = |label: &str| panel.popup_point(label).0;
+        assert!((x("clip_clear") - (width - 160)).abs() <= 1, "{scale}");
+        for part in ["open", "pin", "del"] {
+            let of = |id: u32| x(&format!("history_{part}_{id}"));
+            assert_eq!(of(10), of(11), "{part} at {scale}");
+        }
+        let mut rest = ["open", "pin", "del"].map(|part| x(&format!("history_{part}_10")));
+        rest.sort_unstable();
+        let inside = width - 320 + 10..width - 10;
+        assert!(
+            rest.iter().all(|x| inside.contains(x)),
+            "{rest:?} at {scale}"
+        );
+        shot(&mut panel, &format!("clipboard-{scale}"));
+
+        // A short entry's text is at the left too.
+        let frame = panel.capture_settled();
+        let y = (f64::from(panel.popup_point("history_open_11").1) * scale) as u32;
+        let left = (f64::from(width - 320) * scale) as u32;
+        let ink = |x: &u32| support::pixel(&frame, *x, y).is_some_and(|(r, _, _)| r > 140);
+        let first = (left..left + 320).find(ink).expect("the text");
+        assert!(first < left + 20, "{} px in at {scale}", first - left);
+
+        for key in [KEY_S, KEY_E, KEY_C] {
+            keyboard.key_press(key);
+        }
+        panel.wait_until(
+            |lines| {
+                let has = |row: &str| lines.iter().any(|l| l.starts_with(row));
+                has("popup history_open_11 ") && !has("popup history_open_10 ")
+            },
+            "typing searched without a click on the field",
+        );
+    }
+}
+
+/// Keep what `panel` looks like, for a person to look at, if there is a place for it.
+fn shot(panel: &mut Panel, name: &str) {
+    let Some(dir) = std::env::var_os("ICEDTEA_SHOTS") else {
+        return;
+    };
+    support::write_ppm(
+        &panel.capture_settled(),
+        &std::path::Path::new(&dir).join(format!("{name}.ppm")),
+    );
+}
+
+/// The tooltip of a button is whole, on an output of any scale: as much room below its
+/// text as above.
+// Mutation check: floor a root with padding at the size of its surface.
+#[test]
+fn the_clipboard_tooltip_is_whole() {
+    for scale in [1.0, 1.25] {
+        let mut panel = Panel::spawn_scaled(Theme::Dark, scale);
+        let before = panel.capture_settled();
+        let (x, y) = panel.point("clip");
+        panel.hover(x, y);
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = panel.capture_settled();
+        shot(&mut panel, &format!("tooltip-{scale}"));
+        let px = |v: i32| (f64::from(v) * scale) as u32;
+        // All below the bar that is new, and what of it is text.
+        let mut rows = Vec::new();
+        for y in px(panel::BAR_HEIGHT) + 1..px(panel::BAR_HEIGHT + 60) {
+            let (mut new, mut text) = (false, false);
+            for x in px(panel.output().0 as i32 - 120)..px(panel.output().0 as i32) {
+                let now = support::pixel(&after, x, y).expect("inside");
+                new |= Some(now) != support::pixel(&before, x, y);
+                text |= now.0 > 200 && now.1 > 200 && now.2 > 200;
+            }
+            if new {
+                rows.push(text);
+            }
+        }
+        let above = rows.iter().take_while(|text| !**text).count();
+        let below = rows.iter().rev().take_while(|text| !**text).count();
+        assert!(rows.iter().any(|text| *text), "no tooltip at {scale}");
+        assert!(
+            above.abs_diff(below) <= 4,
+            "{above} above, {below} below at {scale}"
+        );
+    }
+}
+
 /// A history longer than the popover scrolls: the arrow keys show where they
 /// go, past the entries below the edge.
 #[test]
