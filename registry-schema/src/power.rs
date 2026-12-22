@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 
+pub use icedtea_registry::bus::{BACKOFF_MAX, BACKOFF_MIN, backoff};
+
 use crate::{as_bool, as_opt_str, as_opt_u64, fixed, spec, spec_nullable};
 
 pub const LOCKER_COMMAND: &str = "/org/icedtea/power/locker_command";
@@ -38,17 +40,6 @@ pub const INHIBIT_MARGIN: Duration = Duration::from_millis(500);
 #[must_use]
 pub fn inhibitor_holds_for(delay_max: Duration) -> Duration {
     delay_max.saturating_sub(INHIBIT_MARGIN)
-}
-
-/// How long to wait before the first and, in the end, each further try.
-pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
-pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
-
-/// How long to wait after this many failures in a row before trying again, for all that
-/// locking needs.
-#[must_use]
-pub fn backoff(failures: u32) -> Duration {
-    (BACKOFF_MIN * 2u32.pow(failures.min(6))).min(BACKOFF_MAX)
 }
 
 /// What to lock by. Unlike [`Power`], which is what Settings shows, it never takes

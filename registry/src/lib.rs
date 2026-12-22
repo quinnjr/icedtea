@@ -20,6 +20,7 @@ pub mod error;
 pub mod limits;
 pub mod path;
 pub mod service;
+pub mod signals;
 pub mod spec;
 pub mod store;
 pub mod value;
