@@ -108,6 +108,16 @@ impl<Msg: Clone + 'static> TextViewExt<Msg> for View<Msg> {
     }
 }
 
+/// What [`TextViewExt::wrap_mode`] made of a mode; without one, no wrapping.
+fn wrap_mode(prop: &Prop) -> WrapMode {
+    match prop {
+        Prop::Enum(1) => WrapMode::Word,
+        Prop::Enum(2) => WrapMode::Char,
+        Prop::Enum(3) => WrapMode::WordChar,
+        _ => WrapMode::None,
+    }
+}
+
 /// `Kind::TextView`'s controller.
 pub struct TextViewC {
     /// The plain-text buffer.
@@ -406,12 +416,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
             preedit: None,
             undo: UndoStack::new(props.bool(PropName::EnableUndo, true)),
             editable: props.bool(PropName::Editable, true),
-            wrap: match props.get(PropName::Wrap) {
-                Some(Prop::Enum(1)) => WrapMode::Word,
-                Some(Prop::Enum(2)) => WrapMode::Char,
-                Some(Prop::Enum(3)) => WrapMode::WordChar,
-                _ => WrapMode::None,
-            },
+            wrap: props.get(PropName::Wrap).map_or(WrapMode::None, wrap_mode),
             pointer: PointerState::default(),
         };
         this.reshape(cx, None);
@@ -428,6 +433,14 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
                     self.preedit = None;
                     self.reshape(cx, None);
                     self.sync_selection();
+                }
+            }
+            (PropName::Wrap, value) => {
+                let wrap = wrap_mode(value);
+                if self.wrap != wrap {
+                    self.wrap = wrap;
+                    self.layouts.forget();
+                    self.reshape(cx, None);
                 }
             }
             (PropName::Editable, Prop::Bool(on)) => {
@@ -607,7 +620,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for TextViewC {
 
 #[cfg(test)]
 mod tests {
-    use crate::view::{Kind, Prop, PropName, Props};
+    use super::TextViewC;
+    use crate::css::node::Node;
+    use crate::view::{Controller, Kind, Prop, PropName, Props};
     use crate::widgets::{Headless, build_widget};
     use crate::window::layer::BTN_LEFT;
 
@@ -615,6 +630,27 @@ mod tests {
         let mut p = Props::default();
         p.set(PropName::Text, Prop::Str("hello world".into()));
         p
+    }
+
+    /// Also at a width it was laid out for in the mode before.
+    #[test]
+    fn a_changed_wrap_mode_lays_the_text_out_again() {
+        let node = Node::new("textview");
+        let mut hx = Headless::new();
+        let mut c = <TextViewC as Controller<()>>::build(&node, &with_text(), &mut hx.cx());
+        let mut lines = |c: &mut TextViewC, mode| {
+            if let Some(mode) = mode {
+                Controller::<()>::set_prop(c, &node, PropName::Wrap, &mode, &mut hx.cx());
+            }
+            // Narrower than either word.
+            let room = (Some(20.0), None);
+            Controller::<()>::measure(c, room, &mut hx.cx());
+            c.layout.line_count()
+        };
+        assert_eq!(lines(&mut c, None), 1);
+        assert_eq!(lines(&mut c, Some(Prop::Enum(1))), 2);
+        assert!(lines(&mut c, Some(Prop::Enum(2))) > 2);
+        assert_eq!(lines(&mut c, Some(Prop::None)), 1);
     }
 
     /// Mutation: gate `on_event`'s focus grab and caret move on

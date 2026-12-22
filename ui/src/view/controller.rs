@@ -603,15 +603,23 @@ impl GenericC {
         self.hovered
     }
 
-    /// Reshape after the text or the style changed.
+    /// Reshape after the text changed.
     fn reshape(&mut self, node: &Node, cx: &mut BuildCx<'_>) {
+        if self.text.as_deref().is_none_or(str::is_empty) {
+            self.shaped = None;
+            return;
+        }
+        let mut match_cx = crate::css::select::MatchCx::new();
+        let computed = ComputedStyle::resolve_chain(cx.sheet, node, cx.env, &mut match_cx);
+        self.shape(crate::text::TextStyle::from_computed(&computed), cx);
+    }
+
+    /// Shape the text in `style`.
+    fn shape(&mut self, style: crate::text::TextStyle, cx: &mut BuildCx<'_>) {
         let Some(text) = self.text.as_deref().filter(|t| !t.is_empty()) else {
             self.shaped = None;
             return;
         };
-        let mut match_cx = crate::css::select::MatchCx::new();
-        let computed = ComputedStyle::resolve_chain(cx.sheet, node, cx.env, &mut match_cx);
-        let style = crate::text::TextStyle::from_computed(&computed);
         let Some(face) = cx.fonts.match_face(&style.query()) else {
             // No usable typeface: a stripped container, not an error.
             self.shaped = None;
@@ -857,6 +865,22 @@ impl<Msg: Clone + 'static> Controller<Msg> for GenericC {
         ))
     }
 
+    fn measure_styled(
+        &mut self,
+        available: (Option<f32>, Option<f32>),
+        style: &ComputedStyle,
+        cx: &mut BuildCx<'_>,
+    ) -> Option<(f32, f32)> {
+        // A class, a state or the sheet may have changed the font since.
+        if self.text.as_deref().is_some_and(|text| !text.is_empty()) {
+            let style = crate::text::TextStyle::from_computed(style);
+            if self.style.as_ref() != Some(&style) {
+                self.shape(style, cx);
+            }
+        }
+        Controller::<Msg>::measure(self, available, cx)
+    }
+
     fn paint(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -964,6 +988,31 @@ mod tests {
             self.events += 1;
             Vec::new()
         }
+    }
+
+    /// The font can change without the text: by a class, a state, another sheet.
+    #[test]
+    fn generic_text_is_shaped_in_the_font_it_is_measured_with() {
+        let node = Node::new("box");
+        let mut props = Props::default();
+        props.set(PropName::Label, Prop::Str("Ok".into()));
+        let mut hx = crate::widgets::Headless::new();
+        let mut c = <GenericC as Controller<Msg>>::build(&node, &props, &mut hx.cx());
+        let mut measured = |c: &mut GenericC, css: &str| {
+            let sheet = CompiledSheet::compile(css);
+            let env = ResolveEnv::default();
+            let mut match_cx = crate::css::select::MatchCx::new();
+            let style = ComputedStyle::resolve_chain(&sheet, &node, &env, &mut match_cx);
+            Controller::<Msg>::measure_styled(c, (None, None), &style, &mut hx.cx())
+                .expect("it has text")
+        };
+        let small = measured(&mut c, "box { font-size: 10px; }");
+        let large = measured(&mut c, "box { font-size: 40px; }");
+        assert!(
+            large.0 > small.0 * 3.0 && large.1 > small.1 * 3.0,
+            "{small:?} to {large:?}"
+        );
+        assert_eq!(measured(&mut c, "box { font-size: 10px; }"), small);
     }
 
     #[test]
