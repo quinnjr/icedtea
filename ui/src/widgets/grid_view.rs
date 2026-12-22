@@ -58,6 +58,9 @@ pub struct GridViewC {
     /// `(width, height)` of one cell, px. `<= 0.0` height (its `build`-time
     /// default) means real metrics are not known yet.
     pub cell: (f32, f32),
+    /// Whether `cell` is of other items than there are now, which may be
+    /// smaller.
+    remeasure: bool,
     /// How many cells fit per row, derived from the last-known viewport
     /// width, `min_columns` and `max_columns`.
     pub columns: usize,
@@ -107,7 +110,9 @@ impl GridViewC {
     #[must_use]
     fn columns_for(&self, width: f32) -> usize {
         let fit = if self.cell.0 > 0.0 && width.is_finite() && self.cell.0.is_finite() {
-            (width / self.cell.0).floor().max(1.0) as usize
+            // Layout rounds to whole pixels, which must not cost a column where
+            // the cells just fit.
+            ((width + 0.5) / self.cell.0).floor().max(1.0) as usize
         } else {
             self.min_columns as usize
         };
@@ -311,13 +316,22 @@ impl GridViewC {
             extent(asked.0, least.0, alloc.content_box.width),
             extent(asked.1, least.1, alloc.content_box.height),
         );
+        let least = if self.remeasure {
+            (0.0, 0.0)
+        } else {
+            self.cell
+        };
         let cell = self
             .pool
             .iter()
             .filter_map(|cell| crate::widgets::pooled_extent(cell, cx.styles, cx.fonts))
-            .fold(self.cell, |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            .fold(least, |a, b| (a.0.max(b.0), a.1.max(b.1)));
         let usable = |(w, h): (f32, f32)| w.is_finite() && h.is_finite() && h > 0.0;
-        if !usable(viewport) || !usable(cell) || (viewport, cell) == (self.viewport, self.cell) {
+        if !usable(viewport) || !usable(cell) {
+            return;
+        }
+        self.remeasure = false;
+        if (viewport, cell) == (self.viewport, self.cell) {
             return;
         }
         self.viewport = viewport;
@@ -446,6 +460,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
             first_visible: 0,
             offset: 0.0,
             cell: (0.0, 0.0),
+            remeasure: false,
             columns: min_columns.max(1) as usize,
             selection: Selection::new(mode),
             cursor: None,
@@ -476,8 +491,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     Prop::Items(items) => Rc::clone(items),
                     _ => Rc::from(&[][..]),
                 };
-                // Other cells may be smaller.
-                self.cell.0 = 0.0;
+                self.remeasure = true;
                 self.selection.retain_below(self.model.len());
                 self.rebind(self.viewport);
             }
@@ -486,6 +500,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                     Prop::Factory(factory) => factory.clone(),
                     _ => ItemFactory::label_only(),
                 };
+                self.remeasure = true;
                 self.rebind(self.viewport);
             }
             PropName::SelectionMode => {
@@ -565,11 +580,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for GridViewC {
                 self.press_origin = None;
                 self.press_hit = None;
             }
-            Event::PointerUp { button, .. } if *button == crate::window::layer::BTN_LEFT => {
+            Event::PointerUp { button, local, .. } if *button == crate::window::layer::BTN_LEFT => {
                 if let Some((band, rb)) = self.rubberband.take() {
                     changed = self.select_band(cx.tree, band);
                     rb.detach();
                 } else if let Some(slot) = self.press_hit
+                    && self.slot_at(cx.tree, *local) == Some(slot)
                     && let Some(cell) = self.pool.get(slot)
                     && let Some(index) = crate::widgets::row_index_of(cell)
                 {
@@ -769,6 +785,19 @@ mod tests {
         );
     }
 
+    /// Mutation check: drop the half pixel from `columns_for`.
+    #[test]
+    fn cells_that_just_fit_are_all_in_a_row() {
+        let built = build_widget::<()>(Kind::GridView, &crate::widgets::list_view::tests::props(9));
+        let mut c = built.controller;
+        for (width, columns) in [(100.0, 3), (99.0, 2), (133.6, 4)] {
+            GridViewC::set_metrics(c.as_mut(), (33.4, 20.0), (width, 20.0));
+            let any: &dyn std::any::Any = c.as_ref();
+            let grid = any.downcast_ref::<GridViewC>().expect("a grid view");
+            assert_eq!(grid.columns, columns, "{width}");
+        }
+    }
+
     /// A settled grid view owes no frame, so it cannot pin `App::run`'s wait
     /// at zero and starve the input the loop is there to deliver.
     ///
@@ -797,5 +826,122 @@ mod tests {
             None,
             "and nothing after it, with no flick coasting"
         );
+    }
+
+    mod run {
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        use crate::anim::clock::ManualClock;
+        use crate::css::cascade::CompiledSheet;
+        use crate::text::FontDatabase;
+        use crate::view::app::{App, Frames, ScriptStep};
+        use crate::view::{Kind, ListItem, Prop, PropName, View};
+        use crate::widgets::types::{ItemFactory, RowContent, SelectionMode};
+        use crate::window::InputEvent;
+
+        fn items(label: &str) -> Prop {
+            let item = |id| ListItem::new(id, label);
+            Prop::Items((0..12).map(item).collect())
+        }
+
+        /// 200 x 200 of a grid whose items are the model, or whose factory makes
+        /// them so, as `by_factory` says. Selected cells are red.
+        fn frames(by_factory: bool, script: Vec<ScriptStep<&'static str>>) -> Frames {
+            let sheet = "* { color: #000; background: none; border: none; padding: 0; } \
+                         window { background: #fff; } child { background: #0f0; } \
+                         child:selected { background: #f00; }";
+            App::new(
+                "a long label",
+                |m, to| {
+                    *m = to;
+                    crate::view::Cmd::None
+                },
+                move |label: &&'static str| {
+                    let label = *label;
+                    let grid = View::new(Kind::GridView)
+                        .prop(PropName::MaxColumns, Prop::Int(9))
+                        .prop(
+                            PropName::SelectionMode,
+                            Prop::Enum(SelectionMode::Single.to_u16()),
+                        )
+                        .width_request(200)
+                        .height_request(200);
+                    if by_factory {
+                        let factory = ItemFactory::new(move |_, _| RowContent {
+                            label: label.into(),
+                            ..RowContent::default()
+                        });
+                        grid.prop(PropName::Model, items("x"))
+                            .prop(PropName::ItemFactory, Prop::Factory(factory))
+                    } else {
+                        grid.prop(PropName::Model, items(label))
+                    }
+                },
+            )
+            .with_sheet(CompiledSheet::compile(sheet))
+            .with_fonts(FontDatabase::new())
+            .run_offscreen((200, 200), Rc::new(ManualClock::new()), script)
+            .expect("frames")
+        }
+
+        fn settle() -> ScriptStep<&'static str> {
+            ScriptStep::Advance(Duration::from_millis(16))
+        }
+
+        /// Smaller items in a grid make smaller cells, whichever way they came.
+        ///
+        /// Mutation check: leave out `remeasure` in either place.
+        #[test]
+        fn cells_shrink_with_their_items() {
+            for by_factory in [false, true] {
+                let mut script = vec![settle(), settle(), settle(), ScriptStep::Capture];
+                script.push(ScriptStep::Message("i"));
+                script.extend([settle(), settle(), settle(), ScriptStep::Capture]);
+                let out = frames(by_factory, script);
+                let fresh = {
+                    let mut script = vec![ScriptStep::Message("i")];
+                    script.extend([settle(), settle(), settle(), ScriptStep::Capture]);
+                    frames(by_factory, script)
+                };
+                for y in 0..200 {
+                    for x in 0..200 {
+                        assert_eq!(out.pixel(1, x, y), fresh.pixel(0, x, y), "{x},{y}");
+                    }
+                }
+            }
+        }
+
+        /// A cell is selected by a press and a release on it.
+        ///
+        /// Mutation check: leave the release out of `GridViewC::on_event`.
+        #[test]
+        fn a_press_let_go_on_another_cell_selects_none() {
+            let point = |y: f64| {
+                ScriptStep::Event(InputEvent::PointerMotion {
+                    x: 20.0,
+                    y,
+                    time_ms: 0,
+                })
+            };
+            let button = |pressed| {
+                ScriptStep::Event(InputEvent::PointerButton {
+                    button: crate::window::layer::BTN_LEFT,
+                    pressed,
+                    serial: 1,
+                    time_ms: 0,
+                })
+            };
+            let red = |release: f64| {
+                let mut script = vec![settle(), settle(), settle()];
+                script.extend([point(4.0), button(true), point(release), button(false)]);
+                script.extend([settle(), ScriptStep::Capture]);
+                let out = frames(false, script);
+                let red = |x| out.pixel(0, x, 1) == Some((255, 0, 0, 255));
+                (0..200).any(red)
+            };
+            assert!(red(5.0));
+            assert!(!red(60.0));
+        }
     }
 }
