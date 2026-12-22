@@ -538,6 +538,31 @@ fn shot(panel: &mut Panel, name: &str) {
     );
 }
 
+/// One notch of the wheel moves the list by a step that is worth it.
+// Mutation check: scroll by what the compositor reports, 10 or 15.
+#[test]
+fn a_notch_of_the_wheel_scrolls_by_a_step() {
+    use icedtea_ui::window::pointer::WHEEL_STEP;
+    let mut panel = Panel::spawn(Theme::Dark);
+    let entries = (10..60).map(|id| clip_entry(id, &format!("entry {id}")));
+    panel.send(Msg::Clip(Arc::new(ClipUpdate::History(entries.collect()))));
+    panel.open_clipboard("history_open_10");
+    let (x, y) = panel.popup_point("history_open_12");
+    panel.wheel(x, y);
+    let want = y - WHEEL_STEP as i32;
+    let at = |lines: &[String]| {
+        let line = lines
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("popup history_open_12 "))?;
+        line.split_whitespace().nth(3)?.parse::<f32>().ok()
+    };
+    panel.wait_until(
+        |lines| at(lines).is_some_and(|y| (y - want as f32).abs() <= 1.0),
+        "the list went on by one step",
+    );
+}
+
 /// The tooltip of a button is whole, on an output of any scale: as much room below its
 /// text as above.
 // Mutation check: floor a root with padding at the size of its surface.

@@ -824,6 +824,9 @@ pub(crate) struct WindowState {
     starved: bool,
     /// A pending scroll frame, accumulated until `wl_pointer.frame`.
     axis: Option<Scroll>,
+    /// The notches of the wheel in it, `(horizontal, vertical)`, as far as the
+    /// compositor counts them.
+    notches: (i32, i32),
     /// Set by Task 14's popup dispatch.
     #[allow(dead_code)]
     pub(crate) popup_events: Vec<InputEvent>,
@@ -873,6 +876,7 @@ impl WindowState {
             repaint_due: false,
             starved: false,
             axis: None,
+            notches: (0, 0),
             popup_events: Vec::new(),
             popup_configures: Vec::new(),
             surface_targets: Vec::new(),
@@ -3447,6 +3451,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             wl_pointer::Event::Axis { time, axis, value } => {
                 accumulate_axis(&mut state.axis, axis, value as f32, time);
             }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => match axis {
+                WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                    state.notches.0 = state.notches.0.saturating_add(discrete);
+                }
+                WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                    state.notches.1 = state.notches.1.saturating_add(discrete);
+                }
+                _ => {}
+            },
             wl_pointer::Event::AxisSource { axis_source } => {
                 let source = scroll_source_of(axis_source);
                 state
@@ -3474,7 +3487,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             // One `frame` is one logical scroll: the axis, its source and its
             // stop arrive as separate events and mean nothing apart.
             wl_pointer::Event::Frame => {
-                if let Some(scroll) = state.axis.take() {
+                let notches = std::mem::take(&mut state.notches);
+                if let Some(mut scroll) = state.axis.take() {
+                    scroll.wheel_steps(notches);
                     state.events.push(InputEvent::Scroll(scroll));
                 }
             }
