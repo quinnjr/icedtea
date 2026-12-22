@@ -846,15 +846,17 @@ impl LockFlow {
         self.clear_adopted(false);
         // Until it is known what to start: setting it rings the bell.
         let policy = self.policy()?;
-        {
-            // The bell rings once it is known how the last one ended.
+        // Both at once, and before the screen: the bell rings for what changes after.
+        let (running, is_ending) = {
             let state = self.state();
-            if state.locker.is_none() && state.ended.is_some() {
-                return None;
-            }
+            (state.locker.is_some(), state.ended.is_some())
+        };
+        // Until it is known how the last one ended.
+        if !running && is_ending {
+            return None;
         }
         let screen = self.wm.lock_screen();
-        match keeper.next(screen, self.locker_running(), Instant::now()) {
+        match keeper.next(screen, running, Instant::now()) {
             Next::Wait(timeout) => timeout,
             Next::End => {
                 let slot = self.state().locker.take();

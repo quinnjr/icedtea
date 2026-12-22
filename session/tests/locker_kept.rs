@@ -22,6 +22,8 @@ const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
 struct FakeWm {
     screen: Mutex<LockScreen>,
     display: Mutex<String>,
+    /// How long it takes to answer.
+    delay: Mutex<Duration>,
     /// What a locker's connection is to be.
     connection: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
@@ -46,6 +48,8 @@ impl WmClient for FakeWm {
     }
 
     fn lock_screen(&self) -> LockScreen {
+        let delay = *self.delay.lock().unwrap();
+        std::thread::sleep(delay);
         *self.screen.lock().unwrap()
     }
 
@@ -85,6 +89,7 @@ impl Session {
         let wm = Arc::new(FakeWm {
             screen: Mutex::new(screen),
             display: Mutex::new("wayland-1".to_string()),
+            delay: Mutex::default(),
             connection: Mutex::default(),
         });
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
@@ -210,16 +215,18 @@ fn a_broken_lock_screen_is_replaced_wherever_its_locker_is() {
         let mut policy = session.policy("wayland-1");
         let log = session.dir.path().join("lockers");
         if is_in_background {
-            // The process that is noted is the one in the background.
+            // The process that is noted is the one in the background, where it goes
+            // once it has locked.
             policy.locker_command = Some(format!(
-                "setsid sleep 61 & echo wayland-1 $! >> {}",
-                log.display()
+                "setsid sleep 61 & echo wayland-1 $! >> {log}; until [ -e {log}.shown ]; do sleep 0.01; done",
+                log = log.display()
             ));
         }
         session.flow.set_policy(policy);
         session.flow.on_lock();
         let first = session.wait_for_lockers(1)[0].1.clone();
         session.wm.set(SHOWN);
+        std::fs::write(log.with_extension("shown"), "").expect("write");
         session.flow.on_session_lock_changed(true);
         session.no_more_lockers_than(1);
         session.wm.set(BROKEN);
@@ -298,6 +305,16 @@ fn a_locker_that_has_just_ended_is_not_replaced_before_it_is_known_how() {
     }
     assert_eq!(session.lockers().len(), 1);
     session.wait_for_lockers(2);
+}
+
+/// It ends while the compositor is being asked.
+#[test]
+fn a_locker_that_ends_during_a_look_is_not_replaced() {
+    let session = Session::new(LockScreen::Unlocked, "sleep 0.1");
+    *session.wm.delay.lock().unwrap() = Duration::from_millis(400);
+    session.flow.on_lock();
+    session.wait_for_lockers(1);
+    session.no_more_lockers_than(1);
 }
 
 /// The locker has unlocked and is on its way out when the next lock is asked for.
