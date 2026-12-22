@@ -37,6 +37,7 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
+use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
 use icedtea_ui::icons::entry::{self, desktop_paths, try_exec_resolves};
 
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image};
@@ -129,13 +130,6 @@ pub const TILE_PX: i32 = 126;
 /// Columns in a tile row. A tile's group `size` is its column span, so a
 /// size-2 tile takes half a row (spec §4's row-major grid).
 pub const TILE_COLUMNS: u32 = 4;
-
-/// Ceiling for a tile group's span in [`TILE_PX`] units. `size` is
-/// config-controlled (hand-editable redb), so the width product must clamp
-/// instead of wrapping (debug) or running off the surface (release):
-/// 1024 units is already an absurd menu, and `1024 * TILE_PX` sits far
-/// below `i32::MAX`, so the clamped product cannot overflow.
-pub const MAX_TILE_SPAN: u32 = 1024;
 
 /// The launcher's surface: corner-anchored `Layer::Top`, keyboard-exclusive,
 /// no exclusive zone.
@@ -627,7 +621,7 @@ impl LauncherModel {
             selected: None,
             selected_pane: Section::All,
             selections: 0,
-            terminal: icedtea_registry_schema::behavior::DEFAULT_TERMINAL.to_string(),
+            terminal: DEFAULT_TERMINAL.to_string(),
             icons: None,
             open: false,
             status: None,
@@ -651,11 +645,11 @@ impl LauncherModel {
             self.pins.pin(id);
         }
         for group in &config.tile_groups {
-            // Clamp at the boundary: `size` is hand-editable redb, so a 0
-            // (or absurd) span must never persist into the store — the tile
-            // width math assumes at least one unit.
+            // `size` is hand-editable redb: a 0 must never persist into the
+            // store. One too large is only cut down for the layout
+            // ([`tile_span`]), so what the user wrote is still there.
             self.tiles
-                .ingest(&group.name, &group.ids, group.size.clamp(1, MAX_TILE_SPAN));
+                .ingest(&group.name, &group.ids, group.size.max(1));
         }
         self.recency.restore(&config.recency);
         for id in &config.taskbar_pinned {
@@ -935,29 +929,28 @@ impl LauncherModel {
             self.status = Some(format!("Unknown application: {id}"));
             return Cmd::None;
         };
-        let (name, terminal) = (entry.name.clone(), entry.terminal);
         if self.wm.spawn_app(id) {
             self.recency.record(id);
-            self.close()
-        } else {
-            self.status = Some(match self.missing_terminal() {
-                Some(missing) if terminal => format!("{name} needs a terminal, and {missing}"),
-                _ => format!("Could not launch {name}"),
-            });
-            Cmd::None
+            return self.close();
         }
+        self.status = Some(match self.missing_terminal(entry) {
+            Some(terminal) => format!(
+                "{} needs a terminal, and {terminal} is not installed",
+                entry.name
+            ),
+            None => format!("Could not launch {}", entry.name),
+        });
+        Cmd::None
     }
 
-    /// Why no app that needs a terminal can start, when that is because the
-    /// configured one is not there.
-    fn missing_terminal(&self) -> Option<String> {
-        // The compositor splits the setting as a command line; a quoted
-        // program is not worth doing that here too, for a message.
-        let Some(program) = self.terminal.split_whitespace().next() else {
-            return Some("none is set".to_string());
-        };
-        let quoted = program.contains(['"', '\'', '\\']);
-        (!quoted && !try_exec_resolves(program)).then(|| format!("{program} is not installed"))
+    /// The terminal the compositor tried to open `entry` in, when that not
+    /// being there is why it did not start.
+    fn missing_terminal(&self, entry: &DesktopEntry) -> Option<String> {
+        if !entry.terminal || !entry.launchable() {
+            return None;
+        }
+        let (program, _) = terminal_argv(&self.terminal)?;
+        (!try_exec_resolves(&program)).then_some(program)
     }
 
     /// Spawn the settings app through the same compositor path as an app.
@@ -2313,8 +2306,7 @@ fn tiles_pane(
 /// occupies `size` of [`TILE_COLUMNS`] columns, and a tile that would
 /// overflow the current row starts a new one. `members` is in tile order, so
 /// the packing never reorders them. `size` is per group (`TileGroup`), so
-/// every member here shares the same span; a config-controlled span is
-/// clamped to at least one unit.
+/// every member here shares the same span ([`tile_span`]).
 fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<LauncherMsg> {
     pack_tiles(
         format!("tile_grid_{name}"),
@@ -2325,14 +2317,14 @@ fn tile_grid(name: &str, size: u32, members: Vec<View<LauncherMsg>>) -> View<Lau
 }
 
 /// How many of [`TILE_COLUMNS`] columns a tile of a group of `size` takes: at
-/// least one, whatever the config says.
+/// least one and at most all, whatever the config says.
 fn tile_span(size: u32) -> u32 {
-    size.clamp(1, MAX_TILE_SPAN)
+    size.clamp(1, TILE_COLUMNS)
 }
 
 /// How many tiles `span` columns wide a row has.
 fn tiles_per_row(span: u32) -> usize {
-    (TILE_COLUMNS / span).max(1) as usize
+    (TILE_COLUMNS / span) as usize
 }
 
 /// [`tile_grid`]'s packing under any ids: `grid_id` for the grid and
@@ -2694,14 +2686,10 @@ fn result_button(
 /// completing release is a drop/cancel, never a `PointerUp`, so a reorder
 /// never also launches.
 fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg> {
-    // Clamped width math: `size` is config-controlled (hand-editable
-    // redb), so a 0 span must still paint one unit and a huge span must
-    // clamp, never wrap (debug) or truncate the surface (release). The
-    // product below cannot overflow `i32` (see [`MAX_TILE_SPAN`]).
-    let span = size.clamp(1, MAX_TILE_SPAN);
+    let span = tile_span(size);
     #[allow(
         clippy::cast_possible_wrap,
-        reason = "the span is capped at MAX_TILE_SPAN units, far below i32::MAX / TILE_PX"
+        reason = "the span is at most TILE_COLUMNS"
     )]
     let width = span as i32 * TILE_PX + (span as i32 - 1) * TILE_GAP_PX - TILE_CHROME_PX;
     let source = entry.id.clone();
@@ -5879,6 +5867,37 @@ mod tests {
         );
     }
 
+    /// A tile is never wider than the grid, whatever `size` the config has for
+    /// its group, and the config keeps it.
+    // Mutation check: cap `tile_span` at more than TILE_COLUMNS, or `size` in
+    // `seed`.
+    #[test]
+    fn a_tile_is_at_most_as_wide_as_the_grid() {
+        for size in [4, 5, 1024, u32::MAX] {
+            let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+            m.index = DesktopIndex::from_entries(vec![entry("a", "Alpha"), entry("b", "Beta")]);
+            let config = icedtea_registry_schema::LauncherConfig {
+                tile_groups: vec![icedtea_registry_schema::TileGroup {
+                    name: "Huge".into(),
+                    ids: vec!["a".into(), "b".into()],
+                    size,
+                }],
+                ..Default::default()
+            };
+            m.seed(&config);
+            let v = view(&m);
+            let tile = by_id(&v, "tile_a").expect("a tile");
+            assert_eq!(
+                tile.props.float(PropName::WidthRequest, 0.0),
+                f64::from(4 * TILE_PX + 3 * TILE_GAP_PX - TILE_CHROME_PX),
+                "{size}"
+            );
+            let rows = &by_id(&v, "tile_grid_Huge").expect("a grid").children;
+            assert_eq!(rows.len(), 2, "{size}: a row each");
+            assert_eq!(m.snapshot().tile_groups, config.tile_groups);
+        }
+    }
+
     /// Spec §1 / Minor 5: the user chip's initial is a badge, not a bare
     /// label. Removing the class (or the CSS rule it targets) drops the
     /// circular chrome.
@@ -6218,13 +6237,18 @@ mod tests {
     }
 
     /// The menu says when an app cannot start for want of a terminal.
-    // Mutation check: always say "Could not launch" and the first two fail.
+    // Mutation check: always say "Could not launch", take a blank setting as it
+    // is, or do not look at `launchable`.
     #[test]
     fn a_terminal_app_without_a_terminal_says_so() {
         let mut m = LauncherModel::new(Rc::new(MockWm::failing()));
         let mut vim = entry("vim", "Vim");
         vim.terminal = true;
-        m.index = DesktopIndex::from_entries(vec![vim, entry("files", "Files")]);
+        // This one would not start in any terminal.
+        let mut gone = entry("gone", "Gone");
+        gone.terminal = true;
+        gone.try_exec = Some("icedtea-no-such-program".into());
+        m.index = DesktopIndex::from_entries(vec![vim, gone, entry("files", "Files")]);
         let mut status = |id: &str, terminal: &str| {
             m.terminal = terminal.into();
             let _ = m.launch(id);
@@ -6234,12 +6258,27 @@ mod tests {
             status("vim", "icedtea-no-such-terminal -e"),
             "Vim needs a terminal, and icedtea-no-such-terminal is not installed"
         );
-        assert_eq!(status("vim", ""), "Vim needs a terminal, and none is set");
-        assert_eq!(status("vim", "sh"), "Could not launch Vim");
         assert_eq!(
-            status("files", "icedtea-no-such-terminal"),
-            "Could not launch Files"
+            status("vim", "'/no such/term' -e"),
+            "Vim needs a terminal, and /no such/term is not installed"
         );
+        // Without a setting the compositor tries the default one, which may
+        // be installed here.
+        let default = if try_exec_resolves(DEFAULT_TERMINAL) {
+            "Could not launch Vim".to_string()
+        } else {
+            format!("Vim needs a terminal, and {DEFAULT_TERMINAL} is not installed")
+        };
+        for blank in ["", " ", "''"] {
+            assert_eq!(status("vim", blank), default);
+        }
+        assert_eq!(status("vim", "sh"), "Could not launch Vim");
+        for (id, name) in [("files", "Files"), ("gone", "Gone")] {
+            assert_eq!(
+                status(id, "icedtea-no-such-terminal"),
+                format!("Could not launch {name}")
+            );
+        }
     }
 
     /// Enter must not launch a row chosen in a list that is gone, or before

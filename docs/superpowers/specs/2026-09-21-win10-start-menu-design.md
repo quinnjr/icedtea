@@ -155,7 +155,8 @@ tested without a compositor.
 
 `tiles_pane` is rebuilt as a **grouped grid**: one section per `TileGroup`, a
 header with the group name, then its tiles laid out in a row-major grid where a
-tile of size `n` occupies `n` columns. A tile is a button carrying an icon
+tile of size `n` occupies `n` columns, or the whole row when there are fewer.
+A tile is a button carrying an icon
 (`image`) plus its label, its `TileGroup` size driving its width; `tile.active`-
 class selection and the existing keyboard index space are preserved. The tiles
 pane keeps whatever DnD it has today; this design adds no new drag behaviour.
@@ -221,7 +222,8 @@ closes it, and every action closes it. The menus:
 `/org/icedtea/behavior/terminal` (`foot` unless set, or when blank). The setting
 is a command line: the entry's program and arguments follow it as separate arguments, so a
 terminal that needs an option for that gets it there (`alacritty -e`). No shell
-reads any of it. When that terminal is not installed the menu says so.
+reads any of it. When that terminal is not installed the menu says so by name,
+unless the app would not start in any other either.
 Super+Return (the `spawn:terminal` action, whatever key it is bound to) opens
 the same terminal, without a trailing `-e`, `-x` or `--`. Settings has the
 command on its Behavior page.

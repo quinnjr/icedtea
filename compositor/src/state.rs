@@ -20,7 +20,7 @@ use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
 use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
-use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
+use icedtea_registry_schema::behavior::{parse_spawn_argv, terminal_argv};
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
 // the real touch/gesture notifications (`touch_cancelled`,
 // `gesture_began/ended`) on the loop thread.
@@ -1289,75 +1289,6 @@ const BUTTON_GLYPHS: [&str; 3] = ["\u{2013}", "\u{25A1}", "\u{2715}"];
 fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
     let a = (color[3] * alpha).clamp(0.0, 1.0);
     [color[0] * a, color[1] * a, color[2] * a, a]
-}
-
-/// Word-splits a `"spawn"` action's command string into a program plus its
-/// argument vector, for a direct (no-shell) `Command::new(program).args(..)`
-/// exec. This intentionally does NOT implement shell semantics: no pipes,
-/// redirection, `$VAR` expansion, or globbing -- only whitespace splitting
-/// with single/double-quote grouping (a backslash inside a quoted or bare
-/// word escapes the following character; an unterminated quote consumes the
-/// rest of the string literally, matching a simple shlex-style reader).
-/// Returns `None` when the command is empty or splits to zero words (e.g.
-/// all whitespace).
-fn parse_spawn_argv(cmd: &str) -> Option<(String, Vec<String>)> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if c == '\\' && q == '"' {
-                    // Backslash escapes inside double quotes (matches
-                    // common shell behavior); single quotes are literal.
-                    if let Some(&next) = chars.peek() {
-                        current.push(next);
-                        chars.next();
-                    } else {
-                        current.push(c);
-                    }
-                } else {
-                    current.push(c);
-                }
-            }
-            None => {
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                    in_word = true;
-                } else if c == '\\' {
-                    if let Some(&next) = chars.peek() {
-                        current.push(next);
-                        chars.next();
-                        in_word = true;
-                    }
-                } else if c.is_whitespace() {
-                    if in_word {
-                        words.push(std::mem::take(&mut current));
-                        in_word = false;
-                    }
-                } else {
-                    current.push(c);
-                    in_word = true;
-                }
-            }
-        }
-    }
-    if in_word || quote.is_some() {
-        words.push(current);
-    }
-    let mut words = words.into_iter();
-    // Review finding (LOW): an all-quotes input like `""` splits to one
-    // *empty* word rather than zero words, so a bare `words.next()?` would
-    // return `Some("")` instead of taking the "empty or unparseable
-    // command" `None` path that `apply_action`'s `"spawn"` arm logs and
-    // ignores. Filtering the empty program out here routes `""` / `"" ""`
-    // through that same `None` path.
-    let program = words.next().filter(|p| !p.is_empty())?;
-    Some((program, words.collect()))
 }
 
 /// Runs `program`, and says whether it started.
@@ -4962,13 +4893,6 @@ impl State {
         })
     }
 
-    /// The configured terminal's program and arguments: the default one's when
-    /// the setting is blank, or names no program.
-    fn terminal_argv(&self) -> Option<(String, Vec<String>)> {
-        parse_spawn_argv(&self.config.behavior.terminal)
-            .or_else(|| parse_spawn_argv(DEFAULT_TERMINAL))
-    }
-
     /// The program and arguments that launch `entry`: its own, or the
     /// configured terminal's (`behavior.terminal`) with its own after them.
     /// Every word stays one argument; no shell reads any of it.
@@ -4977,7 +4901,7 @@ impl State {
         if !entry.terminal {
             return Some((program, args));
         }
-        let (terminal, mut words) = self.terminal_argv()?;
+        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
         words.push(program);
         words.extend(args);
         Some((terminal, words))
@@ -4990,7 +4914,7 @@ impl State {
         if command.trim() != "terminal" {
             return parse_spawn_argv(command);
         }
-        let (terminal, mut words) = self.terminal_argv()?;
+        let (terminal, mut words) = terminal_argv(&self.config.behavior.terminal)?;
         let takes_command = |word: &String| matches!(word.as_str(), "-e" | "-x" | "--");
         if words.last().is_some_and(takes_command) {
             words.pop();
@@ -9809,97 +9733,6 @@ mod tests {
         );
         state.apply_action("snap:restore").unwrap();
         assert_eq!(state.window_manager.get(id).unwrap().geometry.width, 640);
-    }
-
-    // These pin `parse_spawn_argv` as a direct argv builder, not a shell
-    // invocation: it must never see `sh -c` semantics (no pipes, no `$VAR`
-    // expansion) and must split quoted words correctly. A revert to
-    // `Command::new("sh").arg("-c").arg(cmd)` -- or a naive
-    // `cmd.split_whitespace()` that ignores quoting -- fails these.
-    #[test]
-    fn parse_spawn_argv_splits_program_and_args() {
-        assert_eq!(
-            parse_spawn_argv("firefox --new-window https://example.com"),
-            Some((
-                "firefox".to_string(),
-                vec![
-                    "--new-window".to_string(),
-                    "https://example.com".to_string()
-                ],
-            ))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_handles_quoted_arguments() {
-        // A double-quoted argument with an embedded space must survive as
-        // one argv element, not two -- the exact case `sh -c` would have
-        // handled via shell quoting, and a naive whitespace split would
-        // shatter into `["My", "Documents"]`.
-        assert_eq!(
-            parse_spawn_argv(r#"nautilus "My Documents""#),
-            Some(("nautilus".to_string(), vec!["My Documents".to_string()],))
-        );
-        // Single quotes too.
-        assert_eq!(
-            parse_spawn_argv("echo 'hello world'"),
-            Some(("echo".to_string(), vec!["hello world".to_string()]))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_collapses_extra_whitespace() {
-        assert_eq!(
-            parse_spawn_argv("  ls   -la   /tmp  "),
-            Some((
-                "ls".to_string(),
-                vec!["-la".to_string(), "/tmp".to_string()],
-            ))
-        );
-    }
-
-    #[test]
-    fn parse_spawn_argv_rejects_empty_or_whitespace_only() {
-        assert_eq!(parse_spawn_argv(""), None);
-        assert_eq!(parse_spawn_argv("   "), None);
-    }
-
-    #[test]
-    fn parse_spawn_argv_does_not_expand_shell_metacharacters() {
-        // `$HOME`, `;`, `|`, `&&` etc. must come through as literal argv
-        // text -- there is no shell here to interpret them. This is the
-        // regression test for the `sh -c` removal: if `apply_action`
-        // reverted to shelling out, this string would run two commands
-        // instead of passing `rm;`, `-rf`, `/;`, `$HOME` as literal
-        // (harmless, since no such program exists) arguments to a program
-        // named `echo`.
-        assert_eq!(
-            parse_spawn_argv("echo $HOME; rm -rf /"),
-            Some((
-                "echo".to_string(),
-                vec![
-                    "$HOME;".to_string(),
-                    "rm".to_string(),
-                    "-rf".to_string(),
-                    "/".to_string(),
-                ],
-            ))
-        );
-    }
-
-    // Review finding (LOW): an all-quotes input like `""` used to set
-    // `in_word = true` on the opening quote and push one empty-string word,
-    // so `program` came back as `""` -- distinct from the intended "empty or
-    // unparseable command" `None` path (which `apply_action`'s `"spawn"` arm
-    // logs and ignores) -- and would instead reach
-    // `Command::new("").args([]).spawn()`, which fails at spawn time with no
-    // warning logged. An empty program must be treated the same as no words
-    // at all.
-    #[test]
-    fn parse_spawn_argv_rejects_empty_program_from_all_quotes() {
-        assert_eq!(parse_spawn_argv(r#""""#), None);
-        assert_eq!(parse_spawn_argv("''"), None);
-        assert_eq!(parse_spawn_argv(r#"""  """#), None);
     }
 
     // Review: field codes must be stripped (not exec'd literally) and `%%`
