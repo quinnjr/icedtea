@@ -4,10 +4,11 @@
 //! names, the `(y tag, ay payload)` wire shape, the `Changed` signal, and the
 //! bus-name-conflict exit are otherwise only checked by hand.
 //!
-//! The child is given a temp `XDG_CONFIG_HOME`, so it owns its own
-//! `registry.redb`. The test **skips** when the session bus is unavailable or
-//! when another registry daemon already owns the name (in which case talking to
-//! it could mutate a real user's settings).
+//! The child has a bus and a temp `XDG_CONFIG_HOME` of the test's own, so nothing here
+//! gets at a real user's settings. Skipped (visibly) only without a `dbus-daemon`.
+
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -41,15 +42,6 @@ fn daemon_binary() -> PathBuf {
     target_profile_dir().join("icedtea-registryd")
 }
 
-/// True when a registry daemon already answers on the session bus. If so, this
-/// test must not run: its writes could land in a real user's store.
-fn daemon_already_serving() -> bool {
-    match Registry::connect() {
-        Ok(registry) => registry.seq().is_ok(),
-        Err(_) => false,
-    }
-}
-
 fn wait_until_ready() -> Option<Registry> {
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {
@@ -65,15 +57,11 @@ fn wait_until_ready() -> Option<Registry> {
 
 #[test]
 fn live_set_get_watch_and_spec() {
-    // Skip visibly when there is no session bus at all.
-    if Registry::connect().is_err() {
-        eprintln!("skipping live_registry: no session bus available");
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
         return;
-    }
-    if daemon_already_serving() {
-        eprintln!("skipping live_registry: a registry daemon already owns the name");
-        return;
-    }
+    };
+    private_bus::point_session_bus_at(&bus.address);
 
     let config_home = tempfile::tempdir().expect("tempdir");
     // One value that the daemon cannot read from the start.

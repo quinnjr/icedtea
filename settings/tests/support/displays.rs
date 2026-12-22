@@ -206,7 +206,7 @@ impl SettingsDriver {
     }
 
     /// [`SettingsDriver::open`], with the spawned process's session-bus
-    /// address overridden to `bus_address` when given.
+    /// address overridden to `bus_address`, or to one where there is no bus.
     ///
     /// `icedtea_settings::compositor_reload::ReloadClient::new` (used by the
     /// production reload worker, `ipc::reload::spawn_worker_on_bus(.., None)`)
@@ -250,9 +250,8 @@ impl SettingsDriver {
             .env("ICEDTEA_SETTINGS_PAGE", page)
             .env("ICEDTEA_PROBE_REPORT", &report)
             .stderr(Stdio::null());
-        if let Some(address) = bus_address {
-            command.env("DBUS_SESSION_BUS_ADDRESS", address);
-        }
+        let address = bus_address.unwrap_or(icedtea_harness::NO_SUCH_BUS);
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
         let child = command.spawn().expect("failed to spawn icedtea-settings");
 
         let pointer = VirtualPointerClient::spawn(&socket);

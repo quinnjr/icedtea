@@ -23,12 +23,13 @@
 //! So this test spawns the actual `icedtea-compositor` binary as a
 //! subprocess -- the same `run()` boot path production uses, config reload
 //! wiring included -- against a temp `XDG_CONFIG_HOME`, headless backend,
-//! and drives it purely over the real session bus, the same way a real
+//! and drives it purely over a session bus of the test's own, the way a real
 //! `icedtea-settings` instance would talk to a real running compositor.
 //!
-//! Skipped (visibly) only when the session bus is unavailable or
-//! `org.icedtea.Compositor` is already owned (a real compositor instance is
-//! running) -- same posture as `shell/tests/live_dbus.rs`.
+//! Skipped (visibly) only without a `dbus-daemon`.
+
+#[path = "../../session/tests/support/mod.rs"]
+mod private_bus;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -134,25 +135,12 @@ fn wait_for_name_owner(conn: &zbus::blocking::Connection, name: &str, timeout: D
 /// a changed accent round-trips through save -> ReloadConfig -> ConfigReloaded.
 #[test]
 fn apply_reloads_the_running_compositor() {
-    let probe = match zbus::blocking::Connection::session() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("SKIP: no session bus available ({err})");
-            return;
-        }
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
     };
-    // Non-blocking check (1ms budget): skip visibly rather than fight a
-    // real compositor (or a leaked prior run) for the bus name.
-    if wait_for_name_owner(&probe, COMPOSITOR_BUS_NAME, Duration::from_millis(1)) {
-        eprintln!("SKIP: {COMPOSITOR_BUS_NAME} is already owned -- a real compositor is running");
-        return;
-    }
-    if wait_for_name_owner(&probe, REGISTRY_BUS_NAME, Duration::from_millis(1)) {
-        eprintln!(
-            "SKIP: {REGISTRY_BUS_NAME} is already owned -- a real registry daemon is running"
-        );
-        return;
-    }
+    private_bus::point_session_bus_at(&bus.address);
+    let probe = zbus::blocking::Connection::session().expect("the bus");
 
     // A temp XDG_CONFIG_HOME, and a real registry daemon owning the store so
     // both the compositor child and this test process reach it over the bus.
@@ -177,6 +165,7 @@ fn apply_reloads_the_running_compositor() {
     // spawn (the real) compositor; it finds the registry daemon on the bus.
     let child = Command::new(compositor_binary())
         .env("XDG_CONFIG_HOME", xdg_config_home.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
         .env("WLR_BACKENDS", "headless")
         .env("WLR_HEADLESS_OUTPUTS", "1")
         .stdin(Stdio::null())

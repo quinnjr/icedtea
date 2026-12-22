@@ -134,6 +134,8 @@ impl Settings {
                 // now pass it explicitly, and this matches.
                 .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
                 .env("XDG_CONFIG_HOME", config.path())
+                .env("ICEDTEA_REGISTRY_DB", config.path().join("registry.redb"))
+                .env("DBUS_SESSION_BUS_ADDRESS", icedtea_harness::NO_SUCH_BUS)
                 .env("ICEDTEA_UI_THEME", theme.path())
                 .env("ICEDTEA_PROBE_REPORT", report.path())
                 .stdout(Stdio::null())

@@ -199,6 +199,10 @@ fn ensure_headless_env() {
 /// creates its socket under, set by the first [`Compositor::spawn`].
 static RUNTIME_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The session bus for a child that needs none: nobody listens there. Without it the
+/// child would find the developer's, and their registry and compositor on it.
+pub const NO_SUCH_BUS: &str = "unix:path=/nonexistent/icedtea-no-such-bus";
+
 /// The harness's own `XDG_RUNTIME_DIR`: `<session runtime dir>/icedtea-harness/<pid>`,
 /// mode 0700, created by the first [`Compositor::spawn`] in this process.
 ///
