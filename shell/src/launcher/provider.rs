@@ -604,6 +604,36 @@ mod tests {
         );
     }
 
+    /// Settings is installed by the VM's provisioning as the other programs are,
+    /// with the desktop file and the icon that the Start menu shows it by.
+    ///
+    /// Mutation check: leave it out of `provision-build.sh`, or rename the icon.
+    #[test]
+    fn provisioning_installs_settings_whole() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
+        let desktop = read("settings/data/org.icedtea.Settings.desktop");
+        let value = |key: &str| {
+            let line = desktop.lines().find_map(|line| line.strip_prefix(key));
+            line.expect(key).to_string()
+        };
+        let icon = format!(
+            "settings/data/icons/hicolor/scalable/apps/{}.svg",
+            value("Icon=")
+        );
+        assert!(root.join(&icon).is_file(), "{icon}");
+        let script = read("vagrant/provision-build.sh");
+        let links = script.lines().find(|line| line.starts_with("for bin in "));
+        assert!(links.expect("the links").contains(&value("Exec=")));
+        for path in [
+            "settings/data/icons/hicolor",
+            "settings/data/org.icedtea.Settings.desktop",
+            "/usr/local/share/applications/org.icedtea.Settings.desktop",
+        ] {
+            assert!(script.contains(path), "{path}");
+        }
+    }
+
     #[test]
     fn files_search_matches_name_and_path_and_ranks_newer_first() {
         use std::time::Duration;

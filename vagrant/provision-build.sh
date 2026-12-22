@@ -10,14 +10,17 @@ cargo build --release
 # The units resolve binaries through PATH (`/usr/bin/env icedtea-…`), so link
 # every session binary the same way an installed system would. This phase runs
 # as vagrant; /usr/local/bin is root-owned, so create the links with sudo.
-for bin in icedtea-registryd icedtea-compositor icedtea-clipboard icedtea-notifications icedtea-session icedtea-shell; do
+for bin in icedtea-registryd icedtea-compositor icedtea-clipboard icedtea-notifications icedtea-session icedtea-shell icedtea-settings; do
   sudo ln -sf ~/icedtea-wm/target/release/$bin /usr/local/bin/$bin
 done
 
 # The shell's own icons (the Start logo), where XDG_DATA_DIRS' default finds
 # them without touching the packaged hicolor theme.
 sudo mkdir -p /usr/local/share/icons
-sudo cp -r ~/icedtea-wm/shell/data/icons/hicolor /usr/local/share/icons/
+sudo cp -r ~/icedtea-wm/shell/data/icons/hicolor ~/icedtea-wm/settings/data/icons/hicolor /usr/local/share/icons/
+# What the Start menu lists and starts Settings by.
+sudo install -Dm644 ~/icedtea-wm/settings/data/org.icedtea.Settings.desktop \
+  /usr/local/share/applications/org.icedtea.Settings.desktop
 
 # rsync excludes .git/, so the guest cannot ask git what it is running. The
 # Vagrantfile computes the host revision at provision time and passes it here

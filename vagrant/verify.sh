@@ -234,6 +234,13 @@ done
   fail "the registry daemon is not running: settings and pins are not kept"
 }
 
+# Settings is a program of its own: the session starts without it, and the
+# panel's button for it only fails once it is clicked.
+ssh_user 'command -v icedtea-settings >/dev/null \
+  && test -f /usr/local/share/applications/org.icedtea.Settings.desktop \
+  && test -f /usr/local/share/icons/hicolor/scalable/apps/org.icedtea.Settings.svg' \
+  || fail "icedtea-settings, its desktop file or its icon is not installed"
+
 # 4. Capture and assert the desktop is there.
 screenshot "$OUT/desktop.png"
 mean() { magick "$1" -colorspace Gray -format '%[fx:mean]' info:; }
