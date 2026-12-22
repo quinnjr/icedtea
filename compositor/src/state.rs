@@ -19,6 +19,7 @@ use std::time::Instant;
 use icedtea_contract::{AltTabState, Event, Rectangle, SeqEvent, WindowId};
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
+use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
 // the real touch/gesture notifications (`touch_cancelled`,
 // `gesture_began/ended`) on the loop thread.
@@ -5157,6 +5158,13 @@ impl State {
         None
     }
 
+    /// The configured terminal's program and arguments: the default one's when
+    /// the setting is blank, or names no program.
+    fn terminal_argv(&self) -> Option<(String, Vec<String>)> {
+        parse_spawn_argv(&self.config.behavior.terminal)
+            .or_else(|| parse_spawn_argv(DEFAULT_TERMINAL))
+    }
+
     /// The program and arguments that launch `entry`: its own, or the
     /// configured terminal's (`behavior.terminal`) with its own after them.
     /// Every word stays one argument; no shell reads any of it.
@@ -5165,7 +5173,7 @@ impl State {
         if !entry.terminal {
             return Some((program, args));
         }
-        let (terminal, mut words) = parse_spawn_argv(&self.config.behavior.terminal)?;
+        let (terminal, mut words) = self.terminal_argv()?;
         words.push(program);
         words.extend(args);
         Some((terminal, words))
@@ -5178,7 +5186,7 @@ impl State {
         if command.trim() != "terminal" {
             return parse_spawn_argv(command);
         }
-        let (terminal, mut words) = parse_spawn_argv(&self.config.behavior.terminal)?;
+        let (terminal, mut words) = self.terminal_argv()?;
         let takes_command = |word: &String| matches!(word.as_str(), "-e" | "-x" | "--");
         if words.last().is_some_and(takes_command) {
             words.pop();
@@ -10047,8 +10055,8 @@ mod tests {
         })
     }
 
-    // Mutation check: drop the `terminal` branch of `launch_argv`, or join its
-    // words into one, and the argv differs.
+    // Mutation check: drop the `terminal` branch of `launch_argv`, join its
+    // words into one, or take a blank setting as it is, and the argv differs.
     #[test]
     fn a_terminal_app_is_handed_to_the_terminal_word_by_word() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -10068,8 +10076,10 @@ mod tests {
             argv(&state).unwrap(),
             ["/opt/my term", "-e", "vim", "a b", "$HOME;x"]
         );
-        state.config.behavior.terminal = " ".into();
-        assert_eq!(argv(&state), None, "no terminal, nothing to run it in");
+        for blank in ["", " ", "''"] {
+            state.config.behavior.terminal = blank.into();
+            assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
+        }
         assert_eq!(
             parse_desktop_exec("[Desktop Entry]\nName=T\nExec=t\nTerminal=false\n"),
             plain("t")
@@ -10098,7 +10108,9 @@ mod tests {
             terminal("'/opt/my term' --title x --").as_deref(),
             Some("/opt/my term|--title|x")
         );
-        assert_eq!(terminal(" "), None);
+        for blank in ["", " ", "''"] {
+            assert_eq!(terminal(blank).as_deref(), Some("foot"), "the default");
+        }
         assert_eq!(opens("foot", "kitty -e").as_deref(), Some("kitty|-e"));
         assert_eq!(opens("foot", "terminal x").as_deref(), Some("terminal|x"));
     }

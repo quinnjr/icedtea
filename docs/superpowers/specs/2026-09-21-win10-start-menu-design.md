@@ -218,8 +218,8 @@ closes it, and every action closes it. The menus:
 - **Tile** — `Unpin from Start` (removes it from the `TileStore`). (No Resize: see §4.)
 
 **Terminal apps.** An entry with `Terminal=true` opens in the terminal named by
-`/org/icedtea/behavior/terminal` (`foot` unless set). The setting is a command
-line: the entry's program and arguments follow it as separate arguments, so a
+`/org/icedtea/behavior/terminal` (`foot` unless set, or when blank). The setting
+is a command line: the entry's program and arguments follow it as separate arguments, so a
 terminal that needs an option for that gets it there (`alacritty -e`). No shell
 reads any of it. When that terminal is not installed the menu says so.
 Super+Return (the `spawn:terminal` action, whatever key it is bound to) opens

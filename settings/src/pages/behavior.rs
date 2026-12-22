@@ -6,6 +6,7 @@
 //! though the value it writes is `working.appearance.snap_gap` — the config
 //! layout is not part of this migration.
 
+use icedtea_registry_schema::behavior::DEFAULT_TERMINAL;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{self as w, EntryExt, GridExt, SpinButtonExt};
@@ -60,10 +61,11 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
             4,
             "Terminal",
             w::entry(&b.terminal)
-                .placeholder("alacritty -e")
+                .placeholder(DEFAULT_TERMINAL)
                 .tooltip(
                     "Opened by Super+Return, and by apps that need a terminal. An app's command \
-                     is added at the end, after an option that takes one, if yours needs it.",
+                     is added at the end, after an option that takes one, if yours needs it \
+                     (alacritty -e).",
                 )
                 .id("behavior_terminal")
                 .hexpand(true)
