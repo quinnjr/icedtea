@@ -87,4 +87,56 @@ impl Rgba {
             a,
         }
     }
+
+    /// How well this colour shows on an opaque `background`, from 1 (not at
+    /// all) to 21: WCAG's contrast ratio, of what its alpha leaves of it there.
+    #[must_use]
+    pub fn contrast_on(self, background: Rgba) -> f32 {
+        fn luminance(channels: [f32; 3]) -> f32 {
+            let [r, g, b] = channels.map(|c| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let (own, on) = (self.clamped(), background.clamped());
+        let over = |own_c: f32, on_c: f32| own_c * own.a + on_c * (1.0 - own.a);
+        let there = luminance([over(own.r, on.r), over(own.g, on.g), over(own.b, on.b)]);
+        let behind = luminance([on.r, on.g, on.b]);
+        (there.max(behind) + 0.05) / (there.min(behind) + 0.05)
+    }
+}
+
+/// The least contrast a graphic has with what is behind it when it has to be
+/// recognized (WCAG 2.2, 1.4.11).
+pub const GRAPHIC_CONTRAST: f32 = 3.0;
+
+#[cfg(test)]
+mod tests {
+    use super::Rgba;
+
+    // Mutation check: leave out the alpha, or the gamma.
+    #[test]
+    fn contrast_is_what_wcag_says() {
+        let grey = |v: f32, a: f32| Rgba {
+            r: v,
+            g: v,
+            b: v,
+            a,
+        };
+        let near = |ratio: f32, wanted: f32| assert!((ratio - wanted).abs() < 0.02, "{ratio}");
+        near(grey(0.0, 1.0).contrast_on(grey(1.0, 1.0)), 21.0);
+        near(grey(1.0, 1.0).contrast_on(grey(0.0, 1.0)), 21.0);
+        near(grey(0.5, 0.0).contrast_on(grey(1.0, 1.0)), 1.0);
+        // #767676 on white is the lightest grey with 4.5.
+        let light = grey(f32::from(0x76_u8) / 255.0, 1.0);
+        near(light.contrast_on(grey(1.0, 1.0)), 4.54);
+        near(
+            grey(0.0, 0.5).contrast_on(grey(1.0, 1.0)),
+            grey(0.5, 1.0).contrast_on(grey(1.0, 1.0)),
+        );
+    }
 }

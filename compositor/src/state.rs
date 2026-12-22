@@ -1291,6 +1291,34 @@ fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [color[0] * a, color[1] * a, color[2] * a, a]
 }
 
+/// How well `color` shows on an opaque `background`
+/// ([`icedtea_icons::Rgba::contrast_on`]).
+fn contrast(color: [u8; 4], background: [f32; 4]) -> f32 {
+    let [r, g, b, a] = color.map(|channel| f32::from(channel) / 255.0);
+    let [on_r, on_g, on_b, _] = background;
+    let behind = icedtea_icons::Rgba {
+        r: on_r,
+        g: on_g,
+        b: on_b,
+        a: 1.0,
+    };
+    icedtea_icons::Rgba { r, g, b, a }.contrast_on(behind)
+}
+
+/// The first of `wanted` that has [`icedtea_icons::GRAPHIC_CONTRAST`] on `background`, or else
+/// black or white: one of them has at least 4.5 on any color there is.
+fn legible_on(background: [f32; 4], wanted: [[u8; 4]; 2]) -> [u8; 4] {
+    let shows = |color: &[u8; 4]| contrast(*color, background) >= icedtea_icons::GRAPHIC_CONTRAST;
+    wanted.into_iter().find(shows).unwrap_or_else(|| {
+        let [black, white] = [[0, 0, 0, 255], [255; 4]];
+        if contrast(black, background) > contrast(white, background) {
+            black
+        } else {
+            white
+        }
+    })
+}
+
 /// Runs `program`, and says whether it started.
 fn spawn_reaped(program: &str, args: &[String]) -> bool {
     match std::process::Command::new(program).args(args).spawn() {
@@ -3079,26 +3107,13 @@ impl State {
         // be pure waste on the most common client kind there is.
         let decorated = ssd && visible;
         let (gw, gh) = button_cell(bar);
-        let button_fg = self.title_fg(focused);
+        let button_fg = self.button_fg(id, focused);
         if decorated {
             let title = w.title.clone();
             self.ensure_title_raster(id, title, bar, focused);
             self.ensure_button_glyphs(gw, gh, button_fg, maximized);
         }
-        // Whichever button this window currently shows pressed, or failing
-        // that hovered -- a press implies the pointer is over that same
-        // button, so it always takes precedence when both happen to be set.
-        let pressed = self.ssd_press.filter(|(hid, _)| *hid == id);
-        let active_button = pressed
-            .or_else(|| self.ssd_hover.filter(|(hid, _)| *hid == id))
-            .map(|(_, idx)| {
-                let state = if pressed.is_some() {
-                    crate::wayland::ButtonState::Pressed
-                } else {
-                    crate::wayland::ButtonState::Hover
-                };
-                (idx, state)
-            });
+        let active_button = self.active_button(id);
         // Field-wise borrow so the seam can read the memos' pixels in place:
         // the alternative is cloning them into owned buffers on every sync
         // -- i.e. on every pointer motion of a drag -- to hand across a call
@@ -3128,7 +3143,7 @@ impl State {
                 if !decorated {
                     return None;
                 }
-                let key = (button_icons(maximized)[i], gw, gh, button_fg);
+                let key = (button_icons(maximized)[i], gw, gh, button_fg[i]);
                 let entry = button_glyph_cache.get(&key)?;
                 Some(crate::wayland::GlyphRaster {
                     width: gw,
@@ -3171,7 +3186,32 @@ impl State {
         [chip, chip, accent]
     }
 
-    /// The color of a title bar's text and button symbols.
+    /// Whichever button window `id` currently shows pressed, or failing that
+    /// hovered -- a press implies the pointer is over that same button, so it
+    /// always takes precedence when both happen to be set.
+    fn active_button(&self, id: WindowId) -> Option<(usize, crate::wayland::ButtonState)> {
+        let of = |button: Option<(WindowId, usize)>| {
+            button.filter(|(hid, _)| *hid == id).map(|(_, index)| index)
+        };
+        let pressed = of(self.ssd_press).map(|at| (at, crate::wayland::ButtonState::Pressed));
+        pressed.or_else(|| of(self.ssd_hover).map(|at| (at, crate::wayland::ButtonState::Hover)))
+    }
+
+    /// The colors of the button symbols of window `id`, in the buttons' order:
+    /// the text's, but the close button's is one that shows on that button.
+    fn button_fg(&self, id: WindowId, focused: bool) -> [[u8; 4]; 3] {
+        let fg = self.title_fg(focused);
+        let mut close = self.button_colors()[2];
+        if let Some((2, state)) = self.active_button(id) {
+            close = crate::wayland::shift_button_color(close, state);
+        }
+        // A pressed one lets the band through.
+        let band = crate::render::hex_to_rgba(&self.config.appearance.palette.background);
+        let button = std::array::from_fn(|i| close[i] + band[i] * (1.0 - close[3]));
+        [fg, fg, legible_on(button, [fg, self.title_fg(true)])]
+    }
+
+    /// The color of a title bar's text and most of its button symbols.
     fn title_fg(&self, focused: bool) -> [u8; 4] {
         // Unfocused windows get the same text at 60% strength rather than a
         // second palette color: the config has one foreground, and dimming
@@ -3288,11 +3328,12 @@ impl State {
     }
 
     /// Make sure every symbol of a title bar's buttons has a `width x height`
-    /// raster in `fg` in `button_glyph_cache`, drawing only what is not there:
+    /// raster in its color of `fg` in `button_glyph_cache`, drawing only what is not there:
     /// the theme's icon centered in the cell, or the font glyph where the
     /// theme has none, or not yet.
-    fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [u8; 4], maximized: bool) {
-        for (name, glyph) in button_icons(maximized).into_iter().zip(BUTTON_GLYPHS) {
+    fn ensure_button_glyphs(&mut self, width: i32, height: i32, fg: [[u8; 4]; 3], maximized: bool) {
+        let symbols = button_icons(maximized).into_iter().zip(BUTTON_GLYPHS);
+        for ((name, glyph), fg) in symbols.zip(fg) {
             let key = (name, width, height, fg);
             let icon = self.title_icons.icon(name, fg);
             let serial = icon.serial();
@@ -3359,13 +3400,15 @@ impl State {
         let (app_id, maximized) = (w.app_id.clone(), w.maximized);
         let bar = crate::decoration::title_bar_rect(w.geometry);
         let fg = self.title_fg(w.focused);
+        let button_fg = self.button_fg(id, w.focused);
         let Some(drawn) = self.title_rasters.get(&id) else {
             return false;
         };
         let icon = self.title_icons.app_icon(id, &app_id, fg);
         let (width, height) = button_cell(bar);
+        let symbols = button_icons(maximized).into_iter().zip(button_fg);
         drawn.key.1 != icon
-            || button_icons(maximized).into_iter().any(|name| {
+            || symbols.into_iter().any(|(name, fg)| {
                 let icon = self.title_icons.icon(name, fg).serial();
                 let drawn = self.button_glyph_cache.get(&(name, width, height, fg));
                 drawn.is_none_or(|drawn| drawn.icon != icon)
@@ -12560,7 +12603,7 @@ mod tests {
             names
         };
         // Until the theme has been read, there are the font's.
-        state.ensure_button_glyphs(40, 28, fg, false);
+        state.ensure_button_glyphs(40, 28, [fg; 3], false);
         assert!(
             state
                 .button_glyph_cache
@@ -12568,7 +12611,7 @@ mod tests {
                 .all(|e| e.pixels.is_some())
         );
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, fg, false);
+            state.ensure_button_glyphs(40, 28, [fg; 3], false);
         });
         assert_eq!(
             names(&state),
@@ -12588,7 +12631,7 @@ mod tests {
         assert_eq!(raster_px(&px, 40, 11, 14)[3], 0);
         assert_eq!(raster_px(&px, 40, 12, 14), fg);
 
-        state.ensure_button_glyphs(40, 28, fg, true);
+        state.ensure_button_glyphs(40, 28, [fg; 3], true);
         assert!(names(&state).contains(&"window-restore-symbolic"));
         assert_eq!(
             state.button_glyph_cache[&close].generation, first,
@@ -12597,7 +12640,7 @@ mod tests {
 
         let dim = [0x20, 0x40, 0x60, 0x80];
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, dim, false);
+            state.ensure_button_glyphs(40, 28, [dim; 3], false);
         });
         let px = state.button_glyph_cache[&("window-close-symbolic", 40, 28, dim)]
             .pixels
@@ -12635,7 +12678,7 @@ mod tests {
             let focused = state.window_manager.get(id).expect("a window").focused;
             let fg = state.title_fg(focused);
             state.ensure_title_raster(id, "t".into(), bar, focused);
-            state.ensure_button_glyphs(width, height, fg, false);
+            state.ensure_button_glyphs(width, height, [fg; 3], false);
         };
         let stale = |state: &mut State| [named, unknown].map(|id| state.title_bar_is_stale(id));
         assert_eq!(stale(&mut state), [false; 2], "never drawn");
@@ -12650,7 +12693,7 @@ mod tests {
         draw(&mut state, unknown);
         for focused in [true, false] {
             let fg = state.title_fg(focused);
-            state.ensure_button_glyphs(width, height, fg, false);
+            state.ensure_button_glyphs(width, height, [fg; 3], false);
         }
         assert_eq!(stale(&mut state), [true, false], "and one app's icon");
         draw(&mut state, named);
@@ -12674,7 +12717,7 @@ mod tests {
             )
         }));
         draw_with_icons(&mut state, |state| {
-            state.ensure_button_glyphs(40, 28, [255; 4], false);
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
         });
         assert_eq!(state.button_glyph_cache.len(), 3);
         assert!(
@@ -12707,7 +12750,7 @@ mod tests {
         let bar = crate::decoration::title_bar_rect(geometry);
         draw_with_icons(&mut state, |state| {
             state.ensure_title_raster(id, "title".into(), bar, true);
-            state.ensure_button_glyphs(40, 28, [255; 4], false);
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
         });
         let before = state.title_rasters[&id].pixels.clone();
         let generation = state.title_rasters[&id].generation;
@@ -12745,7 +12788,7 @@ mod tests {
         let _ = state.apply_config(cfg);
         draw_with_icons(&mut state, |state| {
             state.ensure_title_raster(id, "title".into(), bar, true);
-            state.ensure_button_glyphs(40, 28, [255; 4], false);
+            state.ensure_button_glyphs(40, 28, [[255; 4]; 3], false);
         });
         // The close button is the same icon, in the text's color there too.
         let (w, h, px) = state.title_rasters[&id].pixels.clone().expect("pixels");
@@ -12820,6 +12863,83 @@ mod tests {
         assert_eq!(w, bar.width - 3 * crate::decoration::BUTTON_WIDTH);
         assert_eq!(h, bar.height);
         assert_eq!(px.len(), (w * h * 4) as usize);
+    }
+
+    /// The close button's symbol has at least 3:1 on the button, whatever the
+    /// palette and whatever state the window and the button are in; and it has
+    /// the text's color where that will do.
+    // Mutation check: draw it in `title_fg`, or only look at the button at
+    // rest, or leave out what the alpha does.
+    #[test]
+    fn the_close_symbol_shows_on_any_palette() {
+        let bar = Rectangle {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 28,
+        };
+        let default = default_config().appearance.palette;
+        let band = default.background.clone();
+        let default = (&*default.foreground, &*default.accent);
+        let mut palettes = vec![
+            default,
+            // Light, and with an accent as light.
+            ("#4c4f69", "#1e66f5"),
+            ("#000000", "#f8f8ff"),
+            // The same color twice, mid grey twice, and none that fits.
+            ("#89b4fa", "#89b4fa"),
+            ("#777777", "#777777"),
+            ("#808080", "#767676"),
+            ("#ff0000", "#00a000"),
+            ("nonsense", ""),
+        ];
+        let steps = ["00", "33", "66", "99", "cc", "ff"];
+        let all: Vec<String> = steps
+            .iter()
+            .flat_map(|r| steps.iter().map(move |g| (r, g)))
+            .flat_map(|(r, g)| steps.iter().map(move |b| format!("#{r}{g}{b}")))
+            .collect();
+        for accent in &all {
+            palettes.extend([("#cdd6f4", &**accent), ("#4c4f69", &**accent)]);
+        }
+        let bands = [&*band, "#eff1f5", "#ffffff"];
+        let palettes = palettes
+            .iter()
+            .flat_map(|palette| bands.iter().map(move |band| (*band, *palette)));
+        for (band, (foreground, accent)) in palettes {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            state.config.appearance.palette.background = band.into();
+            state.config.appearance.palette.foreground = foreground.into();
+            state.config.appearance.palette.accent = accent.into();
+            let band = crate::render::hex_to_rgba(band);
+            let id = state.window_manager.add_window("plain.app", "t", 1, bar);
+            let rest = state.button_colors()[2];
+            let hover =
+                crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Hover);
+            let press =
+                crate::wayland::shift_button_color(rest, crate::wayland::ButtonState::Pressed);
+            for (background, hovered, pressed) in [
+                (rest, None, None),
+                (hover, Some((id, 2)), None),
+                (press, None, Some((id, 2))),
+            ] {
+                (state.ssd_hover, state.ssd_press) = (hovered, pressed);
+                for focused in [true, false] {
+                    let [text, _, close] = state.button_fg(id, focused);
+                    let on =
+                        std::array::from_fn(|i| background[i] + band[i] * (1.0 - background[3]));
+                    let ratio = contrast(close, on);
+                    assert!(
+                        ratio >= 3.0,
+                        "{foreground} on {accent} {hovered:?} {pressed:?}: {ratio}"
+                    );
+                    if contrast(text, on) >= 3.0 {
+                        assert_eq!(close, text, "{foreground} on {accent}");
+                    }
+                }
+            }
+        }
     }
 
     /// Button colors are premultiplied (every channel no greater than the

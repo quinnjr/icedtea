@@ -564,7 +564,7 @@ pub enum ButtonState {
 /// uniformly, which keeps the result premultiplied (still `rgb <= a`) without
 /// needing to unpremultiply first -- scaling all four channels by the same
 /// factor preserves that invariant exactly.
-fn shift_button_color(base: [f32; 4], state: ButtonState) -> [f32; 4] {
+pub(crate) fn shift_button_color(base: [f32; 4], state: ButtonState) -> [f32; 4] {
     let factor: f32 = match state {
         ButtonState::Hover => 1.35,
         ButtonState::Pressed => 0.6,

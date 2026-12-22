@@ -35,7 +35,7 @@ use std::rc::Rc;
 
 pub use icedtea_desktop_entry as entry;
 
-pub use color::Rgba;
+pub use color::{GRAPHIC_CONTRAST, Rgba};
 pub use theme::{
     DirKind, IconEnv, IconFile, IconListing, IconTheme, Palette, SubDir, ThemeIndex,
     theme_name_from_settings_ini,
