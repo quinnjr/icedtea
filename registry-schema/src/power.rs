@@ -146,7 +146,7 @@ fn follow_with(
 }
 
 /// Keep `tell` up to date with the policy, on a thread of its own. It is read from
-/// `registry`, or, without one, from [`crate::connect_to_daemon`] once that is there.
+/// `registry`, or, without one, from [`crate::connect`] once that is there.
 ///
 /// After an error the last one that was told still holds, unless [`is_damage`] says
 /// that the locker is damaged. Then it is not known whether there is one.
@@ -163,7 +163,7 @@ pub fn follow(
             let load = |known: Option<&Power>| {
                 if registry.get().is_none() {
                     let given = given.borrow_mut().take();
-                    let opened = given.map_or_else(crate::connect_to_daemon, Ok)?;
+                    let opened = given.map_or_else(crate::connect, Ok)?;
                     let tx = tx.clone();
                     let ring = move |_: &[(String, bool)], _| {
                         let _ = tx.send(());

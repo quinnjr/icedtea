@@ -117,10 +117,11 @@ fn main() {
         }
     }
 
-    // The daemon when reachable, a direct store otherwise (see
-    // `icedtea_registry_schema::connect`).
-    let registry = icedtea_registry_schema::connect().unwrap_or_else(|err| {
-        tracing::error!(%err, "cannot open the registry");
+    // Without the daemon the window opens on the defaults, says so, and Revert tries
+    // again.
+    let budget = std::time::Duration::from_secs(3);
+    let registry = icedtea_registry_schema::connect_within(budget).unwrap_or_else(|err| {
+        tracing::error!(%err, "cannot reach the registry");
         std::process::exit(1);
     });
 

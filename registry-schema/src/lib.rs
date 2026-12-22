@@ -94,14 +94,23 @@ pub fn default_db_path() -> PathBuf {
     icedtea_registry::default_db_path()
 }
 
-/// The handle every consumer should open: the daemon when it is reachable,
-/// otherwise a direct store on the same file.
+/// The handle every consumer should open: the daemon, whether it is there yet or not.
+/// Its calls fail for as long as it is not.
 ///
-/// `$ICEDTEA_REGISTRY_DB`, when set, forces a direct store at that path and
-/// never touches the bus. That is the isolation seam for tests that spawn a
+/// Nobody opens the store itself instead. Whoever does first locks the daemon out of its
+/// own file, for as long as they run, and with it everyone else out of the settings.
+/// Nothing needs that: the daemon makes the store at the first start, and there is no
+/// session of this desktop without it.
+///
+/// `$ICEDTEA_REGISTRY_DB`, when set, makes it a direct store at that path all the same
+/// and never touches the bus. That is the isolation seam for tests that spawn a
 /// real binary with a temp `XDG_CONFIG_HOME` — without it the child would talk
 /// to whatever registry daemon happens to be running on the developer's
 /// session bus and ignore the temp file entirely.
+///
+/// # Errors
+///
+/// When there is no session bus.
 pub fn connect() -> Result<Registry, RegistryError> {
     if let Some(path) = std::env::var_os("ICEDTEA_REGISTRY_DB") {
         let store = icedtea_registry::Store::open(Path::new(&path), schema())?;
@@ -109,43 +118,18 @@ pub fn connect() -> Result<Registry, RegistryError> {
             std::sync::Mutex::new(store),
         )));
     }
-    // `Registry::connect` only builds a lazy proxy — it does not check that
-    // anything owns the name. Probe with a cheap call so "no daemon" falls back
-    // to a direct store instead of handing back a handle whose every method
-    // fails with ServiceUnknown (which silently turned every write into a
-    // no-op).
-    match Registry::connect() {
-        Ok(registry) if registry.seq().is_ok() => Ok(registry),
-        Ok(_) => {
-            tracing::warn!("no registry daemon owns the bus name; opening the store directly");
-            direct_store()
-        }
-        Err(err) => {
-            tracing::warn!(
-                %err,
-                "registry daemon unavailable; opening the store directly (degraded)"
-            );
-            direct_store()
-        }
-    }
+    Registry::connect()
 }
 
-/// The daemon and nothing else, whether it is there yet or not: for a process that
-/// outlives a daemon which comes late, and must not keep it from its own file.
-///
-/// `$ICEDTEA_REGISTRY_DB` works as in [`connect`].
-pub fn connect_to_daemon() -> Result<Registry, RegistryError> {
-    match std::env::var_os("ICEDTEA_REGISTRY_DB") {
-        Some(_) => connect(),
-        None => Registry::connect(),
+/// [`connect`], and give a daemon that is not there, as it is being restarted, this long
+/// to come before the first call.
+pub fn connect_within(budget: std::time::Duration) -> Result<Registry, RegistryError> {
+    let registry = connect()?;
+    let deadline = std::time::Instant::now() + budget;
+    while registry.seq().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-}
-
-fn direct_store() -> Result<Registry, RegistryError> {
-    let store = icedtea_registry::Store::open(&icedtea_registry::default_db_path(), schema())?;
-    Ok(Registry::direct(std::sync::Arc::new(
-        std::sync::Mutex::new(store),
-    )))
+    Ok(registry)
 }
 
 impl Config {
@@ -421,30 +405,6 @@ pub(crate) fn fixed<T>(
     // moment: a default taken for that could be saved over a good value.
     reg.seq()?;
     let err = match read() {
-/// What makes `now` of the settings, given that they were one of `since`.
-pub(crate) fn changes(
-    now: Vec<(String, Value)>,
-    since: impl IntoIterator<Item = Vec<(String, Value)>>,
-) -> Batch {
-    let now: BTreeMap<String, Value> = now.into_iter().collect();
-    let since: Vec<BTreeMap<String, Value>> = since
-        .into_iter()
-        .map(|entries| entries.into_iter().collect())
-        .collect();
-    let known: BTreeSet<&String> = since.iter().flat_map(BTreeMap::keys).collect();
-    let gone = known.into_iter().filter(|path| !now.contains_key(*path));
-    let unset = gone.cloned().collect();
-    let is_changed = |(path, value): &(String, Value)| {
-        let mut since = since.iter();
-        since.any(|before| before.get(path) != Some(value))
-    };
-    Batch {
-        set: now.into_iter().filter(is_changed).collect(),
-        unset,
-        ..Batch::default()
-    }
-}
-
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
@@ -475,6 +435,30 @@ pub(crate) fn write(
         ..Batch::default()
     };
     commit(reg, batch)
+}
+
+/// What makes `now` of the settings, given that they were one of `since`.
+pub(crate) fn changes(
+    now: Vec<(String, Value)>,
+    since: impl IntoIterator<Item = Vec<(String, Value)>>,
+) -> Batch {
+    let now: BTreeMap<String, Value> = now.into_iter().collect();
+    let since: Vec<BTreeMap<String, Value>> = since
+        .into_iter()
+        .map(|entries| entries.into_iter().collect())
+        .collect();
+    let known: BTreeSet<&String> = since.iter().flat_map(BTreeMap::keys).collect();
+    let gone = known.into_iter().filter(|path| !now.contains_key(*path));
+    let unset = gone.cloned().collect();
+    let is_changed = |(path, value): &(String, Value)| {
+        let mut since = since.iter();
+        since.any(|before| before.get(path) != Some(value))
+    };
+    Batch {
+        set: now.into_iter().filter(is_changed).collect(),
+        unset,
+        ..Batch::default()
+    }
 }
 
 /// How often a save looks again because the registry was changed meanwhile.

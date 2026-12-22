@@ -1,9 +1,8 @@
 [Unit]
 Description=icedtea registry daemon (org.icedtea.Registry)
 Documentation=https://github.com/quinnjr/icedtea
-# The one process that opens registry.redb. Everything that reads its settings
-# from it opens the file itself when the daemon is not on the bus, and the
-# first to do so locks out the rest, so it has to be there before any of them.
+# The one process that opens registry.redb. Everything else asks it for its
+# settings, and has only the defaults while it is not there.
 Before=icedtea-compositor.service icedtea-notifications.service icedtea-session.service icedtea-clipboard.service icedtea-shell.service
 # Ends with the session.
 PartOf=icedtea-session.target

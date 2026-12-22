@@ -3058,7 +3058,8 @@ fn run_surface(
     // daemon degrades to the defaults and no write-back, never a panic.
     // That includes a daemon that answers but cannot be read: writing the
     // defaults back over a config that only failed to load would erase it.
-    let loaded = icedtea_registry_schema::connect().and_then(|registry| {
+    let budget = std::time::Duration::from_millis(1500);
+    let loaded = icedtea_registry_schema::connect_within(budget).and_then(|registry| {
         icedtea_registry_schema::LauncherConfig::load(&registry).map(|config| (registry, config))
     });
     let (registry, launcher_config) = match loaded {

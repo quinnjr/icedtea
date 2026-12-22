@@ -519,12 +519,12 @@ Recorded so the design and the code agree:
    `icedtea_registry_schema::connect()` to a direct store at that path. Without
    it a test that spawns a real binary with a temp `XDG_CONFIG_HOME` would talk
    to whatever registry daemon is on the developer's session bus and ignore the
-   temp file. `connect()` otherwise prefers the daemon and falls back to a direct
-   store on the default path (logged as degraded). The daemon check is a real
-   **probe** (`seq()`), not merely proxy construction: `Registry::connect`
-   returns a lazy proxy even when nothing owns the name, and handing that back
-   made every write a silent `ServiceUnknown` no-op (caught by
-   `settings/tests/interaction.rs`).
+   temp file. `connect()` is otherwise the daemon and nothing else. It once fell
+   back to a direct store, which kept a daemon that was being restarted from its own
+   file for as long as that process ran. No first run and no session needs it: the
+   daemon makes the store. `Registry::connect` returns a lazy proxy even when nothing
+   owns the name; its calls fail until something does, and each caller says so. What
+   opens a window waits a moment for the first to succeed (`connect_within`).
 9. **Dynamic names are percent-encoded path segments.** Keybinding actions
    (`snap:right`, `spawn:icedtea-session lock`) and MIME types
    (`application/atom+xml`) contain characters the grammar excludes, so
@@ -536,5 +536,4 @@ Recorded so the design and the code agree:
     `render::wallpaper_color` takes the schema type so the conversion stays at
     the one D-Bus boundary (`Event::ConfigReloaded`) rather than every call site.
 11. **The daemon's unit is `session/launch/units/icedtea-registryd.service`**,
-    ordered `Before=` the consumers so the direct-store fallback is
-    only ever the genuine "daemon is not running" case.
+    ordered `Before=` the consumers so that they find it at their first call.

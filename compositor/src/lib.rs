@@ -269,7 +269,7 @@ pub fn run() -> wlr::Result<()> {
 
     // Never the store itself: whoever opens that first locks out the daemon that
     // serves it to everyone. Without the daemon there are the defaults, for now.
-    let registry = icedtea_registry_schema::connect_to_daemon()
+    let registry = icedtea_registry_schema::connect()
         .inspect_err(|err| tracing::error!(%err, "the registry is unavailable"))
         .ok();
     let config = registry
