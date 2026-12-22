@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use icedtea_registry::{Registry, RegistryError, bus};
-use icedtea_registry_schema::{Power, connect};
 use icedtea_registry_schema::power::{
     INHIBIT_DELAY_MAX, Policy, backoff, inhibitor_holds_for, is_damage,
 };
+use icedtea_registry_schema::{Power, connect};
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::zvariant::{OwnedFd, OwnedValue};
 use zbus::{MatchRule, Message, message};
@@ -40,6 +40,8 @@ const HOLD: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(50);
 /// How long the loop gets to answer.
 const ANSWER: Duration = Duration::from_millis(500);
+/// How long logind may take to let us hold sleep before that is worth a warning.
+const SILENCE: Duration = Duration::from_secs(5);
 /// How long to wait before connecting to the system bus again.
 const RECONNECT: Duration = Duration::from_secs(10);
 
@@ -126,12 +128,13 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
     }
 }
 
-/// What logind was asked for, by what the answers refer to. Nothing waits for them but the
-/// loop that hears of sleep as well: one that is late is as good as any, unless it is no
-/// longer waited for.
+/// What logind was asked for and has not answered yet, by what the answers refer to.
+/// Nothing waits for them but the loop that hears of sleep as well: one that is late is as
+/// good as any, unless it is no longer waited for.
+#[derive(Default)]
 struct Asked {
-    inhibitor: NonZeroU32,
-    delay_max: NonZeroU32,
+    inhibitor: Option<NonZeroU32>,
+    delay_max: Option<NonZeroU32>,
 }
 
 impl Asked {
@@ -154,8 +157,8 @@ impl Asked {
         system.send(&inhibit)?;
         system.send(&get)?;
         Ok(Self {
-            inhibitor: inhibit.primary_header().serial_num(),
-            delay_max: get.primary_header().serial_num(),
+            inhibitor: Some(inhibit.primary_header().serial_num()),
+            delay_max: Some(get.primary_header().serial_num()),
         })
     }
 }
@@ -203,11 +206,11 @@ fn hold_sleep(
             .build(),
     )?;
     let messages = MessageIterator::from(system);
-    let mut asked = Some(Asked::send(system)?);
+    let mut asked = Asked::send(system)?;
     let mut held: Option<StdOwnedFd> = None;
-    // How often it refused, and when to ask again.
+    // How often it refused, and when to ask again, or to say that there is no answer.
     let mut refusals = 0;
-    let mut again: Option<Instant> = None;
+    let mut due = Some(Instant::now() + SILENCE);
     // Anyone may send anything to us, but not in the name of logind.
     let mut logind = match bus.get_name_owner(LOGIND.try_into()?) {
         Ok(owner) => Some(owner.to_string()),
@@ -226,26 +229,35 @@ fn hold_sleep(
             }
         })?;
     loop {
-        let next = match again {
-            Some(again) => received.recv_deadline(again),
+        let next = match due {
+            Some(due) => received.recv_deadline(due),
             None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let message = match next {
             Ok(message) => message?,
+            Err(RecvTimeoutError::Timeout) if asked.inhibitor.is_some() => {
+                tracing::warn!("logind does not answer; until it does, sleep does not wait");
+                due = None;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
-                again = None;
-                asked = Some(Asked::send(system)?);
+                asked = Asked::send(system)?;
+                due = Some(Instant::now() + SILENCE);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let header = message.header();
-        if let Some(to) = header.reply_serial() {
-            let Some(asked) = &asked else {
-                // Too late: sleep is under way, and must not wait for us any more.
-                continue;
-            };
-            if to == asked.inhibitor {
+        // The bus lets only who was asked answer, and once. But a signal, which anyone may
+        // send us, can say as well that it is a reply.
+        if matches!(
+            header.message_type(),
+            message::Type::MethodReturn | message::Type::Error
+        ) {
+            let to = header.reply_serial();
+            // Neither if it is too late: sleep is under way, and must not wait for us any more.
+            if to.is_some() && to == asked.inhibitor {
+                (asked.inhibitor, due) = (None, None);
                 match answer(&message).and_then(|body| body.deserialize::<OwnedFd>()) {
                     Ok(inhibitor) => {
                         held = Some(inhibitor.into());
@@ -257,10 +269,11 @@ fn hold_sleep(
                             tracing::error!(%err, "cannot hold sleep until the desktop is hidden; trying again");
                         }
                         refusals += 1;
-                        again = Some(Instant::now() + wait);
+                        due = Some(Instant::now() + wait);
                     }
                 }
-            } else if to == asked.delay_max {
+            } else if to.is_some() && to == asked.delay_max {
+                asked.delay_max = None;
                 let max = answer(&message)
                     .and_then(|body| body.deserialize::<OwnedValue>())
                     .and_then(|max| Ok(u64::try_from(max)?));
@@ -287,13 +300,13 @@ fn hold_sleep(
                             let policy = policy.lock().unwrap_or_else(PoisonError::into_inner);
                             is_wanted(policy.as_ref())
                         };
-                        (asked, again) = (None, None);
+                        (asked, due) = (Asked::default(), None);
                         let lock_after = own_lock_after(*delay_max);
                         hide_desktop(ask, lock_after, wanted, || crate::lock::take(socket));
                         drop(held.take());
                     }
                     Ok(false) => {
-                        (asked, again) = (Some(Asked::send(system)?), None);
+                        (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
                     }
                     Err(err) => tracing::warn!(%err, "logind said something else"),
@@ -305,7 +318,7 @@ fn hold_sleep(
                     && name == LOGIND
                 {
                     if !new.is_empty() {
-                        (asked, again) = (Some(Asked::send(system)?), None);
+                        (asked, due) = (Asked::send(system)?, Some(Instant::now() + SILENCE));
                         refusals = 0;
                     }
                     logind = Some(new);
@@ -530,7 +543,24 @@ mod tests {
         inhibited: crossbeam_channel::Receiver<(Does, UnixStream)>,
         /// When it took the lock itself.
         locked: crossbeam_channel::Receiver<Instant>,
-        _bus: crate::dbus::tests::PrivateBus,
+        /// The name of the one that is guarded, on the bus.
+        guard: String,
+        log: Log,
+        bus: crate::dbus::tests::PrivateBus,
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     impl Guarded {
@@ -556,13 +586,21 @@ mod tests {
                 .and_then(|logind| logind.build())
                 .expect("a logind");
             let system = connect().build().expect("a client");
+            let guard = system.unique_name().expect("a name").to_string();
+            let log = Log::default();
+            let sink = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .finish();
             let (commands, received) = crossbeam_channel::unbounded();
             let (wake, held) = UnixStream::pair().expect("pair");
             std::thread::spawn(move || {
                 let nowhere = Path::new("/nonexistent/wayland");
                 let ask = Loop::new(commands, wake);
                 let mut delay_max = INHIBIT_DELAY_MAX;
-                hold_sleep(&system, &ask, nowhere, &Mutex::new(None), &mut delay_max)
+                tracing::subscriber::with_default(subscriber, || {
+                    hold_sleep(&system, &ask, nowhere, &Mutex::new(None), &mut delay_max)
+                })
             });
             let (took, locked) = crossbeam_channel::unbounded();
             std::thread::spawn(move || {
@@ -593,7 +631,9 @@ mod tests {
                 delay_max,
                 inhibited,
                 locked,
-                _bus: bus,
+                guard,
+                log,
+                bus,
             })
         }
 
@@ -712,6 +752,74 @@ mod tests {
             guarded.announce(false);
             guarded.inhibited(Does::Grants);
         }
+    }
+
+    /// Another user of the bus can make the guard neither let go of what it holds, nor
+    /// lock too late, whatever it sends.
+    // Mutation check: take anything that refers to a request for its answer.
+    #[test]
+    fn only_an_answer_is_taken_for_one() {
+        for does in [Does::Grants, Does::Stalls] {
+            forge_answers(does);
+        }
+    }
+
+    fn forge_answers(does: Does) {
+        let Some(guarded) = Guarded::new(&[does], Some(1_000_000)) else {
+            return;
+        };
+        let mut held = guarded.inhibited(does);
+        std::thread::sleep(Duration::from_millis(300));
+        let other = zbus::blocking::connection::Builder::address(guarded.bus.address.as_str())
+            .and_then(|other| other.build())
+            .expect("another user");
+        let mut handed = Vec::new();
+        for serial in 1..200 {
+            for is_signal in [true, false] {
+                let builder = if is_signal {
+                    Message::signal("/", "org.example.Forged", "Reply").expect("a signal")
+                } else {
+                    let call = Message::method_call("/", "Call").and_then(|call| call.build(&()));
+                    let call = call.expect("a call");
+                    Message::method_return(&call.header()).expect("a reply")
+                };
+                let builder = builder
+                    .destination(guarded.guard.as_str())
+                    .expect("a destination")
+                    .reply_serial(NonZeroU32::new(serial));
+                let (ours, theirs) = UnixStream::pair().expect("a pair");
+                let inhibitor = OwnedFd::from(StdOwnedFd::from(theirs));
+                let forged = builder.build(&inhibitor).expect("a message");
+                other.send(&forged).expect("send");
+                handed.push(ours);
+            }
+        }
+        // Each is dropped, and what logind gave is not.
+        for ours in &mut handed {
+            assert!(is_released(ours, Duration::from_secs(2)), "{does:?}");
+        }
+        assert!(!is_released(&mut held, Duration::from_millis(300)));
+        let took = guarded.locked_after(guarded.announce(true));
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// Mutation check: leave out the warning, or take it for an answer.
+    #[test]
+    fn a_logind_that_is_silent_is_told_of_once() {
+        let dawdles = Does::Dawdles(SILENCE * 2 + Duration::from_secs(1));
+        let Some(guarded) = Guarded::new(&[dawdles], Some(5_000_000)) else {
+            return;
+        };
+        let mut held = guarded.inhibited(dawdles);
+        assert!(!is_released(
+            &mut held,
+            SILENCE * 2 + Duration::from_secs(2)
+        ));
+        let log = String::from_utf8(guarded.log.0.lock().expect("the log").clone()).expect("text");
+        assert_eq!(log.matches("logind does not answer").count(), 1, "{log}");
+        assert!(guarded.inhibited.is_empty(), "asked twice");
+        guarded.locked_after(guarded.announce(true));
+        assert!(is_released(&mut held, PATIENCE));
     }
 
     #[test]

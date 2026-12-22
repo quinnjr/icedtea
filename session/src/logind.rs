@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::blocking::Connection;
+use zbus::names::OwnedUniqueName;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -41,6 +42,7 @@ pub const POWER_ACTION_INTERACTIVE: bool = false;
 /// worst-case pre-sleep path (the 3s budget, which has `Session.Lock` in it, + one
 /// in-flight `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
 pub const LOGIND_CALL_TIMEOUT: Duration = Duration::from_millis(750);
+const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
 
 pub use icedtea_registry_schema::power::{INHIBIT_DELAY_MAX, INHIBIT_MARGIN};
 
@@ -769,7 +771,12 @@ fn supervise_signal_loop(
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
-            zbus::block_on(dispatch(stream, &session_path, events.clone()))
+            zbus::block_on(dispatch(
+                conn.inner(),
+                stream,
+                &session_path,
+                events.clone(),
+            ))
         },
         exit_process,
     );
@@ -847,7 +854,7 @@ pub async fn run_signal_loop_on(
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    dispatch(subscribe(&conn).await?, session_path, events).await
+    dispatch(&conn, subscribe(&conn).await?, session_path, events).await
 }
 
 async fn subscribe(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
@@ -855,18 +862,27 @@ async fn subscribe(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream>
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.login1")?
+        .sender(LOGIND_BUS_NAME)?
         .build();
     zbus::MessageStream::for_match_rule(rule, conn, None).await
 }
 
+/// Whoever is logind now.
+async fn logind_owner(conn: &zbus::Connection) -> Option<OwnedUniqueName> {
+    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let owner = bus.get_name_owner(LOGIND_BUS_NAME.try_into().ok()?).await;
+    owner.ok()
+}
+
 async fn dispatch(
+    conn: &zbus::Connection,
     mut stream: zbus::MessageStream,
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
     use futures_util::StreamExt as _;
 
+    let mut owner = logind_owner(conn).await;
     while let Some(message) = stream.next().await {
         let message = match message {
             Ok(message) => message,
@@ -882,6 +898,20 @@ async fn dispatch(
             header.path().map(|path| path.as_str()),
             session_path.as_str(),
         );
+        // Any user can send us a signal that looks like this one. The rule is no help: it
+        // is for what is sent to all.
+        let is_logind = |owner: &Option<OwnedUniqueName>| {
+            owner.is_some() && header.sender() == owner.as_deref()
+        };
+        if signal.is_some() && !is_logind(&owner) {
+            // It may have been restarted.
+            owner = logind_owner(conn).await;
+            if !is_logind(&owner) {
+                let sender = header.sender();
+                tracing::warn!(?sender, "ignoring a signal that is not from logind");
+                continue;
+            }
+        }
         match signal {
             Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
                 Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),

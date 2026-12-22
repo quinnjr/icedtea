@@ -463,3 +463,56 @@ fn logind_signals_reach_the_events_sink() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Another user of the system bus can unlock nothing, and end no sleep, with a signal that
+/// looks like logind's. A logind that was restarted is still heard.
+// Mutation check: do not look at who sent it, or only once at who logind is.
+#[test]
+fn only_logind_is_taken_for_logind() {
+    let Some(fake) = fake_logind("only_logind_is_taken_for_logind") else {
+        return;
+    };
+    let connect = || {
+        zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
+            .and_then(|bus| bus.build())
+            .expect("a connection to the private bus")
+    };
+    let sink = Arc::new(RecordingEvents::default());
+    let events: SharedLogindEvents = sink.clone();
+    let path = OwnedObjectPath::try_from(SESSION_PATH).expect("a valid object path");
+    let conn = connect();
+    let to = conn.unique_name().expect("a name").to_string();
+    let _loop_thread = std::thread::spawn(move || {
+        zbus::block_on(run_signal_loop_on(conn.into_inner(), &path, events))
+    });
+    let is_heard = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.locks.load(Ordering::SeqCst) < count {
+            assert!(Instant::now() < deadline, "logind is not heard");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Sent to it alone, so that it does not have to be subscribed yet.
+    let send = |from: &zbus::blocking::Connection, what: &str| {
+        from.emit_signal(Some(to.as_str()), SESSION_PATH, SESSION_IFACE, what, &())
+            .expect("send");
+    };
+    // Until it listens.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.locks.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "logind is not heard");
+        send(&fake.service, "Lock");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let other = connect();
+    send(&other, "Unlock");
+    // It is the new logind from here on.
+    let name = "org.freedesktop.login1";
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(sink.unlocks.load(Ordering::SeqCst), 0, "anyone can unlock");
+    fake.service.release_name(name).expect("release");
+    other.request_name(name).expect("the name");
+    let before = sink.locks.load(Ordering::SeqCst);
+    send(&other, "Lock");
+    is_heard(before + 1);
+}

@@ -212,9 +212,15 @@ that but the person in front of it. So what the user can do does not depend on i
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
   for again, with a growing delay. The compositor does not wait for logind at all, but
   hears its answer along with the news of sleep, however late. How long logind waits is
-  what it said last. A registry daemon that hangs is one that cannot be read. What it was
-  to write may be written all the same, which Settings then says. A caller that the bus
-  does not name in time is refused.
+  what it said last. To the session daemon, a registry daemon that hangs is one that
+  cannot be read. Everything else waits for the registry, and the commands for the session
+  daemon, for as long as it takes: to go on with defaults, or to say that something failed
+  which is still going to happen, is worse. A caller that the bus does not name in time is
+  refused.
+- *Who says so.* The system bus has other users. It passes on a reply only from who was
+  asked, but a signal from anyone, whatever that claims to be. So the daemon and the
+  compositor listen to signals from whoever has logind's name only, and take none for a
+  reply.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or
