@@ -6643,15 +6643,6 @@ impl State {
         self.emit_pending();
     }
 
-    /// Same guards as [`Self::begin_client_move`], for `xdg_toplevel.resize`:
-    /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
-    /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
-    /// grab.
-    ///
-    /// Finding 6, testing: same untested-success-path limitation as
-    /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
-    /// exactly the part of this method that stays testable without a live
-    /// pointer.
     /// Reframe `window_id` around `drawn`, the window geometry its client
     /// committed, when that differs from the frame's content size -- see
     /// `ToplevelHandler::surface_committed` for why and when. The frame
@@ -6696,6 +6687,15 @@ impl State {
         self.emit_pending();
     }
 
+    /// Same guards as [`Self::begin_client_move`], for `xdg_toplevel.resize`:
+    /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
+    /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
+    /// grab.
+    ///
+    /// Finding 6, testing: same untested-success-path limitation as
+    /// `begin_client_move` -- see its doc. `resize_edges_from_wlr` is
+    /// exactly the part of this method that stays testable without a live
+    /// pointer.
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
         if !self.pointer_pressed {
             return;
@@ -8316,15 +8316,6 @@ impl wlr::ToplevelHandler for State {
         self.begin_client_move(window_id);
     }
 
-    /// Locked-session gate, for the same reason as `Self::request_move`.
-    ///
-    /// The reason is *nearly* the same: `begin_client_resize` does not
-    /// focus, it only starts a `ResizeMachine` grab. What a hidden client
-    /// gains without this gate is therefore the geometry, not the keyboard
-    /// -- it resizes itself behind the lock screen off pointer motion the
-    /// user believes the lock surface is consuming.
-    /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
-    /// that geometry, since focus would say nothing here.
     /// A toplevel's commit: frame the window the client actually drew.
     ///
     /// The compositor configures a size, but the client chooses what it
@@ -8357,6 +8348,15 @@ impl wlr::ToplevelHandler for State {
         self.adopt_drawn_size(window_id, toplevel.window_geometry());
     }
 
+    /// Locked-session gate, for the same reason as `Self::request_move`.
+    ///
+    /// The reason is *nearly* the same: `begin_client_resize` does not
+    /// focus, it only starts a `ResizeMachine` grab. What a hidden client
+    /// gains without this gate is therefore the geometry, not the keyboard
+    /// -- it resizes itself behind the lock screen off pointer motion the
+    /// user believes the lock surface is consuming.
+    /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
+    /// that geometry, since focus would say nothing here.
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {
         if !self.client_grab_requests_allowed() {
             tracing::debug!(
@@ -16101,22 +16101,6 @@ mod tests {
         );
     }
 
-    /// Review fix (post-2f04984, Major finding): a single-edge-only anchor
-    /// -- e.g. `ANCHOR_TOP` alone, no `left`/`right` at all -- is a
-    /// distinct, spec-legal shape from both the corner case above and the
-    /// edge-plus-both-perpendicular case `top_panel_entry` already covers.
-    /// The wlr-layer-shell spec (`set_exclusive_zone`) is explicit that a
-    /// positive exclusive zone is meaningful for "one edge" *or* "an edge
-    /// and both perpendicular edges" -- both must reserve. WLCS's own
-    /// conformance test (`is_positioned_to_accommodate_other_surfaces_
-    /// exclusive_zone`) anchors `ANCHOR_TOP` alone with `exclusive_zone =
-    /// 12` and asserts the reservation happens. The realignment toward
-    /// wlroots' `get_exclusive_edge` in this same commit over-corrected:
-    /// every arm of the rewritten `fold_exclusive_zone` required *both*
-    /// perpendicular edges, so this single-edge shape fell through every
-    /// `if`/`else if` and reserved nothing -- a real, silent regression
-    /// (the corner test above and every pre-existing exclusive-zone test
-    /// use `TOP | LEFT | RIGHT`, so none of them caught it).
     #[test]
     fn a_layer_margin_insets_anchored_edges_and_widens_the_reservation() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -16216,6 +16200,22 @@ mod tests {
         );
     }
 
+    /// Review fix (post-2f04984, Major finding): a single-edge-only anchor
+    /// -- e.g. `ANCHOR_TOP` alone, no `left`/`right` at all -- is a
+    /// distinct, spec-legal shape from both the corner case above and the
+    /// edge-plus-both-perpendicular case `top_panel_entry` already covers.
+    /// The wlr-layer-shell spec (`set_exclusive_zone`) is explicit that a
+    /// positive exclusive zone is meaningful for "one edge" *or* "an edge
+    /// and both perpendicular edges" -- both must reserve. WLCS's own
+    /// conformance test (`is_positioned_to_accommodate_other_surfaces_
+    /// exclusive_zone`) anchors `ANCHOR_TOP` alone with `exclusive_zone =
+    /// 12` and asserts the reservation happens. The realignment toward
+    /// wlroots' `get_exclusive_edge` in this same commit over-corrected:
+    /// every arm of the rewritten `fold_exclusive_zone` required *both*
+    /// perpendicular edges, so this single-edge shape fell through every
+    /// `if`/`else if` and reserved nothing -- a real, silent regression
+    /// (the corner test above and every pre-existing exclusive-zone test
+    /// use `TOP | LEFT | RIGHT`, so none of them caught it).
     #[test]
     fn a_single_edge_only_anchor_still_reserves_its_exclusive_zone() {
         let (tx, _rx) = crossbeam_channel::unbounded();
