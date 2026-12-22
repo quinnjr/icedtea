@@ -97,6 +97,8 @@ fn everything_ends_with_the_session() {
         let unit = std::fs::read_to_string(&file).expect("unit file");
         assert!(
             file.extension().is_some_and(|ext| ext == "target")
+                // What ends it.
+                || file.ends_with("icedtea-session-end.service")
                 || unit
                     .lines()
                     .any(|line| line == "PartOf=icedtea-session.target"),
@@ -114,15 +116,25 @@ fn everything_ends_with_the_session() {
          exec systemctl --user --no-block stop icedtea-session.target'"
     ));
     // Giving up, but not the pause before a restart.
-    assert!(has(&compositor, "OnFailure=icedtea-session-end.target"));
+    assert!(has(&compositor, "OnFailure=icedtea-session-end.service"));
     assert!(has(&compositor, "RestartMode=direct"));
-    let end = std::fs::read_to_string(units_dir().join("icedtea-session-end.target"))
-        .expect("end target");
-    assert!(has(&end, "Conflicts=icedtea-session.target"));
+    let end =
+        std::fs::read_to_string(units_dir().join("icedtea-session-end.service")).expect("end unit");
+    // An app that had to be killed is no reason to end the next login.
+    assert!(has(
+        &end,
+        "ExecStart=/bin/sh -c '[ \"$$MONITOR_SERVICE_RESULT\" != start-limit-hit ] || \
+         exec systemctl --user --no-block stop icedtea-session.target'"
+    ));
+    // The name published for the clients is still there at a restart.
+    assert!(has(
+        &compositor,
+        "UnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY"
+    ));
     // Neither end nor restart waits 90 s for an app that ignores SIGTERM.
     assert!(has(&compositor, "TimeoutStopSec=10"));
-    // Left active, it would only be started once.
-    assert!(has(&end, "StopWhenUnneeded=yes"));
+    // Nor 10 s for every open terminal: an interactive shell ignores it.
+    assert!(has(&compositor, "SendSIGHUP=yes"));
 }
 
 #[test]
@@ -146,7 +158,9 @@ fn the_registry_is_served_before_anything_opens_it() {
         let is_client = name.ends_with(".service")
             && !matches!(
                 &*name,
-                "icedtea-registryd.service" | "icedtea-wayland-env.service"
+                "icedtea-registryd.service"
+                    | "icedtea-wayland-env.service"
+                    | "icedtea-session-end.service"
             );
         assert!(
             !is_client || before.split_whitespace().any(|unit| unit == name),

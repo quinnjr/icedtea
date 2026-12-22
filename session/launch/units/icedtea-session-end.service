@@ -1,0 +1,12 @@
+[Unit]
+Description=End of the icedtea desktop session
+Documentation=https://github.com/quinnjr/icedtea
+
+# Started by the compositor's unit when that has failed for good. Not PartOf= the
+# session like the others, which would stop this in the middle of stopping it.
+[Service]
+Type=oneshot
+# Every other failure is followed by a restart, or is a stop that had to kill an
+# app: by then the session is over, or the compositor is being restarted by
+# hand, and what would be ended here is the next login.
+ExecStart=/bin/sh -c '[ "$$MONITOR_SERVICE_RESULT" != start-limit-hit ] || exec systemctl --user --no-block stop icedtea-session.target'
