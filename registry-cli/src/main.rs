@@ -88,6 +88,9 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
             let prefix = arg(args, 1)?.to_string();
             println!("watching {prefix} (ctrl-c to stop)");
             registry.watch(prefix, |changes, seq| {
+                if changes.is_empty() {
+                    eprintln!("registry: some changes may have been missed");
+                }
                 for (path, present) in changes {
                     println!(
                         "{seq}\t{}\t{}",

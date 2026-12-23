@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Poll;
 
@@ -16,91 +16,37 @@ use zbus::export::futures_core::Stream;
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedMatchRule};
 
-use crate::bus::backoff;
-
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
-/// How many signals are kept at most while it is not known who the owner is: of one sender,
-/// and of all. A user has fewer connections than it takes to fill the latter with what is
-/// kept of logind's.
-const KEPT_OF_ONE: usize = 64;
-const KEPT: usize = 2048;
-
-/// A signal, and whether it is known to be the owner's.
-pub struct Signal {
-    pub message: Message,
-    pub is_genuine: bool,
-}
+/// How many messages may come in at most before the bus has answered.
+const HELD: usize = 4096;
 
 /// The signals of the owner of a name, in the order they came in, on a connection that is
 /// for them alone: they may wait there for as long as it takes without holding up an answer
 /// to somebody else, and what the bus was told of them is gone with it.
-pub struct Signals<F> {
-    conn: Connection,
+pub struct Signals {
     messages: MessageStream,
     name: &'static str,
     rule: OwnedMatchRule,
-    /// `None` as long as it is not known, and empty if there is none.
-    owner: Option<String>,
-    /// What the bus has not answered yet: whether we are subscribed, and who the owner is.
-    subscribing: Vec<NonZeroU32>,
-    asked: Vec<NonZeroU32>,
-    /// How often it was asked for the owner, and when to do so again.
-    tries: u32,
-    again: Timer,
-    /// What came while the owner was not known, and what of that turned out to be genuine.
-    kept: VecDeque<Message>,
-    genuine: VecDeque<Signal>,
-    unsure: F,
+    /// Empty if there is none.
+    owner: String,
+    /// What came before the bus had answered.
+    held: VecDeque<Message>,
     has_warned: bool,
 }
 
-/// Keep `message` until it is known whether it is genuine, in place of those of its sender
-/// that `is_outdated` by it. If there are too many, the last ones count. Nobody can push out
-/// what someone else sent.
-pub fn keep(
-    kept: &mut VecDeque<Message>,
-    message: &Message,
-    is_outdated: impl Fn(&Message) -> bool,
-) {
-    forget(kept, message, is_outdated);
-    let is_theirs = |kept: &Message| is_same_sender(kept, message);
-    if kept.iter().filter(|kept| is_theirs(kept)).count() == KEPT_OF_ONE {
-        let first = kept.iter().position(is_theirs);
-        first.and_then(|first| kept.remove(first));
-    }
-    if kept.len() == KEPT {
-        kept.pop_front();
-    }
-    kept.push_back(message.clone());
-}
-
-/// Forget those of the sender of `message` that `is_outdated` by it.
-pub fn forget(
-    kept: &mut VecDeque<Message>,
-    message: &Message,
-    is_outdated: impl Fn(&Message) -> bool,
-) {
-    kept.retain(|kept| !(is_same_sender(kept, message) && is_outdated(kept)));
-}
-
-fn is_same_sender(one: &Message, other: &Message) -> bool {
-    one.header().sender() == other.header().sender()
-}
-
-impl<F: FnMut(&mut VecDeque<Message>, &Message) -> bool> Signals<F> {
-    /// Subscribe to what `rule` says, of the owner of `name`. As long as it is not known who
-    /// that is, `unsure` may [`keep`] a signal with those before, and says whether to tell of
-    /// it at once although it may not be genuine. `conn` must be used for nothing else.
+impl Signals {
+    /// Subscribe to what `rule` says, of the owner of `name`. The bus has then said who that
+    /// is, if there is one. `conn` must be used for nothing else.
     ///
     /// # Errors
     ///
-    /// When the bus refuses, or does not answer in the time a call has on `conn`.
+    /// When the bus refuses, or does not answer in the time a call has on `conn`, or too much
+    /// comes in before it does.
     pub async fn subscribe(
         conn: Connection,
         name: &'static str,
         rule: MatchRule<'_>,
-        unsure: F,
     ) -> zbus::Result<Self> {
         let owners = MatchRule::builder()
             .msg_type(Type::Signal)
@@ -114,170 +60,143 @@ impl<F: FnMut(&mut VecDeque<Message>, &Message) -> bool> Signals<F> {
             .map_or_else(Timer::never, Timer::after);
         let mut signals = Self {
             messages: MessageStream::from(&conn),
-            conn,
             name,
             rule: rule.to_owned().into(),
-            owner: None,
-            subscribing: Vec::new(),
-            asked: Vec::new(),
-            tries: 0,
-            again: Timer::never(),
-            kept: VecDeque::new(),
-            genuine: VecDeque::new(),
-            unsure,
+            owner: String::new(),
+            held: VecDeque::new(),
             has_warned: false,
         };
-        for rule in [owners, rule] {
-            let serial = signals.call("AddMatch", &rule.to_string()).await?;
-            signals.subscribing.push(serial);
+        let mut asked = Vec::new();
+        // The owner last, so that the bus tells of each change from its answer on.
+        for (member, arg) in [
+            ("AddMatch", owners.to_string()),
+            ("AddMatch", rule.to_string()),
+            ("GetNameOwner", name.to_string()),
+        ] {
+            let call = Message::method_call(BUS_PATH, member)?
+                .destination(BUS)?
+                .interface(BUS)?
+                .build(&arg)?;
+            conn.send(&call).await?;
+            asked.push((call.primary_header().serial_num(), member));
         }
-        signals.ask().await?;
-        while !signals.subscribing.is_empty() {
-            let Some(message) = receive(&mut signals.messages, &mut limit).await else {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let mut came = 0;
+        while !asked.is_empty() {
+            let message = signals.receive(&mut limit).await?;
+            came += 1;
+            if came > HELD {
+                let why = "too much comes in before the bus answers";
+                return Err(zbus::Error::Failure(why.to_string()));
+            }
+            let header = message.header();
+            if header.message_type() == Type::Signal {
+                signals.held.push_back(message.clone());
+                continue;
+            }
+            let to = header.reply_serial();
+            let answered = asked.iter().position(|(serial, _)| Some(*serial) == to);
+            let (Some(answered), true) = (answered, is_of_bus(&message)) else {
+                continue;
             };
-            let message =
-                message.ok_or_else(|| zbus::Error::Failure("the bus is gone".to_string()))??;
-            if let Some(told) = signals.take(message)? {
-                signals.genuine.push_back(told);
+            let (_, member) = asked.remove(answered);
+            let has_none = header
+                .error_name()
+                .is_some_and(|error| *error == "org.freedesktop.DBus.Error.NameHasNoOwner");
+            if header.message_type() == Type::Error && !has_none {
+                return Err(message.clone().into());
+            }
+            if member == "GetNameOwner" && !has_none {
+                signals.owner = message.body().deserialize()?;
+            }
+        }
+        // It is the owner of before the first change that what was held begins with.
+        for message in &signals.held {
+            if let Some((until_now, _)) = signals.change(message)? {
+                signals.owner = until_now;
+                break;
             }
         }
         Ok(signals)
     }
 
     /// The next one, or `None` once the bus is gone.
-    pub async fn next(&mut self) -> Option<zbus::Result<Signal>> {
+    pub async fn next(&mut self) -> Option<zbus::Result<Message>> {
         loop {
-            if let Some(signal) = self.genuine.pop_front() {
-                return Some(Ok(signal));
-            }
-            let taken = match receive(&mut self.messages, &mut self.again).await {
-                Some(message) => message?.and_then(|message| self.take(message)),
-                None => self.ask().await.map(|()| None),
+            let message = match self.held.pop_front() {
+                Some(message) => Ok(message),
+                None => {
+                    let messages = &mut self.messages;
+                    std::future::poll_fn(|cx| Pin::new(&mut *messages).poll_next(cx)).await?
+                }
             };
+            let taken = message.and_then(|message| Ok(self.take(&message)?.then_some(message)));
             if let Some(signal) = taken.transpose() {
                 return Some(signal);
             }
         }
     }
 
-    /// Ask who the owner is, and again later if there is no answer to that.
-    async fn ask(&mut self) -> zbus::Result<()> {
-        self.again = Timer::after(backoff(self.tries));
-        self.tries += 1;
-        let serial = self.call("GetNameOwner", self.name).await?;
-        self.asked.push(serial);
-        Ok(())
+    /// The next message, or an error at `limit`. One that is there already counts all the
+    /// same: it may be us who were late.
+    async fn receive(&mut self, limit: &mut Timer) -> zbus::Result<Message> {
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(message) = Pin::new(&mut self.messages).poll_next(cx) {
+                let is_gone = || Err(zbus::Error::Failure("the bus is gone".to_string()));
+                return Poll::Ready(message.unwrap_or_else(is_gone));
+            }
+            let late = Pin::new(&mut *limit).poll(cx);
+            late.map(|_| Err(std::io::Error::from(ErrorKind::TimedOut).into()))
+        })
+        .await
     }
 
-    /// Ask the bus, without waiting for the answer.
-    async fn call(&self, member: &str, arg: &str) -> zbus::Result<NonZeroU32> {
-        let call = Message::method_call(BUS_PATH, member)?
-            .destination(BUS)?
-            .interface(BUS)?
-            .build(&arg)?;
-        self.conn.send(&call).await?;
-        Ok(call.primary_header().serial_num())
-    }
-
-    /// Take in what came, and return it if it is a signal to go by.
-    fn take(&mut self, message: Message) -> zbus::Result<Option<Signal>> {
-        let header = message.header();
-        // Only the bus can say that it is the bus.
-        let is_bus = header.sender().is_some_and(|sender| *sender == BUS);
-        match (header.message_type(), header.reply_serial()) {
-            (Type::MethodReturn | Type::Error, Some(to)) if is_bus => {
-                let is_error = header.message_type() == Type::Error;
-                if self.subscribing.contains(&to) {
-                    self.subscribing.retain(|serial| *serial != to);
-                    if is_error {
-                        return Err(message.clone().into());
-                    }
-                } else if self.asked.contains(&to) {
-                    let has_none = header
-                        .error_name()
-                        .is_some_and(|error| *error == "org.freedesktop.DBus.Error.NameHasNoOwner");
-                    if has_none {
-                        self.learn("", String::new());
-                    } else if !is_error {
-                        let owner: String = message.body().deserialize()?;
-                        self.learn(&owner, owner.clone());
-                    }
-                }
-                return Ok(None);
-            }
-            (Type::Signal, _) if is_bus => {
-                if header
-                    .member()
-                    .is_some_and(|member| *member == "NameOwnerChanged")
-                {
-                    let (name, old, new): (String, String, String) =
-                        message.body().deserialize()?;
-                    if name == self.name {
-                        self.learn(&old, new);
-                    }
-                }
-                return Ok(None);
-            }
-            (Type::Signal, _) => {}
-            _ => return Ok(None),
+    /// Whether `message` is a signal to go by. If it tells of a new owner, that is the one
+    /// from here on.
+    fn take(&mut self, message: &Message) -> zbus::Result<bool> {
+        if let Some((_, owner)) = self.change(message)? {
+            self.owner = owner;
+            return Ok(false);
         }
-        if !self.rule.matches(&message)? {
+        let header = message.header();
+        if header.message_type() != Type::Signal
+            || is_of_bus(message)
+            || !self.rule.matches(message)?
+        {
+            return Ok(false);
+        }
+        let sender = header.sender();
+        let is_genuine = sender.is_some_and(|sender| *sender == self.owner.as_str());
+        if !is_genuine && !self.has_warned {
+            tracing::warn!(
+                ?sender,
+                name = self.name,
+                "ignoring signals of someone else"
+            );
+            self.has_warned = true;
+        }
+        Ok(is_genuine)
+    }
+
+    /// The owner before and after, if that is what `message` tells of.
+    fn change(&self, message: &Message) -> zbus::Result<Option<(String, String)>> {
+        let header = message.header();
+        let is_change = header.message_type() == Type::Signal
+            && is_of_bus(message)
+            && header
+                .member()
+                .is_some_and(|member| *member == "NameOwnerChanged");
+        if !is_change {
             return Ok(None);
         }
-        let sender = header.sender().map(|sender| sender.as_str());
-        let signal = |is_genuine| Signal {
-            message: message.clone(),
-            is_genuine,
-        };
-        match &self.owner {
-            None => Ok((self.unsure)(&mut self.kept, &message).then(|| signal(false))),
-            Some(owner) if sender == Some(owner) => Ok(Some(signal(true))),
-            Some(_) => {
-                if !self.has_warned {
-                    tracing::warn!(
-                        ?sender,
-                        name = self.name,
-                        "ignoring signals of someone else"
-                    );
-                    self.has_warned = true;
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    /// The owner was `until_now`, and from here on it is `owner`.
-    fn learn(&mut self, until_now: &str, owner: String) {
-        let is_genuine = |message: &Message| {
-            let header = message.header();
-            header.sender().is_some_and(|sender| *sender == until_now)
-        };
-        // There are none unless it was not known.
-        let kept = self.kept.drain(..).filter(is_genuine);
-        self.genuine.extend(kept.map(|message| Signal {
-            message,
-            is_genuine: true,
-        }));
-        self.owner = Some(owner);
-        self.asked.clear();
-        self.again = Timer::never();
+        let (name, old, new): (String, String, String) = message.body().deserialize()?;
+        Ok((name == self.name).then_some((old, new)))
     }
 }
 
-/// The next message, with `None` inside if there will be no more, or `None` at `timer`, no
-/// matter how many are waiting.
-async fn receive(
-    messages: &mut MessageStream,
-    timer: &mut Timer,
-) -> Option<Option<zbus::Result<Message>>> {
-    std::future::poll_fn(|cx| {
-        if Pin::new(&mut *timer).poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Pin::new(&mut *messages).poll_next(cx).map(Some)
-    })
-    .await
+/// Only the bus can say that it is the bus.
+fn is_of_bus(message: &Message) -> bool {
+    let header = message.header();
+    header.sender().is_some_and(|sender| *sender == BUS)
 }
 
 #[cfg(test)]
@@ -302,27 +221,22 @@ mod tests {
     }
 
     impl Bus {
-        /// With someone who subscribed to it, and believes those over 100 of anyone. Of those
-        /// from 50 on, the last one counts.
+        /// With someone who subscribes to it, and gives it `limit` for that.
         fn new() -> Self {
+            Self::with_limit(SOON)
+        }
+
+        fn with_limit(limit: Duration) -> Self {
             let (ours, theirs) = UnixStream::pair().expect("a pair");
             let (heard, hears) = mpsc::channel();
             std::thread::spawn(move || {
                 let conn = Builder::async_io_unix_stream(theirs)
                     .p2p()
-                    .method_timeout(SOON);
+                    .method_timeout(limit);
                 let conn = zbus::block_on(conn.build()).expect("a client");
                 let rule = MatchRule::builder().msg_type(Type::Signal);
                 let rule = rule.interface(NAME).expect("a rule").build();
-                let unsure = |kept: &mut VecDeque<Message>, message: &Message| {
-                    let is_told = number(message) > 100;
-                    if !is_told {
-                        let is_one = number(message) >= 50;
-                        keep(kept, message, |kept| is_one && number(kept) >= 50);
-                    }
-                    is_told
-                };
-                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule, unsure));
+                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule));
                 let mut signals = match signals {
                     Ok(signals) => signals,
                     Err(err) => {
@@ -331,10 +245,7 @@ mod tests {
                     }
                 };
                 while let Some(signal) = zbus::block_on(signals.next()) {
-                    if heard
-                        .send(signal.map(|signal| number(&signal.message)))
-                        .is_err()
-                    {
+                    if heard.send(signal.map(|signal| number(&signal))).is_err() {
                         return;
                     }
                 }
@@ -447,56 +358,80 @@ mod tests {
         // It hangs up when nobody hears of the next one.
         bus.hears = mpsc::channel().1;
         bus.signal(":1.2", 4);
-        // Some if the first answer took long, but not one for each.
-        let mut asked = 0;
-        while let Ok(_question) = bus.received.recv_timeout(SOON) {
-            asked += 1;
-        }
-        assert!(asked < 10, "it asked {asked} times again");
+        let more = bus.received.recv_timeout(SOON);
+        assert_eq!(more.err(), Some(mpsc::RecvTimeoutError::Disconnected));
     }
 
-    /// Nor do they push it out while the owner is not known.
-    // Mutation checks: count those of all together, or outdate them; keep all of a kind.
+    /// What the old one said before it went counts, and nothing of the new one before that.
+    /// The answer may come before all of it, after, or in between.
+    // Mutation checks: judge what was held by the answer; drop what is held.
     #[test]
-    fn nobody_pushes_out_what_someone_else_sent() {
+    fn the_owner_changes_between_signals() {
+        for answered in 0..3 {
+            let bus = Bus::new();
+            let question = bus.subscribed();
+            let answer = |at, owner: &str| {
+                if at == answered {
+                    bus.answer(&question, &owner);
+                }
+            };
+            answer(0, ":1.1");
+            bus.signal(":1.66", 0);
+            bus.signal(":1.1", 1);
+            bus.signal(":1.2", 2);
+            bus.owner(BUS, ":1.1", ":1.2");
+            answer(1, ":1.2");
+            bus.signal(":1.1", 3);
+            bus.signal(":1.2", 4);
+            bus.owner(BUS, ":1.2", ":1.3");
+            bus.signal(":1.2", 5);
+            bus.signal(":1.3", 6);
+            answer(2, ":1.3");
+            let heard = [(); 3].map(|()| bus.next());
+            assert_eq!(heard, [1, 4, 6], "{answered}");
+        }
+    }
+
+    /// Nor is it subscribed if the bus does not say who the owner is, or too late.
+    // Mutation checks: do without the answer; take a refusal for one.
+    #[test]
+    fn without_an_owner_or_the_word_that_there_is_none_it_fails() {
+        for is_refused in [true, false] {
+            // Time enough for the rules on a busy machine.
+            let limit = if is_refused { SOON } else { SOON / 4 };
+            let bus = Bus::with_limit(limit);
+            let question = bus.subscribed();
+            bus.signal(":1.1", 1);
+            if is_refused {
+                bus.refuse(&question, "LimitsExceeded");
+            }
+            let heard = bus.hears.recv_timeout(SOON).expect("nothing came");
+            let err = heard.expect_err("it is subscribed");
+            assert_eq!(crate::bus::is_timeout(&err), !is_refused, "{err}");
+            let more = bus.received.recv_timeout(SOON);
+            assert_eq!(more.err(), Some(mpsc::RecvTimeoutError::Disconnected));
+        }
+    }
+
+    /// Nobody can have it hold on to more and more.
+    // Mutation check: do not count.
+    #[test]
+    fn only_so_much_is_held() {
         let bus = Bus::new();
-        let question = bus.subscribed();
-        for number in [1, 50, 2, 51, 52] {
-            bus.signal(":1.1", number);
+        let _unanswered = bus.subscribed();
+        for _ in 0..=HELD {
+            bus.signal(":1.66", 1);
         }
-        for number in 0..5000 {
-            bus.signal(":1.66", number % 60);
-        }
-        bus.answer(&question, &":1.1");
-        bus.signal(":1.1", 3);
-        let heard = [(); 4].map(|()| bus.next());
-        assert_eq!(heard, [1, 2, 52, 3]);
+        let heard = bus.hears.recv_timeout(SOON).expect("nothing came");
+        assert!(!crate::bus::is_timeout(
+            &heard.expect_err("it is subscribed")
+        ));
     }
 
+    /// What is there already is no less there for us having been late to look.
+    // Mutation check: look at the time first.
     #[test]
-    fn only_so_many_are_kept() {
-        let signal = |sender: usize, number: u32| {
-            let signal = Message::signal("/", NAME, "Said").expect("a signal");
-            let sender = format!(":1.{sender}");
-            let signal = signal.sender(sender.as_str()).expect("a sender");
-            signal.build(&(number,)).expect("a message")
-        };
-        let mut kept = VecDeque::new();
-        for number in 0..100 {
-            keep(&mut kept, &signal(1, number), |_| false);
-        }
-        assert_eq!(kept.len(), KEPT_OF_ONE);
-        assert_eq!(number(&kept[0]), 100 - 64);
-        for sender in 2..3000 {
-            keep(&mut kept, &signal(sender, 0), |_| false);
-        }
-        assert_eq!(kept.len(), KEPT);
-    }
-
-    /// Those that wait do not keep it from asking again, or from giving up.
-    // Mutation check: look at the time only when there is no message.
-    #[test]
-    fn it_is_time_even_if_there_are_messages() {
+    fn an_answer_that_waits_is_not_too_late() {
         let (ours, theirs) = UnixStream::pair().expect("a pair");
         let server = std::thread::spawn(move || {
             let guid = zbus::Guid::generate();
@@ -505,57 +440,26 @@ mod tests {
         });
         let conn = Builder::async_io_unix_stream(theirs).p2p();
         let conn = zbus::block_on(conn.build()).expect("a client");
-        let mut messages = MessageStream::from(&conn);
+        let mut signals = Signals {
+            messages: MessageStream::from(&conn),
+            name: NAME,
+            rule: MatchRule::builder().build().into(),
+            owner: String::new(),
+            held: VecDeque::new(),
+            has_warned: false,
+        };
         let server = server.join().expect("a bus");
-        for _ in 0..3 {
+        for number in [1u32, 2] {
             let signal = Message::signal("/", NAME, "Said").expect("a signal");
-            let signal = signal.build(&(1u32,)).expect("a message");
+            let signal = signal.build(&(number,)).expect("a message");
             zbus::block_on(server.send(&signal)).expect("send");
         }
-        let mut receive = |mut timer| zbus::block_on(receive(&mut messages, &mut timer));
-        assert!(receive(Timer::never()).is_some());
+        let mut receive = |mut limit| zbus::block_on(signals.receive(&mut limit));
+        assert!(receive(Timer::never()).is_ok());
         std::thread::sleep(Duration::from_millis(200));
-        assert!(receive(Timer::after(Duration::ZERO)).is_none());
-        assert!(receive(Timer::never()).is_some(), "it is still there");
-    }
-
-    /// What the old one said before it went counts, and nothing of the new one before that.
-    // Mutation check: judge what was kept by the new owner.
-    #[test]
-    fn the_owner_changes_between_signals() {
-        for is_known in [true, false] {
-            let bus = Bus::new();
-            let question = bus.subscribed();
-            if is_known {
-                bus.answer(&question, &":1.1");
-            }
-            bus.signal(":1.1", 1);
-            bus.signal(":1.2", 2);
-            bus.owner(BUS, ":1.1", ":1.2");
-            bus.signal(":1.1", 3);
-            bus.signal(":1.2", 4);
-            assert_eq!((bus.next(), bus.next()), (1, 4), "{is_known}");
-        }
-    }
-
-    /// The bus says nothing, refuses, and then answers late, even if to the first question.
-    // Mutation checks: ask only once; drop what comes meanwhile; go by the last question only.
-    #[test]
-    fn what_comes_before_the_owner_is_known_is_kept() {
-        for answered in [0, 1] {
-            let bus = Bus::new();
-            let silent = bus.subscribed();
-            bus.signal(":1.66", 1);
-            bus.signal(":1.1", 2);
-            bus.signal(":1.66", 101);
-            assert_eq!(bus.next(), 101, "this one is believed of anyone");
-            let refused = bus.call("GetNameOwner");
-            bus.refuse(&refused, "LimitsExceeded");
-            let last = bus.call("GetNameOwner");
-            bus.signal(":1.1", 3);
-            bus.answer([&silent, &last][answered], &":1.1");
-            assert_eq!((bus.next(), bus.next()), (2, 3));
-        }
+        assert!(receive(Timer::after(Duration::ZERO)).is_ok());
+        let late = receive(Timer::after(Duration::ZERO)).expect_err("there is none");
+        assert!(crate::bus::is_timeout(&late));
     }
 
     // Mutation check: take that there is no owner for no answer.
@@ -564,7 +468,7 @@ mod tests {
         let bus = Bus::new();
         let question = bus.subscribed();
         bus.refuse(&question, "NameHasNoOwner");
-        bus.signal(":1.66", 101);
+        bus.signal(":1.66", 2);
         bus.owner(BUS, "", ":1.1");
         bus.signal(":1.1", 1);
         assert_eq!(bus.next(), 1);

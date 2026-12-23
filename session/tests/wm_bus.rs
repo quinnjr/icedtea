@@ -7,7 +7,7 @@
 //! not touch (a real compositor or a sibling test's bus is on it). Each test
 //! here stands up its own `dbus-daemon`, serves a `#[zbus::interface]` stub at
 //! `COMPOSITOR_PATH` that claims `org.icedtea.Compositor`, and points a
-//! `ZbusWmClient` at it through `ZbusWmClient::with_connection`.
+//! `ZbusWmClient` at it through `ZbusWmClient::with_connections`.
 //!
 //! Tests skip visibly (a greppable `LEXSKIP:` marker, the same posture
 //! `fake_logind.rs` takes) when no `dbus-daemon` binary exists — **CI must

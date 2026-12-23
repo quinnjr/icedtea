@@ -699,17 +699,6 @@ impl LockFlow {
         }
     }
 
-    /// Someone who may not be logind says that the machine is about to sleep. To lock for that
-    /// does no harm. But if it is not true, no resume follows, after which the inhibitor would
-    /// be taken again, so that is held on to until it is known.
-    pub fn on_sleep_claimed(&self) {
-        if self.should_request_lock(LockReason::PrepareForSleep) {
-            // The lock before sleep is not off when the user moves.
-            self.bell.take_idle();
-            self.on_lock();
-        }
-    }
-
     /// Ask for the lock, wait for it until `budget` after `since`, then let go of the suspend
     /// with this id. If there is no thread to do so, nothing of it was done.
     fn spawn_suspend_worker(&self, id: u64, since: Instant, budget: Duration) -> io::Result<()> {
@@ -1428,10 +1417,6 @@ impl LockFlow {
 impl LogindEvents for LockFlow {
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.on_prepare_for_sleep(going_to_sleep);
-    }
-
-    fn sleep_claimed(&self) {
-        self.on_sleep_claimed();
     }
 
     fn lock(&self) {
@@ -2523,43 +2508,6 @@ mod tests {
         flow.on_session_lock_changed(true);
         flow.on_prepare_for_sleep(false);
         assert_eq!(*told.lock().unwrap(), Some(Trouble::SleptUnlocked));
-    }
-
-    /// Whoever says that the machine is about to sleep has it lock. The inhibitor stays, for
-    /// when it does, and is let go of and taken again if it turns out to be true.
-    // Mutation checks: take it for a suspend; lock although that is off.
-    #[test]
-    fn sleep_that_may_be_made_up_only_locks() {
-        for before_sleep in [true, false] {
-            let logind = Arc::new(RecordingLogind::new("/session"));
-            let flow = LockFlow::with_timing(
-                logind.clone(),
-                Arc::new(RecordingWm::new(false)),
-                Some("sleep 30".to_string()),
-                before_sleep,
-                Duration::from_millis(1),
-                Duration::from_millis(20),
-            );
-            let told = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&told);
-            flow.tell_user_with(Box::new(move |_| {
-                count.fetch_add(1, Ordering::SeqCst);
-            }));
-            let held = logind.live_inhibitors();
-            flow.sleep_claimed();
-            flow.sleep_claimed();
-            assert_eq!(flow.locker_running(), before_sleep);
-            std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(logind.live_inhibitors(), held, "it was let go of");
-            assert!(flow.state().suspend.is_none());
-            assert_eq!(told.load(Ordering::SeqCst), 0);
-
-            flow.on_prepare_for_sleep(true);
-            let is_let_go = || logind.live_inhibitors() < held;
-            assert!(wait_until(is_let_go, Duration::from_secs(5)));
-            flow.on_prepare_for_sleep(false);
-            assert_eq!(logind.live_inhibitors(), held, "it was not taken again");
-        }
     }
 
     /// An idle timeout with no configured locker is a policy no-op: it must not
