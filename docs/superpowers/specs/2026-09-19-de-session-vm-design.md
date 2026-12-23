@@ -213,6 +213,10 @@ that but the person in front of it. So what the user can do does not depend on i
   has come or 10 s are over, and systemd starts it again. A locked session stays locked
   meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
   connection for calls to the compositor is opened anew with the next call.
+- *A bus that drops a program.* No program of the desktop goes on without it. The
+  registry, notification and clipboard daemons end with an error, as does the shell, and
+  systemd starts them again. The compositor, with which every window would go, and Settings,
+  which nobody would start again, connect anew.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked

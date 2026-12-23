@@ -98,7 +98,7 @@ fn main() {
     let store = Arc::new(Mutex::new(store));
     let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
 
-    let _dbus = match service::spawn(store, changes_rx, changes_tx) {
+    let dbus = match service::spawn(store, changes_rx, changes_tx) {
         Ok(conn) => conn,
         Err(SpawnError::NameTaken(msg)) => {
             tracing::debug!("{msg}");
@@ -111,9 +111,10 @@ fn main() {
     };
     is_served.store(true, Ordering::SeqCst);
 
-    loop {
-        std::thread::park();
-    }
+    // Nobody can ask us for anything any more once it is gone. The unit starts us again.
+    dbus.closed();
+    eprintln!("icedtea-registryd: the bus connection ended");
+    std::process::exit(1);
 }
 
 /// Another registry daemon is serving. Fatal but clean: exit 0 so systemd does
