@@ -153,7 +153,7 @@ impl Trouble {
                 "Look at the screen before you leave. What locks it does not answer. It may still lock."
             }
             Self::NoDaemon => {
-                "Try again in a moment, and look at the screen before you leave. What locks it is not running."
+                "Try again in a moment, and look at the screen before you leave. What locks it has stopped."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -291,14 +291,22 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
     }))
 }
 
-/// Show it once, from a program that ends after that.
+/// Show `trouble` once, from a program that ends after that, in place of the notification
+/// `replaces`, unless that is 0. `None` takes that one away. Returns the one that is shown then.
 ///
 /// # Errors
 ///
 /// When there is no notification daemon, or it does not answer.
-pub fn show_once(trouble: Trouble) -> zbus::Result<()> {
-    let text = trouble.text(Locks::default());
-    show(Some(Warning { trouble, text }), 0).map(|_| ())
+pub fn show_once(trouble: Option<Trouble>, replaces: u32) -> zbus::Result<u32> {
+    let text = |trouble: Trouble| trouble.text(Locks::default());
+    let warning = trouble.map(|trouble| Warning {
+        trouble,
+        text: text(trouble),
+    });
+    if warning.is_none() && replaces == 0 {
+        return Ok(0);
+    }
+    show(warning, replaces)
 }
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told

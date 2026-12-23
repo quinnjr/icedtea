@@ -4,8 +4,8 @@ pub mod notifications;
 pub mod pixels;
 pub mod types;
 
-/// What `icedtea-session <request>` exits with when the session daemon has the request but
-/// did not answer in time: it may still do it.
+/// What `icedtea-session <request>` exits with when an earlier one of the same kind still waits
+/// for the session daemon: that may still be done, and this one was not asked for as well.
 pub const SESSION_CLI_NO_ANSWER: u8 = 75;
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";

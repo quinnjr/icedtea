@@ -4492,6 +4492,21 @@ mod tests {
             power_failure(PowerAction::Lock, &err),
             power_timeout_message(PowerAction::Lock)
         );
+        // One that takes longer than the menu waits is left to it: it is refused once it is gone.
+        let slow = stub(&dir, "slow.sh", 0);
+        let done = dir.join("done");
+        let script = format!("#!/bin/sh\nsleep 2\n: > {}\n", done.display());
+        std::fs::write(&slow, script).expect("stub script");
+        let err = run_power_command(&slow, &[]).expect_err("no answer");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!done.exists(), "control");
+        for _ in 0..1000 {
+            if done.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(done.exists(), "it was ended");
         assert!(
             run_power_command(&dir.join("no-such-binary").to_string_lossy(), &[]).is_err(),
             "a missing binary is an io failure, never a panic"
