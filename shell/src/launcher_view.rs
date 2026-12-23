@@ -47,7 +47,7 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_error_message, power_timeout_message, rank_results,
+    power_argv, power_error_message, power_timeout_message, power_waiting_message, rank_results,
     run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
@@ -202,8 +202,9 @@ pub enum LauncherMsg {
         target: String,
     },
     /// The app-row context menu's `Pin to Start` / `Unpin from Start` item:
-    /// toggles the [`PinStore`] and closes the menu.
-    TogglePin(String),
+    /// puts the app into the [`PinStore`] or takes it out, as the item says, whatever
+    /// became of the pin since, and closes the menu.
+    SetPinned(String, bool),
     /// Any other pointer button on an app row: inert by design.
     Ignore,
     /// A single-letter jump in the All-apps list (empty query only).
@@ -266,7 +267,7 @@ pub enum LauncherMsg {
     /// What the registry has of the menu, which took too long to wait for.
     ConfigCame(std::sync::Arc<Loaded>),
     /// How the power action went that was asked for: well, or what to say of it.
-    PowerAnswered(Result<(), String>),
+    PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -450,8 +451,10 @@ pub struct LauncherModel {
     power_run: fn(&str, &[&str]) -> std::io::Result<()>,
     /// Where that thread answers, with [`LauncherMsg::PowerAnswered`].
     pub answers: Option<InboxSender<LauncherMsg>>,
-    /// One is under way.
-    power_waits: bool,
+    /// The one that is under way, whichever menu it was asked for in.
+    power: PowerLine,
+    /// It was in this one.
+    asked_power: bool,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
@@ -464,6 +467,16 @@ pub struct LauncherModel {
     /// What the stores were when they came from the registry. `None` until then, and nothing
     /// is written back. Shared with `on_persist`.
     pub opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
+}
+
+/// The power action that is under way in this shell, of which there is one at a time, and the
+/// menu that is open, which hears how it went.
+type PowerLine = std::sync::Arc<std::sync::Mutex<PowerState>>;
+
+#[derive(Default)]
+struct PowerState {
+    waits_for: Option<PowerAction>,
+    answers: Option<InboxSender<LauncherMsg>>,
 }
 
 /// Persist what `launcher` has that differs from `opened`, the snapshot of when the menu
@@ -639,7 +652,8 @@ impl LauncherModel {
             on_close: None,
             power_run: run_power_command,
             answers: None,
-            power_waits: false,
+            power: PowerLine::default(),
+            asked_power: false,
             file_open: Rc::new(xdg_open),
             on_persist: None,
             opened: Rc::default(),
@@ -650,6 +664,12 @@ impl LauncherModel {
     /// a change to it.
     pub fn config_came(&mut self, loaded: &Loaded) {
         let early = self.snapshot();
+        // What Enter opens, which the user has seen by now.
+        let before = self.results();
+        let selected = self.selected.and_then(|i| before.get(i));
+        let is_top_hit = selected.is_none();
+        let opens = selected.or_else(|| self.top_hit(&before));
+        let opens = opens.map(|result| (result.kind, result.id.clone()));
         self.pins = PinStore::default();
         self.tiles = TileStore::default();
         self.recency = RecencyStore::default();
@@ -660,8 +680,10 @@ impl LauncherModel {
         if let Some(terminal) = &loaded.terminal {
             self.terminal.clone_from(terminal);
         }
-        // It is of the rows that there were.
-        self.selected = None;
+        // The rows may be in another order now.
+        let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
+        let now = self.results().iter().position(is_it);
+        self.selected = now.filter(|at| !(is_top_hit && *at == 0));
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -714,9 +736,16 @@ impl LauncherModel {
         self.query.clear();
         self.mode = Mode::Pinned;
         self.selected = None;
-        self.status = None;
+        self.status = self.power_waits_for().map(power_waiting_message);
         self.logout_armed.set(false);
         self.open = true;
+    }
+
+    /// The power action that is under way, if one is. This menu is the one to hear of it.
+    fn power_waits_for(&self) -> Option<PowerAction> {
+        let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+        power.answers.clone_from(&self.answers);
+        power.waits_for
     }
 
     /// The current filtered app list: the matcher over name + keywords +
@@ -1174,7 +1203,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::ConfigCame(_)
-        | LauncherMsg::PowerAnswered(_) => true,
+        | LauncherMsg::PowerAnswered(..) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
     };
@@ -1242,11 +1271,11 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             }
             Cmd::None
         }
-        LauncherMsg::TogglePin(id) => {
-            if m.pins.is_pinned(&id) {
-                m.pins.unpin(&id);
-            } else {
+        LauncherMsg::SetPinned(id, is_pinned) => {
+            if is_pinned {
                 m.pins.pin(&id);
+            } else {
+                m.pins.unpin(&id);
             }
             m.close_menu()
         }
@@ -1421,12 +1450,17 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         // a success dismisses the menu (the session is going away, or the
         // locker covers it).
         LauncherMsg::Power(action) => handle_power(m, action),
-        LauncherMsg::PowerAnswered(answer) => {
-            m.power_waits = false;
+        LauncherMsg::PowerAnswered(action, answer) => {
             match answer {
-                Ok(()) => {
+                Ok(()) if m.asked_power => {
                     m.status = None;
                     m.close()
+                }
+                // Another menu has asked. This one was opened for something else.
+                Ok(()) => {
+                    let waiting = power_waiting_message(action);
+                    m.status.take_if(|status| *status == waiting);
+                    Cmd::None
                 }
                 Err(text) => {
                     m.status = Some(text);
@@ -1459,31 +1493,42 @@ fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
 /// logout-failed status, never a silent dismissal. A failure closes the
 /// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
-    match power_argv(action) {
-        // The first may still be done, and a second one with it.
-        Some(_) if m.power_waits => Cmd::None,
+    let argv = power_argv(action);
+    if let Some(waits_for) = argv.and_then(|_| m.power_waits_for()) {
+        // That may still be done, and this one with it.
+        m.status = Some(power_waiting_message(waits_for));
+        return m.close_menu();
+    }
+    match argv {
         // The `icedtea-session` CLI owns the org.icedtea.Session call;
         // `power_run` stays as the injection seam for tests.
         Some((program, args)) => {
-            let (run, answers) = (m.power_run, m.answers.clone());
+            let run = m.power_run;
+            let power = PowerLine::clone(&m.power);
             let ask = move || {
                 let answer = run(program, args).map_err(|err| power_failure(action, &err));
                 if let Err(text) = &answer {
                     tracing::warn!(%text, "a power action failed");
                 }
+                let mut power = power.lock().unwrap_or_else(|e| e.into_inner());
+                power.waits_for = None;
                 // The menu may be gone by now.
-                if let Some(answers) = answers {
-                    let _ = answers.send(LauncherMsg::PowerAnswered(answer));
+                if let Some(answers) = &power.answers {
+                    let _ = answers.send(LauncherMsg::PowerAnswered(action, answer));
                 }
             };
             let thread = std::thread::Builder::new().name("launcher-power".into());
+            // Held until it is noted, as the answer may come at once.
+            let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
             match thread.spawn(ask) {
                 Ok(_) => {
-                    m.power_waits = true;
-                    m.status = Some("Waiting for the session\u{2026}".to_string());
+                    power.waits_for = Some(action);
+                    m.asked_power = true;
+                    m.status = Some(power_waiting_message(action));
                 }
                 Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
             }
+            drop(power);
             m.close_menu()
         }
         // Logout: the compositor quit path, never a shell-out.
@@ -1651,8 +1696,8 @@ fn context_menu_view(m: &LauncherModel) -> View<LauncherMsg> {
 /// open time. Same shape as the clipboard popover's cloned rows.
 struct MenuSnapshot {
     target: MenuTarget,
-    /// "Pin to Start" / "Unpin from Start", from the pin store.
-    pin_label: &'static str,
+    /// Whether the app is pinned to Start; drives the label and the message alike.
+    start_pinned: bool,
     /// Whether the app is currently pinned to the taskbar; drives both the
     /// label and which message the row fires.
     bar_pinned: bool,
@@ -1736,11 +1781,7 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
             let bar_pinned = m.taskbar_pins().is_pinned(id);
             Some(MenuSnapshot {
                 target: target.clone(),
-                pin_label: if m.pins.is_pinned(id) {
-                    "Unpin from Start"
-                } else {
-                    "Pin to Start"
-                },
+                start_pinned: m.pins.is_pinned(id),
                 bar_pinned,
                 bar_label: if bar_pinned {
                     Some("Unpin from taskbar")
@@ -1753,14 +1794,14 @@ fn menu_snapshot(m: &LauncherModel) -> Option<MenuSnapshot> {
         }
         MenuTarget::Tile { .. } => Some(MenuSnapshot {
             target: target.clone(),
-            pin_label: "Unpin from Start",
+            start_pinned: false,
             bar_pinned: false,
             bar_label: None,
             logout_armed,
         }),
         MenuTarget::Power => Some(MenuSnapshot {
             target: target.clone(),
-            pin_label: "",
+            start_pinned: false,
             bar_pinned: false,
             bar_label: None,
             logout_armed,
@@ -1793,10 +1834,14 @@ fn menu_body(snapshot: Option<&MenuSnapshot>) -> View<LauncherMsg> {
                     id: id.clone(),
                 },
             ));
+            let pin_label = match snapshot.start_pinned {
+                true => "Unpin from Start",
+                false => "Pin to Start",
+            };
             rows.push(
-                menu_item(None, snapshot.pin_label)
+                menu_item(None, pin_label)
                     .id("menu_pin_start")
-                    .on_click(LauncherMsg::TogglePin(id.clone())),
+                    .on_click(LauncherMsg::SetPinned(id.clone(), !snapshot.start_pinned)),
             );
             let bar_msg = if snapshot.bar_pinned {
                 LauncherMsg::UnpinFromTaskbar(id.clone())
@@ -2978,7 +3023,11 @@ pub fn supervise(
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
-    let store = MenuStore::new(icedtea_registry_schema::connect);
+    let shared = Shared {
+        icons,
+        store: MenuStore::new(icedtea_registry_schema::connect),
+        power: PowerLine::default(),
+    };
     // The reap tick: a reopen that arrives while the old menu is still
     // tearing down (an `Open` during shutdown) cannot spawn yet — the slot
     // is held — so the intent waits in `pending_open` until a tick's reap
@@ -3010,28 +3059,14 @@ pub fn supervise(
                 }
                 // This spawn consumes a fresh `Open` or a waiting reopen.
                 pending_open = None;
-                spawn_menu(
-                    number,
-                    &panel_tx,
-                    &bar_position,
-                    &icons,
-                    &store,
-                    &mut running,
-                );
+                spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
             }
             Err(RecvTimeoutError::Timeout) => {
                 reap(&mut running);
                 if running.is_none()
                     && let Some(number) = pending_open.take()
                 {
-                    spawn_menu(
-                        number,
-                        &panel_tx,
-                        &bar_position,
-                        &icons,
-                        &store,
-                        &mut running,
-                    );
+                    spawn_menu(number, &panel_tx, &bar_position, &shared, &mut running);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -3045,6 +3080,14 @@ pub fn supervise(
     }
 }
 
+/// What the menus have in common, one after the other.
+#[derive(Clone)]
+struct Shared {
+    icons: IconWorker,
+    store: MenuStore,
+    power: PowerLine,
+}
+
 /// Spawn one launcher surface into `running`: the `supervise` loop's spawn
 /// step, shared by fresh `Open`s and waiting reopens. Every failure here
 /// degrades to "the menu never opens", never a panic and never the panel:
@@ -3055,8 +3098,7 @@ fn spawn_menu(
     number: u64,
     panel_tx: &icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: &str,
-    icons: &IconWorker,
-    store: &MenuStore,
+    shared: &Shared,
     running: &mut Option<LiveMenu>,
 ) {
     let (inbox, stop) = match icedtea_ui::view::Inbox::<LauncherMsg>::new() {
@@ -3068,13 +3110,12 @@ fn spawn_menu(
         }
     };
     let position = bar_position.to_string();
-    let icons = icons.clone();
-    let store = store.clone();
+    let shared = shared.clone();
     let closed = panel_tx.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     match std::thread::Builder::new()
         .name("launcher-surface".into())
-        .spawn(move || run_surface(number, &position, &icons, &store, closed, inbox, done_tx))
+        .spawn(move || run_surface(number, &position, &shared, closed, inbox, done_tx))
     {
         Ok(handle) => {
             *running = Some(LiveMenu {
@@ -3123,8 +3164,7 @@ const MENU_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
 fn run_surface(
     number: u64,
     bar_position: &str,
-    icons: &IconWorker,
-    store: &MenuStore,
+    shared: &Shared,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     inbox: icedtea_ui::view::Inbox<LauncherMsg>,
     done: std::sync::mpsc::Sender<()>,
@@ -3132,6 +3172,11 @@ fn run_surface(
     use crate::compositor_client::CompositorProxy;
     use crate::panel::Offline;
 
+    let Shared {
+        icons,
+        store,
+        power,
+    } = shared;
     let notify = {
         let panel_tx = panel_tx.clone();
         Rc::new(move || {
@@ -3148,6 +3193,7 @@ fn run_surface(
     let mut model = LauncherModel::new(wm);
     model.bar_top = bar_position == "top";
     model.answers = Some(inbox.sender());
+    model.power = PowerLine::clone(power);
     // The launcher's pins/tiles/recency live in the registry. If that takes too long the menu
     // opens without them, and has them once they come. Until then nothing is written back: the
     // defaults over a config that only failed to load would erase it.
@@ -4036,7 +4082,7 @@ mod tests {
 
     /// The session daemon is asked on a thread of its own. The menu can be used meanwhile, but
     /// for another power action, and says that a late one may still happen.
-    // Mutation check: run it in `update`; do not look at `power_waits`; say "Could not" of a
+    // Mutation check: run it in `update`; do not look at what is under way; say "Could not" of a
     // timeout.
     #[test]
     fn a_session_daemon_that_hangs_does_not_hold_up_the_menu() {
@@ -4082,7 +4128,7 @@ mod tests {
         m.pins = PinStore::default();
         m.tiles = TileStore::default();
         let opened = Rc::clone(&m.opened);
-        let _ = update(&mut m, LauncherMsg::TogglePin("early".into()));
+        let _ = update(&mut m, LauncherMsg::SetPinned("early".into(), true));
         assert!(
             opened.borrow().is_none(),
             "there is nothing to write back to"
@@ -4101,6 +4147,172 @@ mod tests {
         assert_eq!(m.snapshot().taskbar_pinned, ["bar"]);
         assert_eq!(m.terminal, "foot");
         assert_eq!(opened.borrow().as_ref(), Some(&launcher));
+    }
+
+    /// The menu opened with no pins, and they come while its context menu is up.
+    // Mutation check: go by how it is when the item is pressed.
+    #[test]
+    fn a_pin_item_does_what_it_says_whatever_came_meanwhile() {
+        use icedtea_ui::view::EventKind;
+        let label = |item: &View<LauncherMsg>| {
+            let mut texts = vec![item];
+            let mut found = Vec::new();
+            while let Some(view) = texts.pop() {
+                found.extend(view.props.str(PropName::Text).map(str::to_string));
+                found.extend(view.props.str(PropName::Label).map(str::to_string));
+                texts.extend(&view.children);
+            }
+            found.join(" ")
+        };
+        for is_pinned in [false, true] {
+            let (mut m, _) = seeded();
+            m.pins = PinStore::default();
+            if is_pinned {
+                m.pins.pin("music");
+            }
+            m.menu = Some(ContextMenu {
+                target: MenuTarget::App { id: "music".into() },
+                anchor: (0.0, 0.0),
+            });
+            let menu = context_menu_view(&m);
+            let item = by_id(&menu, "menu_pin_start").expect("the item");
+            let says = if is_pinned {
+                "Unpin from Start"
+            } else {
+                "Pin to Start"
+            };
+            assert_eq!(label(item), says);
+            let msg = item.handlers.fire_unit(EventKind::Click).expect("a click");
+            let launcher = icedtea_registry_schema::LauncherConfig {
+                pinned: vec!["music".to_string()],
+                ..Default::default()
+            };
+            let loaded = Loaded {
+                launcher,
+                terminal: None,
+            };
+            let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
+            let _ = update(&mut m, msg);
+            assert_eq!(m.pins.is_pinned("music"), !is_pinned);
+        }
+    }
+
+    /// How often each app was opened comes with the pins, and puts the results in another order.
+    /// Enter opens what it would have before.
+    // Mutation checks: select nothing; keep the number of the row; do so only for what the
+    // arrows selected; mark the top hit as selected though it still is it.
+    #[test]
+    fn enter_opens_the_same_result_after_the_settings_came() {
+        let loaded = |app: &str| {
+            let launcher = icedtea_registry_schema::LauncherConfig {
+                recency: [(app.to_string(), (50, 1))].into(),
+                ..Default::default()
+            };
+            LauncherMsg::ConfigCame(std::sync::Arc::new(Loaded {
+                launcher,
+                terminal: None,
+            }))
+        };
+        for down in [0, 1, 2] {
+            for favourite in ["firefox", "firetools"] {
+                let (mut m, wm) = seeded();
+                let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+                for _ in 0..down {
+                    let _ = update(&mut m, LauncherMsg::MoveDown);
+                }
+                let ids = |m: &LauncherModel| -> Vec<String> {
+                    m.results().into_iter().map(|it| it.id).collect()
+                };
+                let before = ids(&m);
+                assert_eq!(before.len(), 2, "{before:?}");
+                let at = m.selected.unwrap_or(0);
+                let had_none = m.selected.is_none();
+                let _ = update(&mut m, loaded(favourite));
+                assert_eq!(ids(&m)[0], favourite, "control");
+                if had_none {
+                    assert_eq!(m.selected.is_none(), before[0] == favourite);
+                }
+                let _ = update(&mut m, LauncherMsg::ActivateSelected);
+                assert_eq!(*wm.spawns.borrow(), [before[at].clone()]);
+            }
+        }
+        let (mut m, wm) = seeded();
+        let _ = update(&mut m, loaded("music"));
+        let _ = update(&mut m, LauncherMsg::ActivateSelected);
+        assert!(wm.spawns.borrow().is_empty(), "nothing was selected");
+    }
+
+    /// The menu was closed, and another one is open, while the session daemon has yet to answer.
+    /// That one says so, asks for nothing else, and hears how it went, without being closed for it.
+    // Mutation checks: have each menu know only of its own; answer only the menu that asked;
+    // close the one that is open; leave the line; never let go of it.
+    #[test]
+    fn there_is_one_power_action_at_a_time_in_all_menus() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        static MAY_END: AtomicU32 = AtomicU32::new(0);
+        fn slow(_: &str, args: &[&str]) -> std::io::Result<()> {
+            let run = RUNS.fetch_add(1, Ordering::SeqCst);
+            while MAY_END.load(Ordering::SeqCst) <= run {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            match args {
+                ["suspend"] => Ok(()),
+                _ => Err(std::io::Error::other("refused")),
+            }
+        }
+        let power = PowerLine::default();
+        let open = || {
+            let (mut m, _) = seeded();
+            let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+            m.answers = Some(answers);
+            m.power = PowerLine::clone(&power);
+            m.power_run = slow;
+            m.dirs = Vec::new();
+            m.open();
+            (m, inbox)
+        };
+        let next = |inbox: &icedtea_ui::view::Inbox<LauncherMsg>| {
+            let start = std::time::Instant::now();
+            loop {
+                assert!(start.elapsed().as_secs() < 20, "no answer");
+                match inbox.try_recv() {
+                    Some(answer) => break answer,
+                    None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        };
+        let (mut first, gone) = open();
+        assert_eq!(first.status, None);
+        let _ = update(&mut first, LauncherMsg::Power(PowerAction::Suspend));
+        let _ = update(&mut first, LauncherMsg::Close);
+        drop((first, gone));
+
+        let (mut second, inbox) = open();
+        let waits = Some(power_waiting_message(PowerAction::Suspend));
+        assert_eq!(second.status, waits);
+        second.status = None;
+        let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
+        assert_eq!(second.status, waits);
+        MAY_END.store(1, Ordering::SeqCst);
+        let cmd = update(&mut second, next(&inbox));
+        assert!(
+            second.open && !quits(&cmd),
+            "it was opened for something else"
+        );
+        assert_eq!(second.status, None);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+        let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
+        drop((second, inbox));
+        let (mut third, inbox) = open();
+        MAY_END.store(2, Ordering::SeqCst);
+        let _ = update(&mut third, next(&inbox));
+        let status = third.status.clone().expect("a line");
+        assert!(status.contains("refused"), "{status}");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+        let (fourth, _inbox) = open();
+        assert_eq!(fourth.status, None, "it is over");
     }
 
     #[test]
@@ -4225,7 +4437,7 @@ mod tests {
         m.on_persist = Some(Rc::new(move |cfg| probe.borrow_mut().push(cfg)));
         // One pin mutation, then one recorded launch whose success closes
         // the menu — the close is what writes back.
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
         m.open = true;
         let _ = update(
             &mut m,
@@ -4824,7 +5036,7 @@ mod tests {
     }
 
     /// Important fix: a tile need not be pinned to Start, so the tile menu's
-    /// "Unpin from Start" must be an unconditional unpin, not `TogglePin`
+    /// "Unpin from Start" must be an unconditional unpin, not a toggle
     /// (which would *pin* a tiled-but-unpinned app).
     #[test]
     fn the_tile_menu_unpins_without_pinning() {
@@ -5472,14 +5684,14 @@ mod tests {
             },
         );
         assert!(m.menu.is_some());
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
         assert!(
             m.menu.is_none(),
             "the menu's Pin to Start / Unpin from Start closes it"
         );
         assert!(m.pins.is_pinned("music"), "the pin took effect");
-        let _ = update(&mut m, LauncherMsg::TogglePin("music".into()));
-        assert!(!m.pins.is_pinned("music"), "the toggled unpin took effect");
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), false));
+        assert!(!m.pins.is_pinned("music"), "the unpin took effect");
     }
 
     #[test]

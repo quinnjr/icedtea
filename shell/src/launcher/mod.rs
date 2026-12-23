@@ -556,6 +556,13 @@ pub fn power_timeout_message(action: PowerAction) -> String {
     format!("No answer to {name} yet. It may still happen")
 }
 
+/// What to say as long as there is no answer.
+#[must_use]
+pub fn power_waiting_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("{name}: waiting for the session\u{2026}")
+}
+
 /// Run one [`power_argv`] command with an internal ~30s bound, so a slow
 /// or hung helper can never wedge the caller: the child is polled to exit,
 /// killed (and reaped) on timeout, and a timed-out [`std::io::Error`] is
