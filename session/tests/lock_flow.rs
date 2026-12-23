@@ -525,7 +525,11 @@ fn resume_re_arms_a_fresh_delay_inhibitor() {
 
     flow.on_prepare_for_sleep(true);
     // Until it has let go: one that it still has it keeps.
-    std::thread::sleep(Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while flow.holds_sleep() {
+        assert!(Instant::now() < deadline, "it does not let go");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     flow.on_prepare_for_sleep(false);
 
     assert_eq!(

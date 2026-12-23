@@ -41,7 +41,7 @@ use crate::logind::{InhibitMode, Logind, LogindEvents, PowerKeyInhibitor, SleepI
 use crate::notice::{Locks, Notice, Tell, Trouble};
 use crate::policy::{self, Decision, LockReason};
 use crate::service::{SharedLogind, SharedWm};
-use crate::wm_client::{LockScreen, LockState, WmClient};
+use crate::wm_client::{LockCount, LockScreen, LockState, WmClient};
 use crate::world;
 
 /// How often the bounded pre-sleep wait re-checks `IsLocked()`.
@@ -162,7 +162,7 @@ struct FlowState {
     /// The `locker_command` that it was started with.
     active_command: Option<String>,
     /// How often the session had been locked before that, if it was not then, and that is known.
-    locks_before: Option<u32>,
+    locks_before: Option<LockCount>,
     /// The last generation whose lock logind was told is over. Every one after it
     /// is still to be: also of a locker that left us by going into the background.
     unlocked_generation: u64,
@@ -306,6 +306,8 @@ enum LockAttempt {
     Refused,
     /// The policy is not known yet.
     Unknown,
+    /// The lock that it was for is over by now.
+    Over,
 }
 
 /// logind, with a `Session.Lock` that locks whether logind takes it or not: a
@@ -823,19 +825,17 @@ impl LockFlow {
     }
 
     /// The session is locked, or it is not, by a signal, or by a look that began when there
-    /// had been this many.
-    fn learn_locked(&self, is_locked: bool, seen_after: Option<u64>) {
+    /// had been this many, and this was the last locker.
+    fn learn_locked(&self, is_locked: bool, seen_after: Option<(u64, u64)>) {
         {
             let mut state = self.state();
             match seen_after {
                 None => state.lock_signals += 1,
-                Some(signals) if signals != state.lock_signals => return,
+                Some((signals, _)) if signals != state.lock_signals => return,
+                Some((_, generation)) if is_locked => state.locked_generation = Some(generation),
                 Some(_) => {}
             }
             state.is_locked = is_locked;
-            if is_locked && seen_after.is_some() {
-                state.locked_generation = Some(state.active_generation);
-            }
         }
         if is_locked {
             self.notice.end(|trouble| trouble == Trouble::NotLocking);
@@ -897,7 +897,8 @@ impl LockFlow {
             LockAttempt::AlreadyRunning => {
                 tracing::debug!("lock funnel found a locker already running");
                 // If it has yet to lock, that is for this one too.
-                let locker = self.running().filter(|_| self.has_locked() == Some(false));
+                let running = self.running();
+                let locker = running.filter(|locker| self.has_locked(*locker) == Some(false));
                 match locker {
                     Some(locker) => self.bell.lock_requested_of(locker, is_idle),
                     None => self.bell.lock_requested(None, is_idle),
@@ -907,7 +908,7 @@ impl LockFlow {
                 tracing::debug!("lock funnel found the session already locked");
                 self.bell.retry_now();
             }
-            LockAttempt::Unknown | LockAttempt::Refused => {
+            LockAttempt::Unknown | LockAttempt::Refused | LockAttempt::Over => {
                 tracing::error!("no locker was started, the session is not locked");
                 // It is tried again if there is a locker that could not be started, and
                 // perhaps can be in a moment, or once it is known whether there is one.
@@ -942,6 +943,7 @@ impl LockFlow {
         guard
             .self_unlock_gens
             .retain(|marker| marker.expires_at > now);
+        let running = guard.locker.as_ref().map(|slot| slot.generation);
         let Some(marker) = guard.self_unlock_gens.pop_front() else {
             drop(guard);
             if matches!(self.wm.lock_screen(), LockScreen::Locked(_)) {
@@ -949,10 +951,10 @@ impl LockFlow {
                 return;
             }
             self.bell.called_off();
-            self.end_locker(self.running(), "external unlock");
+            self.end_locker(running, "external unlock");
             return;
         };
-        match guard.locker.as_ref().map(|slot| slot.generation) {
+        match running {
             Some(current) if current > marker.generation => tracing::debug!(
                 marker = marker.generation,
                 current,
@@ -975,19 +977,24 @@ impl LockFlow {
     /// by [`Self::on_compositor_unlock`], which keeps it distinct from logind's
     /// `Unlock` echo (a normal locker exit emits both against one marker).
     pub fn on_session_lock_changed(&self, locked: bool) {
+        // Whatever follows from it is about this locker, whichever there is by then.
+        let generation = self.state().active_generation;
         if locked {
             self.learn_locked(true, None);
-            let generation = self.state().active_generation;
+            let requests = self.bell.requests();
             // Else it is over by now, as is heard next. There may be another locker since, and
             // a lock that was asked for.
             if self.wm.lock_screen() != LockScreen::Unlocked {
                 self.state().locked_generation = Some(generation);
-                self.bell.locked();
+                self.bell.locked(requests);
             }
             return;
         }
-        let has_locked = self.unlocked();
-        self.on_compositor_unlock(has_locked);
+        let has_locked = self.unlocked(generation);
+        // It was the lock of the one before, if this one has yet to lock.
+        if has_locked != Some(false) {
+            self.on_compositor_unlock(generation, has_locked == Some(true));
+        }
     }
 
     /// The session may have been locked or unlocked unheard: this is what the compositor says
@@ -997,36 +1004,39 @@ impl LockFlow {
             LockScreen::Unreachable => {}
             LockScreen::Locked(_) => self.on_session_lock_changed(true),
             LockScreen::Unlocked => {
+                let generation = self.state().active_generation;
                 // One that has yet to lock is left alone.
-                if self.unlocked() {
-                    self.on_compositor_unlock(true);
+                if self.unlocked(generation) == Some(true) {
+                    self.on_compositor_unlock(generation, true);
                 }
             }
         }
     }
 
-    /// The session is not locked. Returns whether it was since the last locker was started.
-    fn unlocked(&self) -> bool {
+    /// The session is not locked. Returns whether it was since this locker was started, which
+    /// was the last one, if that is known.
+    fn unlocked(&self, generation: u64) -> Option<bool> {
         self.learn_locked(false, None);
         self.bell.look();
-        let has_locked = self.has_locked() == Some(true);
-        if has_locked {
-            self.bell.unlocked(self.state().active_generation);
+        let has_locked = self.has_locked(generation);
+        if has_locked == Some(true) {
+            self.bell.unlocked(generation);
         }
         has_locked
     }
 
-    /// Whether the session was locked since the last locker was started, also if that was
-    /// not heard. `None` if that is not known.
-    fn has_locked(&self) -> Option<bool> {
+    /// Whether the session was locked since this locker was started, also if that was not
+    /// heard. `None` if that is not known.
+    fn has_locked(&self, generation: u64) -> Option<bool> {
         let before = {
             let state = self.state();
-            if state.locked_generation == Some(state.active_generation) {
+            if state.locked_generation == Some(generation) {
                 return Some(true);
             }
-            state.locks_before?
+            let is_last = state.active_generation == generation;
+            state.locks_before.clone().filter(|_| is_last)?
         };
-        Some(self.wm.lock_count()? != before)
+        before.has_changed(&self.wm.lock_count()?)
     }
 
     /// Terminate a running locker for an external compositor unlock, and only
@@ -1044,15 +1054,11 @@ impl LockFlow {
     /// running after a short bounded settle (time for a just-unlocked locker to
     /// exit and its waiter to push the marker). That state is an external
     /// unlock that logind did not echo as `Unlock`.
-    fn on_compositor_unlock(&self, has_locked: bool) {
+    fn on_compositor_unlock(&self, generation: u64, has_locked: bool) {
         let now = world::now();
-        if !self.compositor_unlock_is_external(now, has_locked) {
+        if !self.compositor_unlock_is_external(now, generation, has_locked) {
             // Nobody waits for one that went into the background.
-            let generation = {
-                let state = self.state();
-                state.locker.is_none().then_some(state.active_generation)
-            };
-            if let Some(generation) = generation {
+            if self.running().is_none() {
                 commit_unlock(&self.state, &*self.logind, generation);
             }
             return;
@@ -1062,7 +1068,7 @@ impl LockFlow {
             return;
         }
         self.end_locker(
-            self.running(),
+            Some(generation),
             "the compositor reports unlocked and no self-unlock is in flight",
         );
     }
@@ -1091,10 +1097,15 @@ impl LockFlow {
         }
     }
 
-    /// Whether a `SessionLockChanged(false)` observed at `now` is an external
-    /// unlock. A live self-unlock marker, an already-exited child, a waiter
-    /// error, or no locker at all all mean "leave it to [`locker_waiter`]".
-    fn compositor_unlock_is_external(&self, now: Instant, has_locked: bool) -> bool {
+    /// Whether a `SessionLockChanged(false)` observed at `now`, when this was the last
+    /// locker, is an external unlock. A live self-unlock marker, an already-exited child, a waiter
+    /// error, or that locker being gone all mean "leave it to [`locker_waiter`]".
+    fn compositor_unlock_is_external(
+        &self,
+        now: Instant,
+        generation: u64,
+        has_locked: bool,
+    ) -> bool {
         for attempt in 0..=COMPOSITOR_UNLOCK_SETTLE_POLLS {
             if attempt > 0 {
                 world::sleep(LOCKER_WAIT_POLL);
@@ -1106,7 +1117,8 @@ impl LockFlow {
             if !has_locked && !guard.self_unlock_gens.is_empty() {
                 return false;
             }
-            match guard.locker.as_ref() {
+            let slot = guard.locker.as_ref();
+            match slot.filter(|slot| slot.generation == generation) {
                 None => return false,
                 Some(slot) => match slot.child.has_ended() {
                     Ok(true) | Err(_) => return false,
@@ -1144,16 +1156,17 @@ impl LockFlow {
         let is_any_left = self.clear_adopted(false);
         let policy = self.policy();
         // All at once, and before the screen: the bell rings for what changes after.
-        let (running, is_ending, left_early, command, signals) = {
+        let (locker, is_ending, left_early, command, last) = {
             let state = self.state();
             (
-                state.locker.is_some(),
+                state.locker.as_ref().map(|slot| slot.generation),
                 state.ended.is_some(),
                 state.left_early,
                 state.active_command.clone(),
-                state.lock_signals,
+                (state.lock_signals, state.active_generation),
             )
         };
+        let running = locker.is_some();
         // Until it is known how the last one ended.
         if !running && is_ending {
             return None;
@@ -1161,8 +1174,8 @@ impl LockFlow {
         let screen = self.wm.lock_screen();
         // Also if it changed meanwhile: the bell has rung for that.
         match screen {
-            LockScreen::Locked(_) => self.learn_locked(true, Some(signals)),
-            LockScreen::Unlocked => self.learn_locked(false, Some(signals)),
+            LockScreen::Locked(_) => self.learn_locked(true, Some(last)),
+            LockScreen::Unlocked => self.learn_locked(false, Some(last)),
             LockScreen::Unreachable => {}
         }
         // Until it is known what to start: setting it rings the bell.
@@ -1175,7 +1188,7 @@ impl LockFlow {
             Next::Wait(Some(timeout)) if in_background => Some(timeout.min(BACKGROUND_POLL)),
             Next::Wait(timeout) => timeout,
             Next::End => {
-                self.end_locker(self.running(), "the lock screen does not work");
+                self.end_locker(locker, "the lock screen does not work");
                 self.clear_adopted(true);
                 Some(Duration::ZERO)
             }
@@ -1204,7 +1217,7 @@ impl LockFlow {
                     tracing::warn!("the session is locked without a lock screen; starting one");
                 }
                 let command = policy.locker_command.as_deref().unwrap_or_default();
-                match self.spawn_locker(command) {
+                match self.spawn_locker(command, screen != LockScreen::Unlocked) {
                     LockAttempt::Refused => keeper.failed(world::now()),
                     LockAttempt::Spawned(generation) => keeper.started(generation),
                     _ => {}
@@ -1217,6 +1230,13 @@ impl LockFlow {
     /// The Wayland socket of the compositor that is running now, if it says.
     pub fn wayland_display(&self) -> Option<String> {
         self.wm.wayland_display()
+    }
+
+    /// Whether it has an inhibitor, for the next suspend or the one that is under way.
+    pub fn holds_sleep(&self) -> bool {
+        let state = self.state();
+        let suspend = state.suspend.as_ref();
+        state.sleep.is_some() || suspend.is_some_and(|suspend| suspend.inhibitor.is_some())
     }
 
     /// Whether a locker child is currently running.
@@ -1274,7 +1294,7 @@ impl LockFlow {
             Decision::SpawnLocker => {
                 let command = policy.locker_command.as_deref().unwrap_or_default();
                 self.bell.tried(command);
-                self.spawn_locker(command)
+                self.spawn_locker(command, false)
             }
             Decision::NoOp(why) => {
                 tracing::warn!(reason = ?reason, why, "not locking");
@@ -1392,7 +1412,9 @@ impl LockFlow {
     /// spawned outside the state lock, then committed under it only if no other
     /// locker is installed. The loser in a race drops its own child (rather
     /// than orphaning it) and reports [`LockAttempt::AlreadyRunning`].
-    fn spawn_locker(&self, command: &str) -> LockAttempt {
+    ///
+    /// One that is for a session that `is_locked` is not started if it is not any more.
+    fn spawn_locker(&self, command: &str, is_locked: bool) -> LockAttempt {
         // The configured string is shell-interpreted so it may carry its own
         // arguments (and, in tests, compound steps). This is deliberately NOT
         // the compositor's hardened no-shell `"spawn"` path, which parses an
@@ -1411,10 +1433,13 @@ impl LockFlow {
         // It would come before that.
         shell.env_remove("WAYLAND_SOCKET");
         // In this order: one that is locked in between counts as locked.
-        let count_before = self
-            .wm
-            .lock_count()
-            .filter(|_| self.wm.lock_screen() == LockScreen::Unlocked);
+        let count_before = self.wm.lock_count();
+        let is_unlocked =
+            (is_locked || count_before.is_some()) && self.wm.lock_screen() == LockScreen::Unlocked;
+        if is_locked && is_unlocked {
+            return LockAttempt::Over;
+        }
+        let count_before = count_before.filter(|_| is_unlocked);
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = match world::spawn_locker(&mut shell) {
             Ok(child) => child,
@@ -1436,7 +1461,7 @@ impl LockFlow {
             let generation = state.active_generation.wrapping_add(1);
             state.active_generation = generation;
             state.active_command = Some(command.to_string());
-            state.locks_before = count_before;
+            state.locks_before = count_before.clone();
             state.left_early = false;
             state.locker = Some(LockerSlot { generation, child });
             generation
@@ -1446,7 +1471,7 @@ impl LockFlow {
         LockAttempt::Spawned(generation)
     }
 
-    fn spawn_waiter(&self, generation: u64, command: &str, count_before: Option<u32>) {
+    fn spawn_waiter(&self, generation: u64, command: &str, count_before: Option<LockCount>) {
         let exit = LockerExit {
             state: Arc::clone(&self.state),
             logind: Arc::clone(&self.logind),
@@ -1707,7 +1732,7 @@ struct LockerExit {
     command: Option<String>,
     /// How often the session had been locked when the locker was started, if it was
     /// not locked then and that is known.
-    count_before: Option<u32>,
+    count_before: Option<LockCount>,
     started: Instant,
 }
 
@@ -1730,10 +1755,7 @@ impl LockerExit {
             match self.wm.lock_screen() {
                 // Who gives up in good order has not unlocked anything.
                 LockScreen::Unlocked => {
-                    let was_locked = self
-                        .count_before
-                        .is_none_or(|before| self.wm.lock_count() != Some(before));
-                    return match was_locked {
+                    return match self.was_locked() {
                         true => Left::Unlocked,
                         false => Left::NeverLocked,
                     };
@@ -1743,6 +1765,21 @@ impl LockerExit {
                 LockScreen::Locked(_) => world::sleep(LOCKER_WAIT_POLL),
             }
         }
+    }
+
+    /// Whether the session was locked since the locker was started, or may have been.
+    fn was_locked(&self) -> bool {
+        let Some(before) = &self.count_before else {
+            return true;
+        };
+        let Some(now) = self.wm.lock_count() else {
+            return true;
+        };
+        // With the compositor that it was for, that it did is gone unless it was seen.
+        before.has_changed(&now).unwrap_or_else(|| {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.locked_generation == Some(self.generation)
+        })
     }
 
     /// Have the keeper look whether that leaves a locked session behind.
@@ -2259,7 +2296,7 @@ mod tests {
         };
 
         assert_eq!(
-            flow.spawn_locker("sleep 30"),
+            flow.spawn_locker("sleep 30", false),
             LockAttempt::AlreadyRunning,
             "a second spawn must lose the race"
         );
@@ -2293,7 +2330,7 @@ mod tests {
         let mut flow = test_flow(logind);
         flow.locker_shell = Some("/nonexistent/icedtea-test-shell");
 
-        assert_eq!(flow.spawn_locker("sleep 30"), LockAttempt::Refused);
+        assert_eq!(flow.spawn_locker("sleep 30", false), LockAttempt::Refused);
         let state = flow.state();
         assert!(
             state.locker.is_none(),
@@ -4515,7 +4552,9 @@ mod tests {
     fn a_locker_that_is_being_ended_is_not_reaped_by_the_keeper() {
         let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
         type End = fn(&LockFlow);
-        let ends: [End; 2] = [LockFlow::on_unlock, |flow| flow.on_compositor_unlock(false)];
+        let ends: [End; 2] = [LockFlow::on_unlock, |flow| {
+            flow.on_compositor_unlock(1, false)
+        }];
         for end in ends {
             let flow = test_flow(logind.clone());
             flow.adopts.store(true, Ordering::Relaxed);

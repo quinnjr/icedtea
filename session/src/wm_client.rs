@@ -84,6 +84,23 @@ pub enum LockScreen {
     Unreachable,
 }
 
+/// How often a compositor was locked since it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockCount {
+    pub locks: u32,
+    /// Its name on the bus, which no other one ever has.
+    pub compositor: String,
+}
+
+impl LockCount {
+    /// Whether the session was locked between this one and `now`. `None` if there is another
+    /// compositor by then, whose count says nothing about that.
+    #[must_use]
+    pub fn has_changed(&self, now: &Self) -> Option<bool> {
+        (self.compositor == now.compositor).then_some(self.locks != now.locks)
+    }
+}
+
 /// The compositor operations the session daemon needs, abstracted so the
 /// service depends on behavior a test can record rather than a live session
 /// bus.
@@ -124,9 +141,8 @@ pub trait WmClient {
     fn locker_display(&self) -> Option<String> {
         None
     }
-    /// How often it was locked since that compositor started. `None` if it does not
-    /// tell.
-    fn lock_count(&self) -> Option<u32> {
+    /// How often it was locked. `None` if the compositor does not tell.
+    fn lock_count(&self) -> Option<LockCount> {
         None
     }
     /// End the session through the compositor's `Quit` path. Returns whether
@@ -343,11 +359,16 @@ impl WmClient for ZbusWmClient {
             .ok()
     }
 
-    fn lock_count(&self) -> Option<u32> {
-        self.call(LOCK_COUNT_MEMBER)
-            .and_then(|reply| reply.body().deserialize::<u32>())
+    fn lock_count(&self) -> Option<LockCount> {
+        let reply = self
+            .call(LOCK_COUNT_MEMBER)
+            .and_then(|reply| Ok((reply.body().deserialize::<u32>()?, reply)));
+        let (locks, reply) = reply
             .inspect_err(|err| tracing::warn!(%err, "the compositor does not count its locks"))
-            .ok()
+            .ok()?;
+        // Of the one that answered, whoever has its name by now.
+        let compositor = reply.header().sender()?.to_string();
+        Some(LockCount { locks, compositor })
     }
 
     fn quit(&self) -> bool {
