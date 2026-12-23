@@ -5,8 +5,11 @@
 mod support;
 
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, SESSION_CLI_NO_ANSWER};
 use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall};
@@ -121,4 +124,92 @@ fn an_unknown_subcommand_exits_non_zero_without_panicking() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "expected a non-zero exit");
     assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
+}
+
+/// A daemon that has the request and does not answer.
+struct Hangs(Arc<AtomicU32>);
+
+#[zbus::interface(name = "org.icedtea.Session")]
+impl Hangs {
+    async fn lock(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    }
+}
+
+struct Compositor(Arc<AtomicBool>);
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl Compositor {
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The titles it was told to show.
+struct Notifications(Arc<Mutex<Vec<String>>>);
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Notifications {
+    #[allow(clippy::too_many_arguments, reason = "the protocol's")]
+    fn notify(
+        &self,
+        _app: String,
+        _replaces: u32,
+        _icon: String,
+        title: String,
+        _text: String,
+        _actions: Vec<String>,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _timeout: i32,
+    ) -> u32 {
+        self.0.lock().expect("not poisoned").push(title);
+        1
+    }
+}
+
+/// It ends, says that it is not known, and asks for the lock only once. If the screen is locked
+/// after all, that is what it says.
+// Mutation checks: no limit; exit 0; ask again; do not ask the compositor; tell nobody.
+#[test]
+fn a_lock_that_the_daemon_does_not_answer_is_not_waited_for_for_ever() {
+    let Some(bus) = support::spawn() else {
+        eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
+        return;
+    };
+    let asked = Arc::new(AtomicU32::new(0));
+    let is_locked = Arc::new(AtomicBool::new(false));
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let _served = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .and_then(|b| b.serve_at(SESSION_PATH, Hangs(Arc::clone(&asked))))
+        .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
+        .and_then(|b| {
+            let shown = Notifications(Arc::clone(&shown));
+            b.serve_at("/org/freedesktop/Notifications", shown)
+        })
+        .and_then(|b| b.name(SESSION_BUS_NAME))
+        .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
+        .and_then(|b| b.name("org.freedesktop.Notifications"))
+        .and_then(|b| b.build())
+        .expect("a session");
+    for locked in [false, true] {
+        is_locked.store(locked, Ordering::SeqCst);
+        let start = Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
+            .arg("lock")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .output()
+            .expect("run it");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "it was waited for"
+        );
+        assert_eq!(asked.swap(0, Ordering::SeqCst), 1, "it is asked once");
+        let code = if locked { 0 } else { SESSION_CLI_NO_ANSWER };
+        assert_eq!(output.status.code(), Some(i32::from(code)), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(said.contains("not known to be locked"), !locked, "{said}");
+        let shown = std::mem::take(&mut *shown.lock().expect("not poisoned"));
+        assert_eq!(shown.len(), usize::from(!locked), "{shown:?}");
+    }
 }

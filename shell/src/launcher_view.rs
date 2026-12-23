@@ -508,6 +508,8 @@ fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
     let status = core_run_power_command(program, args)?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
+        Err(std::io::ErrorKind::TimedOut.into())
     } else {
         Err(std::io::Error::other(format!(
             "{program} exited with {status}"
@@ -4383,6 +4385,12 @@ mod tests {
         assert!(
             run_power_command(&denied, &[]).is_err(),
             "exit 3 is a refusal"
+        );
+        let late = stub(&dir, "late.sh", icedtea_contract::SESSION_CLI_NO_ANSWER);
+        let err = run_power_command(&late, &[]).expect_err("no answer");
+        assert_eq!(
+            power_failure(PowerAction::Lock, &err),
+            power_timeout_message(PowerAction::Lock)
         );
         assert!(
             run_power_command(&dir.join("no-such-binary").to_string_lossy(), &[]).is_err(),
