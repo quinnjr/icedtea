@@ -42,9 +42,26 @@ pub(crate) struct PrivateBus {
 /// stdout blocks forever if the daemon hangs, so a same-thread `elapsed()`
 /// check would never be reached. The timeout is the only thing that actually
 /// bounds startup.
+#[allow(dead_code)]
 pub(crate) fn spawn() -> Option<PrivateBus> {
+    spawn_with(&[])
+}
+
+/// [`spawn`], at this socket: another one there takes the place of one that has ended.
+#[allow(dead_code)]
+pub(crate) fn spawn_at(socket: &std::path::Path) -> Option<PrivateBus> {
+    let _ = std::fs::remove_file(socket);
+    // Not the address that it prints, which has its own id.
+    let address = format!("unix:path={}", socket.display());
+    let mut bus = spawn_with(&[&format!("--address={address}")])?;
+    bus.address = address;
+    Some(bus)
+}
+
+fn spawn_with(args: &[&str]) -> Option<PrivateBus> {
     let mut child = Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--print-address"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

@@ -213,7 +213,7 @@ fn apply_reloads_the_running_compositor() {
     cfg.appearance.palette.accent = NEW_ACCENT.to_string();
     model::apply(&cfg, &[&opened], &registry).expect("save the edited config to the temp registry");
 
-    let client = ReloadClient::new();
+    let mut client = ReloadClient::new();
     assert_eq!(
         client.reload(),
         ReloadOutcome::Reloaded,

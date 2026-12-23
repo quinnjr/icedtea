@@ -30,10 +30,10 @@ enum Request {
 #[derive(Clone)]
 pub struct MenuStore(mpsc::Sender<Request>);
 
-/// How often a write-back is tried while the registry cannot be reached, as it is started
-/// again. The next menu has to wait for that.
+/// How often a write-back is tried while the registry can be read. As long as it cannot, there
+/// is nothing to be had for the next menu either.
 const SAVE_TRIES: u32 = 5;
-const SAVE_AGAIN: Duration = Duration::from_millis(200);
+const SAVE_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
 
 impl MenuStore {
     /// `connect` opens the registry, when it is first needed.
@@ -103,6 +103,7 @@ fn save(registry: &Registry, opened: &LauncherConfig, now: &LauncherConfig) {
         }
         std::thread::sleep(SAVE_AGAIN * 2u32.pow(tries));
         tries += 1;
+        until_it_works(|| LauncherConfig::load(registry));
     }
 }
 
@@ -178,6 +179,25 @@ mod tests {
             };
             assert_eq!(late.launcher.pinned, ["stored"]);
         }
+    }
+
+    /// The registry is away for longer than a write is tried, as the bus dropped it: what the
+    /// menus have saved meanwhile is written after that, in order.
+    // Mutation check: count the tries while there is nothing to be read.
+    #[test]
+    fn saves_outlast_a_registry_that_is_away_for_long() {
+        let (registry, state) = fake();
+        let store = store(&registry);
+        let (_inbox, tx) = Inbox::new().expect("an inbox");
+        let opened = store.load(LONG, tx.clone()).expect("it answers").launcher;
+        state.store(FAILS, Ordering::SeqCst);
+        store.save(opened, config(&["stored", "first"]));
+        store.save(config(&["stored", "first"]), config(&["second"]));
+        let all = SAVE_AGAIN * 2u32.pow(SAVE_TRIES + 1);
+        std::thread::sleep(all * 2);
+        state.store(ANSWERS, Ordering::SeqCst);
+        let next = store.load(LONG, tx).expect("it answers");
+        assert_eq!(next.launcher.pinned, ["second"]);
     }
 
     /// The menu is gone at once, and the next one has what it has pinned.

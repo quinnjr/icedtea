@@ -30,8 +30,15 @@ fn main() -> ExitCode {
     let snapshot = Arc::new(Mutex::new(Vec::new()));
 
     // The service keeps the D-Bus connection alive for the process lifetime.
-    let _dbus = service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx)
+    let dbus = service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx)
         .expect("failed to register org.icedtea.Clipboard (session bus? another daemon?)");
+
+    // Nobody can ask us for anything any more once it is gone.
+    std::thread::spawn(move || {
+        dbus.closed();
+        eprintln!("icedtea-clipboard: the bus connection ended");
+        std::process::exit(1);
+    });
 
     // Runs until the Wayland connection dies. The unit starts it again then, and
     // waits for the next compositor before it does.

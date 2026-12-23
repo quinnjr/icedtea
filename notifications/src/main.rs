@@ -8,8 +8,9 @@
 //! No Wayland connection and no non-`Send` object to own a blocking main
 //! loop — unlike `icedtea-clipboard`'s `main.rs`, which *is* that loop.
 //! Here `main` just wires the store, spawns the expiry thread and the D-Bus
-//! service, then parks: the zbus executor thread(s) and the expiry thread
-//! do all the work, and the process stays alive until systemd kills it.
+//! service, then waits: the zbus executor thread(s) and the expiry thread
+//! do all the work, and the process stays alive until systemd kills it or
+//! the bus drops it.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +29,7 @@ fn main() {
         move || expiry::run(store, woken, chg_tx)
     });
 
-    let _dbus = match service::spawn(store, chg_tx, chg_rx, wake) {
+    let dbus = match service::spawn(store, chg_tx, chg_rx, wake) {
         Ok(conn) => conn,
         Err(SpawnError::NameTaken(msg)) => {
             // Decision 6: a bus-name conflict is fatal and loud — but NOT a
@@ -51,11 +52,9 @@ fn main() {
         }
     };
 
-    // No Wayland loop to drive; park the main thread for the process's
-    // life. Not a busy spin -- `park()` blocks until unparked, which
-    // nothing here ever does, so this simply keeps the process (and its
-    // background threads) alive until systemd sends a signal.
-    loop {
-        std::thread::park();
-    }
+    // No Wayland loop to drive: the main thread waits for the bus to drop
+    // us, after which nobody can notify any more. The unit starts us again.
+    dbus.closed();
+    eprintln!("icedtea-notifications: the bus connection ended");
+    std::process::exit(1);
 }

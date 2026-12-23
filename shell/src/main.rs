@@ -84,7 +84,7 @@ fn forward<T: Send + 'static>(
                 }
                 Err(_) => {
                     // The D-Bus worker's sender dropped — the worker thread
-                    // died. For `clip_client` this is non-fatal, so the panel
+                    // died, which it does only if it panics. The panel
                     // is otherwise left with a permanently stale pipeline and
                     // no trace; log it so a dead worker is visible.
                     tracing::warn!(
@@ -231,6 +231,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (comp_tx, comp_rx) = async_channel::unbounded::<CompositorUpdate>();
             let _comp_forward = forward(comp_rx, tx.clone(), |u| Msg::Compositor(Arc::new(u)));
             compositor_client::spawn(comp_tx);
+            compositor_client::end_with(proxy.connection(), "the compositor");
             Rc::new(proxy)
         }
         Err(err) => {
@@ -243,6 +244,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (clip_tx, clip_rx) = async_channel::unbounded::<ClipUpdate>();
             let _clip_forward = forward(clip_rx, tx.clone(), |u| Msg::Clip(Arc::new(u)));
             clip_client::spawn(clip_tx);
+            compositor_client::end_with(proxy.connection(), "the clipboard");
             Rc::new(proxy)
         }
         Err(err) => {
