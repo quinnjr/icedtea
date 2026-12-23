@@ -118,12 +118,7 @@ impl Registry {
         }
         let (tag, bytes, is_default): (u8, Vec<u8>, bool) =
             self.proxy().call("Get", &(path,)).map_err(unavailable)?;
-        // One from a newer build is there all the same.
-        let value = decode_wire(tag, &bytes).map_err(|err| RegistryError::Corrupt {
-            path: path.to_string(),
-            reason: err.to_string(),
-        })?;
-        Ok((value, is_default))
+        Ok((decode_wire(path, tag, &bytes)?, is_default))
     }
 
     pub fn get_stored(&self, path: &str) -> Result<Option<Value>, RegistryError> {
@@ -135,7 +130,7 @@ impl Registry {
             .call("GetStored", &(path,))
             .map_err(unavailable)?;
         if present {
-            Ok(Some(decode_wire(tag, &bytes)?))
+            decode_wire(path, tag, &bytes).map(Some)
         } else {
             Ok(None)
         }
@@ -145,6 +140,7 @@ impl Registry {
         if let Some(store) = self.store("set", path)? {
             return store.set(path, value).map(|c| c.seq);
         }
+        self.get_stored(path)?;
         let (tag, bytes) = encode_wire(value);
         self.proxy()
             .call("Set", &(path, tag, bytes))
@@ -169,6 +165,9 @@ impl Registry {
         if let Some(store) = self.store("set_many", "")? {
             return store.set_many(changes).map(|c| c.seq);
         }
+        for (path, _) in changes {
+            self.get_stored(path)?;
+        }
         self.proxy()
             .call("SetMany", &(encode_changes(changes),))
             .map_err(unavailable)
@@ -184,9 +183,11 @@ impl Registry {
         if let Some(store) = self.store("replace", "")? {
             return store.replace(roots, changes).map(|(c, _)| c.seq);
         }
-        self.proxy()
-            .call("Replace", &(roots, encode_changes(changes)))
-            .map_err(unavailable)
+        self.commit(&Batch {
+            roots: roots.to_vec(),
+            set: changes.to_vec(),
+            ..Batch::default()
+        })
     }
 
     /// Do all of `batch`, or nothing (see [`Store::commit`]).
@@ -199,11 +200,49 @@ impl Registry {
             set,
             unset,
             since,
-        } = batch;
+        } = self.without_unreadable(batch)?;
         let since = (since.is_some(), since.unwrap_or_default());
         self.proxy()
-            .call("Commit", &(roots, encode_changes(set), unset, since))
+            .call("Commit", &(roots, encode_changes(&set), unset, since))
             .map_err(unavailable)
+    }
+
+    /// What is left to do of `batch`, as [`Store::commit`] neither replaces nor removes a
+    /// value that cannot be read. A newer daemon can read some that we cannot, and would. One
+    /// that comes between this look and the commit is lost.
+    fn without_unreadable(&self, batch: &Batch) -> Result<Batch, RegistryError> {
+        for (path, _) in &batch.set {
+            self.get_stored(path)?;
+        }
+        let mut left = Batch {
+            set: batch.set.clone(),
+            since: batch.since,
+            ..Batch::default()
+        };
+        for path in &batch.unset {
+            match self.get_stored(path) {
+                Err(RegistryError::Corrupt { .. }) => {}
+                stored => {
+                    stored?;
+                    left.unset.push(path.clone());
+                }
+            }
+        }
+        for root in &batch.roots {
+            let rows = self.dump_wire(root)?;
+            let count = rows.len();
+            let readable = rows.into_iter().filter_map(|(path, value)| {
+                let is_readable = value.is_ok();
+                is_readable.then_some(path)
+            });
+            let readable: Vec<String> = readable.collect();
+            if readable.len() == count {
+                left.roots.push(root.clone());
+            } else {
+                left.unset.extend(readable);
+            }
+        }
+        Ok(left)
     }
 
     pub fn unset_many(&self, paths: &[String]) -> Result<u64, RegistryError> {
@@ -223,24 +262,38 @@ impl Registry {
             .proxy()
             .call("List", &(prefix, recurse))
             .map_err(unavailable)?;
-        rows.into_iter()
-            .map(|(path, tag)| {
-                Tag::from_u8(tag)
-                    .map(|t| (path, t))
-                    .ok_or_else(|| RegistryError::Storage("daemon returned an unknown tag".into()))
-            })
-            .collect()
+        // As the store lists what it cannot read.
+        let known = |(path, tag)| (path, Tag::from_u8(tag).unwrap_or(Tag::Null));
+        Ok(rows.into_iter().map(known).collect())
     }
 
+    /// All under `prefix` that can be read.
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
         if let Some(store) = self.store("dump", prefix)? {
             return store.dump(prefix);
         }
+        let rows = self.dump_wire(prefix)?.into_iter();
+        let readable = rows.filter_map(|(path, value)| {
+            let value = value
+                .inspect_err(|err| tracing::warn!(%err, "skipping an unreadable registry row"));
+            Some((path, value.ok()?))
+        });
+        Ok(readable.collect())
+    }
+
+    /// What the daemon has under `prefix`, whether we can read it or not.
+    #[allow(clippy::type_complexity)]
+    fn dump_wire(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Result<Value, RegistryError>)>, RegistryError> {
         let rows: Vec<(String, u8, Vec<u8>)> =
             self.proxy().call("Dump", &(prefix,)).map_err(unavailable)?;
-        rows.into_iter()
-            .map(|(path, tag, bytes)| Ok((path, decode_wire(tag, &bytes)?)))
-            .collect()
+        let decode = |(path, tag, bytes): (String, u8, Vec<u8>)| {
+            let value = decode_wire(&path, tag, &bytes);
+            (path, value)
+        };
+        Ok(rows.into_iter().map(decode).collect())
     }
 
     /// A registered key's spec as JSON, or `None` for an unregistered path.
@@ -376,12 +429,15 @@ fn encode_wire(value: &Value) -> (u8, Vec<u8>) {
     (value.tag().as_u8(), bytes)
 }
 
-fn decode_wire(tag: u8, bytes: &[u8]) -> Result<Value, RegistryError> {
-    let value = Value::decode(bytes).map_err(|e| RegistryError::Storage(e.to_string()))?;
+/// The value at `path`. One from a newer build is there all the same.
+fn decode_wire(path: &str, tag: u8, bytes: &[u8]) -> Result<Value, RegistryError> {
+    let corrupt = |reason: String| RegistryError::Corrupt {
+        path: path.to_string(),
+        reason,
+    };
+    let value = Value::decode(bytes).map_err(|err| corrupt(err.to_string()))?;
     if value.tag().as_u8() != tag {
-        return Err(RegistryError::Storage(
-            "daemon sent a value whose tag disagrees with its payload".into(),
-        ));
+        return Err(corrupt("its tag disagrees with its payload".to_string()));
     }
     Ok(value)
 }

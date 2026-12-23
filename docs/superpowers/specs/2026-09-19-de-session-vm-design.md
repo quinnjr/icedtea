@@ -236,6 +236,11 @@ that but the person in front of it. So what the user can do does not depend on i
   | the menu's power actions | not at all | says that it waits, and after 30 s that it may still happen |
 
   Who has yet to read a value never writes one.
+- *Older programs, newer registry.* After an upgrade a program may meet a value of a type
+  that it does not know. That costs it this value only: it goes by the default, the value is
+  named as damaged where damage is shown, and no save replaces or removes it. The daemon
+  does the same for what it cannot read itself, but not for what only others cannot, so
+  the client looks before it saves. `registry unset` clears such a value.
 - *Who says so.* The system bus has other users. It passes on a reply only from who was
   asked, but a signal from anyone, whatever that claims to be. So the daemon and the
   compositor listen to signals from whoever has logind's name only, and take none for a
