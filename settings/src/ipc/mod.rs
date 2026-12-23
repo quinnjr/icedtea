@@ -158,6 +158,24 @@ pub fn dead_handles_for_test() -> WorkerHandles {
     }
 }
 
+/// Send [`Msg::SettingsChanged`] whenever `registry` has other settings than before, by whomever.
+pub fn watch_registry(registry: icedtea_registry::Registry, tx: InboxSender<Msg>) {
+    let watch = move || {
+        icedtea_registry_schema::loading::until_it_works(|| {
+            let changed = tx.clone();
+            registry.watch("/org/icedtea".to_string(), move |_, _| {
+                let _ = changed.send(Msg::SettingsChanged);
+            })
+        });
+        // It may have been changed between the first read and this.
+        let _ = tx.send(Msg::SettingsChanged);
+    };
+    let thread = std::thread::Builder::new().name("settings-watch".to_string());
+    if let Err(err) = thread.spawn(watch) {
+        tracing::warn!(%err, "not told of settings that are changed elsewhere");
+    }
+}
+
 /// The worker threads themselves, kept by `main` for the whole run.
 ///
 /// Separate from [`WorkerHandles`] because a `JoinHandle` is not `Clone` and
@@ -220,6 +238,8 @@ impl Workers {
 }
 
 use icedtea_ui::view::InboxSender;
+
+use crate::app::Msg;
 
 /// Start every worker against `tx` and return their handles.
 ///
