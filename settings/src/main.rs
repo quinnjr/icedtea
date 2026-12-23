@@ -8,8 +8,10 @@
 
 use std::path::Path;
 
-use icedtea_settings::app::{SettingsModel, update, view};
+use icedtea_registry_schema::loading::{in_background, until_it_works};
+use icedtea_settings::app::{Msg, SettingsModel, update, view};
 use icedtea_settings::ipc;
+use icedtea_settings::model::load;
 use icedtea_settings::outputs::pump::OutputsPump;
 use icedtea_ui::app::{ThemeEnv, load_layered_stylesheet};
 use icedtea_ui::css::cascade::CompiledSheet;
@@ -21,6 +23,8 @@ use icedtea_ui::window::{Role, SurfaceSpec, Window};
 const APP_ID: &str = "org.icedtea.Settings";
 const TITLE: &str = "icedtea Settings";
 const SIZE: (u32, u32) = (480, 420);
+/// How long the window has nothing in it for the settings to come.
+const WINDOW_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 const STYLE: &str = include_str!("../style.css");
 
 /// Parse `path` as a complete base theme, falling back to the bundled light
@@ -117,15 +121,28 @@ fn main() {
         }
     }
 
-    // Without the daemon the window opens on the defaults, says so, and Revert tries
-    // again.
-    let budget = std::time::Duration::from_secs(3);
-    let registry = icedtea_registry_schema::connect_within(budget).unwrap_or_else(|err| {
+    // It is the bus that this needs, and not the daemon.
+    let registry = icedtea_registry_schema::connect().unwrap_or_else(|err| {
         tracing::error!(%err, "cannot reach the registry");
         std::process::exit(1);
     });
+    // Without the daemon the window opens on the defaults, says so, and has the settings
+    // when they come, or Revert reads them.
+    let from = registry.clone();
+    let loading = in_background(move || until_it_works(|| load(&from)));
+    let loaded = loading.recv_timeout(WINDOW_WAITS).ok();
+    if loaded.is_none() {
+        tracing::warn!("the saved settings have yet to be read");
+        std::thread::spawn(move || {
+            if let Ok(loaded) = loading.recv() {
+                let result = Ok(loaded);
+                let _ = seed_tx.send(Msg::ConfigLoaded { number: 0, result });
+            }
+        });
+    }
 
-    let mut model = SettingsModel::new(registry, workers.handles()).with_outputs(pump.clone());
+    let mut model =
+        SettingsModel::with_loaded(registry, loaded, workers.handles()).with_outputs(pump.clone());
     // The page the window opens on (P2-D8/P4-D9): a debug/test affordance
     // with the same role as `gallery --widget`, letting a rest-state gate
     // photograph one page without synthesising a switcher click. An unknown

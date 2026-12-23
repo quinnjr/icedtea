@@ -35,13 +35,11 @@ pub fn load(registry: &Registry) -> Result<Loaded, String> {
 }
 
 impl Model {
-    /// Load the registry (falling back to schema defaults when it is
-    /// unreachable) into a fresh working copy whose `saved` snapshot matches,
-    /// so a freshly-loaded `Model` is never dirty.
-    pub fn load(registry: &Registry) -> Self {
-        let loaded = load(registry)
-            .inspect_err(|err| tracing::error!(%err, "cannot read the saved settings"));
-        let is_loaded = loaded.is_ok();
+    /// What was `loaded` from the registry, or the schema defaults if it could not be, as a
+    /// fresh working copy whose `saved` snapshot matches, so a freshly-loaded `Model` is
+    /// never dirty.
+    pub fn new(loaded: Option<Loaded>) -> Self {
+        let is_loaded = loaded.is_some();
         let (cfg, damaged) = loaded.unwrap_or_default();
         let cfg = (*cfg).clone();
         Self {
@@ -56,12 +54,6 @@ impl Model {
     /// snapshot.
     pub fn is_dirty(&self) -> bool {
         self.working != self.saved
-    }
-
-    /// Discard any unsaved edits: reload the registry into both `working` and
-    /// `saved`, so `is_dirty()` is `false` immediately after.
-    pub fn revert(&mut self, registry: &Registry) {
-        *self = Self::load(registry);
     }
 }
 
@@ -535,18 +527,18 @@ mod tests {
 
     #[test]
     fn a_model_knows_whether_it_was_read() {
-        assert!(Model::load(&direct()).is_loaded);
+        assert!(Model::new(load(&direct()).ok()).is_loaded);
         // A registry that does not answer.
         let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
         let store = std::sync::Arc::new(std::sync::Mutex::new(store));
         let registry = Registry::direct_failing(store, |_, _| true);
-        assert!(!Model::load(&registry).is_loaded);
+        assert!(!Model::new(load(&registry).ok()).is_loaded);
     }
 
     #[test]
     fn model_dirty_tracking_and_revert() {
         let registry = direct();
-        let mut model = Model::load(&registry);
+        let mut model = Model::new(load(&registry).ok());
         assert!(!model.is_dirty());
 
         model.working.behavior.snap_enabled = !model.working.behavior.snap_enabled;
@@ -558,7 +550,7 @@ mod tests {
 
         model.working.behavior.raise_on_focus = !model.working.behavior.raise_on_focus;
         assert!(model.is_dirty());
-        model.revert(&registry);
+        model = Model::new(load(&registry).ok());
         assert!(!model.is_dirty());
         assert_eq!(model.working, model.saved);
     }

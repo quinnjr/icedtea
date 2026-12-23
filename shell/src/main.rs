@@ -6,6 +6,8 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use icedtea_registry_schema::Config;
+use icedtea_registry_schema::loading::{in_background, until_it_works};
 use icedtea_shell::app_icon::{BarIcons, IconWorker};
 use icedtea_shell::bus_link::Bus;
 use icedtea_shell::clip_client::{self, ClipCommands, ClipProxy};
@@ -119,37 +121,64 @@ fn clock_tick(tx: InboxSender<Msg>) -> std::thread::JoinHandle<()> {
     })
 }
 
-/// The settings, which are read once for the whole session. So a daemon that does not
-/// answer yet gets a little time.
-fn load_config(registry: &icedtea_registry::Registry) -> icedtea_registry_schema::Config {
-    let deadline = std::time::Instant::now() + CONFIG_BUDGET;
-    loop {
-        match icedtea_registry_schema::Config::load(registry) {
-            Ok(config) => return config,
-            Err(err) => tracing::warn!(%err, "cannot read the settings"),
+/// Read the settings, which is done once for the whole session. If that takes longer than
+/// `budget` it is the defaults for now, and what comes later comes from the receiver.
+fn load_config(
+    read: impl FnMut() -> Result<Config, String> + Send + 'static,
+    budget: std::time::Duration,
+) -> (Config, Option<std::sync::mpsc::Receiver<Config>>) {
+    let loading = in_background(move || until_it_works(read));
+    match loading.recv_timeout(budget) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            tracing::error!("the settings have yet to be read; starting with the defaults");
+            (icedtea_registry_schema::default_config(), Some(loading))
         }
-        if std::time::Instant::now() >= deadline {
-            tracing::error!("using the default configuration");
-            return icedtea_registry_schema::default_config();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
-/// How long [`load_config`] tries. There is no bar until then.
+/// How long there is no bar for the settings.
 const CONFIG_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a shell that has taken the place of another, which was at the wrong edge. It never
+/// does that again: a registry that is slow each time would have it do so for ever.
+const REPLACES: &str = "ICEDTEA_SHELL_REPLACES";
+
+/// Go by the settings that came late, in a bar that is at the edge `shown`.
+fn config_came_late(config: &Config, shown: panel::BarPosition, tx: &InboxSender<Msg>) {
+    let wanted = panel::BarPosition::from(config.appearance.bar_position.as_str());
+    if wanted != shown && std::env::var_os(REPLACES).is_none() {
+        // The edge is that of the surface, and of all that opens from it.
+        tracing::warn!("the bar belongs at the other edge; starting again");
+        use std::os::unix::process::CommandExt as _;
+        if let Ok(shell) = std::env::current_exe() {
+            let args = std::env::args_os().skip(1);
+            let err = std::process::Command::new(shell)
+                .args(args)
+                .env(REPLACES, "1")
+                .exec();
+            tracing::error!(%err, "cannot start again; the bar stays where it is");
+        }
+    }
+    let _ = tx.send(Msg::TaskbarPinsChanged(taskbar_pins(config)));
+}
+
+fn taskbar_pins(config: &Config) -> Vec<icedtea_shell::launcher::TaskbarPin> {
+    icedtea_shell::launcher::resolve_taskbar_pins(
+        &config.launcher.taskbar_pinned,
+        &icedtea_shell::launcher::default_dirs(),
+    )
+}
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // B1 Task 3: the anchored edge follows `Appearance.bar_position`.
     // An unreachable registry or a missing value reads as the default, so the
     // bar always opens.
-    let config = match icedtea_registry_schema::connect() {
-        Ok(registry) => load_config(&registry),
-        Err(err) => {
-            tracing::warn!(%err, "registry unavailable; using the default configuration");
-            icedtea_registry_schema::default_config()
-        }
+    let read = || {
+        let registry = icedtea_registry_schema::connect().map_err(|err| err.to_string())?;
+        Config::load(&registry)
     };
+    let (config, late) = load_config(read, CONFIG_BUDGET);
     let bar_position = config.appearance.bar_position.clone();
     // Parse once at the config boundary: warn here on unrecognized values
     // (panel::spec would warn again on its own &str path, which is why the
@@ -168,6 +197,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (inbox, tx) = Inbox::<Msg>::new()?;
     let width_tx = tx.clone();
+    if let Some(late) = late {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(config) = late.recv() {
+                config_came_late(&config, position, &tx);
+            }
+        });
+    }
 
     // B1 Task 5: the launcher's second surface lives on its own thread
     // under `launcher_view::supervise`. The panel's Start toggle reports
@@ -248,10 +285,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Task 7: the taskbar's pinned prefix starts from the launcher's persisted
     // config; the launcher reports later pin/unpin changes as
     // `Msg::TaskbarPinsChanged`, so the bar tracks them live.
-    model.taskbar_pinned = icedtea_shell::launcher::resolve_taskbar_pins(
-        &config.launcher.taskbar_pinned,
-        &icedtea_shell::launcher::default_dirs(),
-    );
+    model.taskbar_pinned = taskbar_pins(&config);
     let icons_tx = tx.clone();
     model.icons = BarIcons::new(icons.client(move |found| {
         let _ = icons_tx.send(Msg::IconsResolved(found));
@@ -375,18 +409,38 @@ mod tests {
 
 #[cfg(test)]
 mod config_tests {
-    use icedtea_registry::{Registry, Store};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
+    use icedtea_registry_schema::{Config, default_config};
+    use icedtea_shell::panel::{BarPosition, Msg};
+    use icedtea_ui::view::Inbox;
+
+    fn stored() -> Config {
+        let mut config = default_config();
+        config.launcher.taskbar_pinned = vec!["stored".to_string()];
+        config
+    }
+
+    /// The bar comes up on the defaults, and has the settings of a registry that was silent or
+    /// being started again when they come.
+    // Mutation check: do not keep the receiver; send no pins; read without a limit.
     #[test]
-    fn settings_that_cannot_be_read_are_tried_again_for_a_while() {
-        let store = Store::in_memory(icedtea_registry_schema::schema()).expect("store");
-        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
-        let start = std::time::Instant::now();
-        super::load_config(&Registry::direct(store.clone()));
-        assert!(start.elapsed() < super::CONFIG_BUDGET, "control");
-        let start = std::time::Instant::now();
-        let config = super::load_config(&Registry::direct_failing(store, |_, _| true));
-        assert!(start.elapsed() >= super::CONFIG_BUDGET);
-        assert_eq!(config, icedtea_registry_schema::default_config());
+    fn settings_that_come_late_are_gone_by_all_the_same() {
+        let (at_once, none) = super::load_config(|| Ok(stored()), Duration::from_secs(20));
+        assert_eq!((at_once, none.is_none()), (stored(), true));
+
+        let (answer, registry) = mpsc::channel::<Result<Config, String>>();
+        let read = move || registry.recv().expect("an answer");
+        let (config, late) = super::load_config(read, Duration::from_millis(100));
+        assert_eq!(config, default_config());
+        answer.send(Err("it is started again".into())).unwrap();
+        answer.send(Ok(stored())).unwrap();
+        let late = late.expect("it is waited for");
+        let config = late.recv_timeout(Duration::from_secs(20)).expect("it came");
+        let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
+        super::config_came_late(&config, BarPosition::Bottom, &tx);
+        // Which has none, as there is no such app.
+        assert!(matches!(inbox.try_recv(), Some(Msg::TaskbarPinsChanged(_))));
     }
 }

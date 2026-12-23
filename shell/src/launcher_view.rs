@@ -36,16 +36,19 @@ use unicode_width::UnicodeWidthChar;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
+use icedtea_registry::RegistryError;
 use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
 use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolves};
 
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
+use crate::launcher::menu_store::{Loaded, MenuStore};
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_error_message, rank_results, run_power_command as core_run_power_command,
+    power_argv, power_error_message, power_timeout_message, rank_results,
+    run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
 
@@ -260,6 +263,10 @@ pub enum LauncherMsg {
     MenuPopupFailed,
     /// The icons [`LauncherModel::open`] asked for.
     IconsResolved(Resolved),
+    /// What the registry has of the menu, which took too long to wait for.
+    ConfigCame(std::sync::Arc<Loaded>),
+    /// How the power action went that was asked for: well, or what to say of it.
+    PowerAnswered(Result<(), String>),
     /// Pin an app id to the taskbar.
     PinToTaskbar(String),
     /// Unpin an app id from the taskbar.
@@ -437,9 +444,14 @@ pub struct LauncherModel {
     /// Fires after a close fold (successful launch, Escape): the supervisor
     /// resets the panel's `launcher_open` bit through it.
     pub on_close: Option<Rc<dyn Fn()>>,
-    /// How a power action is invoked. Defaults to [`run_power_command`];
-    /// tests override it so no test ever execs `icedtea-session`.
+    /// How a power action is invoked, on a thread of its own: the session daemon may take
+    /// its time. Defaults to [`run_power_command`]; tests override it so no test ever execs
+    /// `icedtea-session`.
     power_run: fn(&str, &[&str]) -> std::io::Result<()>,
+    /// Where that thread answers, with [`LauncherMsg::PowerAnswered`].
+    pub answers: Option<InboxSender<LauncherMsg>>,
+    /// One is under way.
+    power_waits: bool,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
@@ -449,23 +461,22 @@ pub struct LauncherModel {
     /// so a reopened menu still shows the pins and recency. `None` (unit
     /// tests) means no write-back.
     pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
+    /// What the stores were when they came from the registry. `None` until then, and nothing
+    /// is written back. Shared with `on_persist`.
+    pub opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
 }
 
 /// Persist what `launcher` has that differs from `opened`, the snapshot of when the menu
 /// was opened: most times nothing, as with Escape.
 ///
 /// The old lock/busy retry is gone by construction: the daemon is the sole
-/// writer, so a second writer cannot hold the file. The only failure left is
-/// the registry being unreachable, which the caller warn-and-drops.
+/// writer, so a second writer cannot hold the file.
 pub fn persist_launcher_config(
     registry: &icedtea_registry::Registry,
     opened: &icedtea_registry_schema::LauncherConfig,
     launcher: &icedtea_registry_schema::LauncherConfig,
-) -> Result<(), String> {
-    launcher
-        .save_changes(opened, registry)
-        .map(|_| ())
-        .map_err(|err| format!("launcher write-back: {err}"))
+) -> Result<(), RegistryError> {
+    launcher.save_changes(opened, registry).map(|_| ())
 }
 
 /// The one real power invocation: `program` + `args` is exactly
@@ -627,9 +638,30 @@ impl LauncherModel {
             wm,
             on_close: None,
             power_run: run_power_command,
+            answers: None,
+            power_waits: false,
             file_open: Rc::new(xdg_open),
             on_persist: None,
+            opened: Rc::default(),
         }
+    }
+
+    /// Take what the registry has. What was pinned before it came is kept beside it, and is
+    /// a change to it.
+    pub fn config_came(&mut self, loaded: &Loaded) {
+        let early = self.snapshot();
+        self.pins = PinStore::default();
+        self.tiles = TileStore::default();
+        self.recency = RecencyStore::default();
+        self.taskbar_pins = TaskbarPins::default();
+        self.seed(&loaded.launcher);
+        *self.opened.borrow_mut() = Some(self.snapshot());
+        self.seed(&early);
+        if let Some(terminal) = &loaded.terminal {
+            self.terminal.clone_from(terminal);
+        }
+        // It is of the rows that there were.
+        self.selected = None;
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -1138,9 +1170,11 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // arming can never surprise a later menu. A moved
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
-        LauncherMsg::FocusMoved | LauncherMsg::SearchFocused(_) | LauncherMsg::IconsResolved(_) => {
-            true
-        }
+        LauncherMsg::FocusMoved
+        | LauncherMsg::SearchFocused(_)
+        | LauncherMsg::IconsResolved(_)
+        | LauncherMsg::ConfigCame(_)
+        | LauncherMsg::PowerAnswered(_) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
     };
@@ -1387,7 +1421,33 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         // a success dismisses the menu (the session is going away, or the
         // locker covers it).
         LauncherMsg::Power(action) => handle_power(m, action),
+        LauncherMsg::PowerAnswered(answer) => {
+            m.power_waits = false;
+            match answer {
+                Ok(()) => {
+                    m.status = None;
+                    m.close()
+                }
+                Err(text) => {
+                    m.status = Some(text);
+                    Cmd::None
+                }
+            }
+        }
+        LauncherMsg::ConfigCame(loaded) => {
+            m.config_came(&loaded);
+            Cmd::None
+        }
         LauncherMsg::Close => m.close(),
+    }
+}
+
+/// What to say of `err`, which asking for `action` ended with.
+fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
+    match err.kind() {
+        // It was asked for all the same.
+        std::io::ErrorKind::TimedOut => power_timeout_message(action),
+        _ => power_error_message(action, &err.to_string()),
     }
 }
 
@@ -1400,15 +1460,32 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
 /// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
     match power_argv(action) {
+        // The first may still be done, and a second one with it.
+        Some(_) if m.power_waits => Cmd::None,
         // The `icedtea-session` CLI owns the org.icedtea.Session call;
         // `power_run` stays as the injection seam for tests.
-        Some((program, args)) => match (m.power_run)(program, args) {
-            Ok(()) => m.close(),
-            Err(err) => {
-                m.status = Some(power_error_message(action, &err.to_string()));
-                m.close_menu()
+        Some((program, args)) => {
+            let (run, answers) = (m.power_run, m.answers.clone());
+            let ask = move || {
+                let answer = run(program, args).map_err(|err| power_failure(action, &err));
+                if let Err(text) = &answer {
+                    tracing::warn!(%text, "a power action failed");
+                }
+                // The menu may be gone by now.
+                if let Some(answers) = answers {
+                    let _ = answers.send(LauncherMsg::PowerAnswered(answer));
+                }
+            };
+            let thread = std::thread::Builder::new().name("launcher-power".into());
+            match thread.spawn(ask) {
+                Ok(_) => {
+                    m.power_waits = true;
+                    m.status = Some("Waiting for the session\u{2026}".to_string());
+                }
+                Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
             }
-        },
+            m.close_menu()
+        }
         // Logout: the compositor quit path, never a shell-out.
         None => {
             if !m.logout_armed.replace(true) {
@@ -2901,6 +2978,7 @@ pub fn supervise(
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    let store = MenuStore::new(icedtea_registry_schema::connect);
     // The reap tick: a reopen that arrives while the old menu is still
     // tearing down (an `Open` during shutdown) cannot spawn yet — the slot
     // is held — so the intent waits in `pending_open` until a tick's reap
@@ -2932,14 +3010,28 @@ pub fn supervise(
                 }
                 // This spawn consumes a fresh `Open` or a waiting reopen.
                 pending_open = None;
-                spawn_menu(number, &panel_tx, &bar_position, &icons, &mut running);
+                spawn_menu(
+                    number,
+                    &panel_tx,
+                    &bar_position,
+                    &icons,
+                    &store,
+                    &mut running,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {
                 reap(&mut running);
                 if running.is_none()
                     && let Some(number) = pending_open.take()
                 {
-                    spawn_menu(number, &panel_tx, &bar_position, &icons, &mut running);
+                    spawn_menu(
+                        number,
+                        &panel_tx,
+                        &bar_position,
+                        &icons,
+                        &store,
+                        &mut running,
+                    );
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -2964,6 +3056,7 @@ fn spawn_menu(
     panel_tx: &icedtea_ui::view::InboxSender<crate::panel::Msg>,
     bar_position: &str,
     icons: &IconWorker,
+    store: &MenuStore,
     running: &mut Option<LiveMenu>,
 ) {
     let (inbox, stop) = match icedtea_ui::view::Inbox::<LauncherMsg>::new() {
@@ -2976,11 +3069,12 @@ fn spawn_menu(
     };
     let position = bar_position.to_string();
     let icons = icons.clone();
+    let store = store.clone();
     let closed = panel_tx.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     match std::thread::Builder::new()
         .name("launcher-surface".into())
-        .spawn(move || run_surface(number, &position, &icons, closed, inbox, done_tx))
+        .spawn(move || run_surface(number, &position, &icons, &store, closed, inbox, done_tx))
     {
         Ok(handle) => {
             *running = Some(LiveMenu {
@@ -3015,6 +3109,9 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
     }
 }
 
+/// How long the menu waits for what it shows. It would come up empty and fill at once.
+const MENU_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// One launcher surface, start to dismissal (blocking, on its own thread).
 ///
 /// Builds the model with its own D-Bus proxy (a blocking connection per
@@ -3027,6 +3124,7 @@ fn run_surface(
     number: u64,
     bar_position: &str,
     icons: &IconWorker,
+    store: &MenuStore,
     panel_tx: icedtea_ui::view::InboxSender<crate::panel::Msg>,
     inbox: icedtea_ui::view::Inbox<LauncherMsg>,
     done: std::sync::mpsc::Sender<()>,
@@ -3049,27 +3147,13 @@ fn run_surface(
     };
     let mut model = LauncherModel::new(wm);
     model.bar_top = bar_position == "top";
-    // The launcher's pins/tiles/recency live in the registry; an unreachable
-    // daemon degrades to the defaults and no write-back, never a panic.
-    // That includes a daemon that answers but cannot be read: writing the
-    // defaults back over a config that only failed to load would erase it.
-    let budget = std::time::Duration::from_millis(1500);
-    let loaded = icedtea_registry_schema::connect_within(budget).and_then(|registry| {
-        icedtea_registry_schema::LauncherConfig::load(&registry).map(|config| (registry, config))
-    });
-    let (registry, launcher_config) = match loaded {
-        Ok((registry, config)) => (Some(registry), config),
-        Err(err) => {
-            tracing::warn!(%err, "launcher config unavailable; this session's pins are not saved");
-            (None, icedtea_registry_schema::LauncherConfig::default())
-        }
-    };
-    model.seed(&launcher_config);
-    if let Some(registry) = &registry {
-        match icedtea_registry_schema::Behavior::load(registry) {
-            Ok(behavior) => model.terminal = behavior.terminal,
-            Err(err) => tracing::warn!(%err, "the terminal setting is unreadable"),
-        }
+    model.answers = Some(inbox.sender());
+    // The launcher's pins/tiles/recency live in the registry. If that takes too long the menu
+    // opens without them, and has them once they come. Until then nothing is written back: the
+    // defaults over a config that only failed to load would erase it.
+    match store.load(MENU_WAITS, inbox.sender()) {
+        Some(loaded) => model.config_came(&loaded),
+        None => tracing::warn!("the menu opens without its pins; they have yet to be read"),
     }
     let icons_tx = inbox.sender();
     model.icons = Some(icons.client(move |found| {
@@ -3080,34 +3164,27 @@ fn run_surface(
     model.files = Some(FilesProvider::from_env());
     model.on_close = Some(notify.clone());
     // Write-back for the next open: pin/unpin + recency mutations reach the
-    // launcher keys on every close. Failures warn and drop — an unreachable
-    // registry must degrade to "the menu never persists", never a panic on
-    // this foreign thread, and never the panel.
+    // launcher keys on every close, on the thread of the store: the menu goes at once.
     let pins_tx = panel_tx.clone();
-    let opened = model.snapshot();
+    let opened = Rc::clone(&model.opened);
+    let store = store.clone();
     model.on_persist = Some(Rc::new(move |launcher| {
-        if let Some(registry) = &registry
-            && let Err(err) = persist_launcher_config(registry, &opened, &launcher)
-        {
-            tracing::warn!(
-                %err,
-                "launcher write-back failed; reopen may show stale pins/recency"
-            );
-        }
+        let Some(opened) = opened.borrow().clone() else {
+            return;
+        };
         // The bar's pinned prefix tracks the launcher live, not just at
-        // login. Sent even when the write-back failed -- the session's pins
+        // login. Sent whether or not the write-back works -- the session's pins
         // are still what the bar should show -- but not when the config was
         // never read: this list replaces the bar's, which has the saved pins
         // this session knows nothing of. A dropped receiver means the panel
         // is gone; ignore it, as `notify` does.
-        if registry.is_some() {
-            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
-                crate::launcher::resolve_taskbar_pins(
-                    &launcher.taskbar_pinned,
-                    &crate::launcher::default_dirs(),
-                ),
-            ));
-        }
+        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
+            crate::launcher::resolve_taskbar_pins(
+                &launcher.taskbar_pinned,
+                &crate::launcher::default_dirs(),
+            ),
+        ));
+        store.save(opened, launcher);
     }));
     model.open();
     let window = match icedtea_ui::window::Window::open(
@@ -3938,12 +4015,100 @@ mod tests {
         }
     }
 
+    /// Press it, and fold the answer once it comes. Returns what each led to.
+    fn press_power(
+        m: &mut LauncherModel,
+        action: PowerAction,
+    ) -> (Cmd<LauncherMsg>, Cmd<LauncherMsg>) {
+        let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        m.answers = Some(answers);
+        let pressed = update(m, LauncherMsg::Power(action));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let answer = loop {
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            match inbox.try_recv() {
+                Some(answer) => break answer,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        (pressed, update(m, answer))
+    }
+
+    /// The session daemon is asked on a thread of its own. The menu can be used meanwhile, but
+    /// for another power action, and says that a late one may still happen.
+    // Mutation check: run it in `update`; do not look at `power_waits`; say "Could not" of a
+    // timeout.
+    #[test]
+    fn a_session_daemon_that_hangs_does_not_hold_up_the_menu() {
+        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.power_run = hangs;
+        let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        m.answers = Some(answers);
+        let start = std::time::Instant::now();
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::PowerOff));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert!(inbox.try_recv().is_none(), "it was waited for");
+        assert!(start.elapsed() < std::time::Duration::from_millis(600));
+        assert!(m.status.is_some(), "it says that it waits");
+        let answer = loop {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            match inbox.try_recv() {
+                Some(answer) => break answer,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        let _ = update(&mut m, answer);
+        assert!(m.open);
+        let status = m.status.clone().expect("a status line");
+        assert!(status.contains("Suspend"), "{status}");
+        assert!(status.contains("may still happen"), "{status}");
+        assert!(!status.contains("Could not"), "{status}");
+        assert_eq!(RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The pins come while the menu is open, and something was pinned before.
+    // Mutation check: take the snapshot after the early pins are back, or set it at the start.
+    #[test]
+    fn pins_that_come_late_are_joined_by_those_made_before() {
+        let (mut m, _) = seeded();
+        m.pins = PinStore::default();
+        m.tiles = TileStore::default();
+        let opened = Rc::clone(&m.opened);
+        let _ = update(&mut m, LauncherMsg::TogglePin("early".into()));
+        assert!(
+            opened.borrow().is_none(),
+            "there is nothing to write back to"
+        );
+        let launcher = icedtea_registry_schema::LauncherConfig {
+            pinned: vec!["stored".to_string()],
+            taskbar_pinned: vec!["bar".to_string()],
+            ..Default::default()
+        };
+        let loaded = Loaded {
+            launcher: launcher.clone(),
+            terminal: Some("foot".to_string()),
+        };
+        let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
+        assert_eq!(m.snapshot().pinned, ["stored", "early"]);
+        assert_eq!(m.snapshot().taskbar_pinned, ["bar"]);
+        assert_eq!(m.terminal, "foot");
+        assert_eq!(opened.borrow().as_ref(), Some(&launcher));
+    }
+
     #[test]
     fn power_cli_success_closes_the_menu() {
         let (mut m, wm) = seeded();
         m.open = true;
         m.power_run = ok_power;
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        let (_, cmd) = press_power(&mut m, PowerAction::Suspend);
         assert!(!m.open, "a successful power action dismisses the menu");
         assert!(quits(&cmd), "dismissal leaves the loop");
         assert!(m.status.is_none(), "no status line on success");
@@ -3962,7 +4127,7 @@ mod tests {
             target: MenuTarget::Power,
             anchor: (0.0, 0.0),
         });
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        let (_, cmd) = press_power(&mut m, PowerAction::Suspend);
         assert!(m.menu.is_none(), "the flyout is not in the status' way");
         assert!(m.open, "a failed power action keeps the menu open");
         assert!(!quits(&cmd));

@@ -21,6 +21,7 @@ pub mod import;
 pub mod keybindings;
 pub mod keys;
 pub mod launcher;
+pub mod loading;
 pub mod power;
 pub mod scan;
 pub mod workspaces;
@@ -132,17 +133,6 @@ fn open(connect: fn() -> Result<Registry, RegistryError>) -> Result<Registry, Re
         )));
     }
     connect()
-}
-
-/// [`connect`], and give a daemon that is not there, as it is being restarted, this long
-/// to come before the first call.
-pub fn connect_within(budget: std::time::Duration) -> Result<Registry, RegistryError> {
-    let registry = connect()?;
-    let deadline = std::time::Instant::now() + budget;
-    while registry.seq().is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Ok(registry)
 }
 
 impl Config {

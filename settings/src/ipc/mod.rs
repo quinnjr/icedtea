@@ -66,11 +66,11 @@ impl WorkerHandles {
     }
 
     /// Queue a re-read of the registry. Never blocks: the answer arrives
-    /// as `Msg::ConfigLoaded` on the inbox.
-    pub fn load_config(&self, registry: icedtea_registry::Registry) {
+    /// as `Msg::ConfigLoaded` on the inbox, with this `number`.
+    pub fn load_config(&self, registry: icedtea_registry::Registry, number: u64) {
         if self
             .fs
-            .send(fs::FsRequest::LoadConfig { registry })
+            .send(fs::FsRequest::LoadConfig { registry, number })
             .is_err()
         {
             tracing::warn!("the filesystem worker is gone; Revert was dropped");

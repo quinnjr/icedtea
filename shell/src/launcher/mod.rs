@@ -3,6 +3,7 @@
 //! No Wayland imports here by design — the view renders what this module
 //! returns, and every behavior is unit-testable without a compositor.
 
+pub mod menu_store;
 pub mod provider;
 pub mod recent;
 
@@ -534,14 +535,25 @@ pub fn power_argv(action: PowerAction) -> Option<(&'static str, &'static [&'stat
 /// never silent (spec §Spawn+power). Tested as a pure mapping, not via exec.
 #[must_use]
 pub fn power_error_message(action: PowerAction, detail: &str) -> String {
-    let name = match action {
+    let name = power_name(action);
+    format!("Could not {name}: {detail}")
+}
+
+fn power_name(action: PowerAction) -> &'static str {
+    match action {
         PowerAction::Lock => "Lock",
         PowerAction::Logout => "Log out",
         PowerAction::Suspend => "Suspend",
         PowerAction::Reboot => "Reboot",
         PowerAction::PowerOff => "PowerOff",
-    };
-    format!("Could not {name}: {detail}")
+    }
+}
+
+/// What to say if there was no answer in time: the session daemon has the request.
+#[must_use]
+pub fn power_timeout_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("No answer to {name} yet. It may still happen")
 }
 
 /// Run one [`power_argv`] command with an internal ~30s bound, so a slow

@@ -35,6 +35,24 @@ pub const DEFAULT_WALLPAPER_PATH: &str = "/usr/share/icedtea/default-wallpaper.p
 
 const CANNOT_LOCK: &str = "locking the session again after a crash";
 
+/// How long the screen stays black for the settings.
+const BOOT_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The settings, if they can be read within `limit`. If not, `sleep::guard` has them read as
+/// soon as the registry answers.
+fn config_within(
+    registry: icedtea_registry::Registry,
+    limit: std::time::Duration,
+) -> Option<icedtea_registry_schema::Config> {
+    let load = move || icedtea_registry_schema::Config::load(&registry);
+    let loading = icedtea_registry_schema::loading::in_background(load);
+    let loaded = loading.recv_timeout(limit);
+    loaded
+        .unwrap_or_else(|_| Err("the registry does not answer".to_string()))
+        .inspect_err(|err| tracing::error!(%err, "starting with default settings"))
+        .ok()
+}
+
 fn cannot_lock(err: std::io::Error) -> wlr::Error {
     tracing::error!(%err, "{CANNOT_LOCK}");
     wlr::Error::Operation(CANNOT_LOCK)
@@ -273,13 +291,8 @@ pub fn run() -> wlr::Result<()> {
         .inspect_err(|err| tracing::error!(%err, "the registry is unavailable"))
         .ok();
     let config = registry
-        .as_ref()
-        .map(icedtea_registry_schema::Config::load)
-        .and_then(|loaded| {
-            loaded
-                .inspect_err(|err| tracing::error!(%err, "starting with default settings"))
-                .ok()
-        });
+        .clone()
+        .and_then(|registry| config_within(registry, BOOT_WAITS));
     let has_config = config.is_some();
 
     let (dbus_tx, dbus_events_rx) = crossbeam_channel::unbounded::<SeqEvent>();
@@ -514,6 +527,37 @@ pub fn create_compat_globals(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use icedtea_registry::{Registry, Store};
+
+    /// A registry that hangs costs the settings for now, and not the desktop. What it says
+    /// later is read once `sleep::guard` hears from it.
+    // Mutation check: load without a limit.
+    #[test]
+    fn a_registry_that_hangs_does_not_keep_the_screen_black() {
+        let store = || {
+            let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
+            Arc::new(Mutex::new(store))
+        };
+        let long = Duration::from_secs(20);
+        assert!(super::config_within(Registry::direct(store()), long).is_some());
+        let fails = Registry::direct_failing(store(), |_, _| true);
+        assert!(super::config_within(fails, long).is_none());
+
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        let hangs = Registry::direct_failing(store(), move |_, _| {
+            let _ = may_go_on.lock().unwrap().recv();
+            false
+        });
+        let start = Instant::now();
+        assert!(super::config_within(hangs, Duration::from_millis(100)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(go_on);
+    }
+
     #[test]
     fn wallpaper_resolution_prefers_config_then_env_then_installed() {
         let dir = std::env::temp_dir().join(format!(

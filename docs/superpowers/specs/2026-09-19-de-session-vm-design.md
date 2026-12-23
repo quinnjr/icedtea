@@ -219,10 +219,23 @@ that but the person in front of it. So what the user can do does not depend on i
   for again, with a growing delay. The compositor does not wait for logind at all, but
   hears its answer along with the news of sleep, however late. How long logind waits is
   what it said last. To the session daemon, a registry daemon that hangs is one that
-  cannot be read. Everything else waits for the registry, and the commands for the session
-  daemon, for as long as it takes: to go on with defaults, or to say that something failed
-  which is still going to happen, is worse. A caller that the bus does not name in time is
-  refused.
+  cannot be read. A caller that the bus does not name in time is refused.
+
+  Everything else asks the registry without a limit, as to give up on an answer that comes
+  late means defaults where there are settings. But nothing that draws, nor the main thread
+  of the compositor, waits for it, or for the session daemon, for longer than this:
+
+  | Who | Waits | Then |
+  |---|---|---|
+  | compositor, at the start | 3 s | starts on defaults, and reads the settings once the registry answers |
+  | panel, at the start | 5 s | shows on defaults. When the settings come it has the pins, and starts again, once, if it is at the wrong edge |
+  | Start menu, opening | 1.5 s | shows without pins, and has them when they come, along with what was pinned meanwhile |
+  | Start menu, closing | not at all | a thread of the shell writes, and the next menu reads after that |
+  | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
+  | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
+  | the menu's power actions | not at all | says that it waits, and after 30 s that it may still happen |
+
+  Who has yet to read a value never writes one.
 - *Who says so.* The system bus has other users. It passes on a reply only from who was
   asked, but a signal from anyone, whatever that claims to be. So the daemon and the
   compositor listen to signals from whoever has logind's name only, and take none for a
@@ -432,8 +445,8 @@ one on or off is told to the clients that arrange outputs.
   stays as it is and is saved afterwards; all others then become what was saved for
   them, but for one that is off, which only gets it once it is switched on. To save
   never removes a display that is not connected.
-- The settings app does not apply over settings that it could not read, and the shell,
-  which reads its own only once, tries for 5 s.
+- The settings app does not apply over settings that it could not read, and the
+  Start menu saves nothing before it has read its own.
 
 *What is left to `wlr`.* It has no way to start out locked, hence the private
 client. Nothing is painted before that has the lock.
