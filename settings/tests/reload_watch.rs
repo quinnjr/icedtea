@@ -74,19 +74,44 @@ impl Drop for PrivateBus {
 }
 
 /// A connection to `address` that can emit signals with an arbitrary member
-/// name on `org.icedtea.Compositor` at `COMPOSITOR_PATH`. The watcher never
-/// deserialises the body, so it is always the empty tuple.
+/// name on `org.icedtea.Compositor` at `COMPOSITOR_PATH`, as the compositor or as
+/// someone else. The watcher never deserialises the body, so it is always the empty tuple.
 struct Emitter {
     conn: zbus::blocking::Connection,
 }
 
 impl Emitter {
     fn open(address: &str) -> Emitter {
+        let emitter = Emitter::someone_else(address);
+        let name = emitter.conn.request_name(COMPOSITOR_BUS_NAME);
+        name.expect("the name of the compositor");
+        emitter
+    }
+
+    fn someone_else(address: &str) -> Emitter {
         let conn = zbus::blocking::connection::Builder::address(address)
             .expect("address is well formed")
             .build()
             .expect("connect to the private bus");
         Emitter { conn }
+    }
+
+    /// To each connection there is by itself, for which nobody has to subscribe.
+    fn emit_to_each(&self, member: &str) {
+        let bus = zbus::blocking::fdo::DBusProxy::new(&self.conn).expect("the bus");
+        for name in bus.list_names().expect("the names") {
+            if name.starts_with(':') {
+                self.conn
+                    .emit_signal(
+                        Some(name.as_str()),
+                        COMPOSITOR_PATH,
+                        COMPOSITOR_BUS_NAME,
+                        member,
+                        &(),
+                    )
+                    .expect("emit the signal");
+            }
+        }
     }
 
     /// Emit one signal named `member` on the compositor interface/path.
@@ -200,6 +225,29 @@ fn a_signal_with_a_different_member_is_not_forwarded() {
         inbox.try_recv().is_none(),
         "a non-ConfigReloaded member must not be forwarded"
     );
+}
+
+/// Only the compositor says that it has reloaded, also the one after a crash.
+// Mutation check: do not look at who sent it; go by who had the name at the start.
+#[test]
+fn a_config_reloaded_signal_of_someone_else_is_none() {
+    let Some(bus) = PrivateBus::spawn() else {
+        eprintln!("LEXSKIP: no dbus-daemon");
+        return;
+    };
+    let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
+    let _watch = spawn_watch_on_bus(tx, Some(bus.address.clone())).expect("a watcher");
+    let someone_else = Emitter::someone_else(&bus.address);
+    for _ in 0..2 {
+        let compositor = Emitter::open(&bus.address);
+        assert!(emit_until_received(&compositor, "ConfigReloaded", &inbox).is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        while inbox.try_recv().is_some() {}
+        someone_else.emit("ConfigReloaded");
+        someone_else.emit_to_each("ConfigReloaded");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(inbox.try_recv().is_none(), "that was not the compositor");
+    }
 }
 
 /// Tells of each `ReloadConfig`, and answers it when it is let.

@@ -245,8 +245,8 @@ that but the person in front of it. So what the user can do does not depend on i
   asked, but a signal from anyone, whatever that claims to be. So the daemon and the
   compositor listen to signals from whoever has logind's name only, and take none for a
   reply. The bus tells who that is in the same stream as the signals, so nobody can hold
-  them up by forging some. The daemon hears the compositor, and all who follow the
-  registry hear that, in the same way, each on a connection of its own, so that signals
+  them up by forging some. The daemon, the panel and Settings hear the compositor, and all
+  who follow the registry hear that, in the same way, each on a connection of its own, so that signals
   that wait hold up no answer. Nobody is
   subscribed before the bus has said who the owner is, or that there is none. What comes
   until then is held, and judged afterwards by who had the name when it was sent:
@@ -258,7 +258,12 @@ that but the person in front of it. So what the user can do does not depend on i
   | logind: sleep is near | locks, waits, lets go of the inhibitor | nothing |
   | logind: sleep is over | takes a new inhibitor, tells the user if need be | nothing |
   | compositor: locked or not | is what the daemon goes by | nothing |
+  | compositor: windows, workspaces | are what the panel shows | nothing |
+  | compositor: has reloaded | is said in Settings | nothing |
   | registry: changed | read again | nothing |
+
+  The panel subscribes before it asks for the state, and then leaves out the signals that
+  are in it by their number. From another compositor it asks for the state anew.
 
   If the owner changes, what the old one sent before that still counts. If the bus does
   not answer in 10 s, also if other messages keep coming, the connection is dropped and

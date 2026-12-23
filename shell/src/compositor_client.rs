@@ -4,11 +4,12 @@
 //! (focus/close/workspace) with a separate blocking connection.
 
 use async_channel::Sender;
-use futures_util::StreamExt as _;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH, Snapshot,
     WindowInfo, WindowUpdate, WorkspaceInfo,
 };
+
+use icedtea_registry::signals::Signals;
 
 use crate::taskbar::CompositorUpdate;
 
@@ -48,7 +49,7 @@ const QUIT_MEMBER: &str = "Quit";
 pub fn spawn(tx: Sender<CompositorUpdate>) {
     std::thread::spawn(move || {
         zbus::block_on(async move {
-            if let Err(err) = run(tx).await {
+            if let Err(err) = run(tx, None).await {
                 tracing::error!(
                     %err,
                     "org.icedtea.Compositor client failed; exiting so the service manager \
@@ -84,15 +85,31 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
     }
 }
 
-async fn run(tx: Sender<CompositorUpdate>) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        COMPOSITOR_BUS_NAME,
-        COMPOSITOR_PATH,
-        COMPOSITOR_IFACE,
-    )
-    .await?;
+/// Seed with the state of the compositor on the bus at `address`, or on that of the session,
+/// then send what it signals, and what nobody else does, until the bus is gone.
+///
+/// # Errors
+///
+/// When the bus or the compositor cannot be asked, or does not speak our contract.
+pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::Result<()> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(COMPOSITOR_BUS_NAME)?
+        .interface(COMPOSITOR_IFACE)?
+        .path(COMPOSITOR_PATH)?
+        .build();
+    // Before the state is asked for, so that nothing is missed in between.
+    let conn = connect(address).await?;
+    let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, None).await?;
+    let conn = connect(address).await?;
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
+        .destination(COMPOSITOR_BUS_NAME)?
+        .path(COMPOSITOR_PATH)?
+        .interface(COMPOSITOR_IFACE)?
+        // It is read once, and news of it would be taken from anyone.
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
 
     // Read (never enforce) the contract revision first: a mismatch is
     // reported by name here, and the typed `GetState` immediately below is
@@ -105,69 +122,101 @@ async fn run(tx: Sender<CompositorUpdate>) -> zbus::Result<()> {
         tracing::error!("{complaint}");
     }
 
-    // Seed from the current snapshot before watching deltas. A
-    // `SignatureMismatch` here is the upgrade-skew case finding F7 is
-    // about: it propagates out of `run` and takes the process with it.
-    let snapshot: Snapshot = proxy.call("GetState", &()).await?;
-    let _ = tx.send(CompositorUpdate::Snapshot(snapshot)).await;
-
-    // One stream for every org.icedtea.Compositor signal, dispatched by member name.
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(COMPOSITOR_IFACE)?
-        .path(COMPOSITOR_PATH)?
-        .build();
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-
-    while let Some(Ok(msg)) = stream.next().await {
-        let member = msg.header().member().map(|m| m.as_str().to_string());
-        let body = msg.body();
-        let update = match member.as_deref() {
-            Some("WindowOpened") => body
-                .deserialize::<(u64, WindowInfo)>()
-                .ok()
-                .map(|(_, w)| CompositorUpdate::Opened(w)),
-            Some("WindowClosed") => body
-                .deserialize::<(u64, u32)>()
-                .ok()
-                .map(|(_, id)| CompositorUpdate::Closed(id)),
-            Some("WindowUpdated") => body
-                .deserialize::<(u64, u32, WindowUpdate)>()
-                .ok()
-                .map(|(_, id, update)| CompositorUpdate::Updated { id, update }),
-            Some("WorkspaceSet") => body
-                .deserialize::<(u64, u32, bool)>()
-                .ok()
-                .map(|(_, id, active)| CompositorUpdate::WorkspaceSet { id, active }),
-            Some("WorkspaceList") => body
-                .deserialize::<(u64, Vec<WorkspaceInfo>)>()
-                .ok()
-                .map(|(_, ws)| CompositorUpdate::WorkspaceList(ws)),
-            // M7: gesture phases carry no payload beyond `seq` (the phase
-            // is the member name); the switch signal carries the lid
-            // reading. Bodies that fail to deserialize are dropped, the
-            // same as every arm above.
-            Some("GestureBegan") => body
-                .deserialize::<u64>()
-                .ok()
-                .map(|_| CompositorUpdate::GestureBegan),
-            Some("GestureEnded") => body
-                .deserialize::<u64>()
-                .ok()
-                .map(|_| CompositorUpdate::GestureEnded),
-            Some("SwitchToggled") => body
-                .deserialize::<(u64, bool)>()
-                .ok()
-                .map(|(_, lid_closed)| CompositorUpdate::SwitchToggled { lid_closed }),
-            _ => None,
+    let (mut owner, mut seen) = seed(&proxy, &tx).await?;
+    while let Some(signal) = signals.next().await {
+        let signal = match signal {
+            Ok(signal) => signal,
+            Err(err) => {
+                tracing::warn!(%err, "cannot make out a signal of the compositor");
+                continue;
+            }
         };
-        if let Some(update) = update
-            && tx.send(update).await.is_err()
-        {
+        let sender = signal.header().sender().map(ToString::to_string);
+        if sender != owner {
+            // Another compositor, which counts anew.
+            (owner, seen) = seed(&proxy, &tx).await?;
+            if sender != owner {
+                continue;
+            }
+        }
+        let Some((seq, update)) = update_of(&signal) else {
+            continue;
+        };
+        // The snapshot tells nothing of gestures and the lid.
+        let is_signal_only = matches!(
+            update,
+            CompositorUpdate::GestureBegan
+                | CompositorUpdate::GestureEnded
+                | CompositorUpdate::SwitchToggled { .. }
+        );
+        if seq <= seen && !is_signal_only {
+            continue;
+        }
+        if tx.send(update).await.is_err() {
             break; // The panel exited.
         }
     }
     Ok(())
+}
+
+async fn connect(address: Option<&str>) -> zbus::Result<zbus::Connection> {
+    match address {
+        Some(address) => {
+            let builder = zbus::connection::Builder::address(address)?;
+            builder.build().await
+        }
+        None => zbus::Connection::session().await,
+    }
+}
+
+/// Send the snapshot. Returns whose it is, and the last signal that is in it. A
+/// `SignatureMismatch` here is the upgrade-skew case finding F7 is about: it takes the
+/// process with it.
+async fn seed(
+    proxy: &zbus::Proxy<'_>,
+    tx: &Sender<CompositorUpdate>,
+) -> zbus::Result<(Option<String>, u64)> {
+    let reply = proxy.call_method("GetState", &()).await?;
+    let snapshot: Snapshot = reply.body().deserialize()?;
+    let seen = snapshot.seq;
+    let _ = tx.send(CompositorUpdate::Snapshot(snapshot)).await;
+    Ok((reply.header().sender().map(ToString::to_string), seen))
+}
+
+/// What a signal tells, and its number. A body that is none of ours is dropped.
+fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
+    let header = signal.header();
+    let body = signal.body();
+    Some(match header.member()?.as_str() {
+        "WindowOpened" => {
+            let (seq, window) = body.deserialize::<(u64, WindowInfo)>().ok()?;
+            (seq, CompositorUpdate::Opened(window))
+        }
+        "WindowClosed" => {
+            let (seq, id) = body.deserialize::<(u64, u32)>().ok()?;
+            (seq, CompositorUpdate::Closed(id))
+        }
+        "WindowUpdated" => {
+            let (seq, id, update) = body.deserialize::<(u64, u32, WindowUpdate)>().ok()?;
+            (seq, CompositorUpdate::Updated { id, update })
+        }
+        "WorkspaceSet" => {
+            let (seq, id, active) = body.deserialize::<(u64, u32, bool)>().ok()?;
+            (seq, CompositorUpdate::WorkspaceSet { id, active })
+        }
+        "WorkspaceList" => {
+            let (seq, workspaces) = body.deserialize::<(u64, Vec<WorkspaceInfo>)>().ok()?;
+            (seq, CompositorUpdate::WorkspaceList(workspaces))
+        }
+        // M7: the phase of a gesture is the member name.
+        "GestureBegan" => (body.deserialize().ok()?, CompositorUpdate::GestureBegan),
+        "GestureEnded" => (body.deserialize().ok()?, CompositorUpdate::GestureEnded),
+        "SwitchToggled" => {
+            let (seq, lid_closed) = body.deserialize::<(u64, bool)>().ok()?;
+            (seq, CompositorUpdate::SwitchToggled { lid_closed })
+        }
+        _ => return None,
+    })
 }
 
 /// The taskbar's command surface — abstracted so a test can inject a recording
