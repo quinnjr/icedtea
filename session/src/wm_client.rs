@@ -8,7 +8,7 @@
 
 use icedtea_contract::LockScreenState;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -174,9 +174,16 @@ pub trait WmClient {
 /// Opens the bus of the compositor.
 type Connect = Arc<dyn Fn() -> zbus::Result<Connection> + Send + Sync>;
 
+/// The connection for the calls, if it is there, and whether one is being opened.
+#[derive(Default)]
+struct Line {
+    conn: Option<Connection>,
+    is_opening: bool,
+}
+
 /// The production [`WmClient`] over the session bus.
 pub struct ZbusWmClient {
-    conn: Connection,
+    line: Arc<(Mutex<Line>, Condvar)>,
     connect: Connect,
 }
 
@@ -235,8 +242,12 @@ impl ZbusWmClient {
     pub fn with_connections(
         connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
     ) -> zbus::Result<Self> {
+        let line = Line {
+            conn: Some(connect()?),
+            is_opening: false,
+        };
         let client = Self {
-            conn: connect()?,
+            line: Arc::new((Mutex::new(line), Condvar::new())),
             connect: Arc::new(connect),
         };
         if let Some(complaint) = client.contract_mismatch() {
@@ -265,7 +276,7 @@ impl ZbusWmClient {
     pub fn read_contract_version(&self) -> zbus::Result<Option<u32>> {
         // Not through a proxy that caches: to fill that takes a call without a time limit.
         let get = (COMPOSITOR_IFACE, "Version");
-        let reply = self.conn.call_method(
+        let reply = self.conn()?.call_method(
             Some(COMPOSITOR_BUS_NAME),
             COMPOSITOR_PATH,
             Some("org.freedesktop.DBus.Properties"),
@@ -282,8 +293,42 @@ impl ZbusWmClient {
         Ok(version.try_into().ok())
     }
 
+    /// The connection for the calls, which is opened anew if the bus dropped it. That may take
+    /// longer than a call may: it is there for a later one then.
+    fn conn(&self) -> zbus::Result<Connection> {
+        let (line, is_opened) = &*self.line;
+        let mut now = line.lock().unwrap_or_else(PoisonError::into_inner);
+        now.conn = now.conn.take().filter(|conn| !conn.is_closed());
+        if let Some(conn) = &now.conn {
+            return Ok(conn.clone());
+        }
+        if !now.is_opening {
+            let (line, connect) = (Arc::clone(&self.line), Arc::clone(&self.connect));
+            std::thread::Builder::new()
+                .name("icedtea-session-wm-connect".to_string())
+                .spawn(move || {
+                    let opened = connect();
+                    if let Err(err) = &opened {
+                        tracing::warn!(%err, "cannot open the bus of the compositor again");
+                    }
+                    let (line, is_opened) = &*line;
+                    let mut now = line.lock().unwrap_or_else(PoisonError::into_inner);
+                    now.conn = opened.ok();
+                    now.is_opening = false;
+                    is_opened.notify_all();
+                })?;
+            now.is_opening = true;
+        }
+        let is_opening = |now: &mut Line| now.is_opening;
+        let (now, _) = is_opened
+            .wait_timeout_while(now, COMPOSITOR_CALL_TIMEOUT, is_opening)
+            .unwrap_or_else(PoisonError::into_inner);
+        let conn = now.conn.clone();
+        conn.ok_or_else(|| zbus::Error::Failure("no connection to the compositor".to_string()))
+    }
+
     fn call(&self, member: &str) -> zbus::Result<zbus::Message> {
-        self.conn.call_method(
+        self.conn()?.call_method(
             Some(COMPOSITOR_BUS_NAME),
             COMPOSITOR_PATH,
             Some(COMPOSITOR_IFACE),

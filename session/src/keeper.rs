@@ -21,7 +21,7 @@ use crate::wm_client::LockScreen;
 use crate::world;
 
 /// How often to look for a compositor that is being restarted.
-const RECONNECT_POLL: Duration = Duration::from_secs(1);
+pub const RECONNECT_POLL: Duration = Duration::from_secs(1);
 /// How often to look after a lock screen. One that is not our child, like one
 /// that put itself in the background, may end, and any may stop to show.
 const SHOWN_POLL: Duration = Duration::from_secs(5);
@@ -62,6 +62,8 @@ struct News {
     /// The session is to be locked, by the locker of this generation if one was
     /// started for it.
     lock_requested: Option<Option<u64>>,
+    /// Which request that was (see [`Bell::requests`]).
+    request: u64,
     /// That one ran before.
     is_running: bool,
     /// That was asked for by more than the idle timeout.
@@ -72,6 +74,8 @@ struct News {
     called_off: bool,
     /// The session was locked since.
     locked: bool,
+    /// It was seen locked, also if that was before the lock that is asked for.
+    was_locked: bool,
     retry_now: bool,
     exited: Option<Exit>,
     /// The locker of this generation has locked, and that is over.
@@ -116,7 +120,7 @@ impl Bell {
 
     fn request(&self, locker: Option<u64>, is_running: bool, is_idle: bool) {
         self.ring(|news| {
-            self.requests.fetch_add(1, Ordering::Relaxed);
+            news.request = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
             news.lock_requested = Some(locker);
             news.is_running = is_running;
             news.insisted |= !is_idle;
@@ -129,6 +133,18 @@ impl Bell {
     /// The session is to be locked, and this locker, which ran before, is about to.
     pub fn lock_requested_of(&self, locker: u64, is_idle: bool) {
         self.request(Some(locker), true, is_idle);
+    }
+
+    /// The lock of this request is still to come. What was heard since counts all the same.
+    pub fn lock_again(&self, request: u64, is_idle: bool) {
+        self.ring(|news| {
+            if news.lock_requested.is_none() {
+                news.lock_requested = Some(None);
+                news.request = request;
+                news.is_running = false;
+                news.insisted |= !is_idle;
+            }
+        });
     }
 
     /// The idle timeout is over, and logind is about to be asked for the lock.
@@ -147,12 +163,13 @@ impl Bell {
         self.ring(|news| news.user_back = Some(true));
     }
 
-    /// The session was unlocked from outside.
-    pub fn called_off(&self) {
-        self.ring(|news| news.called_off = true);
+    /// The session was unlocked from outside when a lock had been asked for this often. One
+    /// that was asked for since is still to come.
+    pub fn called_off(&self, requests: u64) {
+        self.ring(|news| news.called_off |= requests == self.requests());
     }
 
-    /// How often a lock was asked for by now, for [`Self::locked`].
+    /// How often a lock was asked for by now, for [`Self::locked`] and [`Self::called_off`].
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
@@ -160,7 +177,10 @@ impl Bell {
     /// The session was seen locked when a lock had been asked for this often. One that was
     /// asked for since may be another.
     pub fn locked(&self, requests: u64) {
-        self.ring(|news| news.locked |= requests == self.requests());
+        self.ring(|news| {
+            news.was_locked = true;
+            news.locked |= requests == self.requests();
+        });
     }
 
     /// Someone wants to see a lock screen now.
@@ -245,6 +265,8 @@ pub struct Keeper {
     /// How many more attempts there are to lock a session that is not, one of which is
     /// that by whoever was asked for the lock.
     attempts: u32,
+    /// The request that they are for.
+    request: u64,
     /// Whether only the idle timeout asked for that. It is over once the user is
     /// back.
     is_idle: bool,
@@ -280,6 +302,7 @@ impl Default for Keeper {
             may_be_locked: true,
             locker: None,
             attempts: 0,
+            request: 0,
             is_idle: false,
             is_user_back: false,
             has_failed: false,
@@ -324,6 +347,7 @@ impl Keeper {
                 false => LOCK_ATTEMPTS + u32::from(is_no_attempt),
             };
             self.requested = locker;
+            self.request = news.request;
             self.retry();
         }
         let exited = news.exited.as_ref();
@@ -349,6 +373,8 @@ impl Keeper {
                 self.has_failed = exit.lived < AT_ONCE;
             }
         }
+        // What was heard counts, also if the compositor does not answer just now.
+        self.may_be_locked |= news.was_locked;
         if news.locked || news.called_off {
             self.attempts = 0;
         }
@@ -370,8 +396,9 @@ impl Keeper {
     }
 
     /// This one was started, as [`Next::Spawn`] said. It is for the lock that is asked for.
-    pub fn started(&mut self, locker: u64) {
+    pub fn started(&mut self, locker: u64, now: Instant) {
         self.requested = Some(locker);
+        self.spawned = Some(now);
     }
 
     /// One that starts a locker for a lock that was asked for.
@@ -425,6 +452,11 @@ impl Keeper {
         self.is_idle
     }
 
+    /// The request for the lock that is or was tried last (see [`Bell::requests`]).
+    pub fn request(&self) -> u64 {
+        self.request
+    }
+
     /// There is nothing to lock with.
     pub fn cannot_lock(&mut self) {
         self.attempts = 0;
@@ -465,7 +497,6 @@ impl Keeper {
         if let Some(wait) = due.filter(|wait| !wait.is_zero()) {
             return Next::Wait(Some(wait));
         }
-        self.spawned = Some(now);
         self.since = None;
         Next::Spawn
     }
@@ -732,10 +763,12 @@ mod tests {
         let mut keeper = Keeper::default();
         let mut now = Instant::now();
         assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        keeper.started(1, now);
         assert_eq!(keeper.next(SHOWN, true, now), Next::Wait(Some(SHOWN_POLL)));
         now += STARTED;
         assert_eq!(keeper.next(BROKEN, true, now), Next::End);
         assert_eq!(keeper.next(BROKEN, false, now), Next::Spawn);
+        keeper.started(2, now);
         // The compositor may not have seen the old one go.
         assert_eq!(keeper.next(BROKEN, true, now), wait(5));
         for backoff in [500, 1000, 2000].map(Duration::from_millis) {
@@ -745,7 +778,19 @@ mod tests {
             assert_eq!(keeper.next(LOCKED, false, now), Next::Wait(Some(backoff)));
             now += backoff;
             assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+            keeper.started(3, now);
         }
+    }
+
+    /// What was to be started was not, as another had just been. That one is not new.
+    // Mutation check: take it for started once that is decided.
+    #[test]
+    fn a_locker_that_was_not_started_is_not_what_broke() {
+        let mut keeper = Keeper::default();
+        let now = Instant::now();
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
+        assert_eq!(keeper.next(BROKEN, true, now), Next::End);
+        assert_eq!(keeper.next(LOCKED, false, now), Next::Spawn);
     }
 
     /// The lock is known before its lock screen is.

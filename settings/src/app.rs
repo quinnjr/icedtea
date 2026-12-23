@@ -69,6 +69,9 @@ pub struct SettingsModel {
     /// What failed to be written, or seemed to: it may be saved all the same. It is
     /// not known which until an Apply succeeds or the settings are read again.
     pub maybe_applied: Vec<icedtea_registry_schema::Config>,
+    /// Counts each Revert and Apply. The answer to a Revert is only for that one: what it read
+    /// may be from before a later Apply.
+    pub asked: u64,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
@@ -83,6 +86,9 @@ pub struct SettingsModel {
 }
 
 const APPLYING: &str = "Applying\u{2026}";
+
+/// What there is to say until a Revert is answered.
+const READING: &str = "Reading your saved settings\u{2026}";
 
 /// What there is to say as long as the working copy is the defaults only because
 /// the saved settings could not be read.
@@ -114,10 +120,23 @@ impl SettingsModel {
         self.is_warning = true;
     }
 
-    /// Load the working copy from the registry.
+    /// Load the working copy from a registry that is known to answer. The program itself
+    /// does not wait for that: see [`SettingsModel::with_loaded`].
     #[must_use]
     pub fn new(registry: icedtea_registry::Registry, workers: crate::ipc::WorkerHandles) -> Self {
-        let model = crate::model::Model::load(&registry);
+        let loaded = crate::model::load(&registry).ok();
+        Self::with_loaded(registry, loaded, workers)
+    }
+
+    /// With what was `loaded` from the registry, if it was. What comes later comes as a
+    /// [`Msg::ConfigLoaded`] with the number 0.
+    #[must_use]
+    pub fn with_loaded(
+        registry: icedtea_registry::Registry,
+        loaded: Option<crate::model::Loaded>,
+        workers: crate::ipc::WorkerHandles,
+    ) -> Self {
+        let model = crate::model::Model::new(loaded);
         let status = match model.is_loaded {
             true => damage_text(&model.damaged),
             false => NOT_LOADED.to_string(),
@@ -144,6 +163,7 @@ impl SettingsModel {
             browse_in_flight: false,
             applying: Vec::new(),
             maybe_applied: Vec::new(),
+            asked: 0,
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
@@ -209,7 +229,10 @@ pub enum Msg {
     /// what of it is damaged,
     /// or `Err` with a message when the store is present but unreadable
     /// (corrupt/IO/locked) — in which case the saved copy is kept, not wiped.
-    ConfigLoaded(Result<crate::model::Loaded, String>),
+    ConfigLoaded {
+        number: u64,
+        result: Result<crate::model::Loaded, String>,
+    },
     /// The compositor emitted `ConfigReloaded`.
     ConfigReloaded,
 
@@ -399,6 +422,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             let mut since = [&m.maybe_applied[..], &m.applying].concat();
             since.push(m.model.saved.clone());
             m.applying.push(cfg.clone());
+            m.asked += 1;
             let registry = m.registry.clone();
             let workers = m.workers.clone();
             m.say(APPLYING);
@@ -412,9 +436,23 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // the filesystem worker and comes back as `Msg::ConfigLoaded`.
             let handles = m.workers.clone();
             let registry = m.registry.clone();
-            Cmd::Task(Rc::new(move || handles.load_config(registry.clone())))
+            m.asked += 1;
+            let number = m.asked;
+            m.say(READING);
+            Cmd::Task(Rc::new(move || {
+                handles.load_config(registry.clone(), number)
+            }))
         }
-        Msg::ConfigLoaded(Ok((cfg, damaged))) => {
+        // What the start still reads is good as long as there is nothing else.
+        Msg::ConfigLoaded { number, .. }
+            if number != m.asked && (number != 0 || m.model.is_loaded) =>
+        {
+            Cmd::None
+        }
+        Msg::ConfigLoaded {
+            result: Ok((cfg, damaged)),
+            ..
+        } => {
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
             m.model.is_loaded = true;
@@ -437,7 +475,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // and never routes through this working copy (main.rs:165-174).
             Cmd::None
         }
-        Msg::ConfigLoaded(Err(_)) => {
+        Msg::ConfigLoaded { result: Err(_), .. } => {
             // The store is present but unreadable (corrupt/IO/locked).
             // `load_reportable` distinguishes this from an absent store, so we
             // must NOT adopt factory defaults here: leave `working` and `saved`
@@ -784,7 +822,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::Revert
         | Msg::Applied { .. }
         | Msg::ApplyDropped { .. }
-        | Msg::ConfigLoaded(_)
+        | Msg::ConfigLoaded { .. }
         | Msg::ConfigReloaded
         | Msg::ColorPickerOpened(_)
         | Msg::ColorPickerClosed
@@ -1037,8 +1075,9 @@ pub(crate) mod tests {
                                 .map(|path| path.display().to_string()),
                         }
                     }
-                    crate::ipc::fs::FsRequest::LoadConfig { registry } => {
-                        Msg::ConfigLoaded(crate::model::load(&registry))
+                    crate::ipc::fs::FsRequest::LoadConfig { registry, number } => {
+                        let result = crate::model::load(&registry);
+                        Msg::ConfigLoaded { number, result }
                     }
                 };
                 update(m, msg);
@@ -1072,6 +1111,7 @@ pub(crate) mod tests {
             browse_in_flight: false,
             applying: Vec::new(),
             maybe_applied: Vec::new(),
+            asked: 0,
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1528,6 +1568,38 @@ pub(crate) mod tests {
         update(&mut m, Msg::WallpaperPickerCancelled);
         assert!(!m.browse_in_flight, "an answer releases the latch");
         assert!(matches!(update(&mut m, Msg::WallpaperBrowse), Cmd::Task(_)));
+    }
+
+    /// The window was opened without the settings, as the registry hung.
+    // Mutation check: take an answer of any number; do not count an Apply.
+    #[test]
+    fn settings_that_come_late_are_taken_unless_something_was_asked_for_since() {
+        let loaded = |name: &str| {
+            let mut config = icedtea_registry_schema::default_config();
+            config.workspace_names = vec![name.to_string()];
+            (std::sync::Arc::new(config), Vec::new())
+        };
+        let came = |number, name: &str| Msg::ConfigLoaded {
+            number,
+            result: Ok(loaded(name)),
+        };
+        let (workers, reload, _portal, fs) = crate::ipc::handles_for_test();
+        let mut m = SettingsModel::with_loaded(direct_registry(), None, workers);
+        assert_eq!(m.status, super::NOT_LOADED);
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        update(&mut m, came(0, "late"));
+        assert_eq!(m.model.saved.workspace_names, ["late"]);
+        assert!(m.model.is_loaded && m.status.is_empty());
+
+        // This Revert takes so long that the user goes on, and applies.
+        run_task(&update(&mut m, Msg::Revert));
+        assert_eq!(m.status, super::READING);
+        m.model.working.workspace_names = vec!["edited".to_string()];
+        run_task(&update(&mut m, Msg::Apply));
+        update(&mut m, came(1, "from before"));
+        assert_eq!(m.model.working.workspace_names, ["edited"]);
+        assert_eq!(m.status, super::APPLYING);
+        assert!(reload.try_recv().is_ok() && fs.try_recv().is_ok());
     }
 
     /// A worker that could not start is said so, rather than leaving live

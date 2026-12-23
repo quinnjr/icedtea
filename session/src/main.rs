@@ -126,6 +126,7 @@ fn run_daemon() -> ExitCode {
         }
     };
 
+    let logind_conn = logind.connection();
     let logind: SharedLogind = Arc::new(logind);
     let wm: SharedWm = Arc::new(wm);
 
@@ -198,6 +199,14 @@ fn run_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let watched = Arc::clone(&flow);
+    let watch = move || end_with(&logind_conn, &watched, "logind");
+    let name = "icedtea-session-logind-watch".to_string();
+    if let Err(err) = std::thread::Builder::new().name(name).spawn(watch) {
+        tracing::error!(%err, "could not watch the connection to logind; exiting");
+        return ExitCode::FAILURE;
+    }
+
     if let Err(err) = serve(service, flow, wm) {
         tracing::error!(%err, "could not serve org.icedtea.Session; exiting");
         return ExitCode::FAILURE;
@@ -238,7 +247,7 @@ fn ask_for_name(
             Err(err) if bus::is_timeout(&err) && started.elapsed() < budget => {
                 tracing::warn!(%err, "the bus does not say who has org.icedtea.Session; asking again");
             }
-            // An earlier try of ours still has it (see `service::claim`), but not for long.
+            // Whoever had it is gone by now, or soon is (see `service::claim`).
             Err(zbus::Error::NameTaken) if started.elapsed() < budget => {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -308,7 +317,7 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
     std::thread::Builder::new()
         .name("icedtea-session-service".to_string())
         .spawn(move || {
-            let _service = loop {
+            let service = loop {
                 match claim {
                     Ok(Claim::Ours(conn)) => break conn,
                     Ok(Claim::OtherDaemon) => {
@@ -330,11 +339,23 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
             };
             tracing::info!("org.icedtea.Session registered");
             flow.name_is_taken(false);
-            loop {
-                std::thread::park();
-            }
+            end_with(&service, &flow, "the session bus");
         })?;
     Ok(())
+}
+
+/// End once this connection is gone: what goes over it would fail from then on, and nobody
+/// would know. The service manager starts the daemon again, which finds the session as it is.
+fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
+    /// For how long at most a lock that is on its way is waited for. It would end with us.
+    const LOCKING: Duration = Duration::from_secs(5);
+    conn.closed();
+    tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
+    let lost = Instant::now();
+    while flow.is_about_to_lock() && lost.elapsed() < LOCKING {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::process::exit(1);
 }
 
 #[cfg(test)]

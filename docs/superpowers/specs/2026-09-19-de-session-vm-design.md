@@ -192,8 +192,8 @@ that but the person in front of it. So what the user can do does not depend on i
   that somebody else started gets a second to show. It takes the compositor's word
   for whether a locker unlocked, not the exit code: an unlocked session after a
   locker ended means that it unlocked only if the compositor locked in the meantime,
-  which it counts (`LockCount()`). If it was started again since, its count says nothing, and
-  the locker has unlocked only if it was seen to lock. A locker that ended in good order without that may
+  which it counts (`LockCount()`). If it was started again since, or did not tell, its count
+  says nothing, and the locker has unlocked only if it was seen to lock. A locker that ended in good order without that may
   have left a process in the background that is yet to lock, and has the same 60 s
   for it. Lockers that put themselves in
   the background stay its children, so that it can end them too. One that it did
@@ -207,23 +207,46 @@ that but the person in front of it. So what the user can do does not depend on i
   name, tells the user, and takes the name once it is free. A bus that is slow to say
   who has it is asked again for 20 s, and what is asked of the daemon meanwhile is kept.
   If it has not said by then, which with the last question takes a minute at most, the
-  daemon goes on as well: two lockers are not as bad as none.
+  daemon goes on as well: two lockers are not as bad as none. If the bus drops the
+  connection that has the name, nobody can ask the daemon for a lock any more, and without
+  the one to logind it cannot hold up sleep. It ends then, once a lock that is on its way
+  has come or 5 s are over, and systemd starts it again. A locked session stays locked
+  meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
+  connection for calls to the compositor is opened anew with the next call.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
   for again, with a growing delay. The compositor does not wait for logind at all, but
   hears its answer along with the news of sleep, however late. How long logind waits is
   what it said last. To the session daemon, a registry daemon that hangs is one that
-  cannot be read. Everything else waits for the registry, and the commands for the session
-  daemon, for as long as it takes: to go on with defaults, or to say that something failed
-  which is still going to happen, is worse. A caller that the bus does not name in time is
-  refused.
+  cannot be read. A caller that the bus does not name in time is refused.
+
+  Everything else asks the registry without a limit, as to give up on an answer that comes
+  late means defaults where there are settings. But nothing that draws, nor the main thread
+  of the compositor, waits for it, or for the session daemon, for longer than this:
+
+  | Who | Waits | Then |
+  |---|---|---|
+  | compositor, at the start | 3 s | starts on defaults, and reads the settings once the registry answers |
+  | panel, at the start | 5 s | shows on defaults. When the settings come it has the pins, and starts again, once, if it is at the wrong edge |
+  | Start menu, opening | 1.5 s | shows without pins, and has them when they come, along with what was pinned meanwhile |
+  | Start menu, closing | not at all | a thread of the shell writes, and the next menu reads after that |
+  | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
+  | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
+  | the menu's power actions | not at all | says that it waits, and after 30 s that it may still happen |
+
+  Who has yet to read a value never writes one.
+- *Older programs, newer registry.* After an upgrade a program may meet a value of a type
+  that it does not know. That costs it this value only: it goes by the default, the value is
+  named as damaged where damage is shown, and no save replaces or removes it. The daemon
+  does the same for what it cannot read itself, but not for what only others cannot, so
+  the client looks before it saves. `registry unset` clears such a value.
 - *Who says so.* The system bus has other users. It passes on a reply only from who was
   asked, but a signal from anyone, whatever that claims to be. So the daemon and the
   compositor listen to signals from whoever has logind's name only, and take none for a
   reply. The bus tells who that is in the same stream as the signals, so nobody can hold
-  them up by forging some. The daemon hears the compositor, and all who follow the
-  registry hear that, in the same way, each on a connection of its own, so that signals
+  them up by forging some. The daemon, the panel and Settings hear the compositor, and all
+  who follow the registry hear that, in the same way, each on a connection of its own, so that signals
   that wait hold up no answer. Nobody is
   subscribed before the bus has said who the owner is, or that there is none. What comes
   until then is held, and judged afterwards by who had the name when it was sent:
@@ -235,7 +258,12 @@ that but the person in front of it. So what the user can do does not depend on i
   | logind: sleep is near | locks, waits, lets go of the inhibitor | nothing |
   | logind: sleep is over | takes a new inhibitor, tells the user if need be | nothing |
   | compositor: locked or not | is what the daemon goes by | nothing |
+  | compositor: windows, workspaces | are what the panel shows | nothing |
+  | compositor: has reloaded | is said in Settings | nothing |
   | registry: changed | read again | nothing |
+
+  The panel subscribes before it asks for the state, and then leaves out the signals that
+  are in it by their number. From another compositor it asks for the state anew.
 
   If the owner changes, what the old one sent before that still counts. If the bus does
   not answer in 10 s, also if other messages keep coming, the connection is dropped and
@@ -249,7 +277,8 @@ that but the person in front of it. So what the user can do does not depend on i
   while there was no connection, or as more than 4096 signals came in before the bus had
   answered, which are dropped then. The same goes for a new owner. So once it was heard what
   came in until then, the owner is asked for the state, on the same connection, and again,
-  with a growing delay, if the answer does not tell. A signal that tells the state makes the
+  with a growing delay, if the answer does not tell, or 10 s after a question that nobody
+  answers. A signal that tells the state makes the
   question superfluous, and an answer that comes after it is not taken: signals come in
   their order, but the compositor does not send its answers in one order with them.
 
@@ -270,7 +299,16 @@ that but the person in front of it. So what the user can do does not depend on i
   another.
 
   An unlock that is heard is about the locker that was the last one then. What is done about
-  it, and what a look saw, never touches one that was started since.
+  it, and what a look saw, never touches one that was started since, unless that is another
+  attempt at a lock that was called off.
+
+  Only an answer of the compositor counts. If there is none, a locker is neither ended nor
+  taken to have unlocked. After news of an unlock it is asked again each second. An `Unlock`
+  of logind that comes meanwhile does nothing, and a lock that was asked for meanwhile may
+  come once more after the unlock. A lock that is heard of meanwhile is taken for the one
+  that the last locker was started for, and for no later one. It may be an earlier one, if
+  it was heard late; should the last locker then die without having locked, its lock does
+  not come.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or
@@ -289,8 +327,10 @@ that but the person in front of it. So what the user can do does not depend on i
 - *Whether the machine slept unlocked* is not known, and nothing tries to find out: no
   clock tells it on every machine. What is known is whether the session was locked
   before the daemon let go of its inhibitor or, if it had none, when it heard of the
-  suspend, which its first look tells if that is over within a second and no locker was
-  started in between. Without that the user is told once the suspend is over, and not before, that
+  suspend. Its first look tells that as well, if it is over well before the compositor would
+  lock by itself (in 1 s, or less if logind waits for less than usual), no locker was started
+  in between, and none was running that had yet to lock. If that look sees no lock, what was
+  heard before does not count. Without that the user is told once the suspend is over, and not before, that
   the computer may have gone to sleep before it was locked. That is told as well of a
   suspend that was called off before the lock came, and of one that the compositor
   locked for in time after the daemon had let go, as it does not say when it did. A lock
@@ -418,8 +458,8 @@ one on or off is told to the clients that arrange outputs.
   stays as it is and is saved afterwards; all others then become what was saved for
   them, but for one that is off, which only gets it once it is switched on. To save
   never removes a display that is not connected.
-- The settings app does not apply over settings that it could not read, and the shell,
-  which reads its own only once, tries for 5 s.
+- The settings app does not apply over settings that it could not read, and the
+  Start menu saves nothing before it has read its own.
 
 *What is left to `wlr`.* It has no way to start out locked, hence the private
 client. Nothing is painted before that has the lock.

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use icedtea_registry::{Registry, RegistryError, bus};
 use icedtea_registry_schema::power::{
-    INHIBIT_DELAY_MAX, Policy, backoff, inhibitor_holds_for, is_damage,
+    INHIBIT_DELAY_MAX, Policy, backoff, is_damage, own_lock_after,
 };
 use icedtea_registry_schema::{Power, connect};
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
@@ -32,8 +32,6 @@ use crate::dbus::DbCommand;
 const LOGIND: &str = "org.freedesktop.login1";
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
-/// How long the session daemon gets to have the session locked, at most.
-const OWN_LOCK_AFTER: Duration = Duration::from_millis(1500);
 /// How long to hold sleep. logind lets go after 5 s by itself, or sooner if it is set so:
 /// to let go before that as well would only have the desktop on the screen for longer.
 const HOLD: Duration = Duration::from_secs(4);
@@ -169,12 +167,6 @@ fn answer(reply: &Message) -> zbus::Result<message::Body> {
         message::Type::Error => Err(reply.clone().into()),
         _ => Ok(reply.body()),
     }
-}
-
-/// How long the session daemon gets, if logind waits for `delay_max`. The rest is to get our
-/// own lock on the screen.
-fn own_lock_after(delay_max: Duration) -> Duration {
-    OWN_LOCK_AFTER.min(inhibitor_holds_for(delay_max) / 3)
 }
 
 /// Hold it for as long as the system bus is there. `delay_max` is how long logind waits, as
@@ -457,24 +449,10 @@ mod tests {
         assert!(took >= Duration::from_millis(300), "{took:?}");
         let (took, locks) = hidden(true, None);
         assert_eq!(locks, 1);
-        assert!(took >= OWN_LOCK_AFTER && took < HOLD, "{took:?}");
-    }
-
-    /// Half of what logind waits, at least, is left to get the lock on the screen.
-    // Mutation check: leave out the third, or the most that it is.
-    #[test]
-    fn the_compositor_locks_well_before_logind_goes_on() {
-        let ms = Duration::from_millis;
-        for (delay_max, after) in [
-            (Duration::ZERO, Duration::ZERO),
-            (ms(500), Duration::ZERO),
-            (ms(2000), ms(500)),
-            (INHIBIT_DELAY_MAX, OWN_LOCK_AFTER),
-            (Duration::from_secs(60), OWN_LOCK_AFTER),
-        ] {
-            assert_eq!(own_lock_after(delay_max), after, "{delay_max:?}");
-        }
-        assert!(own_lock_after(ms(1000)) < ms(200));
+        assert!(
+            took >= own_lock_after(INHIBIT_DELAY_MAX) && took < HOLD,
+            "{took:?}"
+        );
     }
 
     /// What logind does with a request.
@@ -898,6 +876,6 @@ mod tests {
     fn an_unlocked_session_sleeps_at_once_if_it_is_not_to_be_locked() {
         let (took, locks) = hidden(false, None);
         assert_eq!(locks, 0);
-        assert!(took < OWN_LOCK_AFTER, "{took:?}");
+        assert!(took < own_lock_after(INHIBIT_DELAY_MAX), "{took:?}");
     }
 }

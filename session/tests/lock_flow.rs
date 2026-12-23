@@ -637,11 +637,12 @@ fn lock_signal_funnel_spawns_and_unlocks_when_the_locker_exits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("funnel");
     let logind = Arc::new(RecordingLogind::new(session_path()));
-    let wm = Arc::new(RecordingWm::new(false));
+    let locked = Arc::new(AtomicBool::new(false));
+    let wm = Arc::new(GateWm::new(Arc::clone(&locked)));
     let flow = wired_flow(
         &logind,
         wm,
-        Some(locker_command(&marker, 0.0, 0.0)),
+        Some(locker_command(&marker, 0.0, 0.5)),
         true,
         Duration::from_millis(10),
         Duration::from_millis(200),
@@ -653,6 +654,9 @@ fn lock_signal_funnel_spawns_and_unlocks_when_the_locker_exits() {
         wait_for_marker(&marker, Duration::from_secs(2)),
         "the locker spawned and ran"
     );
+    locked.store(true, Ordering::SeqCst);
+    flow.on_session_lock_changed(true);
+    locked.store(false, Ordering::SeqCst);
     assert!(
         wait_for_call(&logind, &LogindCall::Unlock),
         "the locker's exit unlocked the session: {:?}",

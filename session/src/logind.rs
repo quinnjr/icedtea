@@ -310,6 +310,11 @@ impl ZbusLogind {
         })
     }
 
+    /// The one that all calls go over.
+    pub fn connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
         // To fill the cache takes a call that has no time limit.
         ManagerProxyBlocking::builder(&self.conn)

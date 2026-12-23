@@ -386,7 +386,7 @@ pub enum Claim {
 }
 
 /// Register `org.icedtea.Session` on the ambient session bus. `Err` if the bus is
-/// unavailable.
+/// unavailable, or `NameTaken` if the one that had it is gone, or soon is.
 ///
 /// Another daemon is told from any other program by its executable, which has to be
 /// the very file that this process runs. The rest may be anything that the user
@@ -405,8 +405,11 @@ pub fn claim(logind: SharedLogind, wm: SharedWm) -> zbus::Result<Claim> {
         Err(err) => return Err(err),
     }
     let bus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
-    // An error if it is gone again.
-    let owner = bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?)?;
+    let owner = match bus.get_connection_unix_process_id(SESSION_BUS_NAME.try_into()?) {
+        // It is gone again.
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => return Err(zbus::Error::NameTaken),
+        owner => owner?,
+    };
     // An earlier try that the bus got to only after we gave up on it. It is gone soon.
     if owner == std::process::id() {
         return Err(zbus::Error::NameTaken);

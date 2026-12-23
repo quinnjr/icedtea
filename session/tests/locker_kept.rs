@@ -325,10 +325,13 @@ fn a_locker_that_has_just_ended_is_not_replaced_before_it_is_known_how() {
 /// It ends while the compositor is being asked.
 #[test]
 fn a_locker_that_ends_during_a_look_is_not_replaced() {
-    let session = Session::new(LockScreen::Unlocked, "sleep 0.1");
-    *session.wm.delay.lock().unwrap() = Duration::from_millis(400);
+    let session = Session::new(LockScreen::Unlocked, "sleep 0.3");
+    *session.wm.count.lock().unwrap() = Some(3);
+    *session.wm.delay.lock().unwrap() = Duration::from_millis(500);
     session.flow.on_lock();
     session.wait_for_lockers(1);
+    // It has locked, and was unlocked.
+    *session.wm.count.lock().unwrap() = Some(4);
     session.no_more_lockers_than(1);
 }
 

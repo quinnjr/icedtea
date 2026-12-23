@@ -9,7 +9,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use icedtea_contract::COMPOSITOR_IFACE;
+use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
+use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
@@ -203,7 +204,7 @@ pub fn spawn_worker_on_bus(
 }
 
 /// Subscribe to `org.icedtea.Compositor`'s `ConfigReloaded` and post one
-/// `Msg::ConfigReloaded` per signal.
+/// `Msg::ConfigReloaded` per signal of the compositor. Those of anyone else do not count.
 ///
 /// Every failure — no session bus, no compositor, a stream error — ends the
 /// watcher quietly: the app stays usable without it. Nothing here panics on a
@@ -219,16 +220,18 @@ fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
         };
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
+            .sender(COMPOSITOR_BUS_NAME)?
             .interface(COMPOSITOR_IFACE)?
             .path(icedtea_contract::COMPOSITOR_PATH)?
             .build();
-        let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-        use futures_util::StreamExt as _;
-        while let Some(Ok(msg)) = stream.next().await {
-            let is_reloaded = msg
-                .header()
-                .member()
-                .is_some_and(|member| member.as_str() == CONFIG_RELOADED);
+        let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, None).await?;
+        while let Some(signal) = signals.next().await {
+            let is_reloaded = signal.is_ok_and(|signal| {
+                let header = signal.header();
+                header
+                    .member()
+                    .is_some_and(|member| member.as_str() == CONFIG_RELOADED)
+            });
             if is_reloaded && tx.send(Msg::ConfigReloaded).is_err() {
                 break;
             }
