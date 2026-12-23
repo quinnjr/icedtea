@@ -32,8 +32,7 @@ use std::time::{Duration, Instant};
 use icedtea_registry_schema::Power;
 use icedtea_registry_schema::power::{INHIBIT_MARGIN, LOCKER_COMMAND, Policy, own_lock_after};
 use rustix::process::{
-    Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, kill_process_group, waitid,
-    waitpid,
+    Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, waitid, waitpid,
 };
 
 use crate::keeper::{Bell, Keeper, Next, backoff};
@@ -1372,7 +1371,7 @@ impl LockFlow {
         if self.group_kill == GroupKill::Fail {
             return Err(rustix::io::Errno::IO);
         }
-        kill_process_group(pgid, Signal::KILL)
+        world::end_group(pgid)
     }
 
     /// SIGKILL the locker's whole process group, then reap it. The locker is
