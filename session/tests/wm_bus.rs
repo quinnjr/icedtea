@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
+    LockScreenState,
 };
 use icedtea_session::wm_client::{
-    COMPOSITOR_CALL_TIMEOUT, LockState, WmClient, ZbusWmClient, version_mismatch,
+    COMPOSITOR_CALL_TIMEOUT, LockScreen, LockState, WmClient, ZbusWmClient, version_mismatch,
 };
 
 /// How long a freshly spawned `dbus-daemon` gets to print its address.
@@ -82,6 +83,11 @@ struct CompositorStub {
 impl CompositorStub {
     fn is_locked(&self) -> bool {
         self.locked
+    }
+
+    #[zbus(out_args("locked", "state"))]
+    fn lock_screen(&self) -> (bool, u8) {
+        (self.locked, LockScreenState::Shown as u8)
     }
 
     #[zbus(property)]
@@ -227,7 +233,7 @@ fn lock_changed_signals_reach_the_callback_in_order_and_bad_bodies_are_ignored()
     let sink = Arc::clone(&seen);
     let _handle = wm
         .subscribe_lock_changed(
-            Box::new(|| true),
+            Box::new(|_| {}),
             Box::new(move |locked| {
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
             }),
@@ -276,7 +282,7 @@ fn changes_that_wait_do_not_hold_up_an_answer() {
     let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
     let _handle = wm
         .subscribe_lock_changed(
-            Box::new(|| true),
+            Box::new(|_| {}),
             Box::new(move |_| {
                 let _ = heard.send(());
                 let _ = may_go_on.recv();
@@ -316,7 +322,7 @@ fn a_forged_lock_changed_from_another_peer_is_ignored() {
     let sink = Arc::clone(&seen);
     let _handle = wm
         .subscribe_lock_changed(
-            Box::new(|| true),
+            Box::new(|_| {}),
             Box::new(move |locked| {
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
             }),
@@ -407,9 +413,8 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
     wm.read_contract_version().expect_err("nobody is there");
 }
 
-/// Each time that it is subscribed, the first included, it is asked how things are before a
-/// change is heard, and again while there is no answer.
-// Mutation check: do not look, or not again.
+/// Each time that it is subscribed, the first included, it is asked how things are.
+// Mutation checks: ask for something else, or not at all.
 #[test]
 fn what_was_missed_of_the_lock_is_asked_for() {
     let test = "what_was_missed_of_the_lock_is_asked_for";
@@ -427,27 +432,24 @@ fn what_was_missed_of_the_lock_is_asked_for() {
     .expect("build the client");
     let (say, said) = std::sync::mpsc::channel();
     let heard = say.clone();
-    let mut looks = 0;
-    let look = Box::new(move || {
-        looks += 1;
-        let _ = say.send(None);
-        // Not the first time.
-        looks > 1
+    let look = Box::new(move |screen| {
+        let _ = say.send(Err(screen));
     });
     let on_change = Box::new(move |locked| {
-        let _ = heard.send(Some(locked));
+        let _ = heard.send(Ok(locked));
     });
     let _handle = wm
         .subscribe_lock_changed(look, on_change)
         .expect("supported");
     let next = || said.recv_timeout(Duration::from_secs(10)).expect("nothing");
-    assert_eq!((next(), next()), (None, None));
+    let shown = LockScreen::Locked(LockScreenState::Shown);
+    assert_eq!(next(), Err(shown));
     fake.emit_lock_changed(1, true);
-    assert_eq!(next(), Some(true));
+    assert_eq!(next(), Ok(true));
     // The first connection is for calls.
     let subscribed = conns.lock().unwrap().remove(1);
     subscribed.close().expect("hang up");
-    assert_eq!(next(), None);
+    assert_eq!(next(), Err(shown));
     fake.emit_lock_changed(2, false);
-    assert_eq!(next(), Some(false));
+    assert_eq!(next(), Ok(false));
 }

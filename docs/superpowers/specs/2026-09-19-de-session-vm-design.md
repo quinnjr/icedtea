@@ -237,29 +237,39 @@ that but the person in front of it. So what the user can do does not depend on i
   | registry: changed | read again | nothing |
 
   If the owner changes, what the old one sent before that still counts. If the bus does
-  not answer in 10 s, the connection is dropped and another one tried, with a growing
-  delay; nothing else waits for that, least of all the inhibitors. The daemon exits after
-  the fifth failure in a row to hear logind, and is started again without end.
+  not answer in 10 s, also if other messages keep coming, the connection is dropped and
+  another one tried, with a growing delay. The daemon exits after the fifth failure in a
+  row to hear logind, and is started again without end. When it starts, it waits for that
+  before it takes its name, and so before anyone can ask it for a lock, which comes back as
+  a signal. The compositor holds up sleep meanwhile. After that nothing waits for it, least
+  of all the inhibitors.
 
   Each time that somebody is subscribed, the first time included, news may have been missed:
   while there was no connection, or as more than 4096 signals came in before the bus had
-  answered, which are dropped then. So the state is read before any signal is heard, and
-  again, with a growing delay, until that works. A signal is newer than what was read, and
-  one that tells as much makes up for a reading that failed.
+  answered, which are dropped then. The same goes for a new owner. So once it was heard what
+  came in until then, the owner is asked for the state, on the same connection, and again,
+  with a growing delay, if the answer does not tell. A signal that tells the state makes the
+  question superfluous, and an answer that comes after it is not taken: signals come in
+  their order, but the compositor does not send its answers in one order with them.
 
-  | Missed | What is read | What follows |
+  | Missed | What is asked for | What follows |
   |---|---|---|
-  | logind: sleep is near | `PreparingForSleep` | as if it was announced now, but once if the announcement comes after all. A lock counts only if it was there already, as it is not known since when logind waits. Of a sleep that is known, only the lock is asked for again |
+  | logind: sleep is near | `PreparingForSleep` | as if it was announced now. A lock counts only if it was there already, as it is not known since when logind waits. Of a sleep that is known, only the lock is asked for again |
   | logind: sleep is over | `PreparingForSleep` | the same as with the signal, if a sleep was known or there is no inhibitor |
-  | compositor: locked or not | `LockScreen()` | the same as with the signal, but a locker that has yet to lock is left alone |
+  | compositor: locked or not | `LockScreen()` | the same as with the signal, but a locker that has yet to lock is left alone. Whether it has, though nobody heard, `LockCount()` tells |
   | registry: changed | all that is followed | read again |
   | logind: `Lock`, `Unlock` | nothing tells | a lock that was asked for has to be asked for again, unless it was before sleep; one that was to be called off comes |
+
+  A locker that was started for a session that was locked already does not know the count of
+  before. If the session is then unlocked from outside, a lock asked for while that locker
+  has yet to lock, and the news of its lock missed, the lock comes once more after the unlock.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or
   until half a second before logind sleeps all the same (`InhibitDelayMaxSec`, 5 s if
   logind does not say) if that is sooner. An inhibitor that logind refuses is asked for
-  again, with a growing delay, but not during a suspend. If nothing has locked
+  again, with a growing delay, but not during a suspend. One that it still has when the sleep
+  is over it keeps for the next. If nothing has locked
   1.5 s after sleep was announced, because the daemon is down or the locker is
   slow, the compositor takes the lock itself, and the locker takes over from it
   after the resume. If logind waits for less than usual, so does the compositor: for a
@@ -271,7 +281,8 @@ that but the person in front of it. So what the user can do does not depend on i
 - *Whether the machine slept unlocked* is not known, and nothing tries to find out: no
   clock tells it on every machine. What is known is whether the session was locked
   before the daemon let go of its inhibitor or, if it had none, when it heard of the
-  suspend. Without that the user is told once the suspend is over, and not before, that
+  suspend, which its first look tells if that is over within a second and no locker was
+  started in between. Without that the user is told once the suspend is over, and not before, that
   the computer may have gone to sleep before it was locked. That is told as well of a
   suspend that was called off before the lock came, and of one that the compositor
   locked for in time after the daemon had let go, as it does not say when it did. A lock

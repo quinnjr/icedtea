@@ -12,18 +12,18 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use icedtea_registry::bus::PATIENCE;
-use icedtea_registry::signals::Signals;
+use icedtea_registry::signals::{Heard, Signals};
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
 use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 /// Named the daemon claims in the `who` field of every `Inhibit` call.
 pub const INHIBIT_WHO: &str = "icedtea-session";
@@ -45,6 +45,8 @@ pub const POWER_ACTION_INTERACTIVE: bool = false;
 /// in-flight `IsLocked`) under logind's 5s `InhibitDelayMaxSec`.
 pub const LOGIND_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
+const MANAGER_PATH: &str = "/org/freedesktop/login1";
+const MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 
 pub use icedtea_registry_schema::power::{INHIBIT_DELAY_MAX, INHIBIT_MARGIN};
 
@@ -108,9 +110,6 @@ trait Manager {
 
     #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
     fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
-
-    #[zbus(property(emits_changed_signal = "false"))]
-    fn preparing_for_sleep(&self) -> zbus::Result<bool>;
 }
 
 #[zbus::proxy(
@@ -214,10 +213,6 @@ pub trait Logind {
     /// How long a `delay` inhibitor holds anything up.
     fn inhibit_delay_max(&self) -> Duration {
         INHIBIT_DELAY_MAX
-    }
-    /// Whether a sleep was announced that is not over.
-    fn is_sleep_near(&self) -> io::Result<bool> {
-        Ok(false)
     }
     fn lock(&self) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
@@ -351,12 +346,6 @@ impl Logind for ZbusLogind {
             Err(err) => tracing::warn!(%err, "logind does not say how long it waits before sleep"),
         }
         *known
-    }
-
-    fn is_sleep_near(&self) -> io::Result<bool> {
-        self.manager()
-            .and_then(|manager| manager.preparing_for_sleep())
-            .map_err(io::Error::other)
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -678,9 +667,7 @@ pub fn classify_signal(
     session_path: &str,
 ) -> Option<LogindSignal> {
     match (interface, member) {
-        (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
-            Some(LogindSignal::PrepareForSleep)
-        }
+        (Some(MANAGER_IFACE), Some("PrepareForSleep")) => Some(LogindSignal::PrepareForSleep),
         (Some("org.freedesktop.login1.Session"), Some("Lock")) if path == Some(session_path) => {
             Some(LogindSignal::Lock)
         }
@@ -694,9 +681,9 @@ pub fn classify_signal(
 /// What the signal loop needs from the flow, so `logind.rs` does not depend on
 /// the concrete flow type (and the dispatch stays unit-testable).
 pub trait LogindEvents: Send + Sync {
-    /// Some of what follows may have been missed. Returns whether it could be made up for;
-    /// if not, this is called again.
-    fn catch_up(&self) -> bool;
+    /// Some of what follows may have been missed. This is whether a sleep was announced that
+    /// is not over, and is newer than all that was heard.
+    fn sleep_is_near(&self, is_near: bool);
     /// `PrepareForSleep(true)` is imminent sleep, `false` is resume.
     fn prepare_for_sleep(&self, going_to_sleep: bool);
     /// An explicit `Session.Lock` (an external lock, or our own `Lock()` call).
@@ -756,9 +743,8 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// daemon. The returned [`JoinHandle`] is for the caller to monitor; the
 /// thread itself exits the process rather than completing.
 ///
-/// This returns once it is subscribed, or has asked for that and the bus is slow: nothing
-/// holds sleep up yet. What comes from then on is kept, and forwarded once something is sent
-/// to the returned [`Sender`], or it is dropped.
+/// This returns once it is subscribed. What comes from then on is kept, and
+/// forwarded once something is sent to the returned [`Sender`], or it is dropped.
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
     events: SharedLogindEvents,
@@ -768,12 +754,8 @@ pub fn spawn_signal_loop(
     let handle = std::thread::Builder::new()
         .name("icedtea-session-logind".to_string())
         .spawn(move || supervise_signal_loop(session_path, events, subscribed, started))?;
-    match is_subscribed.recv_timeout(LOGIND_CALL_TIMEOUT) {
-        Ok(()) => {}
-        Err(RecvTimeoutError::Timeout) => tracing::warn!("not subscribed to logind yet"),
-        // The process ends if it cannot be.
-        Err(err) => return Err(io::Error::other(err)),
-    }
+    // The process ends if it cannot be.
+    is_subscribed.recv().map_err(io::Error::other)?;
     Ok((handle, start))
 }
 
@@ -899,11 +881,26 @@ async fn subscribe(conn: zbus::Connection) -> zbus::Result<Signals> {
 }
 
 async fn dispatch(signals: Signals, session_path: &OwnedObjectPath, events: &dyn LogindEvents) {
-    let hear = |signal: &Message| tell(signal, session_path, events);
-    signals.follow(|| events.catch_up(), hear).await;
+    let ask = |logind: &str| {
+        Message::method_call(MANAGER_PATH, "Get")?
+            .destination(logind.to_string())?
+            .interface("org.freedesktop.DBus.Properties")?
+            .build(&(MANAGER_IFACE, "PreparingForSleep"))
+    };
+    let hear = |heard: Heard<'_>| match heard {
+        Heard::Signal(signal) => tell(signal, session_path, events),
+        Heard::Answer(answer) => {
+            let is_near = answer.body().deserialize::<OwnedValue>();
+            let is_near = is_near.ok().and_then(|it| bool::try_from(it).ok());
+            is_near
+                .inspect(|is_near| events.sleep_is_near(*is_near))
+                .is_some()
+        }
+    };
+    signals.follow(ask, hear).await;
 }
 
-/// Returns whether it tells all that [`LogindEvents::catch_up`] finds out.
+/// Returns whether it tells what [`LogindEvents::sleep_is_near`] does.
 fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> bool {
     match classify(message, session_path) {
         Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {

@@ -254,9 +254,7 @@ struct RecordingEvents {
 }
 
 impl LogindEvents for RecordingEvents {
-    fn catch_up(&self) -> bool {
-        true
-    }
+    fn sleep_is_near(&self, _is_near: bool) {}
 
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.sleeps
@@ -543,7 +541,7 @@ fn only_logind_is_taken_for_logind() {
 
 /// Sleep is announced, and is over, while nobody listens. The daemon asks for the lock all the
 /// same, and has an inhibitor for the next sleep.
-// Mutation check: do not ask logind; misspell the property.
+// Mutation checks: do not ask logind; misspell the property.
 #[test]
 fn sleep_that_was_missed_is_asked_for() {
     let Some(fake) = fake_logind("sleep_that_was_missed_is_asked_for") else {
@@ -590,6 +588,8 @@ fn sleep_that_was_missed_is_asked_for() {
     fake.emit_prepare_for_sleep(true);
     listen_until(&|| locks() == 1);
     assert_eq!(inhibitors(), 1);
+    // Until it has let go: one that it still has it keeps.
+    std::thread::sleep(Duration::from_millis(500));
     fake.recorded.is_sleep_near.store(false, Ordering::SeqCst);
     fake.emit_prepare_for_sleep(false);
     listen_until(&|| inhibitors() == 2);
