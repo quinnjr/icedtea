@@ -329,6 +329,9 @@ impl Registry {
                     }
                     failures += 1;
                 };
+                if connect.strong_count() == 0 {
+                    return;
+                }
                 on_change(&[], 0);
             }
         });
@@ -353,7 +356,8 @@ fn subscribe(connect: &Connect) -> zbus::Result<Signals> {
         .member("Changed")?
         .build();
     let conn = connect()?.into_inner();
-    zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule))
+    let limit = conn.method_timeout();
+    zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, limit))
 }
 
 fn encode_changes(changes: &[(String, Value)]) -> Vec<(String, u8, Vec<u8>)> {

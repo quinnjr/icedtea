@@ -237,15 +237,23 @@ that but the person in front of it. So what the user can do does not depend on i
   | registry: changed | read again | nothing |
 
   If the owner changes, what the old one sent before that still counts. If the bus does
-  not answer in time, or more than 4096 messages come in before it does, the connection is
-  dropped and another one tried, with a growing delay. The daemon exits after the fifth
-  failure in a row to hear logind, and is started again without end. What is sent
-  meanwhile is missed: a lock that was asked for has to be asked for again, and sleep is
-  held up for as long as logind waits by the daemon's inhibitor if it has one, while the
-  compositor, which listens for itself, locks. If it was the end of a sleep, the daemon
-  has no inhibitor until that of the next one, and the user is told then if the session
-  was not locked in time. Whether the compositor is locked is asked again anyway, and the
-  registry is read again after a gap.
+  not answer in 10 s, the connection is dropped and another one tried, with a growing
+  delay; nothing else waits for that, least of all the inhibitors. The daemon exits after
+  the fifth failure in a row to hear logind, and is started again without end.
+
+  Each time that somebody is subscribed, the first time included, news may have been missed:
+  while there was no connection, or as more than 4096 signals came in before the bus had
+  answered, which are dropped then. So the state is read before any signal is heard, and
+  again, with a growing delay, until that works. A signal is newer than what was read, and
+  one that tells as much makes up for a reading that failed.
+
+  | Missed | What is read | What follows |
+  |---|---|---|
+  | logind: sleep is near | `PreparingForSleep` | as if it was announced now, but once if the announcement comes after all. A lock counts only if it was there already, as it is not known since when logind waits. Of a sleep that is known, only the lock is asked for again |
+  | logind: sleep is over | `PreparingForSleep` | the same as with the signal, if a sleep was known or there is no inhibitor |
+  | compositor: locked or not | `LockScreen()` | the same as with the signal, but a locker that has yet to lock is left alone |
+  | registry: changed | all that is followed | read again |
+  | logind: `Lock`, `Unlock` | nothing tells | a lock that was asked for has to be asked for again, unless it was before sleep; one that was to be called off comes |
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or
@@ -297,7 +305,7 @@ that but the person in front of it. So what the user can do does not depend on i
   the notification daemon has it.
 - If logind does not take `Session.Lock`, the daemon locks without it.
 - A lock that is asked for while the daemon starts is kept until the daemon is ready:
-  it listens to logind before it has its name. One that comes by `loginctl` while no
+  it listens to logind, or has at least asked the bus for that, before it has its name. One that comes by `loginctl` while no
   daemon runs is lost, as logind keeps none.
 - The session daemon is restarted however it ended and however often, up to 30 s
   apart.

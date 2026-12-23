@@ -226,9 +226,12 @@ fn lock_changed_signals_reach_the_callback_in_order_and_bad_bodies_are_ignored()
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _handle = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|| true),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the client supports subscriptions");
 
     wait_until(
@@ -272,10 +275,13 @@ fn changes_that_wait_do_not_hold_up_an_answer() {
     let (heard, is_heard) = std::sync::mpsc::channel();
     let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
     let _handle = wm
-        .subscribe_lock_changed(Box::new(move |_| {
-            let _ = heard.send(());
-            let _ = may_go_on.recv();
-        }))
+        .subscribe_lock_changed(
+            Box::new(|| true),
+            Box::new(move |_| {
+                let _ = heard.send(());
+                let _ = may_go_on.recv();
+            }),
+        )
         .expect("the client supports subscriptions");
     let deadline = Instant::now() + Duration::from_secs(5);
     while is_heard.try_recv().is_err() {
@@ -309,9 +315,12 @@ fn a_forged_lock_changed_from_another_peer_is_ignored() {
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _handle = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|| true),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the client supports subscriptions");
 
     // Establish that the subscription is live with a legitimate locked=true.
@@ -396,4 +405,49 @@ fn an_older_contract_version_is_flagged_without_faking_an_unlock() {
         .release_name(COMPOSITOR_BUS_NAME)
         .expect("release");
     wm.read_contract_version().expect_err("nobody is there");
+}
+
+/// Each time that it is subscribed, the first included, it is asked how things are before a
+/// change is heard, and again while there is no answer.
+// Mutation check: do not look, or not again.
+#[test]
+fn what_was_missed_of_the_lock_is_asked_for() {
+    let test = "what_was_missed_of_the_lock_is_asked_for";
+    let Some(fake) = fake_compositor(test, COMPOSITOR_CONTRACT_VERSION, true) else {
+        return;
+    };
+    let address = fake.bus.address.clone();
+    let conns = Arc::new(Mutex::new(Vec::<zbus::blocking::Connection>::new()));
+    let opened = Arc::clone(&conns);
+    let wm = ZbusWmClient::with_connections(move || {
+        let conn = zbus::blocking::connection::Builder::address(address.as_str())?.build()?;
+        opened.lock().unwrap().push(conn.clone());
+        Ok(conn)
+    })
+    .expect("build the client");
+    let (say, said) = std::sync::mpsc::channel();
+    let heard = say.clone();
+    let mut looks = 0;
+    let look = Box::new(move || {
+        looks += 1;
+        let _ = say.send(None);
+        // Not the first time.
+        looks > 1
+    });
+    let on_change = Box::new(move |locked| {
+        let _ = heard.send(Some(locked));
+    });
+    let _handle = wm
+        .subscribe_lock_changed(look, on_change)
+        .expect("supported");
+    let next = || said.recv_timeout(Duration::from_secs(10)).expect("nothing");
+    assert_eq!((next(), next()), (None, None));
+    fake.emit_lock_changed(1, true);
+    assert_eq!(next(), Some(true));
+    // The first connection is for calls.
+    let subscribed = conns.lock().unwrap().remove(1);
+    subscribed.close().expect("hang up");
+    assert_eq!(next(), None);
+    fake.emit_lock_changed(2, false);
+    assert_eq!(next(), Some(false));
 }

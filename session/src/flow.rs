@@ -175,6 +175,8 @@ struct Suspend {
     id: u64,
     /// When it was heard of.
     since: Instant,
+    /// Whether its announcement was heard. If not, it may be long ago, or yet to be heard.
+    is_announced: bool,
     /// What holds it up while the worker waits for the lock, if anything does.
     inhibitor: Option<SleepInhibitor>,
     /// Whether the session was known to be locked: when it was heard of, until nothing holds
@@ -187,7 +189,7 @@ impl Suspend {
     /// that is known only after that may have come after the sleep.
     fn let_go(&mut self, is_locked: bool) -> Option<SleepInhibitor> {
         let inhibitor = self.inhibitor.take()?;
-        let is_in_time = self.since.elapsed() < inhibitor.holds_for;
+        let is_in_time = self.is_announced && self.since.elapsed() < inhibitor.holds_for;
         self.is_covered = is_locked && (is_in_time || self.is_covered);
         Some(inhibitor)
     }
@@ -302,6 +304,10 @@ impl Logind for SureLogind {
 
     fn inhibit_delay_max(&self) -> Duration {
         self.inner.inhibit_delay_max()
+    }
+
+    fn is_sleep_near(&self) -> io::Result<bool> {
+        self.inner.is_sleep_near()
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -646,6 +652,43 @@ impl LockFlow {
     /// first poll (immediate confirmation), so no extra `IsLocked` round-trip
     /// precedes it and the bounded total stays under logind's ceiling.
     pub fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        if going_to_sleep
+            && let Some(suspend) = self.state().suspend.as_mut()
+            && !suspend.is_announced
+        {
+            // It is known already.
+            suspend.is_announced = true;
+            return;
+        }
+        self.sleep_is(going_to_sleep, true);
+    }
+
+    /// News of sleep may have been missed. Returns whether logind says how it is.
+    pub fn catch_up_on_sleep(&self) -> bool {
+        let is_near = match self.logind.is_sleep_near() {
+            Ok(is_near) => is_near,
+            Err(err) => {
+                tracing::warn!(%err, "logind does not say whether it is about to sleep");
+                return false;
+            }
+        };
+        let (is_known, is_armed, is_locked) = {
+            let state = self.state();
+            let is_armed = state.sleep.is_some() || state.sleep_retry.is_some();
+            (state.suspend.is_some(), is_armed, state.is_locked)
+        };
+        match is_near {
+            // The lock that was asked for may have been missed.
+            true if is_known && !is_locked => self.bell.lock_requested(None, false),
+            true if is_known => {}
+            false if is_armed => {}
+            _ => self.sleep_is(is_near, false),
+        }
+        true
+    }
+
+    /// Sleep is near, or over.
+    fn sleep_is(&self, going_to_sleep: bool, is_announced: bool) {
         let since = Instant::now();
         // A new one takes over from one whose resume was missed.
         let before = self.end_suspend();
@@ -683,6 +726,7 @@ impl LockFlow {
             state.suspend = Some(Suspend {
                 id: state.suspends,
                 since,
+                is_announced,
                 is_covered: state.is_locked,
                 inhibitor,
             });
@@ -897,6 +941,20 @@ impl LockFlow {
         }
         self.bell.look();
         self.on_compositor_unlock();
+    }
+
+    /// The session may have been locked or unlocked unheard. Returns whether the compositor
+    /// says how it is.
+    pub fn catch_up_on_the_lock(&self) -> bool {
+        let was_locked = self.state().is_locked;
+        match self.wm.lock_screen() {
+            LockScreen::Unreachable => return false,
+            LockScreen::Locked(_) => self.on_session_lock_changed(true),
+            LockScreen::Unlocked if was_locked => self.on_session_lock_changed(false),
+            // A locker that is there has yet to lock.
+            LockScreen::Unlocked => {}
+        }
+        true
     }
 
     /// Terminate a running locker for an external compositor unlock, and only
@@ -1415,6 +1473,10 @@ impl LockFlow {
 }
 
 impl LogindEvents for LockFlow {
+    fn catch_up(&self) -> bool {
+        self.catch_up_on_sleep()
+    }
+
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.on_prepare_for_sleep(going_to_sleep);
     }
@@ -1737,6 +1799,8 @@ mod tests {
         delay_inhibit_failures: AtomicUsize,
         unlock_fails: AtomicBool,
         lock_fails: AtomicBool,
+        /// `None` if it does not say.
+        is_sleep_near: Mutex<Option<bool>>,
     }
 
     impl FaultyLogind {
@@ -1746,6 +1810,7 @@ mod tests {
                 delay_inhibit_failures: AtomicUsize::new(0),
                 unlock_fails: AtomicBool::new(false),
                 lock_fails: AtomicBool::new(false),
+                is_sleep_near: Mutex::new(Some(false)),
             }
         }
 
@@ -1787,6 +1852,11 @@ mod tests {
 
         fn inhibit_delay_max(&self) -> Duration {
             self.inner.inhibit_delay_max()
+        }
+
+        fn is_sleep_near(&self) -> io::Result<bool> {
+            let is_near = *self.is_sleep_near.lock().unwrap();
+            is_near.ok_or_else(|| io::Error::other("it does not say"))
         }
 
         fn lock(&self) -> io::Result<()> {
@@ -2508,6 +2578,240 @@ mod tests {
         flow.on_session_lock_changed(true);
         flow.on_prepare_for_sleep(false);
         assert_eq!(*told.lock().unwrap(), Some(Trouble::SleptUnlocked));
+    }
+
+    /// What was missed of sleep is made up for, and nothing is done twice.
+    // Mutation checks: take a reading for an announcement; do not look whether a suspend is
+    // known, or an inhibitor there; do not ask for the lock again; take one that failed for
+    // an answer.
+    #[test]
+    fn sleep_that_was_missed_is_made_up_for() {
+        /// `Reads` is what logind says after a gap, `None` nothing; `Hears` a signal.
+        #[derive(Debug, Clone, Copy)]
+        enum Now {
+            Reads(Option<bool>),
+            Hears(bool),
+            Locks,
+        }
+        use Now::{Hears, Locks, Reads};
+        // Then whether there is an inhibitor for the next suspend, whether one is under way,
+        // how often the lock was asked for, and how often the user was told.
+        type After = (bool, bool, usize, usize);
+        let cases: [(&[Now], After); 14] = [
+            // Nothing was missed.
+            (&[Reads(Some(false))], (true, false, 0, 0)),
+            (&[Reads(None)], (true, false, 0, 0)),
+            // The announcement was, or is heard after.
+            (&[Reads(Some(true))], (false, true, 1, 0)),
+            (&[Reads(Some(true)), Hears(true)], (false, true, 1, 0)),
+            (&[Reads(Some(true)), Hears(false)], (true, false, 1, 1)),
+            (
+                &[Reads(Some(true)), Hears(true), Hears(false)],
+                (true, false, 1, 1),
+            ),
+            // It may be long ago that sleep was announced, so that this lock is too late.
+            (
+                &[Reads(Some(true)), Locks, Hears(false)],
+                (true, false, 1, 1),
+            ),
+            (
+                &[Reads(Some(true)), Hears(true), Locks, Hears(false)],
+                (true, false, 1, 0),
+            ),
+            (
+                &[Locks, Reads(Some(true)), Hears(false)],
+                (true, false, 1, 0),
+            ),
+            // It is the suspend that is known.
+            (&[Hears(true), Reads(Some(true))], (false, true, 1, 0)),
+            (
+                &[Hears(true), Locks, Reads(Some(true))],
+                (false, true, 1, 0),
+            ),
+            // The resume was.
+            (&[Hears(true), Reads(Some(false))], (true, false, 1, 1)),
+            (
+                &[Hears(true), Reads(Some(false)), Hears(false)],
+                (true, false, 1, 1),
+            ),
+            // All of one, and the next is announced after.
+            (&[Reads(Some(false)), Hears(true)], (false, true, 1, 0)),
+        ];
+        for (happens, expected) in cases {
+            let logind = Arc::new(FaultyLogind::new(RecordingLogind::new("/session")));
+            let wm = Arc::new(LockableWm::default());
+            let flow = LockFlow::with_timing(
+                logind.clone(),
+                wm.clone(),
+                Some("sleep 30".to_string()),
+                true,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+            );
+            let told = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&told);
+            flow.tell_user_with(Box::new(move |told| {
+                count.fetch_add(usize::from(told.is_some()), Ordering::SeqCst);
+            }));
+            let asked = || {
+                let calls = logind.calls();
+                calls
+                    .iter()
+                    .filter(|call| **call == LogindCall::Lock)
+                    .count()
+            };
+            for now in happens {
+                match *now {
+                    Reads(is_near) => {
+                        *logind.is_sleep_near.lock().unwrap() = is_near;
+                        assert_eq!(flow.catch_up_on_sleep(), is_near.is_some());
+                    }
+                    Hears(is_near) => flow.on_prepare_for_sleep(is_near),
+                    Locks => {
+                        // Before the lock it was asked for, if that is why.
+                        let is_asked = || flow.state().suspend.is_none() || asked() > 0;
+                        assert!(wait_until(is_asked, Duration::from_secs(5)));
+                        wm.0.store(true, Ordering::SeqCst);
+                        flow.on_session_lock_changed(true);
+                    }
+                }
+            }
+            let is_done = || asked() == expected.2;
+            assert!(wait_until(is_done, Duration::from_secs(5)), "{happens:?}");
+            // For one time too many.
+            std::thread::sleep(Duration::from_millis(50));
+            let (is_armed, is_under_way) = {
+                let state = flow.state();
+                (state.sleep.is_some(), state.suspend.is_some())
+            };
+            let told = told.load(Ordering::SeqCst);
+            assert_eq!(
+                (is_armed, is_under_way, asked(), told),
+                expected,
+                "{happens:?}"
+            );
+        }
+    }
+
+    /// Nothing is known of a suspend that was not to be held up, but its resume is needed.
+    // Mutation checks: take none; do not look whether there is one.
+    #[test]
+    fn an_inhibitor_is_taken_after_a_resume_that_was_missed() {
+        let logind = Arc::new(FaultyLogind::new(RecordingLogind::new("/session")));
+        let flow = LockFlow::with_timing(
+            logind.clone(),
+            Arc::new(RecordingWm::new(false)),
+            Some("sleep 30".to_string()),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        flow.on_prepare_for_sleep(true);
+        assert!(flow.state().sleep.is_none() && flow.state().suspend.is_none());
+        assert!(flow.catch_up_on_sleep());
+        assert!(flow.state().sleep.is_some());
+        // And no other while there is that one.
+        let taken = || inhibit_count(&logind.calls(), InhibitMode::Delay);
+        let before = taken();
+        assert!(flow.catch_up_on_sleep());
+        assert_eq!(taken(), before);
+    }
+
+    /// The `Lock` that comes of having asked for one before sleep may be missed as well.
+    #[test]
+    fn a_lock_that_was_missed_before_sleep_is_asked_for_again() {
+        let logind = Arc::new(FaultyLogind::new(RecordingLogind::new("/session")));
+        *logind.is_sleep_near.lock().unwrap() = Some(true);
+        let flow = Arc::new(LockFlow::with_timing(
+            logind.clone(),
+            Arc::new(RecordingWm::new(false)),
+            Some("sleep 30".to_string()),
+            true,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        ));
+        flow.keep_locked().expect("the keeper");
+        flow.on_prepare_for_sleep(true);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!flow.locker_running(), "control");
+        assert!(flow.catch_up_on_sleep());
+        let is_running = || flow.locker_running();
+        assert!(wait_until(is_running, Duration::from_secs(5)));
+        flow.end_locker(flow.running(), "the test is over");
+    }
+
+    /// Nobody told that the session was locked or unlocked meanwhile.
+    // Mutation checks: do not look; end a locker that has yet to lock.
+    #[test]
+    fn a_lock_that_was_missed_is_made_up_for() {
+        // Whether it was known to be locked, whether it is, and whether the locker then runs.
+        for (was_locked, is_locked, is_running) in [
+            (false, false, true),
+            (false, true, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let logind = Arc::new(RecordingLogind::new("/session"));
+            let wm = Arc::new(LockableWm::default());
+            let flow = LockFlow::without_policy(logind, wm.clone());
+            flow.state().active_generation = 1;
+            flow.state().locker = Some(LockerSlot {
+                generation: 1,
+                child: Box::new(sleeping_child()),
+            });
+            flow.on_session_lock_changed(was_locked);
+            flow.state().locker.get_or_insert_with(|| LockerSlot {
+                generation: 1,
+                child: Box::new(sleeping_child()),
+            });
+            wm.0.store(is_locked, Ordering::SeqCst);
+            assert!(flow.catch_up_on_the_lock());
+            let case = (was_locked, is_locked);
+            assert_eq!(flow.state().is_locked, is_locked, "{case:?}");
+            assert_eq!(flow.locker_running(), is_running, "{case:?}");
+            flow.end_locker(flow.running(), "the test is over");
+        }
+    }
+
+    /// It was locked by someone else while nobody was listening, and has no lock screen.
+    #[test]
+    fn a_session_that_was_locked_unheard_gets_a_locker() {
+        #[derive(Default)]
+        struct DarkWm(AtomicBool);
+        impl WmClient for DarkWm {
+            fn is_locked(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+
+            fn lock_screen(&self) -> LockScreen {
+                match self.is_locked() {
+                    true => LockScreen::Locked(icedtea_contract::LockScreenState::Absent),
+                    false => LockScreen::Unlocked,
+                }
+            }
+
+            fn quit(&self) -> bool {
+                false
+            }
+        }
+        let wm = Arc::new(DarkWm::default());
+        let flow = Arc::new(LockFlow::with_timing(
+            Arc::new(RecordingLogind::new("/session")),
+            wm.clone(),
+            Some("sleep 30".to_string()),
+            true,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        ));
+        flow.keep_locked().expect("the keeper");
+        std::thread::sleep(Duration::from_millis(200));
+        wm.0.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!flow.state().is_locked, "control");
+        assert!(flow.catch_up_on_the_lock());
+        let is_running = || flow.locker_running();
+        assert!(wait_until(is_running, Duration::from_secs(10)));
+        flow.end_locker(flow.running(), "the test is over");
     }
 
     /// An idle timeout with no configured locker is a policy no-op: it must not
@@ -3872,11 +4176,14 @@ mod tests {
 
         let weak = Arc::downgrade(&flow);
         let handle = wm
-            .subscribe_lock_changed(Box::new(move |locked| {
-                if let Some(flow) = weak.upgrade() {
-                    flow.on_session_lock_changed(locked);
-                }
-            }))
+            .subscribe_lock_changed(
+                Box::new(|| true),
+                Box::new(move |locked| {
+                    if let Some(flow) = weak.upgrade() {
+                        flow.on_session_lock_changed(locked);
+                    }
+                }),
+            )
             .expect("the recording double supports subscriptions");
         assert_eq!(wm.calls(), vec![WmCall::SubscribeLockChanged]);
 

@@ -19,10 +19,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{
     INHIBIT_DELAY_MAX, INHIBIT_MARGIN, INHIBIT_WHO, InhibitMode, LOGIND_CALL_TIMEOUT, Logind,
     LogindEvents, SharedLogindEvents, SleepInhibitor, ZbusLogind, run_signal_loop_on,
 };
+use icedtea_session::wm_client::RecordingWm;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
 
 mod support;
@@ -48,6 +50,7 @@ struct Recorded {
     inhibit_delay_max_usec: Mutex<Option<u64>>,
     /// It does not answer when it is asked for that.
     stalls: AtomicBool,
+    is_sleep_near: AtomicBool,
 }
 
 /// `org.freedesktop.login1.Manager` at [`MANAGER_PATH`].
@@ -97,6 +100,11 @@ impl ManagerIface {
         }
         let max = *self.recorded.inhibit_delay_max_usec.lock().unwrap();
         max.ok_or_else(|| zbus::fdo::Error::UnknownProperty("no such".to_string()))
+    }
+
+    #[zbus(property)]
+    fn preparing_for_sleep(&self) -> bool {
+        self.recorded.is_sleep_near.load(Ordering::SeqCst)
     }
 
     fn suspend(&self, interactive: bool) {
@@ -246,6 +254,10 @@ struct RecordingEvents {
 }
 
 impl LogindEvents for RecordingEvents {
+    fn catch_up(&self) -> bool {
+        true
+    }
+
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.sleeps
             .lock()
@@ -527,4 +539,59 @@ fn only_logind_is_taken_for_logind() {
     let before = sink.locks.load(Ordering::SeqCst);
     send(&other, "Lock");
     is_heard(before + 1);
+}
+
+/// Sleep is announced, and is over, while nobody listens. The daemon asks for the lock all the
+/// same, and has an inhibitor for the next sleep.
+// Mutation check: do not ask logind; misspell the property.
+#[test]
+fn sleep_that_was_missed_is_asked_for() {
+    let Some(fake) = fake_logind("sleep_that_was_missed_is_asked_for") else {
+        return;
+    };
+    let flow = Arc::new(LockFlow::with_timing(
+        Arc::new(fake.logind(None, 4242)),
+        Arc::new(RecordingWm::new(false)),
+        Some("true".to_string()),
+        true,
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    ));
+    let path = OwnedObjectPath::try_from(SESSION_PATH).expect("a valid object path");
+    let listen_until = |is_done: &dyn Fn() -> bool| {
+        let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
+            .and_then(|bus| bus.build())
+            .expect("a connection to the private bus");
+        let (events, path): (SharedLogindEvents, _) = (flow.clone(), path.clone());
+        let ours = conn.clone().into_inner();
+        let listens =
+            std::thread::spawn(move || zbus::block_on(run_signal_loop_on(ours, &path, events)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !is_done() {
+            assert!(Instant::now() < deadline, "it was missed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        conn.close().expect("hang up");
+        listens
+            .join()
+            .expect("no panic")
+            .expect("it was subscribed");
+    };
+    let locks = || fake.recorded.locks.load(Ordering::SeqCst);
+    let inhibitors = || {
+        let inhibit = fake.recorded.inhibit.lock().unwrap();
+        inhibit
+            .iter()
+            .filter(|(_, _, mode)| mode == "delay")
+            .count()
+    };
+    assert_eq!((locks(), inhibitors()), (0, 1));
+    fake.recorded.is_sleep_near.store(true, Ordering::SeqCst);
+    fake.emit_prepare_for_sleep(true);
+    listen_until(&|| locks() == 1);
+    assert_eq!(inhibitors(), 1);
+    fake.recorded.is_sleep_near.store(false, Ordering::SeqCst);
+    fake.emit_prepare_for_sleep(false);
+    listen_until(&|| inhibitors() == 2);
+    assert_eq!(locks(), 1);
 }

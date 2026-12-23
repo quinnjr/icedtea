@@ -12,11 +12,12 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use icedtea_registry::bus::PATIENCE;
 use icedtea_registry::signals::Signals;
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
@@ -107,6 +108,9 @@ trait Manager {
 
     #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
     fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
+
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn preparing_for_sleep(&self) -> zbus::Result<bool>;
 }
 
 #[zbus::proxy(
@@ -210,6 +214,10 @@ pub trait Logind {
     /// How long a `delay` inhibitor holds anything up.
     fn inhibit_delay_max(&self) -> Duration {
         INHIBIT_DELAY_MAX
+    }
+    /// Whether a sleep was announced that is not over.
+    fn is_sleep_near(&self) -> io::Result<bool> {
+        Ok(false)
     }
     fn lock(&self) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
@@ -343,6 +351,12 @@ impl Logind for ZbusLogind {
             Err(err) => tracing::warn!(%err, "logind does not say how long it waits before sleep"),
         }
         *known
+    }
+
+    fn is_sleep_near(&self) -> io::Result<bool> {
+        self.manager()
+            .and_then(|manager| manager.preparing_for_sleep())
+            .map_err(io::Error::other)
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -680,6 +694,9 @@ pub fn classify_signal(
 /// What the signal loop needs from the flow, so `logind.rs` does not depend on
 /// the concrete flow type (and the dispatch stays unit-testable).
 pub trait LogindEvents: Send + Sync {
+    /// Some of what follows may have been missed. Returns whether it could be made up for;
+    /// if not, this is called again.
+    fn catch_up(&self) -> bool;
     /// `PrepareForSleep(true)` is imminent sleep, `false` is resume.
     fn prepare_for_sleep(&self, going_to_sleep: bool);
     /// An explicit `Session.Lock` (an external lock, or our own `Lock()` call).
@@ -739,8 +756,9 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// daemon. The returned [`JoinHandle`] is for the caller to monitor; the
 /// thread itself exits the process rather than completing.
 ///
-/// This returns once it is subscribed. What comes from then on is kept, and
-/// forwarded once something is sent to the returned [`Sender`], or it is dropped.
+/// This returns once it is subscribed, or has asked for that and the bus is slow: nothing
+/// holds sleep up yet. What comes from then on is kept, and forwarded once something is sent
+/// to the returned [`Sender`], or it is dropped.
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
     events: SharedLogindEvents,
@@ -750,8 +768,12 @@ pub fn spawn_signal_loop(
     let handle = std::thread::Builder::new()
         .name("icedtea-session-logind".to_string())
         .spawn(move || supervise_signal_loop(session_path, events, subscribed, started))?;
-    // The process ends if it cannot be.
-    is_subscribed.recv().map_err(io::Error::other)?;
+    match is_subscribed.recv_timeout(LOGIND_CALL_TIMEOUT) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => tracing::warn!("not subscribed to logind yet"),
+        // The process ends if it cannot be.
+        Err(err) => return Err(io::Error::other(err)),
+    }
     Ok((handle, start))
 }
 
@@ -767,12 +789,13 @@ fn supervise_signal_loop(
         SUPERVISE_POLICY,
         || {
             let bus = zbus::connection::Builder::system()?;
-            let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
+            let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
             let signals = zbus::block_on(subscribe(conn.into_inner()))?;
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
-            zbus::block_on(dispatch(signals, &session_path, events.clone()))
+            zbus::block_on(dispatch(signals, &session_path, &*events));
+            Ok(())
         },
         exit_process,
     );
@@ -851,7 +874,8 @@ pub async fn run_signal_loop_on(
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
     let signals = subscribe(conn).await?;
-    dispatch(signals, session_path, events).await
+    dispatch(signals, session_path, &*events).await;
+    Ok(())
 }
 
 fn classify(message: &Message, session_path: &str) -> Option<LogindSignal> {
@@ -871,37 +895,29 @@ async fn subscribe(conn: zbus::Connection) -> zbus::Result<Signals> {
         .msg_type(zbus::message::Type::Signal)
         .sender(LOGIND_BUS_NAME)?
         .build();
-    Signals::subscribe(conn, LOGIND_BUS_NAME, rule).await
+    Signals::subscribe(conn, LOGIND_BUS_NAME, rule, Some(PATIENCE)).await
 }
 
-async fn dispatch(
-    mut signals: Signals,
-    session_path: &OwnedObjectPath,
-    events: SharedLogindEvents,
-) -> zbus::Result<()> {
-    while let Some(signal) = signals.next().await {
-        let signal = match signal {
-            Ok(signal) => signal,
-            Err(err) => {
-                tracing::warn!(%err, "logind signal stream error");
-                continue;
-            }
-        };
-        tell(&signal, session_path, &*events);
-    }
-    Ok(())
+async fn dispatch(signals: Signals, session_path: &OwnedObjectPath, events: &dyn LogindEvents) {
+    let hear = |signal: &Message| tell(signal, session_path, events);
+    signals.follow(|| events.catch_up(), hear).await;
 }
 
-fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) {
+/// Returns whether it tells all that [`LogindEvents::catch_up`] finds out.
+fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> bool {
     match classify(message, session_path) {
         Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
-            Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),
+            Ok(going_to_sleep) => {
+                events.prepare_for_sleep(going_to_sleep);
+                return true;
+            }
             Err(err) => tracing::warn!(%err, "PrepareForSleep body decode failed"),
         },
         Some(LogindSignal::Lock) => events.lock(),
         Some(LogindSignal::Unlock) => events.unlock(),
         None => {}
     }
+    false
 }
 
 #[cfg(test)]

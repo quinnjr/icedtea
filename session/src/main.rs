@@ -178,10 +178,11 @@ fn run_daemon() -> ExitCode {
     // so a still-running locker must be killed. The logind funnel remains the
     // primary driver; this subscription is additional. The subscription thread
     // is daemon-lifetime, so its handle is deliberately dropped (detached).
+    let look_flow = Arc::clone(&flow);
     let lock_flow = Arc::clone(&flow);
-    match wm.subscribe_lock_changed(Box::new(move |locked| {
-        lock_flow.on_session_lock_changed(locked);
-    })) {
+    let look = Box::new(move || look_flow.catch_up_on_the_lock());
+    let on_change = Box::new(move |locked| lock_flow.on_session_lock_changed(locked));
+    match wm.subscribe_lock_changed(look, on_change) {
         Ok(_subscription) => tracing::debug!("compositor SessionLockChanged subscription armed"),
         Err(err) => tracing::warn!(
             %err,
