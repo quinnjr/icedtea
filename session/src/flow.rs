@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use icedtea_registry_schema::Power;
-use icedtea_registry_schema::power::{LOCKER_COMMAND, Policy};
+use icedtea_registry_schema::power::{INHIBIT_MARGIN, LOCKER_COMMAND, Policy, own_lock_after};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, kill_process_group, waitid,
     waitpid,
@@ -66,9 +66,13 @@ const COMPOSITOR_UNLOCK_SETTLE_POLLS: u32 = 3;
 /// not give up on one: a compositor that crashed is back in a second or two, and
 /// has the desktop on the screen by the time that the machine wakes up.
 pub(crate) const UNREACHABLE_POLLS: u64 = 3;
+
 /// How soon after sleep was announced a look has to be over for what it saw to have been so
-/// then. The compositor locks after 1.5 s.
-const FIRST_LOOK: Duration = Duration::from_secs(1);
+/// then, if logind waits for `delay_max`. It is well before the compositor locks by itself.
+fn first_look(delay_max: Duration) -> Duration {
+    own_lock_after(delay_max) * 2 / 3
+}
+
 /// How often to look whether what a locker left in the background is still there,
 /// until it has locked.
 const BACKGROUND_POLL: Duration = Duration::from_millis(500);
@@ -193,6 +197,8 @@ struct Suspend {
     is_covered: bool,
     /// The last locker that there was when it was heard of.
     generation: u64,
+    /// Whether that one was running then, and was not known to have locked.
+    was_locking: bool,
 }
 
 impl Suspend {
@@ -207,15 +213,29 @@ impl Suspend {
 }
 
 impl FlowState {
-    /// The first look since the suspend with this id was heard of saw that the session is
-    /// locked. It was before as well, unless a locker, or the compositor itself, can have
-    /// locked it since.
-    fn was_locked(&mut self, id: u64) {
+    /// The first look since the suspend with this id was heard of saw this, and was over at
+    /// `looked_at`. If the session is locked it was before as well, unless a locker, or the
+    /// compositor itself, can have locked it since. If not, what was heard before is out of
+    /// date. logind waits for `delay_max`.
+    fn first_seen(&mut self, id: u64, seen: LockState, looked_at: Instant, delay_max: Duration) {
         let generation = self.active_generation;
-        if let Some(suspend) = self.suspend.as_mut().filter(|now| now.id == id) {
-            let is_early = world::now() - suspend.since < FIRST_LOOK;
-            suspend.is_covered |= is_early && suspend.generation == generation;
+        let Some(suspend) = self.suspend.as_mut().filter(|now| now.id == id) else {
+            return;
+        };
+        match seen {
+            LockState::Locked => {
+                let is_early = looked_at - suspend.since < first_look(delay_max);
+                let has_locker = suspend.was_locking || suspend.generation != generation;
+                suspend.is_covered |= is_early && !has_locker;
+            }
+            LockState::Unlocked => suspend.is_covered = false,
+            LockState::Unreachable => {}
         }
+    }
+
+    /// Whether a locker runs that has yet to lock, as far as is known.
+    fn is_locking(&self) -> bool {
+        self.locker.is_some() && !self.is_locked
     }
 
     /// Let go of the suspend with this id, unless it is over or nothing holds it up.
@@ -752,28 +772,37 @@ impl LockFlow {
                 is_announced,
                 is_covered: state.is_locked,
                 generation: state.active_generation,
+                was_locking: state.is_locking(),
                 inhibitor,
             });
             state.suspends
         };
-        if let Err(err) = self.spawn_suspend_worker(id, since, budget) {
+        let delay_max = holds_for.map(|holds_for| holds_for + INHIBIT_MARGIN);
+        if let Err(err) = self.spawn_suspend_worker(id, since, budget, delay_max) {
             tracing::warn!(
                 %err,
                 "could not spawn the pre-sleep lock worker; releasing sleep"
             );
             self.bell.lock_requested(None, false);
-            let is_locked = matches!(self.wm.lock_screen(), LockScreen::Locked(_));
+            let seen = self.wm.lock_state();
+            let looked_at = world::now();
+            let delay_max = delay_max.unwrap_or_else(|| self.logind.inhibit_delay_max());
             let mut state = self.state();
-            if is_locked {
-                state.was_locked(id);
-            }
-            state.let_go(id, is_locked);
+            state.first_seen(id, seen, looked_at, delay_max);
+            state.let_go(id, seen == LockState::Locked);
         }
     }
 
     /// Ask for the lock, wait for it until `budget` after `since`, then let go of the suspend
-    /// with this id. If there is no thread to do so, nothing of it was done.
-    fn spawn_suspend_worker(&self, id: u64, since: Instant, budget: Duration) -> io::Result<()> {
+    /// with this id. If there is no thread to do so, nothing of it was done. logind waits for
+    /// `delay_max`, if that is known.
+    fn spawn_suspend_worker(
+        &self,
+        id: u64,
+        since: Instant,
+        budget: Duration,
+        delay_max: Option<Duration>,
+    ) -> io::Result<()> {
         let logind = Arc::clone(&self.logind);
         let wm = Arc::clone(&self.wm);
         let poll_interval = self.poll_interval;
@@ -795,10 +824,14 @@ impl LockFlow {
             }
             // Nobody may have told of the lock that there was.
             let mut seen = wm.lock_state();
-            if seen == LockState::Locked {
+            let looked_at = world::now();
+            // Nobody waits for this if it is not known.
+            let delay_max = delay_max.unwrap_or_else(|| logind.inhibit_delay_max());
+            {
                 let mut state = hold.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.was_locked(id);
-            } else {
+                state.first_seen(id, seen, looked_at, delay_max);
+            }
+            if seen != LockState::Locked {
                 let left = budget.saturating_sub(world::now() - since);
                 seen = poll_until_locked(&*wm, left, poll_interval, u64::MAX);
             }
@@ -1237,6 +1270,13 @@ impl LockFlow {
         let state = self.state();
         let suspend = state.suspend.as_ref();
         state.sleep.is_some() || suspend.is_some_and(|suspend| suspend.inhibitor.is_some())
+    }
+
+    /// Whether a lock is on its way that would not come if this process ended now.
+    pub fn is_about_to_lock(&self) -> bool {
+        let state = self.state();
+        let suspend = state.suspend.as_ref();
+        state.is_locking() || suspend.is_some_and(|suspend| suspend.inhibitor.is_some())
     }
 
     /// Whether a locker child is currently running.
@@ -3020,6 +3060,69 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// With nothing to hold up sleep, a lock counts only if it was there when that was
+    /// announced. The first look tells, unless a locker was about to lock, or the compositor
+    /// may have by then, which it does the sooner the less logind waits.
+    // Mutation check: do not ask whether a locker was about to; or have the look always take
+    // the same time at most.
+    #[test]
+    fn a_lock_that_may_have_come_after_the_announcement_does_not_count() {
+        let ms = Duration::from_millis;
+        // Whether a locker was running, and was heard to have locked, how long logind waits,
+        // how long the look takes, and whether the user is told.
+        let cases = [
+            (false, false, INHIBIT_DELAY_MAX, ms(0), false),
+            (false, false, INHIBIT_DELAY_MAX, ms(400), false),
+            (false, false, ms(1000), ms(400), true),
+            (true, false, INHIBIT_DELAY_MAX, ms(0), true),
+            (true, true, INHIBIT_DELAY_MAX, ms(0), false),
+        ];
+        for has_no_threads in [false, true] {
+            for case in cases {
+                let (has_locker, was_heard, delay_max, takes, is_told) = case;
+                let logind = RecordingLogind::new("/session").with_inhibit_delay_max(delay_max);
+                let logind = FaultyLogind::new(logind);
+                logind.fail_delay_inhibits(usize::MAX);
+                let mut flow = LockFlow::with_timing(
+                    Arc::new(logind),
+                    Arc::new(SlowWm(true, takes)),
+                    Some("sleep 30".to_string()),
+                    true,
+                    ms(1),
+                    Duration::from_secs(20),
+                );
+                flow.has_no_threads = has_no_threads;
+                let told = Arc::new(Mutex::new(None));
+                let sink = Arc::clone(&told);
+                flow.tell_user_with(Box::new(move |told| {
+                    *sink.lock().unwrap() = told.map(|told| told.trouble);
+                }));
+                if has_locker {
+                    let mut state = flow.state();
+                    state.active_generation += 1;
+                    state.locker = Some(LockerSlot {
+                        generation: state.active_generation,
+                        child: Box::new(Command::new("sleep").arg("30").spawn().expect("sleep")),
+                    });
+                }
+                if was_heard {
+                    flow.on_session_lock_changed(true);
+                }
+                flow.on_prepare_for_sleep(true);
+                std::thread::sleep(takes + ms(300));
+                flow.on_prepare_for_sleep(false);
+                let told = *told.lock().unwrap();
+                let what = (case, has_no_threads);
+                assert_eq!(told, is_told.then_some(Trouble::SleptUnlocked), "{what:?}");
+                let locker = flow.state().locker.take();
+                if let Some(mut locker) = locker {
+                    locker.child.kill().expect("kill");
+                    locker.child.wait().expect("wait");
+                }
+            }
+        }
     }
 
     /// The wait is over before logind loses patience, however long it took to ask for the lock.

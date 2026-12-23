@@ -32,6 +32,9 @@ enum Event {
     Unlocked,
     UnlockedOutside,
     SleepNear,
+    /// The machine is awake, and a locker that was about to lock does before anyone else gets
+    /// to do anything. logind has yet to say so.
+    Wakes,
     Resumed,
     /// The connections that may be: lost; subscribed again; what came since is heard, and the
     /// state asked for; and the answer.
@@ -80,7 +83,7 @@ impl Pause {
     }
 }
 
-const EVENTS: [Event; 21] = [
+const EVENTS: [Event; 22] = [
     LockAsked,
     UnlockAsked,
     Locks,
@@ -88,6 +91,7 @@ const EVENTS: [Event; 21] = [
     Unlocked,
     UnlockedOutside,
     SleepNear,
+    Wakes,
     Resumed,
     Lost,
     Subscribed,
@@ -113,6 +117,8 @@ struct Start {
     is_up: bool,
     is_locked: bool,
     held_by: Holds,
+    /// logind never gives the daemon an inhibitor.
+    is_refused: bool,
     /// If there is one, it is about what the threads do at once, and not about connections.
     pause: Option<Pause>,
 }
@@ -200,7 +206,12 @@ struct Sleep {
     since: Option<Instant>,
     /// Whether it was not locked when the machine slept, if it did.
     slept_unlocked: Option<bool>,
+    /// And the daemon had heard that it was locked, or there was no locker that may have
+    /// locked it only then.
     was_locked_throughout: bool,
+    /// The daemon had not heard that it was unlocked, and it was locked again as the machine
+    /// woke up. Nobody can tell.
+    is_beyond_telling: bool,
     /// The user was there after it was announced. The daemon may have seen it locked before.
     was_unlocked: bool,
     /// The daemon had an inhibitor when it was announced.
@@ -209,6 +220,7 @@ struct Sleep {
     is_waited_for: bool,
     /// The daemon heard of it, or read it.
     is_known: bool,
+    has_woken: bool,
 }
 
 struct Model {
@@ -281,7 +293,8 @@ impl Logind for ModelLogind {
     }
 
     fn inhibit(&self, _: &str, _: &str, mode: InhibitMode) -> io::Result<OwnedFd> {
-        if mode == InhibitMode::Delay && model().sleep.get().is_some() {
+        let is_refused = model().start.is_refused || model().sleep.get().is_some();
+        if mode == InhibitMode::Delay && is_refused {
             return Err(io::Error::other("it is about to sleep"));
         }
         Ok(std::fs::File::open("/dev/null")?.into())
@@ -561,7 +574,7 @@ impl Model {
     fn can(&self, event: Event) -> bool {
         let (is_locked, sleep) = (self.is_locked.get(), self.sleep.get());
         if self.is_asleep.get() {
-            return event == Resumed;
+            return event == Resumed || event == Wakes && self.start.is_refused;
         }
         let is_split = self.start.pause.is_some();
         match event {
@@ -578,6 +591,7 @@ impl Model {
             Unlocked => self.can_unlock() && self.locker(HAS_LOCKED).is_some(),
             UnlockedOutside => self.can_unlock(),
             SleepNear => sleep.is_none() && !is_split,
+            Wakes => false,
             Resumed => sleep.is_some(),
             Lost => self.is_any(|line| line.is_subscribed),
             Subscribed => self.is_any(|line| !line.is_subscribed),
@@ -686,12 +700,24 @@ impl Model {
                 self.may_lock.set(true);
                 self.sleep.set(Some(Sleep {
                     since: Some(self.now.get()),
-                    was_locked_throughout: self.is_locked.get(),
+                    was_locked_throughout: self.is_locked.get()
+                        && (self.flow.state().is_locked || !self.flow.locker_running()),
                     has_inhibitor,
                     is_waited_for: has_inhibitor && self.is_heard(&self.logind),
                     ..Sleep::default()
                 }));
                 Self::send(&self.logind, Signal::Sleep(true));
+            }
+            Wakes => {
+                let mut sleep = self.sleep.get().expect("a sleep");
+                sleep.has_woken = true;
+                self.sleep.set(Some(sleep));
+                self.is_asleep.set(false);
+                if self.locker(RUNS).is_some() {
+                    sleep.is_beyond_telling = self.flow.state().is_locked;
+                    self.sleep.set(Some(sleep));
+                    self.apply(Locks);
+                }
             }
             Resumed => {
                 let sleep = self.sleep.take().expect("a sleep");
@@ -756,7 +782,8 @@ impl Model {
 
     /// The machine sleeps once nothing holds that up.
     fn may_sleep(&self) {
-        let Some(mut sleep) = self.sleep.get().filter(|_| !self.is_asleep.get()) else {
+        let sleep = self.sleep.get().filter(|sleep| !sleep.has_woken);
+        let Some(mut sleep) = sleep.filter(|_| !self.is_asleep.get()) else {
             return;
         };
         let since = sleep.since.expect("a time");
@@ -796,7 +823,7 @@ impl Model {
         let is_told = |least: Trouble| told.iter().any(|trouble| *trouble >= least);
         let is_open = sleep.slept_unlocked == Some(true) && !sleep.was_unlocked;
         let is_heard = self.is_heard(&self.logind);
-        if is_open && is_heard && !is_told(Trouble::SleptUnlocked) {
+        if is_open && is_heard && !sleep.is_beyond_telling && !is_told(Trouble::SleptUnlocked) {
             self.is_wrong("the user is not told that it slept unlocked");
         }
         // The daemon does not wait for longer.
@@ -942,7 +969,10 @@ impl Model {
                     .gap
                     .as_ref()
                     .is_some_and(|gap| !gap.is_open());
-                let is_idle = is_told && self.is_heard(&self.logind) && self.is_up.get();
+                let is_idle = is_told
+                    && self.is_heard(&self.logind)
+                    && self.is_up.get()
+                    && !self.start.is_refused;
                 if is_idle && self.sleep.get().is_none() && self.flow.state().sleep.is_none() {
                     self.is_wrong("nothing holds up the next sleep");
                 }
@@ -1016,7 +1046,7 @@ impl Model {
         if self.must_lock.get() && !self.told.lock().unwrap().contains(&Trouble::NotLocking) {
             self.is_wrong("the lock that was asked for did not come");
         }
-        if self.flow.state().sleep.is_none() {
+        if self.flow.state().sleep.is_none() && !self.start.is_refused {
             self.is_wrong("nothing holds up the next sleep");
         }
         // One that has locked and unlocked unheard seems to have yet to lock.
@@ -1133,7 +1163,12 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
     let split = std::env::var("MODEL_SPLIT").map_or(4, |length| length.parse().unwrap());
     let mut starts = Vec::new();
     for is_locked in [false, true] {
-        for held_by in [Holds::Nobody, Holds::Compositor, Holds::Others] {
+        for (held_by, is_refused) in [
+            (Holds::Nobody, false),
+            (Holds::Compositor, false),
+            (Holds::Others, false),
+            (Holds::Nobody, true),
+        ] {
             for (cuts, is_up) in [
                 ((true, false), true),
                 ((false, true), true),
@@ -1144,6 +1179,7 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
                     is_up,
                     is_locked,
                     held_by,
+                    is_refused,
                     pause: None,
                 });
             }
@@ -1167,6 +1203,7 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
                     is_up: true,
                     is_locked: false,
                     held_by: Holds::Nobody,
+                    is_refused: false,
                     pause: Some(Pause { who, point }),
                 };
                 runs.push((start, begun, split));

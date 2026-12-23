@@ -207,7 +207,12 @@ that but the person in front of it. So what the user can do does not depend on i
   name, tells the user, and takes the name once it is free. A bus that is slow to say
   who has it is asked again for 20 s, and what is asked of the daemon meanwhile is kept.
   If it has not said by then, which with the last question takes a minute at most, the
-  daemon goes on as well: two lockers are not as bad as none.
+  daemon goes on as well: two lockers are not as bad as none. If the bus drops the
+  connection that has the name, nobody can ask the daemon for a lock any more, and without
+  the one to logind it cannot hold up sleep. It ends then, once a lock that is on its way
+  has come or 5 s are over, and systemd starts it again. A locked session stays locked
+  meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
+  connection for calls to the compositor is opened anew with the next call.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
@@ -249,7 +254,8 @@ that but the person in front of it. So what the user can do does not depend on i
   while there was no connection, or as more than 4096 signals came in before the bus had
   answered, which are dropped then. The same goes for a new owner. So once it was heard what
   came in until then, the owner is asked for the state, on the same connection, and again,
-  with a growing delay, if the answer does not tell. A signal that tells the state makes the
+  with a growing delay, if the answer does not tell, or 10 s after a question that nobody
+  answers. A signal that tells the state makes the
   question superfluous, and an answer that comes after it is not taken: signals come in
   their order, but the compositor does not send its answers in one order with them.
 
@@ -289,8 +295,10 @@ that but the person in front of it. So what the user can do does not depend on i
 - *Whether the machine slept unlocked* is not known, and nothing tries to find out: no
   clock tells it on every machine. What is known is whether the session was locked
   before the daemon let go of its inhibitor or, if it had none, when it heard of the
-  suspend, which its first look tells if that is over within a second and no locker was
-  started in between. Without that the user is told once the suspend is over, and not before, that
+  suspend. Its first look tells that as well, if it is over well before the compositor would
+  lock by itself (in 1 s, or less if logind waits for less than usual), no locker was started
+  in between, and none was running that had yet to lock. If that look sees no lock, what was
+  heard before does not count. Without that the user is told once the suspend is over, and not before, that
   the computer may have gone to sleep before it was locked. That is told as well of a
   suspend that was called off before the lock came, and of one that the compositor
   locked for in time after the daemon had let go, as it does not say when it did. A lock

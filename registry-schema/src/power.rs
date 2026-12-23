@@ -42,6 +42,16 @@ pub fn inhibitor_holds_for(delay_max: Duration) -> Duration {
     delay_max.saturating_sub(INHIBIT_MARGIN)
 }
 
+/// How long after that, at most, the compositor locks by itself.
+const OWN_LOCK_AFTER: Duration = Duration::from_millis(1500);
+
+/// How long after a sleep was announced the compositor locks if nobody else has, if logind
+/// waits for `delay_max`. The rest is to get its own lock on the screen.
+#[must_use]
+pub fn own_lock_after(delay_max: Duration) -> Duration {
+    OWN_LOCK_AFTER.min(inhibitor_holds_for(delay_max) / 3)
+}
+
 /// What to lock by. Unlike [`Power`], which is what Settings shows, it never takes
 /// a setting that is there but cannot be read for one that says not to lock.
 #[derive(Debug, Clone, PartialEq)]
@@ -279,6 +289,23 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+
+    /// Half of what logind waits, at least, is left to get the lock on the screen.
+    // Mutation check: leave out the third, or the most that it is.
+    #[test]
+    fn the_compositor_locks_well_before_logind_goes_on() {
+        let ms = Duration::from_millis;
+        for (delay_max, after) in [
+            (Duration::ZERO, Duration::ZERO),
+            (ms(500), Duration::ZERO),
+            (ms(2000), ms(500)),
+            (INHIBIT_DELAY_MAX, OWN_LOCK_AFTER),
+            (Duration::from_secs(60), OWN_LOCK_AFTER),
+        ] {
+            assert_eq!(own_lock_after(delay_max), after, "{delay_max:?}");
+        }
+        assert!(own_lock_after(ms(1000)) < ms(200));
+    }
 
     fn with_locker(command: &str) -> Policy {
         Policy {

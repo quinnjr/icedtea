@@ -157,6 +157,35 @@ impl Login {
         Daemon(daemon.spawn().expect("the daemon"))
     }
 
+    /// The daemon, with `sees` told what it sends on each connection to this bus before that
+    /// gets there, and given the connection.
+    fn start_watched(
+        &self,
+        bus_address: &str,
+        sees: impl Fn(&[u8], &UnixStream) + Send + Clone + 'static,
+    ) -> Daemon {
+        let path = self.dir.path().join(format!("watched-{bus_address}"));
+        let watched = UnixListener::bind(&path).expect("a socket");
+        let address = self.bus.address.strip_prefix("unix:path=").expect("a path");
+        let bus = address.split(',').next().expect("a path").to_string();
+        std::thread::spawn(move || {
+            for client in watched.incoming().map_while(Result::ok) {
+                let bus = UnixStream::connect(&bus).expect("the bus");
+                let (from, to) = (client.try_clone(), bus.try_clone());
+                let (from, to) = (from.expect("clone"), to.expect("clone"));
+                let own = client.try_clone().expect("clone");
+                let sees = sees.clone();
+                std::thread::spawn(move || {
+                    pass_on_seen(from, to, Duration::ZERO, |bytes| sees(bytes, &own))
+                });
+                std::thread::spawn(move || pass_on(bus, client, Duration::ZERO));
+            }
+        });
+        let mut daemon = self.command(Stdio::null());
+        daemon.env(bus_address, format!("unix:path={}", path.display()));
+        Daemon(daemon.spawn().expect("the daemon"))
+    }
+
     fn notifications(&self) -> Notifications {
         let told = Notifications::default();
         let path = "/org/freedesktop/Notifications";
@@ -174,7 +203,11 @@ impl Login {
 }
 
 /// What is read from `from`, but later.
-fn pass_on(mut from: UnixStream, mut to: UnixStream, delay: Duration) {
+fn pass_on(from: UnixStream, to: UnixStream, delay: Duration) {
+    pass_on_seen(from, to, delay, |_| {});
+}
+
+fn pass_on_seen(mut from: UnixStream, mut to: UnixStream, delay: Duration, sees: impl Fn(&[u8])) {
     let mut bytes = [0; 4096];
     while let Ok(count @ 1..) = from.read(&mut bytes) {
         std::thread::sleep(delay);
@@ -184,11 +217,18 @@ fn pass_on(mut from: UnixStream, mut to: UnixStream, delay: Duration) {
         if let Some(at) = bytes.windows(ask.len()).position(|part| part == ask) {
             bytes[at] = b'X';
         }
+        sees(bytes);
         if to.write_all(bytes).is_err() {
             break;
         }
     }
     let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+fn has(bytes: &[u8], word: &str) -> bool {
+    bytes
+        .windows(word.len())
+        .any(|part| part == word.as_bytes())
 }
 
 fn wait_for(what: &str, mut is_so: impl FnMut() -> bool) {
@@ -327,6 +367,72 @@ fn a_program_that_takes_the_name_does_not_end_the_locking() {
         bus.name_has_owner(name.try_into().expect("a name"))
             .expect("an answer")
     });
+}
+
+/// Without the connection that has its name nobody can ask it for a lock, and without the one
+/// to logind nothing holds up sleep. It says that it failed, so that it is started again.
+// Mutation check: do not watch one of the two.
+#[test]
+fn a_daemon_that_lost_what_it_is_asked_by_ends() {
+    for (bus, sent) in [
+        ("DBUS_SESSION_BUS_ADDRESS", "RequestName"),
+        ("DBUS_SYSTEM_BUS_ADDRESS", "handle-power-key"),
+    ] {
+        let Some(login) = Login::new() else {
+            eprintln!("{SKIP_MARKER} no dbus-daemon");
+            return;
+        };
+        let found = Arc::<Mutex<Option<UnixStream>>>::default();
+        let sink = Arc::clone(&found);
+        let mut daemon = login.start_watched(bus, move |bytes, conn| {
+            if has(bytes, sent) {
+                *sink.lock().expect("lock") = conn.try_clone().ok();
+            }
+        });
+        let names = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+        let name = icedtea_session::service::SESSION_BUS_NAME;
+        let has_name = || names.name_has_owner(name.try_into().expect("a name"));
+        wait_for("name", || has_name().expect("an answer"));
+        wait_for(sent, || found.lock().expect("lock").is_some());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(daemon.0.try_wait().expect("wait").is_none(), "{sent}");
+        let conn = found.lock().expect("lock").take().expect("a connection");
+        conn.shutdown(std::net::Shutdown::Both).expect("cut");
+        let mut status = None;
+        wait_for("end", || {
+            status = daemon.0.try_wait().expect("wait");
+            status.is_some()
+        });
+        assert_eq!(status.and_then(|status| status.code()), Some(1), "{sent}");
+    }
+}
+
+/// Whoever had the name may be gone by the time that the daemon asks who it is.
+// Mutation check: take that for a failure.
+#[test]
+fn a_name_that_is_free_by_now_is_taken_at_once() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let name = icedtea_session::service::SESSION_BUS_NAME;
+    login.conn.request_name(name).expect("the name");
+    let (conn, released) = (login.conn.clone(), Arc::<Mutex<Option<Instant>>>::default());
+    let at = Arc::clone(&released);
+    let _daemon = login.start_watched("DBUS_SESSION_BUS_ADDRESS", move |bytes, _| {
+        if has(bytes, "GetConnectionUnixProcessID") && at.lock().expect("lock").is_none() {
+            conn.release_name(name).expect("release");
+            *at.lock().expect("lock") = Some(Instant::now());
+        }
+    });
+    wait_for("question", || released.lock().expect("lock").is_some());
+    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    wait_for("owner of the name", || {
+        bus.name_has_owner(name.try_into().expect("a name"))
+            .expect("an answer")
+    });
+    let took = released.lock().expect("lock").expect("a time").elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 /// Here the user hears of it, as there are no settings that name a locker. By itself

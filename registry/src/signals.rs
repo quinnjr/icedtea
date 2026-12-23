@@ -18,7 +18,7 @@ use zbus::export::futures_core::Stream;
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedMatchRule};
 
-use crate::bus::backoff;
+use crate::bus::{PATIENCE, backoff};
 
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
@@ -66,7 +66,7 @@ enum News {
 /// older, as not everyone sends signals and answers in one order.
 #[derive(Debug)]
 pub struct Gap {
-    /// When to ask, if that is not done.
+    /// When to ask, or to ask again if there is no answer by then.
     due: Option<Instant>,
     is_open: bool,
     failures: u32,
@@ -94,8 +94,9 @@ impl Gap {
         self.is_open
     }
 
-    pub fn asked(&mut self) {
-        self.due = None;
+    /// Whoever was asked may never answer, so they are asked again after a while.
+    pub fn asked(&mut self, now: Instant) {
+        self.due = Some(now + PATIENCE + backoff(self.failures));
     }
 
     pub fn told(&mut self) {
@@ -122,8 +123,8 @@ pub struct Signals {
     owner: String,
     /// What came before the bus had answered.
     held: VecDeque<Message>,
-    /// The question whose answer is awaited.
-    asked: Option<NonZeroU32>,
+    /// The questions of which any may still be answered.
+    asked: Vec<NonZeroU32>,
     has_warned: bool,
 }
 
@@ -160,7 +161,7 @@ impl Signals {
             rule: rule.to_owned().into(),
             owner: String::new(),
             held: VecDeque::new(),
-            asked: None,
+            asked: Vec::new(),
             has_warned: false,
         };
         let mut asked = Vec::new();
@@ -221,7 +222,7 @@ impl Signals {
     /// Hear of each until the bus is gone. News of the state may have been missed before, and
     /// when the name gets another owner. So its owner is asked for it with the message that
     /// `ask` makes for them, in the same stream, and again with a growing delay if that does
-    /// not tell, until `hear` says that something told (see [`Gap`]).
+    /// not tell, or they do not answer, until `hear` says that something told (see [`Gap`]).
     pub async fn follow(
         mut self,
         ask: impl Fn(&str) -> zbus::Result<Message>,
@@ -233,8 +234,14 @@ impl Signals {
             let can_ask = self.held.is_empty() && !self.owner.is_empty();
             let due = gap.due().filter(|_| can_ask);
             if due.is_some_and(|due| due <= Instant::now()) {
+                if !self.asked.is_empty() {
+                    tracing::warn!(
+                        name = self.name,
+                        "no answer to how things are; asking again"
+                    );
+                }
                 match self.ask(&ask).await {
-                    Ok(()) => gap.asked(),
+                    Ok(()) => gap.asked(Instant::now()),
                     Err(err) => {
                         tracing::warn!(%err, name = self.name, "cannot ask how things are");
                         gap.failed(Instant::now());
@@ -246,18 +253,19 @@ impl Signals {
                 None => {}
                 Some(None) => return,
                 Some(Some(Ok(News::Owner))) => {
-                    self.asked = None;
+                    self.asked.clear();
                     gap = Gap::new(Instant::now());
                 }
                 Some(Some(Ok(News::Signal(signal)))) => {
                     if hear(Heard::Signal(&signal)) {
-                        self.asked = None;
+                        self.asked.clear();
                         gap.told();
                     }
                 }
                 Some(Some(Ok(News::Answer(answer)))) => {
                     let is_answer = answer.message_type() == Type::MethodReturn;
                     if is_answer && hear(Heard::Answer(&answer)) {
+                        self.asked.clear();
                         gap.told();
                     } else {
                         tracing::warn!(?answer, name = self.name, "not told how things are");
@@ -274,7 +282,7 @@ impl Signals {
     async fn ask(&mut self, ask: impl Fn(&str) -> zbus::Result<Message>) -> zbus::Result<()> {
         let question = ask(&self.owner)?;
         self.conn.send(&question).await?;
-        self.asked = Some(question.primary_header().serial_num());
+        self.asked.push(question.primary_header().serial_num());
         Ok(())
     }
 
@@ -352,9 +360,11 @@ impl Signals {
         }
         let header = message.header();
         if header.message_type() != Type::Signal {
-            let is_answer = self.asked.is_some() && header.reply_serial() == self.asked;
-            if is_answer {
-                self.asked = None;
+            let to = header.reply_serial();
+            let asked = self.asked.iter().position(|asked| Some(*asked) == to);
+            let is_answer = asked.is_some();
+            if let Some(asked) = asked {
+                self.asked.remove(asked);
             }
             // The bus lets nobody but the one who was asked answer, or does so itself.
             return Ok(is_answer.then(|| News::Answer(message.clone())));
@@ -769,6 +779,37 @@ mod tests {
         }
     }
 
+    /// Whoever never answers is asked again, and may answer either question after all.
+    // Mutation checks: do not ask again; take the answer to the last question only.
+    #[test]
+    fn who_does_not_answer_is_asked_again() {
+        for answers in [0, 1] {
+            let (say, said) = mpsc::channel();
+            let bus = Bus::with(move |conn| {
+                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+                let ask = |_: &str| Message::method_call("/", "Tell")?.build(&());
+                let hear = |heard: Heard<'_>| {
+                    let (Heard::Signal(message) | Heard::Answer(message)) = heard;
+                    let _ = say.send(number(message));
+                    true
+                };
+                zbus::block_on(signals.expect("subscribed").follow(ask, hear));
+            });
+            let question = bus.subscribed();
+            bus.answer(&question, &":1.1");
+            let first = bus.call("Tell");
+            let asked = Instant::now();
+            let second = bus.received.recv_timeout(PATIENCE * 2).expect("a call");
+            assert!(asked.elapsed() >= PATIENCE, "{:?}", asked.elapsed());
+            bus.answer([&first, &second][answers], &(7u32,));
+            assert_eq!(said.recv_timeout(SOON), Ok(7), "{answers}");
+            // It is told, so the other answer is of no use any more.
+            bus.answer([&second, &first][answers], &(8u32,));
+            let more = said.recv_timeout(Duration::from_millis(300));
+            assert_eq!(more, Err(mpsc::RecvTimeoutError::Timeout), "{answers}");
+        }
+    }
+
     /// It gives up also while there is one message after the other.
     // Mutation check: never do; do so at once.
     #[test]
@@ -823,7 +864,7 @@ mod tests {
             rule: MatchRule::builder().build().into(),
             owner: String::new(),
             held: VecDeque::new(),
-            asked: None,
+            asked: Vec::new(),
             has_warned: false,
         };
         let server = server.join().expect("a bus");

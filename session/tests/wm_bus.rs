@@ -453,3 +453,51 @@ fn what_was_missed_of_the_lock_is_asked_for() {
     fake.emit_lock_changed(2, false);
     assert_eq!(next(), Ok(false));
 }
+
+/// A connection that the bus dropped is opened anew for the next call. If that takes long, a
+/// call does not wait for it any longer than for an answer, but a later one has it.
+// Mutation checks: keep the one that is gone; wait until there is another; open one for each
+// call that fails.
+#[test]
+fn calls_go_on_after_the_bus_dropped_the_connection() {
+    for takes in [Duration::ZERO, COMPOSITOR_CALL_TIMEOUT * 2] {
+        let fake = match FakeCompositor::spawn(COMPOSITOR_CONTRACT_VERSION, true) {
+            Ok(fake) => fake,
+            Err(err) if err == NO_BUS => {
+                eprintln!("LEXSKIP: {err}");
+                return;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let conns = Arc::<Mutex<Vec<zbus::blocking::Connection>>>::default();
+        let (opened, address) = (Arc::clone(&conns), fake.bus.address.clone());
+        let client = ZbusWmClient::with_connections(move || {
+            if !opened.lock().unwrap().is_empty() {
+                std::thread::sleep(takes);
+            }
+            let bus = zbus::connection::Builder::address(address.as_str())?;
+            let conn = icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)?;
+            opened.lock().unwrap().push(conn.clone());
+            Ok(conn)
+        })
+        .expect("the client");
+        assert_eq!(client.lock_state(), LockState::Locked);
+        let first = conns.lock().unwrap()[0].clone();
+        first.close().expect("cut");
+        let started = Instant::now();
+        let mut seen = client.lock_state();
+        if !takes.is_zero() {
+            assert_eq!(seen, LockState::Unreachable);
+            let took = started.elapsed();
+            assert!(took < COMPOSITOR_CALL_TIMEOUT * 3 / 2, "{took:?}");
+            seen = client.lock_state();
+            if seen == LockState::Unreachable {
+                seen = client.lock_state();
+            }
+        }
+        assert_eq!(seen, LockState::Locked, "{takes:?}");
+        assert_eq!(client.lock_state(), LockState::Locked, "{takes:?}");
+        std::thread::sleep(takes);
+        assert_eq!(conns.lock().unwrap().len(), 2, "{takes:?}");
+    }
+}
