@@ -180,7 +180,7 @@ fn run_daemon() -> ExitCode {
     // is daemon-lifetime, so its handle is deliberately dropped (detached).
     let look_flow = Arc::clone(&flow);
     let lock_flow = Arc::clone(&flow);
-    let look = Box::new(move || look_flow.catch_up_on_the_lock());
+    let look = Box::new(move |screen| look_flow.on_lock_screen(screen));
     let on_change = Box::new(move |locked| lock_flow.on_session_lock_changed(locked));
     match wm.subscribe_lock_changed(look, on_change) {
         Ok(_subscription) => tracing::debug!("compositor SessionLockChanged subscription armed"),

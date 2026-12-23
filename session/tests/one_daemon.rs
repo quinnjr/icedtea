@@ -132,13 +132,19 @@ impl Login {
 
     /// The daemon on a session bus where each answer takes this long.
     fn start_on_slow_bus(&self, delay: Duration) -> Daemon {
+        self.start_with_slow("DBUS_SESSION_BUS_ADDRESS", 0, delay)
+    }
+
+    /// The daemon with this bus as slow as that on each connection after so many.
+    fn start_with_slow(&self, bus_address: &str, after: usize, delay: Duration) -> Daemon {
         let path = self.dir.path().join("slow-bus");
         let _ = std::fs::remove_file(&path);
         let slow = UnixListener::bind(&path).expect("a socket");
         let address = self.bus.address.strip_prefix("unix:path=").expect("a path");
         let bus = address.split(',').next().expect("a path").to_string();
         std::thread::spawn(move || {
-            for client in slow.incoming().map_while(Result::ok) {
+            for (i, client) in slow.incoming().map_while(Result::ok).enumerate() {
+                let delay = if i < after { Duration::ZERO } else { delay };
                 let bus = UnixStream::connect(&bus).expect("the bus");
                 let (from, to) = (client.try_clone(), bus.try_clone());
                 let (from, to) = (from.expect("clone"), to.expect("clone"));
@@ -147,10 +153,7 @@ impl Login {
             }
         });
         let mut daemon = self.command(Stdio::null());
-        daemon.env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", path.display()),
-        );
+        daemon.env(bus_address, format!("unix:path={}", path.display()));
         Daemon(daemon.spawn().expect("the daemon"))
     }
 
@@ -338,6 +341,36 @@ fn a_lock_that_is_asked_for_while_the_daemon_starts_is_not_lost() {
     login.inhibited.1.store(true, Ordering::Relaxed);
     let _daemon = login.start();
     wait_for("inhibitors", || login.inhibits() == 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while told.0.lock().expect("lock").is_empty() {
+        assert!(Instant::now() < deadline, "the lock was lost");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Nobody can ask for a lock before the daemon hears logind, however long that takes.
+// Mutation check: do not wait for that before the name is claimed, or not for long.
+#[test]
+fn a_lock_that_is_asked_for_at_once_is_not_lost() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let told = login.notifications();
+    // The first is for calls, which have a limit.
+    let slow = Duration::from_millis(500);
+    let _daemon = login.start_with_slow("DBUS_SYSTEM_BUS_ADDRESS", 1, slow);
+    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let name = icedtea_session::service::SESSION_BUS_NAME;
+    wait_for("daemon", || {
+        let owner = bus.name_has_owner(name.try_into().expect("a name"));
+        owner.expect("an answer")
+    });
+    let session = "org.freedesktop.login1.Session";
+    let sent = login
+        .conn
+        .emit_signal(None::<&str>, SESSION_PATH, session, "Lock", &());
+    sent.expect("emit");
     let deadline = Instant::now() + Duration::from_secs(5);
     while told.0.lock().expect("lock").is_empty() {
         assert!(Instant::now() < deadline, "the lock was lost");

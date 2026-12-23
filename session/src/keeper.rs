@@ -18,6 +18,7 @@ use icedtea_contract::LockScreenState;
 pub(crate) use icedtea_registry_schema::power::backoff;
 
 use crate::wm_client::LockScreen;
+use crate::world;
 
 /// How often to look for a compositor that is being restarted.
 const RECONNECT_POLL: Duration = Duration::from_secs(1);
@@ -61,6 +62,8 @@ struct News {
     /// The session is to be locked, by the locker of this generation if one was
     /// started for it.
     lock_requested: Option<Option<u64>>,
+    /// That one ran before.
+    is_running: bool,
     /// That was asked for by more than the idle timeout.
     insisted: bool,
     /// Whether the user came back since the idle timeout, if either happened.
@@ -71,6 +74,8 @@ struct News {
     locked: bool,
     retry_now: bool,
     exited: Option<Exit>,
+    /// The locker of this generation has locked, and that is over.
+    unlocked: Option<u64>,
 }
 
 /// Wakes the keeper, and tells it why.
@@ -102,16 +107,25 @@ impl Bell {
     }
 
     /// The session is to be locked, and `locker` was started for that. If none
-    /// was, there may still be one that runs: it may be about to lock, or have
-    /// just unlocked. `is_idle` is whether only the idle timeout wants it.
+    /// was, there may still be one that runs. `is_idle` is whether only the idle timeout wants it.
     pub fn lock_requested(&self, locker: Option<u64>, is_idle: bool) {
+        self.request(locker, false, is_idle);
+    }
+
+    fn request(&self, locker: Option<u64>, is_running: bool, is_idle: bool) {
         self.ring(|news| {
             news.lock_requested = Some(locker);
+            news.is_running = is_running;
             news.insisted |= !is_idle;
             // That was the lock before.
             news.locked = false;
             news.called_off = false;
         });
+    }
+
+    /// The session is to be locked, and this locker, which ran before, is about to.
+    pub fn lock_requested_of(&self, locker: u64, is_idle: bool) {
+        self.request(Some(locker), true, is_idle);
     }
 
     /// The idle timeout is over, and logind is about to be asked for the lock.
@@ -145,6 +159,11 @@ impl Bell {
         self.ring(|news| news.retry_now = true);
     }
 
+    /// The session was locked since this locker was started, and is not any more.
+    pub fn unlocked(&self, generation: u64) {
+        self.ring(|news| news.unlocked = Some(generation));
+    }
+
     /// The locker ended after `lived`, and did or did not unlock.
     pub fn locker_exited(
         &self,
@@ -161,6 +180,11 @@ impl Bell {
                 unlocked,
             });
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rung(&self) -> bool {
+        self.news.lock().unwrap().changed
     }
 
     /// Whether a lock was asked for that the keeper has yet to hear of, and now will not.
@@ -220,7 +244,7 @@ pub struct Keeper {
     has_failed: bool,
     /// Whether the locker that runs was started with another command than `locker`.
     is_other: bool,
-    /// The locker that the last request started.
+    /// The locker that is for the last request: started by it or since, or about to lock then.
     requested: Option<u64>,
     /// The last locker that unlocked. It may have done so before it is heard that
     /// it was requested.
@@ -270,7 +294,7 @@ impl Keeper {
     /// Wait for news, and take it in.
     pub fn wait(&mut self, bell: &Bell, timeout: Option<Duration>) {
         let news = bell.wait(timeout);
-        self.hear(&news, Instant::now());
+        self.hear(&news, world::now());
     }
 
     fn hear(&mut self, news: &News, now: Instant) {
@@ -284,7 +308,8 @@ impl Keeper {
             self.is_idle = !news.insisted && (self.attempts == 0 || self.is_idle);
             self.has_failed = false;
             // The one that runs is no attempt of the locker that is set since.
-            let is_no_attempt = locker.is_none() && news.tried.is_none() && self.is_other;
+            let is_new = locker.is_some() && !news.is_running;
+            let is_no_attempt = !is_new && news.tried.is_none() && self.is_other;
             self.attempts = match is_over {
                 true => 0,
                 false => LOCK_ATTEMPTS + u32::from(is_no_attempt),
@@ -292,15 +317,21 @@ impl Keeper {
             self.requested = locker;
             self.retry();
         }
-        if let Some(exit) = &news.exited {
+        let exited = news.exited.as_ref();
+        let has_unlocked = exited.filter(|exit| exit.unlocked);
+        let has_unlocked = has_unlocked.map(|exit| exit.generation);
+        for unlocked in news.unlocked.into_iter().chain(has_unlocked) {
+            self.unlocked = Some(unlocked);
+            // If it was started for the lock that is asked for, there was one.
+            if self.requested == Some(unlocked) {
+                self.attempts = 0;
+            }
+        }
+        if let Some(exit) = exited {
             self.foreign = false;
             self.exited = true;
             if exit.unlocked {
-                self.unlocked = Some(exit.generation);
-                // If it was started for the lock that is asked for, there was one.
-                if self.requested == Some(exit.generation) {
-                    self.attempts = 0;
-                }
+                // There is no more to it.
             } else if exit.lived >= STARTED && !(self.is_idle && self.attempts > 0) {
                 self.retry();
             } else if exit.command == self.locker {
@@ -327,6 +358,11 @@ impl Keeper {
     pub fn failed(&mut self, now: Instant) {
         self.retry_at = Some(now + backoff(self.failures));
         self.failures += 1;
+    }
+
+    /// This one was started, as [`Next::Spawn`] said. It is for the lock that is asked for.
+    pub fn started(&mut self, locker: u64) {
+        self.requested = Some(locker);
     }
 
     /// One that starts a locker for a lock that was asked for.

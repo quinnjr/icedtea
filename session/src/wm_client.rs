@@ -16,7 +16,8 @@ use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
 use icedtea_registry::bus::PATIENCE;
-use icedtea_registry::signals::Signals;
+use icedtea_registry::signals::{Heard, Signals};
+use zbus::Message;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
@@ -133,9 +134,9 @@ pub trait WmClient {
     /// (`false`), never a panic.
     fn quit(&self) -> bool;
     /// Subscribe to the compositor's `SessionLockChanged(bool)` signal,
-    /// invoking `on_change(locked)` on a dedicated thread for every change. Each time that
-    /// it is subscribed, some may have been missed before, and it calls `look` first, again
-    /// until that returns that it could.
+    /// invoking `on_change(locked)` on a dedicated thread for every change. Some may have
+    /// been missed before it is subscribed, each time, so it then calls `on_look` with how
+    /// things are, unless a change told that first.
     ///
     /// Provided (rather than required) so existing test doubles — including
     /// ones a sibling owns — compile unchanged; a double that does not model
@@ -145,7 +146,7 @@ pub trait WmClient {
     /// a matching logind `Unlock`.
     fn subscribe_lock_changed(
         &self,
-        _look: Box<dyn FnMut() -> bool + Send + 'static>,
+        _on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         _on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         Err(io::Error::other(
@@ -276,6 +277,14 @@ impl ZbusWmClient {
     }
 }
 
+/// What an answer to `LockScreen` says, if it is one.
+fn lock_screen_of(reply: &Message) -> Option<LockScreen> {
+    match reply.body().deserialize::<(bool, u8)>().ok()? {
+        (false, _) => Some(LockScreen::Unlocked),
+        (true, state) => LockScreenState::from_wire(state).map(LockScreen::Locked),
+    }
+}
+
 impl WmClient for ZbusWmClient {
     /// One decode path: [`Self::lock_state`] owns the timeout and the
     /// call/decode logging, and this collapses its tri-state to the bool the
@@ -309,15 +318,8 @@ impl WmClient for ZbusWmClient {
     }
 
     fn lock_screen(&self) -> LockScreen {
-        let state = self
-            .call(LOCK_SCREEN_MEMBER)
-            .and_then(|reply| reply.body().deserialize::<(bool, u8)>());
-        match state {
-            Ok((false, _)) => LockScreen::Unlocked,
-            Ok((true, state)) => match LockScreenState::from_wire(state) {
-                Some(state) => LockScreen::Locked(state),
-                None => LockScreen::Unreachable,
-            },
+        match self.call(LOCK_SCREEN_MEMBER) {
+            Ok(reply) => lock_screen_of(&reply).unwrap_or(LockScreen::Unreachable),
             Err(err) => {
                 tracing::debug!(%err, "the compositor does not tell whether it is locked");
                 LockScreen::Unreachable
@@ -354,13 +356,13 @@ impl WmClient for ZbusWmClient {
 
     fn subscribe_lock_changed(
         &self,
-        mut look: Box<dyn FnMut() -> bool + Send + 'static>,
+        mut on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         mut on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         let connect = Arc::clone(&self.connect);
         std::thread::Builder::new()
             .name("icedtea-session-wm-lock".to_string())
-            .spawn(move || supervise_lock_changed_loop(&connect, &mut *look, &mut *on_change))
+            .spawn(move || supervise_lock_changed_loop(&connect, &mut *on_look, &mut *on_change))
     }
 }
 
@@ -377,13 +379,17 @@ impl WmClient for ZbusWmClient {
 /// own (see [`Signals`]).
 fn supervise_lock_changed_loop(
     connect: &Connect,
-    look: &mut (dyn FnMut() -> bool + Send),
+    on_look: &mut (dyn FnMut(LockScreen) + Send),
     on_change: &mut (dyn FnMut(bool) + Send),
 ) {
     let mut backoff = LOCK_CHANGED_BACKOFF;
     loop {
         let ended = connect().and_then(|conn| {
-            zbus::block_on(run_lock_changed_loop_on(conn.into_inner(), look, on_change))
+            zbus::block_on(run_lock_changed_loop_on(
+                conn.into_inner(),
+                on_look,
+                on_change,
+            ))
         });
         match ended {
             Ok(()) => {
@@ -402,8 +408,8 @@ fn supervise_lock_changed_loop(
 /// Subscribe to `org.icedtea.Compositor`'s `SessionLockChanged(bool)` on
 /// `conn` and forward every change to `on_change`.
 ///
-/// Changes may have been missed by then, so `look` is called first, and again until it says
-/// that it could (see [`Signals::follow`]).
+/// Changes may have been missed by then, so `on_look` is called with what `LockScreen` says,
+/// unless a change tells that first (see [`Signals::follow`]).
 ///
 /// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
 /// `SessionLockChanged(false)` would drive the locker down. Bodies that are
@@ -411,7 +417,7 @@ fn supervise_lock_changed_loop(
 /// private bus.
 pub async fn run_lock_changed_loop_on(
     conn: zbus::Connection,
-    look: &mut (dyn FnMut() -> bool + Send),
+    on_look: &mut (dyn FnMut(LockScreen) + Send),
     on_change: &mut (dyn FnMut(bool) + Send),
 ) -> zbus::Result<()> {
     let rule = zbus::MatchRule::builder()
@@ -422,14 +428,23 @@ pub async fn run_lock_changed_loop_on(
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
     let signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, Some(PATIENCE)).await?;
-    let hear = |message: &zbus::Message| {
-        let change = message.body().deserialize::<(u64, bool)>();
-        if let Ok((_seq, locked)) = change {
-            on_change(locked);
-        }
-        change.is_ok()
+    let ask = |compositor: &str| {
+        Message::method_call(COMPOSITOR_PATH, LOCK_SCREEN_MEMBER)?
+            .destination(compositor.to_string())?
+            .interface(COMPOSITOR_IFACE)?
+            .build(&())
     };
-    signals.follow(look, hear).await;
+    let hear = |heard: Heard<'_>| match heard {
+        Heard::Signal(message) => {
+            let change = message.body().deserialize::<(u64, bool)>();
+            if let Ok((_seq, locked)) = change {
+                on_change(locked);
+            }
+            change.is_ok()
+        }
+        Heard::Answer(answer) => lock_screen_of(answer).map(&mut *on_look).is_some(),
+    };
+    signals.follow(ask, hear).await;
     Ok(())
 }
 
@@ -515,7 +530,7 @@ impl WmClient for RecordingWm {
 
     fn subscribe_lock_changed(
         &self,
-        _look: Box<dyn FnMut() -> bool + Send + 'static>,
+        _on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
         on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         self.record(WmCall::SubscribeLockChanged);
@@ -597,7 +612,7 @@ mod tests {
     fn recording_wm_records_the_lock_changed_subscription() {
         let wm = RecordingWm::new(false);
         let handle = wm
-            .subscribe_lock_changed(Box::new(|| true), Box::new(|_| {}))
+            .subscribe_lock_changed(Box::new(|_| {}), Box::new(|_| {}))
             .expect("the double supports subscriptions");
         assert_eq!(wm.calls(), vec![WmCall::SubscribeLockChanged]);
         drop(handle);
@@ -621,7 +636,7 @@ mod tests {
         let sink = Arc::clone(&got);
         let handle = wm
             .subscribe_lock_changed(
-                Box::new(|| true),
+                Box::new(|_| {}),
                 Box::new(move |locked| {
                     sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
                 }),
