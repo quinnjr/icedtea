@@ -192,8 +192,8 @@ that but the person in front of it. So what the user can do does not depend on i
   that somebody else started gets a second to show. It takes the compositor's word
   for whether a locker unlocked, not the exit code: an unlocked session after a
   locker ended means that it unlocked only if the compositor locked in the meantime,
-  which it counts (`LockCount()`). If it was started again since, its count says nothing, and
-  the locker has unlocked only if it was seen to lock. A locker that ended in good order without that may
+  which it counts (`LockCount()`). If it was started again since, or did not tell, its count
+  says nothing, and the locker has unlocked only if it was seen to lock. A locker that ended in good order without that may
   have left a process in the background that is yet to lock, and has the same 60 s
   for it. Lockers that put themselves in
   the background stay its children, so that it can end them too. One that it did
@@ -276,7 +276,13 @@ that but the person in front of it. So what the user can do does not depend on i
   another.
 
   An unlock that is heard is about the locker that was the last one then. What is done about
-  it, and what a look saw, never touches one that was started since.
+  it, and what a look saw, never touches one that was started since, unless that is another
+  attempt at a lock that was called off.
+
+  Only an answer of the compositor counts. If there is none, a locker is neither ended nor
+  taken to have unlocked. After news of an unlock it is asked again each second. An `Unlock`
+  of logind that comes meanwhile does nothing, and a lock that was asked for meanwhile may
+  come once more after the unlock.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or

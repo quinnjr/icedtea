@@ -5,7 +5,7 @@ use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 
 use crate::flow::LockerChild;
 
@@ -15,6 +15,9 @@ pub(crate) trait World {
     fn sleep(&self, duration: Duration);
     fn start(&self, work: Box<dyn FnOnce()>);
     fn spawn_locker(&self) -> Box<dyn LockerChild + Send>;
+    fn children(&self) -> Vec<Pid>;
+    fn end_child(&self, child: Pid);
+    fn is_child_gone(&self, child: Pid) -> bool;
 }
 
 #[cfg(test)]
@@ -66,6 +69,32 @@ pub(crate) fn spawn_locker(command: &mut Command) -> io::Result<Box<dyn LockerCh
     Ok(Box::new(command.spawn()?))
 }
 
+/// The processes whose parent we are.
+pub(crate) fn children() -> Vec<Pid> {
+    #[cfg(test)]
+    if let Some(other) = other() {
+        return other.children();
+    }
+    let own = std::process::id();
+    let parent_of = |stat: String| {
+        // The name before that may have spaces and parentheses.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+    };
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    processes
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.ok().and_then(parent_of) == Some(own)
+        })
+        .filter_map(Pid::from_raw)
+        .collect()
+}
+
 /// Whether this group may be killed. Never group 1: `kill(-1)` is for every process that the
 /// user has, the whole login.
 fn may_be_ended(group: Pid) -> bool {
@@ -82,6 +111,23 @@ pub(crate) fn end_group(group: Pid) -> Result<(), rustix::io::Errno> {
         return Ok(());
     }
     kill_process_group(group, Signal::KILL)
+}
+
+pub(crate) fn end_child(child: Pid) {
+    #[cfg(test)]
+    if let Some(other) = other() {
+        return other.end_child(child);
+    }
+    let _ = kill_process(child, Signal::KILL);
+}
+
+/// Whether this child has ended. It is reaped then.
+pub(crate) fn is_child_gone(child: Pid) -> bool {
+    #[cfg(test)]
+    if let Some(other) = other() {
+        return other.is_child_gone(child);
+    }
+    !matches!(waitpid(Some(child), WaitOptions::NOHANG), Ok(None))
 }
 
 #[cfg(test)]
