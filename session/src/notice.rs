@@ -64,6 +64,8 @@ pub enum Trouble {
     LockerRemembered,
     /// The daemon does not answer whoever asks it for a lock, and says so in its place.
     NoAnswer,
+    /// There is no daemon, as whoever asks it for a lock says in its place.
+    NoDaemon,
     /// Another program has the name that `icedtea-session lock` calls.
     NameTaken,
     /// The machine may have slept the last time without being locked before.
@@ -80,10 +82,11 @@ pub enum Trouble {
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 9] = [
+    pub const ALL: [Trouble; 10] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
         Self::NoAnswer,
+        Self::NoDaemon,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
@@ -101,7 +104,11 @@ impl Trouble {
             | Self::LockerDamaged
             | Self::LockerRemembered
             | Self::PolicyDamaged => true,
-            Self::NotLocking | Self::SleptUnlocked | Self::NameTaken | Self::NoAnswer => false,
+            Self::NotLocking
+            | Self::SleptUnlocked
+            | Self::NameTaken
+            | Self::NoAnswer
+            | Self::NoDaemon => false,
         }
     }
 
@@ -144,6 +151,9 @@ impl Trouble {
             }
             Self::NoAnswer => {
                 "Look at the screen before you leave. What locks it does not answer. It may still lock."
+            }
+            Self::NoDaemon => {
+                "Try again in a moment, and look at the screen before you leave. What locks it is not running."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."

@@ -384,6 +384,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
 | A second session daemon is started | it exits, and the first goes on |
+| It hangs, or ends, as someone asks it for a lock | whoever asked tells the user, after 5 s at most, that the screen may not be locked |
+| It is not running as someone asks it for a lock | whoever asked tells the user that the screen is not locked |
 | Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |

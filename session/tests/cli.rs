@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, SESSION_CLI_NO_ANSWER};
 use icedtea_session::logind::{LogindCall, RecordingLogind};
+use icedtea_session::notice::Trouble;
 use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall};
 
@@ -168,38 +169,77 @@ impl Notifications {
     }
 }
 
+/// What there is besides the session daemon: whether it is locked, and what is shown.
+struct Desktop {
+    bus: support::PrivateBus,
+    is_locked: Arc<AtomicBool>,
+    shown: Arc<Mutex<Vec<String>>>,
+    _served: zbus::blocking::Connection,
+}
+
+impl Desktop {
+    fn new() -> Option<Self> {
+        let Some(bus) = support::spawn() else {
+            eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
+            return None;
+        };
+        let is_locked = Arc::new(AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let served = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
+            .and_then(|b| {
+                let shown = Notifications(Arc::clone(&shown));
+                b.serve_at("/org/freedesktop/Notifications", shown)
+            })
+            .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
+            .and_then(|b| b.name("org.freedesktop.Notifications"))
+            .and_then(|b| b.build())
+            .expect("a desktop");
+        Some(Self {
+            bus,
+            is_locked,
+            shown,
+            _served: served,
+        })
+    }
+
+    /// A session daemon that hangs.
+    fn daemon(&self, asked: &Arc<AtomicU32>) -> zbus::blocking::Connection {
+        zbus::blocking::connection::Builder::address(self.bus.address.as_str())
+            .and_then(|b| b.serve_at(SESSION_PATH, Hangs(Arc::clone(asked))))
+            .and_then(|b| b.name(SESSION_BUS_NAME))
+            .and_then(|b| b.build())
+            .expect("a daemon")
+    }
+
+    fn lock(&self) -> Command {
+        let mut lock = Command::new(env!("CARGO_BIN_EXE_icedtea-session"));
+        lock.arg("lock")
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.bus.address)
+            .stderr(std::process::Stdio::piped());
+        lock
+    }
+
+    /// What was shown since the last time.
+    fn shown(&self) -> Vec<String> {
+        std::mem::take(&mut *self.shown.lock().expect("not poisoned"))
+    }
+}
+
 /// It ends, says that it is not known, and asks for the lock only once. If the screen is locked
 /// after all, that is what it says.
 // Mutation checks: no limit; exit 0; ask again; do not ask the compositor; tell nobody.
 #[test]
 fn a_lock_that_the_daemon_does_not_answer_is_not_waited_for_for_ever() {
-    let Some(bus) = support::spawn() else {
-        eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
+    let Some(desktop) = Desktop::new() else {
         return;
     };
     let asked = Arc::new(AtomicU32::new(0));
-    let is_locked = Arc::new(AtomicBool::new(false));
-    let shown = Arc::new(Mutex::new(Vec::new()));
-    let _served = zbus::blocking::connection::Builder::address(bus.address.as_str())
-        .and_then(|b| b.serve_at(SESSION_PATH, Hangs(Arc::clone(&asked))))
-        .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
-        .and_then(|b| {
-            let shown = Notifications(Arc::clone(&shown));
-            b.serve_at("/org/freedesktop/Notifications", shown)
-        })
-        .and_then(|b| b.name(SESSION_BUS_NAME))
-        .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
-        .and_then(|b| b.name("org.freedesktop.Notifications"))
-        .and_then(|b| b.build())
-        .expect("a session");
+    let _daemon = desktop.daemon(&asked);
     for locked in [false, true] {
-        is_locked.store(locked, Ordering::SeqCst);
+        desktop.is_locked.store(locked, Ordering::SeqCst);
         let start = Instant::now();
-        let output = Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
-            .arg("lock")
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
-            .output()
-            .expect("run it");
+        let output = desktop.lock().output().expect("run it");
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "it was waited for"
@@ -209,7 +249,53 @@ fn a_lock_that_the_daemon_does_not_answer_is_not_waited_for_for_ever() {
         assert_eq!(output.status.code(), Some(i32::from(code)), "{output:?}");
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(said.contains("not known to be locked"), !locked, "{said}");
-        let shown = std::mem::take(&mut *shown.lock().expect("not poisoned"));
+        let shown = desktop.shown();
         assert_eq!(shown.len(), usize::from(!locked), "{shown:?}");
     }
+}
+
+/// The daemon has the request, and is gone before it answers: it may have seen to that.
+// Mutation check: take it for a refusal.
+#[test]
+fn a_daemon_that_ends_with_the_request_may_have_locked() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let asked = Arc::new(AtomicU32::new(0));
+    let daemon = desktop.daemon(&asked);
+    let start = Instant::now();
+    let lock = desktop.lock().spawn().expect("run it");
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "not asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    daemon.close().expect("it ends");
+    let output = lock.wait_with_output().expect("it ends");
+    let code = i32::from(SESSION_CLI_NO_ANSWER);
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert_eq!(desktop.shown(), [Trouble::NoAnswer.title()]);
+}
+
+/// Nobody has the request then, and the user is told that it is not locked, unless it is.
+// Mutation checks: tell nobody; say that it may still lock; do not ask the compositor; tell of
+// other requests as well.
+#[test]
+fn a_lock_without_a_daemon_tells_the_user() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    for locked in [false, true] {
+        desktop.is_locked.store(locked, Ordering::SeqCst);
+        let status = desktop.lock().status().expect("run it");
+        assert_eq!(status.code(), Some(i32::from(!locked)), "{status}");
+        let title = Trouble::NoDaemon.title().to_string();
+        assert_eq!(desktop.shown(), Vec::from_iter((!locked).then_some(title)));
+    }
+    desktop.is_locked.store(false, Ordering::SeqCst);
+    let mut other = Command::new(env!("CARGO_BIN_EXE_icedtea-session"));
+    other
+        .arg("suspend")
+        .env("DBUS_SESSION_BUS_ADDRESS", &desktop.bus.address);
+    assert_eq!(other.status().expect("run it").code(), Some(1));
+    assert_eq!(desktop.shown(), Vec::<String>::new());
 }

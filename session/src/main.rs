@@ -85,6 +85,7 @@ fn call_session(member: &str) -> ExitCode {
     );
     match result {
         Err(err) if bus::is_timeout(&err) || has_ended(&err) => no_answer(is_lock),
+        Err(err) if is_lock && is_missing(&err) => no_daemon(),
         result => call_outcome(result.map(|_| ())),
     }
 }
@@ -99,20 +100,48 @@ fn has_ended(err: &zbus::Error) -> bool {
     matches!(err, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.NoReply")
 }
 
+/// Whether there is no daemon, so that nobody has the request.
+fn is_missing(err: &zbus::Error) -> bool {
+    let names = [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    ];
+    matches!(err, zbus::Error::MethodError(name, ..) if names.contains(&name.as_str()))
+}
+
 /// The daemon hangs, but has the request, and may still do it. It is not asked again.
 fn no_answer(is_lock: bool) -> ExitCode {
-    // Somebody else may have locked, or it did and hangs only since.
-    if is_lock && ZbusWmClient::new().is_ok_and(|wm| wm.is_locked()) {
+    if is_lock && is_locked_all_the_same() {
         return ExitCode::SUCCESS;
     }
     tracing::error!("no answer from the session daemon; it may still do what it was asked for");
     if is_lock {
         eprintln!("The screen is not known to be locked. It may still lock.");
-        if let Err(err) = notice::show_once(Trouble::NoAnswer) {
-            tracing::error!(%err, "cannot tell the user");
-        }
+        warn_the_user(Trouble::NoAnswer);
     }
     ExitCode::from(icedtea_contract::SESSION_CLI_NO_ANSWER)
+}
+
+/// Nobody is there to lock, or to say so.
+fn no_daemon() -> ExitCode {
+    if is_locked_all_the_same() {
+        return ExitCode::SUCCESS;
+    }
+    tracing::error!("there is no session daemon; the screen is not locked");
+    warn_the_user(Trouble::NoDaemon);
+    ExitCode::FAILURE
+}
+
+/// Somebody else may have locked, or the daemon did and hangs or is gone only since.
+fn is_locked_all_the_same() -> bool {
+    ZbusWmClient::new().is_ok_and(|wm| wm.is_locked())
+}
+
+/// We are gone after that, and nobody takes it away again but the user.
+fn warn_the_user(trouble: Trouble) {
+    if let Err(err) = notice::show_once(trouble) {
+        tracing::error!(%err, "cannot tell the user");
+    }
 }
 
 /// Map a session method's result to an exit code: a successful call exits `0`,
