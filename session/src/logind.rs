@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use icedtea_registry::signals::{Signals, keep};
+use icedtea_registry::signals::{Signal, Signals, forget, keep};
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
 use zbus::blocking::Connection;
@@ -683,6 +683,9 @@ pub fn classify_signal(
 pub trait LogindEvents: Send + Sync {
     /// `PrepareForSleep(true)` is imminent sleep, `false` is resume.
     fn prepare_for_sleep(&self, going_to_sleep: bool);
+    /// Someone says that sleep is imminent, but it is not known yet whether that is logind.
+    /// If it is, [`Self::prepare_for_sleep`] follows once it is known.
+    fn sleep_claimed(&self);
     /// An explicit `Session.Lock` (an external lock, or our own `Lock()` call).
     fn lock(&self);
     /// An explicit `Session.Unlock`.
@@ -769,7 +772,7 @@ fn supervise_signal_loop(
         || {
             let bus = zbus::connection::Builder::system()?;
             let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
-            let signals = zbus::block_on(subscribe(conn.inner(), &session_path))?;
+            let signals = zbus::block_on(subscribe(conn.into_inner(), &session_path))?;
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
@@ -851,7 +854,7 @@ pub async fn run_signal_loop_on(
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    let signals = subscribe(&conn, session_path).await?;
+    let signals = subscribe(conn, session_path).await?;
     dispatch(signals, session_path, events).await
 }
 
@@ -866,26 +869,38 @@ fn classify(message: &Message, session_path: &str) -> Option<LogindSignal> {
 }
 
 /// What to do with a signal as long as it is not known who logind is. To lock once too often
-/// does no harm, so what has us lock is believed of anyone. All else is kept, but for what
-/// is out of date with that: an unlock from before must not undo the lock later.
-fn unsure(kept: &mut VecDeque<Message>, message: Message, session_path: &str) -> Option<Message> {
-    match classify(&message, session_path)? {
-        LogindSignal::Lock => {
-            kept.retain(|kept| classify(kept, session_path) != Some(LogindSignal::Unlock));
-            Some(message)
+/// does no harm, so what has us lock is told at once of anyone. All but the lock itself is
+/// kept as well, the last of each kind, for whoever it is from. A lock only outdates an
+/// unlock from before, which must not undo it later.
+fn unsure(kept: &mut VecDeque<Message>, message: &Message, session_path: &str) -> bool {
+    let is_unlock = |kept: &Message| classify(kept, session_path) == Some(LogindSignal::Unlock);
+    match classify(message, session_path) {
+        Some(LogindSignal::Lock) => {
+            forget(kept, message, is_unlock);
+            true
         }
-        LogindSignal::PrepareForSleep if message.body().deserialize().is_ok_and(|sleep| sleep) => {
-            kept.clear();
-            Some(message)
+        Some(LogindSignal::Unlock) => {
+            keep(kept, message, is_unlock);
+            false
         }
-        LogindSignal::PrepareForSleep | LogindSignal::Unlock => keep(kept, message),
+        Some(LogindSignal::PrepareForSleep) => {
+            let Ok(going_to_sleep) = message.body().deserialize::<bool>() else {
+                return false;
+            };
+            keep(kept, message, |kept| {
+                classify(kept, session_path) == Some(LogindSignal::PrepareForSleep)
+                    && kept.body().deserialize() == Ok(going_to_sleep)
+            });
+            going_to_sleep
+        }
+        None => false,
     }
 }
 
 async fn subscribe(
-    conn: &zbus::Connection,
+    conn: zbus::Connection,
     session_path: &OwnedObjectPath,
-) -> zbus::Result<Signals<impl FnMut(&mut VecDeque<Message>, Message) -> Option<Message> + use<>>> {
+) -> zbus::Result<Signals<impl FnMut(&mut VecDeque<Message>, &Message) -> bool + use<>>> {
     // One rule per connection: logind sends both Manager and Session signals
     // from the same well-known sender, so dispatch is by interface/path below.
     let rule = zbus::MatchRule::builder()
@@ -893,35 +908,41 @@ async fn subscribe(
         .sender(LOGIND_BUS_NAME)?
         .build();
     let session = session_path.clone();
-    let unsure = move |kept: &mut VecDeque<Message>, message| unsure(kept, message, &session);
+    let unsure =
+        move |kept: &mut VecDeque<Message>, message: &Message| unsure(kept, message, &session);
     Signals::subscribe(conn, LOGIND_BUS_NAME, rule, unsure).await
 }
 
 async fn dispatch(
-    mut signals: Signals<impl FnMut(&mut VecDeque<Message>, Message) -> Option<Message>>,
+    mut signals: Signals<impl FnMut(&mut VecDeque<Message>, &Message) -> bool>,
     session_path: &OwnedObjectPath,
     events: SharedLogindEvents,
 ) -> zbus::Result<()> {
-    while let Some(message) = signals.next().await {
-        let message = match message {
-            Ok(message) => message,
+    while let Some(signal) = signals.next().await {
+        let signal = match signal {
+            Ok(signal) => signal,
             Err(err) => {
                 tracing::warn!(%err, "logind signal stream error");
                 continue;
             }
         };
-        let signal = classify(&message, session_path);
-        match signal {
-            Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
-                Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),
-                Err(err) => tracing::warn!(%err, "PrepareForSleep body decode failed"),
-            },
-            Some(LogindSignal::Lock) => events.lock(),
-            Some(LogindSignal::Unlock) => events.unlock(),
-            None => {}
-        }
+        tell(&signal, session_path, &*events);
     }
     Ok(())
+}
+
+fn tell(signal: &Signal, session_path: &str, events: &dyn LogindEvents) {
+    let message = &signal.message;
+    match classify(message, session_path) {
+        Some(LogindSignal::PrepareForSleep) => match message.body().deserialize::<bool>() {
+            Ok(true) if !signal.is_genuine => events.sleep_claimed(),
+            Ok(going_to_sleep) => events.prepare_for_sleep(going_to_sleep),
+            Err(err) => tracing::warn!(%err, "PrepareForSleep body decode failed"),
+        },
+        Some(LogindSignal::Lock) => events.lock(),
+        Some(LogindSignal::Unlock) => events.unlock(),
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -929,7 +950,8 @@ mod tests {
     use super::*;
 
     /// Who might not be logind can lock, and never unlock, not later either.
-    // Mutation checks: believe all or none; let what was kept stay after a lock.
+    // Mutation checks: believe all or none; let an unlock stay after a lock; let the sleep go,
+    // or have it take what was kept along; keep all of a kind.
     #[test]
     fn a_signal_of_who_knows_whom_can_only_lock() {
         let session = "/org/freedesktop/login1/session/c7";
@@ -952,19 +974,25 @@ mod tests {
         for (came, believed, left) in [
             ("L", "L", ""),
             ("U", "", "U"),
-            ("S", "S", ""),
+            ("S", "S", "S"),
             ("R", "", "R"),
             ("x", "", ""),
             ("UL", "L", ""),
             ("LU", "L", "U"),
             ("RUL", "L", "R"),
-            ("URS", "S", ""),
-            ("SRU", "S", "RU"),
+            ("URS", "S", "URS"),
+            ("SRU", "S", "SRU"),
+            ("UUU", "", "U"),
+            ("SRS", "SS", "RS"),
+            ("RSR", "S", "SR"),
         ] {
             let mut kept = VecDeque::new();
             let mut acted = Vec::new();
             for name in came.chars() {
-                acted.extend(unsure(&mut kept, of(name).expect("a message"), session));
+                let message = of(name).expect("a message");
+                if unsure(&mut kept, &message, session) {
+                    acted.push(message);
+                }
             }
             let names = |messages: Vec<Message>| -> String {
                 let name = |message: &Message| match classify(message, session) {
@@ -978,6 +1006,48 @@ mod tests {
             let got = (names(acted), names(kept.into()));
             assert_eq!(got, (believed.to_string(), left.to_string()), "{came}");
         }
+    }
+
+    /// Sleep that may be made up must not cost the inhibitor.
+    // Mutation check: do not look whether it is genuine.
+    #[test]
+    fn sleep_is_told_as_a_claim_until_logind_is_known() {
+        #[derive(Default)]
+        struct Said(Mutex<Vec<&'static str>>);
+        impl Said {
+            fn add(&self, said: &'static str) {
+                self.0.lock().expect("the list").push(said);
+            }
+        }
+        impl LogindEvents for Said {
+            fn prepare_for_sleep(&self, going_to_sleep: bool) {
+                self.add(if going_to_sleep { "sleep" } else { "resume" });
+            }
+            fn sleep_claimed(&self) {
+                self.add("claim");
+            }
+            fn lock(&self) {
+                self.add("lock");
+            }
+            fn unlock(&self) {
+                self.add("unlock");
+            }
+        }
+        let said = Said::default();
+        for (going_to_sleep, is_genuine) in [(true, false), (true, true), (false, true)] {
+            let signal = Message::signal(
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+            );
+            let message = signal.and_then(|signal| signal.build(&(going_to_sleep,)));
+            let signal = Signal {
+                message: message.expect("a signal"),
+                is_genuine,
+            };
+            tell(&signal, "/session", &said);
+        }
+        assert_eq!(*said.0.lock().unwrap(), ["claim", "sleep", "resume"]);
     }
 
     #[test]

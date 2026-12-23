@@ -115,14 +115,10 @@ impl FakeCompositor {
         Ok(FakeCompositor { bus, service })
     }
 
-    /// A `ZbusWmClient` pointed at this private bus. `with_connection` reads
+    /// A `ZbusWmClient` pointed at this private bus. `with_connections` reads
     /// the stub's `Version`, so the stub must be served before this is called.
     fn client(&self) -> ZbusWmClient {
-        let conn = zbus::blocking::connection::Builder::address(self.bus.address.as_str())
-            .expect("connect to the private bus")
-            .build()
-            .expect("build the client connection");
-        ZbusWmClient::with_connection(conn)
+        client_at(&self.bus.address).expect("build the client")
     }
 
     fn emit_lock_changed(&self, seq: u64, locked: bool) {
@@ -150,6 +146,15 @@ impl FakeCompositor {
             )
             .expect("emit malformed SessionLockChanged");
     }
+}
+
+fn client_at(address: &str) -> zbus::Result<ZbusWmClient> {
+    let address = address.to_string();
+    ZbusWmClient::with_connections(move || {
+        zbus::blocking::connection::Builder::address(address.as_str())?
+            .method_timeout(COMPOSITOR_CALL_TIMEOUT)
+            .build()
+    })
 }
 
 fn fake_compositor(test: &str, version: u32, locked: bool) -> Option<FakeCompositor> {
@@ -191,12 +196,10 @@ fn a_compositor_that_stalls_does_not_block_the_daemon() {
     let Some(fake) = fake_compositor(test, STALLS, true) else {
         return;
     };
-    let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
-        .and_then(|bus| bus.method_timeout(COMPOSITOR_CALL_TIMEOUT).build())
-        .expect("build the client connection");
+    let address = fake.bus.address.clone();
     let (done, is_done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let wm = ZbusWmClient::with_connection(conn);
+        let wm = client_at(&address).expect("build the client");
         let _ = done.send((wm.is_locked(), wm.contract_mismatch()));
     });
     let (is_locked, complaint) = is_done
@@ -255,6 +258,38 @@ fn lock_changed_signals_reach_the_callback_in_order_and_bad_bodies_are_ignored()
             acc
         });
     assert_eq!(deduped, vec![true, false], "callback saw {log:?}");
+}
+
+/// The compositor is still asked, and answers, while many changes wait to be heard.
+// Mutation check: have the subscription use the connection of the calls.
+#[test]
+fn changes_that_wait_do_not_hold_up_an_answer() {
+    let test = "changes_that_wait_do_not_hold_up_an_answer";
+    let Some(fake) = fake_compositor(test, COMPOSITOR_CONTRACT_VERSION, true) else {
+        return;
+    };
+    let wm = fake.client();
+    let (heard, is_heard) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let _handle = wm
+        .subscribe_lock_changed(Box::new(move |_| {
+            let _ = heard.send(());
+            let _ = may_go_on.recv();
+        }))
+        .expect("the client supports subscriptions");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_heard.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "no change is heard");
+        fake.emit_lock_changed(1, true);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for seq in 0..500 {
+        fake.emit_lock_changed(seq, true);
+    }
+    for _ in 0..3 {
+        assert_eq!(wm.lock_state(), LockState::Locked);
+    }
+    drop(go_on);
 }
 
 /// A same-user peer that does not own `org.icedtea.Compositor` cannot forge an

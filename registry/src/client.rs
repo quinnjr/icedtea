@@ -11,11 +11,12 @@
 //! filters by path prefix client-side; a direct handle cannot observe changes
 //! from other processes and so never fires.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use zbus::MatchRule;
 use zbus::blocking::{Connection, Proxy};
 use zbus::message::Type;
+use zbus::{MatchRule, Message};
 
 use crate::bus;
 use crate::error::RegistryError;
@@ -24,12 +25,17 @@ use crate::store::{Batch, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
 
+/// Opens the bus. What comes in unasked has a connection of its own.
+type Connect = Arc<dyn Fn() -> zbus::Result<Connection> + Send + Sync>;
 /// Whether a direct handle's call fails, given its name and path.
 type Fault = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 enum Backend {
-    Daemon { proxy: Proxy<'static> },
+    Daemon {
+        proxy: Proxy<'static>,
+        connect: Connect,
+    },
     Direct(Arc<Mutex<Store>>, Option<Fault>),
 }
 
@@ -42,25 +48,31 @@ pub struct Registry {
 impl Registry {
     /// Connect to the session bus and bind the registry interface.
     pub fn connect() -> Result<Registry, RegistryError> {
-        let conn = Connection::session().map_err(unavailable)?;
-        Self::with_connection(conn)
+        Self::with_connections(Connection::session)
     }
 
     /// [`Registry::connect`], for who must not wait for ever: not to have an answer in
     /// [`bus::PATIENCE`] is an error, though what was to be written may be all the same.
     pub fn connect_in_time() -> Result<Registry, RegistryError> {
-        let conn = zbus::connection::Builder::session()
-            .and_then(|builder| bus::connect(builder, bus::PATIENCE))
-            .map_err(unavailable)?;
-        Self::with_connection(conn)
+        Self::with_connections(|| {
+            let builder = zbus::connection::Builder::session()?;
+            bus::connect(builder, bus::PATIENCE)
+        })
     }
 
-    /// Bind the registry interface over an existing connection.
-    pub fn with_connection(conn: Connection) -> Result<Registry, RegistryError> {
+    /// Bind the registry interface on the bus that `connect` opens, for this and for each
+    /// [`Registry::watch`].
+    pub fn with_connections(
+        connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
+    ) -> Result<Registry, RegistryError> {
+        let conn = connect().map_err(unavailable)?;
         let proxy = Proxy::new(&conn, REGISTRY_BUS_NAME, REGISTRY_PATH, REGISTRY_IFACE)
             .map_err(unavailable)?;
         Ok(Registry {
-            backend: Backend::Daemon { proxy },
+            backend: Backend::Daemon {
+                proxy,
+                connect: Arc::new(connect),
+            },
         })
     }
 
@@ -265,7 +277,6 @@ impl Registry {
     /// Subscribe to `Changed` and invoke `on_change` for each broadcast whose
     /// changed-path set intersects `prefix`, on a thread of its own. A direct handle
     /// cannot see other processes' changes, so it returns without ever firing.
-    /// `on_change` must not call this registry: the answers come in on the same connection.
     ///
     /// # Errors
     ///
@@ -274,7 +285,7 @@ impl Registry {
     where
         F: FnMut(&[(String, bool)], u64) + Send + 'static,
     {
-        let Backend::Daemon { proxy } = &self.backend else {
+        let Backend::Daemon { connect, .. } = &self.backend else {
             return Ok(());
         };
         let rule = MatchRule::builder()
@@ -285,13 +296,21 @@ impl Registry {
             .and_then(|rule| rule.member("Changed"))
             .map_err(unavailable)?
             .build();
-        let conn = proxy.connection().inner();
-        let mut signals = zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, keep))
+        let conn = connect().map_err(unavailable)?.into_inner();
+        // Each is of other keys.
+        let unsure = |kept: &mut VecDeque<Message>, message: &Message| {
+            keep(kept, message, |_| false);
+            false
+        };
+        let mut signals = zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, unsure))
             .map_err(unavailable)?;
         std::thread::spawn(move || {
-            while let Some(Ok(signal)) = zbus::block_on(signals.next()) {
-                let Ok((changes, seq)) = signal.body().deserialize::<(Vec<(String, bool)>, u64)>()
-                else {
+            while let Some(signal) = zbus::block_on(signals.next()) {
+                let changed = signal.and_then(|signal| {
+                    let body = signal.message.body();
+                    body.deserialize::<(Vec<(String, bool)>, u64)>()
+                });
+                let Ok((changes, seq)) = changed else {
                     continue;
                 };
                 let relevant = changes
@@ -307,7 +326,7 @@ impl Registry {
 
     fn proxy(&self) -> &Proxy<'static> {
         match &self.backend {
-            Backend::Daemon { proxy } => proxy,
+            Backend::Daemon { proxy, .. } => proxy,
             Backend::Direct(..) => unreachable!("direct handles never reach the proxy path"),
         }
     }

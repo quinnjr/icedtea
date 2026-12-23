@@ -222,9 +222,26 @@ that but the person in front of it. So what the user can do does not depend on i
   compositor listen to signals from whoever has logind's name only, and take none for a
   reply. The bus tells who that is in the same stream as the signals, so nobody can hold
   them up by forging some. The daemon hears the compositor, and all who follow the
-  registry hear that, in the same way. While the bus has yet to say who logind is, the
-  daemon believes anyone who has it lock, be it for sleep, but keeps an unlock or the end
-  of a sleep, the last 64 of them, until it knows whether they are genuine.
+  registry hear that, in the same way, each on a connection of its own, so that signals
+  that wait hold up no answer. While the bus has yet to say who the owner is, a signal is
+  kept until it is known whether it is genuine, the last of each kind for each sender, so
+  that nobody can push out what someone else sent:
+
+  | Signal | From the owner, once known | From anyone else | Owner not known yet |
+  |---|---|---|---|
+  | logind: `Lock` | locks | nothing | locks at once; that sender's earlier `Unlock` is forgotten |
+  | logind: `Unlock` | ends the locker, but only if the compositor is not locked | nothing | kept |
+  | logind: sleep is near | locks, waits, lets go of the inhibitor | nothing | locks at once, if that is on before sleep, and is kept; the inhibitor stays |
+  | logind: sleep is over | takes a new inhibitor, tells the user if need be | nothing | kept |
+  | compositor: locked or not | is what the daemon goes by | nothing | kept, the last one only |
+  | registry: changed | read again | nothing | kept, 64 for each sender, as each is of other keys |
+
+  What was kept is judged by who had the name when it was sent, and what is genuine then
+  counts as in the first column, in order. If the owner changes, what the old one sent
+  before that still counts. If logind announces sleep while it is not known, it waits for
+  the inhibitor for as long as it ever does and then sleeps. Once it is known, the
+  inhibitor is let go of and, with the end of that sleep, taken again. The daemon may lock
+  once more then.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or

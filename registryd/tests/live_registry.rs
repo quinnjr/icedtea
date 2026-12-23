@@ -196,6 +196,30 @@ fn live_set_get_watch_and_spec() {
         ]
     );
 
+    // Nobody waits for one who hears of the changes and takes long over it.
+    // Mutation check: watch on the connection of the calls.
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let (done, is_done) = mpsc::channel();
+    let slow = "/apps/icedtea-registry-slow";
+    registry
+        .watch(slow.to_string(), move |_, _| {
+            let _ = may_go_on.recv();
+        })
+        .expect("watch");
+    let caller = registry.clone();
+    std::thread::spawn(move || {
+        for number in 0..200 {
+            caller
+                .set(&format!("{slow}/thing"), &Value::Uint(number))
+                .expect("set");
+        }
+        let _ = done.send(());
+    });
+    is_done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("an answer to each");
+    drop(go_on);
+
     // A second daemon leaves the name alone, and cleanly: its unit restarts
     // what failed. The same user's, so it is after the same file.
     let status = Command::new(daemon_binary())
