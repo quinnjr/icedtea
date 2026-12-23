@@ -67,12 +67,23 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
         }
         "dump" => {
             let prefix = arg(args, 1)?;
-            let rows = registry.dump(prefix)?;
-            let mut map = BTreeMap::new();
-            for (path, value) in rows {
-                map.insert(path, value);
+            let map: BTreeMap<_, _> = registry.dump(prefix)?.into_iter().collect();
+            print_json(&serde_json::to_value(&map).unwrap_or(serde_json::Value::Null))?;
+            let mut left_out = 0;
+            for (path, _) in registry.list(prefix, true)? {
+                // It may only be new since.
+                if !map.contains_key(&path)
+                    && let Err(err) = registry.get_stored(&path)
+                {
+                    eprintln!("registry: left out {path}: {err}");
+                    left_out += 1;
+                }
             }
-            print_json(&serde_json::to_value(map).unwrap_or(serde_json::Value::Null))?;
+            if left_out > 0 {
+                return Err(RegistryError::Storage(format!(
+                    "the dump is without {left_out} of the values, which cannot be read"
+                )));
+            }
         }
         "spec" => {
             let path = arg(args, 1)?;
