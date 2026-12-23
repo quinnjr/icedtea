@@ -373,3 +373,22 @@ fn both_connections_are_made_again_after_the_bus_dropped_them() {
     assert_eq!(client.reload(), ReloadOutcome::Reloaded);
     assert!(emit_until_received(&second, "ConfigReloaded", &inbox).is_some());
 }
+
+/// Each try is over before the next, and leaves nothing behind.
+// Mutation check: connect without a limit, or leave that to a thread.
+#[test]
+fn a_bus_that_says_nothing_is_let_go_of() {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("bus");
+    let bus = std::os::unix::net::UnixListener::bind(&path).expect("a socket");
+    let (inbox, tx) = Inbox::new().expect("an inbox");
+    let address = format!("unix:path={}", path.display());
+    let _watcher = spawn_watch_on_bus(tx, Some(address));
+    let (mut client, _) = bus.accept().expect("a client");
+    let limit = Some(Duration::from_secs(30));
+    client.set_read_timeout(limit).expect("a limit");
+    let mut said = Vec::new();
+    client.read_to_end(&mut said).expect("it hangs up");
+    drop(inbox);
+}

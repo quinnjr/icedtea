@@ -7,16 +7,8 @@
 use std::time::Duration;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH};
-
-/// How long [`ReloadClient::on_bus`] waits for a session bus to hand it a
-/// connection.
-///
-/// `Connection::session()`/`Builder::build()` are blocking with no deadline
-/// of their own: a bus socket that accepts and then never authenticates
-/// would park the sole reload-worker thread forever, silently losing a
-/// queued `Apply` on quit. The connect runs on a helper thread (mirrors
-/// `ipc::portal::connect`) and this is how long its answer is waited for.
-const RELOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+use zbus::blocking::Connection;
+use zbus::connection::Builder;
 
 /// The deadline put on the `ReloadConfig` call itself, via
 /// `method_timeout`, so a wedged compositor cannot block the worker thread
@@ -36,11 +28,11 @@ pub enum ReloadOutcome {
 
 /// Issues `org.icedtea.Compositor`'s `ReloadConfig` from the GTK thread.
 /// `call_method` awaits a reply, so both the connect and the call are given
-/// a deadline (`RELOAD_CONNECT_TIMEOUT`/`RELOAD_CALL_TIMEOUT`) rather than
+/// a deadline rather than
 /// left to block forever (mirrors `shell::compositor_client::CompositorProxy`).
 pub struct ReloadClient {
     address: Option<String>,
-    conn: Option<zbus::blocking::Connection>,
+    conn: Option<Connection>,
 }
 
 impl ReloadClient {
@@ -101,34 +93,17 @@ impl Default for ReloadClient {
     }
 }
 
-/// A bus connection with a deadline on the connect *and* on every method call
-/// made through it, via `method_timeout`.
-///
-/// The connect runs on its own short-lived thread because plain
-/// `Builder::build`/`Connection::session()` offer no deadline for it; on
-/// expiry this returns and the helper is abandoned to finish or fail on its
-/// own, holding nothing the caller needs. Mirrors `ipc::portal::connect`.
-fn connect(address: Option<&str>) -> Result<zbus::blocking::Connection, ()> {
-    let address = address.map(str::to_owned);
-    let (tx, rx) = crossbeam_channel::bounded::<Option<zbus::blocking::Connection>>(1);
-    let spawned = std::thread::Builder::new()
-        .name("settings-reload-connect".to_string())
-        .spawn(move || {
-            let built = match address {
-                Some(address) => zbus::blocking::connection::Builder::address(address.as_str()),
-                None => zbus::blocking::connection::Builder::session(),
-            }
-            .and_then(|builder| builder.method_timeout(RELOAD_CALL_TIMEOUT).build())
-            .ok();
-            let _ = tx.send(built);
-        });
-    if spawned.is_err() {
-        return Err(());
+/// The bus at this address, or the session's.
+pub(crate) fn bus_at(address: Option<&str>) -> zbus::Result<Builder<'_>> {
+    match address {
+        Some(address) => Builder::address(address),
+        None => Builder::session(),
     }
-    rx.recv_timeout(RELOAD_CONNECT_TIMEOUT)
-        .ok()
-        .flatten()
-        .ok_or(())
+}
+
+/// With a limit for connecting as well as for each call.
+fn connect(address: Option<&str>) -> zbus::Result<Connection> {
+    icedtea_registry::bus::connect(bus_at(address)?, RELOAD_CALL_TIMEOUT)
 }
 
 #[cfg(test)]

@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use icedtea_registry::bus::connect;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
+use crate::compositor_reload::bus_at;
 
 /// The portal's well-known bus name.
 pub const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -170,16 +172,6 @@ pub enum PortalRequest {
 /// instead of a Browse button that never comes back.
 pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the worker waits for a session bus to hand it a connection.
-///
-/// `Connection::session()` is blocking with no deadline of its own: a bus
-/// socket that accepts and then never authenticates parked the sole worker
-/// thread forever, and every later Browse click vanished with no `Msg` at
-/// all — exactly the hang `await_response`'s own doc claims was fixed.
-/// The connect runs on a helper thread and this is how long its answer is
-/// waited for.
-pub const PORTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// The deadline zbus itself puts on every method call this worker makes —
 /// `OpenFile` and the post-timeout `Request.Close`, both of which were
 /// unbounded (zbus 5's `method_timeout` is `None` unless asked for).
@@ -249,33 +241,6 @@ pub fn spawn_on_bus(
         .ok()
 }
 
-/// A bus connection with a deadline on the connect *and* on every method call
-/// made through it.
-///
-/// The connect runs on its own short-lived thread because zbus offers no
-/// deadline for it; on expiry this returns and the helper is abandoned to
-/// finish or fail on its own, holding nothing the worker loop needs.
-fn connect(address: Option<&str>) -> Result<Connection, String> {
-    let address = address.map(str::to_owned);
-    let (tx, rx) = crossbeam_channel::bounded::<Result<Connection, String>>(1);
-    let spawned = std::thread::Builder::new()
-        .name("settings-portal-connect".to_string())
-        .spawn(move || {
-            let built = match address {
-                Some(address) => zbus::blocking::connection::Builder::address(address.as_str()),
-                None => zbus::blocking::connection::Builder::session(),
-            }
-            .and_then(|builder| builder.method_timeout(PORTAL_CALL_TIMEOUT).build())
-            .map_err(|err| format!("No session bus for the file portal: {err}"));
-            let _ = tx.send(built);
-        });
-    if let Err(err) = spawned {
-        return Err(format!("Cannot reach the file portal: {err}"));
-    }
-    rx.recv_timeout(PORTAL_CONNECT_TIMEOUT)
-        .unwrap_or_else(|_| Err("The session bus did not answer".to_string()))
-}
-
 /// The whole exchange, blocking, on the worker thread.
 ///
 /// Subscribe first (the request path is derived, not read off the reply, so a
@@ -293,7 +258,9 @@ fn open_file_inner(
     current: Option<&std::path::Path>,
     address: Option<&str>,
 ) -> Result<PortalOutcome, String> {
-    let conn = connect(address)?;
+    let conn = bus_at(address)
+        .and_then(|bus| connect(bus, PORTAL_CALL_TIMEOUT))
+        .map_err(|err| format!("No session bus for the file portal: {err}"))?;
     let unique = conn
         .unique_name()
         .map(|n| n.as_str().to_string())

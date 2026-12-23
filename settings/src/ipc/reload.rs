@@ -10,12 +10,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
-use icedtea_registry::bus::{BACKOFF_MAX, backoff};
+use icedtea_registry::bus::{BACKOFF_MAX, PATIENCE, backoff, connect};
 use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
-use crate::compositor_reload::{ReloadClient, ReloadOutcome};
+use crate::compositor_reload::{ReloadClient, ReloadOutcome, bus_at};
 
 /// What the loop thread asks the worker for.
 pub enum ReloadRequest {
@@ -80,17 +80,6 @@ impl Drop for Answer {
 /// (contract §0, and `shell/src/clip_client.rs:37,41` proves both halves).
 const CONFIG_RELOADED: &str = "ConfigReloaded";
 
-/// How long [`watch_config_reloaded`] waits for a session-bus connection
-/// before giving up on the `ConfigReloaded` subscription and running without
-/// it.
-///
-/// `zbus::Connection::session()` is async but carries no deadline of its
-/// own: a bus socket that accepts and then never authenticates would park
-/// this detached watcher thread forever, and the "running without it"
-/// degradation log below only fires on an `Err` -- never on a hang. Mirrors
-/// `ipc::portal::PORTAL_CONNECT_TIMEOUT`, sized the same way.
-const WATCH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Start the worker. It returns at a `Shutdown`, or when the request channel closes: what
 /// was queued before the window was closed is still to be saved.
 ///
@@ -109,7 +98,7 @@ pub fn spawn(
 }
 
 /// Spawn the `ConfigReloaded` watcher thread, against `address` when named or
-/// `$DBUS_SESSION_BUS_ADDRESS` (via `connect_with_timeout`) when `None`.
+/// `$DBUS_SESSION_BUS_ADDRESS` when `None`.
 ///
 /// The `address` seam mirrors [`spawn_worker_on_bus`] and exists for the same
 /// reason: a hermetic test can point the watcher at a private bus it owns
@@ -232,11 +221,8 @@ fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
 
 /// One connection, until it is lost. `Ok` once the app is gone.
 fn watch_once(tx: &InboxSender<Msg>, address: Option<&str>) -> zbus::Result<()> {
+    let conn = connect(bus_at(address)?, PATIENCE)?.into_inner();
     zbus::block_on(async {
-        let conn = match address {
-            Some(addr) => zbus::connection::Builder::address(addr)?.build().await?,
-            None => connect_with_timeout()?,
-        };
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(COMPOSITOR_BUS_NAME)?
@@ -257,32 +243,4 @@ fn watch_once(tx: &InboxSender<Msg>, address: Option<&str>) -> zbus::Result<()> 
         }
         Err(zbus::Error::Failure("the bus dropped it".to_string()))
     })
-}
-
-/// [`zbus::Connection::session`], bounded by [`WATCH_CONNECT_TIMEOUT`].
-///
-/// The connect runs on its own short-lived thread (via the blocking API)
-/// because the async connect offers no deadline of its own; on expiry this
-/// returns and the helper is abandoned to finish or fail on its own, holding
-/// nothing the watcher needs. Mirrors `ipc::portal::connect` /
-/// `compositor_reload::connect`.
-fn connect_with_timeout() -> zbus::Result<zbus::Connection> {
-    let (tx, rx) = crossbeam_channel::bounded::<zbus::Result<zbus::blocking::Connection>>(1);
-    let spawned = std::thread::Builder::new()
-        .name("settings-config-reloaded-connect".to_string())
-        .spawn(move || {
-            let _ = tx.send(zbus::blocking::Connection::session());
-        });
-    if let Err(err) = spawned {
-        return Err(zbus::Error::Failure(format!(
-            "no connect-helper thread for the ConfigReloaded watcher: {err}"
-        )));
-    }
-    rx.recv_timeout(WATCH_CONNECT_TIMEOUT)
-        .unwrap_or_else(|_| {
-            Err(zbus::Error::Failure(
-                "the session bus did not answer".to_string(),
-            ))
-        })
-        .map(zbus::blocking::Connection::into_inner)
 }
