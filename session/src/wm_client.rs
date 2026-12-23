@@ -7,6 +7,7 @@
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
 use icedtea_contract::LockScreenState;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -16,6 +17,7 @@ use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
 use icedtea_registry::signals::{Signals, keep};
+use zbus::Message;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
@@ -150,9 +152,13 @@ pub trait WmClient {
     }
 }
 
+/// Opens the bus of the compositor.
+type Connect = Arc<dyn Fn() -> zbus::Result<Connection> + Send + Sync>;
+
 /// The production [`WmClient`] over the session bus.
 pub struct ZbusWmClient {
     conn: Connection,
+    connect: Connect,
 }
 
 /// Compare the compositor's advertised contract revision against the one this
@@ -197,21 +203,27 @@ impl ZbusWmClient {
     /// Open the session bus with [`COMPOSITOR_CALL_TIMEOUT`] on every call
     /// made through it. `Err` if the bus is unavailable.
     pub fn new() -> zbus::Result<Self> {
-        let bus = zbus::connection::Builder::session()?;
-        let conn = icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)?;
-        Ok(Self::with_connection(conn))
+        Self::with_connections(|| {
+            let bus = zbus::connection::Builder::session()?;
+            icedtea_registry::bus::connect(bus, COMPOSITOR_CALL_TIMEOUT)
+        })
     }
 
-    /// Build over an already-open session connection and read the
-    /// compositor's advertised contract `Version` once, warning — never
+    /// Build over the bus that `connect` opens, for the calls and for each
+    /// subscription, and read the compositor's advertised contract `Version` once, warning — never
     /// failing — on a mismatch. The fake-compositor tests use this seam;
     /// production calls [`Self::new`].
-    pub fn with_connection(conn: Connection) -> Self {
-        let client = Self { conn };
+    pub fn with_connections(
+        connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
+    ) -> zbus::Result<Self> {
+        let client = Self {
+            conn: connect()?,
+            connect: Arc::new(connect),
+        };
         if let Some(complaint) = client.contract_mismatch() {
             tracing::warn!("{complaint}");
         }
-        client
+        Ok(client)
     }
 
     /// The contract mismatch between the compositor and this build, or `None`
@@ -342,13 +354,10 @@ impl WmClient for ZbusWmClient {
         &self,
         mut on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
-        // Reuse this client's own session connection, so the subscription
-        // rides the same bus as every other call (and, under test, the same
-        // private bus) instead of opening a second one.
-        let conn = self.conn.inner().clone();
+        let connect = Arc::clone(&self.connect);
         std::thread::Builder::new()
             .name("icedtea-session-wm-lock".to_string())
-            .spawn(move || supervise_lock_changed_loop(conn, &mut *on_change))
+            .spawn(move || supervise_lock_changed_loop(&connect, &mut *on_change))
     }
 }
 
@@ -361,11 +370,15 @@ impl WmClient for ZbusWmClient {
 /// driver, and lock state is still observable through `WmClient::lock_state`;
 /// killing the daemon (and with it the logind inhibit wiring) because the
 /// compositor's signal stream is unavailable would be strictly worse than
-/// logging that the cross-check is degraded. Never returns.
-fn supervise_lock_changed_loop(conn: zbus::Connection, on_change: &mut (dyn FnMut(bool) + Send)) {
+/// logging that the cross-check is degraded. Never returns. Each try has a connection of its
+/// own (see [`Signals`]).
+fn supervise_lock_changed_loop(connect: &Connect, on_change: &mut (dyn FnMut(bool) + Send)) {
     let mut backoff = LOCK_CHANGED_BACKOFF;
     loop {
-        match zbus::block_on(run_lock_changed_loop_on(conn.clone(), on_change)) {
+        let ended = connect().and_then(|conn| {
+            zbus::block_on(run_lock_changed_loop_on(conn.into_inner(), on_change))
+        });
+        match ended {
             Ok(()) => {
                 tracing::warn!("compositor SessionLockChanged stream ended cleanly; re-subscribing")
             }
@@ -384,7 +397,7 @@ fn supervise_lock_changed_loop(conn: zbus::Connection, on_change: &mut (dyn FnMu
 ///
 /// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
 /// `SessionLockChanged(false)` would drive the locker down. As long as it is not known who
-/// that is, nothing is believed, but kept. Bodies that are not `(seq, locked)` are
+/// that is, nothing is believed, but the last one of each sender kept. Bodies that are not `(seq, locked)` are
 /// ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
 /// private bus.
 pub async fn run_lock_changed_loop_on(
@@ -398,9 +411,13 @@ pub async fn run_lock_changed_loop_on(
         .path(COMPOSITOR_PATH)?
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
-    let mut signals = Signals::subscribe(&conn, COMPOSITOR_BUS_NAME, rule, keep).await?;
-    while let Some(message) = signals.next().await {
-        let message = message?;
+    let unsure = |kept: &mut VecDeque<Message>, message: &Message| {
+        keep(kept, message, |_| true);
+        false
+    };
+    let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, unsure).await?;
+    while let Some(signal) = signals.next().await {
+        let message = signal?.message;
         if let Ok((_seq, locked)) = message.body().deserialize::<(u64, bool)>() {
             on_change(locked);
         }

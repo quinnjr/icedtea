@@ -3,6 +3,7 @@
 #[path = "../../session/tests/support/mod.rs"]
 mod private_bus;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -18,11 +19,15 @@ fn a_subscription_that_fails_is_tried_again() {
         eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
         return;
     };
-    let conn = Builder::address(bus.address.as_str())
-        .and_then(|builder| builder.build())
-        .expect("a client");
-    let registry = Registry::with_connection(conn.clone()).expect("a registry");
-    conn.close().expect("close");
+    let address = bus.address.clone();
+    let is_gone = AtomicBool::new(false);
+    let registry = Registry::with_connections(move || {
+        if is_gone.swap(true, Ordering::SeqCst) {
+            return Err(zbus::Error::Failure("no more connections".to_string()));
+        }
+        Builder::address(address.as_str())?.build()
+    })
+    .expect("a registry");
     let connect = || {
         let store = Store::in_memory(schema())?;
         Ok(Registry::direct(Arc::new(Mutex::new(store))))

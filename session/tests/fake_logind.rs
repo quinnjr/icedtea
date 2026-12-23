@@ -241,11 +241,16 @@ impl FakeLogind {
 #[derive(Default)]
 struct RecordingEvents {
     sleeps: Mutex<Vec<bool>>,
+    claims: AtomicUsize,
     locks: AtomicUsize,
     unlocks: AtomicUsize,
 }
 
 impl LogindEvents for RecordingEvents {
+    fn sleep_claimed(&self) {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.sleeps
             .lock()
@@ -503,6 +508,12 @@ fn only_logind_is_taken_for_logind() {
         assert!(Instant::now() < deadline, "logind is not heard");
         send(&fake.service, "Lock");
         std::thread::sleep(Duration::from_millis(50));
+    }
+    // This comes after the last of those, and not before it is known who logind is.
+    fake.emit_prepare_for_sleep(false);
+    while sink.sleeps.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "logind is not heard");
+        std::thread::sleep(Duration::from_millis(20));
     }
     let other = connect();
     // More than there is room for.
