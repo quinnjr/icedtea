@@ -211,6 +211,28 @@ impl LauncherConfig {
         entries
     }
 
+    /// Take in what was pinned and launched, as `early` has it, before this could be read:
+    /// more pins at the end, and more launches of an app, after those there were. The menu
+    /// makes no tile groups.
+    pub fn join(&mut self, early: &LauncherConfig) {
+        for (pins, more) in [
+            (&mut self.pinned, &early.pinned),
+            (&mut self.taskbar_pinned, &early.taskbar_pinned),
+        ] {
+            for id in more {
+                if !pins.contains(id) {
+                    pins.push(id.clone());
+                }
+            }
+        }
+        let last = self.recency.values().map(|(_, seen)| *seen).max();
+        for (id, (count, seen)) in &early.recency {
+            let launches = self.recency.entry(id.clone()).or_default();
+            launches.0 = launches.0.saturating_add(*count);
+            launches.1 = last.unwrap_or(0).saturating_add(*seen);
+        }
+    }
+
     /// Persist, replacing the whole launcher subtree: the fixed keys are set and
     /// the recency subtree is rewritten, so a removed app does not leave a
     /// dangling recency row.
@@ -459,5 +481,25 @@ mod tests {
             format!("{RECENCY_ROOT}/org.gnome.Maps"),
             "where those of before are"
         );
+    }
+
+    // Mutation checks: the early number in place of the sum; the early place in the order.
+    #[test]
+    fn what_was_done_early_is_joined_to_what_is_stored() {
+        let config = |pins: [&str; 2], recency: &[(&str, (u64, u64))]| LauncherConfig {
+            pinned: pins.map(String::from).to_vec(),
+            taskbar_pinned: pins.map(String::from).to_vec(),
+            recency: recency
+                .iter()
+                .map(|(id, seen)| (id.to_string(), *seen))
+                .collect(),
+            ..LauncherConfig::default()
+        };
+        let mut stored = config(["a", "b"], &[("a", (5, 9)), ("b", (2, 3))]);
+        stored.join(&config(["c", "b"], &[("b", (1, 1)), ("c", (2, 3))]));
+        assert_eq!(stored.pinned, ["a", "b", "c"]);
+        assert_eq!(stored.taskbar_pinned, ["a", "b", "c"]);
+        let all = [("a", (5, 9)), ("b", (3, 10)), ("c", (2, 12))];
+        assert_eq!(stored.recency, config(["", ""], &all).recency);
     }
 }

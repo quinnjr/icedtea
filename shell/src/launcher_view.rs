@@ -464,8 +464,10 @@ pub struct LauncherModel {
     /// so a reopened menu still shows the pins and recency. `None` (unit
     /// tests) means no write-back.
     pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
-    /// What the stores were when they came from the registry. `None` until then, and nothing
-    /// is written back. Shared with `on_persist`.
+    /// Whether the menu is open without what is stored, which is still to come.
+    pub waits_for_pins: bool,
+    /// What the stores were when they came from the registry. `None` until then, and what is
+    /// done here is added to what is stored. Shared with `on_persist`.
     pub opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
 }
 
@@ -658,6 +660,7 @@ impl LauncherModel {
             asked_power: false,
             file_open: Rc::new(xdg_open),
             on_persist: None,
+            waits_for_pins: false,
             opened: Rc::default(),
         }
     }
@@ -678,7 +681,10 @@ impl LauncherModel {
         self.taskbar_pins = TaskbarPins::default();
         self.seed(&loaded.launcher);
         *self.opened.borrow_mut() = Some(self.snapshot());
-        self.seed(&early);
+        let mut joined = self.snapshot();
+        joined.join(&early);
+        self.seed(&joined);
+        self.waits_for_pins = false;
         if let Some(terminal) = &loaded.terminal {
             self.terminal.clone_from(terminal);
         }
@@ -1927,7 +1933,19 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
 fn column(m: &LauncherModel) -> View<LauncherMsg> {
     let mut column = vec![search_box(m), content(m).halign(Align::Fill).vexpand(true)];
     if let Some(status) = &m.status {
-        column.push(label(status).wrap(true).id("launcher_status"));
+        // Beside the power flyout, which is over the start of the column.
+        let is_power = |menu: &ContextMenu| menu.target == MenuTarget::Power;
+        let left = if m.menu.as_ref().is_some_and(is_power) {
+            MENU_WIDTH as i32
+        } else {
+            0
+        };
+        column.push(
+            label(status)
+                .wrap(true)
+                .margin(0, 0, 0, left)
+                .id("launcher_status"),
+        );
     }
     box_(Orientation::Vertical, column)
         .id("launcher_column")
@@ -2021,10 +2039,14 @@ fn pinned_content(
     let ids: Vec<&str> = results.iter().map(|result| result.id.as_str()).collect();
     // Spec §2: `Results` re-houses the ranked list, so the header names it
     // rather than claiming "Pinned" over search results.
-    let title = if m.mode() == Mode::Results {
-        "Results"
-    } else {
-        "Pinned"
+    // With nothing pinned the apps themselves are what there is to pick from,
+    // and they take the tiles' place rather than leave a list on its own.
+    let tiled = m.mode() == Mode::Pinned && !m.has_tiles(results);
+    let title = match (m.mode(), m.waits_for_pins) {
+        (Mode::Results, _) => "Results",
+        (_, false) => "Pinned",
+        (_, true) if tiled => "Apps \u{2014} your pins are not loaded yet",
+        (_, true) => "Pinned \u{2014} the others are not loaded yet",
     };
     let mut header: Vec<View<LauncherMsg>> = vec![
         label(title)
@@ -2044,9 +2066,6 @@ fn pinned_content(
     let header = box_(Orientation::Horizontal, header)
         .id("launcher_pinned_header")
         .halign(Align::Fill);
-    // With nothing pinned the apps themselves are what there is to pick from,
-    // and they take the tiles' place rather than leave a list on its own.
-    let tiled = m.mode() == Mode::Pinned && !m.has_tiles(results);
     let mut rows: Vec<View<LauncherMsg>> = vec![
         box_(
             Orientation::Vertical,
@@ -3197,11 +3216,14 @@ fn run_surface(
     model.answers = Some(inbox.sender());
     model.power = PowerLine::clone(power);
     // The launcher's pins/tiles/recency live in the registry. If that takes too long the menu
-    // opens without them, and has them once they come. Until then nothing is written back: the
-    // defaults over a config that only failed to load would erase it.
+    // opens without them, and has them once they come. Until then what is done is only added to
+    // them: the defaults over a config that only failed to load would erase it.
     match store.load(MENU_WAITS, inbox.sender()) {
         Some(loaded) => model.config_came(&loaded),
-        None => tracing::warn!("the menu opens without its pins; they have yet to be read"),
+        None => {
+            tracing::warn!("the menu opens without its pins; they have yet to be read");
+            model.waits_for_pins = true;
+        }
     }
     let icons_tx = inbox.sender();
     model.icons = Some(icons.client(move |found| {
@@ -3217,22 +3239,24 @@ fn run_surface(
     let opened = Rc::clone(&model.opened);
     let store = store.clone();
     model.on_persist = Some(Rc::new(move |launcher| {
-        let Some(opened) = opened.borrow().clone() else {
-            return;
-        };
         // The bar's pinned prefix tracks the launcher live, not just at
         // login. Sent whether or not the write-back works -- the session's pins
-        // are still what the bar should show -- but not when the config was
-        // never read: this list replaces the bar's, which has the saved pins
-        // this session knows nothing of. A dropped receiver means the panel
-        // is gone; ignore it, as `notify` does.
-        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(
-            crate::launcher::resolve_taskbar_pins(
-                &launcher.taskbar_pinned,
-                &crate::launcher::default_dirs(),
-            ),
-        ));
-        store.save(opened, launcher);
+        // are still what the bar should show -- but only together with those
+        // that are stored: this list replaces the bar's. A dropped receiver
+        // means the panel is gone; ignore it, as `notify` does.
+        let pins_tx = pins_tx.clone();
+        let tell_bar = move |pins: &[String]| {
+            let pins =
+                crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
+            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
+        };
+        match opened.borrow().clone() {
+            Some(opened) => {
+                tell_bar(&launcher.taskbar_pinned);
+                store.save(opened, launcher);
+            }
+            None => store.join(launcher, tell_bar),
+        }
     }));
     model.open();
     let window = match icedtea_ui::window::Window::open(
@@ -4149,6 +4173,60 @@ mod tests {
         assert_eq!(m.snapshot().taskbar_pinned, ["bar"]);
         assert_eq!(m.terminal, "foot");
         assert_eq!(opened.borrow().as_ref(), Some(&launcher));
+    }
+
+    // Mutation check: say nothing; say so of the results; never stop saying it.
+    #[test]
+    fn a_menu_that_waits_for_its_pins_says_so() {
+        let title = |m: &LauncherModel| {
+            let v = view(m);
+            let title = by_id(&v, "launcher_content_title").expect("a title");
+            title.props.str(PropName::Label).expect("text").to_string()
+        };
+        let (mut m, _) = seeded();
+        m.pins = PinStore::default();
+        m.tiles = TileStore::default();
+        m.waits_for_pins = true;
+        assert!(title(&m).starts_with("Apps ") && title(&m).contains("not loaded"));
+        m.recency.record("music");
+        let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+        assert!(title(&m).starts_with("Pinned ") && title(&m).contains("not loaded"));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(title(&m), "Results");
+        let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
+        let launcher = icedtea_registry_schema::LauncherConfig {
+            recency: [("music".to_string(), (4, 7))].into(),
+            ..Default::default()
+        };
+        m.config_came(&Loaded {
+            launcher,
+            terminal: None,
+        });
+        assert_eq!(title(&m), "Pinned");
+        assert_eq!(m.snapshot().recency["music"], (5, 8), "both are counted");
+    }
+
+    /// The flyout is over the start of the column, where the status line begins.
+    // Mutation check: no margin.
+    #[test]
+    fn the_power_flyout_does_not_cover_the_status_line() {
+        let (mut m, _) = seeded();
+        m.status = Some("No answer to Suspend yet. It may still happen.".into());
+        for is_open in [false, true] {
+            let menu = ContextMenu {
+                target: MenuTarget::Power,
+                anchor: (0.0, 0.0),
+            };
+            m.menu = is_open.then_some(menu);
+            let v = view(&m);
+            let status = by_id(&v, "launcher_status").expect("the status line");
+            let Some(icedtea_ui::view::Prop::Edges([_, _, _, left])) =
+                status.props.get(PropName::Margin)
+            else {
+                panic!("it has a margin");
+            };
+            assert_eq!(*left >= MENU_WIDTH as i32, is_open);
+        }
     }
 
     /// The menu opened with no pins, and they come while its context menu is up.

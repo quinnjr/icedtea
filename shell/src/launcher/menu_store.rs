@@ -20,10 +20,15 @@ pub struct Loaded {
     pub terminal: Option<String>,
 }
 
+type Told = Box<dyn FnOnce(&[String]) + Send>;
+
 enum Request {
     Load(mpsc::Sender<Loaded>),
     /// What there was when the menu was opened, and what there is now.
     Save(Box<(LauncherConfig, LauncherConfig)>),
+    /// What was pinned and launched in a menu that closed before it had what is stored, and
+    /// who takes the pins of the bar then.
+    Join(Box<LauncherConfig>, Told),
 }
 
 /// The way to that thread. See the module's own doc.
@@ -74,6 +79,15 @@ impl MenuStore {
     pub fn save(&self, opened: LauncherConfig, now: LauncherConfig) {
         let _ = self.0.send(Request::Save(Box::new((opened, now))));
     }
+
+    /// Add what a menu has that never had what is stored, and give `told` the pins of the bar
+    /// that there are then.
+    pub fn join(&self, early: LauncherConfig, told: impl FnOnce(&[String]) + Send + 'static) {
+        if early == LauncherConfig::default() {
+            return;
+        }
+        let _ = self.0.send(Request::Join(Box::new(early), Box::new(told)));
+    }
 }
 
 fn serve(asked: &mpsc::Receiver<Request>, connect: impl Fn() -> Result<Registry, RegistryError>) {
@@ -90,6 +104,13 @@ fn serve(asked: &mpsc::Receiver<Request>, connect: impl Fn() -> Result<Registry,
                 let _ = reply.send(Loaded { launcher, terminal });
             }
             Request::Save(change) => save(registry, &change.0, &change.1),
+            Request::Join(early, told) => {
+                let stored = until_it_works(|| LauncherConfig::load(registry));
+                let mut now = stored.clone();
+                now.join(&early);
+                told(&now.taskbar_pinned);
+                save(registry, &stored, &now);
+            }
         }
     }
 }
@@ -222,5 +243,33 @@ mod tests {
             let next = store.load(LONG, tx).expect("it answers");
             assert_eq!(next.launcher.pinned, ["stored", "new"], "{trouble}");
         }
+    }
+
+    /// Two menus that closed while the registry hung: nothing they did is lost, nor what is
+    /// stored.
+    // Mutation checks: save without what is stored; drop it; tell the bar only the early pins.
+    #[test]
+    fn what_menus_did_without_the_stored_settings_is_added_to_them() {
+        let (registry, state) = fake();
+        let store = store(&registry);
+        let (_inbox, tx) = Inbox::new().expect("an inbox");
+        state.store(HANGS, Ordering::SeqCst);
+        let (told, bar) = mpsc::channel();
+        for id in ["one", "two"] {
+            let told = told.clone();
+            let early = LauncherConfig {
+                taskbar_pinned: vec![id.to_string()],
+                recency: [("app".to_string(), (1, 1))].into(),
+                ..config(&[id])
+            };
+            store.join(early, move |pins| {
+                let _ = told.send(pins.to_vec());
+            });
+        }
+        state.store(ANSWERS, Ordering::SeqCst);
+        let next = store.load(LONG, tx).expect("it answers").launcher;
+        assert_eq!(next.pinned, ["stored", "one", "two"]);
+        assert_eq!(next.recency["app"], (2, 2));
+        assert_eq!(bar.try_iter().last().expect("told"), ["one", "two"]);
     }
 }
