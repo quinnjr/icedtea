@@ -416,8 +416,16 @@ impl WmClient for ZbusWmClient {
         Some(LockCount { locks, compositor })
     }
 
+    /// Over a connection of its own: a compositor that hangs and goes on later refuses who has
+    /// left by then, and does not end the session long after somebody asked for that.
     fn quit(&self) -> bool {
-        self.call(QUIT_MEMBER).is_ok()
+        let Ok(conn) = (self.connect)() else {
+            return false;
+        };
+        let (name, iface) = (Some(COMPOSITOR_BUS_NAME), Some(COMPOSITOR_IFACE));
+        let asked = conn.call_method(name, COMPOSITOR_PATH, iface, QUIT_MEMBER, &());
+        let _ = conn.close();
+        asked.is_ok()
     }
 
     fn subscribe_lock_changed(

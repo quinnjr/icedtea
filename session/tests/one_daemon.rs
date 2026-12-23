@@ -73,6 +73,16 @@ impl Notifications {
     }
 }
 
+/// Which notifications were taken away.
+struct Closes(Arc<Mutex<Vec<u32>>>);
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Closes {
+    fn close_notification(&self, id: u32) {
+        self.0.lock().expect("lock").push(id);
+    }
+}
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -635,4 +645,58 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
             assert!(told.1.lock().expect("lock")[1].contains(text));
         }
     }
+}
+
+/// A request for a lock ended without one, and left a notice that says so. Whatever locks later,
+/// that is over.
+// Mutation checks: leave it to the next request; take it away with an unlock.
+#[test]
+fn a_lock_takes_back_what_an_earlier_request_has_said() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let path = "/org/freedesktop/Notifications";
+    let served = login
+        .conn
+        .object_server()
+        .at(path, Closes(Arc::clone(&closed)));
+    assert!(served.expect("serve"));
+    for name in [
+        "org.freedesktop.Notifications",
+        icedtea_contract::COMPOSITOR_BUS_NAME,
+    ] {
+        login.conn.request_name(name).expect("a name");
+    }
+    let notice = login.dir.path().join("icedtea-session-notice");
+    let owner = login.conn.unique_name().expect("a name");
+    std::fs::write(&notice, format!("{owner} 5")).expect("write");
+    let _daemon = login.start();
+    wait_for("inhibitors", || login.inhibits() == 2);
+    // It may not hear of the first ones yet.
+    let mut seq = 0_u64;
+    let mut changed = |is_locked: bool| {
+        seq += 1;
+        let path = icedtea_contract::COMPOSITOR_PATH;
+        let iface = icedtea_contract::COMPOSITOR_IFACE;
+        let news = (seq, is_locked);
+        let sent = login
+            .conn
+            .emit_signal(None::<&str>, path, iface, "SessionLockChanged", &news);
+        sent.expect("emit");
+    };
+    for _ in 0..20 {
+        changed(false);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(closed.lock().expect("lock").is_empty(), "it is not locked");
+    wait_for("end of the notice", || {
+        changed(true);
+        !closed.lock().expect("lock").is_empty()
+    });
+    assert_eq!(closed.lock().expect("lock")[0], 5);
+    wait_for("end of the record", || {
+        std::fs::read_to_string(&notice).expect("read").is_empty()
+    });
 }
