@@ -7,9 +7,10 @@
 use std::rc::Rc;
 
 use icedtea_ui::layout::Align;
+use icedtea_ui::text::WrapMode;
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window, stack,
-    stack_page, stack_switcher,
+    LabelExt, ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window,
+    stack, stack_page, stack_switcher,
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::types::{Orientation, Policy};
@@ -1039,6 +1040,9 @@ fn nav(m: &SettingsModel) -> View<Msg> {
         .on_selected(Msg::PageSelected)
 }
 
+/// How tall the status gets, about five lines, before it scrolls.
+const STATUS_MAX_PX: i32 = 90;
+
 /// Status line plus Revert and Apply. Every value here is computed from the
 /// model — there is no dirty flag and no `Rc<dyn Fn()>` to call.
 ///
@@ -1046,6 +1050,9 @@ fn nav(m: &SettingsModel) -> View<Msg> {
 /// the buttons keep a fixed position whatever the status says: a trailing
 /// cluster's hit target moved with the text, and a click read from a
 /// just-changed frame landed on Revert instead of Apply.
+///
+/// They are at the bottom, which stays where it is when the status takes more
+/// lines.
 fn footer(m: &SettingsModel) -> View<Msg> {
     let dirty = m.is_dirty();
     box_(
@@ -1058,16 +1065,28 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             // the reload worker.
             button("Revert")
                 .id("revert")
+                .valign(Align::End)
                 .sensitive((dirty || !m.model.is_loaded) && m.workers.fs_available())
                 .on_click(Msg::Revert),
             button("Apply")
                 .id("apply")
+                .valign(Align::End)
                 .sensitive(dirty && m.workers.reload_available())
                 .on_click(Msg::Apply),
-            label(footer_text(m))
-                .id("status")
-                .hexpand(true)
-                .halign(Align::Start),
+            // The list of damaged settings can be longer than the window is
+            // wide, and than there is room for on several lines.
+            scrolled_window(
+                label(footer_text(m))
+                    .id("status")
+                    .wrap_mode(WrapMode::WordChar)
+                    .halign(Align::Fill),
+            )
+            .id("status_scroll")
+            .hscrollbar_policy(Policy::Never)
+            .propagate_natural_height(true)
+            .max_content_height(STATUS_MAX_PX)
+            .valign(Align::Center)
+            .hexpand(true),
         ],
     )
     .id("footer")
@@ -1076,7 +1095,7 @@ fn footer(m: &SettingsModel) -> View<Msg> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{ColorSlot, Msg, SettingsModel, footer_text, update, view};
+    use super::{ColorSlot, Msg, SettingsModel, damage_text, footer_text, update, view};
     use crate::compositor_reload::ReloadOutcome;
     use crate::pages::PageId;
     use icedtea_ui::view::Cmd;
@@ -2075,6 +2094,74 @@ pub(crate) mod tests {
         m2.page = PageId::Displays;
         let ids = node_ids(&probe_of(m2));
         assert!(ids.contains(&"displays".to_string()));
+    }
+
+    /// Where the node with this id is in the window of [`probe_of`].
+    fn box_of(probe: &icedtea_ui::view::app::Probe<Msg>, id: &str) -> icedtea_ui::layout::Rect {
+        let node = probe
+            .root()
+            .descendants()
+            .find(|node| node.id().is_some_and(|it| it.as_str() == id))
+            .unwrap_or_else(|| panic!("no #{id}"));
+        probe.allocation(&node).expect("it is laid out").border_box
+    }
+
+    /// In a small window the list has more lines, and then a scrollbar, and the buttons stay
+    /// where they are.
+    // Mutation checks: one line; no most; the buttons in the middle.
+    #[test]
+    fn a_long_list_of_damaged_settings_can_be_read_to_its_end() {
+        let layout = |damaged: usize| {
+            let (mut m, _dir, _workers) = model();
+            m.status = damage_text(
+                &(0..damaged)
+                    .map(|n| format!("/org/icedtea/appearance/some_long_setting_{n}"))
+                    .collect::<Vec<_>>(),
+            );
+            let probe = probe_of(m);
+            ["status", "status_scroll", "apply"].map(|id| box_of(&probe, id))
+        };
+        let [one, view, apply] = layout(0);
+        let middle = |it: icedtea_ui::layout::Rect| it.y + it.height / 2.0;
+        assert!(
+            (middle(view) - middle(apply)).abs() <= 1.0,
+            "{view:?}, {apply:?}"
+        );
+        for (damaged, scrolls) in [(3, false), (40, true)] {
+            let [text, view, buttons] = layout(damaged);
+            assert!(text.height > one.height * 2.0, "{text:?}");
+            assert!(view.x + text.width <= 480.0, "{text:?} in {view:?}");
+            assert_eq!(
+                text.height > view.height + 1.0,
+                scrolls,
+                "{text:?} in {view:?}"
+            );
+            assert!(
+                view.height <= 100.0 && view.y + view.height <= 420.0,
+                "{view:?}"
+            );
+            assert_eq!(buttons, apply);
+        }
+    }
+
+    /// A picture of 1200x2000 does not push the fields away.
+    // Mutation check: lay it out at its own size.
+    #[test]
+    fn a_large_wallpaper_has_a_small_preview() {
+        const IMAGE: &[u8] = b"\x52\x49\x46\x46\x88\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x7c\x00\x00\x00\x2f\xaf\xc4\xf3\x01\x07\x50\x8f\x22\xd7\xa3\xff\x01\x01\x49\xd2\xff\xfd\x81\x11\xfd\xcf\xf8\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xff\x09";
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("wall.webp");
+        std::fs::write(&path, IMAGE).expect("write the image");
+        let layout = |wallpaper: Option<String>| {
+            let (mut m, _dir, _workers) = model();
+            m.model.working.appearance.wallpaper = wallpaper;
+            let probe = probe_of(m);
+            ["appearance_wallpaper_status", "appearance_bar_position"].map(|id| box_of(&probe, id))
+        };
+        let [_, field] = layout(None);
+        let [picture, beside] = layout(Some(path.to_string_lossy().into_owned()));
+        assert_eq!((picture.width, picture.height), (128.0, 72.0));
+        assert_eq!((beside.x, beside.width), (field.x, field.width));
     }
 
     /// The footer is computed, not pushed: `Unsaved changes` is what

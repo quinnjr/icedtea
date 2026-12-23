@@ -183,7 +183,8 @@ fn decode_bytes_key(key: &str) -> Option<&'static [u8]> {
 pub trait PictureExt<Msg>: Sized {
     /// `GtkPicture:content-fit`.
     fn content_fit(self, fit: ContentFit) -> Self;
-    /// `GtkPicture:can-shrink`.
+    /// `GtkPicture:can-shrink`: it takes no room for the image, only what is
+    /// requested or left over, and draws it into that.
     fn can_shrink(self, on: bool) -> Self;
     /// `GtkPicture:alternative-text`.
     fn alternative_text(self, text: &str) -> Self;
@@ -209,6 +210,8 @@ pub struct PictureC {
     pub decoded: Option<Rc<skia_rs_safe::codec::Image>>,
     /// How the image fills the widget.
     pub fit: ContentFit,
+    /// Whether the image's size does not matter to the layout.
+    pub can_shrink: bool,
 }
 
 impl PictureC {
@@ -277,6 +280,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
             decoded: Self::decode(&source),
             source,
             fit: ContentFit::from_prop(props.get(PropName::Fit), ContentFit::Contain),
+            can_shrink: matches!(props.get(PropName::Selectable), Some(Prop::Bool(true))),
         }
     }
 
@@ -289,6 +293,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
                 self.decoded = Self::decode(&self.source);
             }
             PropName::Fit => self.fit = ContentFit::from_prop(Some(value), self.fit),
+            PropName::Selectable => self.can_shrink = *value == Prop::Bool(true),
             _ => {}
         }
     }
@@ -302,6 +307,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
         _available: (Option<f32>, Option<f32>),
         _cx: &mut BuildCx<'_>,
     ) -> Option<(f32, f32)> {
+        if self.can_shrink {
+            return Some((0.0, 0.0));
+        }
         self.decoded
             .as_ref()
             .map(|image| (image.width() as f32, image.height() as f32))
