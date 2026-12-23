@@ -459,8 +459,8 @@ pub struct LauncherModel {
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
     /// Write-back for the pin/tile/recency stores. Called with
-    /// [`LauncherModel::snapshot`] on every close (successful launch,
-    /// power action, Escape); `run_surface` points it at the config DB,
+    /// [`LauncherModel::snapshot`] for each pin, and on every close (successful
+    /// launch, power action, Escape); `run_surface` points it at the config DB,
     /// so a reopened menu still shows the pins and recency. `None` (unit
     /// tests) means no write-back.
     pub on_persist: Option<Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)>>,
@@ -693,6 +693,7 @@ impl LauncherModel {
         let now = self.results().iter().position(is_it);
         self.selected = now.filter(|at| !(is_top_hit && *at == 0));
         self.selections += 1;
+        self.save();
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -1108,6 +1109,17 @@ impl LauncherModel {
         self.open_file(&dir)
     }
 
+    /// Write back what was done so far. The session may end with the menu still open.
+    ///
+    /// Not before there is what is stored: what is done here is added to that, once.
+    fn save(&self) {
+        if self.opened.borrow().is_some()
+            && let Some(persist) = &self.on_persist
+        {
+            persist(self.snapshot());
+        }
+    }
+
     /// The pin/tile/recency stores as one persistable config section: what
     /// [`LauncherModel::close`] hands to `on_persist`, and what
     /// [`LauncherModel::seed`] reads back on the next open.
@@ -1265,7 +1277,9 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             // change). `TileStore::reorder` reports `false` for all three, so
             // the stale case is told apart by an endpoint no longer being
             // assigned to any group — only that case is worth a log.
-            if !m.tiles.reorder(&source, &target) && source != target {
+            if m.tiles.reorder(&source, &target) {
+                m.save();
+            } else if source != target {
                 let known = |id: &str| {
                     m.tiles
                         .groups()
@@ -1288,6 +1302,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             } else {
                 m.pins.unpin(&id);
             }
+            m.save();
             m.close_menu()
         }
         // The tile menu's action. A tile lives in the `TileStore`, not the
@@ -1300,6 +1315,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.status = Some(format!("Unknown application: {id}"));
             } else {
                 m.tiles.remove(&id);
+                m.save();
             }
             m.close_menu()
         }
@@ -1420,10 +1436,12 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
+            m.save();
             m.close_menu()
         }
         LauncherMsg::UnpinFromTaskbar(id) => {
             m.taskbar_pins.unpin(&id);
+            m.save();
             m.close_menu()
         }
         LauncherMsg::OpenFileLocation(id) => {
@@ -3188,6 +3206,32 @@ fn model_of_menu(
     model
 }
 
+/// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time, and
+/// `tell_bar` the pins of the bar.
+///
+/// The bar's pinned prefix tracks the launcher live, not just at login. It is told whether or
+/// not the write-back works -- the session's pins are still what the bar should show -- but only
+/// together with those that are stored: this list replaces the bar's.
+fn write_back(
+    store: MenuStore,
+    opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
+    tell_bar: impl Fn(&[String]) + Clone + Send + 'static,
+) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
+    Rc::new(move |launcher| {
+        let before = opened
+            .borrow_mut()
+            .as_mut()
+            .map(|opened| std::mem::replace(opened, launcher.clone()));
+        match before {
+            Some(before) => {
+                tell_bar(&launcher.taskbar_pinned);
+                store.save(before, launcher);
+            }
+            None => store.join(launcher, tell_bar.clone()),
+        }
+    })
+}
+
 /// How long the menu waits for what it shows. It would come up empty and fill at once.
 const MENU_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -3247,31 +3291,19 @@ fn run_surface(
     // XDG user dirs + recent list. Unit tests leave `files` at `None`.
     model.files = Some(FilesProvider::from_env());
     model.on_close = Some(notify.clone());
-    // Write-back for the next open: pin/unpin + recency mutations reach the
-    // launcher keys on every close, on the thread of the store: the menu goes at once.
+    // Write-back for the next open: pins reach the launcher keys as they are made,
+    // and what was launched on every close, on the thread of the store: the menu goes at once.
     let pins_tx = panel_tx.clone();
-    let opened = Rc::clone(&model.opened);
-    let store = store.clone();
-    model.on_persist = Some(Rc::new(move |launcher| {
-        // The bar's pinned prefix tracks the launcher live, not just at
-        // login. Sent whether or not the write-back works -- the session's pins
-        // are still what the bar should show -- but only together with those
-        // that are stored: this list replaces the bar's. A dropped receiver
-        // means the panel is gone; ignore it, as `notify` does.
-        let pins_tx = pins_tx.clone();
-        let tell_bar = move |pins: &[String]| {
-            let pins =
-                crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
-            let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
-        };
-        match opened.borrow().clone() {
-            Some(opened) => {
-                tell_bar(&launcher.taskbar_pinned);
-                store.save(opened, launcher);
-            }
-            None => store.join(launcher, tell_bar),
-        }
-    }));
+    let tell_bar = move |pins: &[String]| {
+        let pins = crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
+        // A dropped receiver means the panel is gone; ignore it, as `notify` does.
+        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
+    };
+    model.on_persist = Some(write_back(
+        store.clone(),
+        Rc::clone(&model.opened),
+        tell_bar,
+    ));
     model.open();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
@@ -4549,6 +4581,91 @@ mod tests {
             detail.contains("report.txt"),
             "the failed open names the path: {detail}"
         );
+    }
+
+    /// Each pin is stored as it is made: the session may end with the menu still open. What was
+    /// launched is counted once all the same, also in a menu that has no pins yet.
+    // Mutation checks: store with the close alone; store in a menu that has no pins yet; count
+    // from what the menu opened with each time.
+    #[test]
+    fn what_is_pinned_is_stored_before_the_menu_closes() {
+        type Do = fn() -> LauncherMsg;
+        type Is = fn(&icedtea_registry_schema::LauncherConfig) -> bool;
+        let id = || "music".to_string();
+        let cases: [(Do, Is); 5] = [
+            (
+                || LauncherMsg::SetPinned("music".into(), true),
+                |now| now.pinned.contains(&"music".to_string()),
+            ),
+            (
+                || LauncherMsg::SetPinned("music".into(), false),
+                |now| !now.pinned.contains(&"music".to_string()),
+            ),
+            (
+                || LauncherMsg::PinToTaskbar("music".into()),
+                |now| now.taskbar_pinned == ["music"],
+            ),
+            (
+                || LauncherMsg::UnpinFromTaskbar("music".into()),
+                |now| now.taskbar_pinned.is_empty(),
+            ),
+            (
+                || LauncherMsg::UnpinFromStart("firefox".into()),
+                |now| {
+                    let mut tiles = now.tile_groups.iter().flat_map(|group| &group.ids);
+                    !tiles.any(|tile| tile == "firefox")
+                },
+            ),
+        ];
+        let memory = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(memory.expect("a store")));
+        let registry = icedtea_registry::Registry::direct(memory);
+        let (mut m, _) = seeded();
+        m.snapshot().save(&registry).expect("save");
+        let store = {
+            let registry = registry.clone();
+            MenuStore::new(move || Ok(registry.clone()))
+        };
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let stored = || {
+            let limit = std::time::Duration::from_secs(20);
+            store.load(limit, tx.clone()).expect("it answers").launcher
+        };
+        let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told = std::sync::Arc::clone(&bar);
+        let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
+        *m.opened.borrow_mut() = Some(m.snapshot());
+        m.on_persist = Some(write_back(
+            store.clone(),
+            m.opened.clone(),
+            tell_bar.clone(),
+        ));
+        for (msg, is_stored) in cases {
+            let _ = update(&mut m, msg());
+            let now = stored();
+            assert!(is_stored(&now), "{:?}: {now:?}", msg());
+            assert_eq!(*bar.lock().expect("the bar"), now.taskbar_pinned);
+        }
+        let launch = || LauncherMsg::ActivateResult {
+            kind: ProviderKind::App,
+            id: "music".into(),
+        };
+        let _ = update(&mut m, launch());
+        assert_eq!(stored().recency["music"].0, 1);
+
+        // The next menu has nothing of that yet.
+        let (mut late, _) = seeded();
+        late.on_persist = Some(write_back(store.clone(), late.opened.clone(), tell_bar));
+        let _ = update(&mut late, LauncherMsg::SetPinned(id(), true));
+        assert!(!stored().pinned.contains(&id()), "it waits for the others");
+        let there = Loaded {
+            launcher: stored(),
+            terminal: None,
+        };
+        let _ = update(&mut late, LauncherMsg::ConfigCame(there.into()));
+        assert!(stored().pinned.contains(&id()));
+        let _ = update(&mut late, launch());
+        assert_eq!(stored().recency["music"].0, 2);
     }
 
     #[test]
