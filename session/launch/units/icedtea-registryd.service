@@ -2,7 +2,8 @@
 Description=icedtea registry daemon (org.icedtea.Registry)
 Documentation=https://github.com/quinnjr/icedtea
 # The one process that opens registry.redb. Everything else asks it for its
-# settings, and has only the defaults while it is not there.
+# settings, and has only the defaults while it is not there. It is started before
+# them, and stopped after them, as they may save something at the end.
 Before=icedtea-compositor.service icedtea-notifications.service icedtea-session.service icedtea-clipboard.service icedtea-shell.service
 # Ends with the session.
 PartOf=icedtea-session.target
@@ -10,12 +11,10 @@ StartLimitBurst=5
 StartLimitIntervalSec=60
 
 [Service]
-# Started means that the name is owned, not that the process exists: the units
-# above are held back until a client would find it.
-Type=dbus
-BusName=org.icedtea.Registry
-# A session with default settings is better than none.
-TimeoutStartSec=30
+# Not Type=dbus: that would hold back the units above until it has its bus name, and
+# the screen would be black for as long as it hangs. Each of them asks until it is
+# there, for as long as it can wait. It ends by itself if it takes 30 s to get there.
+Type=simple
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-registryd
 Restart=on-failure

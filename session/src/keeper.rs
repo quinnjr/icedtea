@@ -10,7 +10,7 @@
 //!
 //! [`Keeper`] only decides; [`crate::flow::LockFlow::keep_locked`] acts on it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,20 @@ pub struct Bell {
     idle: AtomicBool,
     /// How often a lock was asked for. It changes along with the news, under their lock.
     requests: AtomicU64,
+    /// Whether the keeper has heard of one that it is not done with. It begins as the news are
+    /// taken, under their lock.
+    is_kept: AtomicBool,
+    /// How many are being handed on right now (see [`Bell::hand_on`]).
+    handed_on: AtomicU32,
+}
+
+/// See [`Bell::hand_on`].
+pub struct HandedOn<'a>(&'a Bell);
+
+impl Drop for HandedOn<'_> {
+    fn drop(&mut self) {
+        self.0.handed_on.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Bell {
@@ -100,6 +114,27 @@ impl Bell {
         news.changed = true;
         tell(&mut news);
         self.rung.notify_all();
+    }
+
+    /// Someone asks for a lock. Until this is dropped it is not known here yet.
+    pub fn hand_on(&self) -> HandedOn<'_> {
+        self.handed_on.fetch_add(1, Ordering::SeqCst);
+        HandedOn(self)
+    }
+
+    /// The keeper has looked, and does or does not go on with the lock that was asked for.
+    pub fn kept(&self, keeper: &Keeper) {
+        self.is_kept.store(keeper.attempts > 0, Ordering::SeqCst);
+    }
+
+    /// Whether a lock was asked for that has not come, and was not given up on or called off.
+    pub fn is_lock_wanted(&self) -> bool {
+        // In this order, as it is handed on before it is let go of.
+        if self.handed_on.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let news = self.news.lock().unwrap_or_else(|e| e.into_inner());
+        news.lock_requested.is_some() || self.is_kept.load(Ordering::SeqCst)
     }
 
     /// The lock state may have changed.
@@ -238,6 +273,9 @@ impl Bell {
                 .wait_while(news, |news| !news.changed)
                 .unwrap_or_else(|e| e.into_inner()),
         };
+        if news.lock_requested.is_some() {
+            self.is_kept.store(true, Ordering::SeqCst);
+        }
         std::mem::take(&mut news)
     }
 }

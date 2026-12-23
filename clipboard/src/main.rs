@@ -22,7 +22,14 @@ const HISTORY_MAX: usize = 50;
 const COMPOSITOR_GONE: u8 = 75;
 
 fn main() -> ExitCode {
-    let conn = Connection::connect_to_env().expect("no Wayland display (is WAYLAND_DISPLAY set?)");
+    let conn = match Connection::connect_to_env() {
+        Ok(conn) => conn,
+        // It may have crashed since `icedtea-wait` saw it. The unit starts us again.
+        Err(err) => {
+            eprintln!("icedtea-clipboard: there is no compositor: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (chg_tx, chg_rx) = crossbeam_channel::unbounded();
@@ -30,8 +37,20 @@ fn main() -> ExitCode {
     let snapshot = Arc::new(Mutex::new(Vec::new()));
 
     // The service keeps the D-Bus connection alive for the process lifetime.
-    let _dbus = service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx)
-        .expect("failed to register org.icedtea.Clipboard (session bus? another daemon?)");
+    let dbus = match service::spawn(snapshot.clone(), cmd_tx, wake_write, chg_rx) {
+        Ok(dbus) => dbus,
+        Err(err) => {
+            eprintln!("icedtea-clipboard: cannot serve org.icedtea.Clipboard: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Nobody can ask us for anything any more once it is gone.
+    std::thread::spawn(move || {
+        dbus.closed();
+        eprintln!("icedtea-clipboard: the bus connection ended");
+        std::process::exit(1);
+    });
 
     // Runs until the Wayland connection dies. The unit starts it again then, and
     // waits for the next compositor before it does.

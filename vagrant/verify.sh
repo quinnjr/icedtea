@@ -229,7 +229,13 @@ until [ "$(active icedtea-session.target)" = "active" ] \
 done
 # The desktop comes up without the registry too, on default settings and
 # forgetting every change, so nothing below would notice.
-[ "$(active icedtea-registryd.service)" = "active" ] || {
+# Its unit is active before it serves anything.
+i=0
+until ssh_user 'busctl --user status org.icedtea.Registry >/dev/null 2>&1'; do
+  i=$((i + 1)); [ "$i" -lt 30 ] || break
+  sleep 1
+done
+[ "$i" -lt 30 ] || {
   ssh_user 'journalctl --user -u icedtea-registryd -n 20 --no-pager' || true
   fail "the registry daemon is not running: settings and pins are not kept"
 }

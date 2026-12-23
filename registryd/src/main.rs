@@ -8,13 +8,19 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use icedtea_registry::service::{self, SpawnError};
 use icedtea_registry::store::Store;
 use icedtea_registry::{RegistryError, SCHEMA_VERSION, Value, default_db_path};
 use icedtea_registry_schema::import::{OldConfig, import_config_db};
 use icedtea_registry_schema::{displays, keybindings, launcher, power};
+
+/// How long it may take until the settings are served. Its unit starts it again then: nothing
+/// waits for one that hangs, and nobody would see to it.
+const START_LIMIT: Duration = Duration::from_secs(30);
 
 fn main() {
     tracing_subscriber::fmt()
@@ -34,6 +40,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    // An import that somebody waits for may take longer.
+    let is_served = Arc::new(AtomicBool::new(import_from.is_some()));
+    let served = Arc::clone(&is_served);
+    std::thread::spawn(move || {
+        std::thread::sleep(START_LIMIT);
+        if !served.load(Ordering::SeqCst) {
+            eprintln!("icedtea-registryd: not serving after {START_LIMIT:?}; giving up");
+            std::process::exit(1);
+        }
+    });
 
     let db_arg = args
         .windows(2)
@@ -92,6 +109,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    is_served.store(true, Ordering::SeqCst);
 
     loop {
         std::thread::park();

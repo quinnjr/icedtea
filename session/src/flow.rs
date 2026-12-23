@@ -52,6 +52,9 @@ pub const SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// [`crate::wm_client::COMPOSITOR_CALL_TIMEOUT`]; the two together stay under 5s
 /// (pinned by a unit test).
 pub const SLEEP_LOCK_BUDGET: Duration = Duration::from_secs(3);
+/// For how long at most a daemon that has to end waits for a lock that is on its way. By then
+/// the keeper has tried all it does, unless a locker or the compositor hangs.
+pub const LOCKING: Duration = Duration::from_secs(10);
 /// How often the locker-waiter thread checks whether the locker exited.
 const LOCKER_WAIT_POLL: Duration = Duration::from_millis(20);
 /// How many `LOCKER_WAIT_POLL` sleeps the compositor-unlock handler waits for
@@ -364,6 +367,7 @@ impl Logind for SureLogind {
     }
 
     fn lock(&self) -> io::Result<()> {
+        let _handed_on = self.bell.hand_on();
         if let Err(err) = self.inner.lock() {
             tracing::error!(%err, "Session.Lock failed; locking without logind");
             let is_idle = self.bell.take_idle();
@@ -946,6 +950,7 @@ impl LockFlow {
     /// pre-sleep paths rely on (and which [`crate::service`] surfaces to the
     /// `lock` CLI by confirming against the compositor).
     pub fn on_lock(&self) {
+        let _handed_on = self.bell.hand_on();
         let is_idle = self.bell.take_idle();
         match self.request_lock(LockReason::Idle) {
             LockAttempt::Spawned(generation) => {
@@ -1252,6 +1257,7 @@ impl LockFlow {
     /// that is to be done again.
     fn look(&self, keeper: &mut Keeper) -> Option<Duration> {
         let next = self.keep(keeper);
+        self.bell.kept(keeper);
         let unanswered = self.state().unlock_heard.map(|_| RECONNECT_POLL);
         next.into_iter().chain(self.rearm()).chain(unanswered).min()
     }
@@ -1361,7 +1367,8 @@ impl LockFlow {
     pub fn is_about_to_lock(&self) -> bool {
         let state = self.state();
         let suspend = state.suspend.as_ref();
-        state.is_locking() || suspend.is_some_and(|suspend| suspend.inhibitor.is_some())
+        let is_held_up = suspend.is_some_and(|suspend| suspend.inhibitor.is_some());
+        is_held_up || self.bell.is_lock_wanted()
     }
 
     /// Whether a locker child is currently running.

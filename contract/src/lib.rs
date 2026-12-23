@@ -4,6 +4,10 @@ pub mod notifications;
 pub mod pixels;
 pub mod types;
 
+/// What `icedtea-session <request>` exits with when the session daemon has the request but
+/// did not answer in time: it may still do it.
+pub const SESSION_CLI_NO_ANSWER: u8 = 75;
+
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's

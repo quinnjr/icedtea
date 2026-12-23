@@ -106,7 +106,7 @@ systemd user unit files, and a small wait helper.
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
 | `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
-| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon has the defaults |
+| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, so that it starts before and stops after them, and `Type=simple`, so that none waits until it is ready: one that hangs would keep the screen black. Each client asks until it is there. It gives up after 30 s without `org.icedtea.Registry` |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |
@@ -210,7 +210,7 @@ that but the person in front of it. So what the user can do does not depend on i
   daemon goes on as well: two lockers are not as bad as none. If the bus drops the
   connection that has the name, nobody can ask the daemon for a lock any more, and without
   the one to logind it cannot hold up sleep. It ends then, once a lock that is on its way
-  has come or 5 s are over, and systemd starts it again. A locked session stays locked
+  has come or 10 s are over, and systemd starts it again. A locked session stays locked
   meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
   connection for calls to the compositor is opened anew with the next call.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on

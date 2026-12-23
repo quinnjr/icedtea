@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
+use icedtea_registry::bus::{BACKOFF_MAX, backoff};
 use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
@@ -153,7 +154,7 @@ pub fn spawn_worker_on_bus(
     std::thread::Builder::new()
         .name("settings-reload".to_string())
         .spawn(move || {
-            let client = ReloadClient::on_bus(address.as_deref());
+            let mut client = ReloadClient::on_bus(address.as_deref());
             let mut queue = VecDeque::new();
             while let Some(first) = queue.pop_front().or_else(|| rx.recv().ok()) {
                 queue.push_front(first);
@@ -206,14 +207,32 @@ pub fn spawn_worker_on_bus(
 /// Subscribe to `org.icedtea.Compositor`'s `ConfigReloaded` and post one
 /// `Msg::ConfigReloaded` per signal of the compositor. Those of anyone else do not count.
 ///
-/// Every failure — no session bus, no compositor, a stream error — ends the
-/// watcher quietly: the app stays usable without it. Nothing here panics on a
+/// After a failure — no session bus, a connection that was lost — it tries again
+/// until the app is gone, which stays usable without it. Nothing here panics on a
 /// malformed signal body, because the body is never deserialised.
 ///
 /// `address` selects the bus: `None` is the session bus (production), `Some`
 /// is a named address a test owns (see [`spawn_watch_on_bus`]).
 fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
-    let outcome = zbus::block_on(async {
+    let mut failures = 0;
+    loop {
+        let began = std::time::Instant::now();
+        let Err(err) = watch_once(tx, address) else {
+            return;
+        };
+        if began.elapsed() > BACKOFF_MAX {
+            failures = 0;
+        }
+        let wait = backoff(failures);
+        failures += 1;
+        tracing::info!(%err, ?wait, "no ConfigReloaded subscription; trying again");
+        std::thread::sleep(wait);
+    }
+}
+
+/// One connection, until it is lost. `Ok` once the app is gone.
+fn watch_once(tx: &InboxSender<Msg>, address: Option<&str>) -> zbus::Result<()> {
+    zbus::block_on(async {
         let conn = match address {
             Some(addr) => zbus::connection::Builder::address(addr)?.build().await?,
             None => connect_with_timeout()?,
@@ -233,14 +252,11 @@ fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
                     .is_some_and(|member| member.as_str() == CONFIG_RELOADED)
             });
             if is_reloaded && tx.send(Msg::ConfigReloaded).is_err() {
-                break;
+                return Ok(());
             }
         }
-        Ok::<(), zbus::Error>(())
-    });
-    if let Err(err) = outcome {
-        tracing::info!(%err, "no ConfigReloaded subscription; settings runs without it");
-    }
+        Err(zbus::Error::Failure("the bus dropped it".to_string()))
+    })
 }
 
 /// [`zbus::Connection::session`], bounded by [`WATCH_CONNECT_TIMEOUT`].

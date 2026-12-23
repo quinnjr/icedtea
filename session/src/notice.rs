@@ -62,6 +62,8 @@ pub enum Trouble {
     PolicyDamaged,
     /// The setting that names the locker is damaged, but was read before.
     LockerRemembered,
+    /// The daemon does not answer whoever asks it for a lock, and says so in its place.
+    NoAnswer,
     /// Another program has the name that `icedtea-session lock` calls.
     NameTaken,
     /// The machine may have slept the last time without being locked before.
@@ -78,9 +80,10 @@ pub enum Trouble {
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 8] = [
+    pub const ALL: [Trouble; 9] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
+        Self::NoAnswer,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
@@ -98,7 +101,7 @@ impl Trouble {
             | Self::LockerDamaged
             | Self::LockerRemembered
             | Self::PolicyDamaged => true,
-            Self::NotLocking | Self::SleptUnlocked | Self::NameTaken => false,
+            Self::NotLocking | Self::SleptUnlocked | Self::NameTaken | Self::NoAnswer => false,
         }
     }
 
@@ -106,6 +109,7 @@ impl Trouble {
     pub fn title(self) -> &'static str {
         match self {
             Self::NameTaken => "Locking may not work",
+            Self::NoAnswer => "This computer may not be locked",
             Self::SleptUnlocked => "This computer may not have been locked",
             Self::LockerRemembered | Self::PolicyDamaged => "A lock setting is damaged",
             _ => "This computer is not locked",
@@ -137,6 +141,9 @@ impl Trouble {
             }
             Self::NotLocking => {
                 "Check the lock command in the power settings. It was tried and did not lock."
+            }
+            Self::NoAnswer => {
+                "Look at the screen before you leave. What locks it does not answer. It may still lock."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -272,6 +279,16 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
         let troubles = troubles.lock().unwrap_or_else(|e| e.into_inner());
         let _ = troubles.send(trouble);
     }))
+}
+
+/// Show it once, from a program that ends after that.
+///
+/// # Errors
+///
+/// When there is no notification daemon, or it does not answer.
+pub fn show_once(trouble: Trouble) -> zbus::Result<()> {
+    let text = trouble.text(Locks::default());
+    show(Some(Warning { trouble, text }), 0).map(|_| ())
 }
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told

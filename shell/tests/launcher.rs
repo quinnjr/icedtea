@@ -377,7 +377,7 @@ fn with_nothing_pinned_the_apps_are_a_tile_grid() {
 fn the_first_pin_leaves_the_menu_as_opening_it_pinned_does() {
     let pinned = || {
         let mut model = pinned_model();
-        let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
+        let _ = launcher_view::update(&mut model, LauncherMsg::SetPinned("a0".to_string(), true));
         model
     };
     let run = |model, steps| {
@@ -393,7 +393,7 @@ fn the_first_pin_leaves_the_menu_as_opening_it_pinned_does() {
         pinned_model(),
         vec![
             ScriptStep::Capture,
-            ScriptStep::Message(LauncherMsg::TogglePin("a0".to_string())),
+            ScriptStep::Message(LauncherMsg::SetPinned("a0".to_string(), true)),
             ScriptStep::Capture,
         ],
     );
@@ -418,7 +418,8 @@ fn the_menu_paints_the_mockup_palette_in_light_and_dark() {
     for theme in [Theme::Light, Theme::Dark] {
         let model = || {
             let mut model = pinned_model();
-            let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("a0".to_string()));
+            let _ =
+                launcher_view::update(&mut model, LauncherMsg::SetPinned("a0".to_string(), true));
             model
         };
         let layout = probe(theme, model());
@@ -644,7 +645,7 @@ fn pin_and_recency_survive_close_and_reopen() {
         model.on_persist = Some(Rc::new(move |cfg| {
             persist_launcher_config(&reg, &opened, &cfg).expect("test write-back")
         }));
-        let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin("music".into()));
+        let _ = launcher_view::update(&mut model, LauncherMsg::SetPinned("music".into(), true));
         let _ = launcher_view::update(
             &mut model,
             LauncherMsg::ActivateResult {
@@ -1889,7 +1890,7 @@ fn the_keyboard_works_after_a_menu_action() {
     ]);
     let (_, log) = run_logged(pinned_model(), steps);
     assert!(
-        log.iter().any(|msg| msg.starts_with("TogglePin")),
+        log.iter().any(|msg| msg.starts_with("SetPinned")),
         "the menu item was not pressed: {log:?}"
     );
     assert_eq!(log.last().map(String::as_str), Some("MoveDown"), "{log:?}");
@@ -1925,7 +1926,7 @@ fn the_arrow_keys_go_through_the_menu() {
         after
             .iter()
             .find(|msg| {
-                ["ActivateResult", "TogglePin", "OpenFileLocation"]
+                ["ActivateResult", "SetPinned", "OpenFileLocation"]
                     .iter()
                     .any(|item| msg.starts_with(item))
             })
@@ -1934,7 +1935,7 @@ fn the_arrow_keys_go_through_the_menu() {
     };
     assert_eq!(pressed_after(&[]), "", "nothing is marked to begin with");
     assert!(pressed_after(&[KEY_Down]).starts_with("ActivateResult"));
-    assert!(pressed_after(&[KEY_Down, KEY_Down]).starts_with("TogglePin"));
+    assert!(pressed_after(&[KEY_Down, KEY_Down]).starts_with("SetPinned"));
     assert!(pressed_after(&[KEY_Up]).starts_with("OpenFileLocation"));
     assert!(pressed_after(&[KEY_Up, KEY_Down]).starts_with("ActivateResult"));
 }
@@ -2239,7 +2240,7 @@ fn the_menu_opens_with_the_focus_in_the_search_box() {
 fn four_pinned_tiles_fit_the_column_at_their_spec_size() {
     let mut model = pinned_model();
     for id in ["a0", "a1", "b0", "b1", "c0"] {
-        let _ = launcher_view::update(&mut model, LauncherMsg::TogglePin(id.to_string()));
+        let _ = launcher_view::update(&mut model, LauncherMsg::SetPinned(id.to_string(), true));
     }
     let probe = probe(Theme::Dark, model);
     let view = border_box_of(&probe, "launcher_pinned_scroll");

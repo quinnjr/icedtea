@@ -39,3 +39,27 @@ fn a_compositor_that_is_gone_is_no_failure() {
         assert!(unit.lines().any(|l| l == line), "{line}");
     }
 }
+
+/// It crashed just before. That is an error, with which the unit starts the daemon again, and
+/// so is a bus that is not there.
+// Mutation check: panic.
+#[test]
+fn a_start_without_a_compositor_or_a_bus_is_an_error_that_is_logged() {
+    let dir = tempfile::tempdir().expect("a runtime dir");
+    let _socket = UnixListener::bind(dir.path().join("wayland-there")).expect("a socket");
+    for (display, says) in [
+        ("wayland-none", "compositor"),
+        ("wayland-there", "Clipboard"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_icedtea-clipboard"))
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("WAYLAND_DISPLAY", display)
+            .env_remove("WAYLAND_SOCKET")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .output()
+            .expect("run it");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(says) && !said.contains("panicked"), "{said}");
+    }
+}

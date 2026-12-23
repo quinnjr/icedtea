@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
-use icedtea_session::flow::LockFlow;
+use icedtea_session::flow::{LOCKING, LockFlow};
 use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind};
 use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
-use icedtea_session::wm_client::ZbusWmClient;
+use icedtea_session::wm_client::{WmClient as _, ZbusWmClient};
 
 fn main() -> ExitCode {
     // Install the subscriber before anything else, including the CLI path:
@@ -66,23 +66,53 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
 /// rejected call — is a non-zero exit and a log line, never a panic. The
 /// method's reply (if any) is ignored; the side effect is the point.
 fn call_session(member: &str) -> ExitCode {
-    let conn = match zbus::blocking::Connection::session() {
+    let is_lock = member == "Lock";
+    let limit = if is_lock { LOCK_ANSWER } else { ANSWER };
+    let conn = zbus::connection::Builder::session().and_then(|bus| bus::connect(bus, limit));
+    let conn = match conn {
         Ok(conn) => conn,
         Err(err) => {
             tracing::error!(%err, "session bus unavailable; cannot reach org.icedtea.Session");
             return ExitCode::FAILURE;
         }
     };
-    call_outcome(
-        conn.call_method(
-            Some(SESSION_BUS_NAME),
-            SESSION_PATH,
-            Some(SESSION_IFACE),
-            member,
-            &(),
-        )
-        .map(|_| ()),
-    )
+    let result = conn.call_method(
+        Some(SESSION_BUS_NAME),
+        SESSION_PATH,
+        Some(SESSION_IFACE),
+        member,
+        &(),
+    );
+    match result {
+        Err(err) if bus::is_timeout(&err) || has_ended(&err) => no_answer(is_lock),
+        result => call_outcome(result.map(|_| ())),
+    }
+}
+
+/// How long the daemon has for an answer. It says after 2 s that it did not lock, and the user
+/// may be about to leave. The menu waits 30 s for us, and has the more exact word this way.
+const LOCK_ANSWER: Duration = Duration::from_secs(5);
+const ANSWER: Duration = Duration::from_secs(25);
+
+/// Whether the daemon ended with the request, which it may have seen to, or not.
+fn has_ended(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.NoReply")
+}
+
+/// The daemon hangs, but has the request, and may still do it. It is not asked again.
+fn no_answer(is_lock: bool) -> ExitCode {
+    // Somebody else may have locked, or it did and hangs only since.
+    if is_lock && ZbusWmClient::new().is_ok_and(|wm| wm.is_locked()) {
+        return ExitCode::SUCCESS;
+    }
+    tracing::error!("no answer from the session daemon; it may still do what it was asked for");
+    if is_lock {
+        eprintln!("The screen is not known to be locked. It may still lock.");
+        if let Err(err) = notice::show_once(Trouble::NoAnswer) {
+            tracing::error!(%err, "cannot tell the user");
+        }
+    }
+    ExitCode::from(icedtea_contract::SESSION_CLI_NO_ANSWER)
 }
 
 /// Map a session method's result to an exit code: a successful call exits `0`,
@@ -346,9 +376,8 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
 
 /// End once this connection is gone: what goes over it would fail from then on, and nobody
 /// would know. The service manager starts the daemon again, which finds the session as it is.
+/// A lock that is on its way would end with us, and is waited for.
 fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
-    /// For how long at most a lock that is on its way is waited for. It would end with us.
-    const LOCKING: Duration = Duration::from_secs(5);
     conn.closed();
     tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
     let lost = Instant::now();

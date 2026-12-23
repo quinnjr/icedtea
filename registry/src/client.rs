@@ -32,7 +32,8 @@ type Fault = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 #[derive(Clone)]
 enum Backend {
     Daemon {
-        proxy: Proxy<'static>,
+        /// Opened again by [`Registry::proxy`] if the bus dropped it.
+        proxy: Arc<Mutex<Proxy<'static>>>,
         connect: Connect,
     },
     Direct(Arc<Mutex<Store>>, Option<Fault>),
@@ -60,16 +61,14 @@ impl Registry {
     }
 
     /// Bind the registry interface on the bus that `connect` opens, for this and for each
-    /// [`Registry::watch`].
+    /// [`Registry::watch`], and again for a call after the bus dropped that for the calls.
     pub fn with_connections(
         connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
     ) -> Result<Registry, RegistryError> {
-        let conn = connect().map_err(unavailable)?;
-        let proxy = Proxy::new(&conn, REGISTRY_BUS_NAME, REGISTRY_PATH, REGISTRY_IFACE)
-            .map_err(unavailable)?;
+        let proxy = bind(&connect).map_err(unavailable)?;
         Ok(Registry {
             backend: Backend::Daemon {
-                proxy,
+                proxy: Arc::new(Mutex::new(proxy)),
                 connect: Arc::new(connect),
             },
         })
@@ -117,7 +116,7 @@ impl Registry {
             return store.get_effective(path);
         }
         let (tag, bytes, is_default): (u8, Vec<u8>, bool) =
-            self.proxy().call("Get", &(path,)).map_err(unavailable)?;
+            self.proxy()?.call("Get", &(path,)).map_err(unavailable)?;
         Ok((decode_wire(path, tag, &bytes)?, is_default))
     }
 
@@ -126,7 +125,7 @@ impl Registry {
             return store.get(path);
         }
         let (present, tag, bytes): (bool, u8, Vec<u8>) = self
-            .proxy()
+            .proxy()?
             .call("GetStored", &(path,))
             .map_err(unavailable)?;
         if present {
@@ -142,7 +141,7 @@ impl Registry {
         }
         self.get_stored(path)?;
         let (tag, bytes) = encode_wire(value);
-        self.proxy()
+        self.proxy()?
             .call("Set", &(path, tag, bytes))
             .map_err(unavailable)
     }
@@ -151,14 +150,14 @@ impl Registry {
         if let Some(store) = self.store("unset", path)? {
             return store.unset(path).map(|c| c.seq);
         }
-        self.proxy().call("Unset", &(path,)).map_err(unavailable)
+        self.proxy()?.call("Unset", &(path,)).map_err(unavailable)
     }
 
     pub fn reset(&self, prefix: &str) -> Result<u64, RegistryError> {
         if let Some(store) = self.store("reset", prefix)? {
             return store.reset(prefix).map(|(c, _)| c.seq);
         }
-        self.proxy().call("Reset", &(prefix,)).map_err(unavailable)
+        self.proxy()?.call("Reset", &(prefix,)).map_err(unavailable)
     }
 
     pub fn set_many(&self, changes: &[(String, Value)]) -> Result<u64, RegistryError> {
@@ -168,7 +167,7 @@ impl Registry {
         for (path, _) in changes {
             self.get_stored(path)?;
         }
-        self.proxy()
+        self.proxy()?
             .call("SetMany", &(encode_changes(changes),))
             .map_err(unavailable)
     }
@@ -202,7 +201,7 @@ impl Registry {
             since,
         } = self.without_unreadable(batch)?;
         let since = (since.is_some(), since.unwrap_or_default());
-        self.proxy()
+        self.proxy()?
             .call("Commit", &(roots, encode_changes(&set), unset, since))
             .map_err(unavailable)
     }
@@ -249,7 +248,7 @@ impl Registry {
         if let Some(store) = self.store("unset_many", "")? {
             return store.unset_many(paths).map(|c| c.seq);
         }
-        self.proxy()
+        self.proxy()?
             .call("UnsetMany", &(paths,))
             .map_err(unavailable)
     }
@@ -259,7 +258,7 @@ impl Registry {
             return store.list(prefix, recurse);
         }
         let rows: Vec<(String, u8)> = self
-            .proxy()
+            .proxy()?
             .call("List", &(prefix, recurse))
             .map_err(unavailable)?;
         // As the store lists what it cannot read.
@@ -287,8 +286,10 @@ impl Registry {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, Result<Value, RegistryError>)>, RegistryError> {
-        let rows: Vec<(String, u8, Vec<u8>)> =
-            self.proxy().call("Dump", &(prefix,)).map_err(unavailable)?;
+        let rows: Vec<(String, u8, Vec<u8>)> = self
+            .proxy()?
+            .call("Dump", &(prefix,))
+            .map_err(unavailable)?;
         let decode = |(path, tag, bytes): (String, u8, Vec<u8>)| {
             let value = decode_wire(&path, tag, &bytes);
             (path, value)
@@ -306,7 +307,7 @@ impl Registry {
                 .map(Some)
                 .map_err(|e| RegistryError::Storage(format!("spec encode failed: {e}")));
         }
-        let result: Result<String, zbus::Error> = self.proxy().call("Spec", &(path,));
+        let result: Result<String, zbus::Error> = self.proxy()?.call("Spec", &(path,));
         match result {
             Ok(json) => Ok(Some(json)),
             Err(zbus::Error::MethodError(name, _, _))
@@ -323,7 +324,7 @@ impl Registry {
         if let Some(store) = self.store("seq", "")? {
             return store.seq();
         }
-        self.proxy().call("Seq", &()).map_err(unavailable)
+        self.proxy()?.call("Seq", &()).map_err(unavailable)
     }
 
     /// Subscribe to `Changed` and invoke `on_change` for each broadcast whose
@@ -391,12 +392,23 @@ impl Registry {
         Ok(())
     }
 
-    fn proxy(&self) -> &Proxy<'static> {
+    fn proxy(&self) -> Result<Proxy<'static>, RegistryError> {
         match &self.backend {
-            Backend::Daemon { proxy, .. } => proxy,
+            Backend::Daemon { proxy, connect } => {
+                let mut proxy = proxy.lock().unwrap_or_else(|e| e.into_inner());
+                if proxy.connection().is_closed() {
+                    *proxy = bind(&**connect).map_err(unavailable)?;
+                }
+                Ok(proxy.clone())
+            }
             Backend::Direct(..) => unreachable!("direct handles never reach the proxy path"),
         }
     }
+}
+
+fn bind(connect: &dyn Fn() -> zbus::Result<Connection>) -> zbus::Result<Proxy<'static>> {
+    let (name, path, iface) = (REGISTRY_BUS_NAME, REGISTRY_PATH, REGISTRY_IFACE);
+    Proxy::new(&connect()?, name, path, iface)
 }
 
 /// What the registry says has changed, on a connection of its own.

@@ -165,3 +165,69 @@ fn only_the_compositor_says_what_windows_there_are() {
     emit(&second, None, "WindowClosed", &(3u64, 4u32));
     assert!(matches!(next(), CompositorUpdate::Closed(4)));
 }
+
+/// The bus drops the panel, which says so instead of showing the last windows for ever.
+// Mutation check: return as if the panel was gone.
+#[test]
+fn a_connection_for_the_signals_that_is_lost_is_an_error() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    let (asked, _is_asked) = crossbeam_channel::unbounded();
+    let (answer, may_answer) = crossbeam_channel::unbounded();
+    let fake = Fake {
+        seq: 1,
+        window: 1,
+        asked,
+        may_answer,
+    };
+    let _compositor = Builder::address(bus.address.as_str())
+        .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, fake))
+        .and_then(|builder| builder.name(COMPOSITOR_BUS_NAME))
+        .and_then(Builder::build)
+        .expect("a compositor");
+    answer.send(()).expect("answer");
+    let (tx, updates) = async_channel::unbounded();
+    let address = bus.address.clone();
+    let (ended, has_ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = ended.send(zbus::block_on(compositor_client::run(tx, Some(&address))));
+    });
+    let first = updates.recv_blocking().expect("the state");
+    assert!(matches!(first, CompositorUpdate::Snapshot(_)));
+    drop(bus);
+    let result = has_ended.recv_timeout(LONG).expect("it ends");
+    assert!(result.is_err());
+}
+
+const ENDS_WITH: &str = "ICEDTEA_TEST_ENDS_WITH";
+
+/// The process ends as a failure, which its unit starts again, along with the connection that
+/// the commands go over, and not before.
+// Mutation check: do not wait for it; end as if all were well.
+#[test]
+fn the_shell_ends_with_the_connection_for_its_commands() {
+    if let Ok(address) = std::env::var(ENDS_WITH) {
+        let conn = connect(&address);
+        compositor_client::end_with(conn.clone(), "a test");
+        std::thread::sleep(Duration::from_millis(300));
+        println!("it is still there");
+        conn.close().expect("close");
+        std::thread::sleep(LONG);
+        return;
+    }
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    let ended = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args(["--exact", "--nocapture"])
+        .arg("the_shell_ends_with_the_connection_for_its_commands")
+        .env(ENDS_WITH, &bus.address)
+        .output()
+        .expect("run it");
+    assert_eq!(ended.status.code(), Some(1), "{ended:?}");
+    let said = String::from_utf8_lossy(&ended.stdout);
+    assert!(said.contains("it is still there"), "{said}");
+}

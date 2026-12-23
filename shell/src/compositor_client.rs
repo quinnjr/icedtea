@@ -90,7 +90,8 @@ pub fn version_mismatch(remote: Option<u32>, local: u32) -> Option<String> {
 ///
 /// # Errors
 ///
-/// When the bus or the compositor cannot be asked, or does not speak our contract.
+/// When the bus or the compositor cannot be asked, or does not speak our contract, or when
+/// the bus drops the connection. It is only `Ok` once the panel is gone.
 pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::Result<()> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -153,13 +154,23 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
             continue;
         }
         if tx.send(update).await.is_err() {
-            break; // The panel exited.
+            return Ok(()); // The panel exited.
         }
     }
-    Ok(())
+    Err(zbus::Error::Failure("the bus dropped it".to_string()))
 }
 
-async fn connect(address: Option<&str>) -> zbus::Result<zbus::Connection> {
+/// End the process once this connection is gone, as for the one of the signals: what goes over
+/// it would fail from then on, and nobody would know.
+pub fn end_with(conn: zbus::blocking::Connection, to: &'static str) {
+    std::thread::spawn(move || {
+        conn.closed();
+        tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
+        std::process::exit(1);
+    });
+}
+
+pub(crate) async fn connect(address: Option<&str>) -> zbus::Result<zbus::Connection> {
     match address {
         Some(address) => {
             let builder = zbus::connection::Builder::address(address)?;
@@ -248,6 +259,11 @@ impl CompositorProxy {
         Ok(CompositorProxy {
             conn: zbus::blocking::Connection::session()?,
         })
+    }
+
+    /// The one that all commands go over.
+    pub fn connection(&self) -> zbus::blocking::Connection {
+        self.conn.clone()
     }
 }
 

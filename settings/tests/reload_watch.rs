@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH};
 use icedtea_settings::app::Msg;
+use icedtea_settings::compositor_reload::{ReloadClient, ReloadOutcome};
 use icedtea_settings::ipc::reload::{
     Answer, ReloadRequest, spawn_watch_on_bus, spawn_worker_on_bus,
 };
@@ -43,8 +44,23 @@ impl PrivateBus {
     /// first line of stdout as the bus address. `None` if the binary is
     /// missing or never prints one within [`BUS_BOOT`].
     fn spawn() -> Option<PrivateBus> {
+        Self::spawn_with(&[])
+    }
+
+    /// The same at this socket, where another one may have been.
+    fn spawn_at(socket: &std::path::Path) -> Option<PrivateBus> {
+        let _ = std::fs::remove_file(socket);
+        // Not the address that it prints, which has its own id.
+        let address = format!("unix:path={}", socket.display());
+        let mut bus = Self::spawn_with(&[&format!("--address={address}")])?;
+        bus.address = address;
+        Some(bus)
+    }
+
+    fn spawn_with(args: &[&str]) -> Option<PrivateBus> {
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -319,4 +335,41 @@ fn what_waits_when_the_window_is_closed_is_saved_before_the_next_reload() {
             "{answer:?}"
         );
     }
+}
+
+/// The bus drops both connections. Reloads are heard of again, and the next Apply reaches the
+/// compositor.
+// Mutation checks: end the watcher with its connection; keep the connection for the reloads.
+#[test]
+fn both_connections_are_made_again_after_the_bus_dropped_them() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let socket = dir.path().join("bus");
+    let Some(bus) = PrivateBus::spawn_at(&socket) else {
+        eprintln!("LEXSKIP: no dbus-daemon");
+        return;
+    };
+    let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
+    let _watch = spawn_watch_on_bus(tx, Some(bus.address.clone())).expect("a watcher");
+    let mut client = ReloadClient::on_bus(Some(&bus.address));
+    let compositor = |bus: &PrivateBus| {
+        let (called, _) = crossbeam_channel::unbounded();
+        let (_, may_answer) = crossbeam_channel::unbounded();
+        let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .and_then(|it| it.serve_at(COMPOSITOR_PATH, SlowCompositor(called, may_answer)))
+            .and_then(|it| it.name(COMPOSITOR_BUS_NAME))
+            .and_then(|it| it.build())
+            .expect("a compositor");
+        Emitter { conn }
+    };
+    let first = compositor(&bus);
+    assert!(emit_until_received(&first, "ConfigReloaded", &inbox).is_some());
+    assert_eq!(client.reload(), ReloadOutcome::Reloaded);
+    drop((first, bus));
+    std::thread::sleep(Duration::from_millis(700));
+    while inbox.try_recv().is_some() {}
+
+    let bus = PrivateBus::spawn_at(&socket).expect("a bus");
+    let second = compositor(&bus);
+    assert_eq!(client.reload(), ReloadOutcome::Reloaded);
+    assert!(emit_until_received(&second, "ConfigReloaded", &inbox).is_some());
 }

@@ -7,9 +7,10 @@
 use std::rc::Rc;
 
 use icedtea_ui::layout::Align;
+use icedtea_ui::text::WrapMode;
 use icedtea_ui::view::builders::{
-    ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window, stack,
-    stack_page, stack_switcher,
+    LabelExt, ScrolledWindowExt, StackExt, StackPagesExt, box_, button, label, scrolled_window,
+    stack, stack_page, stack_switcher,
 };
 use icedtea_ui::view::{Cmd, View};
 use icedtea_ui::widgets::types::{Orientation, Policy};
@@ -72,6 +73,8 @@ pub struct SettingsModel {
     /// Counts each Revert and Apply. The answer to a Revert is only for that one: what it read
     /// may be from before a later Apply.
     pub asked: u64,
+    /// The Revert that is still to be answered, unless an Apply was asked for since.
+    pub reverts: Option<u64>,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
@@ -92,7 +95,8 @@ const READING: &str = "Reading your saved settings\u{2026}";
 
 /// What there is to say as long as the working copy is the defaults only because
 /// the saved settings could not be read.
-const NOT_LOADED: &str = "Could not read your saved settings. Revert to try again before you apply";
+const NOT_LOADED: &str =
+    "Your saved settings are not read yet. You can change them as soon as they are";
 
 /// What there is to say of the settings that are damaged, if any are. No other program
 /// that reads them has a place to say so: the display they are of comes up as if it was
@@ -164,6 +168,7 @@ impl SettingsModel {
             applying: Vec::new(),
             maybe_applied: Vec::new(),
             asked: 0,
+            reverts: None,
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
@@ -172,6 +177,35 @@ impl SettingsModel {
             outputs: None,
             workers,
         }
+    }
+
+    /// Whether a Revert is under way, which replaces the working copy.
+    fn is_reverting(&self) -> bool {
+        self.reverts == Some(self.asked)
+    }
+
+    /// Whether the user may change anything: not while what is shown is about to be replaced
+    /// by what is saved, as the change would be gone with it.
+    #[must_use]
+    pub fn can_edit(&self) -> bool {
+        self.model.is_loaded && !self.is_reverting()
+    }
+
+    /// Read the settings for the Revert that is under way, if one is. While an Apply is being
+    /// written it waits: it might read what was there before.
+    fn read_for_revert(&mut self) -> Cmd<Msg> {
+        if !self.is_reverting() || !self.applying.is_empty() {
+            return Cmd::None;
+        }
+        // Reading the registry is a blocking D-Bus call, which `update`
+        // must not make on the loop thread (spec D8): the read leaves on
+        // the filesystem worker and comes back as `Msg::ConfigLoaded`.
+        let handles = self.workers.clone();
+        let registry = self.registry.clone();
+        let number = self.asked;
+        Cmd::Task(Rc::new(move || {
+            handles.load_config(registry.clone(), number)
+        }))
     }
 
     /// `working != saved`, the one dirty rule.
@@ -401,6 +435,13 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     // One line per fold, for the harness gates. A no-op without
     // $ICEDTEA_PROBE_REPORT.
     crate::probe::report(&format!("msg {msg:?}"));
+    if !m.can_edit() && is_edit(&msg) {
+        // The controls are off by now, and it was on its way.
+        if matches!(msg, Msg::WallpaperChosen(_)) {
+            m.browse_in_flight = false;
+        }
+        return Cmd::None;
+    }
     if clears_status(&msg) {
         m.say("");
     }
@@ -431,17 +472,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }))
         }
         Msg::Revert => {
-            // Reading the registry is a blocking D-Bus call, which `update`
-            // must not make on the loop thread (spec D8): the read leaves on
-            // the filesystem worker and comes back as `Msg::ConfigLoaded`.
-            let handles = m.workers.clone();
-            let registry = m.registry.clone();
             m.asked += 1;
-            let number = m.asked;
+            m.reverts = Some(m.asked);
             m.say(READING);
-            Cmd::Task(Rc::new(move || {
-                handles.load_config(registry.clone(), number)
-            }))
+            m.read_for_revert()
         }
         // What the start still reads is good as long as there is nothing else.
         Msg::ConfigLoaded { number, .. }
@@ -450,9 +484,10 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::ConfigLoaded {
+            number,
             result: Ok((cfg, damaged)),
-            ..
         } => {
+            m.reverts.take_if(|reverts| *reverts == number);
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
             m.model.is_loaded = true;
@@ -476,6 +511,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
         Msg::ConfigLoaded { result: Err(_), .. } => {
+            m.reverts = None;
             // The store is present but unreadable (corrupt/IO/locked).
             // `load_reportable` distinguishes this from an absent store, so we
             // must NOT adopt factory defaults here: leave `working` and `saved`
@@ -523,7 +559,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                     m.warn(format!("Failed to save: {err}"));
                 }
             }
-            Cmd::None
+            m.read_for_revert()
         }
         Msg::ApplyDropped { cfg, may_be_stored } => {
             // One that could not be sent may be answered before those that wait.
@@ -539,7 +575,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 // Perhaps by an Apply before this one.
                 m.warn("Your changes may not be saved. Restart Settings to be able to save");
             }
-            Cmd::None
+            m.read_for_revert()
         }
         Msg::ConfigReloaded => {
             // An Apply causes it as well: that is not done yet, and what is wrong after
@@ -789,6 +825,15 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     cmd
 }
 
+/// Whether folding `msg` changes the settings, or begins to.
+fn is_edit(msg: &Msg) -> bool {
+    let begins = matches!(
+        msg,
+        Msg::CaptureArmed(_) | Msg::WallpaperBrowse | Msg::WallpaperChosen(_)
+    );
+    begins || clears_status(msg)
+}
+
 /// Whether folding `msg` is a user edit, and so clears the status line.
 ///
 /// The status is what the app has to *say*; the dirty hint is a standing
@@ -876,7 +921,8 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
     ]
 }
 
-/// What the footer's status label shows, in priority order: whatever the app
+/// What the footer's status label shows, in priority order: why the controls
+/// are off, if they are, whatever the app
 /// last said, then the standing degraded-worker warning, then the dirty hint.
 ///
 /// The warning outranks "Unsaved changes" only when a **save-path** worker is
@@ -888,10 +934,17 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 /// it (shown when the model is clean).
 #[must_use]
 pub fn footer_text(m: &SettingsModel) -> &str {
+    // Why the controls are off.
+    if m.is_reverting() {
+        return READING;
+    }
+    let save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
+    if !m.model.is_loaded && !save_path_down {
+        return NOT_LOADED;
+    }
     if !m.status.is_empty() {
         return &m.status;
     }
-    let save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
     if save_path_down {
         return &m.worker_warning;
     }
@@ -907,6 +960,7 @@ pub fn footer_text(m: &SettingsModel) -> &str {
 /// The whole window, rebuilt from the model on every frame.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
+    let editable = |body: View<Msg>| body.sensitive(m.can_edit());
     box_(
         Orientation::Vertical,
         [
@@ -920,11 +974,23 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                 .overlay_scrolling(false)
                 .halign(Align::Fill),
             stack([
-                page("appearance", "Appearance", pages::appearance::view(m)),
-                page("behavior", "Behavior", pages::behavior::view(m)),
-                page("workspaces", "Workspaces", pages::workspaces::view(m)),
+                page(
+                    "appearance",
+                    "Appearance",
+                    editable(pages::appearance::view(m)),
+                ),
+                page("behavior", "Behavior", editable(pages::behavior::view(m))),
+                page(
+                    "workspaces",
+                    "Workspaces",
+                    editable(pages::workspaces::view(m)),
+                ),
                 // Scrolls itself, and its rows use the full width.
-                stack_page("keybindings", "Keybindings", pages::keybindings::view(m)),
+                stack_page(
+                    "keybindings",
+                    "Keybindings",
+                    editable(pages::keybindings::view(m)),
+                ),
                 page("displays", "Displays", pages::displays::view(m)),
             ])
             .visible_child(m.page.name())
@@ -974,6 +1040,9 @@ fn nav(m: &SettingsModel) -> View<Msg> {
         .on_selected(Msg::PageSelected)
 }
 
+/// How tall the status gets, about five lines, before it scrolls.
+const STATUS_MAX_PX: i32 = 90;
+
 /// Status line plus Revert and Apply. Every value here is computed from the
 /// model — there is no dirty flag and no `Rc<dyn Fn()>` to call.
 ///
@@ -981,6 +1050,9 @@ fn nav(m: &SettingsModel) -> View<Msg> {
 /// the buttons keep a fixed position whatever the status says: a trailing
 /// cluster's hit target moved with the text, and a click read from a
 /// just-changed frame landed on Revert instead of Apply.
+///
+/// They are at the bottom, which stays where it is when the status takes more
+/// lines.
 fn footer(m: &SettingsModel) -> View<Msg> {
     let dirty = m.is_dirty();
     box_(
@@ -993,16 +1065,28 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             // the reload worker.
             button("Revert")
                 .id("revert")
+                .valign(Align::End)
                 .sensitive((dirty || !m.model.is_loaded) && m.workers.fs_available())
                 .on_click(Msg::Revert),
             button("Apply")
                 .id("apply")
+                .valign(Align::End)
                 .sensitive(dirty && m.workers.reload_available())
                 .on_click(Msg::Apply),
-            label(footer_text(m))
-                .id("status")
-                .hexpand(true)
-                .halign(Align::Start),
+            // The list of damaged settings can be longer than the window is
+            // wide, and than there is room for on several lines.
+            scrolled_window(
+                label(footer_text(m))
+                    .id("status")
+                    .wrap_mode(WrapMode::WordChar)
+                    .halign(Align::Fill),
+            )
+            .id("status_scroll")
+            .hscrollbar_policy(Policy::Never)
+            .propagate_natural_height(true)
+            .max_content_height(STATUS_MAX_PX)
+            .valign(Align::Center)
+            .hexpand(true),
         ],
     )
     .id("footer")
@@ -1011,7 +1095,7 @@ fn footer(m: &SettingsModel) -> View<Msg> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{ColorSlot, Msg, SettingsModel, footer_text, update, view};
+    use super::{ColorSlot, Msg, SettingsModel, damage_text, footer_text, update, view};
     use crate::compositor_reload::ReloadOutcome;
     use crate::pages::PageId;
     use icedtea_ui::view::Cmd;
@@ -1112,6 +1196,7 @@ pub(crate) mod tests {
             applying: Vec::new(),
             maybe_applied: Vec::new(),
             asked: 0,
+            reverts: None,
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1602,6 +1687,120 @@ pub(crate) mod tests {
         assert!(reload.try_recv().is_ok() && fs.try_recv().is_ok());
     }
 
+    fn is_disabled(m: SettingsModel, id: &str) -> bool {
+        use icedtea_ui::css::node::PseudoStates;
+        let probe = probe_of(m);
+        let mut nodes = probe.root().descendants();
+        let node = nodes.find(|node| node.id().is_some_and(|found| found.as_str() == id));
+        let node = node.unwrap_or_else(|| panic!("#{id} is in the tree"));
+        let is_off = |states: PseudoStates| states.contains(PseudoStates::DISABLED);
+        is_off(node.states()) || node.ancestors().any(|node| is_off(node.states()))
+    }
+
+    /// Before the saved settings are there, and while a Revert reads them again, nothing can be
+    /// changed that they would then replace, and the footer says why.
+    // Mutation checks: leave the controls on; take what was on its way all the same; do so only
+    // at the start, or only for a Revert; let another line take the place of that one.
+    #[test]
+    fn nothing_can_be_changed_that_the_saved_settings_would_replace() {
+        let open = |is_loaded: bool, page| {
+            let (workers, reload, portal, fs) = crate::ipc::handles_for_test();
+            let mut m = SettingsModel::new(direct_registry(), workers);
+            m.page = page;
+            if is_loaded {
+                m.model.working.workspace_names = vec!["mine".to_string()];
+                run_task(&update(&mut m, Msg::Revert));
+            } else {
+                m.model.is_loaded = false;
+            }
+            (m, TestWorkers { reload, portal, fs })
+        };
+        for is_loaded in [false, true] {
+            for (page, id) in [
+                (PageId::Appearance, "appearance_bar_height"),
+                (PageId::Behavior, "behavior_snap_gap"),
+                (PageId::Workspaces, "ws_name_0"),
+                (PageId::Keybindings, "kb_set_close"),
+            ] {
+                assert!(is_disabled(open(is_loaded, page).0, id), "{id}");
+                let (mut m, workers) = open(is_loaded, page);
+                run_task(&update(&mut m, Msg::Revert));
+                workers.settle(&mut m);
+                assert!(!is_disabled(m, id), "{id}");
+            }
+            let (mut m, workers) = open(is_loaded, PageId::Appearance);
+            let line = footer_text(&m).to_string();
+            let before = m.model.working.clone();
+            m.browse_in_flight = true;
+            for msg in [
+                Msg::BarHeightChanged(99.0),
+                Msg::CaptureArmed("close".to_string()),
+                Msg::WallpaperBrowse,
+                Msg::WallpaperChosen("/a.png".into()),
+                Msg::ConfigReloaded,
+            ] {
+                assert!(matches!(update(&mut m, msg), Cmd::None));
+            }
+            assert_eq!(m.model.working, before);
+            assert!(m.capturing.is_none() && !m.browse_in_flight);
+            assert!(!line.is_empty() && footer_text(&m) == line, "{line}");
+            assert!(workers.portal.try_recv().is_err());
+        }
+    }
+
+    /// A Revert that fails puts nothing in place of what there is, which can be changed again.
+    // Mutation check: leave the controls off.
+    #[test]
+    fn a_revert_that_fails_gives_the_controls_back() {
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::Revert);
+        assert!(!m.can_edit());
+        let result = Err("away".to_string());
+        update(&mut m, Msg::ConfigLoaded { number: 1, result });
+        update(&mut m, Msg::BarHeightChanged(99.0));
+        assert_eq!(m.model.working.appearance.bar_height, 99);
+    }
+
+    /// A Revert reads only once all that is applied is written, however that ends. The last thing
+    /// asked for counts: an Apply that comes after it is not reverted.
+    // Mutation checks: read at once; read after the first of two; do not read after one that
+    // was dropped; read although there was another Apply.
+    #[test]
+    fn a_revert_waits_for_what_is_being_applied() {
+        let applied = |m: &SettingsModel| Msg::Applied {
+            shipped: std::sync::Arc::new(m.applying[0].clone()),
+            result: Ok((ReloadOutcome::Reloaded, Vec::new())),
+        };
+        let dropped = |m: &SettingsModel| Msg::ApplyDropped {
+            cfg: std::sync::Arc::new(m.applying[0].clone()),
+            may_be_stored: true,
+        };
+        for last in [&applied as &dyn Fn(&SettingsModel) -> Msg, &dropped] {
+            let (mut m, _workers) = test_model();
+            for height in [40.0, 50.0] {
+                update(&mut m, Msg::BarHeightChanged(height));
+                update(&mut m, Msg::Apply);
+            }
+            assert!(matches!(update(&mut m, Msg::Revert), Cmd::None));
+            assert_eq!(footer_text(&m), super::READING);
+            let answer = applied(&m);
+            assert!(matches!(update(&mut m, answer), Cmd::None));
+            assert_eq!(footer_text(&m), super::READING);
+            let answer = last(&m);
+            assert!(matches!(update(&mut m, answer), Cmd::Task(_)));
+        }
+        let (mut m, _workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(40.0));
+        update(&mut m, Msg::Apply);
+        update(&mut m, Msg::Revert);
+        update(&mut m, Msg::Apply);
+        for _ in 0..2 {
+            let answer = applied(&m);
+            assert!(matches!(update(&mut m, answer), Cmd::None));
+        }
+        assert!(m.can_edit() && m.model.working.appearance.bar_height == 40);
+    }
+
     /// A worker that could not start is said so, rather than leaving live
     /// controls whose clicks nothing will ever answer.
     ///
@@ -1895,6 +2094,74 @@ pub(crate) mod tests {
         m2.page = PageId::Displays;
         let ids = node_ids(&probe_of(m2));
         assert!(ids.contains(&"displays".to_string()));
+    }
+
+    /// Where the node with this id is in the window of [`probe_of`].
+    fn box_of(probe: &icedtea_ui::view::app::Probe<Msg>, id: &str) -> icedtea_ui::layout::Rect {
+        let node = probe
+            .root()
+            .descendants()
+            .find(|node| node.id().is_some_and(|it| it.as_str() == id))
+            .unwrap_or_else(|| panic!("no #{id}"));
+        probe.allocation(&node).expect("it is laid out").border_box
+    }
+
+    /// In a small window the list has more lines, and then a scrollbar, and the buttons stay
+    /// where they are.
+    // Mutation checks: one line; no most; the buttons in the middle.
+    #[test]
+    fn a_long_list_of_damaged_settings_can_be_read_to_its_end() {
+        let layout = |damaged: usize| {
+            let (mut m, _dir, _workers) = model();
+            m.status = damage_text(
+                &(0..damaged)
+                    .map(|n| format!("/org/icedtea/appearance/some_long_setting_{n}"))
+                    .collect::<Vec<_>>(),
+            );
+            let probe = probe_of(m);
+            ["status", "status_scroll", "apply"].map(|id| box_of(&probe, id))
+        };
+        let [one, view, apply] = layout(0);
+        let middle = |it: icedtea_ui::layout::Rect| it.y + it.height / 2.0;
+        assert!(
+            (middle(view) - middle(apply)).abs() <= 1.0,
+            "{view:?}, {apply:?}"
+        );
+        for (damaged, scrolls) in [(3, false), (40, true)] {
+            let [text, view, buttons] = layout(damaged);
+            assert!(text.height > one.height * 2.0, "{text:?}");
+            assert!(view.x + text.width <= 480.0, "{text:?} in {view:?}");
+            assert_eq!(
+                text.height > view.height + 1.0,
+                scrolls,
+                "{text:?} in {view:?}"
+            );
+            assert!(
+                view.height <= 100.0 && view.y + view.height <= 420.0,
+                "{view:?}"
+            );
+            assert_eq!(buttons, apply);
+        }
+    }
+
+    /// A picture of 1200x2000 does not push the fields away.
+    // Mutation check: lay it out at its own size.
+    #[test]
+    fn a_large_wallpaper_has_a_small_preview() {
+        const IMAGE: &[u8] = b"\x52\x49\x46\x46\x88\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x7c\x00\x00\x00\x2f\xaf\xc4\xf3\x01\x07\x50\x8f\x22\xd7\xa3\xff\x01\x01\x49\xd2\xff\xfd\x81\x11\xfd\xcf\xf8\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xcf\x7f\xfe\xf3\x9f\xff\xfc\xe7\x3f\xff\xf9\xff\x09";
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("wall.webp");
+        std::fs::write(&path, IMAGE).expect("write the image");
+        let layout = |wallpaper: Option<String>| {
+            let (mut m, _dir, _workers) = model();
+            m.model.working.appearance.wallpaper = wallpaper;
+            let probe = probe_of(m);
+            ["appearance_wallpaper_status", "appearance_bar_position"].map(|id| box_of(&probe, id))
+        };
+        let [_, field] = layout(None);
+        let [picture, beside] = layout(Some(path.to_string_lossy().into_owned()));
+        assert_eq!((picture.width, picture.height), (128.0, 72.0));
+        assert_eq!((beside.x, beside.width), (field.x, field.width));
     }
 
     /// The footer is computed, not pushed: `Unsaved changes` is what

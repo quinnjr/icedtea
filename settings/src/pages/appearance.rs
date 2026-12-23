@@ -5,7 +5,7 @@ use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
-    self as w, DrawingAreaExt, DropDownExt, EntryExt, GridExt, SpinButtonExt,
+    self as w, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
 };
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
 use icedtea_ui::widgets::types::Orientation;
@@ -308,6 +308,8 @@ fn wallpaper_status(m: &SettingsModel) -> View<Msg> {
     }
     match &m.model.working.appearance.wallpaper {
         Some(path) => w::picture(std::path::Path::new(path))
+            .can_shrink(true)
+            .width_request(128)
             .height_request(72)
             .halign(Align::Start)
             .id("appearance_wallpaper_status"),

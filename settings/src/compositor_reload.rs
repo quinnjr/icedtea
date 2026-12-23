@@ -39,6 +39,7 @@ pub enum ReloadOutcome {
 /// a deadline (`RELOAD_CONNECT_TIMEOUT`/`RELOAD_CALL_TIMEOUT`) rather than
 /// left to block forever (mirrors `shell::compositor_client::CompositorProxy`).
 pub struct ReloadClient {
+    address: Option<String>,
     conn: Option<zbus::blocking::Connection>,
 }
 
@@ -57,19 +58,24 @@ impl ReloadClient {
     /// that reached the *developer's* live bus would blocking-call
     /// `ReloadConfig` on whatever owns `org.icedtea.Compositor` there —
     /// forcing a real compositor to reload mid-`cargo test`. An address
-    /// nothing is listening on fails here, immediately, and every later
+    /// nothing is listening on fails at once, here and later, and every
     /// `reload()` reports `CompositorAbsent`.
     #[must_use]
     pub fn on_bus(address: Option<&str>) -> Self {
         ReloadClient {
+            address: address.map(str::to_owned),
             conn: connect(address).ok(),
         }
     }
 
     /// Ask the running compositor to re-read config. Best-effort: if the bus
     /// or the WM service is absent, report `CompositorAbsent` (the redb write
-    /// already happened; the change applies on next compositor start).
-    pub fn reload(&self) -> ReloadOutcome {
+    /// already happened; the change applies on next compositor start). A connection that the
+    /// bus dropped is opened again.
+    pub fn reload(&mut self) -> ReloadOutcome {
+        if self.conn.as_ref().is_none_or(|conn| conn.is_closed()) {
+            self.conn = connect(self.address.as_deref()).ok();
+        }
         let Some(conn) = &self.conn else {
             return ReloadOutcome::CompositorAbsent;
         };
@@ -134,7 +140,7 @@ mod tests {
     /// session bus.
     #[test]
     fn new_does_not_panic_without_a_bus() {
-        let client = ReloadClient::new();
+        let mut client = ReloadClient::new();
         // Whether or not this test environment happens to have a session
         // bus, calling reload() must not panic either.
         let _ = client.reload();

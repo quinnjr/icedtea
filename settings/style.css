@@ -25,3 +25,10 @@
     border: 0 none;
     margin: 0;
 }
+
+/* A page whose controls are off until the saved settings are there. */
+#pages box:disabled,
+#pages grid:disabled,
+#pages scrolledwindow:disabled {
+    opacity: 0.5;
+}

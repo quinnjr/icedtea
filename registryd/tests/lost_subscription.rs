@@ -112,3 +112,50 @@ fn a_watch_that_is_dropped_is_made_again() {
     assert_eq!(more, Err(mpsc::RecvTimeoutError::Disconnected));
     assert_eq!(tries.load(Ordering::SeqCst), 4);
 }
+
+/// Counts what it is asked.
+struct Counts(u64);
+
+#[zbus::interface(name = "org.icedtea.Registry")]
+impl Counts {
+    fn seq(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+/// The bus may drop the connection for the calls as well. All who have the handle get another,
+/// also if there is none to be had at once.
+// Mutation checks: keep the one that is closed; keep the new one to the handle that asked.
+#[test]
+fn a_connection_for_calls_that_is_dropped_is_made_again() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    let address = bus.address.clone();
+    let _daemon = Builder::address(address.as_str())
+        .and_then(|bus| bus.serve_at(icedtea_registry::REGISTRY_PATH, Counts(0)))
+        .and_then(|bus| bus.name(icedtea_registry::REGISTRY_BUS_NAME))
+        .and_then(|bus| bus.build())
+        .expect("a daemon");
+    let (opened, connections) = mpsc::channel();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&tries);
+    let registry = Registry::with_connections(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(zbus::Error::Failure("no more connections".to_string()));
+        }
+        let conn = Builder::address(address.as_str())?.build()?;
+        let _ = opened.send(conn.clone());
+        Ok(conn)
+    })
+    .expect("a registry");
+    let other = registry.clone();
+    assert_eq!(registry.seq(), Ok(1));
+    let first = connections.recv().expect("one for the calls");
+    first.close().expect("close");
+    registry.seq().expect_err("there is none to be had");
+    assert_eq!((registry.seq(), other.seq()), (Ok(2), Ok(3)));
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+}
