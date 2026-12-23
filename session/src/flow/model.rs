@@ -245,8 +245,8 @@ struct Sleep {
     /// And the daemon had heard that it was locked, or there was no locker that may have
     /// locked it only then.
     was_locked_throughout: bool,
-    /// The daemon had not heard that it was unlocked, and it was locked again as the machine
-    /// woke up. Nobody can tell.
+    /// It was locked as the machine woke up, and the daemon had not heard that it was unlocked
+    /// before, or hears of the sleep only after that. Nobody can tell.
     is_beyond_telling: bool,
     /// The user was there after it was announced. The daemon may have seen it locked before.
     was_unlocked: bool,
@@ -795,6 +795,15 @@ impl Model {
         }
     }
 
+    /// Their lock is over, and so they end.
+    fn tell_those_in_the_background(&self) {
+        for locker in self.lockers.borrow().iter().filter(|it| it.is_adopted) {
+            if locker.state.load(Ordering::Relaxed) == HAS_LOCKED {
+                locker.state.store(DONE, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn apply(&self, event: Event) {
         if matches!(event, Unlocked | UnlockedOutside) && self.start.pause.is_none() {
             let since = self.now.get() - self.locked_at.get();
@@ -826,6 +835,7 @@ impl Model {
                 let is_split = self.start.pause.is_some();
                 let state = if is_split { HAS_UNLOCKED } else { DONE };
                 locker.store(state, Ordering::Relaxed);
+                self.tell_those_in_the_background();
             }
             Ends => {
                 let locker = self.locker(HAS_UNLOCKED).expect("a locker");
@@ -843,6 +853,10 @@ impl Model {
             Silent => {
                 self.is_silent.set(true);
                 self.was_silent.set(true);
+                // The daemon may be about to ask for a lock.
+                if self.logind.borrow().is_busy {
+                    self.was_asked_in_silence.set(true);
+                }
             }
             Answers => self.is_silent.set(false),
             AMinutePasses => self.pass(Duration::from_secs(61)),
@@ -873,12 +887,7 @@ impl Model {
             Released => self.held_up.set(None),
             UnlockedOutside => {
                 self.unlock();
-                // It is told, and ends.
-                for locker in self.lockers.borrow().iter().filter(|it| it.is_adopted) {
-                    if locker.state.load(Ordering::Relaxed) == HAS_LOCKED {
-                        locker.state.store(DONE, Ordering::Relaxed);
-                    }
-                }
+                self.tell_those_in_the_background();
             }
             SleepNear => {
                 let has_inhibitor = self.flow.state().sleep.is_some();
@@ -900,7 +909,7 @@ impl Model {
                 self.sleep.set(Some(sleep));
                 self.is_asleep.set(false);
                 if self.locker(RUNS).is_some() {
-                    sleep.is_beyond_telling = self.flow.state().is_locked;
+                    sleep.is_beyond_telling = self.flow.state().is_locked || !sleep.is_known;
                     self.sleep.set(Some(sleep));
                     self.apply(Locks);
                 }
@@ -1039,7 +1048,10 @@ impl Model {
     fn hear_of_sleep(&self, is_near: bool) {
         if let Some(mut sleep) = self.sleep.get().filter(|_| is_near) {
             sleep.is_known = true;
+            sleep.is_beyond_telling |= sleep.has_woken && self.is_locked.get();
             self.sleep.set(Some(sleep));
+            // The lock before sleep is asked for, or again.
+            self.is_called_off.set(false);
         }
     }
 
@@ -1087,7 +1099,9 @@ impl Model {
                     Signal::Lock(is_asked) => {
                         self.is_called_off.set(false);
                         self.may_lock.set(true);
-                        self.was_asked_in_silence.set(self.is_silent.get());
+                        if self.is_silent.get() {
+                            self.was_asked_in_silence.set(true);
+                        }
                         let is_open = !self.is_locked.get();
                         self.must_lock
                             .set(is_open && (is_asked || self.must_lock.get()));
@@ -1098,6 +1112,14 @@ impl Model {
                         }
                     }
                     Signal::Sleep(is_near) => self.hear_of_sleep(is_near),
+                    // It is over, and is taken for that of the last locker, as nobody says
+                    // whose it was. If that one dies, the lock it was for does not come.
+                    Signal::Locked(true) if was_silent && !self.is_locked.get() => {
+                        let last = self.flow.state().active_request;
+                        if last == Some(self.flow.bell.requests()) {
+                            self.must_lock.set(false);
+                        }
+                    }
                     Signal::Unlock | Signal::Locked(_) | Signal::NewCompositor => {}
                 }
                 self.with(line, || match signal {
@@ -1278,7 +1300,12 @@ fn go_through(start: Start, events: &[Event]) -> (Vec<Event>, Vec<String>) {
 }
 
 /// Longer than what is gone through below, and each of them went wrong once.
-const LONGER: [&[Event]; 8] = [
+const LONGER: [&[Event]; 11] = [
+    &[
+        SleepNear, Wakes, Subscribed, Listens, LockAsked, Locks, Answered,
+    ],
+    &[LockAsked, Lost, Subscribed, SleepNear, Wakes, Listens],
+    &[SleepNear, UnlockAsked, Lost, Subscribed, Listens, Answered],
     &[LockAsked, Lost, Locks, Subscribed, Listens, UnlockedOutside],
     &[
         LockAsked,
@@ -1309,7 +1336,89 @@ const LONGER: [&[Event]; 8] = [
 ];
 
 /// The same for threads that are slow.
-const LONGER_SPLIT: [&[Event]; 7] = [
+const LONGER_SPLIT: [&[Event]; 18] = [
+    // The lock is heard of in a silence, its locker dies, and it is unlocked from outside.
+    &[
+        LockAsked,
+        Silent,
+        Slow,
+        Locks,
+        Answers,
+        Dies,
+        UnlockedOutside,
+    ],
+    // Of two requests in a silence and after it, the keeper has yet to see to the first.
+    &[
+        LockAsked, Locks, Slow, Silent, LockAsked, Answers, LockAsked, Unlocked,
+    ],
+    // It is locked as that is called off, and a lock was asked for after that of the locker.
+    &[LockAsked, LockAsked, Slow, UnlockAsked, Silent, Locks],
+    // The daemon is slow to hear of a lock, and the next locker is there by then.
+    &[
+        LockAsked,
+        Locks,
+        Slow,
+        CompositorCrashes(FAILED),
+        UnlockedOutside,
+        LockAsked,
+        Silent,
+        Dies,
+    ],
+    // It is heard only after the next lock was asked for that there was one, and the
+    // compositor does not answer.
+    &[
+        LockAsked,
+        HeldUp(Who::Compositor),
+        Locks,
+        Unlocked,
+        Silent,
+        LockAsked,
+        Released,
+    ],
+    // The daemon is slow to see to a request, and the compositor stops answering.
+    &[LockAsked, Slow, LockAsked, Locks, Silent, GoesOn, Unlocked],
+    // Two are in the background, and both have locked.
+    &[
+        LockAsked,
+        GoesBackground,
+        LockAsked,
+        GoesBackground,
+        Locks,
+        Locks,
+        Unlocked,
+    ],
+    // The lock comes and goes as the keeper is about to try again.
+    &[LockAsked, Slow, AMinutePasses, LockAsked, Locks, Unlocked],
+    // It is over, and called off, as the keeper is about to replace the lock screen.
+    &[
+        LockAsked,
+        Locks,
+        Dies,
+        Slow,
+        LockAsked,
+        UnlockedOutside,
+        UnlockAsked,
+        Silent,
+    ],
+    // The keeper has looked before the lock, and the compositor stops answering after it.
+    &[
+        LockAsked,
+        Slow,
+        Locks,
+        UnlockedOutside,
+        Silent,
+        GoesOn,
+        LockAsked,
+    ],
+    &[
+        LockAsked,
+        Slow,
+        Locks,
+        UnlockedOutside,
+        Silent,
+        GoesOn,
+        AMinutePasses,
+    ],
     // A retry by the keeper as the lock is called off.
     &[
         LockAsked,

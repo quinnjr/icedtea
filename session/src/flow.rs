@@ -165,8 +165,10 @@ struct FlowState {
     /// The request for a lock that it was started for (see [`Bell::requests`]). `None` if the
     /// session was locked already.
     active_request: Option<u64>,
-    /// The locks of so many requests were called off.
-    called_off: u64,
+    /// So many requests for a lock have had theirs, or were called off.
+    settled: u64,
+    /// How often they were called off.
+    calls_off: u64,
     /// The lock of this one is over, as was heard, but the compositor did not answer whether
     /// there is another. The keeper sees to it once it does.
     unlock_heard: Option<u64>,
@@ -521,7 +523,8 @@ impl LockFlow {
                 active_generation: 0,
                 active_command: None,
                 active_request: None,
-                called_off: 0,
+                settled: 0,
+                calls_off: 0,
                 unlock_heard: None,
                 locks_before: None,
                 unlocked_generation: 0,
@@ -1022,7 +1025,8 @@ impl LockFlow {
             // The keeper may have started one for them since, or be about to.
             let (is_for_them, last, locker) = {
                 let mut state = self.state();
-                state.called_off = requests;
+                state.settled = state.settled.max(requests);
+                state.calls_off += 1;
                 let request = state.active_request;
                 (
                     request.is_none_or(|request| request <= requests),
@@ -1064,10 +1068,24 @@ impl LockFlow {
         if locked {
             self.learn_locked(true, None);
             let requests = self.bell.requests();
+            let screen = self.wm.lock_screen();
             // Else it is over by now, as is heard next. There may be another locker since, and
             // a lock that was asked for.
-            if self.wm.lock_screen() != LockScreen::Unlocked {
-                self.state().locked_generation = Some(generation);
+            if screen != LockScreen::Unlocked {
+                let requests = {
+                    let mut state = self.state();
+                    // It may be over: it is only known to be the lock of the last locker.
+                    let is_last = state.active_generation == generation;
+                    let requests = match screen {
+                        LockScreen::Unreachable => {
+                            state.active_request.filter(|_| is_last).unwrap_or(0)
+                        }
+                        _ => requests,
+                    };
+                    state.locked_generation = Some(generation);
+                    state.settled = state.settled.max(requests);
+                    requests
+                };
                 self.bell.locked(requests);
             }
             return;
@@ -1258,6 +1276,8 @@ impl LockFlow {
         if !running && is_ending {
             return None;
         }
+        // An answer says nothing about an unlock that is heard of only after it.
+        let unlock_heard = self.state().unlock_heard.take();
         let screen = self.wm.lock_screen();
         // Also if it changed meanwhile: the bell has rung for that.
         match screen {
@@ -1265,10 +1285,10 @@ impl LockFlow {
             LockScreen::Unlocked => self.learn_locked(false, Some(last)),
             LockScreen::Unreachable => {}
         }
-        let unlock_heard = match screen {
-            LockScreen::Unreachable => None,
-            _ => self.state().unlock_heard.take(),
-        };
+        if screen == LockScreen::Unreachable {
+            let mut state = self.state();
+            state.unlock_heard = state.unlock_heard.or(unlock_heard);
+        }
         if let Some(generation) = unlock_heard.filter(|_| screen == LockScreen::Unlocked) {
             let has_locked = self.has_locked(generation) == Some(true);
             self.on_compositor_unlock(generation, has_locked);
@@ -1519,8 +1539,9 @@ impl LockFlow {
     /// locker is installed. The loser in a race drops its own child (rather
     /// than orphaning it) and reports [`LockAttempt::AlreadyRunning`].
     ///
-    /// It is for this `request` for a lock, and is not started if that is called off by now.
-    /// With none it is for a session that is locked, and is not started if that is over.
+    /// It is for this `request` for a lock, and is not started if that has had its lock by
+    /// now, or is called off. With none it is for a session that is locked, and is not started
+    /// if that is over, or nobody knows.
     fn spawn_locker(&self, command: &str, request: Option<u64>) -> LockAttempt {
         let is_locked = request.is_none();
         // The configured string is shell-interpreted so it may carry its own
@@ -1540,17 +1561,24 @@ impl LockFlow {
         }
         // It would come before that.
         shell.env_remove("WAYLAND_SOCKET");
+        let calls_off = self.state().calls_off;
+        let is_over = |state: &FlowState| match request {
+            Some(request) => request <= state.settled,
+            None => state.calls_off != calls_off,
+        };
         // In this order: one that is locked in between counts as locked.
         let count_before = self.wm.lock_count();
         let has_to_look = is_locked || count_before.is_some();
         let screen = has_to_look.then(|| self.wm.lock_screen());
-        let is_unlocked = screen == Some(LockScreen::Unlocked);
-        if is_locked && is_unlocked {
+        let was_locked = matches!(screen, Some(LockScreen::Locked(_)));
+        if is_locked && !was_locked {
             return LockAttempt::Over;
         }
-        let was_locked = is_locked || matches!(screen, Some(LockScreen::Locked(_)));
-        let count_before = count_before.filter(|_| is_unlocked);
+        let count_before = count_before.filter(|_| screen == Some(LockScreen::Unlocked));
         let _children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if is_over(&self.state()) {
+            return LockAttempt::Over;
+        }
         let mut child = match world::spawn_locker(&mut shell) {
             Ok(child) => child,
             Err(err) => {
@@ -1560,10 +1588,10 @@ impl LockFlow {
         };
         let generation = {
             let mut state = self.state();
-            if request.is_some_and(|request| request <= state.called_off) {
+            if is_over(&state) {
                 drop(state);
                 self.terminate_locker(&mut *child);
-                tracing::info!("the lock was called off; dropped the locker for it");
+                tracing::info!("the lock has come, or was called off; dropped the locker for it");
                 return LockAttempt::Over;
             }
             if state.locker.is_some() {

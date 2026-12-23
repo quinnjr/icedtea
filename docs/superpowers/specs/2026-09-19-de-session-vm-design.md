@@ -305,7 +305,10 @@ that but the person in front of it. So what the user can do does not depend on i
   Only an answer of the compositor counts. If there is none, a locker is neither ended nor
   taken to have unlocked. After news of an unlock it is asked again each second. An `Unlock`
   of logind that comes meanwhile does nothing, and a lock that was asked for meanwhile may
-  come once more after the unlock.
+  come once more after the unlock. A lock that is heard of meanwhile is taken for the one
+  that the last locker was started for, and for no later one. It may be an earlier one, if
+  it was heard late; should the last locker then die without having locked, its lock does
+  not come.
 - *Sleep.* To sleep unlocked is worse than to sleep late. Both the daemon and the
   compositor hold a delay inhibitor, so that neither has to be running for the
   other. The daemon asks for the lock and waits up to 3 s from the announcement, or

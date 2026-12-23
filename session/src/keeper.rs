@@ -74,6 +74,8 @@ struct News {
     called_off: bool,
     /// The session was locked since.
     locked: bool,
+    /// It was seen locked, also if that was before the lock that is asked for.
+    was_locked: bool,
     retry_now: bool,
     exited: Option<Exit>,
     /// The locker of this generation has locked, and that is over.
@@ -175,7 +177,10 @@ impl Bell {
     /// The session was seen locked when a lock had been asked for this often. One that was
     /// asked for since may be another.
     pub fn locked(&self, requests: u64) {
-        self.ring(|news| news.locked |= requests == self.requests());
+        self.ring(|news| {
+            news.was_locked = true;
+            news.locked |= requests == self.requests();
+        });
     }
 
     /// Someone wants to see a lock screen now.
@@ -369,7 +374,7 @@ impl Keeper {
             }
         }
         // What was heard counts, also if the compositor does not answer just now.
-        self.may_be_locked |= news.locked;
+        self.may_be_locked |= news.was_locked;
         if news.locked || news.called_off {
             self.attempts = 0;
         }
