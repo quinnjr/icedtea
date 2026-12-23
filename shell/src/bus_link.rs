@@ -545,7 +545,10 @@ mod tests {
         let link = link(|_| true);
         let ran = Arc::new(Mutex::new(false));
         let later = Arc::clone(&ran);
-        link.command("panic", |_| panic!("a zbus bug"));
+        // Without a backtrace, which takes seconds on a busy machine.
+        link.command("panic", |_| {
+            std::panic::resume_unwind(Box::new("a zbus bug"))
+        });
         link.command("later", move |_| {
             *later.lock().expect("flag") = true;
             Ok(())
