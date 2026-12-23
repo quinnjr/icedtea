@@ -155,9 +155,12 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let sink = Arc::clone(&seen);
     let _subscription = wm
-        .subscribe_lock_changed(Box::new(move |locked| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-        }))
+        .subscribe_lock_changed(
+            Box::new(|| true),
+            Box::new(move |locked| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+            }),
+        )
         .expect("the production client supports subscriptions");
     let _ = wm.lock_state();
     std::thread::sleep(Duration::from_millis(300));

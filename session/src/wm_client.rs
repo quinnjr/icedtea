@@ -15,6 +15,7 @@ use std::time::Duration;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
+use icedtea_registry::bus::PATIENCE;
 use icedtea_registry::signals::Signals;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
@@ -132,7 +133,9 @@ pub trait WmClient {
     /// (`false`), never a panic.
     fn quit(&self) -> bool;
     /// Subscribe to the compositor's `SessionLockChanged(bool)` signal,
-    /// invoking `on_change(locked)` on a dedicated thread for every change.
+    /// invoking `on_change(locked)` on a dedicated thread for every change. Each time that
+    /// it is subscribed, some may have been missed before, and it calls `look` first, again
+    /// until that returns that it could.
     ///
     /// Provided (rather than required) so existing test doubles — including
     /// ones a sibling owns — compile unchanged; a double that does not model
@@ -142,6 +145,7 @@ pub trait WmClient {
     /// a matching logind `Unlock`.
     fn subscribe_lock_changed(
         &self,
+        _look: Box<dyn FnMut() -> bool + Send + 'static>,
         _on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         Err(io::Error::other(
@@ -350,12 +354,13 @@ impl WmClient for ZbusWmClient {
 
     fn subscribe_lock_changed(
         &self,
+        mut look: Box<dyn FnMut() -> bool + Send + 'static>,
         mut on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         let connect = Arc::clone(&self.connect);
         std::thread::Builder::new()
             .name("icedtea-session-wm-lock".to_string())
-            .spawn(move || supervise_lock_changed_loop(&connect, &mut *on_change))
+            .spawn(move || supervise_lock_changed_loop(&connect, &mut *look, &mut *on_change))
     }
 }
 
@@ -370,11 +375,15 @@ impl WmClient for ZbusWmClient {
 /// compositor's signal stream is unavailable would be strictly worse than
 /// logging that the cross-check is degraded. Never returns. Each try has a connection of its
 /// own (see [`Signals`]).
-fn supervise_lock_changed_loop(connect: &Connect, on_change: &mut (dyn FnMut(bool) + Send)) {
+fn supervise_lock_changed_loop(
+    connect: &Connect,
+    look: &mut (dyn FnMut() -> bool + Send),
+    on_change: &mut (dyn FnMut(bool) + Send),
+) {
     let mut backoff = LOCK_CHANGED_BACKOFF;
     loop {
         let ended = connect().and_then(|conn| {
-            zbus::block_on(run_lock_changed_loop_on(conn.into_inner(), on_change))
+            zbus::block_on(run_lock_changed_loop_on(conn.into_inner(), look, on_change))
         });
         match ended {
             Ok(()) => {
@@ -393,12 +402,16 @@ fn supervise_lock_changed_loop(connect: &Connect, on_change: &mut (dyn FnMut(boo
 /// Subscribe to `org.icedtea.Compositor`'s `SessionLockChanged(bool)` on
 /// `conn` and forward every change to `on_change`.
 ///
+/// Changes may have been missed by then, so `look` is called first, and again until it says
+/// that it could (see [`Signals::follow`]).
+///
 /// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
 /// `SessionLockChanged(false)` would drive the locker down. Bodies that are
 /// not `(seq, locked)` are ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
 /// private bus.
 pub async fn run_lock_changed_loop_on(
     conn: zbus::Connection,
+    look: &mut (dyn FnMut() -> bool + Send),
     on_change: &mut (dyn FnMut(bool) + Send),
 ) -> zbus::Result<()> {
     let rule = zbus::MatchRule::builder()
@@ -408,13 +421,15 @@ pub async fn run_lock_changed_loop_on(
         .path(COMPOSITOR_PATH)?
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
-    let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule).await?;
-    while let Some(signal) = signals.next().await {
-        let message = signal?;
-        if let Ok((_seq, locked)) = message.body().deserialize::<(u64, bool)>() {
+    let signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, Some(PATIENCE)).await?;
+    let hear = |message: &zbus::Message| {
+        let change = message.body().deserialize::<(u64, bool)>();
+        if let Ok((_seq, locked)) = change {
             on_change(locked);
         }
-    }
+        change.is_ok()
+    };
+    signals.follow(look, hear).await;
     Ok(())
 }
 
@@ -500,6 +515,7 @@ impl WmClient for RecordingWm {
 
     fn subscribe_lock_changed(
         &self,
+        _look: Box<dyn FnMut() -> bool + Send + 'static>,
         on_change: Box<dyn FnMut(bool) + Send + 'static>,
     ) -> io::Result<JoinHandle<()>> {
         self.record(WmCall::SubscribeLockChanged);
@@ -581,7 +597,7 @@ mod tests {
     fn recording_wm_records_the_lock_changed_subscription() {
         let wm = RecordingWm::new(false);
         let handle = wm
-            .subscribe_lock_changed(Box::new(|_| {}))
+            .subscribe_lock_changed(Box::new(|| true), Box::new(|_| {}))
             .expect("the double supports subscriptions");
         assert_eq!(wm.calls(), vec![WmCall::SubscribeLockChanged]);
         drop(handle);
@@ -604,9 +620,12 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&got);
         let handle = wm
-            .subscribe_lock_changed(Box::new(move |locked| {
-                sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
-            }))
+            .subscribe_lock_changed(
+                Box::new(|| true),
+                Box::new(move |locked| {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).push(locked);
+                }),
+            )
             .expect("the double supports subscriptions");
 
         wm.fire_lock_changed(true);

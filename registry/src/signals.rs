@@ -10,15 +10,18 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use zbus::export::futures_core::Stream;
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedMatchRule};
 
+use crate::bus::backoff;
+
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
-/// How many messages may come in at most before the bus has answered.
+/// How many signals are held at most until the bus has answered.
 const HELD: usize = 4096;
 
 /// The signals of the owner of a name, in the order they came in, on a connection that is
@@ -37,17 +40,19 @@ pub struct Signals {
 
 impl Signals {
     /// Subscribe to what `rule` says, of the owner of `name`. The bus has then said who that
-    /// is, if there is one. `conn` must be used for nothing else.
+    /// is, if there is one. `conn` must be used for nothing else. What was sent before is
+    /// missed, and so is what comes in until then if it is too much (see [`Self::follow`]).
     ///
     /// # Errors
     ///
-    /// When the bus refuses, or does not answer in the time a call has on `conn`, or too much
-    /// comes in before it does.
+    /// When the bus refuses, or does not answer in `limit`, if there is one.
     pub async fn subscribe(
         conn: Connection,
         name: &'static str,
         rule: MatchRule<'_>,
+        limit: Option<Duration>,
     ) -> zbus::Result<Self> {
+        let mut limit = limit.map_or_else(Timer::never, Timer::after);
         let owners = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(BUS)?
@@ -55,9 +60,6 @@ impl Signals {
             .member("NameOwnerChanged")?
             .arg(0, name)?
             .build();
-        let mut limit = conn
-            .method_timeout()
-            .map_or_else(Timer::never, Timer::after);
         let mut signals = Self {
             messages: MessageStream::from(&conn),
             name,
@@ -80,17 +82,15 @@ impl Signals {
             conn.send(&call).await?;
             asked.push((call.primary_header().serial_num(), member));
         }
-        let mut came = 0;
         while !asked.is_empty() {
-            let message = signals.receive(&mut limit).await?;
-            came += 1;
-            if came > HELD {
-                let why = "too much comes in before the bus answers";
-                return Err(zbus::Error::Failure(why.to_string()));
-            }
+            let Some(message) = signals.receive(&mut limit).await else {
+                return Err(std::io::Error::from(ErrorKind::TimedOut).into());
+            };
+            let is_gone = || Err(zbus::Error::Failure("the bus is gone".to_string()));
+            let message = message.unwrap_or_else(is_gone)?;
             let header = message.header();
             if header.message_type() == Type::Signal {
-                signals.held.push_back(message.clone());
+                signals.hold(&message)?;
                 continue;
             }
             let to = header.reply_serial();
@@ -119,35 +119,90 @@ impl Signals {
         Ok(signals)
     }
 
-    /// The next one, or `None` once the bus is gone.
-    pub async fn next(&mut self) -> Option<zbus::Result<Message>> {
+    /// Hear of each until the bus is gone, but first `read` what they tell of, as some may
+    /// have been missed. What it finds is older than what is heard after. While it says that
+    /// it could not, it is tried again, with a growing delay, unless `hear` says that a signal
+    /// told as much.
+    pub async fn follow(
+        mut self,
+        mut read: impl FnMut() -> bool,
+        mut hear: impl FnMut(&Message) -> bool,
+    ) {
+        let mut unread = Some((0, Instant::now()));
         loop {
-            let message = match self.held.pop_front() {
-                Some(message) => Ok(message),
-                None => {
-                    let messages = &mut self.messages;
-                    std::future::poll_fn(|cx| Pin::new(&mut *messages).poll_next(cx)).await?
+            if let Some((failures, due)) = unread
+                && due <= Instant::now()
+            {
+                let is_read = read();
+                unread = (!is_read).then(|| (failures + 1, Instant::now() + backoff(failures)));
+            }
+            match self.next_until(unread.map(|(_, due)| due)).await {
+                None => {}
+                Some(None) => return,
+                Some(Some(Ok(signal))) => {
+                    if hear(&signal) {
+                        unread = None;
+                    }
                 }
-            };
-            let taken = message.and_then(|message| Ok(self.take(&message)?.then_some(message)));
-            if let Some(signal) = taken.transpose() {
-                return Some(signal);
+                Some(Some(Err(err))) => {
+                    tracing::warn!(%err, name = self.name, "cannot make out a signal");
+                }
             }
         }
     }
 
-    /// The next message, or an error at `limit`. One that is there already counts all the
+    /// The next one, or `None` once the bus is gone.
+    pub async fn next(&mut self) -> Option<zbus::Result<Message>> {
+        self.next_until(None).await.flatten()
+    }
+
+    /// [`Self::next`], or `None` at `due`, also if there is one signal of others after the
+    /// other.
+    async fn next_until(&mut self, due: Option<Instant>) -> Option<Option<zbus::Result<Message>>> {
+        let mut limit = due.map_or_else(Timer::never, Timer::at);
+        loop {
+            if due.is_some_and(|due| due <= Instant::now()) {
+                return None;
+            }
+            let message = match self.held.pop_front() {
+                Some(message) => Ok(message),
+                None => match self.receive(&mut limit).await? {
+                    Some(message) => message,
+                    None => return Some(None),
+                },
+            };
+            let taken = message.and_then(|message| Ok(self.take(&message)?.then_some(message)));
+            if let Some(signal) = taken.transpose() {
+                return Some(Some(signal));
+            }
+        }
+    }
+
+    /// The next message, or `None` at `limit`. One that is there already counts all the
     /// same: it may be us who were late.
-    async fn receive(&mut self, limit: &mut Timer) -> zbus::Result<Message> {
+    async fn receive(&mut self, limit: &mut Timer) -> Option<Option<zbus::Result<Message>>> {
         std::future::poll_fn(|cx| {
             if let Poll::Ready(message) = Pin::new(&mut self.messages).poll_next(cx) {
-                let is_gone = || Err(zbus::Error::Failure("the bus is gone".to_string()));
-                return Poll::Ready(message.unwrap_or_else(is_gone));
+                return Poll::Ready(Some(message));
             }
-            let late = Pin::new(&mut *limit).poll(cx);
-            late.map(|_| Err(std::io::Error::from(ErrorKind::TimedOut).into()))
+            Pin::new(&mut *limit).poll(cx).map(|_| None)
         })
         .await
+    }
+
+    /// Keep this signal until it is known who the owner is, if it may matter then. If there
+    /// are too many they are dropped, and any news of the owner with them: the bus answers
+    /// after it, and what is left begins with the owner of then.
+    fn hold(&mut self, message: &Message) -> zbus::Result<()> {
+        if self.change(message)?.is_none() && !self.rule.matches(message)? {
+            return Ok(());
+        }
+        if self.held.len() >= HELD {
+            tracing::warn!(name = self.name, "too many signals at once; dropping them");
+            self.held.clear();
+        }
+        self.held.push_back(message.clone());
+        Ok(())
     }
 
     /// Whether `message` is a signal to go by. If it tells of a new owner, that is the one
@@ -203,7 +258,6 @@ fn is_of_bus(message: &Message) -> bool {
 mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use zbus::blocking::MessageIterator;
     use zbus::connection::Builder;
@@ -227,16 +281,9 @@ mod tests {
         }
 
         fn with_limit(limit: Duration) -> Self {
-            let (ours, theirs) = UnixStream::pair().expect("a pair");
             let (heard, hears) = mpsc::channel();
-            std::thread::spawn(move || {
-                let conn = Builder::async_io_unix_stream(theirs)
-                    .p2p()
-                    .method_timeout(limit);
-                let conn = zbus::block_on(conn.build()).expect("a client");
-                let rule = MatchRule::builder().msg_type(Type::Signal);
-                let rule = rule.interface(NAME).expect("a rule").build();
-                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule));
+            let mut bus = Self::with(move |conn| {
+                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(limit)));
                 let mut signals = match signals {
                     Ok(signals) => signals,
                     Err(err) => {
@@ -250,12 +297,28 @@ mod tests {
                     }
                 }
             });
+            bus.hears = hears;
+            bus
+        }
+
+        /// With someone who does this.
+        fn with(client: impl FnOnce(Connection) + Send + 'static) -> Self {
+            let (ours, theirs) = UnixStream::pair().expect("a pair");
+            let (listen, listens) = mpsc::channel();
+            std::thread::spawn(move || {
+                let conn = Builder::async_io_unix_stream(theirs).p2p();
+                let conn = zbus::block_on(conn.build()).expect("a client");
+                // Or its first call may go unheard.
+                let _ = listens.recv();
+                client(conn);
+            });
             let guid = zbus::Guid::generate();
             let conn = Builder::async_io_unix_stream(ours)
                 .server(guid)
                 .expect("a server");
             let conn = zbus::block_on(conn.p2p().build()).expect("a bus");
             let calls = MessageIterator::from(&zbus::blocking::Connection::from(conn.clone()));
+            let _ = listen.send(());
             let (receive, received) = mpsc::channel();
             std::thread::spawn(move || {
                 for call in calls.map_while(Result::ok) {
@@ -265,7 +328,7 @@ mod tests {
             Self {
                 conn,
                 received,
-                hears,
+                hears: mpsc::channel().1,
             }
         }
 
@@ -319,6 +382,11 @@ mod tests {
             let heard = self.hears.recv_timeout(SOON);
             heard.expect("nothing came").expect("an error came")
         }
+    }
+
+    fn rule() -> MatchRule<'static> {
+        let rule = MatchRule::builder().msg_type(Type::Signal);
+        rule.interface(NAME).expect("a rule").build()
     }
 
     fn number(message: &Message) -> u32 {
@@ -413,19 +481,95 @@ mod tests {
         }
     }
 
-    /// Nobody can have it hold on to more and more.
-    // Mutation check: do not count.
+    /// Nobody can have it hold on to more and more, or give up, or forget who the owner is.
+    // Mutation checks: do not count; hold what is not asked for.
     #[test]
     fn only_so_much_is_held() {
         let bus = Bus::new();
-        let _unanswered = bus.subscribed();
+        let question = bus.subscribed();
+        bus.signal(":1.1", 1);
         for _ in 0..=HELD {
+            let other = Message::signal("/", "org.icedtea.Other", "Said").expect("a signal");
+            bus.send(other.sender(":1.66").expect("a sender").build(&(0u32,)));
+        }
+        bus.signal(":1.1", 2);
+        bus.owner(BUS, ":1.1", ":1.2");
+        bus.answer(&question, &":1.2");
+        assert_eq!((bus.next(), bus.next()), (1, 2));
+
+        let bus = Bus::new();
+        let question = bus.subscribed();
+        bus.signal(":1.1", 1);
+        bus.owner(BUS, ":1.1", ":1.2");
+        for _ in 0..HELD {
             bus.signal(":1.66", 1);
         }
-        let heard = bus.hears.recv_timeout(SOON).expect("nothing came");
-        assert!(!crate::bus::is_timeout(
-            &heard.expect_err("it is subscribed")
-        ));
+        bus.signal(":1.1", 2);
+        bus.signal(":1.2", 3);
+        bus.answer(&question, &":1.2");
+        assert_eq!(bus.next(), 3);
+    }
+
+    /// What is missed is read first, and again until that works or a signal told as much. A
+    /// signal of before that is heard after, and none twice.
+    // Mutation checks: hear what is held first; do not read again, or go on all the same after
+    // a signal that told; read once it has worked.
+    #[test]
+    fn what_was_missed_is_read_before_anything_is_heard() {
+        // Whether it can be read, each time, and all that happens. An even number tells as
+        // much as reading it.
+        let cases: [(&'static [bool], &[u32], &str); 5] = [
+            (&[true], &[1, 3], "read 1 3"),
+            (&[true], &[2], "read 2"),
+            (&[false, true], &[1, 3], "read 1 3 read"),
+            (&[false], &[1, 2, 3], "read 1 2 3"),
+            (&[true], &[], "read"),
+        ];
+        for (mut is_read, signals, expected) in cases {
+            let (say, said) = mpsc::channel();
+            let bus = Bus::with(move |conn| {
+                let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+                let read = || {
+                    let _ = say.send("read".to_string());
+                    let (now, later) = is_read.split_first().expect("it is read too often");
+                    is_read = later;
+                    *now
+                };
+                let hear = |signal: &Message| {
+                    let _ = say.send(number(signal).to_string());
+                    number(signal).is_multiple_of(2)
+                };
+                zbus::block_on(signals.expect("subscribed").follow(read, hear));
+            });
+            let question = bus.subscribed();
+            for number in signals {
+                bus.signal(":1.1", *number);
+            }
+            bus.answer(&question, &":1.1");
+            // Longer than it takes to read it again.
+            std::thread::sleep(crate::bus::BACKOFF_MIN * 2);
+            zbus::block_on(bus.conn.clone().close()).expect("hang up");
+            assert_eq!(said.iter().collect::<Vec<_>>().join(" "), expected);
+        }
+    }
+
+    /// Nor do they keep it from reading again what it could not.
+    // Mutation check: look at the time only once there is no message.
+    #[test]
+    fn a_flood_does_not_keep_it_from_reading_again() {
+        let (say, said) = mpsc::channel();
+        let bus = Bus::with(move |conn| {
+            let signals = zbus::block_on(Signals::subscribe(conn, NAME, rule(), Some(SOON)));
+            let mut signals = signals.expect("subscribed");
+            // What is there already is as much of a flood as it takes.
+            std::thread::sleep(Duration::from_millis(500));
+            let due = Some(Instant::now());
+            let _ = say.send(zbus::block_on(signals.next_until(due)).is_none());
+        });
+        let question = bus.subscribed();
+        bus.answer(&question, &":1.1");
+        bus.signal(":1.1", 1);
+        assert!(said.recv_timeout(SOON).expect("nothing came"));
     }
 
     /// What is there already is no less there for us having been late to look.
@@ -455,11 +599,10 @@ mod tests {
             zbus::block_on(server.send(&signal)).expect("send");
         }
         let mut receive = |mut limit| zbus::block_on(signals.receive(&mut limit));
-        assert!(receive(Timer::never()).is_ok());
+        assert!(receive(Timer::never()).is_some());
         std::thread::sleep(Duration::from_millis(200));
-        assert!(receive(Timer::after(Duration::ZERO)).is_ok());
-        let late = receive(Timer::after(Duration::ZERO)).expect_err("there is none");
-        assert!(crate::bus::is_timeout(&late));
+        assert!(receive(Timer::after(Duration::ZERO)).is_some());
+        assert!(receive(Timer::after(Duration::ZERO)).is_none());
     }
 
     // Mutation check: take that there is no owner for no answer.
