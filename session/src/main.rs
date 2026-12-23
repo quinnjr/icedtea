@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
-use icedtea_session::flow::LockFlow;
+use icedtea_session::flow::{LOCKING, LockFlow};
 use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind};
 use icedtea_session::notice::{self, Trouble};
@@ -346,9 +346,8 @@ fn serve(mut claim: zbus::Result<Claim>, flow: Arc<LockFlow>, wm: SharedWm) -> s
 
 /// End once this connection is gone: what goes over it would fail from then on, and nobody
 /// would know. The service manager starts the daemon again, which finds the session as it is.
+/// A lock that is on its way would end with us, and is waited for.
 fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
-    /// For how long at most a lock that is on its way is waited for. It would end with us.
-    const LOCKING: Duration = Duration::from_secs(5);
     conn.closed();
     tracing::error!("lost the connection to {to}; exiting so the service manager restarts it");
     let lost = Instant::now();

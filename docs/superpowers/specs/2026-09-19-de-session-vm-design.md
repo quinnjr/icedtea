@@ -210,7 +210,7 @@ that but the person in front of it. So what the user can do does not depend on i
   daemon goes on as well: two lockers are not as bad as none. If the bus drops the
   connection that has the name, nobody can ask the daemon for a lock any more, and without
   the one to logind it cannot hold up sleep. It ends then, once a lock that is on its way
-  has come or 5 s are over, and systemd starts it again. A locked session stays locked
+  has come or 10 s are over, and systemd starts it again. A locked session stays locked
   meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
   connection for calls to the compositor is opened anew with the next call.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on

@@ -62,6 +62,8 @@ enum Event {
     /// What this thread waits for comes to it only once it is released.
     HeldUp(Who),
     Released,
+    /// The daemon loses a connection for good, while there is a lock to come, or sleep.
+    DaemonEnds,
 }
 use Event::*;
 
@@ -90,7 +92,7 @@ impl Pause {
     }
 }
 
-const EVENTS: [Event; 26] = [
+const EVENTS: [Event; 27] = [
     LockAsked,
     UnlockAsked,
     Locks,
@@ -117,6 +119,7 @@ const EVENTS: [Event; 26] = [
     HeldUp(Who::Compositor),
     HeldUp(Who::Worker),
     Released,
+    DaemonEnds,
 ];
 
 /// What a run begins with.
@@ -269,7 +272,8 @@ struct Model {
     events: RefCell<VecDeque<Event>>,
     /// What may happen after the last of them.
     then: RefCell<Option<Vec<Event>>>,
-    flow: Arc<LockFlow>,
+    /// Of the daemon that there is.
+    flow: RefCell<Arc<LockFlow>>,
     is_up: Cell<bool>,
     keeper: RefCell<Option<Keeper>>,
     keeper_due: Cell<Option<Instant>>,
@@ -318,6 +322,11 @@ struct Model {
     /// How many threads are at theirs.
     paused: Cell<u32>,
     held_up: Cell<Option<Who>>,
+    /// The daemon has lost a connection, and is to end, by then at the latest.
+    ends_by: Cell<Option<Instant>>,
+    has_lost_one: Cell<bool>,
+    /// It did so while one of its threads did something. That is where the run ends.
+    has_ended_within: Cell<bool>,
     told: Arc<Mutex<Vec<Trouble>>>,
     wrong: RefCell<Vec<String>>,
 }
@@ -348,6 +357,10 @@ impl Logind for ModelLogind {
     }
 
     fn lock(&self) -> io::Result<()> {
+        // If logind is gone the daemon is about to lock without it.
+        if !model().flow().is_about_to_lock() {
+            model().is_wrong("a daemon that is to end does not wait for logind's answer");
+        }
         Model::send(&model().logind, Signal::Lock(false));
         Ok(())
     }
@@ -508,6 +521,22 @@ impl World for Here {
     }
 }
 
+/// That of a daemon that starts, and what it tells the user.
+fn new_flow(told: &Arc<Mutex<Vec<Trouble>>>) -> Arc<LockFlow> {
+    let flow = LockFlow::without_policy(Arc::new(ModelLogind), Arc::new(ModelWm));
+    flow.set_policy(Power {
+        locker_command: Some("locker".to_string()),
+        lock_before_sleep: true,
+        ..Power::default()
+    });
+    flow.adopts.store(true, Ordering::Relaxed);
+    let sink = Arc::clone(told);
+    flow.tell_user_with(Box::new(move |told| {
+        sink.lock().unwrap().extend(told.map(|told| told.trouble));
+    }));
+    Arc::new(flow)
+}
+
 impl Model {
     fn new(start: Start, events: &[Event]) -> Rc<Self> {
         let (to_logind, to_compositor) = start.cuts;
@@ -521,18 +550,7 @@ impl Model {
                 ..Line::default()
             })
         };
-        let flow = LockFlow::without_policy(Arc::new(ModelLogind), Arc::new(ModelWm));
-        flow.set_policy(Power {
-            locker_command: Some("locker".to_string()),
-            lock_before_sleep: true,
-            ..Power::default()
-        });
-        flow.adopts.store(true, Ordering::Relaxed);
         let told = Arc::<Mutex<Vec<Trouble>>>::default();
-        let sink = Arc::clone(&told);
-        flow.tell_user_with(Box::new(move |told| {
-            sink.lock().unwrap().extend(told.map(|told| told.trouble));
-        }));
         Rc::new(Self {
             start,
             now: Cell::new(Instant::now()),
@@ -540,7 +558,7 @@ impl Model {
             sleepers: Cell::new(0),
             events: RefCell::new(events.iter().copied().collect()),
             then: RefCell::default(),
-            flow: Arc::new(flow),
+            flow: RefCell::new(new_flow(&told)),
             is_up: Cell::new(false),
             keeper: RefCell::new(Some(Keeper::default())),
             keeper_due: Cell::new(None),
@@ -573,9 +591,89 @@ impl Model {
             was_slow: Cell::new(false),
             paused: Cell::new(0),
             held_up: Cell::new(None),
+            ends_by: Cell::new(None),
+            has_lost_one: Cell::new(false),
+            has_ended_within: Cell::new(false),
             told,
             wrong: RefCell::default(),
         })
+    }
+
+    fn flow(&self) -> Arc<LockFlow> {
+        Arc::clone(&self.flow.borrow())
+    }
+
+    /// The daemon ends if it is to, and no lock is on its way that would end with it. There is
+    /// another one then.
+    fn may_end(&self) {
+        let Some(limit) = self.ends_by.get() else {
+            return;
+        };
+        let is_too_late = self.now.get() >= limit;
+        if self.flow().is_about_to_lock() && !is_too_late {
+            return;
+        }
+        let is_told = self.told.lock().unwrap().contains(&Trouble::NotLocking);
+        if self.must_lock.get() && !is_told && !is_too_late {
+            self.is_wrong("the lock that was asked for ends with the daemon");
+        }
+        // The next one hears of the sleep too late to hold it up.
+        let is_held_up = self.sleep.get().is_some_and(|sleep| {
+            let waited = sleep.since.map(|since| self.now.get() - since);
+            sleep.is_waited_for && !sleep.was_unlocked && waited < Some(SLEEP_LOCK_BUDGET)
+        });
+        if is_held_up && !self.is_locked.get() && !self.is_asleep.get() {
+            self.is_wrong("the lock before sleep ends with the daemon");
+        }
+        self.ends_by.set(None);
+        if self.runs.get().is_some() {
+            // One of its threads is in the middle of something, here as well.
+            self.has_ended_within.set(true);
+            self.events.borrow_mut().clear();
+            *self.then.borrow_mut() = Some(Vec::new());
+            return;
+        }
+        // The service manager ends all that it had started.
+        for locker in &*self.lockers.borrow() {
+            locker.state.store(KILLED, Ordering::Relaxed);
+        }
+        self.lockers.borrow_mut().clear();
+        self.threads.borrow_mut().clear();
+        self.new_locker.take();
+        self.told.lock().unwrap().clear();
+        *self.flow.borrow_mut() = new_flow(&self.told);
+        *self.keeper.borrow_mut() = Some(Keeper::default());
+        self.must_lock.set(false);
+        self.may_lock.set(self.sleep.get().is_some());
+        self.is_called_off.set(false);
+        self.was_asked_in_silence.set(false);
+        self.is_lock_missed.set(false);
+        self.held_up.set(None);
+        self.points_left.set(None);
+        if let Some(mut sleep) = self.sleep.get() {
+            // It has to go by what it finds.
+            sleep.is_known = false;
+            sleep.has_inhibitor = false;
+            sleep.is_waited_for = false;
+            sleep.was_locked_throughout = false;
+            self.sleep.set(Some(sleep));
+        }
+        for line in self.lines() {
+            let mut gap = Gap::new(self.now.get());
+            gap.told();
+            let is_cut = line.borrow().is_cut;
+            *line.borrow_mut() = Line {
+                is_cut,
+                is_subscribed: true,
+                gap: Some(gap),
+                ..Line::default()
+            };
+        }
+        self.is_up.set(false);
+        self.comes_up();
+        for line in self.lines() {
+            self.hear_answer(line);
+        }
     }
 
     /// Of the compositor, or `none`.
@@ -614,6 +712,7 @@ impl Model {
     }
 
     fn may_pause(&self) {
+        self.may_end();
         if self.start.pause.map(|pause| pause.who) != self.runs.get() {
             return;
         }
@@ -646,6 +745,9 @@ impl Model {
     }
 
     fn is_wrong(&self, what: &str) {
+        if self.has_ended_within.get() {
+            return;
+        }
         self.wrong.borrow_mut().push(what.to_string());
     }
 
@@ -734,6 +836,11 @@ impl Model {
             GoesOn => self.paused.get() > 0,
             HeldUp(_) => is_split && self.held_up.get().is_none(),
             Released => self.held_up.get().is_some(),
+            DaemonEnds => {
+                self.is_up.get()
+                    && !self.has_lost_one.get()
+                    && (self.must_lock.get() || sleep.is_some())
+            }
             Ends => self.locker(HAS_UNLOCKED).is_some(),
             GoesBackground => is_split && self.in_front().is_some(),
             Silent => is_split && !self.was_silent.get(),
@@ -885,18 +992,22 @@ impl Model {
             GoesOn => self.paused.set(self.paused.get() - 1),
             HeldUp(who) => self.held_up.set(Some(who)),
             Released => self.held_up.set(None),
+            DaemonEnds => {
+                self.has_lost_one.set(true);
+                self.ends_by.set(Some(self.now.get() + LOCKING));
+            }
             UnlockedOutside => {
                 self.unlock();
                 self.tell_those_in_the_background();
             }
             SleepNear => {
-                let has_inhibitor = self.flow.state().sleep.is_some();
+                let has_inhibitor = self.flow().state().sleep.is_some();
                 self.may_lock.set(true);
                 self.is_called_off.set(false);
                 self.sleep.set(Some(Sleep {
                     since: Some(self.now.get()),
                     was_locked_throughout: self.is_locked.get()
-                        && (self.flow.state().is_locked || !self.flow.locker_running()),
+                        && (self.flow().state().is_locked || !self.flow().locker_running()),
                     has_inhibitor,
                     is_waited_for: has_inhibitor && self.is_heard(&self.logind),
                     ..Sleep::default()
@@ -909,7 +1020,7 @@ impl Model {
                 self.sleep.set(Some(sleep));
                 self.is_asleep.set(false);
                 if self.locker(RUNS).is_some() {
-                    sleep.is_beyond_telling = self.flow.state().is_locked || !sleep.is_known;
+                    sleep.is_beyond_telling = self.flow().state().is_locked || !sleep.is_known;
                     self.sleep.set(Some(sleep));
                     self.apply(Locks);
                 }
@@ -970,7 +1081,7 @@ impl Model {
 
     fn comes_up(&self) {
         if !self.is_up.replace(true) {
-            self.flow.arm();
+            self.flow().arm();
             self.keeper_due.set(Some(self.now.get()));
         }
     }
@@ -994,7 +1105,7 @@ impl Model {
             Holds::Compositor => !self.is_locked.get(),
             Holds::Others => true,
         };
-        let is_held = is_held_by_others || self.flow.holds_sleep();
+        let is_held = is_held_by_others || self.flow().holds_sleep();
         if !is_held || waited >= INHIBIT_DELAY_MAX {
             let is_open = !self.is_locked.get();
             if is_open && sleep.has_inhibitor && !sleep.was_unlocked && waited < SLEEP_LOCK_BUDGET {
@@ -1038,10 +1149,10 @@ impl Model {
         if std::ptr::eq(line, &self.logind) {
             self.hear_of_sleep(self.sleep.get().is_some());
             self.with(line, || {
-                self.flow.sleep_is_near(self.sleep.get().is_some());
+                self.flow().sleep_is_near(self.sleep.get().is_some());
             });
         } else {
-            self.with(line, || self.flow.on_lock_screen(ModelWm.lock_screen()));
+            self.with(line, || self.flow().on_lock_screen(ModelWm.lock_screen()));
         }
     }
 
@@ -1090,7 +1201,7 @@ impl Model {
                 has_heard = true;
                 // It may be the echo of the last unlock.
                 let is_live = |it: &SelfUnlockMarker| it.expires_at > self.now.get();
-                let is_echo = self.flow.state().self_unlock_gens.iter().any(is_live);
+                let is_echo = self.flow().state().self_unlock_gens.iter().any(is_live);
                 let calls_off = signal == Signal::Unlock && !is_echo;
                 let is_open = || !self.is_locked.get() && !self.is_silent.get();
                 let (was_open, locks) = (is_open(), self.locks.get());
@@ -1115,19 +1226,19 @@ impl Model {
                     // It is over, and is taken for that of the last locker, as nobody says
                     // whose it was. If that one dies, the lock it was for does not come.
                     Signal::Locked(true) if was_silent && !self.is_locked.get() => {
-                        let last = self.flow.state().active_request;
-                        if last == Some(self.flow.bell.requests()) {
+                        let last = self.flow().state().active_request;
+                        if last == Some(self.flow().bell.requests()) {
                             self.must_lock.set(false);
                         }
                     }
                     Signal::Unlock | Signal::Locked(_) | Signal::NewCompositor => {}
                 }
                 self.with(line, || match signal {
-                    Signal::Sleep(is_near) => self.flow.prepare_for_sleep(is_near),
-                    Signal::Lock(_) => self.flow.lock(),
-                    Signal::Unlock => self.flow.unlock(),
-                    Signal::Locked(is_locked) => self.flow.on_session_lock_changed(is_locked),
-                    Signal::NewCompositor => self.flow.on_lock_screen(ModelWm.lock_screen()),
+                    Signal::Sleep(is_near) => self.flow().prepare_for_sleep(is_near),
+                    Signal::Lock(_) => self.flow().lock(),
+                    Signal::Unlock => self.flow().unlock(),
+                    Signal::Locked(is_locked) => self.flow().on_session_lock_changed(is_locked),
+                    Signal::NewCompositor => self.flow().on_lock_screen(ModelWm.lock_screen()),
                 });
                 if calls_off && was_open && is_open() && self.locks.get() == locks {
                     self.is_called_off.set(true);
@@ -1147,14 +1258,14 @@ impl Model {
             .keeper_due
             .get()
             .is_some_and(|due| due <= self.now.get());
-        if !self.is_up.get() || !(is_due || self.flow.bell.has_rung()) {
+        if !self.is_up.get() || !(is_due || self.flow().bell.has_rung()) {
             return false;
         }
         let Some(mut keeper) = self.keeper.take() else {
             return false;
         };
-        keeper.wait(&self.flow.bell, Some(Duration::ZERO));
-        let next = self.run_as(Who::Keeper, || self.flow.look(&mut keeper));
+        keeper.wait(&self.flow().bell, Some(Duration::ZERO));
+        let next = self.run_as(Who::Keeper, || self.flow().look(&mut keeper));
         self.keeper_due.set(next.map(|next| self.now.get() + next));
         *self.keeper.borrow_mut() = Some(keeper);
         true
@@ -1180,6 +1291,7 @@ impl Model {
     /// Everybody does what there is to do, while the machine is awake.
     fn go_on(&self) {
         for _ in 0..1000 {
+            self.may_end();
             self.may_sleep();
             if self.is_asleep.get() {
                 return;
@@ -1195,7 +1307,7 @@ impl Model {
                     && self.is_heard(&self.logind)
                     && self.is_up.get()
                     && !self.start.is_refused;
-                if is_idle && self.sleep.get().is_none() && self.flow.state().sleep.is_none() {
+                if is_idle && self.sleep.get().is_none() && self.flow().state().sleep.is_none() {
                     self.is_wrong("nothing holds up the next sleep");
                 }
                 return;
@@ -1212,7 +1324,8 @@ impl Model {
             let is_open = self.start.held_by != Holds::Nobody && !self.is_locked.get();
             let sleep = self.sleep.get().filter(|_| is_open);
             let locks = sleep.and_then(|sleep| Some(sleep.since? + COMPOSITOR_LOCKS));
-            let next = keeper.into_iter().chain(locks).min();
+            let ends = self.ends_by.get();
+            let next = keeper.into_iter().chain(locks).chain(ends).min();
             let Some(due) = next.filter(|due| *due <= until) else {
                 break;
             };
@@ -1268,11 +1381,14 @@ impl Model {
         if self.must_lock.get() && !self.told.lock().unwrap().contains(&Trouble::NotLocking) {
             self.is_wrong("the lock that was asked for did not come");
         }
-        if self.flow.state().sleep.is_none() && !self.start.is_refused {
+        if self.flow().state().sleep.is_none() && !self.start.is_refused {
             self.is_wrong("nothing holds up the next sleep");
         }
         // One that has locked and unlocked unheard seems to have yet to lock.
         self.pass(Duration::from_secs(30));
+        if self.flow().is_about_to_lock() {
+            self.is_wrong("a daemon that is to end waits for a lock that is not to come");
+        }
         match (self.is_locked.get(), self.locker(HAS_LOCKED)) {
             (true, None) => self.is_wrong("it is locked without a lock screen"),
             (false, Some(_)) => self.is_wrong("a locker is left after the unlock"),
@@ -1336,7 +1452,9 @@ const LONGER: [&[Event]; 11] = [
 ];
 
 /// The same for threads that are slow.
-const LONGER_SPLIT: [&[Event]; 18] = [
+const LONGER_SPLIT: [&[Event]; 19] = [
+    // The daemon ends before the keeper has heard of a request, whose locker is gone.
+    &[Slow, UnlockAsked, LockAsked, Dies, DaemonEnds],
     // The lock is heard of in a silence, its locker dies, and it is unlocked from outside.
     &[
         LockAsked,
