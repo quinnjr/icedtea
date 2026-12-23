@@ -153,17 +153,13 @@ fn no_x11_display_manager_offers_the_session() {
     assert_eq!(uses, ["rm -f /usr/share/xsessions/icedtea.desktop"]);
 }
 
+/// Its forks come first, so that whoever asks finds it soon, and its end last. Nobody waits until
+/// it is ready: one that hangs would keep the screen black.
 #[test]
-fn the_registry_is_served_before_anything_opens_it() {
+fn the_registry_is_started_first_and_nothing_waits_until_it_is_ready() {
     let unit = std::fs::read_to_string(units_dir().join("icedtea-registryd.service"))
         .expect("registryd unit");
-    // Whoever finds no daemon has the defaults until it asks again. `Before=` alone
-    // only orders the forks; the bus name is what a client looks for.
-    assert!(unit.contains("Type=dbus"), "readiness must be the bus name");
-    assert!(
-        unit.contains(&format!("BusName={}", icedtea_registry::REGISTRY_BUS_NAME)),
-        "the unit must wait for the registry's real bus name"
-    );
+    assert!(unit.lines().any(|line| line == "Type=simple"));
     let before = unit
         .lines()
         .find_map(|line| line.strip_prefix("Before="))

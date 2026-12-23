@@ -106,7 +106,7 @@ systemd user unit files, and a small wait helper.
 | Unit | Needs | Ordering / dependency |
 |---|---|---|
 | `icedtea-compositor.service` | seat + DRM | keeps the lock record in its `RuntimeDirectory=`; `Requires=` by the target, which it ends when it exits for good (see lifecycle); owns `wayland-0` and `org.icedtea.Compositor` |
-| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, and `Type=dbus`, so that they start once `org.icedtea.Registry` is owned: a client that finds no daemon has the defaults |
+| `icedtea-registryd.service` | session bus, `~/.config/icedtea` | `Wants`; `Before` every unit that reads settings, so that it starts before and stops after them, and `Type=simple`, so that none waits until it is ready: one that hangs would keep the screen black. Each client asks until it is there. It gives up after 30 s without `org.icedtea.Registry` |
 | `icedtea-wayland-env.service` | compositor socket | oneshot, `After` compositor, which restarts it when it recovers from a crash; waits for the socket and publishes `WAYLAND_DISPLAY` through the user manager (see readiness) |
 | `icedtea-notifications.service` | session bus | `Wants`; independent of Wayland, claims `org.freedesktop.Notifications` |
 | `icedtea-clipboard.service` | compositor socket, bus | `After`/`Wants` `icedtea-wayland-env`; `ExecStartPre` waits for a bus name where needed |

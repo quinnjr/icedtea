@@ -720,3 +720,26 @@ fn an_import_next_to_a_running_daemon_fails() {
     assert_eq!(desk.store().key_count().unwrap(), 0);
     assert_eq!(std::fs::read(other).unwrap(), old);
 }
+
+/// Nothing waits for one that hangs, so that nobody would start it again.
+// Mutation check: no limit.
+#[test]
+fn a_start_that_hangs_ends_by_itself() {
+    let Some(desk) = Desk::new() else { return };
+    // Whoever opens it waits for a writer.
+    let made = Command::new("mkfifo")
+        .arg(desk.path("config.redb"))
+        .status();
+    assert!(made.expect("mkfifo").success());
+    let mut daemon = Killed(desk.command(&[]).spawn().expect("run it"));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "it still hangs");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(1));
+    assert!(start.elapsed() > Duration::from_secs(20), "it did not hang");
+}

@@ -37,14 +37,26 @@ const CANNOT_LOCK: &str = "locking the session again after a crash";
 
 /// How long the screen stays black for the settings.
 const BOOT_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often it is asked for them until then.
+const BOOT_ASKS: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// The settings, if they can be read within `limit`. If not, `sleep::guard` has them read as
-/// soon as the registry answers.
+/// The settings, if they can be read within `limit`. The registry daemon is started along
+/// with us, and may not be there at first. If they cannot, `sleep::guard` has them read as soon
+/// as it answers.
 fn config_within(
     registry: icedtea_registry::Registry,
     limit: std::time::Duration,
 ) -> Option<icedtea_registry_schema::Config> {
-    let load = move || icedtea_registry_schema::Config::load(&registry);
+    let start = std::time::Instant::now();
+    let load = move || {
+        loop {
+            let loaded = icedtea_registry_schema::Config::load(&registry);
+            if loaded.is_ok() || start.elapsed() >= limit {
+                return loaded;
+            }
+            std::thread::sleep(BOOT_ASKS);
+        }
+    };
     let loading = icedtea_registry_schema::loading::in_background(load);
     let loaded = loading.recv_timeout(limit);
     loaded
@@ -534,7 +546,7 @@ mod tests {
 
     /// A registry that hangs costs the settings for now, and not the desktop. What it says
     /// later is read once `sleep::guard` hears from it.
-    // Mutation check: load without a limit.
+    // Mutation checks: load without a limit; ask only once.
     #[test]
     fn a_registry_that_hangs_does_not_keep_the_screen_black() {
         let store = || {
@@ -543,8 +555,14 @@ mod tests {
         };
         let long = Duration::from_secs(20);
         assert!(super::config_within(Registry::direct(store()), long).is_some());
+        let short = Duration::from_millis(100);
         let fails = Registry::direct_failing(store(), |_, _| true);
-        assert!(super::config_within(fails, long).is_none());
+        assert!(super::config_within(fails, short).is_none());
+        // The daemon is not there yet when the compositor is.
+        let start = Instant::now();
+        let comes = Registry::direct_failing(store(), move |_, _| start.elapsed() < short);
+        assert!(super::config_within(comes, long).is_some());
+        assert!(start.elapsed() < Duration::from_secs(10));
 
         let (go_on, may_go_on) = mpsc::channel::<()>();
         let may_go_on = Mutex::new(may_go_on);
@@ -553,7 +571,7 @@ mod tests {
             false
         });
         let start = Instant::now();
-        assert!(super::config_within(hangs, Duration::from_millis(100)).is_none());
+        assert!(super::config_within(hangs, short).is_none());
         assert!(start.elapsed() < Duration::from_secs(10));
         drop(go_on);
     }
