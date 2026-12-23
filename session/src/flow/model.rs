@@ -25,6 +25,8 @@ enum Event {
     /// Someone asks logind for the lock, or to unlock.
     LockAsked,
     UnlockAsked,
+    /// The same of the daemon, which asks logind.
+    DaemonAsked,
     /// The locker locks, or fails.
     Locks,
     Dies,
@@ -92,9 +94,10 @@ impl Pause {
     }
 }
 
-const EVENTS: [Event; 27] = [
+const EVENTS: [Event; 28] = [
     LockAsked,
     UnlockAsked,
+    DaemonAsked,
     Locks,
     Dies,
     Unlocked,
@@ -302,6 +305,8 @@ struct Model {
     is_asleep: Cell<bool>,
     /// A lock was asked for, and there was none since.
     must_lock: Cell<bool>,
+    /// When the daemon asked logind for that one, until it hears a lock from there.
+    unheard_since: Cell<Option<Instant>>,
     /// There is a reason for one.
     may_lock: Cell<bool>,
     /// The locks that were asked for are called off.
@@ -580,6 +585,7 @@ impl Model {
             sleep: Cell::new(None),
             is_asleep: Cell::new(false),
             must_lock: Cell::new(false),
+            unheard_since: Cell::new(None),
             may_lock: Cell::new(false),
             is_called_off: Cell::new(false),
             is_silent: Cell::new(false),
@@ -614,7 +620,10 @@ impl Model {
             return;
         }
         let is_told = self.told.lock().unwrap().contains(&Trouble::NotLocking);
-        if self.must_lock.get() && !is_told && !is_too_late {
+        // As after a connection that took the signal along: it is not waited for for ever.
+        let unheard_for = self.unheard_since.get().map(|since| self.now.get() - since);
+        let is_given_up = unheard_for >= Some(LOCKING);
+        if self.must_lock.get() && !is_told && !is_too_late && !is_given_up {
             self.is_wrong("the lock that was asked for ends with the daemon");
         }
         // The next one hears of the sleep too late to hold it up.
@@ -644,6 +653,7 @@ impl Model {
         *self.flow.borrow_mut() = new_flow(&self.told);
         *self.keeper.borrow_mut() = Some(Keeper::default());
         self.must_lock.set(false);
+        self.unheard_since.set(None);
         self.may_lock.set(self.sleep.get().is_some());
         self.is_called_off.set(false);
         self.was_asked_in_silence.set(false);
@@ -830,6 +840,8 @@ impl Model {
         let is_split = self.start.pause.is_some();
         match event {
             LockAsked | UnlockAsked => true,
+            // If the signal is heard at once it is the same as `LockAsked`.
+            DaemonAsked => is_split && self.logind.borrow().is_busy && self.is_up.get(),
             TimePasses => !is_split,
             CompositorCrashes(_) => is_split,
             Slow => is_split && !self.was_slow.get(),
@@ -923,6 +935,13 @@ impl Model {
         match event {
             LockAsked => Self::send(&self.logind, Signal::Lock(true)),
             UnlockAsked => Self::send(&self.logind, Signal::Unlock),
+            DaemonAsked => {
+                let asked = self.flow().logind().lock();
+                asked.expect("logind takes it");
+                if !self.is_locked.get() && !self.must_lock.replace(true) {
+                    self.unheard_since.set(Some(self.now.get()));
+                }
+            }
             Locks => {
                 if self.is_called_off.get() && !self.is_locked.get() {
                     self.is_wrong("it is locked, and that was called off");
@@ -1208,6 +1227,7 @@ impl Model {
                 let was_silent = self.is_silent.get();
                 match signal {
                     Signal::Lock(is_asked) => {
+                        self.unheard_since.set(None);
                         self.is_called_off.set(false);
                         self.may_lock.set(true);
                         if self.is_silent.get() {
@@ -1452,7 +1472,9 @@ const LONGER: [&[Event]; 11] = [
 ];
 
 /// The same for threads that are slow.
-const LONGER_SPLIT: [&[Event]; 19] = [
+const LONGER_SPLIT: [&[Event]; 20] = [
+    // The daemon ends before it has heard of the lock that it asked logind for.
+    &[Slow, UnlockAsked, DaemonAsked, DaemonEnds],
     // The daemon ends before the keeper has heard of a request, whose locker is gone.
     &[Slow, UnlockAsked, LockAsked, Dies, DaemonEnds],
     // The lock is heard of in a silence, its locker dies, and it is unlocked from outside.
