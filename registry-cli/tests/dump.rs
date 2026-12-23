@@ -49,4 +49,8 @@ fn a_dump_names_what_it_leaves_out_and_fails() {
     let said = String::from_utf8_lossy(&partial.stderr);
     assert!(said.contains("left out /mine/deep/bad"), "{said}");
     assert!(!said.contains("/mine/good"), "{said}");
+    // The storage itself is fine.
+    let last = said.lines().last();
+    let summary = "registry: the dump is without 1 of the values, which cannot be read";
+    assert_eq!(last, Some(summary));
 }

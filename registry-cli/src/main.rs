@@ -80,9 +80,10 @@ fn run(args: &[String]) -> Result<(), RegistryError> {
                 }
             }
             if left_out > 0 {
-                return Err(RegistryError::Storage(format!(
-                    "the dump is without {left_out} of the values, which cannot be read"
-                )));
+                eprintln!(
+                    "registry: the dump is without {left_out} of the values, which cannot be read"
+                );
+                std::process::exit(1);
             }
         }
         "spec" => {
