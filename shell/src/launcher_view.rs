@@ -692,6 +692,7 @@ impl LauncherModel {
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
         self.selected = now.filter(|at| !(is_top_hit && *at == 0));
+        self.selections += 1;
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -1144,7 +1145,9 @@ impl LauncherModel {
         self.menu_key = None;
         self.menu_pending.borrow_mut().take();
         self.menu_open.set(false);
-        if let Some(persist) = self.on_persist.clone() {
+        // Once: another `Close` may be in the queue, and without the stored settings what was
+        // done here would be added to them again.
+        if let Some(persist) = self.on_persist.take() {
             persist(self.snapshot());
         }
         match self.on_close.clone() {
@@ -1501,13 +1504,12 @@ fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
 /// logout-failed status, never a silent dismissal. A failure closes the
 /// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
-    let argv = power_argv(action);
-    if let Some(waits_for) = argv.and_then(|_| m.power_waits_for()) {
+    if let Some(waits_for) = m.power_waits_for() {
         // That may still be done, and this one with it.
         m.status = Some(power_waiting_message(waits_for));
         return m.close_menu();
     }
-    match argv {
+    match power_argv(action) {
         // The `icedtea-session` CLI owns the org.icedtea.Session call;
         // `power_run` stays as the injection seam for tests.
         Some((program, args)) => {
@@ -3171,6 +3173,21 @@ pub fn menu_popup_message(ev: PopupEvent) -> Option<LauncherMsg> {
     }
 }
 
+/// The model of the menu that is about to open. All menus of the shell have the same `power`,
+/// and what comes of it is sent to `answers`.
+fn model_of_menu(
+    wm: Rc<dyn CompositorCommands>,
+    bar_position: &str,
+    power: &PowerLine,
+    answers: InboxSender<LauncherMsg>,
+) -> LauncherModel {
+    let mut model = LauncherModel::new(wm);
+    model.bar_top = bar_position == "top";
+    model.answers = Some(answers);
+    model.power = PowerLine::clone(power);
+    model
+}
+
 /// How long the menu waits for what it shows. It would come up empty and fill at once.
 const MENU_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -3211,10 +3228,7 @@ fn run_surface(
             Rc::new(Offline)
         }
     };
-    let mut model = LauncherModel::new(wm);
-    model.bar_top = bar_position == "top";
-    model.answers = Some(inbox.sender());
-    model.power = PowerLine::clone(power);
+    let mut model = model_of_menu(wm, bar_position, power, inbox.sender());
     // The launcher's pins/tiles/recency live in the registry. If that takes too long the menu
     // opens without them, and has them once they come. Until then what is done is only added to
     // them: the defaults over a config that only failed to load would erase it.
@@ -4307,8 +4321,10 @@ mod tests {
                 assert_eq!(before.len(), 2, "{before:?}");
                 let at = m.selected.unwrap_or(0);
                 let had_none = m.selected.is_none();
+                let selections = m.selections;
                 let _ = update(&mut m, loaded(favourite));
                 assert_eq!(ids(&m)[0], favourite, "control");
+                assert_ne!(m.selections, selections, "the list scrolls to it");
                 if had_none {
                     assert_eq!(m.selected.is_none(), before[0] == favourite);
                 }
@@ -4325,7 +4341,7 @@ mod tests {
     /// The menu was closed, and another one is open, while the session daemon has yet to answer.
     /// That one says so, asks for nothing else, and hears how it went, without being closed for it.
     // Mutation checks: have each menu know only of its own; answer only the menu that asked;
-    // close the one that is open; leave the line; never let go of it.
+    // close the one that is open; leave the line; never let go of it; log out all the same.
     #[test]
     fn there_is_one_power_action_at_a_time_in_all_menus() {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -4342,11 +4358,10 @@ mod tests {
             }
         }
         let power = PowerLine::default();
+        let wm = Rc::new(MockWm::ok());
         let open = || {
-            let (mut m, _) = seeded();
             let (inbox, answers) = icedtea_ui::view::Inbox::new().expect("an inbox");
-            m.answers = Some(answers);
-            m.power = PowerLine::clone(&power);
+            let mut m = model_of_menu(wm.clone(), "bottom", &power, answers);
             m.power_run = slow;
             m.dirs = Vec::new();
             m.open();
@@ -4374,6 +4389,13 @@ mod tests {
         second.status = None;
         let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
         assert_eq!(second.status, waits);
+        // Nor does the session end under it.
+        for _ in 0..2 {
+            second.status = None;
+            let _ = update(&mut second, LauncherMsg::Power(PowerAction::Logout));
+            assert_eq!(second.status, waits);
+        }
+        assert_eq!(wm.quits.get(), 0);
         MAY_END.store(1, Ordering::SeqCst);
         let cmd = update(&mut second, next(&inbox));
         assert!(
@@ -4532,8 +4554,10 @@ mod tests {
                 id: "firefox".into(),
             },
         );
+        // One that was sent before the menu was gone.
+        let _ = update(&mut m, LauncherMsg::Close);
         let snapshots = saved.borrow();
-        assert_eq!(snapshots.len(), 1, "one close, one write-back");
+        assert_eq!(snapshots.len(), 1, "one menu, one write-back");
         let cfg = &snapshots[0];
         assert!(
             cfg.pinned.contains(&"music".to_string()),
