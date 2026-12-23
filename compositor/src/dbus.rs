@@ -66,7 +66,7 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, SeqEvent, Snapshot, WindowId};
@@ -480,7 +480,7 @@ pub struct CompositorInterface {
     /// have caught). Production always builds this from the constant.
     reply_budget: Duration,
     /// See [`Self::locker_display`].
-    locker_socket: std::sync::Mutex<Option<crate::lock::ContextSocket>>,
+    locker_socket: Arc<std::sync::Mutex<Option<crate::lock::ContextSocket>>>,
 }
 
 impl CompositorInterface {
@@ -897,7 +897,9 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
 /// Spawn the D-Bus service: connects to the session bus, registers
 /// [`CompositorInterface`] at [`COMPOSITOR_PATH`], claims [`COMPOSITOR_BUS_NAME`], and starts a
 /// dedicated emitter thread that turns every `contract::Event` received on
-/// `events_rx` into a D-Bus signal. Returns the shared connection (kept
+/// `events_rx` into a D-Bus signal. If the bus drops the connection, that thread opens
+/// another one: to end for it, as the other daemons do, would take every window along.
+/// Returns the first connection (kept
 /// alive by the caller for as long as the service should stay registered)
 /// and the emitter thread's `JoinHandle`, so the caller can wait for it to
 /// actually observe `quit_signal` on shutdown (see this module's doc for
@@ -913,18 +915,20 @@ pub fn spawn_service(
     quit_signal: Arc<AtomicBool>,
     cmd_wake: UnixStream,
 ) -> (Connection, std::thread::JoinHandle<()>) {
-    let iface = CompositorInterface {
-        cmd_tx,
-        wake: cmd_wake,
-        reply_budget: SESSION_LOCK_REPLY_BUDGET,
-        locker_socket: Default::default(),
+    let locker_socket = Arc::default();
+    let serve = move || -> zbus::Result<Connection> {
+        let iface = CompositorInterface {
+            cmd_tx: cmd_tx.clone(),
+            wake: cmd_wake.try_clone()?,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Arc::clone(&locker_socket),
+        };
+        // `serve_at`, not `object_server().at()`: calls that came right after the name
+        // was claimed could get lost with that, and their callers wait for ever.
+        let builder = zbus::connection::Builder::session()?.serve_at(COMPOSITOR_PATH, iface)?;
+        bus::connect(builder, bus::PATIENCE)
     };
-    // `serve_at`, not `object_server().at()`: calls that came right after the name
-    // was claimed could get lost with that, and their callers wait for ever.
-    let conn = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.serve_at(COMPOSITOR_PATH, iface))
-        .and_then(|builder| builder.build())
-        .expect("session bus available");
+    let conn = serve().expect("session bus available");
     conn.request_name(COMPOSITOR_BUS_NAME).unwrap_or_else(|err| {
         panic!(
             "failed to acquire the {COMPOSITOR_BUS_NAME} bus name -- is another icedtea-compositor \
@@ -932,11 +936,32 @@ pub fn spawn_service(
         )
     });
 
-    let emitter_conn = conn.clone();
+    let mut emitter_conn = conn.clone();
     let handle = std::thread::spawn(move || {
+        let mut failures = 0;
+        let mut retry_at = Instant::now();
         loop {
             if quit_signal.load(Ordering::Relaxed) {
                 break;
+            }
+            // Whoever follows us takes this for another compositor, and asks for the state.
+            if emitter_conn.is_closed() && Instant::now() >= retry_at {
+                let served = serve().and_then(|conn| {
+                    conn.request_name(COMPOSITOR_BUS_NAME)?;
+                    Ok(conn)
+                });
+                match served {
+                    Ok(conn) => {
+                        tracing::warn!("the bus had dropped us; serving again");
+                        emitter_conn = conn;
+                        failures = 0;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
+                        retry_at = Instant::now() + bus::backoff(failures);
+                        failures += 1;
+                    }
+                }
             }
             let SeqEvent { seq, event } = match events_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(event) => event,

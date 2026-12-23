@@ -128,6 +128,7 @@ fn main() {
     });
     // Without the daemon the window opens on the defaults, says so, and has the settings
     // when they come, or Revert reads them.
+    ipc::watch_registry(registry.clone(), seed_tx.clone());
     let from = registry.clone();
     let loading = in_background(move || until_it_works(|| load(&from)));
     let loaded = loading.recv_timeout(WINDOW_WAITS).ok();

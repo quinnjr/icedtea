@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use icedtea_contract::LockScreenState;
 pub(crate) use icedtea_registry_schema::power::backoff;
 
+use crate::flow::LOCKING;
 use crate::wm_client::LockScreen;
 use crate::world;
 
@@ -97,6 +98,8 @@ pub struct Bell {
     is_kept: AtomicBool,
     /// How many are being handed on right now (see [`Bell::hand_on`]).
     handed_on: AtomicU32,
+    /// When logind was asked for a lock, until it says so itself (see [`Bell::asked_logind`]).
+    asked_logind: Mutex<Option<Instant>>,
 }
 
 /// See [`Bell::hand_on`].
@@ -122,6 +125,12 @@ impl Bell {
         HandedOn(self)
     }
 
+    /// logind is asked for a lock, which it passes on to us with a signal, or that has come, or
+    /// is not to. One that has not in [`LOCKING`] was lost along with a connection.
+    pub fn asked_logind(&self, is_asked: bool) {
+        *self.asked_logind.lock().unwrap_or_else(|e| e.into_inner()) = is_asked.then(world::now);
+    }
+
     /// The keeper has looked, and does or does not go on with the lock that was asked for.
     pub fn kept(&self, keeper: &Keeper) {
         self.is_kept.store(keeper.attempts > 0, Ordering::SeqCst);
@@ -130,6 +139,10 @@ impl Bell {
     /// Whether a lock was asked for that has not come, and was not given up on or called off.
     pub fn is_lock_wanted(&self) -> bool {
         // In this order, as it is handed on before it is let go of.
+        let asked = *self.asked_logind.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.is_some_and(|asked| world::now() - asked < LOCKING) {
+            return true;
+        }
         if self.handed_on.load(Ordering::SeqCst) > 0 {
             return true;
         }
@@ -643,6 +656,17 @@ mod tests {
     const BLANK: LockScreen = LockScreen::Locked(LockScreenState::Blank);
     const SHOWN: LockScreen = LockScreen::Locked(LockScreenState::Shown);
     const BROKEN: LockScreen = LockScreen::Locked(LockScreenState::Broken);
+
+    /// The signal that is waited for may be lost with a connection.
+    // Mutation check: wait for ever.
+    #[test]
+    fn a_lock_that_logind_never_passes_on_is_not_on_its_way_for_ever() {
+        for (ago, is_wanted) in [(LOCKING / 2, true), (LOCKING, false)] {
+            let bell = Bell::default();
+            *bell.asked_logind.lock().unwrap() = Some(Instant::now() - ago);
+            assert_eq!(bell.is_lock_wanted(), is_wanted, "{ago:?}");
+        }
+    }
 
     fn wait(secs: u64) -> Next {
         Next::Wait(Some(Duration::from_secs(secs)))

@@ -13,7 +13,7 @@ use icedtea_settings::app::Msg;
 use icedtea_settings::ipc::portal::{self, PortalRequest};
 use icedtea_ui::view::Inbox;
 
-/// The hard ceiling: `PORTAL_CONNECT_TIMEOUT` (10s) plus room for a loaded
+/// The hard ceiling: `icedtea_registry::bus::PATIENCE` (10s) plus room for a loaded
 /// machine. It is only the *ceiling* — [`BUDGET`] is what these tests really
 /// assert against, so "answers rather than hangs" stays a claim about speed
 /// and not merely about eventually returning.

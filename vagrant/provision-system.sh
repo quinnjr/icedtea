@@ -59,6 +59,13 @@ cat > /etc/systemd/system/seatd.service.d/10-socket.conf <<'EOF'
 [Service]
 ReadWritePaths=/run
 EOF
+# The compositor needs its seat until the session has ended. At a shutdown nothing else
+# has seatd outlive it, and wlroots aborts when the seat is gone.
+install -d -m 0755 /etc/systemd/system/user@.service.d
+cat > /etc/systemd/system/user@.service.d/10-seatd.conf <<'EOF'
+[Unit]
+After=seatd.service
+EOF
 systemctl daemon-reload
 systemctl enable seatd.service
 systemctl restart seatd.service

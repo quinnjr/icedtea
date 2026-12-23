@@ -184,29 +184,37 @@ impl Config {
 
     /// These settings, but with those a user edits that are at `paths` as in `from`.
     pub fn with_from(&self, paths: &[String], from: &Config) -> Config {
+        // Taking too little for saved costs only another write.
+        self.replaced(paths, from).unwrap_or_else(|| from.clone())
+    }
+
+    /// These settings, but with what a user edits that is not the same in `now` as it was
+    /// `before`. `None` if these cannot be put together, as with a value that is not allowed.
+    #[must_use]
+    pub fn with_changes(&self, now: &Config, before: &Config) -> Option<Config> {
+        let changed = changes(now.user_entries(), [before.user_entries()]);
+        let paths = changed.set.into_iter().map(|(path, _)| path);
+        let paths: Vec<String> = paths.chain(changed.unset).collect();
+        self.replaced(&paths, now)
+    }
+
+    fn replaced(&self, paths: &[String], from: &Config) -> Option<Config> {
         if paths.is_empty() {
-            return self.clone();
+            return Some(self.clone());
         }
         let is_kept = |(path, _): &(String, Value)| paths.contains(path);
         let mut entries = self.user_entries();
         entries.retain(|entry| !is_kept(entry));
         entries.extend(from.user_entries().into_iter().filter(is_kept));
         // What reads them is there for a registry.
-        let read = || {
-            let store = icedtea_registry::Store::in_memory(schema()).ok()?;
-            let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
-            write(&reg, &[], entries).ok()?;
-            Config::load(&reg).ok()
-        };
-        // Taking too little for saved costs only another write.
-        read().map_or_else(
-            || from.clone(),
-            |read| Config {
-                launcher: self.launcher.clone(),
-                displays: self.displays.clone(),
-                ..read
-            },
-        )
+        let store = icedtea_registry::Store::in_memory(schema()).ok()?;
+        let reg = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        write(&reg, &[], entries).ok()?;
+        Some(Config {
+            launcher: self.launcher.clone(),
+            displays: self.displays.clone(),
+            ..Config::load(&reg).ok()?
+        })
     }
 
     /// Write the settings sections, and `entries` in the same batch, which are

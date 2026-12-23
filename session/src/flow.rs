@@ -368,7 +368,10 @@ impl Logind for SureLogind {
 
     fn lock(&self) -> io::Result<()> {
         let _handed_on = self.bell.hand_on();
+        // Its signal may come before its answer.
+        self.bell.asked_logind(true);
         if let Err(err) = self.inner.lock() {
+            self.bell.asked_logind(false);
             tracing::error!(%err, "Session.Lock failed; locking without logind");
             let is_idle = self.bell.take_idle();
             self.bell.lock_requested(None, is_idle);
@@ -951,6 +954,7 @@ impl LockFlow {
     /// `lock` CLI by confirming against the compositor).
     pub fn on_lock(&self) {
         let _handed_on = self.bell.hand_on();
+        self.bell.asked_logind(false);
         let is_idle = self.bell.take_idle();
         match self.request_lock(LockReason::Idle) {
             LockAttempt::Spawned(generation) => {
@@ -4158,6 +4162,21 @@ mod tests {
             assert!(is_asked, "held {is_held}, thread {has_thread}");
             assert_eq!(thread != std::thread::current().id(), has_thread);
         }
+    }
+
+    /// The daemon does not end between logind's answer and its signal, and does not wait for one
+    /// that was lost.
+    // Mutation checks: do not note it; do not let go of it with the signal.
+    #[test]
+    fn a_lock_that_logind_was_asked_for_is_on_its_way_until_its_signal() {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let flow = LockFlow::without_policy(logind.clone(), Arc::new(RecordingWm::new(false)));
+        assert!(!flow.is_about_to_lock());
+        flow.logind().lock().expect("it takes it");
+        assert!(flow.is_about_to_lock());
+        flow.on_lock();
+        assert!(flow.bell.take_request(), "the keeper is to see to it");
+        assert!(!flow.is_about_to_lock());
     }
 
     /// The attempts are those of the locker that they were made with: one that is new has

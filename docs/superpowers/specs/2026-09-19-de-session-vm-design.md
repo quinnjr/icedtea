@@ -213,6 +213,10 @@ that but the person in front of it. So what the user can do does not depend on i
   has come or 10 s are over, and systemd starts it again. A locked session stays locked
   meanwhile, but its locker ends with the daemon, and the next daemon starts another. The
   connection for calls to the compositor is opened anew with the next call.
+- *A bus that drops a program.* No program of the desktop goes on without it. The
+  registry, notification and clipboard daemons end with an error, as does the shell, and
+  systemd starts them again. The compositor, with which every window would go, and Settings,
+  which nobody would start again, connect anew.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
@@ -384,6 +388,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
 | A second session daemon is started | it exits, and the first goes on |
+| It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the screen may not be locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks, and the notice goes. Another request of the same kind ends at once, so that one lock comes of them all |
+| It ends with that request, or is not running | whoever asked tells the user that the screen is not locked |
 | Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |

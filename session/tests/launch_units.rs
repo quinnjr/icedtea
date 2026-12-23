@@ -153,6 +153,18 @@ fn no_x11_display_manager_offers_the_session() {
     assert_eq!(uses, ["rm -f /usr/share/xsessions/icedtea.desktop"]);
 }
 
+/// wlroots aborts when the seat is gone, which happened at each shutdown: seatd ended while the
+/// session was still there.
+#[test]
+fn the_seat_outlives_the_session() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vagrant/provision-system.sh");
+    let script = std::fs::read_to_string(script).expect("provisioning script");
+    let (_, dropin) = script
+        .split_once("cat > /etc/systemd/system/user@.service.d/10-seatd.conf <<'EOF'\n")
+        .expect("a drop-in for the user manager");
+    assert!(dropin.starts_with("[Unit]\nAfter=seatd.service\nEOF\n"));
+}
+
 /// Its forks come first, so that whoever asks finds it soon, and its end last. Nobody waits until
 /// it is ready: one that hangs would keep the screen black.
 #[test]

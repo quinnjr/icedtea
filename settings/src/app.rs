@@ -65,6 +65,8 @@ pub struct SettingsModel {
     /// a second, unprompted dialog once the first closed — the same latch
     /// `displays_in_flight` is for the Displays page.
     pub browse_in_flight: bool,
+    /// What was chosen in it during a Revert, after which it is taken.
+    pub chosen: Option<std::path::PathBuf>,
     /// What was sent to be written and is not answered for yet, the oldest first.
     pub applying: Vec<icedtea_registry_schema::Config>,
     /// What failed to be written, or seemed to: it may be saved all the same. It is
@@ -75,6 +77,10 @@ pub struct SettingsModel {
     pub asked: u64,
     /// The Revert that is still to be answered, unless an Apply was asked for since.
     pub reverts: Option<u64>,
+    /// Whether something else has changed what is saved since it was read here.
+    pub is_stale: bool,
+    /// The [`Self::asked`] of when it was read again for that, until that is answered.
+    pub follows: Option<u64>,
     /// The palette entry whose picker panel is open, if any.
     pub color_picker: Option<ColorSlot>,
     pub displays: DisplaysState,
@@ -118,10 +124,26 @@ impl SettingsModel {
         self.is_warning = false;
     }
 
-    /// Show `text`, which says that something is wrong, until the user does something.
+    /// The same, unless something is wrong, which has nothing to do with it.
+    fn mention(&mut self, text: &str) {
+        if !self.is_warning {
+            self.say(text);
+        }
+    }
+
+    /// Show `text`, which says that something is wrong, until that succeeds or the user does
+    /// something.
     fn warn(&mut self, text: impl Into<String>) {
         self.status = text.into();
         self.is_warning = true;
+    }
+
+    /// The same, along with what is wrong already.
+    fn warn_too(&mut self, text: &str) {
+        match self.is_warning {
+            true => self.warn(format!("{}. {text}", self.status)),
+            false => self.warn(text),
+        }
     }
 
     /// Load the working copy from a registry that is known to answer. The program itself
@@ -141,10 +163,7 @@ impl SettingsModel {
         workers: crate::ipc::WorkerHandles,
     ) -> Self {
         let model = crate::model::Model::new(loaded);
-        let status = match model.is_loaded {
-            true => damage_text(&model.damaged),
-            false => NOT_LOADED.to_string(),
-        };
+        let status = damage_text(&model.damaged);
         let wallpaper_text = model
             .working
             .appearance
@@ -165,10 +184,13 @@ impl SettingsModel {
             wallpaper_error: None,
             portal_available: workers.portal_available(),
             browse_in_flight: false,
+            chosen: None,
             applying: Vec::new(),
             maybe_applied: Vec::new(),
             asked: 0,
             reverts: None,
+            is_stale: false,
+            follows: None,
             color_picker: None,
             displays: DisplaysState::new(),
             displays_status: String::new(),
@@ -206,6 +228,47 @@ impl SettingsModel {
         Cmd::Task(Rc::new(move || {
             handles.load_config(registry.clone(), number)
         }))
+    }
+
+    /// Read what something else has changed, once nothing of ours is under way, and one read
+    /// after the other, so that an older one does not come last.
+    fn read_changes(&mut self) -> Cmd<Msg> {
+        let is_busy = !self.can_edit() || !self.applying.is_empty();
+        if !self.is_stale || is_busy || self.follows == Some(self.asked) {
+            return Cmd::None;
+        }
+        self.is_stale = false;
+        self.follows = Some(self.asked);
+        let handles = self.workers.clone();
+        let registry = self.registry.clone();
+        let number = self.asked;
+        Cmd::Task(Rc::new(move || {
+            handles.load_config(registry.clone(), number)
+        }))
+    }
+
+    /// Show what is `loaded`, but for what the user has changed here.
+    fn follow(&mut self, (saved, damaged): crate::model::Loaded) {
+        let model = &mut self.model;
+        let Some(working) = saved.with_changes(&model.working, &model.saved) else {
+            tracing::warn!("the settings were changed elsewhere, which is not shown");
+            return;
+        };
+        let text = |config: &icedtea_registry_schema::Config| {
+            config.appearance.wallpaper.clone().unwrap_or_default()
+        };
+        // If not, the user is typing there.
+        if self.wallpaper_text == text(&model.working) {
+            self.wallpaper_text = text(&working);
+        }
+        model.working = working;
+        model.saved = (*saved).clone();
+        self.conflicts = crate::model::duplicate_bindings(&model.working);
+        let is_news = damaged != model.damaged && !damaged.is_empty();
+        model.damaged = damaged;
+        if is_news {
+            self.warn_too(&damage_text(&self.model.damaged));
+        }
     }
 
     /// `working != saved`, the one dirty rule.
@@ -269,6 +332,8 @@ pub enum Msg {
     },
     /// The compositor emitted `ConfigReloaded`.
     ConfigReloaded,
+    /// The registry has other settings than before, by an Apply here or by something else.
+    SettingsChanged,
 
     // --- Appearance (P2) --------------------------------------------------
     /// A `drop_down` selection, by index into `model::BAR_POSITIONS`.
@@ -436,9 +501,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
     // $ICEDTEA_PROBE_REPORT.
     crate::probe::report(&format!("msg {msg:?}"));
     if !m.can_edit() && is_edit(&msg) {
-        // The controls are off by now, and it was on its way.
-        if matches!(msg, Msg::WallpaperChosen(_)) {
+        // The controls are off by now, and it was on its way. The chooser has been open since
+        // before, and nobody told the user to close it.
+        if let Msg::WallpaperChosen(path) = msg {
             m.browse_in_flight = false;
+            m.chosen = Some(path);
         }
         return Cmd::None;
     }
@@ -453,10 +520,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.capturing = None;
             Cmd::None
         }
-        Msg::Apply if !m.model.is_loaded => {
-            m.warn(NOT_LOADED);
-            Cmd::None
-        }
+        Msg::Apply if !m.model.is_loaded => Cmd::None,
         Msg::Apply => {
             let cfg = m.model.working.clone();
             // What an earlier Apply has written by the time of this one is not known.
@@ -474,7 +538,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::Revert => {
             m.asked += 1;
             m.reverts = Some(m.asked);
-            m.say(READING);
+            m.say("");
+            m.capturing = None;
+            m.chosen = None;
             m.read_for_revert()
         }
         // What the start still reads is good as long as there is nothing else.
@@ -483,11 +549,25 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         {
             Cmd::None
         }
+        Msg::ConfigLoaded { number, result } if m.follows == Some(number) => {
+            m.follows = None;
+            match result {
+                Ok(loaded) => m.follow(loaded),
+                // It is told of the next change, and once the registry is back.
+                Err(err) => tracing::warn!(%err, "cannot read what was changed elsewhere"),
+            }
+            Cmd::None
+        }
         Msg::ConfigLoaded {
             number,
             result: Ok((cfg, damaged)),
         } => {
             m.reverts.take_if(|reverts| *reverts == number);
+            // What failed since the Revert was asked for, as an Apply before it. A failure to
+            // read is over.
+            if !m.model.is_loaded {
+                m.say("");
+            }
             m.model.working = (*cfg).clone();
             m.model.saved = (*cfg).clone();
             m.model.is_loaded = true;
@@ -502,8 +582,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.wallpaper_error = None;
             m.conflicts = crate::model::duplicate_bindings(&m.model.working);
             match damaged.is_empty() {
-                true => m.say(""),
-                false => m.warn(damage_text(&damaged)),
+                true => m.mention(""),
+                false => m.warn_too(&damage_text(&damaged)),
             }
             m.model.damaged = damaged;
             // Displays is deliberately not reverted: it owns its own Revert
@@ -517,7 +597,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // must NOT adopt factory defaults here: leave `working` and `saved`
             // untouched (a corrupt read is not a clean revert) and surface the
             // failure instead of clearing the status line.
-            m.warn("Could not read your saved settings");
+            m.warn_too("Could not read your saved settings");
             Cmd::None
         }
         Msg::Applied { shipped, result } => {
@@ -580,9 +660,13 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         Msg::ConfigReloaded => {
             // An Apply causes it as well: that is not done yet, and what is wrong after
             // it still is.
-            if !m.is_warning && m.applying.is_empty() {
-                m.say("Compositor reloaded its configuration");
+            if m.applying.is_empty() {
+                m.mention("Compositor reloaded its configuration");
             }
+            Cmd::None
+        }
+        Msg::SettingsChanged => {
+            m.is_stale = true;
             Cmd::None
         }
         Msg::BarPositionSelected(index) => {
@@ -717,7 +801,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             }
         }
         Msg::WallpaperPickerFailed(reason) => {
-            m.warn(reason);
+            m.warn_too(&reason);
             m.portal_available = false;
             m.browse_in_flight = false;
             Cmd::None
@@ -727,7 +811,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         // bug amendment P2-D16 records; contract §2.6's latch text is about
         // a portal that is not there.
         Msg::WallpaperPickerCancelled => {
-            m.say("Wallpaper selection cancelled");
+            m.mention("Wallpaper selection cancelled");
             m.browse_in_flight = false;
             Cmd::None
         }
@@ -817,6 +901,15 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             Cmd::None
         }
     };
+    let can_edit = m.can_edit();
+    let cmd = match m.chosen.take_if(|_| can_edit) {
+        Some(path) => Cmd::Batch(vec![cmd, set_wallpaper(m, path.display().to_string())]),
+        None => cmd,
+    };
+    let cmd = match m.read_changes() {
+        Cmd::None => cmd,
+        read => Cmd::Batch(vec![cmd, read]),
+    };
     crate::probe::report(&format!("page {}", m.page.name()));
     crate::probe::report(&format!("status {}", footer_text(m)));
     for line in state_report_lines(m) {
@@ -869,6 +962,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::ApplyDropped { .. }
         | Msg::ConfigLoaded { .. }
         | Msg::ConfigReloaded
+        | Msg::SettingsChanged
         | Msg::ColorPickerOpened(_)
         | Msg::ColorPickerClosed
         | Msg::Outputs(_)
@@ -921,40 +1015,36 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
     ]
 }
 
-/// What the footer's status label shows, in priority order: why the controls
-/// are off, if they are, whatever the app
-/// last said, then the standing degraded-worker warning, then the dirty hint.
+/// What the footer's status label shows, the first of these that there is:
 ///
-/// The warning outranks "Unsaved changes" only when a **save-path** worker is
-/// down (the reload or fs worker), because that is the reason the unsaved
-/// changes cannot be saved; no fold clears it — it is not a status line but a
-/// fact about this process. A dead *portal* worker (the file chooser) does not
-/// affect saving, so it must not mask the dirty hint: when only the portal
-/// worker is down, "Unsaved changes" shows, and the portal warning sits below
-/// it (shown when the model is clean).
+/// 1. what went wrong last;
+/// 2. that a worker is missing without which nothing can be saved or read back, a fact about
+///    this process that nothing clears;
+/// 3. why the controls are off: that a Revert reads, or that the saved settings are yet to come;
+/// 4. what the app last said;
+/// 5. that there are unsaved changes;
+/// 6. that any other worker is missing: without the file chooser all can be saved.
+///
+/// So nothing that is only slow, or fine, hides what is wrong. That goes away once it works,
+/// or with the next thing that the user does about it: an edit, Apply or Revert.
 #[must_use]
 pub fn footer_text(m: &SettingsModel) -> &str {
-    // Why the controls are off.
-    if m.is_reverting() {
-        return READING;
+    let is_save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
+    if m.is_warning {
+        &m.status
+    } else if is_save_path_down {
+        &m.worker_warning
+    } else if m.is_reverting() {
+        READING
+    } else if !m.model.is_loaded {
+        NOT_LOADED
+    } else if !m.status.is_empty() {
+        &m.status
+    } else if m.is_dirty() {
+        "Unsaved changes"
+    } else {
+        &m.worker_warning
     }
-    let save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
-    if !m.model.is_loaded && !save_path_down {
-        return NOT_LOADED;
-    }
-    if !m.status.is_empty() {
-        return &m.status;
-    }
-    if save_path_down {
-        return &m.worker_warning;
-    }
-    if m.is_dirty() {
-        return "Unsaved changes";
-    }
-    if !m.worker_warning.is_empty() {
-        return &m.worker_warning;
-    }
-    ""
 }
 
 /// The whole window, rebuilt from the model on every frame.
@@ -1071,7 +1161,7 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             button("Apply")
                 .id("apply")
                 .valign(Align::End)
-                .sensitive(dirty && m.workers.reload_available())
+                .sensitive(dirty && m.can_edit() && m.workers.reload_available())
                 .on_click(Msg::Apply),
             // The list of damaged settings can be longer than the window is
             // wide, and than there is room for on several lines.
@@ -1164,7 +1254,10 @@ pub(crate) mod tests {
                         Msg::ConfigLoaded { number, result }
                     }
                 };
-                update(m, msg);
+                let next = update(m, msg);
+                if !is_idle(&next) {
+                    run_task(&next);
+                }
             }
         }
     }
@@ -1193,10 +1286,13 @@ pub(crate) mod tests {
             wallpaper_error: None,
             portal_available: true,
             browse_in_flight: false,
+            chosen: None,
             applying: Vec::new(),
             maybe_applied: Vec::new(),
             asked: 0,
             reverts: None,
+            is_stale: false,
+            follows: None,
             color_picker: None,
             displays: crate::pages::displays::state::DisplaysState::new(),
             displays_status: String::new(),
@@ -1343,7 +1439,7 @@ pub(crate) mod tests {
         saved.save(&m.registry).expect("save");
         m.model.is_loaded = false;
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
-        assert_eq!(m.status, super::NOT_LOADED);
+        assert_eq!(footer_text(&m), super::NOT_LOADED);
         run_task(&update(&mut m, Msg::Revert));
         workers.settle(&mut m);
         assert_eq!(m.model.working.workspace_names, ["mine"]);
@@ -1670,7 +1766,7 @@ pub(crate) mod tests {
         };
         let (workers, reload, _portal, fs) = crate::ipc::handles_for_test();
         let mut m = SettingsModel::with_loaded(direct_registry(), None, workers);
-        assert_eq!(m.status, super::NOT_LOADED);
+        assert_eq!(footer_text(&m), super::NOT_LOADED);
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
         update(&mut m, came(0, "late"));
         assert_eq!(m.model.saved.workspace_names, ["late"]);
@@ -1678,7 +1774,7 @@ pub(crate) mod tests {
 
         // This Revert takes so long that the user goes on, and applies.
         run_task(&update(&mut m, Msg::Revert));
-        assert_eq!(m.status, super::READING);
+        assert_eq!(footer_text(&m), super::READING);
         m.model.working.workspace_names = vec!["edited".to_string()];
         run_task(&update(&mut m, Msg::Apply));
         update(&mut m, came(1, "from before"));
@@ -1746,6 +1842,263 @@ pub(crate) mod tests {
             assert!(!line.is_empty() && footer_text(&m) == line, "{line}");
             assert!(workers.portal.try_recv().is_err());
         }
+    }
+
+    /// The order of what the footer says, with all that comes later there as well.
+    // Mutation check: change the order of any two.
+    #[test]
+    fn the_footer_says_what_is_wrong_before_all_else() {
+        const FAILED: &str = "Failed to save";
+        let base = |is_save_path_down: bool| {
+            let (mut m, workers) = test_model();
+            if is_save_path_down {
+                m.workers = crate::ipc::dead_handles_for_test();
+            }
+            m.worker_warning = "a worker is missing".to_string();
+            m.model.working.appearance.bar_height = 99;
+            (m, workers)
+        };
+        type Set = fn(&mut SettingsModel);
+        let failed: Set = |m| m.warn(FAILED);
+        let reverts: Set = |m| m.reverts = Some(m.asked);
+        let not_loaded: Set = |m| m.model.is_loaded = false;
+        let said: Set = |m| m.say("Applied");
+        let clean: Set = |m| m.model.working = m.model.saved.clone();
+        let missing = "a worker is missing";
+        let cases: [(bool, &[Set], &str); 8] = [
+            (true, &[reverts, not_loaded, failed], FAILED),
+            (true, &[reverts, not_loaded, said], missing),
+            (false, &[reverts, not_loaded, failed], FAILED),
+            (false, &[reverts, not_loaded, said], super::READING),
+            (false, &[not_loaded, said], super::NOT_LOADED),
+            (false, &[said], "Applied"),
+            (false, &[], "Unsaved changes"),
+            (false, &[clean], missing),
+        ];
+        for (is_save_path_down, there, says) in cases {
+            let (mut m, _workers) = base(is_save_path_down);
+            for set in there {
+                set(&mut m);
+            }
+            assert_eq!(footer_text(&m), says);
+        }
+    }
+
+    /// What fails while a Revert is under way is still there once that is answered, whatever the
+    /// answer, until the user does something. A failure to read is over once it worked.
+    // Mutation checks: clear it with the answer; put the answer in its place; keep it after an
+    // edit, or a failure to read after the settings came.
+    #[test]
+    fn what_failed_during_a_revert_is_said_after_it() {
+        let answer = |m: &SettingsModel, damaged: &[&str]| {
+            let config = std::sync::Arc::new(icedtea_registry_schema::default_config());
+            let damaged = damaged.iter().map(ToString::to_string).collect();
+            Msg::ConfigLoaded {
+                number: m.asked,
+                result: Ok((config, damaged)),
+            }
+        };
+        let lost = |m: &SettingsModel| Msg::ConfigLoaded {
+            number: m.asked,
+            result: Err("away".to_string()),
+        };
+        let failed = || {
+            let (mut m, workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(40.0));
+            update(&mut m, Msg::Apply);
+            update(&mut m, Msg::Revert);
+            let cfg = std::sync::Arc::new(m.applying[0].clone());
+            let may_be_stored = false;
+            update(&mut m, Msg::ApplyDropped { cfg, may_be_stored });
+            assert!(footer_text(&m).contains("not saved"), "{}", footer_text(&m));
+            assert!(!m.can_edit(), "it still reads");
+            (m, workers)
+        };
+        type Answer<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
+        let (fine, damaged): (Answer, Answer) = (&|m| answer(m, &[]), &|m| answer(m, &["it"]));
+        for (come, says) in [(fine, ""), (damaged, "Damaged"), (&lost, "Could not read")] {
+            let (mut m, _workers) = failed();
+            let msg = come(&m);
+            update(&mut m, msg);
+            update(&mut m, Msg::ConfigReloaded);
+            update(&mut m, Msg::WallpaperPickerCancelled);
+            let line = footer_text(&m);
+            assert!(line.contains("not saved") && line.contains(says), "{line}");
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            assert_eq!(footer_text(&m), "Unsaved changes");
+        }
+
+        let (workers, _reload, _portal, _fs) = crate::ipc::handles_for_test();
+        let mut m = SettingsModel::with_loaded(direct_registry(), None, workers);
+        update(&mut m, Msg::Revert);
+        let msg = lost(&m);
+        update(&mut m, msg);
+        assert!(footer_text(&m).contains("Could not read"));
+        update(&mut m, Msg::Revert);
+        assert_eq!(footer_text(&m), super::READING);
+        let msg = lost(&m);
+        update(&mut m, msg);
+        let (number, result) = match answer(&m, &[]) {
+            Msg::ConfigLoaded { result, .. } => (0, result),
+            _ => unreachable!(),
+        };
+        update(&mut m, Msg::ConfigLoaded { number, result });
+        assert_eq!(footer_text(&m), "");
+    }
+
+    /// What something else saves is shown, and is not undone by the next Apply. What the user has
+    /// changed here stays, and is what that Apply writes.
+    // Mutation checks: do not read it; put it over what the user changed; leave `saved` as it
+    // was; read during a Revert or an Apply; read twice at once; take an answer that is older
+    // than a Revert; say that it failed; put it into a field where the user types.
+    #[test]
+    fn settings_that_are_changed_elsewhere_are_shown() {
+        let elsewhere =
+            |m: &SettingsModel, change: &dyn Fn(&mut icedtea_registry_schema::Config)| {
+                let mut now = icedtea_registry_schema::Config::load(&m.registry).expect("load");
+                change(&mut now);
+                now.save(&m.registry).expect("save");
+            };
+        let (mut m, workers) = test_model();
+        update(&mut m, Msg::BarHeightChanged(50.0));
+        update(&mut m, Msg::WallpaperEdited("/not/yet".to_string()));
+        elsewhere(&m, &|now| {
+            now.appearance.bar_height = 60;
+            now.appearance.corner_radius = 3;
+            now.appearance.wallpaper = Some("/b.png".to_string());
+            now.behavior.terminal = "foot".to_string();
+        });
+        let read = update(&mut m, Msg::SettingsChanged);
+        // The answer to the first may be from before the second.
+        assert!(
+            is_idle(&update(&mut m, Msg::SettingsChanged)),
+            "one at a time"
+        );
+        run_task(&read);
+        workers.settle(&mut m);
+        let working = &m.model.working;
+        assert_eq!(working.appearance.bar_height, 50, "the user's own");
+        assert_eq!(working.appearance.corner_radius, 3);
+        assert_eq!(working.behavior.terminal, "foot");
+        assert_eq!(m.wallpaper_text, "/not/yet");
+        assert_eq!(m.model.saved.appearance.bar_height, 60);
+        assert!(m.is_dirty() && !m.is_stale);
+        assert_eq!(footer_text(&m), "Unsaved changes");
+
+        // Not while an Apply is under way, but after it.
+        run_task(&update(&mut m, Msg::Apply));
+        assert!(is_idle(&update(&mut m, Msg::SettingsChanged)));
+        let request = workers.reload.try_recv().expect("an Apply");
+        let crate::ipc::reload::ReloadRequest::Apply {
+            cfg,
+            since,
+            registry,
+            ..
+        } = request
+        else {
+            panic!("another request");
+        };
+        let since: Vec<_> = since.iter().collect();
+        let left = crate::model::apply(&cfg, &since, &registry).expect("it is written");
+        let applied = Msg::Applied {
+            shipped: cfg,
+            result: Ok((ReloadOutcome::Reloaded, left)),
+        };
+        run_task(&update(&mut m, applied));
+        workers.settle(&mut m);
+        let stored = icedtea_registry_schema::Config::load(&m.registry).expect("load");
+        assert_eq!(stored.appearance.bar_height, 50);
+        assert_eq!(stored.behavior.terminal, "foot");
+        assert!(!m.is_stale && !m.is_dirty());
+
+        // Nor during a Revert, which an earlier answer does not end.
+        elsewhere(&m, &|now| now.appearance.bar_height = 70);
+        let read = update(&mut m, Msg::SettingsChanged);
+        let number = m.asked;
+        let revert = update(&mut m, Msg::Revert);
+        assert!(is_idle(&update(&mut m, Msg::SettingsChanged)));
+        let old = std::sync::Arc::new(icedtea_registry_schema::default_config());
+        let result = Ok((old, Vec::new()));
+        update(&mut m, Msg::ConfigLoaded { number, result });
+        assert!(m.is_reverting());
+        drop(read);
+        run_task(&revert);
+        workers.settle(&mut m);
+        assert_eq!(m.model.working.appearance.bar_height, 70);
+
+        // One that fails is not the user's business.
+        let read = update(&mut m, Msg::SettingsChanged);
+        drop(read);
+        let number = m.asked;
+        let result = Err("away".to_string());
+        update(&mut m, Msg::ConfigLoaded { number, result });
+        assert_eq!(footer_text(&m), "");
+        assert_eq!(m.model.working.appearance.bar_height, 70);
+    }
+
+    /// Whether nothing is asked for.
+    fn is_idle(cmd: &Cmd<Msg>) -> bool {
+        match cmd {
+            Cmd::None => true,
+            Cmd::Batch(cmds) => cmds.iter().all(is_idle),
+            _ => false,
+        }
+    }
+
+    /// A Revert disarms the row that waits for a key: the next one the user presses may be for
+    /// anything.
+    // Mutation check: leave it armed.
+    #[test]
+    fn a_revert_ends_the_wait_for_a_key() {
+        let (mut m, workers) = test_model();
+        update(&mut m, Msg::CaptureArmed("close".to_string()));
+        run_task(&update(&mut m, Msg::Revert));
+        assert_eq!(m.capturing, None);
+        workers.settle(&mut m);
+        let before = m.model.working.clone();
+        let mods = crate::model::CaptureMods::default();
+        update(
+            &mut m,
+            Msg::KeyCaptured {
+                keysym: 0xff09,
+                mods,
+            },
+        );
+        assert!(m.can_edit() && m.model.working == before);
+    }
+
+    /// The chooser was open before the Revert, and what is chosen in it after that is a change
+    /// to what the Revert brings, or to what it leaves, or to what is applied in its place.
+    // Mutation checks: drop it; take it at once; take it only with an answer; keep it over the
+    // next Revert.
+    #[test]
+    fn a_wallpaper_chosen_during_a_revert_is_kept() {
+        let chosen = || Msg::WallpaperChosen("/a.png".into());
+        let lost = Msg::ConfigLoaded {
+            number: 1,
+            result: Err("away".to_string()),
+        };
+        for next in [None, Some(lost), Some(Msg::Apply)] {
+            let (mut m, workers) = test_model();
+            run_task(&update(&mut m, Msg::Revert));
+            update(&mut m, chosen());
+            update(&mut m, Msg::ConfigReloaded);
+            assert_eq!(m.wallpaper_text, "", "it still reads");
+            match next {
+                Some(msg) => {
+                    update(&mut m, msg);
+                }
+                None => workers.settle(&mut m),
+            }
+            assert_eq!(m.wallpaper_text, "/a.png");
+            assert!(m.chosen.is_none());
+        }
+        let (mut m, workers) = test_model();
+        update(&mut m, Msg::Revert);
+        update(&mut m, chosen());
+        run_task(&update(&mut m, Msg::Revert));
+        workers.settle(&mut m);
+        assert_eq!(m.wallpaper_text, "");
     }
 
     /// A Revert that fails puts nothing in place of what there is, which can be changed again.
@@ -1833,6 +2186,30 @@ pub(crate) mod tests {
             "the warning outlives the edit that makes it matter, got {:?}",
             footer_text(&m)
         );
+    }
+
+    /// What there is to apply is about to be replaced.
+    // Mutation check: leave Apply on for as long as there are changes.
+    #[test]
+    fn apply_is_off_while_a_revert_is_under_way() {
+        use icedtea_ui::css::node::PseudoStates;
+
+        for is_reverting in [false, true] {
+            let (mut m, _workers) = test_model();
+            update(&mut m, Msg::BarHeightChanged(50.0));
+            if is_reverting {
+                update(&mut m, Msg::Revert);
+            }
+            let probe = probe_of(m);
+            let is_off = |id: &str| {
+                let mut nodes = probe.root().descendants();
+                let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+                let node = node.expect("the button");
+                node.states().contains(PseudoStates::DISABLED)
+            };
+            assert_eq!(is_off("apply"), is_reverting);
+            assert!(!is_off("revert"));
+        }
     }
 
     /// Apply and Revert are insensitive when the worker that would serve them
@@ -2015,6 +2392,9 @@ pub(crate) mod tests {
     fn run_task(cmd: &Cmd<Msg>) {
         match cmd {
             Cmd::Task(task) => task(),
+            Cmd::Batch(cmds) if !is_idle(cmd) => {
+                cmds.iter().filter(|cmd| !is_idle(cmd)).for_each(run_task);
+            }
             other => panic!("expected a Cmd::Task, got {other:?}"),
         }
     }

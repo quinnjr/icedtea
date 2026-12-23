@@ -8,8 +8,10 @@
 //! thin CLI that calls the matching `org.icedtea.Session` method over the
 //! session bus and exits — non-zero when no daemon is there, never a panic.
 
+use std::fs::{File, TryLockError};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use icedtea_registry::{RegistryError, bus};
@@ -22,6 +24,7 @@ use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
 use icedtea_session::wm_client::{WmClient as _, ZbusWmClient};
+use zbus::blocking::Connection;
 
 fn main() -> ExitCode {
     // Install the subscriber before anything else, including the CLI path:
@@ -65,54 +68,142 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
 /// The CLI: one method call, then exit. Every failure — no bus, no daemon, a
 /// rejected call — is a non-zero exit and a log line, never a panic. The
 /// method's reply (if any) is ignored; the side effect is the point.
-fn call_session(member: &str) -> ExitCode {
+///
+/// It stays until there is an answer, or the daemon is gone. The daemon asks the bus who it is
+/// that calls, and refuses one that has left by the time it gets to the call.
+fn call_session(member: &'static str) -> ExitCode {
     let is_lock = member == "Lock";
-    let limit = if is_lock { LOCK_ANSWER } else { ANSWER };
-    let conn = zbus::connection::Builder::session().and_then(|bus| bus::connect(bus, limit));
-    let conn = match conn {
+    // Held for as long as this one waits. The daemon would do a second request after the first,
+    // and lock again when the user has unlocked by then.
+    let waits = match only_one(member) {
+        Ok(waits) => Some(waits),
+        Err(TryLockError::WouldBlock) => {
+            tracing::error!(
+                member,
+                "an earlier request still waits for the session daemon"
+            );
+            return ExitCode::from(icedtea_contract::SESSION_CLI_NO_ANSWER);
+        }
+        // Better two than none.
+        Err(TryLockError::Error(err)) => {
+            tracing::warn!(%err, "cannot tell whether an earlier request still waits");
+            None
+        }
+    };
+    let conn = zbus::connection::Builder::session()
+        .and_then(|bus| bus::connect(bus, Duration::MAX))
+        .and_then(|conn| Ok((ask(conn.clone(), member)?, conn)));
+    let (answer, _conn) = match conn {
         Ok(conn) => conn,
         Err(err) => {
             tracing::error!(%err, "session bus unavailable; cannot reach org.icedtea.Session");
             return ExitCode::FAILURE;
         }
     };
-    let result = conn.call_method(
-        Some(SESSION_BUS_NAME),
-        SESSION_PATH,
-        Some(SESSION_IFACE),
-        member,
-        &(),
-    );
-    match result {
-        Err(err) if bus::is_timeout(&err) || has_ended(&err) => no_answer(is_lock),
-        result => call_outcome(result.map(|_| ())),
-    }
-}
-
-/// How long the daemon has for an answer. It says after 2 s that it did not lock, and the user
-/// may be about to leave. The menu waits 30 s for us, and has the more exact word this way.
-const LOCK_ANSWER: Duration = Duration::from_secs(5);
-const ANSWER: Duration = Duration::from_secs(25);
-
-/// Whether the daemon ended with the request, which it may have seen to, or not.
-fn has_ended(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.NoReply")
-}
-
-/// The daemon hangs, but has the request, and may still do it. It is not asked again.
-fn no_answer(is_lock: bool) -> ExitCode {
-    // Somebody else may have locked, or it did and hangs only since.
-    if is_lock && ZbusWmClient::new().is_ok_and(|wm| wm.is_locked()) {
-        return ExitCode::SUCCESS;
-    }
-    tracing::error!("no answer from the session daemon; it may still do what it was asked for");
-    if is_lock {
-        eprintln!("The screen is not known to be locked. It may still lock.");
-        if let Err(err) = notice::show_once(Trouble::NoAnswer) {
-            tracing::error!(%err, "cannot tell the user");
+    let mut warning = None;
+    let mut wait = ANSWER;
+    let result = loop {
+        match answer.recv_timeout(wait) {
+            Ok(result) => break result,
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err(zbus::Error::Failure("the call was given up".to_string()));
+            }
+            // Somebody else may have locked, or the daemon did and hangs since. It does not
+            // lock again once we have left.
+            Err(RecvTimeoutError::Timeout) if is_lock && is_locked() => break Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
         }
+        if wait == ANSWER {
+            tracing::error!(
+                member,
+                "no answer from the session daemon yet; waiting for it"
+            );
+            if is_lock {
+                eprintln!("The screen is not known to be locked. It may still lock.");
+                warning = warn_the_user(Some(Trouble::NoAnswer), 0);
+            }
+        }
+        wait = LOOK;
+    };
+    // From here on another request is a new one.
+    drop(waits);
+    let trouble = match &result {
+        Err(err) if is_lock && is_without_daemon(err) => {
+            if is_locked() {
+                warn_the_user(None, warning.unwrap_or(0));
+                return ExitCode::SUCCESS;
+            }
+            Some(Trouble::NoDaemon)
+        }
+        // What was said of it is still true.
+        Err(err) if is_refused(err) => return call_outcome(result),
+        // The daemon tells the user of all else that is wrong.
+        _ => None,
+    };
+    if trouble.is_some() || warning.is_some() {
+        warn_the_user(trouble, warning.unwrap_or(0));
     }
-    ExitCode::from(icedtea_contract::SESSION_CLI_NO_ANSWER)
+    call_outcome(result)
+}
+
+/// How long the daemon has for an answer before the user is told. It says after 2 s that it did
+/// not lock, and the user may be about to leave.
+const ANSWER: Duration = Duration::from_secs(5);
+
+/// How often to look whether it is locked after that.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// The file by which a request knows that it is the only one of its kind that waits. The kernel
+/// lets go of it when we end, however that comes.
+fn only_one(member: &str) -> Result<File, TryLockError> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| std::io::Error::other("no XDG_RUNTIME_DIR"))
+        .map_err(TryLockError::Error)?;
+    let path = std::path::Path::new(&dir).join(format!("icedtea-session-{member}.lock"));
+    let file = File::options().create(true).append(true).open(path);
+    let file = file.map_err(TryLockError::Error)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Call `member`. The answer comes from the receiver, however long it takes.
+fn ask(conn: Connection, member: &'static str) -> zbus::Result<Receiver<zbus::Result<()>>> {
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("icedtea-session-ask".to_string())
+        .spawn(move || {
+            let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+            let result = conn.call_method(name, SESSION_PATH, iface, member, &());
+            let _ = answered.send(result.map(|_| ()));
+        })?;
+    Ok(answer)
+}
+
+/// Whether nobody has the request: there is no daemon, or it ended with it.
+fn is_without_daemon(err: &zbus::Error) -> bool {
+    let names = [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.NoReply",
+    ];
+    matches!(err, zbus::Error::MethodError(name, ..) if names.contains(&name.as_str()))
+}
+
+/// Whether the daemon did not take the request, as it could not tell who we are.
+fn is_refused(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied")
+}
+
+fn is_locked() -> bool {
+    ZbusWmClient::new().is_ok_and(|wm| wm.is_locked())
+}
+
+/// Show `trouble` in place of the notification `replaces`, or take that one away if there is no
+/// trouble. The one that is shown then.
+fn warn_the_user(trouble: Option<Trouble>, replaces: u32) -> Option<u32> {
+    notice::show_once(trouble, replaces)
+        .inspect_err(|err| tracing::error!(%err, "cannot tell the user"))
+        .ok()
 }
 
 /// Map a session method's result to an exit code: a successful call exits `0`,
