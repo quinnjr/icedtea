@@ -241,16 +241,11 @@ impl FakeLogind {
 #[derive(Default)]
 struct RecordingEvents {
     sleeps: Mutex<Vec<bool>>,
-    claims: AtomicUsize,
     locks: AtomicUsize,
     unlocks: AtomicUsize,
 }
 
 impl LogindEvents for RecordingEvents {
-    fn sleep_claimed(&self) {
-        self.claims.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn prepare_for_sleep(&self, going_to_sleep: bool) {
         self.sleeps
             .lock()

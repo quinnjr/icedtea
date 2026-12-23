@@ -7,7 +7,6 @@
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
 use icedtea_contract::LockScreenState;
-use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -16,8 +15,7 @@ use std::time::Duration;
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_CONTRACT_VERSION, COMPOSITOR_IFACE, COMPOSITOR_PATH,
 };
-use icedtea_registry::signals::{Signals, keep};
-use zbus::Message;
+use icedtea_registry::signals::Signals;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
@@ -396,9 +394,8 @@ fn supervise_lock_changed_loop(connect: &Connect, on_change: &mut (dyn FnMut(boo
 /// `conn` and forward every change to `on_change`.
 ///
 /// Only what the owner of [`COMPOSITOR_BUS_NAME`] says counts (see [`Signals`]): a forged
-/// `SessionLockChanged(false)` would drive the locker down. As long as it is not known who
-/// that is, nothing is believed, but the last one of each sender kept. Bodies that are not `(seq, locked)` are
-/// ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
+/// `SessionLockChanged(false)` would drive the locker down. Bodies that are
+/// not `(seq, locked)` are ignored (no panic). Public so `session/tests/wm_bus.rs` can drive it on a
 /// private bus.
 pub async fn run_lock_changed_loop_on(
     conn: zbus::Connection,
@@ -411,13 +408,9 @@ pub async fn run_lock_changed_loop_on(
         .path(COMPOSITOR_PATH)?
         .member(SESSION_LOCK_CHANGED_MEMBER)?
         .build();
-    let unsure = |kept: &mut VecDeque<Message>, message: &Message| {
-        keep(kept, message, |_| true);
-        false
-    };
-    let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, unsure).await?;
+    let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule).await?;
     while let Some(signal) = signals.next().await {
-        let message = signal?.message;
+        let message = signal?;
         if let Ok((_seq, locked)) = message.body().deserialize::<(u64, bool)>() {
             on_change(locked);
         }

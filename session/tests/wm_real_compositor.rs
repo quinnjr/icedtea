@@ -17,7 +17,7 @@
 //! `spawn_service` hard-codes the *session* bus, so this test points
 //! `DBUS_SESSION_BUS_ADDRESS` at its private daemon through a `Once` guard.
 //! The client connects through the *production* `ZbusWmClient::new()` (not
-//! the `with_connection` seam), so the env var is what routes it.
+//! the `with_connections` seam), so the env var is what routes it.
 //!
 //! Skips visibly (`LEXSKIP:`) only when no `dbus-daemon` exists, or the
 //! harness compositor cannot create the headless wlroots backend at all; any

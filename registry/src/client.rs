@@ -11,16 +11,15 @@
 //! filters by path prefix client-side; a direct handle cannot observe changes
 //! from other processes and so never fires.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use zbus::MatchRule;
 use zbus::blocking::{Connection, Proxy};
 use zbus::message::Type;
-use zbus::{MatchRule, Message};
 
 use crate::bus;
 use crate::error::RegistryError;
-use crate::signals::{Signals, keep};
+use crate::signals::Signals;
 use crate::store::{Batch, Store};
 use crate::value::{Tag, Value};
 use crate::{REGISTRY_BUS_NAME, REGISTRY_IFACE, REGISTRY_PATH};
@@ -278,6 +277,10 @@ impl Registry {
     /// changed-path set intersects `prefix`, on a thread of its own. A direct handle
     /// cannot see other processes' changes, so it returns without ever firing.
     ///
+    /// If the bus drops it, it subscribes again and then calls `on_change` once without a
+    /// path and with 0, as there may be changes that it did not hear of. It never does once
+    /// this handle and its clones are gone.
+    ///
     /// # Errors
     ///
     /// When it cannot be subscribed to.
@@ -288,37 +291,45 @@ impl Registry {
         let Backend::Daemon { connect, .. } = &self.backend else {
             return Ok(());
         };
-        let rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender(REGISTRY_BUS_NAME)
-            .and_then(|rule| rule.path(REGISTRY_PATH))
-            .and_then(|rule| rule.interface(REGISTRY_IFACE))
-            .and_then(|rule| rule.member("Changed"))
-            .map_err(unavailable)?
-            .build();
-        let conn = connect().map_err(unavailable)?.into_inner();
-        // Each is of other keys.
-        let unsure = |kept: &mut VecDeque<Message>, message: &Message| {
-            keep(kept, message, |_| false);
-            false
-        };
-        let mut signals = zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule, unsure))
-            .map_err(unavailable)?;
+        let mut signals = subscribe(connect).map_err(unavailable)?;
+        let connect = Arc::downgrade(connect);
         std::thread::spawn(move || {
-            while let Some(signal) = zbus::block_on(signals.next()) {
-                let changed = signal.and_then(|signal| {
-                    let body = signal.message.body();
-                    body.deserialize::<(Vec<(String, bool)>, u64)>()
-                });
-                let Ok((changes, seq)) = changed else {
-                    continue;
-                };
-                let relevant = changes
-                    .iter()
-                    .any(|(path, _)| crate::path::is_path_prefix(&prefix, path));
-                if relevant {
-                    on_change(&changes, seq);
+            loop {
+                while let Some(signal) = zbus::block_on(signals.next()) {
+                    if connect.strong_count() == 0 {
+                        return;
+                    }
+                    let changed = signal.and_then(|signal| {
+                        signal.body().deserialize::<(Vec<(String, bool)>, u64)>()
+                    });
+                    let Ok((changes, seq)) = changed else {
+                        continue;
+                    };
+                    let relevant = changes
+                        .iter()
+                        .any(|(path, _)| crate::path::is_path_prefix(&prefix, path));
+                    if relevant {
+                        on_change(&changes, seq);
+                    }
                 }
+                let mut failures = 0;
+                signals = loop {
+                    let wait = bus::backoff(failures);
+                    tracing::warn!(
+                        ?wait,
+                        "not told of changes in the registry; subscribing again"
+                    );
+                    std::thread::sleep(wait);
+                    let Some(connect) = connect.upgrade() else {
+                        return;
+                    };
+                    match subscribe(&connect) {
+                        Ok(signals) => break signals,
+                        Err(err) => tracing::warn!(%err, "cannot subscribe to the registry"),
+                    }
+                    failures += 1;
+                };
+                on_change(&[], 0);
             }
         });
         Ok(())
@@ -330,6 +341,19 @@ impl Registry {
             Backend::Direct(..) => unreachable!("direct handles never reach the proxy path"),
         }
     }
+}
+
+/// What the registry says has changed, on a connection of its own.
+fn subscribe(connect: &Connect) -> zbus::Result<Signals> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(REGISTRY_BUS_NAME)?
+        .path(REGISTRY_PATH)?
+        .interface(REGISTRY_IFACE)?
+        .member("Changed")?
+        .build();
+    let conn = connect()?.into_inner();
+    zbus::block_on(Signals::subscribe(conn, REGISTRY_BUS_NAME, rule))
 }
 
 fn encode_changes(changes: &[(String, Value)]) -> Vec<(String, u8, Vec<u8>)> {
