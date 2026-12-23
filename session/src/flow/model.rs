@@ -3,7 +3,8 @@
 //! may happen, in every order, and looks whether they keep what the spec promises.
 //!
 //! All of it is on one thread. Whoever sleeps there lets the next thing happen meanwhile, so
-//! what happens while the daemon waits is gone through as well.
+//! what happens while the daemon waits is gone through as well. And one of its threads may be
+//! slow at one point, before or after an answer of the compositor, while the others go on.
 
 use std::cell::{Cell, RefCell};
 use std::os::fd::OwnedFd;
@@ -40,10 +41,46 @@ enum Event {
     Answered,
     /// For longer than anyone waits for the lock before sleep.
     TimePasses,
+    /// The locker, which has unlocked, ends.
+    Ends,
+    /// And there is another one at once, which is locked if it was. The lockers fail, or end as
+    /// if all were in order.
+    CompositorCrashes(u8),
+    /// The [`Pause`] of this run comes the next time that this thread gets there; and it is over.
+    Slow,
+    GoesOn,
+    /// What this thread waits for comes to it only once it is released.
+    HeldUp(Who),
+    Released,
 }
 use Event::*;
 
-const EVENTS: [Event; 13] = [
+/// The threads of the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Keeper,
+    /// They hear the signals.
+    Logind,
+    Compositor,
+    /// It waits for a locker, or for the lock before sleep.
+    Worker,
+}
+
+/// Where a thread is slow: at this point of what it does. There is one before and one after
+/// each answer of the compositor.
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    who: Who,
+    point: u8,
+}
+
+impl Pause {
+    fn is_first(&self) -> bool {
+        self.who == Who::Keeper && self.point == 0
+    }
+}
+
+const EVENTS: [Event; 21] = [
     LockAsked,
     UnlockAsked,
     Locks,
@@ -57,6 +94,14 @@ const EVENTS: [Event; 13] = [
     Listens,
     Answered,
     TimePasses,
+    Ends,
+    CompositorCrashes(FAILED),
+    CompositorCrashes(DONE),
+    Slow,
+    GoesOn,
+    HeldUp(Who::Compositor),
+    HeldUp(Who::Worker),
+    Released,
 ];
 
 /// What a run begins with.
@@ -68,6 +113,8 @@ struct Start {
     is_up: bool,
     is_locked: bool,
     held_by: Holds,
+    /// If there is one, it is about what the threads do at once, and not about connections.
+    pause: Option<Pause>,
 }
 
 /// Who holds up sleep besides the daemon.
@@ -87,6 +134,8 @@ enum Signal {
     Lock(bool),
     Unlock,
     Locked(bool),
+    /// Another compositor has the name.
+    NewCompositor,
 }
 
 #[derive(Default)]
@@ -107,16 +156,17 @@ const COMPOSITOR_LOCKS: Duration = Duration::from_millis(1500);
 
 const RUNS: u8 = 0;
 const HAS_LOCKED: u8 = 1;
-const DONE: u8 = 2;
-const FAILED: u8 = 3;
-const KILLED: u8 = 4;
+const HAS_UNLOCKED: u8 = 2;
+const DONE: u8 = 3;
+const FAILED: u8 = 4;
+const KILLED: u8 = 5;
 
 struct Locker(Arc<AtomicU8>);
 
 impl LockerChild for Locker {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         Ok(match self.0.load(Ordering::Relaxed) {
-            RUNS | HAS_LOCKED => None,
+            RUNS | HAS_LOCKED | HAS_UNLOCKED => None,
             DONE => Some(ExitStatus::from_raw(0)),
             _ => Some(ExitStatus::from_raw(1 << 8)),
         })
@@ -134,7 +184,7 @@ impl LockerChild for Locker {
         let was = self.0.load(Ordering::Relaxed);
         if was < DONE {
             self.0.store(KILLED, Ordering::Relaxed);
-            model().is_killed(was == HAS_LOCKED);
+            model().is_killed(was);
         }
         Ok(())
     }
@@ -183,18 +233,32 @@ struct Model {
     /// Threads that have yet to run, with the locker they wait for.
     threads: RefCell<Vec<Thread>>,
     is_locked: Cell<bool>,
+    /// Of the compositor that there is, and how many there were before.
     locks: Cell<u32>,
+    crashes: Cell<u32>,
     locked_at: Cell<Instant>,
     /// The compositor's word of the last lock did not get through.
     is_lock_missed: Cell<bool>,
     /// Whether the session was locked when the last locker was started.
     was_started_locked: Cell<bool>,
+    /// How often it had been locked by then.
+    started_at: Cell<u32>,
     sleep: Cell<Option<Sleep>>,
     is_asleep: Cell<bool>,
     /// A lock was asked for, and there was none since.
     must_lock: Cell<bool>,
     /// There is a reason for one.
     may_lock: Cell<bool>,
+    /// What each thread saw when it last looked: whether it was locked, and how often.
+    looks: RefCell<Vec<(Option<Who>, bool, u32)>>,
+    /// The thread that runs.
+    runs: Cell<Option<Who>>,
+    /// How many points there are until the pause.
+    points_left: Cell<Option<u8>>,
+    was_slow: Cell<bool>,
+    /// How many threads are at theirs.
+    paused: Cell<u32>,
+    held_up: Cell<Option<Who>>,
     told: Arc<Mutex<Vec<Trouble>>>,
     wrong: RefCell<Vec<String>>,
 }
@@ -254,20 +318,27 @@ struct ModelWm;
 
 impl WmClient for ModelWm {
     fn is_locked(&self) -> bool {
-        model().is_locked.get()
+        model().answer(|model| model.is_locked.get())
     }
 
     fn lock_screen(&self) -> LockScreen {
-        let model = model();
-        match (model.is_locked.get(), model.locker(HAS_LOCKED)) {
-            (false, _) => LockScreen::Unlocked,
-            (true, Some(_)) => LockScreen::Locked(LockScreenState::Shown),
-            (true, None) => LockScreen::Locked(LockScreenState::Absent),
-        }
+        model().answer(|model| {
+            let mut looks = model.looks.borrow_mut();
+            looks.retain(|(who, ..)| *who != model.runs.get());
+            looks.push((model.runs.get(), model.is_locked.get(), model.locks.get()));
+            match (model.is_locked.get(), model.locker(HAS_LOCKED)) {
+                (false, _) => LockScreen::Unlocked,
+                (true, Some(_)) => LockScreen::Locked(LockScreenState::Shown),
+                (true, None) => LockScreen::Locked(LockScreenState::Absent),
+            }
+        })
     }
 
-    fn lock_count(&self) -> Option<u32> {
-        Some(model().locks.get())
+    fn lock_count(&self) -> Option<LockCount> {
+        Some(model().answer(|model| LockCount {
+            locks: model.locks.get(),
+            compositor: model.crashes.get().to_string(),
+        }))
     }
 
     fn quit(&self) -> bool {
@@ -305,10 +376,13 @@ impl World for Here {
 
     fn spawn_locker(&self) -> Box<dyn LockerChild + Send> {
         let model = model();
-        if !model.is_locked.get() && !model.may_lock.get() {
+        // One for a session that was locked may come just after it is unlocked.
+        let is_for_locked = model.last_look().0;
+        if !model.is_locked.get() && !model.may_lock.get() && !is_for_locked {
             model.is_wrong("a lock that nobody asked for");
         }
         model.was_started_locked.set(model.is_locked.get());
+        model.started_at.set(model.locks.get());
         let locker = Arc::new(AtomicU8::new(RUNS));
         model.lockers.borrow_mut().push(Arc::clone(&locker));
         *model.new_locker.borrow_mut() = Some(Arc::clone(&locker));
@@ -359,16 +433,62 @@ impl Model {
             threads: RefCell::default(),
             is_locked: Cell::new(start.is_locked),
             locks: Cell::new(u32::from(start.is_locked)),
+            crashes: Cell::new(0),
             locked_at: Cell::new(Instant::now()),
             is_lock_missed: Cell::new(false),
             was_started_locked: Cell::new(false),
+            started_at: Cell::new(0),
             sleep: Cell::new(None),
             is_asleep: Cell::new(false),
             must_lock: Cell::new(false),
             may_lock: Cell::new(false),
+            looks: RefCell::default(),
+            runs: Cell::new(None),
+            points_left: Cell::new(None),
+            was_slow: Cell::new(false),
+            paused: Cell::new(0),
+            held_up: Cell::new(None),
             told,
             wrong: RefCell::default(),
         })
+    }
+
+    /// Of the compositor.
+    fn answer<T>(&self, is_so: impl FnOnce(&Self) -> T) -> T {
+        self.may_pause();
+        let answer = is_so(self);
+        self.may_pause();
+        answer
+    }
+
+    fn may_pause(&self) {
+        if self.start.pause.map(|pause| pause.who) != self.runs.get() {
+            return;
+        }
+        match self.points_left.get() {
+            None => {}
+            Some(0) => {
+                self.points_left.set(None);
+                let before = self.paused.replace(self.paused.get() + 1);
+                self.go_on();
+                while self.paused.get() > before && !self.events.borrow().is_empty() {
+                    self.happen();
+                }
+                if self.events.borrow().is_empty() {
+                    self.note_what_may_follow();
+                }
+                self.paused.set(before);
+            }
+            Some(points) => self.points_left.set(Some(points - 1)),
+        }
+    }
+
+    /// Have this thread do something.
+    fn run_as<T>(&self, who: Who, work: impl FnOnce() -> T) -> T {
+        let before = self.runs.replace(Some(who));
+        let done = work();
+        self.runs.set(before);
+        done
     }
 
     fn is_wrong(&self, what: &str) {
@@ -383,9 +503,25 @@ impl Model {
         found.cloned()
     }
 
-    fn is_killed(&self, has_locked: bool) {
-        if has_locked && self.is_locked.get() {
+    /// What the thread that runs saw.
+    fn last_look(&self) -> (bool, u32) {
+        let looks = self.looks.borrow();
+        let own = looks.iter().find(|(who, ..)| *who == self.runs.get());
+        own.map_or((false, 0), |(_, is_locked, locks)| (*is_locked, *locks))
+    }
+
+    fn is_killed(&self, was: u8) {
+        // One that has locked just after this thread looked cannot be told from one that hangs.
+        // The session stays locked then, and gets another.
+        let is_seen = self.last_look().1 == self.locks.get();
+        if was == HAS_LOCKED && self.is_locked.get() && is_seen {
             self.is_wrong("the lock screen was ended");
+        }
+        let had_no_lock =
+            !self.was_started_locked.get() && self.started_at.get() == self.locks.get();
+        let is_new = was == RUNS && self.must_lock.get() && had_no_lock;
+        if is_new && self.runs.get() == Some(Who::Compositor) {
+            self.is_wrong("the locker that is about to lock was ended");
         }
     }
 
@@ -415,6 +551,9 @@ impl Model {
     /// Nobody unlocks sooner after the lock. If need be they take that long, unless the daemon
     /// is about to do something.
     fn can_unlock(&self) -> bool {
+        if self.start.pause.is_some() {
+            return self.is_locked.get();
+        }
         let is_busy = self.lines().iter().any(|line| line.borrow().is_busy);
         self.is_locked.get() && (!is_busy || self.now.get() - self.locked_at.get() >= UNLOCK_TIME)
     }
@@ -424,13 +563,21 @@ impl Model {
         if self.is_asleep.get() {
             return event == Resumed;
         }
+        let is_split = self.start.pause.is_some();
         match event {
-            LockAsked | UnlockAsked | TimePasses => true,
+            LockAsked | UnlockAsked => true,
+            TimePasses => !is_split,
+            CompositorCrashes(_) => is_split,
+            Slow => is_split && !self.was_slow.get(),
+            GoesOn => self.paused.get() > 0,
+            HeldUp(_) => is_split && self.held_up.get().is_none(),
+            Released => self.held_up.get().is_some(),
+            Ends => self.locker(HAS_UNLOCKED).is_some(),
             Locks => self.locker(RUNS).is_some(),
             Dies => self.locker(RUNS).is_some() || is_locked && self.locker(HAS_LOCKED).is_some(),
             Unlocked => self.can_unlock() && self.locker(HAS_LOCKED).is_some(),
             UnlockedOutside => self.can_unlock(),
-            SleepNear => sleep.is_none(),
+            SleepNear => sleep.is_none() && !is_split,
             Resumed => sleep.is_some(),
             Lost => self.is_any(|line| line.is_subscribed),
             Subscribed => self.is_any(|line| !line.is_subscribed),
@@ -450,11 +597,22 @@ impl Model {
         }
     }
 
+    /// The daemon has yet to hear of a lock, or to be done with that.
+    fn is_lock_unheard(&self) -> bool {
+        let line = self.compositor.borrow();
+        line.is_busy || line.signals.contains(&Signal::Locked(true))
+    }
+
     fn unlock(&self) {
         self.is_locked.set(false);
         // One that was started for a session that was locked does not count its locks. If
         // that is not heard of either, a lock that was asked for meanwhile comes again.
         let is_missed = self.is_lock_missed.get() && self.was_started_locked.get();
+        // What logind asks for just now may be a lock. And one that is over before it was
+        // heard of may come again: nobody unlocks that fast.
+        let is_split = self.start.pause.is_some();
+        let is_missed =
+            is_missed || is_split && (self.logind.borrow().is_busy || self.is_lock_unheard());
         let may_lock = self.sleep.get().is_some() || is_missed && self.may_lock.get();
         self.may_lock.set(may_lock);
         Self::send(&self.compositor, Signal::Locked(false));
@@ -466,7 +624,7 @@ impl Model {
     }
 
     fn apply(&self, event: Event) {
-        if matches!(event, Unlocked | UnlockedOutside) {
+        if matches!(event, Unlocked | UnlockedOutside) && self.start.pause.is_none() {
             let since = self.now.get() - self.locked_at.get();
             self.pass(UNLOCK_TIME.saturating_sub(since));
             // It may sleep by then, or have been locked anew.
@@ -489,8 +647,39 @@ impl Model {
             Unlocked => {
                 let locker = self.locker(HAS_LOCKED).expect("a locker");
                 self.unlock();
+                let is_split = self.start.pause.is_some();
+                let state = if is_split { HAS_UNLOCKED } else { DONE };
+                locker.store(state, Ordering::Relaxed);
+            }
+            Ends => {
+                let locker = self.locker(HAS_UNLOCKED).expect("a locker");
                 locker.store(DONE, Ordering::Relaxed);
             }
+            CompositorCrashes(ends) => {
+                for locker in &*self.lockers.borrow() {
+                    if locker.load(Ordering::Relaxed) < DONE {
+                        locker.store(ends, Ordering::Relaxed);
+                    }
+                }
+                // Whether that was not heard of yet, nobody can say any more.
+                self.may_lock
+                    .set(self.may_lock.get() || self.is_lock_unheard());
+                let is_locked = self.is_locked.get();
+                self.locks.set(u32::from(is_locked));
+                self.crashes.set(self.crashes.get() + 1);
+                Self::send(&self.compositor, Signal::NewCompositor);
+                if is_locked {
+                    Self::send(&self.compositor, Signal::Locked(true));
+                }
+            }
+            Slow => {
+                self.was_slow.set(true);
+                self.points_left
+                    .set(self.start.pause.map(|pause| pause.point));
+            }
+            GoesOn => self.paused.set(self.paused.get() - 1),
+            HeldUp(who) => self.held_up.set(Some(who)),
+            Released => self.held_up.set(None),
             UnlockedOutside => self.unlock(),
             SleepNear => {
                 let has_inhibitor = self.flow.state().sleep.is_some();
@@ -583,11 +772,7 @@ impl Model {
             Holds::Compositor => !self.is_locked.get(),
             Holds::Others => true,
         };
-        let is_held = is_held_by_others || {
-            let state = self.flow.state();
-            let of_suspend = |suspend: &Suspend| suspend.inhibitor.is_some();
-            state.sleep.is_some() || state.suspend.as_ref().is_some_and(of_suspend)
-        };
+        let is_held = is_held_by_others || self.flow.holds_sleep();
         if !is_held || waited >= INHIBIT_DELAY_MAX {
             let is_open = !self.is_locked.get();
             if is_open && sleep.has_inhibitor && !sleep.was_unlocked && waited < SLEEP_LOCK_BUDGET {
@@ -646,8 +831,12 @@ impl Model {
     }
 
     fn with(&self, line: &RefCell<Line>, hear: impl FnOnce()) {
+        let who = match std::ptr::eq(line, &self.logind) {
+            true => Who::Logind,
+            false => Who::Compositor,
+        };
         line.borrow_mut().is_busy = true;
-        hear();
+        self.run_as(who, hear);
         line.borrow_mut().is_busy = false;
     }
 
@@ -655,6 +844,10 @@ impl Model {
     fn settle_lines(&self) -> bool {
         let mut has_heard = false;
         for line in self.lines() {
+            let is_held_up = self.held_up.get() == Some(Who::Compositor);
+            if is_held_up && std::ptr::eq(line, &self.compositor) {
+                continue;
+            }
             loop {
                 let signal = {
                     let mut line = line.borrow_mut();
@@ -685,13 +878,14 @@ impl Model {
                         }
                     }
                     Signal::Sleep(is_near) => self.hear_of_sleep(is_near),
-                    Signal::Unlock | Signal::Locked(_) => {}
+                    Signal::Unlock | Signal::Locked(_) | Signal::NewCompositor => {}
                 }
                 self.with(line, || match signal {
                     Signal::Sleep(is_near) => self.flow.prepare_for_sleep(is_near),
                     Signal::Lock(_) => self.flow.lock(),
                     Signal::Unlock => self.flow.unlock(),
                     Signal::Locked(is_locked) => self.flow.on_session_lock_changed(is_locked),
+                    Signal::NewCompositor => self.flow.on_lock_screen(ModelWm.lock_screen()),
                 });
             }
         }
@@ -711,13 +905,16 @@ impl Model {
             return false;
         };
         keeper.wait(&self.flow.bell, Some(Duration::ZERO));
-        let next = self.flow.look(&mut keeper);
+        let next = self.run_as(Who::Keeper, || self.flow.look(&mut keeper));
         self.keeper_due.set(next.map(|next| self.now.get() + next));
         *self.keeper.borrow_mut() = Some(keeper);
         true
     }
 
     fn run_thread(&self) -> bool {
+        if self.held_up.get() == Some(Who::Worker) {
+            return false;
+        }
         let can_run = |(locker, _): &Thread| {
             let state = locker.as_ref().map(|locker| locker.load(Ordering::Relaxed));
             state.is_none_or(|state| state >= DONE)
@@ -727,7 +924,7 @@ impl Model {
             return false;
         };
         let (_, work) = self.threads.borrow_mut().remove(next);
-        work();
+        self.run_as(Who::Worker, work);
         true
     }
 
@@ -776,6 +973,13 @@ impl Model {
         self.now.set(until.max(self.now.get()));
     }
 
+    fn note_what_may_follow(&self) {
+        if self.then.borrow().is_none() {
+            let can = EVENTS.into_iter().filter(|event| self.can(*event));
+            *self.then.borrow_mut() = Some(can.collect());
+        }
+    }
+
     /// The next event, or all that ends well after the last one.
     fn happen(&self) {
         let next = self.events.borrow_mut().pop_front();
@@ -784,11 +988,10 @@ impl Model {
             // What happened before took longer than when this was found to be possible.
             Some(_) => {}
             None => {
-                if self.then.borrow().is_none() {
-                    let can = EVENTS.into_iter().filter(|event| self.can(*event));
-                    *self.then.borrow_mut() = Some(can.collect());
-                }
-                let last = [Resumed, Subscribed, Listens, Answered, Locks];
+                self.note_what_may_follow();
+                let last = [
+                    GoesOn, Released, Ends, Resumed, Subscribed, Listens, Answered, Locks,
+                ];
                 for event in last {
                     if self.can(event) {
                         self.apply(event);
@@ -875,18 +1078,59 @@ const LONGER: [&[Event]; 8] = [
     &[Lost, Subscribed, SleepNear, Resumed, SleepNear, Listens],
 ];
 
+/// The same for threads that are slow.
+const LONGER_SPLIT: [&[Event]; 2] = [
+    &[
+        LockAsked,
+        Locks,
+        HeldUp(Who::Compositor),
+        Slow,
+        LockAsked,
+        Unlocked,
+        Ends,
+        LockAsked,
+        GoesOn,
+        Released,
+        // The last locker takes its time.
+        LockAsked,
+        LockAsked,
+        LockAsked,
+        LockAsked,
+    ],
+    &[
+        LockAsked,
+        HeldUp(Who::Compositor),
+        Slow,
+        Locks,
+        Unlocked,
+        Released,
+        Ends,
+        LockAsked,
+        GoesOn,
+        Dies,
+    ],
+];
+
+/// How many points a thread may be slow at.
+const POINTS: u8 = 10;
+
 /// The first of those that go wrong are as short as can be: nothing that begins with one of
-/// them is gone through. `MODEL_LENGTH=7` takes half a minute.
+/// them is gone through. `MODEL_LENGTH=7` takes half a minute, and so does `MODEL_SPLIT=6`, for
+/// the runs in which a thread is slow. In those there is no suspend.
 // Mutation checks: leave alone a locker that has locked if that is not known any more, or if
 // only the count tells; end one that has locked again; go by a lock that is over by now; do
 // not ring once a locker was ended; do not tie the keeper's locker, or the one that runs, to
 // the lock that is asked for; let the marker of an older locker cover one that has locked;
 // wait with the inhibitor though no sleep is near; do not see that it was locked when sleep
-// was announced; drop an inhibitor that a sleep left. With that one, also hear the answer
+// was announced; go by the count of another compositor; ring for, or record as locked, the
+// locker that is the last one by then; let a lock that was seen be that of a later request;
+// start one for a locked session that is not any more; end one that has yet to lock for the
+// unlock of the one before; drop an inhibitor that a sleep left. With that one, also hear the answer
 // before what was sent before it, in the model.
 #[test]
 fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
     let length = std::env::var("MODEL_LENGTH").map_or(5, |length| length.parse().unwrap());
+    let split = std::env::var("MODEL_SPLIT").map_or(4, |length| length.parse().unwrap());
     let mut starts = Vec::new();
     for is_locked in [false, true] {
         for held_by in [Holds::Nobody, Holds::Compositor, Holds::Others] {
@@ -900,14 +1144,44 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
                     is_up,
                     is_locked,
                     held_by,
+                    pause: None,
                 });
             }
         }
     }
-    let run = |start| {
+    let mut runs: Vec<_> = starts
+        .into_iter()
+        .map(|start| (start, &[][..], length))
+        .collect();
+    let begun: [&[Event]; 4] = [
+        &[],
+        &[LockAsked],
+        &[LockAsked, Locks],
+        &[LockAsked, Locks, Unlocked, Ends],
+    ];
+    for who in [Who::Keeper, Who::Logind, Who::Compositor, Who::Worker] {
+        for point in 0..POINTS {
+            for begun in begun {
+                let start = Start {
+                    cuts: (false, false),
+                    is_up: true,
+                    is_locked: false,
+                    held_by: Holds::Nobody,
+                    pause: Some(Pause { who, point }),
+                };
+                runs.push((start, begun, split));
+            }
+        }
+    }
+    let run = |start: Start, begun: &[Event], length| {
         let mut wrong = Vec::new();
         let mut count = 0;
+        let is_first = start.pause.is_none_or(|pause| pause.is_first());
         let mut try_out = |events: &[Event]| {
+            // Until the thread is slow all of them are alike.
+            if !is_first && !events.contains(&Slow) && events.len() == begun.len() + length {
+                return Vec::new();
+            }
             count += 1;
             let (then, found) = go_through(start, events);
             if found.is_empty() {
@@ -916,10 +1190,15 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
             wrong.push(format!("{found:?}: {start:?}, {events:?}"));
             Vec::new()
         };
-        for events in LONGER {
+        let longer = match start.pause {
+            None => &LONGER[..],
+            Some(_) if begun.is_empty() => &LONGER_SPLIT[..],
+            Some(_) => &[],
+        };
+        for events in longer {
             try_out(events);
         }
-        let mut now = vec![Vec::new()];
+        let mut now = vec![begun.to_vec()];
         for _ in 0..=length {
             let longer = |events: Vec<Event>| {
                 let then = try_out(&events);
@@ -932,9 +1211,9 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
     };
     let (mut count, mut wrong) = (0, Vec::new());
     std::thread::scope(|scope| {
-        let runs = starts
+        let runs = runs
             .into_iter()
-            .map(|start| scope.spawn(move || run(start)));
+            .map(|(start, begun, length)| scope.spawn(move || run(start, begun, length)));
         for one in runs.collect::<Vec<_>>() {
             let (some, went_wrong) = one.join().expect("no panic");
             count += some;

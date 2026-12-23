@@ -12,7 +12,7 @@ use icedtea_contract::LockScreenState;
 use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::notice::Trouble;
-use icedtea_session::wm_client::{LockScreen, LockState, WmClient};
+use icedtea_session::wm_client::{LockCount, LockScreen, LockState, WmClient};
 
 const LOCKED: LockScreen = LockScreen::Locked(LockScreenState::Absent);
 const BLANK: LockScreen = LockScreen::Locked(LockScreenState::Blank);
@@ -64,8 +64,12 @@ impl WmClient for FakeWm {
         self.locker_display.lock().unwrap().clone()
     }
 
-    fn lock_count(&self) -> Option<u32> {
-        *self.count.lock().unwrap()
+    fn lock_count(&self) -> Option<LockCount> {
+        let locks = (*self.count.lock().unwrap())?;
+        Some(LockCount {
+            locks,
+            compositor: String::new(),
+        })
     }
 
     fn quit(&self) -> bool {

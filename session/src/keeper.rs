@@ -10,7 +10,7 @@
 //!
 //! [`Keeper`] only decides; [`crate::flow::LockFlow::keep_locked`] acts on it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,8 @@ pub struct Bell {
     /// Whether the next lock that logind tells of is that of the idle timeout. It
     /// does not say.
     idle: AtomicBool,
+    /// How often a lock was asked for. It changes along with the news, under their lock.
+    requests: AtomicU64,
 }
 
 impl Bell {
@@ -114,6 +116,7 @@ impl Bell {
 
     fn request(&self, locker: Option<u64>, is_running: bool, is_idle: bool) {
         self.ring(|news| {
+            self.requests.fetch_add(1, Ordering::Relaxed);
             news.lock_requested = Some(locker);
             news.is_running = is_running;
             news.insisted |= !is_idle;
@@ -149,9 +152,15 @@ impl Bell {
         self.ring(|news| news.called_off = true);
     }
 
-    /// The session was locked.
-    pub fn locked(&self) {
-        self.ring(|news| news.locked = true);
+    /// How often a lock was asked for by now, for [`Self::locked`].
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// The session was seen locked when a lock had been asked for this often. One that was
+    /// asked for since may be another.
+    pub fn locked(&self, requests: u64) {
+        self.ring(|news| news.locked |= requests == self.requests());
     }
 
     /// Someone wants to see a lock screen now.
@@ -661,7 +670,7 @@ mod tests {
         // It was started anew, or found the old one still running.
         for request in [Some(2), None] {
             let bell = Bell::default();
-            bell.locked();
+            bell.locked(bell.requests());
             bell.lock_requested(request, false);
             bell.locker_exited(1, None, STARTED, true);
             let mut keeper = Keeper::default();
@@ -675,7 +684,7 @@ mod tests {
     fn a_lock_that_came_about_is_not_tried_again() {
         let bell = Bell::default();
         bell.lock_requested(None, false);
-        bell.locked();
+        bell.locked(bell.requests());
         let mut keeper = Keeper::default();
         keeper.wait(&bell, None);
         let next = keeper.next(LockScreen::Unlocked, false, Instant::now());

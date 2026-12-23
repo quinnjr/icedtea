@@ -589,7 +589,11 @@ fn sleep_that_was_missed_is_asked_for() {
     listen_until(&|| locks() == 1);
     assert_eq!(inhibitors(), 1);
     // Until it has let go: one that it still has it keeps.
-    std::thread::sleep(Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while flow.holds_sleep() {
+        assert!(Instant::now() < deadline, "it does not let go");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     fake.recorded.is_sleep_near.store(false, Ordering::SeqCst);
     fake.emit_prepare_for_sleep(false);
     listen_until(&|| inhibitors() == 2);
