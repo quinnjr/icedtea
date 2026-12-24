@@ -80,6 +80,24 @@
     color: @attention;
 }
 
+/* The clipboard's popup: its rows are a list, and only the one the pointer is on
+   looks like a button. */
+#popover {
+    background-color: @raised_bg;
+}
+
+#history button {
+    background-color: transparent;
+}
+
+#history button:hover {
+    background-color: @control_hover_bg;
+}
+
+#history button:active {
+    background-color: @control_active_bg;
+}
+
 /* The launcher (Start menu, spec 2026-12-21 §3, mockup Option A). A floating
    `Layer::Top` surface with no exclusive zone (`launcher_view::spec`): the
    `#launcher` panel is `LAUNCHER_SIZE`, and `#launcher_surface` pads it by

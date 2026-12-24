@@ -3,7 +3,8 @@
 
 use icedtea_registry_schema::ColorScheme;
 use icedtea_ui::css::value::Rgba;
-use icedtea_ui::layout::Align;
+use icedtea_ui::layout::{Align, Rect};
+use icedtea_ui::paint::fill_paint;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
     self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
@@ -105,7 +106,8 @@ pub const BAR_HEIGHT_MIN_PX: i32 = 1;
 const SWATCH_W: i32 = 40;
 const SWATCH_H: i32 = 22;
 
-/// A flat rectangle of `rgba`.
+/// A flat rectangle of `rgba`, with an edge: the colour may be that of what is
+/// around it.
 ///
 /// Deviation P2-D11: `color_dialog_button`'s own chrome lives on a subnode
 /// that never gets a taffy allocation, so `ColorDialogButtonC::on_event`'s
@@ -115,8 +117,12 @@ const SWATCH_H: i32 = 22;
 /// point, and P0's three-argument `Prop::Draw`.
 #[must_use]
 pub fn swatch(rgba: Rgba) -> View<Msg> {
-    w::drawing_area(move |canvas, rect, _cx| {
-        canvas.draw_rect(&rect.to_skia(), &icedtea_ui::paint::fill_paint(rgba));
+    w::drawing_area(move |canvas, rect, cx| {
+        let edge = crate::pages::displays::canvas::colour(cx, "control_border");
+        canvas.draw_rect(&rect.to_skia(), &fill_paint(edge));
+        let (w, h) = (rect.width - 2.0, rect.height - 2.0);
+        let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, w, h);
+        canvas.draw_rect(&inner.to_skia(), &fill_paint(rgba));
     })
     .content_width(SWATCH_W)
     .content_height(SWATCH_H)

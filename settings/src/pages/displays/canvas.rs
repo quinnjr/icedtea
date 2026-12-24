@@ -154,7 +154,7 @@ const TEXT_ON: &str = "text";
 const TEXT_OFF: &str = "text_dim";
 
 /// What the sheet has for `token`: nothing, if it does not know it.
-fn colour(cx: &PaintCx<'_>, token: &str) -> Rgba {
+pub(crate) fn colour(cx: &PaintCx<'_>, token: &str) -> Rgba {
     let value = cx.colors.get(token);
     let value = value.and_then(|value| value.resolve(&cx.color_ctx(Rgba::TRANSPARENT)));
     value.unwrap_or(Rgba::TRANSPARENT)
