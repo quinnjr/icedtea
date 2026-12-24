@@ -13,11 +13,12 @@ use icedtea_ui::view::builders::{
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
-use crate::outputs::ModeRequest;
+use crate::outputs::{HeadEdit, ModeRequest};
 use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
 };
+use crate::pages::displays_canvas;
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -218,6 +219,24 @@ pub fn set_enabled(st: &mut DisplaysState, on: bool) {
     repopulate(st);
 }
 
+/// Make a `change` to the size of the head `idx`, and have the others keep to its edges.
+fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)) {
+    let (heads, before) = state::enabled_rects(st);
+    change(&mut st.edits[idx]);
+    st.dirty = true;
+    // Neither if it is off, nor if it had no size.
+    let Some(at) = heads.iter().position(|head| *head == idx) else {
+        return;
+    };
+    let (_, now) = state::enabled_rects(st);
+    let now = displays_canvas::resized(&before, at, now[at].w, now[at].h);
+    for ((head, before), now) in heads.into_iter().zip(before).zip(now) {
+        if (before.x, before.y) != (now.x, now.y) {
+            st.edits[head].position = Some((now.x.round() as i32, now.y.round() as i32));
+        }
+    }
+}
+
 /// Pick `index` from the resolution list.
 ///
 /// The current refresh survives when the new resolution offers it; otherwise
@@ -234,12 +253,13 @@ pub fn pick_resolution(st: &mut DisplaysState, index: usize) {
         .filter(|r| refreshes.contains(r))
         .or_else(|| refreshes.first().copied())
         .unwrap_or(0);
-    st.edits[idx].mode = Some(ModeRequest {
-        width: w,
-        height: h,
-        refresh_mhz: refresh,
+    resize(st, idx, |edit| {
+        edit.mode = Some(ModeRequest {
+            width: w,
+            height: h,
+            refresh_mhz: refresh,
+        });
     });
-    st.dirty = true;
     repopulate(st);
 }
 
@@ -271,15 +291,14 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
 /// value it names. An index past the end falls back to `Normal`.
 pub fn pick_transform(st: &mut DisplaysState, index: usize) {
     let Some(idx) = selection(st) else { return };
-    st.edits[idx].transform = Some(TRANSFORM_VALUES.get(index).copied().unwrap_or(0));
-    st.dirty = true;
+    let transform = TRANSFORM_VALUES.get(index).copied().unwrap_or(0);
+    resize(st, idx, |edit| edit.transform = Some(transform));
 }
 
 /// Set the selected head's scale.
 pub fn set_scale(st: &mut DisplaysState, value: f64) {
     let Some(idx) = selection(st) else { return };
-    st.edits[idx].scale = Some(value);
-    st.dirty = true;
+    resize(st, idx, |edit| edit.scale = Some(value));
 }
 
 #[cfg(test)]
@@ -594,6 +613,42 @@ mod tests {
 
     /// Mutation check: drop the `dirty = true` from `set_scale`; this fails.
     /// Restore.
+    /// Each of the controls that give an output another size. One that is off has no place among
+    /// the others, neither the one that is changed nor another.
+    // Mutation checks: have either control set its value alone; go by all heads.
+    #[test]
+    fn the_neighbours_go_along_with_each_control() {
+        type Change = fn(&mut DisplaysState);
+        let changes: [(Change, i32); 3] = [
+            (|st| set_scale(st, 2.0), 960),
+            (|st| pick_resolution(st, 1), 1280),
+            (|st| pick_transform(st, 1), 1080),
+        ];
+        for (change, edge) in changes {
+            for off in [None, Some(0), Some(1)] {
+                let mut st = state_with(multi_mode_head());
+                for x in [1920, 3840] {
+                    let mode = vec![mode(1920, 1080, 60_000, true)];
+                    let head = head_with_modes("DP-2", mode, x, 0, true);
+                    st.edits.push(baseline_edit(&head));
+                    st.heads.push(head);
+                }
+                if let Some(off) = off {
+                    st.edits[off].enabled = false;
+                }
+                change(&mut st);
+                let places: Vec<_> = st.edits.iter().filter_map(|edit| edit.position).collect();
+                let expected = match off {
+                    None => [(0, 0), (edge, 0), (edge + 1920, 0)],
+                    Some(0) => [(0, 0), (1920, 0), (3840, 0)],
+                    // The last one was next to none before.
+                    _ => [(0, 0), (1920, 0), (edge + 1920, 0)],
+                };
+                assert_eq!(places, expected, "{off:?}");
+            }
+        }
+    }
+
     #[test]
     fn setting_a_scale_writes_it_and_dirties_the_page() {
         let mut st = state_with(multi_mode_head());
