@@ -454,8 +454,9 @@ impl IconTheme {
     }
 
     /// The icon to draw for `name`, in the colours of `palette` if it is
-    /// symbolic: `image-missing` for one that there is not. `None` if there is
-    /// not that either, or if it is not known yet; then whoever wants to know
+    /// symbolic. For a symbolic name that there is not it is that of a wider
+    /// meaning, as with GTK (`folder-symbolic` for `folder-music-symbolic`), and
+    /// `image-missing` if there is none. `None` if there is not that either, or if it is not known yet; then whoever wants to know
     /// [is told](Self::on_change).
     ///
     /// A picture of another size may come, if that is what there is: whoever
@@ -471,9 +472,15 @@ impl IconTheme {
         symbolic: bool,
         palette: &Palette,
     ) -> Option<Rc<Image>> {
-        let look = self.look_named(name, size, scale, symbolic);
-        if look != Look::Nothing {
-            return self.coloured(look, palette);
+        let mut wider = Some(name.to_string());
+        while let Some(name) = wider {
+            let look = self.look_named(&name, size, scale, symbolic);
+            if look != Look::Nothing {
+                return self.coloured(look, palette);
+            }
+            let parts = name.strip_suffix("-symbolic");
+            let parts = parts.and_then(|name| name.rsplit_once('-'));
+            wider = parts.map(|(wider, _)| format!("{wider}-symbolic"));
         }
         let look = self.look_named(super::lookup::MISSING_ICON, size, scale, symbolic);
         self.coloured(look, palette)
@@ -2069,6 +2076,23 @@ Size=16
             .expect("rendered");
         assert_eq!(symbolic.width(), 16);
         assert!(!Rc::ptr_eq(&image, &symbolic));
+    }
+
+    // Mutation check: go straight to `image-missing`, or to the wider name of
+    // one that is not symbolic.
+    #[test]
+    fn a_missing_symbolic_icon_is_drawn_as_the_one_of_a_wider_meaning() {
+        let mut theme = IconTheme::with_name_and_roots("MiniTheme", roots());
+        let palette = Palette::for_color(Rgba::TRANSPARENT);
+        let mut drawn = |name: &str| theme.render(name, 16, 1, false, &palette).expect("drawn");
+        let wanted = drawn("document-open-symbolic");
+        let missing = drawn("no-such-icon");
+        assert!(Rc::ptr_eq(
+            &drawn("document-open-recent-old-symbolic"),
+            &wanted
+        ));
+        assert!(Rc::ptr_eq(&drawn("document-shut-symbolic"), &missing));
+        assert!(Rc::ptr_eq(&drawn("document-open-recent"), &missing));
     }
 
     // The same request twice is the same allocation, not two.
