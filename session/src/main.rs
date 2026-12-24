@@ -328,14 +328,12 @@ fn run_daemon() -> ExitCode {
     let lock_flow = Arc::clone(&flow);
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
-        if matches!(screen, LockScreen::Locked(_)) {
-            take_back_requests();
-        }
+        take_back_requests(matches!(screen, LockScreen::Locked(_)));
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);
         if locked {
-            take_back_requests();
+            take_back_requests(true);
         }
     });
     match wm.subscribe_lock_changed(look, on_change) {
@@ -387,11 +385,11 @@ fn run_daemon() -> ExitCode {
     }
 }
 
-/// It is locked: what a request for a lock has told the user is over. The request itself may have
-/// ended long ago. Nothing waits for it, as the notification daemon may hang.
-fn take_back_requests() {
-    let take_back = || {
-        if let Err(err) = notice::tell_of_request(|| None) {
+/// What a request for a lock has told the user may be over ([`notice::take_back`]). The request
+/// itself may have ended long ago. Nothing waits for it, as the notification daemon may hang.
+fn take_back_requests(is_locked: bool) {
+    let take_back = move || {
+        if let Err(err) = notice::take_back(is_locked) {
             tracing::warn!(%err, "a notice that it is not locked may still be there");
         }
     };

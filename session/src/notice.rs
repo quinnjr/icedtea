@@ -314,13 +314,32 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
 ///
 /// When there is no notification daemon, or it does not answer.
 pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result<()> {
+    change_told(|_| Some(decide()))
+}
+
+/// Take away what a request for a lock has told the user, if the screen `is_locked`, or if it
+/// says that a request waits which has been ended since, as with the compositor it came from.
+///
+/// # Errors
+///
+/// As [`tell_of_request`].
+pub fn take_back(is_locked: bool) -> zbus::Result<()> {
+    change_told(|last| {
+        let waits = last.split(' ').nth(2);
+        let is_gone = waits.is_some_and(|pid| !std::path::Path::new("/proc").join(pid).exists());
+        (is_locked || is_gone).then_some(None)
+    })
+}
+
+/// `decide` is given what was told last, and returns what to tell, if not that.
+fn change_told(decide: impl FnOnce(&str) -> Option<Option<Trouble>>) -> zbus::Result<()> {
     let warn = |trouble: Trouble| {
         let text = trouble.text(Locks::default());
         Note::of(Warning { trouble, text })
     };
     let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
         // Better one too many than none.
-        return match decide() {
+        return match decide("").flatten() {
             Some(trouble) => show(&open()?, Some(warn(trouble)), 0).map(|_| ()),
             None => Ok(()),
         };
@@ -333,10 +352,13 @@ pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result
         .write(true)
         .open(path)?;
     file.lock()?;
-    // The connection of the daemon that shows it, and its number there.
+    // The connection of the daemon that shows it, its number there, and the process that waits
+    // if it says that one does.
     let mut last = String::new();
     file.read_to_string(&mut last)?;
-    let trouble = decide();
+    let Some(trouble) = decide(&last) else {
+        return Ok(());
+    };
     if trouble.is_none() && last.is_empty() {
         return Ok(());
     }
@@ -354,7 +376,8 @@ pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result
         .deserialize()?;
     // One that was started since gives the same number to somebody else's.
     let id = last.strip_prefix(&format!("{owner} "));
-    let id = id.and_then(|id| id.parse().ok()).unwrap_or(0);
+    let id = id.and_then(|id| id.split(' ').next()?.parse().ok());
+    let id = id.unwrap_or(0);
     let shown = match (trouble, id) {
         (None, 0) => 0,
         _ => show(&bus, trouble.map(warn), id)?,
@@ -363,6 +386,9 @@ pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result
     file.set_len(0)?;
     if shown != 0 {
         write!(file, "{owner} {shown}")?;
+        if trouble == Some(Trouble::NoAnswer) {
+            write!(file, " {}", std::process::id())?;
+        }
     }
     Ok(())
 }
