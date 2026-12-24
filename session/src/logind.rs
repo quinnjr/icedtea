@@ -176,10 +176,8 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
                         session_id,
                         "XDG_SESSION_ID lookup failed; falling back to the pid-derived session"
                     );
-                    let by_pid = conn.get_session_by_pid(pid);
-                    // logind may know that session all the same, if it could not say so now.
-                    let is_open = !is_login_gone(&err);
-                    return by_pid.map_err(|by_pid| if is_open { err } else { by_pid });
+                    // The pid of a user service is in no session, which says nothing of this one.
+                    return conn.get_session_by_pid(pid).map_err(|_| err);
                 }
             };
             match conn.get_session_by_pid(pid) {
@@ -203,14 +201,15 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
 /// nothing can lock it any more.
 pub const LOGIN_GONE: u8 = 78;
 
-/// Whether logind says that there is no such login session, and not only that it cannot tell.
+/// Whether logind says that the login session that [`resolve_session`] was given is no more, and
+/// not that it cannot tell, or that there never was one: a desktop that was started without a
+/// login session cannot be locked, but goes on.
 #[must_use]
 pub fn is_login_gone(err: &zbus::Error) -> bool {
     let zbus::Error::MethodError(name, ..) = err else {
         return false;
     };
-    let kind = name.strip_prefix("org.freedesktop.login1.");
-    matches!(kind, Some("NoSuchSession" | "NoSessionForPID"))
+    name.as_str() == "org.freedesktop.login1.NoSuchSession"
 }
 
 /// The `logind` operations the session daemon performs. Abstracted so the
@@ -781,15 +780,19 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 ///
 /// This returns once it is subscribed. What comes from then on is kept, and
 /// forwarded once something is sent to the returned [`Sender`], or it is dropped.
+///
+/// Each time that it is subscribed it looks whether the session that `resolve` finds is gone:
+/// nobody heard until then.
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + 'static,
     events: SharedLogindEvents,
 ) -> io::Result<(JoinHandle<()>, Sender<()>)> {
     let (subscribed, is_subscribed) = mpsc::channel();
     let (start, started) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("icedtea-session-logind".to_string())
-        .spawn(move || supervise_signal_loop(session_path, events, subscribed, started))?;
+        .spawn(move || supervise_signal_loop(session_path, resolve, events, subscribed, started))?;
     // The process ends if it cannot be.
     is_subscribed.recv().map_err(io::Error::other)?;
     Ok((handle, start))
@@ -799,6 +802,7 @@ pub fn spawn_signal_loop(
 /// restarts it. Never returns.
 fn supervise_signal_loop(
     session_path: OwnedObjectPath,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath>,
     events: SharedLogindEvents,
     subscribed: Sender<()>,
     started: Receiver<()>,
@@ -808,7 +812,10 @@ fn supervise_signal_loop(
         || {
             let bus = zbus::connection::Builder::system()?;
             let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
-            let signals = zbus::block_on(subscribe(conn.into_inner()))?;
+            let signals = zbus::block_on(subscribe(conn.clone().into_inner()))?;
+            if resolve(&conn).is_err_and(|err| is_login_gone(&err)) {
+                events.login_is_gone();
+            }
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();

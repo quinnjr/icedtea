@@ -19,9 +19,10 @@ const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const SESSION_PATH: &str = "/org/freedesktop/login1/session/c1";
 
 /// logind, which notes what is inhibited, and may have someone lock at that very
-/// moment.
+/// moment. The session "ends" is gone once it was looked up, and
+/// of "hangs" logind says nothing any more then.
 #[derive(Default, Clone)]
-struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
+struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>, Arc<AtomicBool>);
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.login1")]
@@ -38,6 +39,10 @@ impl Logind {
     fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LoginError> {
         match id {
             "gone" => Err(LoginError::NoSuchSession(String::new())),
+            "ends" if self.2.swap(true, Ordering::SeqCst) => {
+                Err(LoginError::NoSuchSession(String::new()))
+            }
+            "hangs" if self.2.swap(true, Ordering::SeqCst) => Err(LoginError::Busy(String::new())),
             "busy" => Err(LoginError::Busy(String::new())),
             _ => Ok(SESSION_PATH.try_into().expect("a path")),
         }
@@ -307,10 +312,10 @@ fn a_second_daemon_leaves_the_locking_to_the_first() {
 /// A slow bus is not one without another daemon, nor is each caller on it a stranger.
 // Mutation check: give the claim, or the look at who calls, the limit of the compositor.
 /// Once the login session is gone nothing can lock the desktop. The daemon says so to its unit,
-/// whether it runs then or is started later, but not if logind cannot tell, nor for another
-/// session.
-// Mutation checks: go by any failure, or by none; by what the pid says if the id was not looked
-// up; by the end of any session, or of none.
+/// whether it runs then, is about to, or is started later. But not if logind cannot tell, nor for
+/// another session, nor if there never was one: that desktop goes on without a lock.
+// Mutation checks: go by any failure, or by none; by what the pid says; do not look again once
+// subscribed; by the end of any session, or of none.
 #[test]
 fn a_daemon_whose_login_session_is_gone_says_so() {
     let Some(login) = Login::new() else {
@@ -318,12 +323,26 @@ fn a_daemon_whose_login_session_is_gone_says_so() {
         return;
     };
     let gone = Some(i32::from(icedtea_session::logind::LOGIN_GONE));
-    for (id, code) in [("gone", gone), ("", gone), ("busy", Some(1))] {
+    for (id, code) in [
+        ("gone", gone),
+        ("ends", gone),
+        ("", Some(1)),
+        ("busy", Some(1)),
+    ] {
         let mut daemon = login.command(Stdio::null());
         let status = daemon.env("XDG_SESSION_ID", id).status().expect("run");
         assert_eq!(status.code(), code, "{id:?}");
     }
 
+    login.inhibited.2.store(false, Ordering::SeqCst);
+    let mut daemon = login.command(Stdio::null());
+    let daemon = daemon.env("XDG_SESSION_ID", "hangs").spawn();
+    let daemon = Daemon(daemon.expect("the daemon"));
+    wait_for("the daemon to go on", || login.inhibits() > 0);
+    assert!(login.inhibited.2.load(Ordering::SeqCst), "control");
+    drop(daemon);
+
+    login.inhibited.0.lock().expect("lock").clear();
     let mut daemon = login.start();
     wait_for("the daemon to run", || login.inhibits() > 0);
     let removed = |id: &str| {

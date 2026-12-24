@@ -275,8 +275,8 @@ fn name_mode_ignores_activatable_names() {
 
 /// Run the session's start script against a `systemctl` that says whether the
 /// session is running already, and return what else it was asked.
-fn session_start(is_running: bool) -> String {
-    let dir = tmpdir(if is_running { "start-second" } else { "start" });
+fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
+    let dir = tmpdir(tag);
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
     let tools = dir.join("bin");
@@ -297,11 +297,13 @@ fn session_start(is_running: bool) -> String {
         std::env::var("PATH").unwrap_or_default()
     );
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-session-start");
-    let out = Command::new(script)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("PATH", path)
-        .output()
-        .expect("run");
+    let mut start = Command::new(script);
+    start.env("XDG_RUNTIME_DIR", &runtime).env("PATH", path);
+    match id {
+        Some(id) => start.env("XDG_SESSION_ID", id),
+        None => start.env_remove("XDG_SESSION_ID"),
+    };
+    let out = start.output().expect("run");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -399,17 +401,37 @@ fn the_start_script_ends_when_the_session_has() {
     }
 }
 
+/// Without a login session, the user manager may still know the id of an earlier one. To the
+/// session daemon that is a login that is gone, for which it would end the desktop.
+// Mutation checks: do not unset it; unset it also if there is one, or if the desktop runs.
+#[test]
+fn an_id_of_an_earlier_login_is_not_left_to_the_session() {
+    for (tag, is_running, id, unsets) in [
+        ("id-none", false, None, true),
+        ("id-empty", false, Some(""), true),
+        ("id", false, Some("c1"), false),
+        ("id-second", true, None, false),
+    ] {
+        let argv = session_start(tag, is_running, id);
+        assert_eq!(
+            argv.contains("unset-environment\nXDG_SESSION_ID"),
+            unsets,
+            "{tag}: {argv}"
+        );
+    }
+}
+
 /// Another login of the same user: the session daemon goes on with its own.
 #[test]
 fn a_second_login_leaves_the_running_session_its_id() {
-    let argv = session_start(true);
+    let argv = session_start("start-second", true, Some("c2"));
     assert!(!argv.contains("XDG_SESSION_ID"), "{argv}");
     assert!(argv.contains("icedtea-session.target"), "{argv}");
 }
 
 #[test]
 fn session_start_imports_environment_then_starts_target() {
-    let argv = session_start(false);
+    let argv = session_start("start", false, Some("c1"));
     let lines: Vec<&str> = argv.lines().collect();
     assert!(
         lines.contains(&"import-environment")
