@@ -59,8 +59,8 @@ Three outcomes define success:
   PinStore`, `tiles: TileStore`, `recency: RecencyStore`, `query`, `selected`,
   `open`, `status`, `logout_armed`, `files: Option<FilesProvider>`, `wm:
   Rc<dyn CompositorCommands>`, and the injected `power_run` / `file_open` /
-  `on_persist` seams. `open()` rescans the XDG dirs, as does an open menu when an
-  app comes or goes; `on_persist` writes `LauncherConfig` back on every close.
+  `on_persist` seams. `open()` rescans the XDG dirs; `on_persist` writes
+  `LauncherConfig` back on every close.
 - `launcher/mod.rs` (the pure core): `DesktopIndex::scan/about`, `Matcher::rank`
   (recency-weighted), `RecencyStore::record/adaptive_score`, `PinStore::pin/
   unpin/is_pinned/pinned`, `TileStore::groups/assign/ingest/reorder`,
