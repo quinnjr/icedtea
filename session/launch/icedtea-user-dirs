@@ -1,0 +1,59 @@
+#!/bin/sh
+# icedtea-user-dirs — see to the user's folders (Documents, Music, …) at a login.
+#
+# That is what xdg-user-dirs-update does, which Arch, Debian and Fedora all have in their package
+# xdg-user-dirs. Its own unit is started for graphical-session-pre.target, and its autostart entry
+# by the desktops that look at those. This session has neither, so it runs the tool itself. To run
+# it twice does no harm.
+#
+# Without the package this does the least of the same: if there is no user-dirs.dirs, make the
+# folders and write it. One that is there is the user's, and nothing is changed or made again, not
+# even a folder that is gone. The names are the English ones: the others come with the package.
+set -eu
+
+if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+  exec xdg-user-dirs-update
+fi
+
+[ -n "${HOME:-}" ] || { echo "icedtea-user-dirs: HOME is not set" >&2; exit 1; }
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+dirs=$config/user-dirs.dirs
+# Also a link to nowhere is somebody's.
+if [ -e "$dirs" ] || [ -L "$dirs" ]; then
+  exit 0
+fi
+
+# The user's own file counts more than that of the system, and in each the last line.
+enabled=true
+IFS=:
+for file in ${XDG_CONFIG_DIRS:-/etc/xdg} "$config"; do
+  [ -f "$file/user-dirs.conf" ] || continue
+  line=$(sed -n 's/^[[:blank:]]*enabled=[[:blank:]]*//p' "$file/user-dirs.conf" | tail -n 1)
+  [ -z "$line" ] || enabled=$line
+done
+unset IFS
+case "$enabled" in
+  1* | true* | True*) ;;
+  *) exit 0 ;;
+esac
+
+# Only for the user, if it is made here.
+[ -d "$config" ] || mkdir -m 0700 "$config"
+new=$(mktemp "$config/user-dirs.dirs.XXXXXX")
+trap 'rm -f "$new"' EXIT
+{
+  echo '# Written by icedtea-user-dirs, as xdg-user-dirs is not installed.'
+  echo '# A folder is "$HOME/name" or an absolute path. "$HOME/" switches it off.'
+} >"$new"
+# The user-dirs.defaults of xdg-user-dirs 0.20.
+for folder in DESKTOP=Desktop DOWNLOAD=Downloads TEMPLATES=Templates PUBLICSHARE=Public \
+  DOCUMENTS=Documents MUSIC=Music PICTURES=Pictures VIDEOS=Videos PROJECTS=Projects; do
+  name=${folder#*=}
+  # Something else may have the name.
+  if [ -d "$HOME/$name" ] || mkdir "$HOME/$name"; then
+    echo "XDG_${folder%%=*}_DIR=\"\$HOME/$name\"" >>"$new"
+  fi
+done
+# Not over one that somebody else has written meanwhile.
+mv -n "$new" "$dirs"
+echo "icedtea-user-dirs: made the user's folders; for those in another language install xdg-user-dirs"

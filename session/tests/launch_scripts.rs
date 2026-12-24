@@ -509,3 +509,132 @@ fn session_start_imports_environment_then_starts_target() {
     let at = |arg| lines.iter().position(|line| *line == arg);
     assert!(at("reset-failed").is_some() && at("reset-failed") < at("start"));
 }
+
+/// A home without the package xdg-user-dirs, and the script run in it.
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Self {
+        let home = Self(tempfile::tempdir().expect("temp dir"));
+        for dir in ["home", "etc", "bin"] {
+            fs::create_dir(home.path(dir)).expect("a dir");
+        }
+        // Only what the script needs, so that the tool is never that of this machine.
+        for tool in ["sed", "tail", "mkdir", "mktemp", "mv", "rm"] {
+            let real = ["/usr/bin", "/bin"].map(|dir| Path::new(dir).join(tool));
+            let real = real.iter().find(|real| real.exists()).expect("coreutils");
+            std::os::unix::fs::symlink(real, home.path("bin").join(tool)).expect("a tool");
+        }
+        home
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.path().join(path)
+    }
+
+    fn login(&self) -> bool {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-user-dirs");
+        let status = Command::new("/bin/sh")
+            .arg(script)
+            .env_clear()
+            .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_DIRS", self.path("etc"))
+            .status();
+        status.expect("run").success()
+    }
+
+    /// The folders in the home, and what the file says.
+    fn now(&self) -> (Vec<String>, Option<String>) {
+        let all = fs::read_dir(self.path("home")).expect("a home").flatten();
+        let all = all.map(|entry| entry.file_name().into_string().expect("a name"));
+        let mut all: Vec<_> = all.filter(|name| !name.starts_with('.')).collect();
+        all.sort();
+        let file = fs::read_to_string(self.path("home/.config/user-dirs.dirs"));
+        (all, file.ok())
+    }
+}
+
+const FOLDERS: [&str; 9] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Music",
+    "Pictures",
+    "Projects",
+    "Public",
+    "Templates",
+    "Videos",
+];
+
+/// The folders are made once. What the user does to them, or to the file, stays.
+// Mutation check: go on when there is a file.
+#[test]
+fn the_folders_of_the_user_are_made_once_and_then_left_alone() {
+    let home = Home::new();
+    fs::create_dir(home.path("home/Music")).expect("a folder");
+    fs::write(home.path("home/Music/song"), "x").expect("a file");
+    fs::write(home.path("home/Public"), "x").expect("a file in the way");
+    assert!(home.login());
+    let (all, file) = home.now();
+    let file = file.expect("the file");
+    assert_eq!(all, FOLDERS);
+    assert!(home.path("home/Music/song").exists());
+    let lines: Vec<_> = file.lines().filter(|line| !line.starts_with('#')).collect();
+    assert_eq!(lines.len(), 8, "a file is no folder: {file}");
+    assert!(lines.contains(&"XDG_DOWNLOAD_DIR=\"$HOME/Downloads\""));
+    let config = fs::read_dir(home.path("home/.config")).expect("a dir");
+    assert_eq!(config.count(), 1, "nothing is left behind");
+
+    fs::remove_dir(home.path("home/Videos")).expect("removed");
+    let mine = "XDG_MUSIC_DIR=\"$HOME/\"\n";
+    fs::write(home.path("home/.config/user-dirs.dirs"), mine).expect("changed");
+    let before = home.now();
+    assert!(home.login());
+    assert_eq!(home.now(), before);
+
+    let dirs = home.path("home/.config/user-dirs.dirs");
+    fs::remove_file(&dirs).expect("removed");
+    std::os::unix::fs::symlink("/nonexistent/dirs", &dirs).expect("a link");
+    assert!(home.login());
+    assert!(!home.path("home/Videos").exists());
+}
+
+/// `enabled` in user-dirs.conf, of the system and of the user, who has the last word.
+// Mutation check: read them the other way round.
+#[test]
+fn no_folders_are_made_where_that_is_switched_off() {
+    for (system, user, is_on) in [
+        (Some("enabled=False\n"), None, false),
+        (Some("# enabled=False\n  enabled=True\n"), None, true),
+        (Some("enabled=False\n"), Some("enabled=True"), true),
+        (
+            Some("enabled=True\n"),
+            Some("filename_encoding=UTF-8\nenabled=0\n"),
+            false,
+        ),
+        (None, Some("filename_encoding=UTF-8\n"), true),
+    ] {
+        let home = Home::new();
+        fs::create_dir(home.path("home/.config")).expect("a dir");
+        for (dir, text) in [("etc", system), ("home/.config", user)] {
+            if let Some(text) = text {
+                fs::write(home.path(dir).join("user-dirs.conf"), text).expect("a config");
+            }
+        }
+        assert!(home.login());
+        let (all, file) = home.now();
+        let made = (!all.is_empty(), file.is_some());
+        assert_eq!(made, (is_on, is_on), "{system:?} {user:?}");
+    }
+}
+
+/// The tool does it all where it is installed.
+#[test]
+fn the_tool_for_the_folders_is_used_where_there_is_one() {
+    let home = Home::new();
+    let out = home.path("asked");
+    fake_tool(&home.path("bin"), "xdg-user-dirs-update", &out, 3);
+    assert!(!home.login(), "its failure is told to systemd");
+    assert_eq!(home.now(), (Vec::new(), None));
+}

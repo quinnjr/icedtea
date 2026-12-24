@@ -1,0 +1,13 @@
+[Unit]
+Description=icedtea session: the user's folders (Documents, Music, …)
+Documentation=https://github.com/quinnjr/icedtea man:xdg-user-dirs-update(1)
+# The menu shows them. It looks each time that it opens, so nothing has to wait for this.
+Before=icedtea-shell.service
+PartOf=icedtea-session.target
+
+[Service]
+# Not oneshot: the shell would be started only once this has ended, and the home folder may be on a
+# disk that hangs.
+Type=exec
+ExecStart=/usr/bin/env icedtea-user-dirs
+RuntimeMaxSec=30
