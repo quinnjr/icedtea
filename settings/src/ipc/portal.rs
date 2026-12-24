@@ -114,6 +114,9 @@ pub enum PortalOutcome {
     Chosen(PathBuf),
     /// The user dismissed the chooser. Nothing is wrong with the portal.
     Cancelled,
+    /// It ended some other way: the user closed it, or it did not get to open. The portal does
+    /// not say which.
+    Ended,
     /// The portal is absent, wedged, or answered with something unusable.
     /// The message is what the status line shows.
     Failed(String),
@@ -123,8 +126,8 @@ pub enum PortalOutcome {
 ///
 /// `response` is `0` for success, `1` for "the user cancelled" and `2` for
 /// "ended some other way". The latter is what the GTK portal answers when its
-/// dialog is dismissed with Escape or closed. Either way the portal answered, so
-/// nothing is wrong with it.
+/// dialog is dismissed with Escape or closed, and also what comes of a chooser
+/// that crashed. So it is no reason to take the button away, nor a cancellation.
 #[must_use]
 pub fn response_to_outcome(
     response: u32,
@@ -132,7 +135,8 @@ pub fn response_to_outcome(
 ) -> PortalOutcome {
     match response {
         0 => {}
-        _ => return PortalOutcome::Cancelled,
+        1 => return PortalOutcome::Cancelled,
+        _ => return PortalOutcome::Ended,
     }
     let uris = results
         .get("uris")
@@ -180,7 +184,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 ///
 /// Per request: run the whole `OpenFile` exchange, then send exactly one of
 /// [`Msg::WallpaperChosen`], [`Msg::WallpaperPickerCancelled`] (amendment
-/// P2-D16) or [`Msg::WallpaperPickerFailed`]. A send error means the app
+/// P2-D16), [`Msg::WallpaperPickerEnded`] or [`Msg::WallpaperPickerFailed`]. A send error means the app
 /// exited, and the thread returns.
 ///
 /// **Superseding.** A request found waiting behind another is the one the
@@ -226,6 +230,7 @@ pub fn spawn_on_bus(
                 let msg = match open_file(current.as_deref(), address.as_deref()) {
                     PortalOutcome::Chosen(path) => Msg::WallpaperChosen(path),
                     PortalOutcome::Cancelled => Msg::WallpaperPickerCancelled,
+                    PortalOutcome::Ended => Msg::WallpaperPickerEnded,
                     PortalOutcome::Failed(reason) => Msg::WallpaperPickerFailed(reason),
                 };
                 if tx.send(msg).is_err() {
@@ -390,10 +395,17 @@ fn await_response(signals: MessageIterator, conn: &Connection, path: &str) -> Po
             // three for the life of the process. Each request builds its own
             // connection, so nothing else is closed with it.
             let _ = conn.clone().close();
-            answer.unwrap_or(PortalOutcome::Failed(
-                "The file portal did not answer".to_string(),
-            ))
+            after_close(answer.ok())
         }
+    }
+}
+
+/// What an answer is that came once the request was closed: one that says no more than that it
+/// ended is the answer to that.
+fn after_close(answer: Option<PortalOutcome>) -> PortalOutcome {
+    match answer {
+        Some(outcome @ (PortalOutcome::Chosen(_) | PortalOutcome::Failed(_))) => outcome,
+        _ => PortalOutcome::Failed("The file portal did not answer".to_string()),
     }
 }
 
@@ -457,17 +469,32 @@ mod tests {
 
     /// A cancel is its own outcome, not a failure.
     ///
-    /// Mutation check: map `1` or `2` to `PortalOutcome::Failed` and an
-    /// assertion fails. Restore.
+    /// Mutation check: map `1` or `2` to `PortalOutcome::Failed`, or to the
+    /// other's, and an assertion fails. Restore.
     #[test]
     fn a_cancelled_or_closed_request_is_its_own_outcome() {
-        for response in [1, 2] {
+        for (response, outcome) in [(1, PortalOutcome::Cancelled), (2, PortalOutcome::Ended)] {
             assert_eq!(
                 response_to_outcome(response, &results(vec![])),
-                PortalOutcome::Cancelled,
+                outcome,
                 "pressing Escape in a working chooser must not latch Browse off"
             );
         }
+    }
+
+    /// Nobody has cancelled what was closed for want of an answer.
+    // Mutation check: pass on whatever comes.
+    #[test]
+    fn a_portal_that_does_not_answer_in_time_has_failed() {
+        for answer in [
+            None,
+            Some(PortalOutcome::Cancelled),
+            Some(PortalOutcome::Ended),
+        ] {
+            assert!(failure(after_close(answer)).contains("did not answer"));
+        }
+        let late = PortalOutcome::Chosen(PathBuf::from("/tmp/one.png"));
+        assert_eq!(after_close(Some(late.clone())), late);
     }
 
     #[test]

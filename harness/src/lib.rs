@@ -168,6 +168,10 @@ fn boot_timeout() -> Duration {
 /// size of its own (0x0 means "you pick").
 const FALLBACK_SIZE: (i32, i32) = (200, 100);
 
+/// How many outputs each compositor of this process has, side by side. It counts for all of
+/// them, and is to be set before the first.
+pub static OUTPUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 /// Set the headless-backend environment exactly once, no matter which test
 /// thread reaches it first.
 ///
@@ -188,7 +192,8 @@ fn ensure_headless_env() {
         // libwayland's `getenv`) never sees the session's directory.
         unsafe {
             std::env::set_var("WLR_BACKENDS", "headless");
-            std::env::set_var("WLR_HEADLESS_OUTPUTS", "1");
+            let outputs = OUTPUTS.load(std::sync::atomic::Ordering::Relaxed);
+            std::env::set_var("WLR_HEADLESS_OUTPUTS", outputs.to_string());
             std::env::set_var("XDG_RUNTIME_DIR", &dir);
         }
         RUNTIME_DIR.set(dir).expect("runtime dir set once");
@@ -3711,6 +3716,15 @@ impl TestClient {
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         self.conn.flush().expect("flush");
+    }
+
+    /// [`TestClient::remap`] with a buffer of another size.
+    pub fn remap_drawn(&mut self, (w, h): (i32, i32)) {
+        let shm = self.state.shm.clone().expect("it was bound");
+        let qh = self.queue.handle();
+        (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &qh, w, h);
+        self.mapped_size = (w, h);
+        self.remap();
     }
 
     /// Map again after [`TestClient::unmap`], with the same buffer: the

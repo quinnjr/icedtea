@@ -3782,7 +3782,7 @@ mod tests {
             later: [&[]; 3],
         };
         let policy = |text| Some((PolicyDamaged, text));
-        let locker = Some((NoLocker, "There is none."));
+        let locker = Some((NoLocker, "None is set yet."));
         let rows = [
             row([&[Set], &[Set], &[Set]], [Lock, Lock, Lock], None),
             row([&[Set], &[Set], &[Off]], [Lock, Nothing, Lock], None),

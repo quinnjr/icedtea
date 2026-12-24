@@ -198,6 +198,15 @@ impl SettingsModel {
         }
     }
 
+    /// The shortcuts that the user has given to more than one action, which cannot be applied:
+    /// only one of the actions would come of them. One that is saved like that is in nobody's way.
+    #[must_use]
+    pub fn new_conflicts(&self) -> Vec<&(icedtea_registry_schema::KeyCombo, Vec<String>)> {
+        let saved = crate::model::duplicate_bindings(&self.model.saved);
+        let is_new = |conflict: &&(_, _)| !saved.contains(conflict);
+        self.conflicts.iter().filter(is_new).collect()
+    }
+
     /// What is in the wallpaper's field: what the user has typed there, unless it is known to
     /// stand for another wallpaper than there is by now.
     #[must_use]
@@ -428,6 +437,9 @@ pub enum Msg {
     /// action: the status line says so and Browse stays live (amendment
     /// P2-D16).
     WallpaperPickerCancelled,
+    /// The chooser ended, and the portal does not say why: see
+    /// [`crate::ipc::portal::PortalOutcome::Ended`].
+    WallpaperPickerEnded,
     /// The field's clear control.
     WallpaperCleared,
     /// The filesystem worker's verdict on `text`, which is applied only
@@ -543,6 +555,17 @@ fn set_wallpaper(m: &mut SettingsModel, text: String) -> Cmd<Msg> {
     Cmd::Task(Rc::new(move || handles.validate_wallpaper(text.clone())))
 }
 
+/// The button that has the focus goes with the palette, and the one that opened it is back.
+fn close_color_picker(m: &mut SettingsModel) -> Cmd<Msg> {
+    let opener = match m.color_picker.take() {
+        Some(ColorSlot::Background) => "appearance_background",
+        Some(ColorSlot::Foreground) => "appearance_foreground",
+        Some(ColorSlot::Accent) => "appearance_accent",
+        None => return Cmd::None,
+    };
+    Cmd::FocusId(opener.to_string())
+}
+
 /// Fold one message into the model.
 ///
 /// Never blocks and never calls D-Bus: outbound work leaves through
@@ -571,7 +594,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.capturing = None;
             Cmd::None
         }
-        Msg::Apply if !m.model.is_loaded => Cmd::None,
+        Msg::Apply if !m.model.is_loaded || !m.new_conflicts().is_empty() => Cmd::None,
         Msg::Apply => {
             let cfg = m.model.working.clone();
             // What an earlier Apply has written by the time of this one is not known.
@@ -736,27 +759,21 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // Tab leads from the switcher to the palette.
             Cmd::FocusId("nav".to_string())
         }
-        Msg::ColorPickerClosed => {
-            m.color_picker = None;
-            Cmd::None
-        }
+        Msg::ColorPickerClosed => close_color_picker(m),
         Msg::BackgroundPicked(packed) => {
             m.model.working.appearance.palette.background =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::ForegroundPicked(packed) => {
             m.model.working.appearance.palette.foreground =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::AccentPicked(packed) => {
             m.model.working.appearance.palette.accent =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::SnapGapChanged(v) => {
             m.model.working.appearance.snap_gap = crate::pages::appearance::spin_px(v);
@@ -872,6 +889,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.browse_in_flight = false;
             Cmd::None
         }
+        Msg::WallpaperPickerEnded => {
+            m.mention("No wallpaper chosen: the file dialog was closed, or could not open");
+            m.browse_in_flight = false;
+            Cmd::None
+        }
         Msg::WorkspaceRenamed(index, text) => {
             pages::workspaces::rename_workspace(&mut m.model.working, index, &text);
             Cmd::None
@@ -977,10 +999,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
 
 /// Whether folding `msg` changes the settings, or begins to.
 fn is_edit(msg: &Msg) -> bool {
-    let begins = matches!(
-        msg,
-        Msg::CaptureArmed(_) | Msg::WallpaperBrowse | Msg::WallpaperChosen(_)
-    );
+    let begins = matches!(msg, Msg::CaptureArmed(_) | Msg::WallpaperBrowse);
     begins || clears_status(msg)
 }
 
@@ -1008,6 +1027,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::TerminalEdited(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
+        | Msg::WallpaperChosen(_)
         | Msg::WorkspaceRenamed(..)
         | Msg::WorkspaceAdded
         | Msg::WorkspaceRemoved(_)
@@ -1024,11 +1044,11 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::ColorPickerClosed
         | Msg::Outputs(_)
         | Msg::WallpaperBrowse
-        | Msg::WallpaperChosen(_)
         | Msg::WallpaperValidated { .. }
         | Msg::WallpaperPickerFailed(_)
         | Msg::WallpaperPickerRested
         | Msg::WallpaperPickerCancelled
+        | Msg::WallpaperPickerEnded
         | Msg::CaptureArmed(_)
         | Msg::CaptureCancelled
         | Msg::HeadDragBegan(..)
@@ -1085,9 +1105,10 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 /// 2. that a worker is missing without which nothing can be saved or read back, a fact about
 ///    this process that nothing clears;
 /// 3. why the controls are off: that a Revert reads, or that the saved settings are yet to come;
-/// 4. what the app last said;
-/// 5. that there are unsaved changes;
-/// 6. that any other worker is missing: without the file chooser all can be saved.
+/// 4. which shortcuts are why nothing can be applied;
+/// 5. what the app last said;
+/// 6. that there are unsaved changes;
+/// 7. that any other worker is missing: without the file chooser all can be saved.
 ///
 /// So nothing that is only slow, or fine, hides what is wrong. That goes away once it works,
 /// or with the next thing that the user does about it: an edit, Apply or Revert.
@@ -1097,6 +1118,7 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 pub fn footer_text(m: &SettingsModel) -> String {
     let is_save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
     let said = m.said();
+    let conflict = conflict_text(m);
     let first = if !m.failures.is_empty() {
         &said
     } else if is_save_path_down {
@@ -1105,6 +1127,8 @@ pub fn footer_text(m: &SettingsModel) -> String {
         READING
     } else if !m.model.is_loaded {
         NOT_LOADED
+    } else if !conflict.is_empty() {
+        &conflict
     } else if !said.is_empty() {
         &said
     } else if m.is_dirty() {
@@ -1117,6 +1141,19 @@ pub fn footer_text(m: &SettingsModel) -> String {
         true => format!("{first}{damage}"),
         false => format!("{first}. {damage}"),
     }
+}
+
+/// Which shortcut is for which actions, if that is why nothing can be applied.
+fn conflict_text(m: &SettingsModel) -> String {
+    let text = |(combo, actions): &(_, Vec<String>)| {
+        let (combo, actions) = (
+            pages::keybindings::format_combo(combo),
+            actions.join(" and "),
+        );
+        format!("{combo} is set for {actions}. Set another for one of them to be able to apply")
+    };
+    let first = m.new_conflicts().into_iter().next();
+    first.map(text).unwrap_or_default()
 }
 
 /// The whole window, rebuilt from the model on every frame.
@@ -1239,7 +1276,12 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             button("Apply")
                 .id("apply")
                 .valign(Align::End)
-                .sensitive(dirty && m.can_edit() && m.workers.reload_available())
+                .sensitive(
+                    dirty
+                        && m.can_edit()
+                        && m.workers.reload_available()
+                        && m.new_conflicts().is_empty(),
+                )
                 .on_click(Msg::Apply),
             // The list of damaged settings can be longer than the window is
             // wide, and than there is room for on several lines.
@@ -1439,7 +1481,9 @@ pub(crate) mod tests {
         update(&mut m, Msg::ColorPickerOpened(ColorSlot::Accent));
         assert_eq!(m.color_picker, Some(ColorSlot::Accent));
         let packed = crate::pages::appearance::hex_to_packed("#89b4fa");
-        update(&mut m, Msg::AccentPicked(packed));
+        let cmd = update(&mut m, Msg::AccentPicked(packed));
+        // The keys go on from where the user opened it.
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "appearance_accent"));
         assert_eq!(m.model.working.appearance.palette.accent, "#89b4fa");
         assert_eq!(m.color_picker, None, "picking closes the picker");
     }
@@ -1847,6 +1891,25 @@ pub(crate) mod tests {
         update(&mut m, Msg::WallpaperPickerCancelled);
         assert!(!m.browse_in_flight, "an answer releases the latch");
         assert!(matches!(update(&mut m, Msg::WallpaperBrowse), Cmd::Task(_)));
+    }
+
+    /// A wallpaper that is chosen after another try was cancelled is what counts.
+    // Mutation check: leave what the first one said.
+    #[test]
+    fn a_chosen_wallpaper_is_not_called_cancelled() {
+        let (mut m, workers) = test_model();
+        update(&mut m, Msg::WallpaperPickerCancelled);
+        assert_eq!(footer_text(&m), "Wallpaper selection cancelled", "control");
+        let dir = std::env::temp_dir().join(format!("icedtea-chosen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join("a.png");
+        std::fs::write(&path, b"x").expect("a file");
+        update(&mut m, Msg::WallpaperBrowse);
+        run_task(&update(&mut m, Msg::WallpaperChosen(path.clone())));
+        workers.settle(&mut m);
+        assert_eq!(m.wallpaper_text(), path.display().to_string());
+        assert_eq!(footer_text(&m), "Unsaved changes");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// The window was opened without the settings, as the registry hung.
@@ -2798,11 +2861,12 @@ pub(crate) mod tests {
         type Said<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
         let reloaded = ReloadOutcome::Reloaded;
         let absent = ReloadOutcome::CompositorAbsent;
-        let cases: [(Said, bool); 9] = [
+        let cases: [(Said, bool); 10] = [
             (&|_| Msg::Apply, true),
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
+            (&|_| Msg::WallpaperPickerEnded, false),
             (&|_| Msg::ConfigReloaded, false),
             (&|m| applied(m, reloaded, &[terminal]), true),
             (&|m| applied(m, absent, &[terminal]), true),
@@ -2877,6 +2941,42 @@ pub(crate) mod tests {
                 std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
             )
             .expect("the settings tree lays out")
+    }
+
+    /// A text field is as wide whatever is in it.
+    // Mutation checks: do not have it fill its row; leave out the least width.
+    #[test]
+    fn a_text_field_does_not_shrink_to_its_text() {
+        for (page, id) in [
+            (PageId::Appearance, "appearance_wallpaper_entry"),
+            (PageId::Behavior, "behavior_terminal"),
+            (PageId::Workspaces, "ws_name_0"),
+        ] {
+            let width = |text: &str| {
+                let (mut m, _workers) = test_model();
+                m.page = page;
+                m.model.working.behavior.terminal = text.to_string();
+                m.model.working.workspace_names[0] = text.to_string();
+                m.wallpaper_typed = Some((text.to_string(), None));
+                m.wallpaper_error = Some("An error that is wider than the field is. ".repeat(3));
+                let probe = probe_of(m);
+                let mut nodes = probe.root().descendants();
+                let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+                let node = node.expect(id);
+                let row = node.parent().expect("a row");
+                let [is, all] = [&node, &row].map(|node| {
+                    let allocation = probe.allocation(node).expect("an allocation");
+                    allocation.border_box.x + allocation.border_box.width
+                });
+                let left = probe.allocation(&node).expect("one").border_box.x;
+                if page == PageId::Appearance {
+                    assert!(all - is < 1.0, "{id} ends at {is} of {all}");
+                }
+                is - left
+            };
+            assert!(width("a") >= 320.0, "{id}");
+            assert!((width("a") - width("foot")).abs() < 0.5, "{id}");
+        }
     }
 
     /// The switcher is wider than the window, so it has a scrollbar, which

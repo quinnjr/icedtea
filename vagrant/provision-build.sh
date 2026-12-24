@@ -10,7 +10,7 @@ cargo build --release
 # The units resolve binaries through PATH (`/usr/bin/env icedtea-…`), so link
 # every session binary the same way an installed system would. This phase runs
 # as vagrant; /usr/local/bin is root-owned, so create the links with sudo.
-for bin in icedtea-registryd icedtea-compositor icedtea-clipboard icedtea-notifications icedtea-session icedtea-shell icedtea-settings; do
+for bin in icedtea-registryd icedtea-compositor icedtea-clipboard icedtea-notifications icedtea-session icedtea-shell icedtea-settings registry; do
   sudo ln -sf ~/icedtea-wm/target/release/$bin /usr/local/bin/$bin
 done
 

@@ -638,15 +638,12 @@ fn what_may_still_happen_is_not_given_up() {
 
 /// Whoever was asked has ended with the request, and the bus says so. The daemon may have passed
 /// it on. The compositor takes the session with it, which was asked for, unless it has crashed:
-/// systemd knows, however long it takes until there is another one. That may also be so once it has
-/// answered. The user is told by the daemon if there is one, and else from here.
-// Mutation checks: say nothing; take the one for the other; go by either of the two units, or by
-// the name, alone; have an answer with the first look; take silence for either answer.
+/// systemd knows, however long it takes until there is another one. The
+/// user is told from here, whether there is a daemon or not.
+// Mutation checks: say nothing; leave the word; take the one for the other; go by either of the
+// two units, or by the name, alone; have an answer with the first look.
 #[test]
 fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
-    struct Idle;
-    #[zbus::interface(name = "org.icedtea.Session")]
-    impl Idle {}
     let Some(desktop) = Desktop::new() else {
         return;
     };
@@ -690,25 +687,18 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
         // It has crashed too often.
         (&[(0, Some(("inactive", "signal")), false)], 0),
     ];
-    let ways = [(false, false), (false, true), (true, false), (true, true)];
-    for ((later, code), (answers, has_daemon)) in cases
-        .into_iter()
-        .flat_map(|case| ways.map(|way| (case, way)))
-    {
-        let case = format!("{later:?}, answers: {answers}, daemon: {has_daemon}");
-        // It leaves the rest to the daemon.
-        let code = if answers && has_daemon { 0 } else { code };
-        let daemon = has_daemon.then(|| desktop.serve(Idle));
+    let (idle, _) = std::sync::mpsc::channel();
+    let _daemon = desktop.serve(Ends(Mutex::new(idle)));
+    for (later, code) in cases {
+        let case = format!("{later:?}");
         let (asked, is_asked) = std::sync::mpsc::channel();
-        let compositor = compositor(&desktop, EndsToo(Ends(Mutex::new(asked)), answers));
+        let compositor = compositor(&desktop, EndsToo(Ends(Mutex::new(asked))));
         let units = Arc::new(Mutex::new(("active", "success")));
         let systemd = later[0].1.map(|_| systemd(&desktop, &units));
         let mut ask = desktop.ask("logout").spawn().expect("run it");
         is_asked
             .recv_timeout(Duration::from_secs(20))
             .expect("it asks");
-        // One that answers is there for a while yet.
-        std::thread::sleep(Duration::from_millis(200));
         if let Some(is) = later[0].1 {
             *units.lock().expect("not poisoned") = is;
         }
@@ -732,14 +722,11 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
         let shown = desktop.shown();
         let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
         let has_word = !std::fs::read(word).expect("its file").is_empty();
-        if code == 0 || has_daemon {
+        if code == 0 {
             assert!(shown.is_empty() && has_word, "{case}: {shown:?}");
         } else {
             assert_eq!(shown, ["Could not Log out"], "{case}");
             assert!(!has_word, "{case}: it is told twice");
-        }
-        if let Some(daemon) = daemon {
-            daemon.close().expect("it ends");
         }
         if later.iter().any(|(.., is_back)| *is_back) {
             desktop.served.release_name(name).expect("it goes");
@@ -750,38 +737,62 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     }
 }
 
-/// If nothing tells for long what becomes of the session, it depends on what the compositor said.
-/// The user is told once there is somebody to show it.
-// Mutation checks: take that for a crash in both cases, or in none; try once to tell them.
+/// If nothing tells for long what becomes of the session, the logout counts as lost. The user is
+/// told once there is somebody to show it.
+// Mutation checks: take it for done; try once to tell them.
 #[test]
-fn a_logout_that_was_answered_is_not_lost_for_all_one_knows() {
+fn a_logout_that_nobody_knows_of_is_lost() {
     const SHOWS: &str = "org.freedesktop.Notifications";
-    let asks: Vec<_> = [(false, SESSION_CLI_NO_ANSWER), (true, 0)]
-        .into_iter()
-        .filter_map(|(answers, code)| {
-            let desktop = Desktop::new()?;
-            let name = COMPOSITOR_BUS_NAME;
-            desktop.served.release_name(name).expect("it goes");
-            desktop.served.release_name(SHOWS).expect("it goes");
-            let (asked, is_asked) = std::sync::mpsc::channel();
-            let compositor = compositor(&desktop, EndsToo(Ends(Mutex::new(asked)), answers));
-            let systemd = systemd(&desktop, &Arc::new(Mutex::new(("active", "success"))));
-            let ask = desktop.ask("logout").spawn().expect("run it");
-            let is_asked = is_asked.recv_timeout(Duration::from_secs(20));
-            is_asked.expect("it asks");
-            std::thread::sleep(Duration::from_millis(200));
-            compositor.close().expect("it ends");
-            Some((desktop, systemd, ask, code))
-        })
-        .collect();
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let name = COMPOSITOR_BUS_NAME;
+    desktop.served.release_name(name).expect("it goes");
+    desktop.served.release_name(SHOWS).expect("it goes");
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let compositor = compositor(&desktop, EndsToo(Ends(Mutex::new(asked))));
+    let _systemd = systemd(&desktop, &Arc::new(Mutex::new(("active", "success"))));
+    let mut ask = desktop.ask("logout").spawn().expect("run it");
+    let is_asked = is_asked.recv_timeout(Duration::from_secs(20));
+    is_asked.expect("it asks");
+    compositor.close().expect("it ends");
     // It is known after 15 s, and tried for as long.
     std::thread::sleep(Duration::from_secs(17));
-    for (desktop, _systemd, mut ask, code) in asks {
-        desktop.served.request_name(SHOWS).expect("it is back");
-        let status = ask.wait().expect("it ends");
-        assert_eq!(status.code(), Some(i32::from(code)));
-        assert_eq!(desktop.shown().len(), usize::from(code != 0), "{code}");
+    desktop.served.request_name(SHOWS).expect("it is back");
+    let status = ask.wait().expect("it ends");
+    assert_eq!(status.code(), Some(i32::from(SESSION_CLI_NO_ANSWER)));
+    assert_eq!(desktop.shown(), ["Could not Log out"]);
+}
+
+/// Nothing can be written, as when the disk of the runtime directory is full. That is no reason
+/// to keep the user from leaving.
+// Mutation check: give up when no word can be left.
+#[test]
+fn a_logout_goes_ahead_without_a_word_of_it() {
+    struct Leaves(AtomicU32);
+    #[zbus::interface(name = "org.icedtea.Compositor")]
+    impl Leaves {
+        fn quit(&self, _until: Expiry) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let name = COMPOSITOR_BUS_NAME;
+    desktop.served.release_name(name).expect("it goes");
+    let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
+        .and_then(|b| b.serve_at(COMPOSITOR_PATH, Leaves(AtomicU32::new(0))))
+        .and_then(|b| b.name(name)?.build())
+        .expect("a compositor");
+    let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
+    std::os::unix::fs::symlink("/dev/full", word).expect("a full disk");
+    let output = desktop.ask("logout").output().expect("run it");
+    assert!(output.status.success(), "{output:?}");
+    let server = compositor.object_server();
+    let asked = server.interface::<_, Leaves>(COMPOSITOR_PATH);
+    let asked = asked.expect("it is there").get().0.load(Ordering::SeqCst);
+    assert_eq!((asked, desktop.shown().len()), (1, 0));
 }
 
 /// It ends with the request.
@@ -795,16 +806,11 @@ impl Ends {
     }
 }
 
-/// Whether it answers before that.
-struct EndsToo(Ends, bool);
+struct EndsToo(Ends);
 
 #[zbus::interface(name = "org.icedtea.Compositor")]
 impl EndsToo {
     async fn quit(&self, until: Expiry) {
-        if self.1 {
-            let _ = self.0.0.lock().expect("not poisoned").send(());
-            return;
-        }
         self.0.suspend(until).await;
     }
 }

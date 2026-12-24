@@ -142,8 +142,11 @@ pub const STATUS_READY: &str = "Ready";
 ///
 /// The GTK page did this from inside the draw callback; an Elm paint callback
 /// may not touch the model (plan P4-D3), so `update` republishes it whenever
-/// the head set changes, using the same fixed canvas size the paint uses.
+/// the head set changes, using the same fixed canvas size the paint uses. It stays during a drag.
 pub fn republish_view(st: &mut DisplaysState) {
+    if st.drag.is_some() {
+        return;
+    }
     let (rects, _enabled) = state::all_rects(st);
     st.view = crate::pages::displays_canvas::compute_view(
         &rects,
@@ -776,6 +779,41 @@ mod tests {
         }
     }
 
+    /// The keys go on to the controls while a head is dragged, and what they change stays.
+    // Mutation checks: restore all that was set before the drag; or nothing of it; place a head
+    // that is off by now.
+    #[test]
+    fn what_is_set_during_a_drag_stays() {
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let mut heads = vec![head("DP-1", true), head("DP-2", true)];
+        heads[1].x = 1920;
+        m.displays.heads = heads;
+        let st = &mut m.displays;
+        republish_view(st);
+        let at = st.view.to_canvas(&state::all_rects(st).0[1]);
+        let (x, y) = (at.x + 5.0, at.y + 5.0);
+        canvas::drag_began(st, x, y);
+        canvas::dragged(st, x, y + 40.0);
+        controls::set_scale(st, 2.0);
+        canvas::dragged(st, x, y + 60.0);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!(edit.scale, Some(2.0));
+        assert_ne!(edit.position, Some((1920, 0)), "it is dragged");
+        canvas::drag_ended(st, x, y);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!((edit.scale, edit.position), (Some(2.0), Some((1920, 0))));
+        assert_eq!(st.wish(1).place, None, "it goes along with what others do");
+
+        republish_view(st);
+        let at = st.view.to_canvas(&state::all_rects(st).0[1]);
+        let (x, y) = (at.x + 5.0, at.y + 5.0);
+        canvas::drag_began(st, x, y);
+        controls::set_enabled(st, false);
+        canvas::drag_ended(st, x, y + 60.0);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!((edit.enabled, edit.position), (false, Some((1920, 0))));
+    }
+
     /// Something that the user sets of an output.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Set {
@@ -873,7 +911,8 @@ mod tests {
         Scale(f64),
         Turn,
         Switch(usize),
-        /// Put this one on the left of the first, or on its right, or back where it is on.
+        /// Let go of this one on the left of the first, or on its right, or in its middle, or far
+        /// away, or back where it is on.
         Drag(usize, Spot),
         Click,
         Apply,
@@ -888,6 +927,8 @@ mod tests {
     enum Spot {
         Left,
         Right,
+        Middle,
+        Far,
         Back,
     }
 
@@ -901,8 +942,6 @@ mod tests {
         /// What was sent, unless others came before it.
         sent: Option<Option<Vec<HeadEdit>>>,
         log: Vec<Happened>,
-        /// The ones that the user has put over each other.
-        over: Vec<(usize, usize)>,
         /// How they were shown after the last drag, if nothing has changed under it.
         dragged: Option<[Option<(HeadEdit, Rect)>; 3]>,
     }
@@ -919,7 +958,6 @@ mod tests {
                 live,
                 sent: None,
                 log: Vec::new(),
-                over: Vec::new(),
                 dragged: None,
             }
         }
@@ -929,7 +967,7 @@ mod tests {
             let page = (&self.page.heads, &self.page.wishes, &self.page.submitted);
             let was_switched = |i: usize| self.was_switched(i);
             let log = (replay(&self.log), [0, 1, 2].map(was_switched));
-            let rest = (self.page.selected, &self.over, &self.dragged);
+            let rest = (self.page.selected, &self.dragged);
             format!("{page:?}{log:?}{:?}{:?}{rest:?}", self.live, self.sent)
         }
 
@@ -1006,9 +1044,37 @@ mod tests {
                 let to = match spot {
                     Spot::Left => ((before[0].1.x - before[last].1.w) as i32, 0),
                     Spot::Right => ((before[0].1.x + before[0].1.w) as i32, 0),
+                    Spot::Middle => {
+                        let first = before[0].1;
+                        ((first.x + first.w / 4.0) as i32, 30)
+                    }
+                    Spot::Far => (-25236, 50),
                     Spot::Back => (live[last].x, live[last].y),
                 };
-                if !before[last].0.enabled || before[last].0.position == Some(to) {
+                if !before[last].0.enabled {
+                    return None;
+                }
+                let others = || (0..3).filter(|i| *i != last && before[*i].0.enabled);
+                let at = state::beside(st, was.at(last), (f64::from(to.0), f64::from(to.1)));
+                assert_eq!(at.is_none(), others().count() == 0, "there is a place");
+                let wanted = to;
+                let to = at?;
+                let is_free = |(x, y): (i32, i32)| {
+                    let (x, y) = (f64::from(x), f64::from(y));
+                    let rect = Rect {
+                        x,
+                        y,
+                        ..before[last].1
+                    };
+                    !others().any(|i| rect.is_over(&before[i].1))
+                        && others().any(|i| is_beside(&rect, &before[i].1))
+                };
+                assert!(is_free(to), "{to:?} is over another one, or next to none");
+                // Another one may be so near that it snaps to that.
+                let by = |a: i32, b: i32| f64::from((a - b).abs());
+                let moved = by(to.0, wanted.0).max(by(to.1, wanted.1));
+                assert!(!is_free(wanted) || moved <= state::SNAP_THRESHOLD);
+                if before[last].0.position == Some(to) {
                     return None;
                 }
                 state::place(st, was.at(last), to);
@@ -1018,9 +1084,6 @@ mod tests {
                 assert_eq!(after[last].0.position, Some(to), "it is where it was put");
                 for i in (0..3).filter(|i| *i != last && before[*i].0.enabled) {
                     assert_eq!(after[i], before[i], "a drag moves no other one");
-                    if after[last].1.is_over(&after[i].1) {
-                        world.over.push((i.min(last), i.max(last)));
-                    }
                 }
                 let is_there = |i: usize| before[i].0.enabled;
                 world.dragged = Some(std::array::from_fn(|i| {
@@ -1095,6 +1158,12 @@ mod tests {
         Some(world)
     }
 
+    fn is_beside(a: &Rect, b: &Rect) -> bool {
+        let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+        let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+        x >= 0.0 && y >= 0.0 && x + y > 0.0
+    }
+
     fn check(m: &SettingsModel, world: &World, how: &str) {
         let (sets, _) = replay(&world.log);
         let shown = world.shown();
@@ -1136,11 +1205,7 @@ mod tests {
         let is_live = |i: usize| world.live[i].enabled;
         for (a, b) in [(0, 1), (0, 2), (1, 2)] {
             let is_on = is_live(a) && is_live(b) && rect(a).is_over(&rect(b));
-            let is_users = world.over.contains(&(a, b));
-            assert!(
-                is_on || is_users || !is_over(a, b),
-                "{how}: {a} is over {b}"
-            );
+            assert!(is_on || !is_over(a, b), "{how}: {a} is over {b}");
         }
         let place = |i: usize| (shown[i].1.x, shown[i].1.y);
         let has_size = sets.iter().any(|(_, set)| is_size(set));
@@ -1159,11 +1224,6 @@ mod tests {
         }
         let is_dragged = (0..3).any(is_dragged);
         // No gap comes of a size.
-        let is_beside = |a: &Rect, b: &Rect| {
-            let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
-            let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
-            x >= 0.0 && y >= 0.0 && x + y > 0.0
-        };
         let is_joined = |rects: &[Option<Rect>; 3]| {
             let pairs = [(0, 1), (0, 2), (1, 2)];
             let pairs = pairs.map(|(a, b)| Some(is_beside(&rects[a]?, &rects[b]?)));
@@ -1265,7 +1325,7 @@ mod tests {
     /// Whatever comes in whichever order, the page shows what the user has set of each output, or
     /// else how it is, and there is something to apply just when that is not the same. A scale
     /// that reads like it is the same, and one that is typed stays as it was typed. No output comes
-    /// to lie over another one that the user has not put there, and none is anywhere else than it
+    /// to lie over another one, wherever the user drags it, and none is anywhere else than it
     /// is on but for a drag or another size.
     // Mutation checks: keep what was applied, or refused, or what is on; take what is changed under
     // an Apply for applied, or for refused; revert to what is on, or forget the Apply, under one;
@@ -1311,6 +1371,8 @@ mod tests {
             Do::Drag(2, Spot::Left),
             Do::Drag(2, Spot::Right),
             Do::Drag(2, Spot::Back),
+            Do::Drag(2, Spot::Middle),
+            Do::Drag(2, Spot::Far),
             Do::Drag(1, Spot::Left),
             Do::Scale(0.5),
             Do::Switch(1),
@@ -1331,14 +1393,14 @@ mod tests {
     /// What the page once got wrong, and that takes more steps than there are above.
     #[test]
     fn what_was_set_is_known_from_what_comes_of_it() {
-        use Spot::{Back, Left};
+        use Spot::Left;
         let off = || {
             let mut heads = three();
             heads[2].enabled = false;
             heads[2].current_mode = None;
             heads
         };
-        let cases: [(&str, [Head; 3], &[Do]); 8] = [
+        let cases: [(&str, [Head; 3], &[Do]); 7] = [
             (
                 "switched on by others next to one with another scale",
                 off(),
@@ -1383,16 +1445,6 @@ mod tests {
                 &[Do::Scale(1.145), Do::Others(1), Do::Others(1)],
             ),
             (
-                "back where it is on, next to one that is smaller",
-                three(),
-                &[
-                    Do::Scale(2.0),
-                    Do::Drag(2, Back),
-                    Do::Others(1),
-                    Do::Others(1),
-                ],
-            ),
-            (
                 "dragged under an Apply",
                 three(),
                 &[
@@ -1411,7 +1463,8 @@ mod tests {
         for (name, heads, all) in cases {
             let mut world = World::new(heads);
             for what in all {
-                world = step(&mut m, &world, *what).expect(name);
+                let next = step(&mut m, &world, *what);
+                world = next.unwrap_or_else(|| panic!("{name}: {what:?} does nothing"));
                 check(&m, &world, &format!("{name}: {what:?}"));
             }
         }
@@ -1445,6 +1498,45 @@ mod tests {
         let places = state::edits(&page).into_iter().map(|edit| edit.position);
         let is = [(0, 0), (-3840, 0), (-1920, 0)].map(Some);
         assert_eq!(places.collect::<Vec<_>>(), is);
+    }
+
+    /// The pointer has the head as long as it is dragged, by the mapping of the press, and the
+    /// others stay where they are painted. It is let go of beside them, also when the pointer
+    /// left the canvas.
+    // Mutation checks: fit the mapping anew with each motion, or when something else is set; paint
+    // it where it will go; take the pointer's place outside the canvas.
+    #[test]
+    fn a_dragged_display_stays_at_the_pointer() {
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let st = &mut m.displays;
+        let mut heads = three()[..2].to_vec();
+        heads[1].x = 1920;
+        state::follow(st, &heads);
+        republish_view(st);
+        let paint = |st: &DisplaysState| {
+            let snapshot = canvas::DisplaysSnapshot::of(st);
+            canvas::scene(&snapshot, canvas::CANVAS_W, canvas::CANVAS_H).tiles
+        };
+        let before = paint(st);
+        let (x, y) = (before[1].rect.x + 5.0, before[1].rect.y + 5.0);
+        canvas::drag_began(st, x, y);
+        for step in 1..200 {
+            canvas::dragged(st, x - f64::from(step * 5), y + 7.0);
+            republish_view(st);
+            let now = paint(st);
+            assert_eq!(now[0].rect, before[0].rect, "{step}");
+            let to = (x - f64::from(step * 5)).max(0.0) - 5.0;
+            assert!((now[1].rect.x - to).abs() < 0.01, "{step}");
+            assert!((now[1].rect.y - before[1].rect.y - 7.0).abs() < 0.01);
+        }
+        canvas::drag_ended(st, x - 1000.0, y);
+        assert_eq!(edits(st)[1].position, Some((-1920, 0)));
+        republish_view(st);
+        assert_ne!(
+            paint(st)[0].rect,
+            before[0].rect,
+            "all of it is fitted again"
+        );
     }
 
     /// One that is off has no place to change, and one that is dragged back sets nothing.
@@ -1492,17 +1584,17 @@ mod tests {
         let (mut m, _workers) = crate::app::tests::test_model();
         let h1 = head("DP-1", true);
         let mut h2 = head("HDMI-A-1", true);
-        h2.x = 1920;
+        h2.y = 1080;
         m.displays.heads = vec![h1, h2];
         m.displays.selected = Some(1);
         m.outputs_available = true;
 
-        state::place(&mut m.displays, 1, (4000, 4000));
+        state::place(&mut m.displays, 1, (1920, 0));
         republish_view(&mut m.displays);
         let dragged_scale = m.displays.view.scale;
 
         revert(&mut m);
-        assert_eq!(edits(&m.displays)[1].position, Some((1920, 0)));
+        assert_eq!(edits(&m.displays)[1].position, Some((0, 1080)));
         assert!(!state::is_edited(&m.displays));
         assert_eq!(m.displays_status, "");
         assert!(

@@ -282,15 +282,14 @@ that but the person in front of it. So what the user can do does not depend on i
   names none. Who asked is told that it was given up once it cannot happen any more. What is
   left is a call that logind has and does not answer: that one may still happen, and they
   are told that. `icedtea-session logout` asks the compositor itself, not the daemon. If the
-  compositor crashes with that, before it answers or while it ends, whoever asked may go along
-  with the panel. So it leaves word in its lock file in `$XDG_RUNTIME_DIR`: the id of the login
-  session, and the unique bus name of the compositor that it asks. The daemon looks at the word
-  whenever there may be another compositor. If there is, the logout did not happen, and it tells
-  the user once, with a notice that stays. Until then the word stays, also over a restart of the
-  daemon. Without a daemon, whoever asked tells the user and takes the word back, as it does with
-  any other request that fails. The runtime directory goes with the last login of the user, but
-  not if they linger. So a word of another login is dropped, and `icedtea-session-start` drops
-  that of an earlier desktop in the same login.
+  compositor crashes with that, whoever asked tells the user, daemon or not, with a notice that
+  stays. But it may go along with the panel, or have its answer already. So it leaves word in its
+  lock file in `$XDG_RUNTIME_DIR`: when it asked, on the clock above, and the unique bus name of
+  the compositor. It holds the lock for as long as it sees to it itself. Once that is free, the
+  daemon looks at the word, whenever there may be another compositor. If there is, the logout did
+  not happen, and the daemon tells the user. A word counts for two minutes: a crash later than
+  that is another matter. `icedtea-session-start` drops that of an earlier desktop. A word that
+  cannot be written keeps nobody from logging out.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon

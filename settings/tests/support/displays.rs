@@ -263,7 +263,11 @@ impl SettingsDriver {
             screencopy,
             pointer,
             keyboard,
-            output: (w as u32, h as u32),
+            // The pointer goes all over them.
+            output: (
+                w as u32 * icedtea_harness::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
+                h as u32,
+            ),
             boot_background,
             page_root: page.to_string(),
             origin: (0, 0),
@@ -321,10 +325,12 @@ impl SettingsDriver {
     fn wait_for_first_frame(&mut self) {
         let started = Instant::now();
         while started.elapsed() < BOOT {
-            let frame = self.screencopy.capture();
-            let painted = (0..frame.height).step_by(4).any(|y| {
-                (0..frame.width).step_by(4).any(|x| {
-                    pixel_at(&frame, x, y).is_some_and(|px| !matches(px, self.boot_background))
+            // It may be on any of the outputs.
+            let painted = self.screencopy.capture_all().iter().any(|frame| {
+                (0..frame.height).step_by(4).any(|y| {
+                    (0..frame.width).step_by(4).any(|x| {
+                        pixel_at(frame, x, y).is_some_and(|px| !matches(px, self.boot_background))
+                    })
                 })
             });
             if painted {

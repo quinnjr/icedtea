@@ -191,7 +191,7 @@ State { windows, workspaces, outputs, seat }
 
 ### Rendering
 
-In order: wallpaper (image stretched/tiled or solid color from config) →
+In order: wallpaper (image that fills the output, cropped at its edges to keep its shape, or solid color from config) →
 client surfaces with SSD title bars → transient overlays (snap preview).
 HiDPI handled via output scale; per-output scene graphs.
 
@@ -206,7 +206,8 @@ bars match the shell.
 ### Input and focus
 
 One focused window per workspace; clicks focus and (per `raise_on_focus`)
-raise. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
+raise. A click on the title bar, a drag by it and the taskbar entry raise in
+any case. Pointer drag on an SSD title bar moves a window. Alt+Tab held cycles
 focus compositor-side; the shell renders the switcher; on release focus
 commits.
 

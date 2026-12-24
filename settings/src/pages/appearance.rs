@@ -5,7 +5,7 @@ use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
-    self as w, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
+    self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
 };
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
 use icedtea_ui::widgets::types::Orientation;
@@ -203,10 +203,18 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         0,
         "Bar position",
-        w::drop_down(&BAR_POSITIONS)
-            .selected(position)
-            .id("appearance_bar_position")
-            .on_selected(Msg::BarPositionSelected),
+        w::box_(
+            Orientation::Horizontal,
+            [
+                w::drop_down(&BAR_POSITIONS)
+                    .selected(position)
+                    .id("appearance_bar_position")
+                    .on_selected(Msg::BarPositionSelected),
+                w::label("Moves at the next login").id("appearance_bar_position_when"),
+            ],
+        )
+        .spacing(8)
+        .halign(Align::Start),
     ));
     children.extend(crate::pages::labeled_row(
         1,
@@ -263,11 +271,12 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         6,
         "Wallpaper",
-        w::entry(m.wallpaper_text())
-            .placeholder("/path/to/image.png")
-            .id("appearance_wallpaper_entry")
-            .hexpand(true)
-            .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        crate::pages::wide_field(
+            w::entry(m.wallpaper_text())
+                .placeholder("/path/to/image.png")
+                .id("appearance_wallpaper_entry")
+                .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        ),
     ));
     children.extend(crate::pages::wide_row(
         7,
@@ -354,6 +363,7 @@ mod tests {
         let ids = ids_of(m);
         for id in [
             "appearance_bar_position",
+            "appearance_bar_position_when",
             "appearance_bar_height",
             "appearance_corner_radius",
             "appearance_background",

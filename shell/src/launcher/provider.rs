@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{DesktopIndex, RecencyStore, entry_score, field_score};
+use super::{DesktopIndex, RecencyStore, entry_score, field_score, name_score};
 
 pub use super::recent::parse_recent;
 
@@ -68,7 +68,7 @@ pub struct SearchResult {
     pub title: String,
     /// Secondary line (the exec, "Settings", the parent dir).
     pub subtitle: Option<String>,
-    /// Matcher score (0..=300).
+    /// Matcher score (0..=600).
     pub score: u32,
     /// Tie weight: apps use [`RecencyStore::adaptive_score`]; files use
     /// newest-first rank; settings use 0.
@@ -153,7 +153,7 @@ impl SearchProvider for SettingsProvider {
         SETTINGS_PAGES
             .iter()
             .filter_map(|(name, title)| {
-                let mut score = field_score(&title.to_lowercase(), &normalized);
+                let mut score = name_score(&title.to_lowercase(), &normalized);
                 score = score.max(field_score(name, &normalized));
                 if score == 0 && generic > 0 {
                     score = 25;
@@ -318,7 +318,7 @@ impl SearchProvider for FilesProvider {
             .iter()
             .enumerate()
             .filter_map(|(rank, file)| {
-                let mut score = field_score(&file.name.to_lowercase(), &normalized);
+                let mut score = name_score(&file.name.to_lowercase(), &normalized);
                 if score == 0 {
                     score = field_score(&file.path.to_string_lossy().to_lowercase(), &normalized);
                 }
@@ -624,7 +624,10 @@ mod tests {
         assert!(root.join(&icon).is_file(), "{icon}");
         let script = read("vagrant/provision-build.sh");
         let links = script.lines().find(|line| line.starts_with("for bin in "));
-        assert!(links.expect("the links").contains(&value("Exec=")));
+        let links = links.expect("the links");
+        assert!(links.contains(&value("Exec=")));
+        // The notices of the session say to run it.
+        assert!(links.contains(" registry;"), "{links}");
         for path in [
             "settings/data/icons/hicolor",
             "settings/data/org.icedtea.Settings.desktop",
@@ -662,6 +665,10 @@ mod tests {
         // A path-component query matches even when the file name does not.
         let by_dir = provider.search("home");
         assert_eq!(by_dir.len(), 2, "the directory component is searchable");
+        // Its name comes before the keyword of an app, and its directory does not.
+        // Mutation check: score the name of a file like its path.
+        let score = |hits: &[SearchResult]| hits.iter().map(|hit| hit.score).max();
+        assert!(score(&hits) > Some(300) && score(&by_dir) <= Some(300));
     }
 
     #[test]

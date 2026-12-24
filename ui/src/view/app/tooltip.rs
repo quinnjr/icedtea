@@ -199,7 +199,8 @@ fn build<Msg: Clone + 'static>(
         };
         let text = text.border_box;
         surface.size = (
-            px(text.width, [1, 3], MAX_SIZE.0),
+            // The layout has rounded the width of the text, which wraps where it gets less.
+            px(text.width + 1.0, [1, 3], MAX_SIZE.0),
             px(text.height, [0, 2], MAX_SIZE.1),
         );
     }

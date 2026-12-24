@@ -1843,7 +1843,7 @@ impl State {
     }
 
     /// Creates/updates one wallpaper buffer node per output from the
-    /// decoded image, stretched to fill (`render::wallpaper_dest`); removes
+    /// decoded image, cropped to fill (`render::wallpaper_source`); removes
     /// nodes for outputs that are gone. Idempotent -- calling this again
     /// with nothing changed just re-sets each node's position/size and
     /// re-lowers it, which are all no-ops on an already-correct scene.
@@ -1907,18 +1907,24 @@ impl State {
         // lowered inline because the lowering *order* is the whole
         // correctness question here -- see `wallpaper_lower_plan`.
         let mut created: Vec<wlr::BufferId> = Vec::new();
+        let size = img.dimensions();
+        let put = |node: wlr::BufferId, on: Rectangle| {
+            runtime.set_buffer_position(node, on.x, on.y);
+            runtime.set_buffer_dest_size(node, on.width, on.height);
+            let source = render::wallpaper_source(size, on);
+            if let Some(node) = runtime.buffer_node(node) {
+                runtime.set_scene_buffer_source_box(node, Some(source));
+            }
+        };
         for (index, surface) in &self.outputs {
-            let dest = render::wallpaper_dest(surface.geometry);
             if let Some(&node) = self.wallpaper_nodes.get(index) {
-                runtime.set_buffer_position(node, dest.x, dest.y);
-                runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                put(node, surface.geometry);
             } else {
                 // In a band, not at the scene's root: a locked session hides the
                 // bands.
                 match runtime.add_buffer_in_band(wlr::Band::Background, width, height, rgba) {
                     Some(node) => {
-                        runtime.set_buffer_position(node, dest.x, dest.y);
-                        runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                        put(node, surface.geometry);
                         created.push(node);
                         self.wallpaper_nodes.insert(*index, node);
                     }
@@ -4070,6 +4076,14 @@ impl State {
         self.window_manager.raise(id);
     }
 
+    /// Raise `id` as the user has asked for the window itself, by its title bar or its
+    /// taskbar entry, and not only for its content: whether the focus raises is no matter.
+    fn bring_forward(&mut self, id: WindowId) {
+        self.raise(id);
+        self.sync_hidden_bars();
+        self.restack_snap_preview();
+    }
+
     /// The visible windows from bottom to top as they are to be stacked where the
     /// focus raises — reverse focus-MRU, since [`WindowManager::windows`] yields
     /// most-recently-focused first. This is the order [`sync_scene`](Self::sync_scene)
@@ -5739,6 +5753,7 @@ impl State {
                 // happened.
                 self.release_layer_focus();
                 self.sync_focus_change(previous);
+                self.bring_forward(id);
             }
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
@@ -6819,6 +6834,9 @@ impl State {
         // through unconverted here; only the drag `grab_offset` below is a
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
+        if action != crate::decoration::DecorationAction::None {
+            self.bring_forward(id);
+        }
         if action == crate::decoration::DecorationAction::Move {
             self.begin_drag(id, geo, pointer);
         } else {
@@ -7072,6 +7090,7 @@ impl State {
             return;
         }
         self.sync_focus_change(previous);
+        self.bring_forward(id);
         self.begin_drag(id, geo, pointer);
         self.emit_pending();
     }
@@ -7123,11 +7142,10 @@ impl State {
         self.emit_pending();
     }
 
-    /// Have a window that opens larger than was made room for be all on its output, and no
-    /// larger than that.
-    fn fit_on_output(&mut self, id: WindowId) {
-        let (Some(w), Some(usable)) = (self.window_manager.get(id), self.usable_geo_for_pointer())
-        else {
+    /// Have a window that opens larger than was made room for be all on its output, which has
+    /// this much room, and no larger than that.
+    fn fit_on_output(&mut self, id: WindowId, usable: Option<Rectangle>) {
+        let (Some(w), Some(usable)) = (self.window_manager.get(id), usable) else {
             return;
         };
         if w.maximized || w.fullscreen {
@@ -8620,7 +8638,17 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.window_manager.set_mapped(window_id, true);
             self.sync_window_to_scene(window_id);
+            let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            let is = self.window_manager.get(window_id).map(|w| w.geometry);
+            // One that is no larger stays where the user has put it.
+            if let (Some(was), Some(is)) = (was, is)
+                && (is.width > was.width || is.height > was.height)
+            {
+                let on = self.output_for_window(was);
+                let usable = on.and_then(|on| self.outputs.get(&on)).map(|on| on.usable);
+                self.fit_on_output(window_id, usable);
+            }
             self.emit_pending();
             return;
         }
@@ -8649,7 +8677,7 @@ impl wlr::ToplevelHandler for State {
         // it rather than following it.
         if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
-            self.fit_on_output(window_id);
+            self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
     }
 
@@ -17113,6 +17141,56 @@ mod tests {
             }
             let last = open(&mut state, 4);
             assert_eq!(state.focused_id(), Some(last), "control");
+        }
+    }
+
+    /// Where the focus does not raise, the title bar and the taskbar entry of a window bring
+    /// it forward all the same. A click into its content only gives it the keyboard.
+    // Mutation checks: raise nowhere; raise at any press.
+    #[test]
+    fn a_title_bar_and_a_taskbar_entry_raise_whatever_the_focus_does() {
+        let below = Rectangle {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        let above = Rectangle {
+            x: 200,
+            y: 200,
+            ..below
+        };
+        let content = (110, 300);
+        let title = (120, 110);
+        for raises in [true, false] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [first, second] = [(1, below), (2, above)].map(|(n, at)| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.window_manager.set_geometry(id, at);
+                id
+            });
+            let top = |state: &State| state.window_manager.painted_windows().next().unwrap().id;
+            let reset = |state: &mut State| {
+                state.window_manager.focus(second).unwrap();
+                state.raise(second);
+            };
+            let press = |state: &mut State, pointer| {
+                state.handle_pointer(PointerEvent::Press { id: first, pointer });
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(state.focused_id(), Some(first), "{raises}");
+            };
+            reset(&mut state);
+            press(&mut state, content);
+            assert_eq!(top(&state) == first, raises, "into the content");
+            // Also of the one that has the keyboard already.
+            press(&mut state, title);
+            assert_eq!(top(&state), first, "{raises}, by the title bar");
+            reset(&mut state);
+            state.handle_command(crate::dbus::DbCommand::Focus(first));
+            assert_eq!(top(&state), first, "{raises}, by the taskbar");
         }
     }
 

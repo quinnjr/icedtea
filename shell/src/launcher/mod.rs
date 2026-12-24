@@ -174,7 +174,8 @@ impl RecencyStore {
 /// Fuzzy matcher over one index.
 ///
 /// Scoring per field (name, each keyword, exec basename), best field wins:
-/// exact 300 > prefix 200 > word-boundary 100 > substring 25.
+/// exact 300 > prefix 200 > word-boundary 100 > substring 25, and any match of the
+/// name before one of the other fields ([`name_score`]).
 /// Ties break on the adaptive recency weight
 /// ([`RecencyStore::adaptive_score`]), then case-insensitive name, then id.
 #[derive(Debug, Clone, Copy)]
@@ -246,11 +247,20 @@ fn field_score(field: &str, query: &str) -> u32 {
     }
 }
 
+/// [`field_score`] of what the menu shows a result as, which counts before all that it
+/// does not show.
+fn name_score(name: &str, query: &str) -> u32 {
+    match field_score(name, query) {
+        0 => 0,
+        score => 300 + score,
+    }
+}
+
 /// Best field score for one entry against a lowercased, non-empty query:
-/// the maximum of the display name, every keyword, and the exec basename.
+/// that of the display name, or else the best of the keywords and the exec basename.
 /// Shared by [`Matcher`] and the provider seam so app scoring stays one rule.
 pub(crate) fn entry_score(entry: &DesktopEntry, normalized: &str) -> u32 {
-    let mut best = field_score(&entry.name.to_lowercase(), normalized);
+    let mut best = name_score(&entry.name.to_lowercase(), normalized);
     for keyword in &entry.keywords {
         best = best.max(field_score(&keyword.to_lowercase(), normalized));
     }
@@ -686,6 +696,41 @@ mod tests {
             entry("y Fire tools", "firetools"),
         ]);
         assert_eq!(rank(&idx, "fire")[0].name, "x Firefox");
+    }
+
+    /// What the menu shows comes before what it does not, the start of a word before its
+    /// middle, and only then what is used most.
+    // Mutation checks: have a keyword count as much as a name; go by the use first.
+    #[test]
+    fn rank_prefers_the_name_to_the_keywords() {
+        let mut bulk = entry("Bulk Rename", "thunar-bulk-rename");
+        bulk.exec = "thunar --bulk-rename".into();
+        bulk.keywords = vec!["file".into(), "manager".into()];
+        let mut preferences = entry("Thunar Preferences", "thunar-settings");
+        preferences.keywords = vec!["settings".into()];
+        let idx = DesktopIndex::from_entries(vec![
+            bulk,
+            preferences,
+            entry("Profile editor", "profiles"),
+            entry("Thunar File Manager", "thunar"),
+            entry("icedtea Settings", "org.icedtea.Settings"),
+        ]);
+        let mut used = RecencyStore::default();
+        for id in ["thunar-bulk-rename", "thunar-settings", "profiles"] {
+            used.record(id);
+            used.record(id);
+        }
+        used.record("thunar");
+        let rank = |query: &str| -> Vec<&str> {
+            let all = Matcher::new(&idx).with_recency(&used).rank(query);
+            all.into_iter().map(|app| app.name.as_str()).collect()
+        };
+        assert_eq!(
+            rank("file"),
+            ["Thunar File Manager", "Profile editor", "Bulk Rename"]
+        );
+        assert_eq!(rank("settings"), ["icedtea Settings", "Thunar Preferences"]);
+        assert_eq!(rank("thunar").last(), Some(&"Bulk Rename"));
     }
 
     #[test]

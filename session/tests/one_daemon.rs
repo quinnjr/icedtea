@@ -107,6 +107,28 @@ impl Notifications {
     }
 }
 
+/// The same, and it takes a while to show one.
+struct Slow(Notifications);
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Slow {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app: &str,
+        replaces: u32,
+        icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: std::collections::HashMap<String, OwnedValue>,
+        timeout: i32,
+    ) -> u32 {
+        std::thread::sleep(Duration::from_secs(1));
+        (self.0).notify(app, replaces, icon, summary, body, actions, hints, timeout)
+    }
+}
+
 /// Which notifications were taken away.
 struct Closes(Arc<Mutex<Vec<u32>>>);
 
@@ -668,90 +690,309 @@ impl Crashes {
     }
 }
 
-/// The compositor crashes with a logout that the menu has asked for, which goes with the panel. The
-/// user hears of it once, when there is somebody to show it, also if the compositor had answered,
-/// or the daemon was not there by then. Nothing is said of a logout that did end an earlier login,
-/// or of one whose compositor is there yet.
+/// The state of the desktop for systemd once the compositor has crashed.
+struct Unit(&'static str);
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+impl Unit {
+    #[zbus(property)]
+    fn active_state(&self) -> &str {
+        self.0
+    }
+}
+
+struct Service(&'static str);
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Service")]
+impl Service {
+    #[zbus(property)]
+    fn result(&self) -> &str {
+        self.0
+    }
+}
+
+/// What becomes of whoever asked for a logout.
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    /// It goes with the panel, or the user ends it.
+    Killed,
+    /// It has its answer, and the compositor ends later.
+    Answered,
+    /// It waits, and sees the crash. There is a notification daemon for it all the time.
+    Waits,
+}
+
+/// A logout and what goes along with it.
+#[derive(Clone, Copy)]
+struct Logout {
+    asker: Asker,
+    /// The login session it was asked for in.
+    login: Option<&'static str>,
+    /// How many seconds before the crash it was asked for.
+    age: u64,
+    /// How long it takes until there is another compositor, if this one crashes.
+    crash: Option<u64>,
+    /// Whether the daemon ends before the crash, and is there again after it.
+    is_daemon_new: bool,
+    /// Whether the new compositor says how the screen is only when that changes.
+    is_silent: bool,
+    is_told: bool,
+}
+
+/// The user hears once of each logout that a crash took, when there is somebody to show it, from
+/// whoever is left. Nothing is said of one that has not come to an end, or of one long ago.
 // Mutation checks: leave no word of it, or take it back with the answer; do not look when there is
-// a compositor, or only when that says how the screen is; do not try again to show it; leave the word when it is told; go by neither the
-// login nor the compositor.
+// a compositor, or only when that says how the screen is; do not try again to show it; leave the
+// word when it is told; do not wait for whoever asked; go by neither the age nor the compositor;
+// have each look wait for the one before.
 #[test]
-fn a_logout_that_a_crash_took_is_told_of_once_the_desktop_is_back() {
+fn a_logout_that_a_crash_took_is_told_of_once() {
+    use Asker::{Answered, Killed, Waits};
+    let menu = Logout {
+        asker: Killed,
+        login: Some("c1"),
+        age: 0,
+        crash: Some(0),
+        is_daemon_new: false,
+        is_silent: false,
+        is_told: true,
+    };
+    let rows = [
+        ("menu", menu),
+        (
+            "4 s",
+            Logout {
+                crash: Some(4),
+                ..menu
+            },
+        ),
+        (
+            "9 s",
+            Logout {
+                crash: Some(9),
+                ..menu
+            },
+        ),
+        (
+            "another daemon",
+            Logout {
+                is_daemon_new: true,
+                ..menu
+            },
+        ),
+        (
+            "answered",
+            Logout {
+                asker: Answered,
+                ..menu
+            },
+        ),
+        (
+            "answered, another daemon",
+            Logout {
+                asker: Answered,
+                is_daemon_new: true,
+                ..menu
+            },
+        ),
+        (
+            "no login",
+            Logout {
+                login: None,
+                ..menu
+            },
+        ),
+        (
+            "ssh",
+            Logout {
+                login: Some("c7"),
+                ..menu
+            },
+        ),
+        (
+            "silent",
+            Logout {
+                is_silent: true,
+                ..menu
+            },
+        ),
+        (
+            "two tellers",
+            Logout {
+                asker: Waits,
+                ..menu
+            },
+        ),
+        (
+            "two tellers, 4 s",
+            Logout {
+                asker: Waits,
+                crash: Some(4),
+                ..menu
+            },
+        ),
+        ("a minute ago", Logout { age: 60, ..menu }),
+        // It hung, the user gave up, and it went on. That it crashes later is another matter.
+        (
+            "long ago",
+            Logout {
+                age: 121,
+                is_told: false,
+                ..menu
+            },
+        ),
+        (
+            "no crash",
+            Logout {
+                crash: None,
+                is_told: false,
+                ..menu
+            },
+        ),
+        (
+            "answered, no crash",
+            Logout {
+                asker: Answered,
+                crash: None,
+                is_told: false,
+                ..menu
+            },
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, row) in rows {
+            let named = std::thread::Builder::new().name(name.to_string());
+            named
+                .spawn_scoped(scope, move || lose(row))
+                .expect("a thread");
+        }
+    });
+}
+
+fn lose(row: Logout) {
     let Some(login) = Login::new() else {
         eprintln!("{SKIP_MARKER} no dbus-daemon");
         return;
     };
-    let word = login.dir.path().join("icedtea-session-Quit.lock");
-    std::fs::write(&word, "c0 :1.0").expect("write");
-    let has_word = || !std::fs::read(&word).expect("read").is_empty();
+    let path = |unit: &str| format!("/org/freedesktop/systemd1/unit/icedtea_2d{unit}");
+    let server = login.conn.object_server();
+    let served = server.at(path("session_2etarget"), Unit("active"));
+    assert!(served.expect("serve"));
+    let served = server.at(path("compositor_2eservice"), Service("signal"));
+    assert!(served.expect("serve"));
+    let named = login.conn.request_name("org.freedesktop.systemd1");
+    named.expect("a systemd");
+
     let (asked, is_asked) = std::sync::mpsc::channel();
     let compositor = |answers, is_silent| {
-        let path = icedtea_contract::COMPOSITOR_PATH;
         let crashes = Crashes {
             asked: Mutex::new(asked.clone()),
             answers,
             is_silent,
         };
         zbus::blocking::connection::Builder::address(login.bus.address.as_str())
-            .and_then(|builder| builder.serve_at(path, crashes))
+            .and_then(|builder| builder.serve_at(icedtea_contract::COMPOSITOR_PATH, crashes))
             .and_then(|builder| builder.name(icedtea_contract::COMPOSITOR_BUS_NAME))
             .and_then(|builder| builder.build())
             .expect("a compositor")
     };
-    let log_out = || {
-        let mut logout = login.command(Stdio::null());
-        let logout = Daemon(logout.arg("logout").spawn().expect("run it"));
-        let answer = is_asked.recv_timeout(Duration::from_secs(20));
-        answer.expect("it asks");
-        logout
+    let first = compositor(row.asker == Asker::Answered, false);
+    let mut daemon = Some(login.start());
+    wait_for("daemon", || login.inhibits() == 2);
+
+    let mut logout = login.command(Stdio::null());
+    match row.login {
+        Some(login) => logout.env("XDG_SESSION_ID", login),
+        None => logout.env_remove("XDG_SESSION_ID"),
     };
-    let first = compositor(false, false);
-    let daemon = login.start();
-    wait_for("end of the word of an earlier login", || !has_word());
-
-    // It goes with the panel.
-    drop(log_out());
-    first.close().expect("it crashes");
-    let second = compositor(true, false);
-    // The first try is over.
-    std::thread::sleep(Duration::from_secs(1));
-    let told = login.notifications();
-    let count = || told.0.lock().expect("lock").len();
-    wait_for("notice", || count() == 1);
-    assert_eq!(*told.0.lock().expect("lock"), ["Could not Log out"]);
-    wait_for("end of the word", || !has_word());
-
-    // It answers, and is there yet for a while.
-    assert!(log_out().0.wait().expect("it ends").success());
-    drop(daemon);
-    let daemon = login.start();
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(count() == 1 && has_word(), "it is not over");
-    drop(daemon);
-    second.close().expect("it crashes");
-    let third = compositor(true, false);
-    let _daemon = login.start();
-    wait_for("notice", || count() == 2);
-    wait_for("end of the word", || !has_word());
-
-    assert!(log_out().0.wait().expect("it ends").success());
-    third.close().expect("it crashes");
-    let fourth = compositor(true, true);
-    wait_for("notice", || {
+    let mut logout = Daemon(logout.arg("logout").spawn().expect("run it"));
+    let answer = is_asked.recv_timeout(Duration::from_secs(20));
+    answer.expect("it asks");
+    let waits = match row.asker {
+        Asker::Killed => None,
+        Asker::Answered => {
+            assert!(logout.0.wait().expect("it ends").success());
+            None
+        }
+        Asker::Waits => Some(&mut logout),
+    };
+    if waits.is_none() {
+        drop(logout);
+    }
+    let word = login.dir.path().join("icedtea-session-Quit.lock");
+    let read = || std::fs::read_to_string(&word).expect("read");
+    if row.age > 0 {
+        let was = read();
+        let (asked_at, compositor) = was.split_once(' ').expect("a word");
+        let asked_at = asked_at.parse::<u64>().expect("a time") - row.age;
+        std::fs::write(&word, format!("{asked_at} {compositor}")).expect("write");
+    }
+    if row.is_daemon_new {
+        daemon = None;
+    }
+    let told = (row.asker == Asker::Waits).then(|| {
+        let (told, path) = (Notifications::default(), "/org/freedesktop/Notifications");
+        assert!(server.at(path, Slow(told.clone())).expect("serve"));
+        let named = login.conn.request_name("org.freedesktop.Notifications");
+        named.expect("the notifications");
+        told
+    });
+    let second = match row.crash {
+        Some(after) => {
+            first.close().expect("it crashes");
+            std::thread::sleep(Duration::from_secs(after));
+            compositor(true, row.is_silent)
+        }
+        None => first,
+    };
+    let daemon = daemon.unwrap_or_else(|| login.start());
+    let changes = std::cell::Cell::new(0_u64);
+    let change = || {
+        changes.set(changes.get() + 1);
         let (path, iface) = (
             icedtea_contract::COMPOSITOR_PATH,
             icedtea_contract::COMPOSITOR_IFACE,
         );
-        let change = fourth.emit_signal(
-            None::<&str>,
-            path,
-            iface,
-            "SessionLockChanged",
-            &(1_u64, false),
-        );
+        let (name, locked) = ("SessionLockChanged", (changes.get(), false));
+        let change = second.emit_signal(None::<&str>, path, iface, name, &locked);
         change.expect("say it");
-        count() == 3
-    });
+    };
+    // The first try to tell is over by then.
+    std::thread::sleep(Duration::from_secs(1));
+    let tasks = format!("/proc/{}/task", daemon.0.id());
+    let threads = || std::fs::read_dir(&tasks).expect("its threads").count();
+    if row.is_silent || row.crash.is_none() {
+        change();
+        std::thread::sleep(Duration::from_secs(1));
+        let before = threads();
+        (0..10).for_each(|_| change());
+        // It gets to one or two of them in a second.
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(threads() < before + 5, "{before}, then {}", threads());
+    }
+    let told = told.unwrap_or_else(|| login.notifications());
+    let titles = || told.0.lock().expect("lock").clone();
+    if row.is_told {
+        wait_for("notice", || !titles().is_empty());
+        wait_for("end of the word", || read().is_empty());
+    }
+    // It tries again after 5 s.
+    std::thread::sleep(Duration::from_secs(6));
+    let expected: &[&str] = if row.is_told {
+        &["Could not Log out"]
+    } else {
+        &[]
+    };
+    assert_eq!(titles(), expected);
+    // One whose compositor is there may yet be lost.
+    assert_eq!(read().is_empty(), row.crash.is_some());
+    if row.is_silent {
+        // Those that came while it looked do not keep it from the next one.
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        std::fs::write(&word, format!("{} :1.0", now.tv_sec)).expect("write");
+        change();
+        wait_for("next notice", || titles().len() == 2);
+    }
 }
 
 /// Nobody can ask for a lock before the daemon hears logind, however long that takes.

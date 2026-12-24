@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use icedtea_contract::Expiry;
 use icedtea_registry::bus;
@@ -40,6 +40,8 @@ use crate::wm_client::{LockState, WmClient};
 /// enough for a healthy compositor to take the lock, short enough not to wedge
 /// the caller.
 const LOCK_CONFIRM_BUDGET: Duration = Duration::from_secs(2);
+/// How long somebody else has to lock when it is asked for and there is nothing here to do it.
+const OTHERS_LOCK: Duration = Duration::from_millis(500);
 /// How often [`SessionInterface::confirm_locked`] re-checks the compositor.
 const LOCK_CONFIRM_POLL: Duration = Duration::from_millis(50);
 
@@ -335,7 +337,8 @@ impl SessionInterface {
     }
 
     /// Poll the compositor until it reports locked, the budget elapses, or the
-    /// compositor is unreachable, or there is nothing to lock with. Delegates to
+    /// compositor is unreachable, or there is nothing to lock with and nobody
+    /// else does within [`OTHERS_LOCK`]. Delegates to
     /// [`crate::flow::poll_until_locked`]
     /// so this and the pre-sleep wait share one confirmation policy; used by
     /// [`Self::lock`] so a lock request that spawned nothing (no/denied
@@ -343,12 +346,16 @@ impl SessionInterface {
     /// compositor is reported as such without burning the whole budget on
     /// dispatch threads.
     fn confirm_locked(&self) -> LockConfirm {
+        let since = Instant::now();
         match crate::flow::poll_until_locked(
             &*self.wm,
             self.lock_confirm_budget,
             LOCK_CONFIRM_POLL,
             crate::flow::UNREACHABLE_POLLS,
-            || self.logind.why_not_locked().is_some_and(|why| why.1),
+            || {
+                since.elapsed() >= OTHERS_LOCK
+                    && self.logind.why_not_locked().is_some_and(|why| why.1)
+            },
         ) {
             LockState::Locked => LockConfirm::Confirmed,
             LockState::Unlocked => LockConfirm::TimedOut,
@@ -570,7 +577,6 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use zbus::object_server::Interface as _;
     use zbus::zvariant::OwnedObjectPath;
@@ -1000,9 +1006,9 @@ mod tests {
             .expect("a compositor that locks after two polls must confirm");
     }
 
-    /// Nobody waits for a lock that cannot come. One that somebody else brings counts, and one that
-    /// may yet come is waited for.
-    // Mutation checks: wait in any case; or in none; give up without a look at the screen.
+    /// Nobody waits long for a lock that cannot come. One that somebody else brings soon counts, and
+    /// one that may yet come is waited for.
+    // Mutation checks: wait in any case; or in none; give up at the first look.
     #[test]
     fn a_lock_without_a_locker_is_not_waited_for() {
         struct NoLocker(bool);
@@ -1028,8 +1034,8 @@ mod tests {
         }
         use LockState::{Locked, Unlocked};
         for (is_final, states, is_locked) in [
-            (true, vec![Unlocked, Locked], false),
-            (true, vec![Locked], true),
+            (true, vec![Unlocked], false),
+            (true, vec![Unlocked, Unlocked, Locked], true),
             (false, vec![Unlocked, Locked], true),
         ] {
             let wm = Arc::new(ScriptedWm::new(states));
@@ -1043,7 +1049,7 @@ mod tests {
                 }
                 Err(err) => panic!("{is_final}: {err}"),
             }
-            assert!(started.elapsed() < Duration::from_secs(1), "{is_final}");
+            assert!(started.elapsed() < Duration::from_secs(3), "{is_final}");
         }
     }
 

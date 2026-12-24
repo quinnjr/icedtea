@@ -1395,7 +1395,7 @@ fn escape_takes_a_drag_back() {
 }
 
 /// The preview of a snap is right below the window that is dragged, whether or not that is the
-/// topmost one, and stays there when the windows are put in order again.
+/// topmost one still, and stays there when the windows are put in order again.
 // Mutation checks: put it above all; raise the dragged one alone, or none; leave it after a
 // reload, which raises them all.
 #[test]
@@ -1431,7 +1431,7 @@ fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
             comp.settle();
         }
     };
-    // Without a raise the first one stays below the second, and is dragged from there.
+    // The drag brings the first one forward, and then the second one comes above it.
     for (raises, dragged, other) in [(true, "second", "first"), (false, "first", "second")] {
         let path = "/org/icedtea/behavior/raise_on_focus";
         registry.set(path, &Value::Bool(raises)).unwrap();
@@ -1450,6 +1450,13 @@ fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
         // The left half, with the window at its lower end.
         let to = (1, oh - 100);
         point(to.0, to.1, None);
+        if !raises {
+            let windows = comp.snapshot().windows;
+            let other = windows.iter().find(|window| window.title == other);
+            let id = other.expect("it is there").id;
+            comp.send(icedtea_compositor::dbus::DbCommand::Focus(id));
+            comp.settle();
+        }
         let mut is_grey = |x: i32, y: i32| {
             let rgb = screen.capture().rgb(x as usize, y as usize);
             rgb.iter().all(|c| c.abs_diff(0x80) <= 2)
@@ -1594,6 +1601,55 @@ fn a_large_window_opens_on_the_output() {
     first.detach();
     beside.detach();
     larger.detach();
+}
+
+/// So does a window that comes back larger. One that is no larger stays where the user has put
+/// it, over the edge too.
+// Mutation checks: leave it as it is; bring in any that comes back.
+#[test]
+fn a_window_that_comes_back_larger_is_on_the_output() {
+    let comp = Compositor::spawn();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let (width, height) = comp.output_size();
+    let frame = || comp.snapshot().windows[0].geometry;
+    let was = frame();
+
+    let (x, y) = (was.x + was.width / 2, was.y + was.height / 2);
+    let extent = (width as u32, height as u32);
+    pointer.motion_absolute(x.into(), y.into(), extent.0, extent.1);
+    let entered = client.wait_until(|c| c.last_pointer_serial().is_some());
+    assert!(entered, "the pointer is not on it");
+    let before = client.last_pointer_serial();
+    pointer.button(0x110, true);
+    assert!(client.wait_until(|c| c.last_pointer_serial() != before));
+    client.request_move(client.last_pointer_serial().expect("a press"));
+    pointer.motion_absolute((width - 100).into(), y.into(), extent.0, extent.1);
+    pointer.button(0x110, false);
+    comp.settle();
+    let put = frame();
+    assert!(
+        put.x + put.width > width,
+        "it is not over the edge: {put:?}"
+    );
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap();
+    comp.settle();
+    assert_eq!(frame(), put);
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap_drawn((width - 100, height - 100));
+    comp.settle();
+    let is = frame();
+    assert!(is.width >= width - 100, "{is:?}");
+    assert!(is.x >= 0 && is.x + is.width <= width, "{is:?}");
+    assert!(is.y >= 0 && is.y + is.height <= height, "{is:?}");
+    client.detach();
 }
 
 /// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
@@ -2482,6 +2538,28 @@ fn screencopy_of_empty_output_is_the_wallpaper_color() {
     assert!((pr as i32 - er).abs() <= 2, "R {pr} vs {er}");
     assert!((pg as i32 - eg).abs() <= 2, "G {pg} vs {eg}");
     assert!((pb as i32 - eb).abs() <= 2, "B {pb} vs {eb}");
+}
+
+/// A picture of another shape than the output is cropped at the sides, and not squeezed.
+// Mutation checks: set no source box; take the left part of it.
+#[test]
+fn a_wallpaper_keeps_its_shape() {
+    let comp = Compositor::spawn_with(|state| {
+        // Green in the middle, as wide as it is high, and red beside that.
+        let picture = image::RgbaImage::from_fn(400, 100, |x, _| match x {
+            150..250 => image::Rgba([0, 255, 0, 255]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        state.wallpaper.set_decoded(Some(picture));
+    });
+    let frame = icedtea_harness::ScreencopyClient::spawn(&comp.socket).capture();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let green = (0..width).filter(|x| frame.rgb(*x, height / 2)[1] > 200);
+    let green: Vec<usize> = green.collect();
+    let (from, to) = (green[0], green[green.len() - 1]);
+    // It is blended at the edges.
+    assert!(green.len().abs_diff(height) <= 10, "{} wide", green.len());
+    assert!((from + to).abs_diff(width) <= 4, "from {from} to {to}");
 }
 
 /// M4.3 Success Criterion 3: a capture taken with a mapped toplevel reflects

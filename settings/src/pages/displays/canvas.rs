@@ -52,13 +52,15 @@ pub struct DisplaysSnapshot {
     pub names: Vec<String>,
     /// The second label line: `"{w}x{h}"` when enabled, `"off"` when not.
     pub details: Vec<String>,
+    /// The mapping that stays during a drag.
+    pub view: Option<View>,
 }
 
 impl DisplaysSnapshot {
     /// Read the paintable state out of `st`.
     #[must_use]
     pub fn of(st: &DisplaysState) -> DisplaysSnapshot {
-        let (rects, enabled) = state::all_rects(st);
+        let (mut rects, enabled) = state::all_rects(st);
         // The GTK label: the edit's own mode when it names one, else the
         // rectangle's rounded logical size. A disabled head reads `off`.
         let detail = |(edit, rect): (HeadEdit, &Rect)| match (edit.enabled, edit.mode) {
@@ -72,12 +74,17 @@ impl DisplaysSnapshot {
             details.collect(),
         );
         let selected = st.selected.filter(|i| *i < st.heads.len());
+        let drag = st.drag.as_ref();
+        if let Some((rect, at)) = drag.and_then(|d| Some((rects.get_mut(d.head)?, d.at?))) {
+            *rect = at;
+        }
         DisplaysSnapshot {
             rects,
             enabled,
             selected,
             names,
             details,
+            view: drag.map(|_| st.view),
         }
     }
 }
@@ -111,7 +118,8 @@ pub struct CanvasScene {
 /// Fit `snap` into a `width` x `height` viewport and map every rectangle.
 #[must_use]
 pub fn scene(snap: &DisplaysSnapshot, width: f64, height: f64) -> CanvasScene {
-    let view = displays_canvas::compute_view(&snap.rects, width, height, state::CANVAS_MARGIN);
+    let fitted = || displays_canvas::compute_view(&snap.rects, width, height, state::CANVAS_MARGIN);
+    let view = snap.view.unwrap_or_else(fitted);
     let tiles = snap
         .rects
         .iter()
@@ -221,7 +229,9 @@ pub fn draw(
         canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(CANVAS_BG));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
-        for tile in &sc.tiles {
+        // The selected one, which may be dragged, is over the others.
+        let (last, first): (Vec<_>, Vec<_>) = sc.tiles.iter().partition(|tile| tile.selected);
+        for tile in first.into_iter().chain(last) {
             let r = UiRect::new(
                 rect.x + tile.rect.x as f32,
                 rect.y + tile.rect.y as f32,
@@ -308,14 +318,15 @@ pub fn drag_began(st: &mut DisplaysState, x: f64, y: f64) {
         origin: (x, y),
         start: (rects[head].x as i32, rects[head].y as i32),
         before: st.wishes.clone(),
+        at: None,
     });
 }
 
 /// Continue a drag at canvas point `(x, y)`.
 ///
 /// The canvas delta from the press point becomes a layout delta through the
-/// published view; the dragged head's own rectangle gives the width and height `snap` needs; the snap targets
-/// are the *other* enabled heads plus the origin.
+/// view that was published at the press, which stays for as long as the drag, as the paint
+/// has it: one that followed the drag would have the head run away from the pointer.
 pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
     let Some(drag) = st.drag.clone() else {
         return;
@@ -327,32 +338,38 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         st.drag = None;
         return;
     }
-    // `draw()` recomputes a fresh view from the live edits every frame, so the
-    // drag maths must read the latest view too — otherwise a moved head drifts
-    // out from under the cursor in multi-head layouts (a regression from the
-    // GTK page, which read the latest view). Recompute and republish `st.view`
-    // from the current edits before taking the delta, matching the
-    // draw-then-drag ordering.
     let (rects, enabled) = state::all_rects(st);
-    st.view = displays_canvas::compute_view(&rects, CANVAS_W, CANVAS_H, state::CANVAS_MARGIN);
-    let (dx, dy) = st
-        .view
-        .canvas_delta_to_layout(x - drag.origin.0, y - drag.origin.1);
-    let candidate = Rect {
-        x: f64::from(drag.start.0) + dx,
-        y: f64::from(drag.start.1) + dy,
-        ..rects[drag.head]
+    let at = |x: f64, y: f64| {
+        let by = (x - drag.origin.0, y - drag.origin.1);
+        let (dx, dy) = st.view.canvas_delta_to_layout(by.0, by.1);
+        Rect {
+            x: f64::from(drag.start.0) + dx,
+            y: f64::from(drag.start.1) + dy,
+            ..rects[drag.head]
+        }
     };
-    let others = rects.iter().zip(enabled).enumerate();
-    let others: Vec<Rect> = others
-        .filter(|(i, (_, enabled))| *enabled && *i != drag.head)
-        .map(|(_, (rect, _))| *rect)
-        .collect();
+    let candidate = at(x, y);
+    // The pointer may leave the canvas, and what is painted may not.
+    let painted = at(x.clamp(0.0, CANVAS_W), y.clamp(0.0, CANVAS_H));
     // A click alone places nothing, and a drag that ends where it began takes it back.
-    let is_drag = (x - drag.origin.0).hypot(y - drag.origin.1) > state::DRAG_THRESHOLD;
-    let at = displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD);
-    st.wishes = drag.before;
-    if is_drag && at != drag.start {
+    let is_drag =
+        enabled[drag.head] && (x - drag.origin.0).hypot(y - drag.origin.1) > state::DRAG_THRESHOLD;
+    // Nothing else of the wishes: the keys go on to the controls during a drag.
+    let name = &st.heads[drag.head].name;
+    let before = drag.before.heads.get(name);
+    if let Some(wish) = st.wishes.heads.get_mut(name) {
+        wish.place = before.and_then(|wish| wish.place);
+        if before.is_none() && *wish == state::Wish::default() {
+            st.wishes.heads.remove(name);
+        }
+    }
+    st.wishes.placed = drag.before.placed;
+    st.wishes.seen = drag.before.seen;
+    if let Some(now) = &mut st.drag {
+        now.at = is_drag.then_some(painted);
+    }
+    let at = state::beside(st, drag.head, (candidate.x, candidate.y));
+    if let Some(at) = at.filter(|at| is_drag && *at != drag.start) {
         state::place(st, drag.head, at);
     }
 }

@@ -247,6 +247,10 @@ ssh_user 'command -v icedtea-settings >/dev/null \
   && test -f /usr/local/share/icons/hicolor/scalable/apps/org.icedtea.Settings.svg' \
   || fail "icedtea-settings, its desktop file or its icon is not installed"
 
+# Notices about settings that are on no page of it say which `registry` command to run.
+ssh_user 'registry get-stored /org/icedtea/power/locker_command >/dev/null' \
+  || fail "the registry command is not installed, or does not work"
+
 # 4. Capture and assert the desktop is there.
 screenshot "$OUT/desktop.png"
 mean() { magick "$1" -colorspace Gray -format '%[fx:mean]' info:; }

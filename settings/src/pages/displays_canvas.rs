@@ -159,6 +159,24 @@ pub fn snap(dragged: Rect, others: &[Rect], threshold: f64) -> (i32, i32) {
     (snapped_x.round() as i32, snapped_y.round() as i32)
 }
 
+/// Where an output goes that the user lets go of at `dragged`: next to one of `others` and over
+/// none, as near as there is room, by its own width and height: of the edges of one that it is
+/// over, it goes to the one that its middle is towards. It snaps like in [`snap`], and may else
+/// be anywhere along an edge. There is no such place without others.
+pub fn dropped(dragged: Rect, others: &[Rect], threshold: f64) -> Option<(i32, i32)> {
+    let (x, y) = snap(dragged, others, threshold);
+    let at = Rect {
+        x: f64::from(x),
+        y: f64::from(y),
+        ..dragged
+    };
+    let (mut xs, mut ys) = candidates(at, others);
+    xs.push(at.x);
+    ys.push(at.y);
+    let to = nearest_of(&xs, &ys, at, others, (at.w.max(1.0), at.h.max(1.0)))?;
+    Some((to.x as i32, to.y as i32))
+}
+
 /// Where [`snap`] would have the left and the top edge of `dragged`.
 fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
     let mut x_candidates = vec![0.0_f64];
@@ -305,7 +323,17 @@ impl Rect {
 /// The place nearest `rect` that is next to one of `others`, and over none of them.
 pub fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
     let (xs, ys) = candidates(rect, others);
-    let ys = &ys;
+    nearest_of(&xs, &ys, rect, others, (1.0, 1.0))
+}
+
+/// The same, of the places with one of `xs` and one of `ys`, and with distances in `unit`s.
+fn nearest_of(
+    xs: &[f64],
+    ys: &[f64],
+    rect: Rect,
+    others: &[Rect],
+    unit: (f64, f64),
+) -> Option<Rect> {
     let all = xs.iter().flat_map(|x| {
         ys.iter().map(|y| Rect {
             x: *x,
@@ -313,7 +341,7 @@ pub fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
             ..rect
         })
     });
-    let distance = |to: &Rect| (to.x - rect.x).hypot(to.y - rect.y);
+    let distance = |to: &Rect| ((to.x - rect.x) / unit.0).hypot((to.y - rect.y) / unit.1);
     all.filter(|to| {
         let mut meets = others.iter().filter_map(|o| to.meets(o)).peekable();
         meets.peek().is_some() && meets.all(|how| how == Meets::Beside)
@@ -434,6 +462,34 @@ mod tests {
             "should snap to adjacency at the neighbour's right edge"
         );
         assert_eq!(y, 0, "should snap to top-edge alignment");
+    }
+
+    // Mutation checks: leave it where `snap` has it; go by the distance in px; have it only where
+    // edges are aligned; go by the first of the others alone.
+    #[test]
+    fn a_dropped_head_is_next_to_another_and_over_none() {
+        let one = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let two = Rect::new(1920.0, 0.0, 1280.0, 1024.0);
+        let cases = [
+            // Snapped, along an edge, over one, over both, far away, and at a corner.
+            ((3190.0, 10.0), (3200, 0)),
+            ((3190.0, 300.0), (3200, 300)),
+            ((-700.0, 300.0), (-800, 300)),
+            ((1500.0, 900.0), (1500, 1080)),
+            ((-25236.0, 5000.0), (-800, 1024)),
+            // Over most of one, and a little to the left.
+            ((-300.0, 0.0), (-800, 0)),
+            ((3200.0, 1024.0), (3200, 1080 - 600)),
+        ];
+        for ((x, y), to) in cases {
+            let dragged = Rect::new(x, y, 800.0, 600.0);
+            let is = dropped(dragged, &[one, two], 40.0);
+            assert_eq!(is, Some(to), "from {x}, {y}");
+        }
+        // The way up is shorter, but its middle is to the left.
+        let over = Rect { x: -246.0, ..one };
+        assert_eq!(dropped(over, &[one], 40.0), Some((-1920, 0)));
+        assert_eq!(dropped(one, &[], 40.0), None);
     }
 
     #[test]
