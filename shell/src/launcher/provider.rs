@@ -10,7 +10,7 @@
 //! the compositor spawn path is app-id-only (see the B1 spec's "Deferred
 //! work").
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,13 +26,13 @@ pub use icedtea_contract::{SETTINGS_APP_ID, SETTINGS_PAGES};
 /// per-open scan bounded on a large home directory.
 pub const MAX_FILE_RESULTS: usize = 200;
 
-/// Cap on the entries looked at in one folder, or in the recent list, of which
-/// the newest [`MAX_FILE_RESULTS`] are kept.
+/// Cap on the entries looked at in one folder, or at the end of the recent list,
+/// of which the newest [`MAX_FILE_RESULTS`] are kept.
 pub const MAX_SCANNED: usize = 5000;
 
 /// Cap on the bytes read from `recently-used.xbel`. The file is untrusted
-/// (any process may write it), so the whole-document read is bounded; a
-/// truncated document still parses its leading entries.
+/// (any process may write it), so the read is bounded: of a longer one the end
+/// is read, where the new entries are.
 pub const MAX_RECENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Which provider a result came from. Declaration order is the tie-rank
@@ -199,7 +199,8 @@ impl FilesProvider {
     /// Index every regular, non-hidden file directly under `dirs`, newest
     /// first, capped at `limit`. Unreadable dirs and entries are skipped.
     ///
-    /// No more than [`MAX_SCANNED`] of each dir are looked at, and symlinks are
+    /// No more than [`MAX_SCANNED`] of each dir are looked at, in the order of
+    /// the disk: where there are more, the newest may be missed. Symlinks are
     /// rejected (only regular files whose dirent is not a link), so a link
     /// cannot smuggle an out-of-root target into the index. The final sort
     /// in [`FilesProvider::from_entries`] still orders and caps the result.
@@ -234,39 +235,54 @@ impl FilesProvider {
     }
 
     /// Index the paths in a recent-files (`recently-used.xbel`) document,
-    /// newest first as the document lists them, capped at `limit`.
+    /// newest first, capped at `limit`.
     ///
     /// The document is untrusted input, so every candidate is confined to
     /// `$HOME`: hidden or `..` components, symlinks, non-regular files, and
     /// paths outside the home root are dropped. `root` is `home`, canonical. The disk is asked
-    /// for nothing that is outside by its path: it may be one that hangs.
-    fn from_recent_within(xbel: &str, limit: usize, home: &Path, root: &Path) -> Self {
+    /// for nothing that is outside by its path, or below one of `hung`: it may be one that hangs.
+    fn from_recent_within(
+        xbel: &str,
+        limit: usize,
+        home: &Path,
+        root: &Path,
+        hung: &[PathBuf],
+    ) -> Self {
+        let in_home = |path: &Path| {
+            let path = path.strip_prefix(home).or_else(|_| path.strip_prefix(root));
+            path.ok().map(Path::to_path_buf)
+        };
+        let hung: Vec<_> = hung.iter().filter_map(|dir| in_home(dir)).collect();
+        let is_asked = |path: PathBuf| !hung.iter().any(|dir| path.starts_with(dir));
         let entries = parse_recent(xbel, MAX_SCANNED)
             .into_iter()
-            .filter(|path| path.starts_with(home) || path.starts_with(root))
+            .filter(|path| in_home(path).is_some_and(is_asked))
             .filter_map(|path| file_entry_within(&path, root))
             .collect();
         Self::from_entries(entries, limit)
     }
 
-    /// The production index: the files in `dirs` plus those of the list at `recent`, merged and
-    /// capped. Only what is under `home`. Read-only; failures degrade to an empty provider.
-    pub fn index(dirs: &[PathBuf], recent: &Path, home: &Path) -> Self {
+    /// The files in `dirs`, capped. Only what is under `home`. Read-only; failures degrade to an
+    /// empty provider.
+    pub fn index(dirs: &[PathBuf], home: &Path) -> Self {
         let Ok(root) = std::fs::canonicalize(home) else {
             return Self::default();
         };
         let dirs = dirs.iter().filter_map(|dir| confined_to_home(dir, &root));
-        let mut merged = Self::scan(&dirs.collect::<Vec<_>>(), MAX_FILE_RESULTS);
-        if let Ok(bytes) = read_bounded(recent, MAX_RECENT_BYTES) {
-            let xbel = String::from_utf8_lossy(&bytes);
-            merged.merge(Self::from_recent_within(
-                &xbel,
-                MAX_FILE_RESULTS,
-                home,
-                &root,
-            ));
-        }
-        merged
+        Self::scan(&dirs.collect::<Vec<_>>(), MAX_FILE_RESULTS)
+    }
+
+    /// The same for those of the list at `recent`, wherever they are in `home` but below one of
+    /// `hung`. Any other may be on a disk that hangs too, and this with it.
+    pub fn recent(recent: &Path, home: &Path, hung: &[PathBuf]) -> Self {
+        let (Ok(root), Ok(bytes)) = (
+            std::fs::canonicalize(home),
+            read_end(recent, MAX_RECENT_BYTES),
+        ) else {
+            return Self::default();
+        };
+        let xbel = String::from_utf8_lossy(&bytes);
+        Self::from_recent_within(&xbel, MAX_FILE_RESULTS, home, &root, hung)
     }
 
     /// Dedupe by path (keeping the newest mtime), sort newest-mtime first
@@ -288,7 +304,7 @@ impl FilesProvider {
         Self { entries }
     }
 
-    fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: Self) {
         let mut all = self.entries.clone();
         all.extend(other.entries);
         *self = Self::from_entries(all, MAX_FILE_RESULTS);
@@ -380,16 +396,29 @@ fn confined_to_home(dir: &Path, home: &Path) -> Option<PathBuf> {
     (canonical.is_dir() && canonical.starts_with(home)).then_some(canonical)
 }
 
-/// The start of the file at `path`, as anybody may have written it. Not of a pipe, which would be
-/// waited for.
+/// The start of the file at `path`, as anybody may have written it.
 pub(super) fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_file(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The end of it.
+fn read_end(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = open_file(path)?;
+    let start = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Not a pipe, which would be waited for.
+fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(std::io::Error::other("not a file"));
     }
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(path)?;
-    file.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    std::fs::File::open(path)
 }
 
 /// The recent-files document path: `$XDG_DATA_HOME/recently-used.xbel`,
@@ -497,11 +526,21 @@ mod tests {
         let root = std::fs::canonicalize(&dir).unwrap();
         for provider in [
             FilesProvider::scan(&[one, two], 2),
-            FilesProvider::from_recent_within(&xbel, 2, &dir, &root),
+            FilesProvider::from_recent_within(&xbel, 2, &dir, &root, &[]),
         ] {
             assert_eq!(provider.len(), 2);
             assert_eq!(provider.search("new").len(), 1);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_long_list_is_read() {
+        let dir = tmpdir();
+        let list = dir.join("list");
+        std::fs::write(&list, b"old new").unwrap();
+        assert_eq!(read_end(&list, 3).unwrap(), b"new");
+        assert_eq!(read_end(&list, 100).unwrap(), b"old new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -520,9 +559,14 @@ mod tests {
         }
         let found = |by: &Path| {
             let xbel = format!("<bookmark href=\"file://{}/notes\"/>", by.display());
-            FilesProvider::from_recent_within(&xbel, 10, &home, &root).len()
+            let found = |hung| {
+                FilesProvider::from_recent_within(&xbel, 10, &home, &root, &[home.join(hung)]).len()
+            };
+            // The last is below one that hangs, by whichever name.
+            [found("note"), found("notes")]
         };
-        assert_eq!([&home, &root, &other].map(|by| found(by)), [1, 1, 0]);
+        let found = [&home, &root, &other].map(|by| found(by));
+        assert_eq!(found, [[1, 0], [1, 0], [0, 0]]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -556,7 +600,7 @@ mod tests {
             dir_target.display(),
         );
         let root = std::fs::canonicalize(&root).unwrap();
-        let provider = FilesProvider::from_recent_within(&xbel, 10, &root, &root);
+        let provider = FilesProvider::from_recent_within(&xbel, 10, &root, &root, &[]);
         assert_eq!(provider.len(), 1, "only the plain regular file survives");
         assert!(
             provider
