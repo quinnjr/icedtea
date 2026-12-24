@@ -147,11 +147,10 @@ END
   install -Dm644 settings/data/org.icedtea.Settings.desktop -t "$pkgdir/usr/share/applications"
   install -d "$pkgdir/usr/share/icons"
   cp -r --no-preserve=ownership,mode {shell,settings}/data/icons/hicolor "$pkgdir/usr/share/icons/"
-  # Who answers for the portals, once the shell tells light from dark.
-  if [[ -d session/launch/portal ]]; then
-    install -Dm644 session/launch/portal/icedtea.portal -t "$pkgdir/usr/share/xdg-desktop-portal/portals"
-    install -Dm644 session/launch/portal/icedtea-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal"
-  fi
+  # Who answers for the portals, and those of our own.
+  install -Dm644 session/launch/portal/icedtea-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal"
+  find session/launch/portal -name '*.portal' \
+    -exec install -Dm644 -t "$pkgdir/usr/share/xdg-desktop-portal/portals" {} +
 
   # Arch has the texts of the other licences.
   install -Dm644 LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
@@ -191,14 +190,13 @@ package_icedtea-theming-git() {
   cd icedtea/packaging/theming
   install -Dm644 90_icedtea.gschema.override -t "$pkgdir/usr/share/glib-2.0/schemas"
   install -Dm644 alacritty/*.toml -t "$pkgdir/usr/share/icedtea/alacritty"
-  install -Dm644 xdg/alacritty/alacritty.toml -t "$pkgdir/usr/share/icedtea/xdg/alacritty"
+  install -Dm644 xdg/alacritty.toml -t "$pkgdir/usr/share/icedtea/xdg"
   install -Dm644 xdg/foot/foot.ini -t "$pkgdir/usr/share/icedtea/xdg/foot"
-  # The units that start programs: Super+Return and the start menu, files opened
-  # from the menu, and files opened in Thunar.
-  local unit
-  for unit in compositor shell thunar; do
-    install -Dm644 session-env.conf "$pkgdir/usr/lib/systemd/user/icedtea-$unit.service.d/20-theming.conf"
-  done
+  install -Dm755 session-env -t "$pkgdir/usr/lib/icedtea"
+  install -Dm644 icedtea-theming.service -t "$pkgdir/usr/lib/systemd/user"
+  # A package's way to add to the session: the target takes in what is there.
+  install -d "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
+  ln -s ../icedtea-theming.service -t "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
 
   install -Dm644 ../../LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
 }
@@ -239,6 +237,7 @@ package_icedtea-desktop-git() {
     # In the background.
     gnome-keyring
     mate-polkit
+    slurp # with which xdg-desktop-portal-wlr asks for the screen to share
     xdg-desktop-portal-wlr
     xdg-terminal-exec
     xorg-xwayland
@@ -270,7 +269,6 @@ package_icedtea-desktop-git() {
     '7zip: 7z archives in Engrampa'
     'unrar: RAR archives in Engrampa'
     'cups-pk-helper: change printers without being root'
-    'slurp: choose the screen to share'
     'wdm-gtk-greeter: GTK 4 login screen (AUR)'
     'wdm-webkit-greeter: login screen with themes in HTML and CSS (AUR)'
     'swaylock: lock the screen (set it as locker_command)'
@@ -279,16 +277,17 @@ package_icedtea-desktop-git() {
   conflicts=(icedtea-desktop)
 
   cd icedtea/packaging
+  local units="$pkgdir/usr/lib/systemd/user"
   install -Dm644 desktop/icedtea-mimeapps.list -t "$pkgdir/usr/share/applications"
   install -Dm644 desktop/icedtea-xdg-terminals.list -t "$pkgdir/usr/share/xdg-terminal-exec"
   install -Dm644 desktop/xdg/Thunar/uca.xml -t "$pkgdir/usr/share/icedtea/xdg/Thunar"
-  install -Dm644 desktop/units/*.service -t "$pkgdir/usr/lib/systemd/user"
-  # A package's way to add to the session: the target takes in what is here.
-  local unit
-  install -d "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
-  for unit in desktop/units/*.service; do
-    ln -s "../${unit##*/}" -t "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
-  done
+  install -Dm644 desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/thunar-volman.xml \
+    -t "$pkgdir/usr/share/icedtea/xdg/xfce4/xfconf/xfce-perchannel-xml"
+  install -Dm644 desktop/units/icedtea-polkit-agent.service -t "$units"
+  install -d "$units/icedtea-session.target.wants"
+  ln -s ../icedtea-polkit-agent.service -t "$units/icedtea-session.target.wants"
+  install -Dm644 desktop/session/target.conf "$units/icedtea-session.target.d/20-desktop.conf"
+  install -Dm644 desktop/session/wayland-env.conf "$units/icedtea-wayland-env.service.d/20-desktop.conf"
 
   install -Dm644 ../LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
 }

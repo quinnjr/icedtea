@@ -89,28 +89,37 @@ display managers do not offer it under X11.
 
 `packaging/arch` builds three packages from the `develop` branch:
 
-```sh
-cd packaging/arch
-makepkg -si
-```
-
 | Package | What it is |
 |---------|------------|
 | `icedtea-git` | The desktop itself. |
 | `icedtea-theming-git` | One look for GTK 3 and 4, Qt and terminals, in icedtea sessions only. |
 | `icedtea-desktop-git` | Programs and services for a full desktop. Needs the other two. |
 
-No service is enabled. For networks, Bluetooth, power modes and printing:
+The full desktop uses [wdm](https://github.com/quinnjr/wdm) as the login manager.
+It is in the AUR, where `makepkg` does not look, so it comes first:
+
+```sh
+for package in wdm-greeter wdm-wayland; do
+    git clone "https://aur.archlinux.org/$package.git"
+    (cd "$package" && makepkg -si)
+done
+cd packaging/arch
+makepkg -si
+```
+
+For the desktop alone, without wdm and the programs:
+
+```sh
+cd packaging/arch
+makepkg -s
+sudo pacman -U icedtea-git-*.pkg.tar.zst
+```
+
+No service is enabled. For networks, Bluetooth, power modes and printing, and to
+log in with wdm from the next start on:
 
 ```sh
 sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon cups.socket
-```
-
-`icedtea-desktop-git` uses [wdm](https://github.com/quinnjr/wdm) as the login
-manager. It is in the AUR, where `makepkg` does not look, so install
-`wdm-wayland` and `wdm-greeter` first. To log in with it from the next start on:
-
-```sh
 sudo systemctl enable wdm
 ```
 
