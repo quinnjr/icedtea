@@ -9,9 +9,8 @@
 //! and user chip, a left icon rail with power at its bottom, then the
 //! mode-dispatched content: the pinned grid + tiles, or the A–Z list).
 //!
-//! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`
-//! (logout takes the compositor quit path); every failure surfaces as
-//! `status`, never silently.
+//! The power row invokes the `icedtea-session` CLI per `launcher::power_argv`;
+//! every failure surfaces as `status`, never silently.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1477,8 +1476,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::OpenHome => m.open_home(),
         LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
-        // [`power_argv`], except logout, which takes the compositor quit
-        // path. A failed call surfaces as `m.status`, never silently;
+        // [`power_argv`]. A failed call surfaces as `m.status`, never silently;
         // a success dismisses the menu (the session is going away, or the
         // locker covers it).
         LauncherMsg::Power(action) => handle_power(m, action),
@@ -1521,12 +1519,10 @@ fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
     }
 }
 
-/// One power action (extracted from [`update`]): the `icedtea-session` CLI
-/// route goes through [`power_argv`] and `power_run`, logout takes the
-/// compositor quit path.
+/// One power action (extracted from [`update`]), through [`power_argv`] and
+/// `power_run`, on a thread of its own.
 /// Logout needs a confirm press — the first arms, which the flyout's row
-/// shows, the second quits — and a refused quit (`false`, a dead bus) is a
-/// logout-failed status, never a silent dismissal. A failure closes the
+/// shows, the second quits. A failure closes the
 /// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
     // A lock does no harm along with any other, or late. It waits for as long as it takes, and
@@ -1537,59 +1533,43 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
         m.status = Some(power_waiting_message(waits_for));
         return m.close_menu();
     }
-    match power_argv(action) {
-        // The `icedtea-session` CLI owns the org.icedtea.Session call;
-        // `power_run` stays as the injection seam for tests.
-        Some((program, args)) => {
-            let run = m.power_run;
-            let power = PowerLine::clone(&m.power);
-            let ask = move || {
-                let answer = run(program, args).map_err(|err| power_failure(action, &err));
-                if let Err(text) = &answer {
-                    tracing::warn!(%text, "a power action failed");
-                }
-                let mut power = power.lock().unwrap_or_else(|e| e.into_inner());
-                if !is_lock {
-                    power.waits_for = None;
-                }
-                // The menu may be gone by now.
-                if let Some(answers) = &power.answers {
-                    let _ = answers.send(LauncherMsg::PowerAnswered(action, answer));
-                }
-            };
-            let thread = std::thread::Builder::new().name("launcher-power".into());
-            // Held until it is noted, as the answer may come at once.
-            let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
-            match thread.spawn(ask) {
-                Ok(_) => {
-                    if !is_lock {
-                        power.waits_for = Some(action);
-                    }
-                    m.asked_power = true;
-                    m.status = Some(power_waiting_message(action));
-                }
-                Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
-            }
-            drop(power);
-            m.close_menu()
-        }
-        // Logout: the compositor quit path, never a shell-out.
-        None => {
-            if !m.logout_armed.replace(true) {
-                return Cmd::None;
-            }
-            m.logout_armed.set(false);
-            if m.wm.quit() {
-                m.close()
-            } else {
-                m.status = Some(power_error_message(
-                    action,
-                    "the compositor did not respond",
-                ));
-                m.close_menu()
-            }
-        }
+    if action == PowerAction::Logout && !m.logout_armed.replace(true) {
+        return Cmd::None;
     }
+    m.logout_armed.set(false);
+    let (program, args) = power_argv(action);
+    // `power_run` stays as the injection seam for tests.
+    let run = m.power_run;
+    let power = PowerLine::clone(&m.power);
+    let ask = move || {
+        let answer = run(program, args).map_err(|err| power_failure(action, &err));
+        if let Err(text) = &answer {
+            tracing::warn!(%text, "a power action failed");
+        }
+        let mut power = power.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_lock {
+            power.waits_for = None;
+        }
+        // The menu may be gone by now.
+        if let Some(answers) = &power.answers {
+            let _ = answers.send(LauncherMsg::PowerAnswered(action, answer));
+        }
+    };
+    let thread = std::thread::Builder::new().name("launcher-power".into());
+    // Held until it is noted, as the answer may come at once.
+    let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
+    match thread.spawn(ask) {
+        Ok(_) => {
+            if !is_lock {
+                power.waits_for = Some(action);
+            }
+            m.asked_power = true;
+            m.status = Some(power_waiting_message(action));
+        }
+        Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
+    }
+    drop(power);
+    m.close_menu()
 }
 
 /// One line of the keyboard's map: a list row, or a row of tiles.
@@ -2881,8 +2861,8 @@ fn menu_item(icon: Option<&str>, name: &str) -> View<LauncherMsg> {
 /// The power flyout's rows: lock / log out / suspend / restart / shut down,
 /// each an icon and a name. View-only: each folds `LauncherMsg::Power`,
 /// which [`update`] routes through [`power_argv`] (the `icedtea-session`
-/// CLI via `power_run`, logout via the compositor quit path with a confirm
-/// press, which its own row asks for once `logout_armed`); every failure
+/// CLI via `power_run`), logout with a confirm press, which its own row asks
+/// for once `logout_armed`; every failure
 /// surfaces as `status`, never silently.
 fn power_rows(logout_armed: bool) -> Vec<View<LauncherMsg>> {
     [
@@ -3402,11 +3382,10 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/panel.rs`'s unit tests —
     /// threading genuinely differs, so no structural unification). Each
     /// must implement every [`CompositorCommands`] method: `focus_window`,
-    /// `close_window`, `set_workspace`, `spawn_app`, `quit`.
+    /// `close_window`, `set_workspace`, `spawn_app`.
     struct MockWm {
         spawns: RefCell<Vec<String>>,
         succeed: Cell<bool>,
-        quits: Cell<u32>,
     }
 
     impl MockWm {
@@ -3414,7 +3393,6 @@ mod tests {
             Self {
                 spawns: RefCell::new(Vec::new()),
                 succeed: Cell::new(true),
-                quits: Cell::new(0),
             }
         }
 
@@ -3422,7 +3400,6 @@ mod tests {
             Self {
                 spawns: RefCell::new(Vec::new()),
                 succeed: Cell::new(false),
-                quits: Cell::new(0),
             }
         }
     }
@@ -3433,10 +3410,6 @@ mod tests {
         fn set_workspace(&self, _id: u32) {}
         fn spawn_app(&self, app_id: &str) -> bool {
             self.spawns.borrow_mut().push(app_id.to_string());
-            self.succeed.get()
-        }
-        fn quit(&self) -> bool {
-            self.quits.set(self.quits.get() + 1);
             self.succeed.get()
         }
     }
@@ -3493,6 +3466,8 @@ mod tests {
     fn seeded() -> (LauncherModel, Rc<MockWm>) {
         let wm = Rc::new(MockWm::ok());
         let mut m = LauncherModel::new(wm.clone());
+        // Never the real one.
+        m.power_run = ok_power;
         m.index = DesktopIndex::from_entries(vec![
             entry("firefox", "Firefox"),
             entry("firetools", "Fire Tools"),
@@ -4441,7 +4416,6 @@ mod tests {
             let _ = update(&mut second, LauncherMsg::Power(PowerAction::Logout));
             assert_eq!(second.status, waits);
         }
-        assert_eq!(wm.quits.get(), 0);
         MAY_END.store(1, Ordering::SeqCst);
         let cmd = update(&mut second, next(&inbox));
         assert!(
@@ -4478,7 +4452,7 @@ mod tests {
                 std::thread::park();
             }
         }
-        let (mut m, wm) = seeded();
+        let (mut m, _) = seeded();
         m.open = true;
         m.power_run = hangs;
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Lock));
@@ -4492,7 +4466,6 @@ mod tests {
             assert!(start.elapsed().as_secs() < 20, "it was not asked for");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(wm.quits.get(), 0);
     }
 
     #[test]
@@ -4761,25 +4734,21 @@ mod tests {
 
     #[test]
     fn power_logout_needs_a_confirm_press_then_quits_and_closes() {
-        let (mut m, wm) = seeded();
+        let (mut m, _) = seeded();
         m.open = true;
+        m.power_run = ok_power;
         // First press arms: no quit, and the menu stays open.
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 0, "the first press only arms");
+        assert!(!m.asked_power, "the first press only arms");
         assert!(m.open, "arming keeps the menu open");
         assert!(!quits(&cmd));
         assert!(m.logout_armed.get());
         // An intervening message disarms: the next press arms anew.
         let _ = update(&mut m, LauncherMsg::SearchChanged("x".into()));
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 0, "disarmed by the typing; arms again");
-        // Second consecutive press quits through the compositor path.
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert_eq!(wm.quits.get(), 1, "logout takes the compositor quit path");
-        assert!(
-            wm.spawns.borrow().is_empty(),
-            "no launch from the power row"
-        );
+        assert!(!m.asked_power, "disarmed by the typing; arms again");
+        // Second consecutive press quits.
+        let (_, cmd) = press_power(&mut m, PowerAction::Logout);
         assert!(!m.open, "logout dismisses the menu");
         assert!(quits(&cmd), "dismissal leaves the loop");
     }
@@ -4787,17 +4756,15 @@ mod tests {
     #[test]
     fn power_logout_refused_quit_reports_a_status_line_and_stays_open() {
         let (mut m, _) = seeded();
-        let failing = Rc::new(MockWm::failing());
-        m.wm = failing.clone();
+        m.power_run = denied_power;
         m.open = true;
         m.menu = Some(ContextMenu {
             target: MenuTarget::Power,
             anchor: (0.0, 0.0),
         });
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
+        let (_, cmd) = press_power(&mut m, PowerAction::Logout);
         assert!(m.menu.is_none(), "the flyout is not in the status' way");
-        assert_eq!(failing.quits.get(), 1, "the quit was attempted");
         assert!(m.open, "a refused logout keeps the menu open");
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
@@ -7033,7 +7000,7 @@ mod tests {
     // `power_rows`' relabelling, and the first press shows nothing.
     #[test]
     fn the_flyout_asks_for_the_second_press_exactly_while_it_is_armed() {
-        let (mut m, wm) = seeded();
+        let (mut m, _) = seeded();
         let logout = || LauncherMsg::Power(PowerAction::Logout);
         let _ = update(
             &mut m,
@@ -7073,8 +7040,8 @@ mod tests {
             let _ = update(&mut m, msg);
         }
         assert!(asks());
-        assert_eq!(wm.quits.get(), 0);
+        assert!(!m.asked_power);
         let _ = update(&mut m, logout());
-        assert_eq!(wm.quits.get(), 1);
+        assert!(m.asked_power);
     }
 }

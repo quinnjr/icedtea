@@ -41,14 +41,20 @@ fn connect_within(
     limit: Duration,
 ) -> zbus::Result<Connection> {
     // Dropped if it takes too long, and what there is of a connection with it.
-    let mut built = pin!(builder.method_timeout(call).build());
+    let built = within(limit, builder.method_timeout(call).build());
+    let built = built.unwrap_or_else(|| Err(std::io::Error::from(ErrorKind::TimedOut).into()));
+    built.map(Connection::from)
+}
+
+/// What comes of `work`, if it does within `limit`.
+pub fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
     let mut timer = async_io::Timer::after(limit);
     zbus::block_on(std::future::poll_fn(|cx| {
-        if let Poll::Ready(built) = built.as_mut().poll(cx) {
-            return Poll::Ready(built.map(Connection::from));
+        if let Poll::Ready(done) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
         }
-        let late = Pin::new(&mut timer).poll(cx);
-        late.map(|_| Err(std::io::Error::from(ErrorKind::TimedOut).into()))
+        Pin::new(&mut timer).poll(cx).map(|_| None)
     }))
 }
 

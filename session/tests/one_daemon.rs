@@ -306,9 +306,10 @@ fn a_slow_bus_is_waited_for() {
     use icedtea_session::service::{SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
     let name = Some(SESSION_BUS_NAME);
     let (path, interface) = (SESSION_PATH, Some(SESSION_IFACE));
+    let until = icedtea_contract::Expiry::of_now();
     let called = login
         .conn
-        .call_method(name, path, interface, "Suspend", &());
+        .call_method(name, path, interface, "Suspend", &until);
     // The logind here cannot, but it was asked.
     let Err(zbus::Error::MethodError(error, text, _)) = called else {
         panic!("{called:?}");

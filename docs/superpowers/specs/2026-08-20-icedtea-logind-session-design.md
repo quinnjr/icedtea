@@ -188,7 +188,9 @@ standalone daemon crate, a small compositor-side D-Bus addition, and a new
    Clipboard` conventions), with methods `Lock()`, `Suspend()`, `Hibernate()`,
    `PowerOff()`, `Reboot()`, `LogOut()`, and `IsLocked() -> bool` (mirrors
    `org.icedtea.WM`'s, kept for symmetry/convenience — either works since both
-   read the same underlying state). `LogOut()` forwards to `org.icedtea.WM`'s
+   read the same underlying state). (Since then: there is no `LogOut()`, as
+   `icedtea-session logout` calls the compositor itself, and the others take
+   until when they hold; see `2026-09-19-de-session-vm-design.md`.) `LogOut()` forwards to `org.icedtea.WM`'s
    existing `Quit()` (this daemon becomes a `WmProxy`-style client of
    `org.icedtea.WM`, `shell/src/wm_client.rs`'s pattern). This is exactly the
    backend the roadmap's **B1** app-launcher "power/session control row

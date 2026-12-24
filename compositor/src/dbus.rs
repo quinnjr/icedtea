@@ -68,7 +68,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, SeqEvent, Snapshot, WindowId};
+use icedtea_contract::{
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Event, Expiry, SeqEvent, Snapshot, WindowId,
+};
 use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
@@ -98,8 +100,9 @@ pub enum DbCommand {
     SetWorkspace(u32),
     MoveToWorkspace(WindowId, u32),
     ReloadConfig,
-    /// Asked for at this time. The loop may have hung since.
-    Quit(Instant),
+    /// Until when it holds, as the loop may have hung since, and who hears that the session
+    /// ends. If it does not, the sender is dropped.
+    Quit(Expiry, Sender<()>),
     GetState(Sender<Snapshot>),
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
@@ -498,6 +501,16 @@ impl CompositorInterface {
             .map_err(|_| zbus::fdo::Error::Failed("the compositor does not answer".into()))
     }
 
+    /// Have the loop end the session, if it gets to that in time.
+    fn quit_until(&self, until: Expiry) -> zbus::fdo::Result<()> {
+        let (reply, ends) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::Quit(until, reply));
+        // The loop may just have taken it at the last moment.
+        let left = until.left().unwrap_or_default() + Duration::from_secs(1);
+        ends.recv_timeout(left)
+            .map_err(|_| zbus::fdo::Error::TimedOut("the compositor did not get to it".into()))
+    }
+
     /// The path of the socket for lockers, which is opened if it is not there.
     fn open_locker_socket(&self) -> zbus::fdo::Result<String> {
         let failed = |why: String| zbus::fdo::Error::Failed(why);
@@ -744,11 +757,17 @@ impl CompositorInterface {
         }
         self.open_locker_socket()
     }
-    fn quit(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+    /// End the session. `TimedOut` is that it was asked for too long ago, or that the loop did
+    /// not get to it until then, and does not do it later either.
+    fn quit(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
         if !caller_is_self(&header) {
-            return;
+            return Err(zbus::fdo::Error::AccessDenied("not the same user".into()));
         }
-        self.send(DbCommand::Quit(Instant::now()));
+        self.quit_until(until)
     }
     /// Launch one allowlisted app by id. Synchronous round-trip like
     /// `get_state`: the main loop answers the moment it drains the
@@ -1172,15 +1191,44 @@ pub(crate) mod tests {
         );
     }
 
-    /// Pins the wire member the shell's logout path calls into (pinned on
-    /// that side by `compositor_client.rs`'s
-    /// `quit_member_matches_the_compositor_interface`): member `Quit`
-    /// taking no arguments and returning none. Generated from the live
+    /// Whoever asks hears that the session ends only if the loop has taken it. One that hangs
+    /// finds a request that is over.
+    // Mutation check: answer once it is on its way.
+    #[test]
+    fn a_logout_that_a_hung_loop_does_not_get_to_has_failed() {
+        let (cmd_tx, commands) = crossbeam_channel::unbounded();
+        let (_held, wake) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let iface = CompositorInterface {
+            cmd_tx,
+            wake,
+            reply_budget: SESSION_LOCK_REPLY_BUDGET,
+            locker_socket: Default::default(),
+        };
+        let late = iface.quit_until(Expiry::after(Duration::from_millis(50)));
+        assert!(
+            matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
+            "{late:?}"
+        );
+        let Ok(DbCommand::Quit(until, _)) = commands.try_recv() else {
+            panic!("it was not asked for");
+        };
+        assert_eq!(until.left(), None);
+
+        std::thread::spawn(move || {
+            if let Ok(DbCommand::Quit(_, reply)) = commands.recv() {
+                let _ = reply.send(());
+            }
+        });
+        iface.quit_until(Expiry::of_now()).expect("it is taken");
+    }
+
+    /// Pins the wire member `icedtea-session logout` calls into: member `Quit`
+    /// taking until when it holds and returning none. Generated from the live
     /// interface object, not a repeated literal — removing or renaming the
     /// method fails here instead of degrading to a silent no-method call
     /// (logout doing nothing) at runtime.
     #[test]
-    fn quit_is_exposed_as_quit_with_no_arguments() {
+    fn quit_is_exposed_as_quit_with_an_expiry() {
         let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
         let (_held, wake) =
             std::os::unix::net::UnixStream::pair().expect("wake pair for interface probe");
@@ -1198,8 +1246,10 @@ pub(crate) mod tests {
             .expect("Quit member present in introspection XML: {xml}");
         let body = &method[..method.find("</method>").unwrap_or(method.len())];
         assert!(
-            !body.contains("direction=\"in\"") && !body.contains("direction=\"out\""),
-            "Quit takes no arguments and returns nothing: {body}"
+            body.matches("direction=\"in\"").count() == 1
+                && body.contains("type=\"t\"")
+                && !body.contains("direction=\"out\""),
+            "Quit takes an expiry and returns nothing: {body}"
         );
     }
 

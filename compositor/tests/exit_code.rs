@@ -45,7 +45,7 @@ fn being_told_to_leave_is_not() {
             icedtea_contract::COMPOSITOR_PATH,
             Some(icedtea_contract::COMPOSITOR_IFACE),
             "Quit",
-            &(),
+            &icedtea_contract::Expiry::of_now(),
         )
     };
     wait_for("the compositor to take a call", || quit().ok());

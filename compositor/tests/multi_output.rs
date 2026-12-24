@@ -128,7 +128,8 @@ fn a_second_headless_output_is_tracked_with_a_layout_box() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -217,7 +218,8 @@ fn sync_wallpaper_nodes_removes_a_node_for_an_output_that_is_gone() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -333,7 +335,8 @@ fn a_disabled_output_can_be_re_enabled_within_a_session() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -442,7 +445,8 @@ fn output_commit_and_precommit_are_observed_per_output() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -545,7 +549,8 @@ fn disabling_every_output_keeps_at_least_one_active() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BOOT_SETTLE_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -693,7 +698,8 @@ fn output_commit_order_precommit_precedes_commit() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -854,7 +860,8 @@ fn output_damage_roundtrip_frame_commits_after_damage() {
         // Settle: the kicked frame recommits and the damage is delivered.
         std::thread::sleep(std::time::Duration::from_millis(DAMAGE_SETTLE_MS));
         let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&stim_wake);
     });
@@ -1009,7 +1016,8 @@ fn output_request_state_roundtrip_records_staged_mask() {
         // `OutputStateRequested` event is delivered.
         std::thread::sleep(std::time::Duration::from_millis(DAMAGE_SETTLE_MS));
         let _ = stim_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&stim_wake);
     });
@@ -1119,7 +1127,8 @@ fn an_output_that_is_powered_off_leaves_the_active_set() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(LONG_BACKSTOP_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -1217,7 +1226,8 @@ fn commit_and_damage_logs_stay_bounded_over_a_long_run() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(CAP_GUARD_RUN_MS));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -1291,7 +1301,8 @@ fn an_output_that_is_powered_off_and_on_keeps_its_scale_in_the_model() {
             power.set(true);
         });
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
         switched.is_ok()

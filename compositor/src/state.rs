@@ -5698,10 +5698,11 @@ impl State {
                 self.spawn_config_reload();
                 return Some(());
             }
-            DbCommand::Quit(asked) if asked.elapsed() < icedtea_contract::POWER_REQUEST_LASTS => {
+            DbCommand::Quit(until, reply) if until.left().is_some() => {
                 self.quitting = true;
+                let _ = reply.send(());
             }
-            DbCommand::Quit(_) => {
+            DbCommand::Quit(..) => {
                 tracing::warn!("not logging out, as that was asked for long ago");
             }
             DbCommand::SpawnApp { app_id, reply } => {
@@ -13866,14 +13867,15 @@ mod tests {
     fn handle_command_quit_sets_the_quitting_flag() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        // Mutation check: go by every one.
+        // Mutation checks: go by every one; answer for every one.
         let quit = crate::dbus::DbCommand::Quit;
-        let now = std::time::Instant::now();
-        let long_ago = now.checked_sub(icedtea_contract::POWER_REQUEST_LASTS);
-        let _ = state.handle_command(quit(long_ago.expect("the machine runs for longer")));
-        assert!(!state.quitting, "nobody expects that any more");
-        assert_eq!(state.handle_command(quit(now)), Some(()));
-        assert!(state.quitting);
+        for (time, ends) in [(0, false), (10, true)] {
+            let until = icedtea_contract::Expiry::after(std::time::Duration::from_secs(time));
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            assert_eq!(state.handle_command(quit(until, reply)), Some(()));
+            assert_eq!(state.quitting, ends, "nobody expects that any more");
+            assert_eq!(answer.recv().is_ok(), ends);
+        }
     }
 
     /// Reload audit (Step 3): a config with a new background color lands

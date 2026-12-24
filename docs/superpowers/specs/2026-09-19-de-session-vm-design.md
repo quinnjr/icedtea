@@ -239,9 +239,17 @@ that but the person in front of it. So what the user can do does not depend on i
   | Start menu, closing | not at all | a thread of the shell writes, and the next menu reads after that |
   | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
   | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
-  | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up: the request is withdrawn, so that the machine does not go off long after. One for a lock waits without limit |
+  | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up. One for a lock waits without limit |
 
   Who has yet to read a value never writes one.
+- *Nothing goes off late.* A request to suspend, hibernate, shut down, restart or log out
+  says until when it holds, 25 s from when it was made, on the clock that all processes share
+  and that goes on in sleep (`CLOCK_BOOTTIME`). Whoever carries it out looks at that last of
+  all: the daemon just before it asks logind, the compositor just before it ends. So it does
+  not matter who hangs on the way. One that names a later time is refused, and so is one that
+  names none. Who asked is told that it was given up once it cannot happen any more. What is
+  left is a call that logind has and does not answer: that one may still happen, and the menu
+  says so. `icedtea-session logout` asks the compositor itself, not the daemon.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon

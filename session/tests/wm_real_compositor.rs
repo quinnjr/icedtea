@@ -221,10 +221,13 @@ fn zbus_wm_client_tracks_the_real_compositor_lock_state_and_signal() {
         seen.lock().unwrap_or_else(|e| e.into_inner())
     );
 
-    // `quit()` last, when the harness is torn down with the rest of the test:
-    // it reports the call reached the bus, and the harness's own Drop sends a
-    // final `Quit` that actually stops the loop.
-    assert!(wm.quit(), "Quit must be issued to the real compositor");
+    // Last, as it ends the compositor.
+    let dir = tempfile::tempdir().expect("a directory");
+    let logout = std::process::Command::new(env!("CARGO_BIN_EXE_icedtea-session"))
+        .arg("logout")
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .status();
+    assert!(logout.expect("run it").success(), "it does not log out");
 
     quit.store(true, Ordering::SeqCst);
     drop(comp);

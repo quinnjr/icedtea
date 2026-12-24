@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
-use icedtea_session::logind::{LogindCall, RecordingLogind};
+use icedtea_session::logind::{LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::notice::Trouble;
 use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall, WmClient};
@@ -34,7 +34,7 @@ fn run(args: &[&str]) -> Output {
 /// Every subcommand reaches exactly one service method. The service runs
 /// in-process with recording seams on a private bus, and a client on that bus
 /// invokes each member in turn; the recorded call sequences must be exactly
-/// one call per subcommand (`LogOut` → `Quit`).
+/// one call per subcommand. `logout` is the compositor's.
 #[test]
 fn each_subcommand_reaches_exactly_one_service_call() {
     let Some(bus) = support::spawn() else {
@@ -53,41 +53,28 @@ fn each_subcommand_reaches_exactly_one_service_call() {
         .expect("private bus address")
         .build()
         .expect("client connects to the private bus");
-    let call = |member: &str| {
-        client
-            .call_method(
-                Some(SESSION_BUS_NAME),
-                SESSION_PATH,
-                Some(SESSION_IFACE),
-                member,
-                &(),
-            )
-            .unwrap_or_else(|err| panic!("call {member} failed: {err}"));
-    };
-
-    call("Lock");
-    call("Suspend");
-    call("Hibernate");
-    call("PowerOff");
-    call("Reboot");
-    call("LogOut");
-
-    assert_eq!(
-        logind.calls(),
-        vec![
-            LogindCall::Lock,
-            LogindCall::Suspend,
-            LogindCall::Hibernate,
-            LogindCall::PowerOff,
-            LogindCall::Reboot,
-        ],
-        "each power/lock subcommand reached logind exactly once"
-    );
-    assert_eq!(
-        wm.calls(),
-        vec![WmCall::IsLocked, WmCall::Quit],
-        "Lock confirmed against the compositor; LogOut forwarded to Quit"
-    );
+    let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+    let locked = client.call_method(name, SESSION_PATH, iface, "Lock", &());
+    locked.expect("it is locked");
+    assert_eq!(logind.calls(), [LogindCall::Lock]);
+    assert_eq!(wm.calls(), [WmCall::IsLocked]);
+    let actions = [
+        PowerAction::Suspend,
+        PowerAction::Hibernate,
+        PowerAction::PowerOff,
+        PowerAction::Reboot,
+    ];
+    for action in actions {
+        let member = action.member();
+        // As a caller from before the expiry, whose request could come late.
+        let old = client.call_method(name, SESSION_PATH, iface, member, &());
+        assert!(old.is_err(), "{member}");
+        let until = Expiry::of_now();
+        let done = client.call_method(name, SESSION_PATH, iface, member, &until);
+        done.unwrap_or_else(|err| panic!("call {member} failed: {err}"));
+    }
+    let calls = logind.calls();
+    assert_eq!(calls[1..], actions.map(LogindCall::Power));
 }
 
 #[test]
@@ -156,6 +143,26 @@ struct Compositor(Arc<AtomicBool>);
 impl Compositor {
     fn is_locked(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// It never gets to that.
+    async fn quit(&self, _until: Expiry) {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A daemon that could not have the machine suspended in time, or does not know.
+struct TooLate(bool);
+
+#[zbus::interface(name = "org.icedtea.Session")]
+impl TooLate {
+    fn suspend(&self, until: Expiry) -> zbus::fdo::Result<()> {
+        assert!(until.left().is_some(), "it is over at once");
+        let why = "logind is slow".to_string();
+        Err(match self.0 {
+            true => zbus::fdo::Error::TimedOut(why),
+            false => zbus::fdo::Error::NoReply(why),
+        })
     }
 }
 
@@ -321,10 +328,6 @@ impl WmClient for Screen {
         }
         self.is_locked.load(Ordering::SeqCst)
     }
-
-    fn quit(&self) -> bool {
-        false
-    }
 }
 
 fn count(logind: &RecordingLogind, call: &LogindCall) -> u32 {
@@ -380,7 +383,7 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     desktop.is_locked.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(count(&logind, &LogindCall::Lock), 1);
-    assert_eq!(count(&logind, &LogindCall::Suspend), 1);
+    assert_eq!(count(&logind, &LogindCall::Power(PowerAction::Suspend)), 1);
     // The next one is a new one.
     assert!(desktop.ask("lock").status().expect("run it").success());
     assert_eq!(count(&logind, &LogindCall::Lock), 2);
@@ -447,7 +450,7 @@ fn a_lock_fails_when_the_daemon_ends_with_the_request() {
 
 /// Nobody expects the machine to go off long after they asked for that. What the daemon did not
 /// get to in time it refuses, and the user knows.
-// Mutation checks: leave the connection open; wait as for a lock; say nothing.
+// Mutation checks: do not look at the expiry in the daemon; wait as for a lock; say nothing.
 #[test]
 fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     let Some(desktop) = Desktop::new() else {
@@ -471,11 +474,29 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     hangs.store(false, Ordering::SeqCst);
     // It is done after those before it.
     assert!(desktop.ask("suspend").status().expect("run it").success());
-    assert_eq!(logind.calls(), [LogindCall::Suspend]);
+    assert_eq!(logind.calls(), [LogindCall::Power(PowerAction::Suspend)]);
+}
+
+/// Only what does not happen any more is given up.
+// Mutation check: take one for the other.
+#[test]
+fn what_may_still_happen_is_not_given_up() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    for (is_over, code, says) in [
+        (true, SESSION_CLI_GAVE_UP, vec!["Suspend was given up"]),
+        (false, SESSION_CLI_NO_ANSWER, vec![]),
+    ] {
+        let _daemon = desktop.serve(TooLate(is_over));
+        let status = desktop.ask("suspend").status().expect("run it");
+        assert_eq!(status.code(), Some(i32::from(code)));
+        assert_eq!(desktop.shown(), says);
+    }
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.
-// Mutation check: withdraw it by ending, after the user was told.
+// Mutation check: tell the user before it is over.
 #[test]
 fn what_the_user_is_told_was_given_up_is_not_done_any_more() {
     let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(2)) else {
@@ -491,7 +512,7 @@ fn what_the_user_is_told_was_given_up_is_not_done_any_more() {
     hangs.store(false, Ordering::SeqCst);
     assert!(!ask.wait().expect("it ends").success());
     assert!(desktop.ask("suspend").status().expect("run it").success());
-    assert_eq!(logind.calls(), [LogindCall::Suspend]);
+    assert_eq!(logind.calls(), [LogindCall::Power(PowerAction::Suspend)]);
 }
 
 /// Whoever asks is told of the lock in one notification, whichever process it is. The daemon

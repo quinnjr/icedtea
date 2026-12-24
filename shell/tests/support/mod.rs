@@ -71,7 +71,7 @@ const POLL: Duration = Duration::from_millis(50);
 /// `shell/src/launcher_view.rs`'s unit tests, `shell/src/panel.rs`'s unit
 /// tests — threading genuinely differs, so no structural unification).
 /// Each must implement every `CompositorCommands` method: `focus_window`,
-/// `close_window`, `set_workspace`, `spawn_app`, `quit`.
+/// `close_window`, `set_workspace`, `spawn_app`.
 #[derive(Clone, Default)]
 pub struct MockWm {
     pub calls: Arc<Mutex<Vec<(String, u32)>>>,
@@ -102,13 +102,6 @@ impl CompositorCommands for MockWm {
             .lock()
             .expect("wm spawn calls")
             .push(app_id.to_string());
-        true
-    }
-    fn quit(&self) -> bool {
-        self.calls
-            .lock()
-            .expect("wm calls")
-            .push(("quit".into(), 0));
         true
     }
 }

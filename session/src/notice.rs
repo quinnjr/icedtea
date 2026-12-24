@@ -393,7 +393,7 @@ fn change_told(decide: impl FnOnce(&str) -> Option<Option<Trouble>>) -> zbus::Re
     Ok(())
 }
 
-/// Tell the user that the request for `member`, which is not for a lock, is withdrawn.
+/// Tell the user that the request for `member`, which is not for a lock, is over.
 ///
 /// # Errors
 ///

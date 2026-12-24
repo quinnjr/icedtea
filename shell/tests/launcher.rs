@@ -37,7 +37,7 @@ use support::{TempDir, settled};
 /// `shell/src/launcher_view.rs`'s unit tests, `shell/src/panel.rs`'s unit
 /// tests — threading genuinely differs, so no structural unification).
 /// Each must implement every `CompositorCommands` method: `focus_window`,
-/// `close_window`, `set_workspace`, `spawn_app`, `quit`.
+/// `close_window`, `set_workspace`, `spawn_app`.
 struct MockWm {
     spawns: RefCell<Vec<String>>,
     succeed: Cell<bool>,
@@ -49,9 +49,6 @@ impl CompositorCommands for MockWm {
     fn set_workspace(&self, _id: u32) {}
     fn spawn_app(&self, app_id: &str) -> bool {
         self.spawns.borrow_mut().push(app_id.to_string());
-        self.succeed.get()
-    }
-    fn quit(&self) -> bool {
         self.succeed.get()
     }
 }

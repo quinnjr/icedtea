@@ -17,8 +17,9 @@ use icedtea_registry::signals::Gap;
 use zbus::zvariant::OwnedObjectPath;
 
 use super::*;
-use crate::logind::INHIBIT_DELAY_MAX;
+use crate::logind::{INHIBIT_DELAY_MAX, PowerAction};
 use crate::world::{OTHER, World};
+use icedtea_contract::Expiry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
@@ -380,19 +381,7 @@ impl Logind for ModelLogind {
         Ok(())
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        unreachable!("nobody asks")
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        unreachable!("nobody asks")
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        unreachable!("nobody asks")
-    }
-
-    fn reboot(&self) -> io::Result<()> {
+    fn power(&self, _: PowerAction, _: Expiry) -> io::Result<()> {
         unreachable!("nobody asks")
     }
 }
@@ -430,10 +419,6 @@ impl WmClient for ModelWm {
                 compositor: model.crashes.get().to_string(),
             })
         })
-    }
-
-    fn quit(&self) -> bool {
-        false
     }
 }
 

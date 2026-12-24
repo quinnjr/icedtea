@@ -1,8 +1,7 @@
 //! The `org.icedtea.Compositor` client seam.
 //!
-//! The session daemon reads the compositor's lock state and asks it to end the
-//! session through [`WmClient`], so both actions are unit-testable with
-//! [`RecordingWm`] and no session bus. [`ZbusWmClient`] is the production
+//! The session daemon reads the compositor's lock state through [`WmClient`], so
+//! that is unit-testable with [`RecordingWm`] and no session bus. [`ZbusWmClient`] is the production
 //! adapter over `zbus::blocking::Connection::session()`, mirroring
 //! `shell/src/compositor_client.rs`'s `CompositorProxy`.
 
@@ -33,17 +32,12 @@ const LOCK_CHANGED_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// open indefinitely, defeating the 3s budget. 750ms keeps the worst case
 /// (`SLEEP_LOCK_BUDGET` + one in-flight call = 3.75s) under logind's 5s
 /// `InhibitDelayMaxSec`, and is ample for a healthy compositor's reply.
-/// `Quit` is bounded too: a wedged compositor must not hang the logout CLI.
 pub const COMPOSITOR_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// Wire member for [`WmClient::is_locked`], kept named so the pin test below
 /// can check it against the compositor's `IsLocked` introspection test
 /// (`compositor/src/dbus.rs`'s `is_locked_is_exposed_as_is_locked_with_bool_out`).
 const IS_LOCKED_MEMBER: &str = "IsLocked";
-
-/// Wire member for [`WmClient::quit`], pinned the same way against
-/// `compositor/src/dbus.rs`'s `Quit` introspection test.
-const QUIT_MEMBER: &str = "Quit";
 
 /// Wire members for [`WmClient::lock_screen`] and
 /// [`WmClient::wayland_display`]; `tests/wm_real_compositor.rs` calls them.
@@ -145,10 +139,6 @@ pub trait WmClient {
     fn lock_count(&self) -> Option<LockCount> {
         None
     }
-    /// End the session through the compositor's `Quit` path. Returns whether
-    /// the call was issued: a dead bus means the session is already going away
-    /// (`false`), never a panic.
-    fn quit(&self) -> bool;
     /// Subscribe to the compositor's `SessionLockChanged(bool)` signal,
     /// invoking `on_change(locked)` on a dedicated thread for every change. Some may have
     /// been missed before it is subscribed, each time, so it then calls `on_look` with how
@@ -416,18 +406,6 @@ impl WmClient for ZbusWmClient {
         Some(LockCount { locks, compositor })
     }
 
-    /// Over a connection of its own: a compositor that hangs and goes on later refuses who has
-    /// left by then, and does not end the session long after somebody asked for that.
-    fn quit(&self) -> bool {
-        let Ok(conn) = (self.connect)() else {
-            return false;
-        };
-        let (name, iface) = (Some(COMPOSITOR_BUS_NAME), Some(COMPOSITOR_IFACE));
-        let asked = conn.call_method(name, COMPOSITOR_PATH, iface, QUIT_MEMBER, &());
-        let _ = conn.close();
-        asked.is_ok()
-    }
-
     fn subscribe_lock_changed(
         &self,
         mut on_look: Box<dyn FnMut(LockScreen) + Send + 'static>,
@@ -526,7 +504,6 @@ pub async fn run_lock_changed_loop_on(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WmCall {
     IsLocked,
-    Quit,
     SubscribeLockChanged,
 }
 
@@ -546,24 +523,15 @@ impl std::fmt::Debug for StoredCallback {
 #[derive(Debug, Clone)]
 pub struct RecordingWm {
     locked: bool,
-    quit_result: bool,
     calls: Arc<Mutex<Vec<WmCall>>>,
     lock_changed: Arc<Mutex<Option<StoredCallback>>>,
 }
 
 impl RecordingWm {
-    /// Build a recording double that reports `locked` from `is_locked` and
-    /// succeeds at `quit`.
+    /// Build a recording double that reports `locked` from `is_locked`.
     pub fn new(locked: bool) -> Self {
-        Self::with_quit_result(locked, true)
-    }
-
-    /// Build a recording double whose `quit` returns `quit_result`, so the
-    /// service's "compositor unreachable" path is testable.
-    pub fn with_quit_result(locked: bool, quit_result: bool) -> Self {
         Self {
             locked,
-            quit_result,
             calls: Arc::new(Mutex::new(Vec::new())),
             lock_changed: Arc::new(Mutex::new(None)),
         }
@@ -595,11 +563,6 @@ impl WmClient for RecordingWm {
     fn is_locked(&self) -> bool {
         self.record(WmCall::IsLocked);
         self.locked
-    }
-
-    fn quit(&self) -> bool {
-        self.record(WmCall::Quit);
-        self.quit_result
     }
 
     fn subscribe_lock_changed(
@@ -652,30 +615,15 @@ mod tests {
         assert!(!wm.is_locked());
     }
 
-    #[test]
-    fn recording_wm_records_quit_and_reports_it_issued() {
-        let wm = RecordingWm::new(false);
-        assert!(wm.quit());
-        assert_eq!(wm.calls(), vec![WmCall::Quit]);
-    }
-
-    #[test]
-    fn recording_wm_can_refuse_quit() {
-        let wm = RecordingWm::with_quit_result(false, false);
-        assert!(!wm.quit());
-        assert_eq!(wm.calls(), vec![WmCall::Quit]);
-    }
-
     /// Reminder, not a guard. These literals are only checked against each
     /// other here; the real cross-check is the compositor's own introspection
-    /// tests (`compositor/src/dbus.rs`'s `IsLocked`/`Quit` method tests and
+    /// tests (`compositor/src/dbus.rs`'s `IsLocked` method test and
     /// its `SessionLockChanged` emitter/signal-name test). If the two sides
     /// ever disagree, the proxy call reaches no method and silently degrades
-    /// `is_locked` to `false` / the logout to nothing.
+    /// `is_locked` to `false`.
     #[test]
     fn wire_members_are_the_documented_literals() {
         assert_eq!(IS_LOCKED_MEMBER, "IsLocked");
-        assert_eq!(QUIT_MEMBER, "Quit");
         assert_eq!(SESSION_LOCK_CHANGED_MEMBER, "SessionLockChanged");
     }
 
