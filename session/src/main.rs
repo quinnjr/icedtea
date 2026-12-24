@@ -117,8 +117,8 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             match err {
                 zbus::Error::MethodError(name, why, _) => match name.as_str() {
                     "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
-                    // The compositor has ended, and the session with it.
-                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" => {
+                    // The compositor has ended, and the session with it. Or it has crashed.
+                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !comes_back() => {
                         return ExitCode::SUCCESS;
                     }
                     // The daemon has ended. It may have passed it on before.
@@ -145,6 +145,40 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         tracing::error!(%err, "cannot tell the user");
     }
     code
+}
+
+/// Whether there is a compositor again after the one before has ended without a word. It is
+/// started again one second after a crash, and the session goes on.
+///
+/// Nobody waits for this at a logout, which ends all of the session.
+fn comes_back() -> bool {
+    let bus = zbus::connection::Builder::session();
+    let Ok(bus) = bus.and_then(|bus| bus::connect(bus, Duration::from_secs(1))) else {
+        return false;
+    };
+    let is_there = || {
+        let (name, path) = ("org.freedesktop.DBus", "/org/freedesktop/DBus");
+        bus.call_method(
+            Some(name),
+            path,
+            Some(name),
+            "NameHasOwner",
+            &COMPOSITOR_BUS_NAME,
+        )?
+        .body()
+        .deserialize::<bool>()
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+        match is_there() {
+            Ok(false) => {}
+            Ok(true) => return true,
+            // The bus has ended with the session.
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Have the session locked. The request stays until there is an answer, or the daemon is gone:

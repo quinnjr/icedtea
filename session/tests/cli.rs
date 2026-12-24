@@ -627,8 +627,10 @@ fn what_may_still_happen_is_not_given_up() {
 }
 
 /// Whoever was asked has ended with the request, and the bus says so. The daemon may have passed
-/// it on. The compositor takes the session with it, which was asked for.
-// Mutation checks: say nothing; take the one for the other.
+/// it on. The compositor takes the session with it, which was asked for, unless it has crashed and
+/// is there again.
+// Mutation checks: say nothing; take the one for the other; do not wait for the compositor, or
+// take any that has ended for one that crashed.
 #[test]
 fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     struct Ends(Mutex<std::sync::mpsc::Sender<()>>);
@@ -662,18 +664,27 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
 
     let name = COMPOSITOR_BUS_NAME;
     desktop.served.release_name(name).expect("it goes");
-    let (asked, is_asked) = std::sync::mpsc::channel();
-    let compositor = EndsToo(Ends(Mutex::new(asked)));
-    let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
-        .and_then(|b| b.serve_at(COMPOSITOR_PATH, compositor)?.name(name)?.build())
-        .expect("a compositor");
-    let mut ask = desktop.ask("logout").spawn().expect("run it");
-    is_asked
-        .recv_timeout(Duration::from_secs(20))
-        .expect("it asks");
-    compositor.close().expect("it ends");
-    assert_eq!(ask.wait().expect("it ends").code(), Some(0));
-    assert_eq!(desktop.shown(), Vec::<String>::new());
+    for crashes in [false, true] {
+        let (asked, is_asked) = std::sync::mpsc::channel();
+        let compositor = EndsToo(Ends(Mutex::new(asked)));
+        let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
+            .and_then(|b| b.serve_at(COMPOSITOR_PATH, compositor)?.name(name)?.build())
+            .expect("a compositor");
+        let mut ask = desktop.ask("logout").spawn().expect("run it");
+        is_asked
+            .recv_timeout(Duration::from_secs(20))
+            .expect("it asks");
+        compositor.close().expect("it ends");
+        if crashes {
+            std::thread::sleep(Duration::from_millis(1500));
+            desktop.served.request_name(name).expect("it is back");
+            assert_eq!(ask.wait().expect("it ends").code(), code);
+            assert_eq!(desktop.told(1), ["No answer to Log out"]);
+        } else {
+            assert_eq!(ask.wait().expect("it ends").code(), Some(0));
+            assert_eq!(desktop.shown(), Vec::<String>::new());
+        }
+    }
 }
 
 /// Nobody is there, or it is refused, or it does not work. A key has no menu that says so.
