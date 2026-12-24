@@ -1826,7 +1826,7 @@ fn a_letter_then_enter_works_right_after_all_apps_is_clicked() {
 /// the first app behind it.
 #[test]
 fn enter_presses_the_focused_button() {
-    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Return, KEY_Tab};
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_ISO_Left_Tab, KEY_Return};
     let mut steps = vec![ScriptStep::Capture];
     steps.extend(click(middle_of("launcher_all_toggle")));
     // The same button is `‹ Back` now.
@@ -1835,26 +1835,28 @@ fn enter_presses_the_focused_button() {
         ScriptStep::Capture,
         key(KEY_Down, None),
         ScriptStep::Capture,
-        // Focus moved on to the next button: that is what Enter means now,
-        // not the row selected before.
-        key(KEY_Tab, None),
+        // The focus went back from the row to a button: that is what Enter
+        // means now, not the row selected before.
+        key(KEY_ISO_Left_Tab, None),
         ScriptStep::Capture,
         key(KEY_Return, Some("\r")),
     ]);
     let (_, log) = run_logged(pinned_model(), steps);
     let log: Vec<&str> = log.iter().map(String::as_str).collect();
     assert_eq!(
-        log[..5],
+        log[..7],
         [
             "FocusMoved",
             "AllAppsToggled",
             "BackToPinned",
             "MoveDown",
+            "RowFocused(All, App, \"a0\")",
+            "FocusMoved",
             "FocusMoved"
         ]
     );
     assert!(
-        log.len() > 5 && !log.contains(&"ActivateSelected"),
+        log.len() > 7 && !log.contains(&"ActivateSelected"),
         "Enter went to the row: {log:?}"
     );
 }
