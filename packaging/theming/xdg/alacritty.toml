@@ -1,7 +1,8 @@
 # Alacritty in an icedtea session. It reads one file, and finds this one before
 # ~/.alacritty.toml, so that is imported: later ones win, missing ones are
-# skipped. One in ~/.config/alacritty or ~/.config/alacritty.toml is found before
-# this and replaces it.
+# skipped. ~/.config/alacritty/alacritty.toml or ~/.config/alacritty.toml is found
+# before this and replaces it. An alacritty.yml, the format until 0.13, does not:
+# who only has that gets this file until they run "alacritty migrate".
 #
 # No other file belongs here. Alacritty adds lists up, so with a second file of
 # the user's or the system's, key bindings would come from both.
