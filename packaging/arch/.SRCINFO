@@ -62,9 +62,7 @@ pkgname = icedtea-git
 	optdepends = bluez: Bluetooth
 	optdepends = upower: battery
 	optdepends = power-profiles-daemon: power modes
-	optdepends = greetd: login manager
-	optdepends = greetd-regreet: login screen for greetd that follows GTK 4 themes, in a compositor such as cage
-	optdepends = greetd-gtkgreet: smaller login screen for greetd
+	optdepends = wdm-wayland: login manager (AUR)
 	provides = icedtea=0.1.0.r1597.ge4a5e40
 	conflicts = icedtea
 
@@ -125,6 +123,8 @@ pkgname = icedtea-desktop-git
 	depends = xdg-desktop-portal-wlr
 	depends = xdg-terminal-exec
 	depends = xorg-xwayland
+	depends = wdm-greeter
+	depends = wdm-wayland
 	depends = bluez
 	depends = cups
 	depends = networkmanager
@@ -147,6 +147,8 @@ pkgname = icedtea-desktop-git
 	optdepends = unrar: RAR archives in Engrampa
 	optdepends = cups-pk-helper: change printers without being root
 	optdepends = slurp: choose the screen to share
+	optdepends = wdm-gtk-greeter: GTK 4 login screen (AUR)
+	optdepends = wdm-webkit-greeter: login screen with themes in HTML and CSS (AUR)
 	optdepends = swaylock: lock the screen (set it as locker_command)
 	provides = icedtea-desktop=0.1.0.r1597.ge4a5e40
 	conflicts = icedtea-desktop

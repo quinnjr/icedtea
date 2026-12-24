@@ -106,7 +106,15 @@ No service is enabled. For networks, Bluetooth, power modes and printing:
 sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon cups.socket
 ```
 
-A login manager that starts Wayland sessions offers `icedtea`; none is installed.
+`icedtea-desktop-git` uses [wdm](https://github.com/quinnjr/wdm) as the login
+manager. It is in the AUR, where `makepkg` does not look, so install
+`wdm-wayland` and `wdm-greeter` first. To log in with it from the next start on:
+
+```sh
+sudo systemctl enable wdm
+```
+
+If another login manager is enabled, disable that one first.
 
 ## License
 

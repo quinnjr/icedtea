@@ -114,9 +114,7 @@ package_icedtea-git() {
     'bluez: Bluetooth'
     'upower: battery'
     'power-profiles-daemon: power modes'
-    'greetd: login manager'
-    'greetd-regreet: login screen for greetd that follows GTK 4 themes, in a compositor such as cage'
-    'greetd-gtkgreet: smaller login screen for greetd'
+    'wdm-wayland: login manager (AUR)'
   )
   provides=("icedtea=$pkgver")
   conflicts=(icedtea)
@@ -244,6 +242,10 @@ package_icedtea-desktop-git() {
     xdg-desktop-portal-wlr
     xdg-terminal-exec
     xorg-xwayland
+    # The login manager, from the AUR, with the login screen its settings start
+    # with: either of the others needs a change in /etc/wdm/wdm.toml.
+    wdm-greeter
+    wdm-wayland
     # Services. None is enabled by a package.
     bluez
     cups
@@ -269,6 +271,8 @@ package_icedtea-desktop-git() {
     'unrar: RAR archives in Engrampa'
     'cups-pk-helper: change printers without being root'
     'slurp: choose the screen to share'
+    'wdm-gtk-greeter: GTK 4 login screen (AUR)'
+    'wdm-webkit-greeter: login screen with themes in HTML and CSS (AUR)'
     'swaylock: lock the screen (set it as locker_command)'
   )
   provides=("icedtea-desktop=$pkgver")
