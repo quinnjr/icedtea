@@ -7,6 +7,7 @@
 //! come from `crate::outputs`, `Rect`/`View` from `displays_canvas`.
 
 use crate::outputs::{Head, HeadEdit, Mode, ModeRequest};
+use crate::pages::displays::controls::reads_as;
 use crate::pages::displays_canvas::{Rect, View, head_rect};
 
 /// How far (canvas px) the pointer goes before a click is a drag.
@@ -46,9 +47,13 @@ pub struct DisplaysState {
     /// The layout→canvas mapping from the last draw, reused for drag maths.
     pub view: View,
     pub drag: Option<Drag>,
+    /// The head whose scale was typed last, and what was typed.
+    pub typed: Option<(usize, f64)>,
     /// The enabled heads, and where and how large they were when the user last placed one, or
     /// had what there is applied or taken back. `None` while nobody changed a size since.
     pub placed: Option<(Vec<usize>, Vec<Rect>)>,
+    /// The same as of the last Apply, to tell whether the user has placed one since.
+    pub placed_before: Option<(Vec<usize>, Vec<Rect>)>,
     /// Option lists backing the resolution/refresh dropdowns for the selected
     /// head, so a dropdown index maps back to a concrete value.
     pub res_options: Vec<(i32, i32)>,
@@ -68,7 +73,9 @@ impl DisplaysState {
                 off_y: CANVAS_MARGIN,
             },
             drag: None,
+            typed: None,
             placed: None,
+            placed_before: None,
             res_options: Vec::new(),
             refresh_options: Vec::new(),
         }
@@ -114,9 +121,39 @@ pub fn baseline_edit(h: &Head) -> HeadEdit {
 }
 
 /// Whether applying `edit` would change anything of a head that is, or will be, as in `is`.
-/// One that is off and stays so is nowhere, and has no size.
+/// One that is off and stays so is nowhere, and has no size. Two scales that read the same are
+/// the same.
 pub fn differs(edit: &HeadEdit, is: &HeadEdit) -> bool {
-    (edit.enabled || is.enabled) && edit != is
+    let scale = match (edit.scale, is.scale) {
+        (Some(one), Some(other)) if reads_as(one) == reads_as(other) => edit.scale,
+        _ => is.scale,
+    };
+    let is_same = *edit
+        == HeadEdit {
+            scale,
+            ..is.clone()
+        };
+    (edit.enabled || is.enabled) && !is_same
+}
+
+/// Have all of `edit` that is as in `was` be as in `live`. The rest was changed.
+pub fn rebase(edit: &mut HeadEdit, was: &HeadEdit, live: HeadEdit) {
+    if edit.enabled == was.enabled {
+        edit.enabled = live.enabled;
+    }
+    if edit.mode == was.mode {
+        // One that was switched on since needs one.
+        edit.mode = live.mode.or(edit.mode);
+    }
+    if edit.position == was.position {
+        edit.position = live.position;
+    }
+    if edit.scale == was.scale || edit.scale.map(reads_as) == live.scale.map(reads_as) {
+        edit.scale = live.scale;
+    }
+    if edit.transform == was.transform {
+        edit.transform = live.transform;
+    }
 }
 
 /// What the edits are changes of: the Apply that is under way, or else what is on.
@@ -226,10 +263,10 @@ pub fn reconcile(
         .or(if new_heads.is_empty() { None } else { Some(0) });
 
     if compatible {
-        // Carry a pending edit forward ONLY for heads the user actually touched
-        // (whose cached edit would change its cached head).
-        // Untouched heads re-baseline from the fresh snapshot, so an external
-        // change to another head is reflected here rather than being reverted on
+        // Carry a pending edit forward ONLY for what the user actually touched
+        // (what is not as in its cached head).
+        // The rest re-baselines from the fresh snapshot, so an external
+        // change is reflected here rather than being reverted on
         // the next Apply. (#11)
         let edits = new_heads
             .iter()
@@ -237,12 +274,12 @@ pub fn reconcile(
                 let touched = old_edits
                     .iter()
                     .zip(old_heads.iter())
-                    .find(|(e, oh)| e.name == h.name && oh.name == h.name)
-                    .filter(|(e, oh)| differs(e, &baseline_edit(oh)));
-                match touched {
-                    Some((e, _)) => e.clone(),
-                    None => baseline_edit(h),
-                }
+                    .find(|(e, oh)| e.name == h.name && oh.name == h.name);
+                let live = baseline_edit(h);
+                let Some((e, oh)) = touched else { return live };
+                let mut edit = e.clone();
+                rebase(&mut edit, &baseline_edit(oh), live);
+                edit
             })
             .collect();
         Reconciled {
@@ -292,9 +329,14 @@ pub fn format_refresh(mhz: i32) -> String {
 
 /// The enabled heads' layout rects, and the head indices they map back to.
 pub fn enabled_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>) {
+    rects_of(&st.edits, &st.heads)
+}
+
+/// The same with any `edits` of the `heads`.
+pub fn rects_of(edits: &[HeadEdit], heads: &[Head]) -> (Vec<usize>, Vec<Rect>) {
     let mut idxs = Vec::new();
     let mut rects = Vec::new();
-    for (i, e) in st.edits.iter().enumerate() {
+    for (i, e) in edits.iter().enumerate() {
         if !e.enabled {
             continue;
         }
@@ -302,7 +344,7 @@ pub fn enabled_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>) {
             .mode
             .map(|m| (m.width, m.height))
             .or_else(|| {
-                st.heads
+                heads
                     .get(i)
                     .and_then(|hd| hd.current_mode)
                     .map(|m| (m.width, m.height))

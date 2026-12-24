@@ -349,6 +349,7 @@ enum LockAttempt {
 struct SureLogind {
     inner: SharedLogind,
     bell: Arc<Bell>,
+    notice: Arc<Notice>,
 }
 
 impl Logind for SureLogind {
@@ -380,6 +381,10 @@ impl Logind for SureLogind {
             self.bell.lock_requested(None, is_idle);
         }
         Ok(())
+    }
+
+    fn why_not_locked(&self) -> Option<String> {
+        self.notice.why_no_locker()
     }
 
     fn unlock(&self) -> io::Result<()> {
@@ -487,9 +492,11 @@ impl LockFlow {
         budget: Duration,
     ) -> Self {
         let bell = Arc::<Bell>::default();
+        let notice = Arc::<Notice>::default();
         let logind = Arc::new(SureLogind {
             inner: logind,
             bell: Arc::clone(&bell),
+            notice: Arc::clone(&notice),
         });
         Self {
             logind,
@@ -497,7 +504,7 @@ impl LockFlow {
             policy: Mutex::new(policy.ok_or(Trouble::NoPolicy)),
             poll_interval,
             budget,
-            notice: Arc::default(),
+            notice,
             children: Mutex::new(()),
             adopts: AtomicBool::new(false),
             #[cfg(test)]

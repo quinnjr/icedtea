@@ -268,8 +268,9 @@ that but the person in front of it. So what the user can do does not depend on i
   Who has yet to read a value never writes one.
 - *Settings that change.* The compositor reads them again whenever anybody has changed one that
   it goes by, and applies only what differs from those in use. So a drag, a resize or an
-  Alt-Tab goes on, but for a drag when those of snapping change, and for Alt-Tab when the
-  keybindings or the workspaces do. The outputs stay as they are. What was changed of one here
+  Alt-Tab goes on, but for the first two when those of snapping change, and for Alt-Tab when
+  the keybindings or the workspaces do. A window keeps the size that a resize has reached by
+  then. The outputs stay as they are. What was changed of one here
   counts more than what is stored of it until it is saved. What else is stored of one, as
   by `registry set`, is read with the next change of another setting, and applies when that
   output is switched on again.
@@ -280,7 +281,10 @@ that but the person in front of it. So what the user can do does not depend on i
   not matter who hangs on the way. One that names a later time is refused, and so is one that
   names none. Who asked is told that it was given up once it cannot happen any more. What is
   left is a call that logind has and does not answer: that one may still happen, and they
-  are told that. `icedtea-session logout` asks the compositor itself, not the daemon.
+  are told that. `icedtea-session logout` asks the compositor itself, not the daemon. If the
+  compositor crashes with that, whoever asked may go along with the panel. So it leaves word
+  in its lock file in `$XDG_RUNTIME_DIR`, and the daemon tells the user when there is a
+  compositor again, with a notice that stays.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon
@@ -430,7 +434,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
 | A second session daemon is started | it exits, and the first goes on |
 | It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the computer is not locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks. Another request of the same kind ends at once, so that one lock comes of them all |
-| It ends with that request, refuses it, cannot lock, or is not running | whoever asked tells the user the same |
+| It ends with that request, refuses it, cannot lock, or is not running | whoever asked tells the user the same. If there is nothing to lock with, only the daemon does, and says what to do about it |
 | Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |

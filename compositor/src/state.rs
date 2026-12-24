@@ -2083,9 +2083,8 @@ impl State {
         self.outputs.keys().min().copied()
     }
 
-    /// The output whose box contains `geometry`'s frame center, falling
-    /// back to [`Self::output_for_pointer`] (whose own fallback is the
-    /// lowest index) when no output's box contains it.
+    /// The output that a window at `geometry` belongs to by what it shows
+    /// there: see [`remoteness`]. `None` without any output.
     ///
     /// Review finding J1: `arrange_layers` used to re-home every
     /// maximized window through `output_for_pointer` alone, which is a
@@ -2098,20 +2097,12 @@ impl State {
     /// maximized window is being re-laid-out, and using it teleported a
     /// maximized window on output 1 onto output 0's `usable` rect the
     /// moment a panel on output 1 committed while the pointer merely
-    /// happened to be sitting over output 0. A window's own frame center
-    /// is what actually names its output; mirrors
-    /// `followed`'s identical containment test.
+    /// happened to be sitting over output 0. The window's own frame
+    /// is what actually names its output, as in [`Self::followed`].
     fn output_for_window(&self, geometry: Rectangle) -> Option<u32> {
-        let cx = geometry.x + geometry.width / 2;
-        let cy = geometry.y + geometry.height / 2;
-        let hit = self
-            .outputs
-            .iter()
-            .find(|(_, out)| out.geometry.contains(cx, cy));
-        if let Some((&idx, _)) = hit {
-            return Some(idx);
-        }
-        self.output_for_pointer()
+        let outputs = self.outputs.iter();
+        let nearest = outputs.min_by_key(|(on, out)| (remoteness(geometry, out.geometry), **on));
+        nearest.map(|(on, _)| *on)
     }
 
     /// Finding 4, maintainability: the `usable` rect of whatever output
@@ -3218,14 +3209,7 @@ impl State {
         if self.outputs.is_empty() || all_settled {
             return;
         }
-        // Another gap moves nothing that is dragged or resized.
-        let is_there = |o: &OutputSurface| {
-            let settled = o.settled.map(|(geometry, usable, _)| (geometry, usable));
-            settled == Some((o.geometry, o.usable))
-        };
-        if !self.gone_outputs.is_empty() || !self.outputs.values().all(is_there) {
-            self.cancel_grab();
-        }
+        self.cancel_grab();
         let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
         let mut window_outputs = HashMap::new();
         for id in ids {
@@ -4227,7 +4211,7 @@ impl State {
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
         self.raise(window_id);
-        self.keep_focus_behind_lock(previous);
+        self.keep_back_behind_lock(window_id, previous);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
@@ -4242,8 +4226,8 @@ impl State {
 
     /// Clamp a frame's top-left so the window — its SSD title bar included —
     /// stays reachable on an output, mirroring the map-time placement clamp
-    /// (review finding #9). The output is the one the frame's own center falls
-    /// on, falling back to the pointer's output and finally a default, so a
+    /// (review finding #9). The output is the one the frame belongs to
+    /// ([`Self::output_for_window`]), or a default without any, so a
     /// self-configuring X11 client cannot drive its only drag handle off-screen.
     /// A frame already fully on its output is returned unchanged.
     fn clamp_frame_onto_output(&self, frame: Rectangle) -> Rectangle {
@@ -4252,13 +4236,11 @@ impl State {
         // window's frame — its SSD title bar included — clear of panels'
         // exclusive zones, so a self-configuring X11 client must land in the same
         // area or its only drag handle ends up under a top panel (review finding
-        // #9's own goal). Output chosen by the frame's center, falling back to the
-        // pointer's usable area and finally a default.
+        // #9's own goal).
         let clamp_geo = self
             .output_for_window(frame)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.usable)
-            .or_else(|| self.usable_geo_for_pointer())
             .unwrap_or(Rectangle {
                 x: 0,
                 y: 0,
@@ -6640,8 +6622,9 @@ impl State {
     /// Anybody may cause a reload at any time, by a change of any setting, so
     /// only what differs from the config in use is applied. What the user is in
     /// the middle of goes on, unless it goes by a setting that changed: a drag
-    /// and its snap preview by those of snapping, an alt-tab session by the
-    /// keybindings and the workspaces, and a resize by none. The end of an
+    /// with its snap preview and a resize by those of snapping, and an alt-tab
+    /// session by the keybindings and the workspaces. A drag is taken back
+    /// then, and a resize leaves the size that it has reached. The end of an
     /// alt-tab session is a state change with no natural event, so the terminal
     /// `AltTabState{active: false, ..}` is appended to `events` (rather than via
     /// `end_alt_tab()`, which would flush on its own) so a shell overlay
@@ -6657,10 +6640,9 @@ impl State {
         let mut events: Vec<Event> = Vec::new();
 
         let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
-        if snapping(&cfg) != snapping(&self.config)
-            && let Some(id) = self.drag.window_id()
-        {
-            self.let_go_of(id);
+        if snapping(&cfg) != snapping(&self.config) {
+            self.end_resize();
+            self.cancel_grab();
         }
         let has_other_keys = cfg.keybindings != self.config.keybindings;
         let has_other_workspaces = cfg.workspace_names != self.config.workspace_names;
@@ -6939,6 +6921,19 @@ impl State {
         } else {
             self.end_grab();
         }
+    }
+
+    /// Have a resize be done with the size that it has reached. `None` if there is none.
+    fn end_resize(&mut self) -> Option<()> {
+        let (id, before) = self.resize.start()?;
+        self.resize.end();
+        if self.window_manager.get(id)?.geometry != before {
+            // Its size is the user's choice now, snapped or not.
+            self.floating.remove(&id);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        Some(())
     }
 
     /// End a drag or a resize of window `id`, as something else is about to place it.
@@ -7229,20 +7224,10 @@ impl State {
     /// ends the drag, either snapping the window to the previewed zone or
     /// moving it to `pointer - grab_offset`.
     fn handle_pointer_release(&mut self, pointer: (i32, i32)) -> Option<()> {
-        if self.resize.window_id().is_some() {
-            let final_geometry = self.resize.geometry_for(pointer);
-            let (_, before) = self.resize.start()?;
-            let id = self.resize.end()?;
-            if let Some(geometry) = final_geometry {
-                self.window_manager.set_geometry(id, geometry)?;
-                if geometry != before {
-                    // Its size is the user's choice now, snapped or not.
-                    self.floating.remove(&id);
-                }
-            }
-            self.sync_window_to_scene(id);
-            self.emit_pending();
-            return Some(());
+        if let Some(id) = self.resize.window_id() {
+            let geometry = self.resize.geometry_for(pointer)?;
+            self.window_manager.set_geometry(id, geometry);
+            return self.end_resize();
         }
         let id = self.drag.window_id()?;
         if !self.loosen(id, pointer) {
@@ -7316,7 +7301,7 @@ impl State {
         self.wayland.bind(id, toplevel);
         // It has its place since it was created, below those that were since.
         self.raise(id);
-        self.keep_focus_behind_lock(previous);
+        self.keep_back_behind_lock(id, previous);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -7336,14 +7321,18 @@ impl State {
         self.emit_pending();
     }
 
-    /// A window that opens while the session is locked takes neither the keyboard nor the
-    /// place on top from the one that had them: what the user types after the unlock goes
-    /// where they were.
-    fn keep_focus_behind_lock(&mut self, previous: Option<WindowId>) {
-        if let Some(previous) = previous.filter(|_| self.session_locked)
-            && self.window_manager.focus(previous).is_some()
-        {
-            self.raise(previous);
+    /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
+    /// top from those that had them while the session is locked: what the user types after the
+    /// unlock goes where they were. It goes right below the one on top, and all others stay.
+    fn keep_back_behind_lock(&mut self, id: WindowId, previous: Option<WindowId>) {
+        if !self.session_locked {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.window_manager.focus(previous);
+        }
+        for above in self.window_manager.from_the_top_one(id) {
+            self.raise(above);
         }
     }
 
@@ -11682,7 +11671,8 @@ mod tests {
     /// Where a window is, and where it floats, after any few of the things that place it. This
     /// is the rule, and not how the code goes about it: a window floats, or is maximized or
     /// snapped; it comes back to where it last floated; and it is fullscreen over any of that. A
-    /// drag or resize that does not end by the release never was.
+    /// drag or resize that does not end by the release never was, but for a resize that ends by a
+    /// setting.
     // Mutation checks: remember anew at each of them, or at the snap of a drag that took it off
     // its place; stay maximized when snapped; place a fullscreen window at once; keep a resized
     // one snapped; leave the grab as it is for a key, for another setting, or when hidden.
@@ -11736,7 +11726,7 @@ mod tests {
             Act::Resize(Then::Snap),
             Act::Resize(Then::Fullscreen),
             Act::Resize(Then::Restore),
-            // Goes on until the release.
+            // Keeps the size that it has by then.
             Act::Resize(Then::Setting),
         ];
         const OUTPUT: Rectangle = Rectangle {
@@ -11871,7 +11861,8 @@ mod tests {
                         }
                     }
                     let grabbed = state.drag.window_id().or(state.resize.window_id());
-                    assert_eq!(grabbed.is_some(), is_let_go, "{case}");
+                    let goes_on = matches!(then, Then::Release);
+                    assert_eq!(grabbed.is_some(), goes_on, "{case}");
                     state.handle_pointer(PointerEvent::Release { pointer });
                     if is_let_go {
                         place = Place::Floats;
@@ -12168,7 +12159,7 @@ mod tests {
     /// What the user is in the middle of ends only with a change of the settings that it goes
     /// by. Anybody may save any other at any time.
     // Mutation checks: end each of them always, or never; go by the bindings or the
-    // workspaces only; end them when the windows are laid out with another gap.
+    // workspaces only.
     #[test]
     fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
         type Change = fn(&mut Config);
@@ -12237,10 +12228,10 @@ mod tests {
             let events = state.apply_reloaded_config(cfg.clone());
 
             assert_eq!(state.config, cfg, "{name}");
-            let drags = drags && !resizes;
+            let (resized, drags) = (drags && resizes, drags && !resizes);
             assert_eq!(state.drag.window_id().is_some(), drags, "{name}");
             assert_eq!(state.snap_preview.is_some(), drags, "{name}");
-            assert_eq!(state.resize.window_id().is_some(), resizes, "{name}");
+            assert_eq!(state.resize.window_id().is_some(), resized, "{name}");
             assert_eq!(state.alt_tab.is_active(), cycles, "{name}");
             let ended = |event: &Event| {
                 matches!(event, Event::AltTabState(AltTabState { active: false, .. }))
@@ -15195,20 +15186,123 @@ mod tests {
         assert_eq!(is(&state, maximized), expected);
         let expected = layout::snapped_geometry(output, SnapZone::Left, gap);
         assert_eq!(is(&state, snapped), expected);
+    }
 
-        let key = crate::wayland::ToplevelKey::for_test(1);
-        state.new_toplevel(key, "c", "C", 1);
-        let resized = state.wayland.window_for(key).unwrap();
-        let geometry = is(&state, resized);
-        let edges = input::ResizeEdges {
-            right: true,
-            ..Default::default()
+    /// Whatever the pointer is doing to a window, another gap leaves it where it would be had the
+    /// pointer let go before: a drag is taken back, and a resize keeps its size. Any other setting
+    /// leaves the pointer to it.
+    // Mutation checks: take a resize back; have one that is snapped laid out all the same, or
+    // stay as it is without having been resized; keep the drag.
+    #[test]
+    fn a_reload_loses_nothing_of_what_the_pointer_does() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            Floating,
+            Snapped,
+            Maximized,
+        }
+        use Kind::{Floating, Maximized, Snapped};
+        let by = 40;
+        for (kind, resizes, by) in [
+            (Floating, false, by),
+            (Snapped, false, by),
+            (Maximized, false, by),
+            (Floating, true, by),
+            (Snapped, true, by),
+            (Snapped, true, 0),
+        ] {
+            for has_other_gap in [true, false] {
+                let case = format!("{kind:?}, {resizes}, {by}, {has_other_gap}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                state.arrange_layers();
+                let id = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+                match kind {
+                    Floating => {}
+                    Snapped => state.snap(id, SnapZone::Left).unwrap(),
+                    Maximized => state.set_maximized_target(id, true).unwrap(),
+                }
+                let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+                let before = is(&state);
+                let from = (before.x + 60, before.y + 10);
+                if resizes {
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, before, from);
+                    state.held = state.held_as_it_is(id);
+                } else {
+                    state.begin_drag(id, before, from);
+                }
+                let pointer = (from.0 + by, from.1);
+                state.handle_pointer(PointerEvent::Motion { pointer });
+
+                let mut config = state.config.clone();
+                if has_other_gap {
+                    config.appearance.snap_gap += 20;
+                } else {
+                    config.appearance.palette.accent = "#ffffff".into();
+                }
+                let gap = config.appearance.snap_gap;
+                state.apply_reloaded_config(config);
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed.is_none(), has_other_gap, "{case}");
+                if !has_other_gap {
+                    continue;
+                }
+                let output = state.outputs[&0].usable;
+                let resized = Rectangle {
+                    width: before.width + by,
+                    ..before
+                };
+                let expected = match kind {
+                    _ if resizes && by != 0 => resized,
+                    Floating => before,
+                    Snapped => layout::snapped_geometry(output, SnapZone::Left, gap),
+                    Maximized => layout::maximized_geometry(output, gap),
+                };
+                assert_eq!(is(&state), expected, "{case}");
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(is(&state), expected, "{case}: let go");
+                state.snap_restore(id);
+                let expected = if resizes && by != 0 {
+                    resized
+                } else {
+                    DEFAULT_GEO
+                };
+                let is = is(&state);
+                assert_eq!(
+                    (is.width, is.height),
+                    (expected.width, expected.height),
+                    "{case}: floats"
+                );
+            }
+        }
+    }
+
+    /// Where a window belongs does not depend on who asks: on none, it is the output that shows
+    /// most of it, or the nearest, and not the first or that of the pointer.
+    // Mutation check: take the first one for a window whose center is on none.
+    #[test]
+    fn a_window_beside_the_outputs_is_maximized_on_its_own() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
         };
-        state.resize.begin(resized, edges, geometry, (500, 200));
-        state.held = state.held_as_it_is(resized);
-        state.apply_reloaded_config(config);
-        state.arrange_layers();
-        assert_eq!(state.resize.window_id(), Some(resized));
+        for frame in [rect(900, 750, 300, 200), rect(2300, 100, 100, 100)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+            state.set_maximized_target(id, true).unwrap();
+            assert!(is(&state).x >= 1000, "{frame:?}: {:?}", is(&state));
+            state.set_maximized_target(id, false).unwrap();
+            state.set_fullscreen_target(id, true).unwrap();
+            assert_eq!(is(&state), rect(1000, 0, 1000, 800), "{frame:?}");
+        }
     }
 
     #[test]
@@ -16934,6 +17028,36 @@ mod tests {
             let last = open(&mut state, 4);
             assert_eq!(state.focused_id(), Some(last), "control");
         }
+    }
+
+    /// Where the focus does not raise, the window with the keyboard may be below others. What
+    /// opens behind the lock goes below the one on top, and no other window moves.
+    // Mutation checks: raise the one with the keyboard, or only the one on top; leave the new one
+    // on top, or below the one with the keyboard.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_goes_below_the_one_on_top() {
+        use wlr::SeatHandler as _;
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.config.behavior.raise_on_focus = false;
+        let [below, keyboard, top, hidden] = [1, 2, 3, 4].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.window_manager.set_minimized(hidden, true);
+        state.window_manager.focus(keyboard).unwrap();
+        state.session_lock_changed(true);
+        let [first, second] = [5, 6].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.session_lock_changed(false);
+        assert_eq!(state.focused_id(), Some(keyboard));
+        state.window_manager.set_minimized(hidden, false);
+        let painted: Vec<_> = state.window_manager.painted_windows().collect();
+        let painted: Vec<_> = painted.iter().map(|w| w.id).collect();
+        assert_eq!(painted, [hidden, top, second, first, keyboard, below]);
     }
 
     /// Finding F1, the Xwayland half: `_NET_ACTIVE_WINDOW` is gated on the

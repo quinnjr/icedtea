@@ -170,6 +170,13 @@ impl WindowManager {
         }
     }
 
+    /// The topmost visible window but `id`, and all others painted above it, the topmost last.
+    pub fn from_the_top_one(&self, id: WindowId) -> Vec<WindowId> {
+        let top = self.painted_windows().map(|w| w.id).find(|w| *w != id);
+        let others = self.stack.iter().copied().filter(|w| *w != id);
+        others.skip_while(|w| Some(*w) != top).collect()
+    }
+
     /// The windows that are visible, as they are painted, the topmost first.
     pub fn painted_windows(&self) -> impl Iterator<Item = &Window> {
         let windows = self

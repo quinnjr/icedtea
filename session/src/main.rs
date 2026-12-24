@@ -105,10 +105,17 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         "Quit" => (COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, COMPOSITOR_IFACE),
         _ => SESSION,
     };
+    let logout = waits.as_ref().filter(|_| member == "Quit");
+    let has_word = logout.is_some_and(|mut logout| logout.write_all(b"1").is_ok());
     let answer = match ask(whom, member, Some(until)) {
         Ok(answer) => answer.recv_timeout(POWER_REQUEST_LASTS + GRACE),
         Err(err) => Ok(Err(err.into())),
     };
+    let is_gone = matches!(&answer, Ok(Err(zbus::Error::MethodError(name, ..)))
+        if name.as_str() == "org.freedesktop.DBus.Error.NoReply");
+    if let Some(logout) = logout.filter(|_| !is_gone) {
+        let _ = logout.set_len(0);
+    }
     drop(waits);
     // Who hung until then does not do it any more when it goes on.
     let undone = match answer {
@@ -121,6 +128,10 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
                     // The compositor has ended, and the session with it. Or it has crashed.
                     "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !goes_on() => {
                         return ExitCode::SUCCESS;
+                    }
+                    // The daemon tells the user: see `look_for_logout`.
+                    "org.freedesktop.DBus.Error.NoReply" if has_word => {
+                        return answer_with(SESSION_CLI_NO_ANSWER, "", || {});
                     }
                     // The daemon has ended. It may have passed it on before.
                     service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
@@ -135,25 +146,28 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         }
     };
     let (code, why) = match &undone {
-        Undone::GivenUp => (SESSION_CLI_GAVE_UP, ""),
-        Undone::Unknown => (SESSION_CLI_NO_ANSWER, ""),
-        Undone::Failed(why) => (FAILED, &**why),
+        Undone::GivenUp => (SESSION_CLI_GAVE_UP, String::new()),
+        Undone::Unknown => (SESSION_CLI_NO_ANSWER, String::new()),
+        Undone::Failed(why) => (FAILED, why.clone()),
     };
-    answer_with(code, why);
-    if let Err(err) = notice::tell_undone(member, undone) {
-        tracing::error!(%err, "cannot tell the user");
-    }
-    ExitCode::from(code)
+    answer_with(code, &why, || {
+        if let Err(err) = notice::tell_undone(member, undone) {
+            tracing::error!(%err, "cannot tell the user");
+        }
+    })
 }
 
 /// What a request that failed exits with.
 const FAILED: u8 = 1;
 
 /// Tell the menu, if it is that which asked, how this exits and why: see [`SESSION_CLI_ANSWER`].
-/// It may be gone by now, and the user is still to get the notice.
-fn answer_with(code: u8, why: &str) {
+/// Only then `tell` the user, which may take long. The menu may be gone by now, and the user is
+/// still to get the notice.
+fn answer_with(code: u8, why: &str, tell: impl FnOnce()) -> ExitCode {
     let why = why.replace('\n', " ");
     let _ = writeln!(std::io::stderr(), "{SESSION_CLI_ANSWER}{code} {why}");
+    tell();
+    ExitCode::from(code)
 }
 
 /// Why a request failed, for the user.
@@ -216,6 +230,31 @@ fn goes_on() -> bool {
     true
 }
 
+/// Whether a logout was asked for that the compositor has crashed with. Who asked leaves word of it
+/// in its file, and may be gone: the menu goes with the panel, which goes with the compositor.
+///
+/// That is only for who looks once there is a compositor again. One from an earlier login did end
+/// the session.
+fn look_for_logout() -> bool {
+    // If it is still waited for, whoever does that sees to it.
+    let Ok(word) = only_one("Quit") else {
+        return false;
+    };
+    let age = word.metadata().and_then(|word| {
+        let has_word = word.len() > 0;
+        Ok(has_word.then_some(word.modified()?.elapsed()))
+    });
+    if let Err(err) = word.set_len(0) {
+        tracing::warn!(%err, "cannot take back the word of a logout");
+    }
+    // Of one whose end nobody waited for, long before the crash.
+    matches!(age, Ok(Some(Ok(age))) if age < LOGOUT_LASTS)
+}
+
+/// How long after a logout was asked for there may be another compositor: it holds for 25 s, and
+/// the crashed one may take its time to be gone.
+const LOGOUT_LASTS: Duration = Duration::from_secs(120);
+
 /// How long the session may be there without a compositor before nobody can say what becomes of
 /// it. A compositor that is stopped has 10 s for that, and is started again 1 s after.
 const UNDECIDED: Duration = Duration::from_secs(15);
@@ -229,12 +268,19 @@ fn lock(waits: Option<File>) -> ExitCode {
     // From here on another request is a new one.
     drop(waits);
     // Somebody else may have locked.
-    let is_locked = result.is_ok() || screen.is_locked();
-    settle_notice(!is_locked, || is_locked || screen.is_locked());
-    if is_locked {
-        return ExitCode::SUCCESS;
+    match result {
+        Err(err) if !screen.is_locked() => {
+            tracing::error!(%err, "org.icedtea.Session call failed");
+            // Then the daemon has told the user, and more precisely.
+            let is_told = matches!(&err, zbus::Error::MethodError(name, ..)
+                if name.as_str() == "org.freedesktop.DBus.Error.NotSupported");
+            answer_with(FAILED, &reason(&err), || {
+                settle_notice(!is_told, || is_told || screen.is_locked());
+            })
+        }
+        // There may be a notice to take away.
+        _ => answer_with(0, "", || settle_notice(false, || true)),
     }
-    call_outcome(result)
 }
 
 fn wait_for_lock(screen: &Arc<Screen>) -> zbus::Result<()> {
@@ -342,21 +388,6 @@ fn ask(
     Ok(answer)
 }
 
-/// Map a session method's result to an exit code: a successful call exits `0`,
-/// and any error — including the `org.icedtea.Session` service replying with a
-/// D-Bus error such as `Failed` (a logind operation that did not go through) —
-/// exits non-zero.
-fn call_outcome(result: zbus::Result<()>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(%err, "org.icedtea.Session call failed");
-            answer_with(FAILED, &reason(&err));
-            ExitCode::from(FAILED)
-        }
-    }
-}
-
 /// Boot the daemon: resolve this login session, open the buses, register
 /// `org.icedtea.Session`, and only then, as no more than one daemon may do so, arm
 /// the idle-lock client and the compositor lock-change cross-check, then join the supervised logind signal thread.
@@ -452,9 +483,17 @@ fn run_daemon() -> ExitCode {
         settle_notice_aside(false, move || wm.is_locked());
     };
     let settle_on_change = settle.clone();
+    // Of an earlier login.
+    look_for_logout();
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
         settle();
+        if look_for_logout() {
+            let why = "The desktop crashed, and was started again. Ask again if you still want it.";
+            if let Err(err) = notice::tell_undone_later("Quit", Undone::Failed(why.to_string())) {
+                tracing::error!(%err, "cannot tell the user of the logout");
+            }
+        }
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);
@@ -636,7 +675,6 @@ fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use std::process::ExitCode;
 
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -648,7 +686,7 @@ mod tests {
     use icedtea_session::notice::Trouble;
     use icedtea_session::wm_client::RecordingWm;
 
-    use super::{POLICY_BUDGET, ask_for_name, call_outcome, go_by, parse_subcommand};
+    use super::{POLICY_BUDGET, ask_for_name, go_by, parse_subcommand};
 
     /// Nothing locks along with another daemon only because the bus is slow, but a bus that
     /// never says does not keep everything from locking.
@@ -772,17 +810,5 @@ mod tests {
     fn an_unknown_subcommand_has_no_wire_member() {
         assert_eq!(parse_subcommand("frobnicate"), None);
         assert_eq!(parse_subcommand(""), None);
-    }
-
-    /// A success reply exits `0`; any error reply — e.g. the service's
-    /// `fdo::Error::Failed` after logind rejected a power action — exits
-    /// non-zero instead of silently reporting success.
-    #[test]
-    fn a_failed_method_call_exits_non_zero() {
-        assert_eq!(call_outcome(Ok(())), ExitCode::SUCCESS);
-        assert_eq!(
-            call_outcome(Err(zbus::Error::Failure("suspend failed".to_string()))),
-            ExitCode::FAILURE
-        );
     }
 }

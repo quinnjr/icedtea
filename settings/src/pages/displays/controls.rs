@@ -13,12 +13,12 @@ use icedtea_ui::view::builders::{
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
-use crate::outputs::{HeadEdit, ModeRequest};
+use crate::outputs::{Head, HeadEdit, ModeRequest};
 use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
 };
-use crate::pages::displays_canvas;
+use crate::pages::displays_canvas::{self, Rect};
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -108,15 +108,37 @@ pub fn transform_index(st: &DisplaysState) -> usize {
     TRANSFORM_VALUES.iter().position(|&v| v == t).unwrap_or(0)
 }
 
-/// The scale spinner's value; `1.0` when the edit names none.
-///
-/// It is what the spinner shows of the scale, and so what was typed: given anything else, the
-/// spinner writes that out over a number that is not typed to its end.
+/// What the spinner shows of `scale`.
 #[must_use]
-pub fn scale_value(st: &DisplaysState) -> f64 {
-    let scale = selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0));
+pub fn reads_as(scale: f64) -> f64 {
     let shown = 10_f64.powi(SCALE_DIGITS as i32);
     (scale * shown).round() / shown
+}
+
+/// The scale that is meant by `value` for the head `idx`. The protocol has it in parts of 256.
+///
+/// One that reads like what is on is that: the spinner does not show all of the digits.
+fn scale_of(st: &DisplaysState, idx: usize, value: f64) -> f64 {
+    let is = st.heads[idx].scale;
+    match reads_as(value) == reads_as(is) {
+        true => is,
+        false => (value * 256.0).round() / 256.0,
+    }
+}
+
+/// The scale spinner's value; `1.0` when the edit names none.
+///
+/// It is what was typed for as long as that is the scale: given anything else, the spinner
+/// writes that out over a number that is not typed to its end.
+#[must_use]
+pub fn scale_value(st: &DisplaysState) -> f64 {
+    let Some(idx) = selection(st) else { return 1.0 };
+    let scale = st.edits[idx].scale.unwrap_or(1.0);
+    let typed = st.typed.filter(|(head, _)| *head == idx);
+    let typed = typed.map(|(_, value)| value);
+    typed
+        .filter(|value| scale_of(st, idx, *value) == scale)
+        .unwrap_or_else(|| reads_as(scale))
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected.
@@ -243,6 +265,99 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
     st.placed = Some(placed);
 }
 
+/// Take back all of the edits that is as in `refused`, which was applied in vain. What was
+/// changed since is not.
+///
+/// If the user has placed any head since, or switched one and then changed a size, the
+/// arrangement is as it was then, and else that of what is on. A head that is not in it goes
+/// where it is, or beside the others if one is there now.
+pub fn take_back(st: &mut DisplaysState, refused: &[HeadEdit]) {
+    let live: Vec<HeadEdit> = st.heads.iter().map(state::baseline_edit).collect();
+    let (is, was) = (state::rects_of(&live, &st.heads), state::enabled_rects(st));
+    let placed = st.placed.take().unwrap_or_else(|| was.clone());
+    let placed = match st.placed_before.take().as_ref() == Some(&placed) {
+        true => is.clone(),
+        false => placed,
+    };
+    for ((edit, live), refused) in st.edits.iter_mut().zip(live).zip(refused) {
+        state::rebase(edit, refused, live);
+    }
+    arrange(st, &placed, &is, &was);
+}
+
+/// The heads are told, which are the same ones as before. What the user has not changed of each is
+/// as it is told, and what they have stays. A place counts only if they put a head there: one
+/// that comes of the sizes does so again.
+pub fn follow(st: &mut DisplaysState, heads: &[Head], edits: Vec<HeadEdit>) {
+    let live = |heads: &[Head]| heads.iter().map(state::baseline_edit).collect::<Vec<_>>();
+    // They may be in another order now.
+    let to = |head: &usize| {
+        let name = &st.heads[*head].name;
+        heads.iter().position(|head| head.name == *name)
+    };
+    let moved = |(old, rects): Places| -> Places {
+        let now = old.iter().filter_map(to).zip(rects);
+        now.unzip()
+    };
+    let before = moved(state::rects_of(&live(&st.heads), &st.heads));
+    let was = moved(state::enabled_rects(st));
+    let placed = st.placed.take().map_or_else(|| was.clone(), moved);
+    let is = state::rects_of(&live(heads), heads);
+    st.heads = heads.to_vec();
+    st.edits = edits;
+    let mut own = Places::default();
+    for (head, rect) in placed.0.into_iter().zip(placed.1) {
+        let is_users = find(&before, head).is_none_or(|was| (was.x, was.y) != (rect.x, rect.y));
+        if !is_users {
+            st.edits[head].position = Some((heads[head].x, heads[head].y));
+        }
+        if let Some(rect) = is_users.then_some(rect).or(find(&is, head)) {
+            own.0.push(head);
+            own.1.push(rect);
+        }
+    }
+    arrange(st, &own, &is, &was);
+}
+
+/// Some of the heads, and where each is.
+type Places = (Vec<usize>, Vec<Rect>);
+
+fn find((heads, rects): &Places, head: usize) -> Option<Rect> {
+    let at = heads.iter().position(|other| *other == head)?;
+    Some(rects[at])
+}
+
+/// Have the heads as they were `placed`, with the sizes that they have now. One that was not goes
+/// where it is, or beside the others if one is there. It may lie over one if it does so in what
+/// `is` on, or did in what `was` shown.
+fn arrange(st: &mut DisplaysState, placed: &Places, is: &Places, was: &Places) {
+    let (heads, rects) = state::enabled_rects(st);
+    let now = heads.into_iter().zip(rects);
+    let (known, others): (Vec<_>, Vec<_>) =
+        now.partition(|(head, _)| find(placed, *head).is_some());
+    let before: Vec<Rect> = known.iter().filter_map(|to| find(placed, to.0)).collect();
+    let (heads, now): (Vec<usize>, Vec<Rect>) = known.into_iter().unzip();
+    let places = displays_canvas::arranged(&before, &now);
+    let mut there: Vec<(usize, Rect)> = heads.iter().copied().zip(places).collect();
+    st.placed = others.is_empty().then_some((heads, before));
+    for (head, rect) in others {
+        // The user may have some lie over each other.
+        let is_over = |all, other| match (find(all, head), find(all, other)) {
+            (Some(one), Some(other)) => one.is_over(&other),
+            _ => false,
+        };
+        let is_free = there
+            .iter()
+            .all(|(other, to)| !rect.is_over(to) || is_over(is, *other) || is_over(was, *other));
+        let all: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
+        let beside = displays_canvas::nearest_fit(rect, &all).filter(|_| !is_free);
+        there.push((head, beside.unwrap_or(rect)));
+    }
+    for (head, place) in there {
+        st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
+    }
+}
+
 /// Pick `index` from the resolution list.
 ///
 /// The current refresh survives when the new resolution offers it; otherwise
@@ -299,23 +414,18 @@ pub fn pick_transform(st: &mut DisplaysState, index: usize) {
     resize(st, idx, |edit| edit.transform = Some(transform));
 }
 
-/// Set the selected head's scale, which the protocol has in parts of 256.
-///
-/// One that reads like what is on is that: the spinner does not show all of the digits.
+/// Set the selected head's scale: see [`scale_of`].
 pub fn set_scale(st: &mut DisplaysState, value: f64) {
     let Some(idx) = selection(st) else { return };
-    let is = st.heads[idx].scale;
-    let scale = match (value - is).abs() < 0.5 / 10_f64.powi(SCALE_DIGITS as i32) {
-        true => is,
-        false => (value * 256.0).round() / 256.0,
-    };
+    let scale = scale_of(st, idx, value);
+    st.typed = Some((idx, value));
     resize(st, idx, |edit| edit.scale = Some(scale));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outputs::{Head, ModeRequest};
+    use crate::outputs::ModeRequest;
     use crate::pages::displays::fixtures::{head_with_modes, mode};
     use crate::pages::displays::state::{DisplaysState, baseline_edit};
 
