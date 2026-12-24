@@ -198,6 +198,15 @@ impl SettingsModel {
         }
     }
 
+    /// The shortcuts that the user has given to more than one action, which cannot be applied:
+    /// only one of the actions would come of them. One that is saved like that is in nobody's way.
+    #[must_use]
+    pub fn new_conflicts(&self) -> Vec<&(icedtea_registry_schema::KeyCombo, Vec<String>)> {
+        let saved = crate::model::duplicate_bindings(&self.model.saved);
+        let is_new = |conflict: &&(_, _)| !saved.contains(conflict);
+        self.conflicts.iter().filter(is_new).collect()
+    }
+
     /// What is in the wallpaper's field: what the user has typed there, unless it is known to
     /// stand for another wallpaper than there is by now.
     #[must_use]
@@ -585,7 +594,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.capturing = None;
             Cmd::None
         }
-        Msg::Apply if !m.model.is_loaded => Cmd::None,
+        Msg::Apply if !m.model.is_loaded || !m.new_conflicts().is_empty() => Cmd::None,
         Msg::Apply => {
             let cfg = m.model.working.clone();
             // What an earlier Apply has written by the time of this one is not known.
@@ -1099,9 +1108,10 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 /// 2. that a worker is missing without which nothing can be saved or read back, a fact about
 ///    this process that nothing clears;
 /// 3. why the controls are off: that a Revert reads, or that the saved settings are yet to come;
-/// 4. what the app last said;
-/// 5. that there are unsaved changes;
-/// 6. that any other worker is missing: without the file chooser all can be saved.
+/// 4. which shortcuts are why nothing can be applied;
+/// 5. what the app last said;
+/// 6. that there are unsaved changes;
+/// 7. that any other worker is missing: without the file chooser all can be saved.
 ///
 /// So nothing that is only slow, or fine, hides what is wrong. That goes away once it works,
 /// or with the next thing that the user does about it: an edit, Apply or Revert.
@@ -1111,6 +1121,7 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
 pub fn footer_text(m: &SettingsModel) -> String {
     let is_save_path_down = !m.workers.reload_available() || !m.workers.fs_available();
     let said = m.said();
+    let conflict = conflict_text(m);
     let first = if !m.failures.is_empty() {
         &said
     } else if is_save_path_down {
@@ -1119,6 +1130,8 @@ pub fn footer_text(m: &SettingsModel) -> String {
         READING
     } else if !m.model.is_loaded {
         NOT_LOADED
+    } else if !conflict.is_empty() {
+        &conflict
     } else if !said.is_empty() {
         &said
     } else if m.is_dirty() {
@@ -1131,6 +1144,19 @@ pub fn footer_text(m: &SettingsModel) -> String {
         true => format!("{first}{damage}"),
         false => format!("{first}. {damage}"),
     }
+}
+
+/// Which shortcut is for which actions, if that is why nothing can be applied.
+fn conflict_text(m: &SettingsModel) -> String {
+    let text = |(combo, actions): &(_, Vec<String>)| {
+        let (combo, actions) = (
+            pages::keybindings::format_combo(combo),
+            actions.join(" and "),
+        );
+        format!("{combo} is set for {actions}. Set another for one of them to be able to apply")
+    };
+    let first = m.new_conflicts().into_iter().next();
+    first.map(text).unwrap_or_default()
 }
 
 /// The whole window, rebuilt from the model on every frame.
@@ -1253,7 +1279,12 @@ fn footer(m: &SettingsModel) -> View<Msg> {
             button("Apply")
                 .id("apply")
                 .valign(Align::End)
-                .sensitive(dirty && m.can_edit() && m.workers.reload_available())
+                .sensitive(
+                    dirty
+                        && m.can_edit()
+                        && m.workers.reload_available()
+                        && m.new_conflicts().is_empty(),
+                )
                 .on_click(Msg::Apply),
             // The list of damaged settings can be longer than the window is
             // wide, and than there is room for on several lines.

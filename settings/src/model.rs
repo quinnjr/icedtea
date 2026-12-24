@@ -189,7 +189,10 @@ fn combo_identity(combo: &KeyCombo) -> (String, Vec<String>) {
 /// see `combo_identity`.
 pub fn duplicate_bindings(cfg: &Config) -> Vec<(KeyCombo, Vec<String>)> {
     let mut groups: Vec<(KeyCombo, Vec<String>)> = Vec::new();
-    for (action, combo) in &cfg.keybindings {
+    // In the same order each time, for the text that says which they are.
+    let mut all: Vec<_> = cfg.keybindings.iter().collect();
+    all.sort_by_key(|(action, _)| *action);
+    for (action, combo) in all {
         match groups
             .iter_mut()
             .find(|(c, _)| combo_identity(c) == combo_identity(combo))

@@ -107,8 +107,8 @@ pub const SNAP_RESTORE: &str = "snap:restore";
 /// armed and waits for the real key: the GTK handler's behaviour verbatim
 /// (contract §2.7 rule 5).
 ///
-/// A conflicting combo is stored like any other. Conflicts are advisory
-/// styling only and never block Apply.
+/// A conflicting combo is stored like any other. It is [`SettingsModel::new_conflicts`]
+/// that keeps it from being applied.
 pub fn apply_capture(
     cfg: &mut icedtea_registry_schema::Config,
     action: &str,
@@ -547,9 +547,8 @@ mod tests {
         assert_eq!(cfg.keybindings, before, "nothing was written");
     }
 
-    /// A conflict is stored, not refused: two actions may share a combo and
-    /// the page only flags it (contract §2.7 rule 6, "conflicts never block
-    /// Apply").
+    /// A conflict is stored, not refused, so that the user can swap two
+    /// shortcuts. It cannot be applied.
     ///
     /// Mutation check: make `apply_capture` return `false` when
     /// `duplicate_bindings` would grow; this fails. Restore.
@@ -941,6 +940,50 @@ mod tests {
         let _ = crate::app::update(&mut m, Msg::PageSelected(2));
         assert!(m.capturing.is_none(), "a page switch disarms");
         assert_eq!(m.page, crate::pages::PageId::Workspaces);
+    }
+
+    /// Two actions with one shortcut cannot be applied, and the footer says which; all else can,
+    /// with one that is saved like that.
+    // Mutation checks: let Apply through; leave the button on; count what is saved.
+    #[test]
+    fn shortcuts_in_conflict_cannot_be_applied() {
+        use crate::app::{footer_text, update};
+        use icedtea_ui::view::Cmd;
+        let capture = |m: &mut SettingsModel, action: &str, keysym| {
+            let _ = update(m, Msg::CaptureArmed(action.to_string()));
+            let mods = CaptureMods::default();
+            let _ = update(m, Msg::KeyCaptured { keysym, mods });
+        };
+        use xkbcommon::xkb::keysyms::{KEY_a, KEY_b};
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let is_on = |m: &SettingsModel| {
+            fn find(view: &View<Msg>) -> Option<bool> {
+                match view.props.str(PropName::Id) {
+                    Some("apply") => Some(view.props.bool(PropName::Sensitive, true)),
+                    _ => view.children.iter().find_map(find),
+                }
+            }
+            find(&crate::app::view(m))
+        };
+        capture(&mut m, "close", KEY_a);
+        assert_eq!(is_on(&m), Some(true), "control");
+        capture(&mut m, "quit", KEY_a);
+        let text = footer_text(&m);
+        assert!(text.starts_with("a is set for close and quit."), "{text}");
+        assert_eq!(is_on(&m), Some(false));
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        let conflicting = m.model.working.clone();
+        capture(&mut m, "quit", KEY_b);
+        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
+
+        // Saved by hand.
+        let (mut m, _workers) = crate::app::tests::test_model();
+        m.model.saved = conflicting.clone();
+        m.model.working = conflicting;
+        let _ = update(&mut m, Msg::BarHeightChanged(40.0));
+        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
     }
 
     /// The conflicts list is recomputed after a capture, so the next
