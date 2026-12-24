@@ -918,6 +918,39 @@ fn an_x11_client_starts_no_grab_behind_the_lock() {
     }
 }
 
+/// An X11 window that opens behind the lock leaves the keyboard to the window that had it.
+// Mutation check: do not call `keep_focus_behind_lock` in `add_managed_x11`.
+#[test]
+fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let _before = TestClient::map_toplevel(&comp.socket, "before.app", "Before");
+    let before = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked(), "not locked");
+    map_managed_x11(&conn, &screen, 400, 300);
+    assert!(
+        poll_until(&comp, map_timeout(), |s| s.windows.len() == 2),
+        "no X11 window"
+    );
+    locker.unlock();
+    comp.settle();
+    let windows = comp.snapshot().windows;
+    let focused: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
+    assert_eq!(focused, [before]);
+}
+
 /// A client of either kind has its output move, get smaller, and move back. An X11 one is told
 /// where it is each time.
 // Mutation check: do not have the windows follow.

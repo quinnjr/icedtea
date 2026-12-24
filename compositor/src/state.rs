@@ -4227,6 +4227,7 @@ impl State {
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
         self.raise(window_id);
+        self.keep_focus_behind_lock(previous);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
@@ -7315,6 +7316,7 @@ impl State {
         self.wayland.bind(id, toplevel);
         // It has its place since it was created, below those that were since.
         self.raise(id);
+        self.keep_focus_behind_lock(previous);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -7332,6 +7334,17 @@ impl State {
         self.sync_window_to_scene(id);
         self.sync_focus_change(previous);
         self.emit_pending();
+    }
+
+    /// A window that opens while the session is locked takes neither the keyboard nor the
+    /// place on top from the one that had them: what the user types after the unlock goes
+    /// where they were.
+    fn keep_focus_behind_lock(&mut self, previous: Option<WindowId>) {
+        if let Some(previous) = previous.filter(|_| self.session_locked)
+            && self.window_manager.focus(previous).is_some()
+        {
+            self.raise(previous);
+        }
     }
 
     /// The decoration preference of a toplevel that is not mapped: parked if
@@ -16889,6 +16902,37 @@ mod tests {
             state.session_lock_changed(true);
             ask(&mut state, sid, false);
             assert_eq!(is_so(&state), !leaves, "{name}, back");
+        }
+    }
+
+    /// The user finds the window that they were in as they left it, also among several that
+    /// have opened since, and wherever the focus does not raise. Without one, the first that
+    /// opens has the keyboard.
+    // Mutation checks: do not give the focus back; do not raise; do so without a lock.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_leaves_the_focus_where_it_was() {
+        use wlr::SeatHandler as _;
+        for (raises, had_one) in [(true, true), (false, true), (false, false)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let open = |state: &mut State, n: u64| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                state.wayland.window_for(key).unwrap()
+            };
+            let before = had_one.then(|| open(&mut state, 1));
+            state.session_lock_changed(true);
+            let first = open(&mut state, 2);
+            open(&mut state, 3);
+            let expected = before.unwrap_or(first);
+            for locked in [true, false] {
+                state.session_lock_changed(locked);
+                let top = state.window_manager.painted_windows().next().unwrap().id;
+                assert_eq!(state.focused_id(), Some(expected), "{raises}, {locked}");
+                assert_eq!(top, expected, "{raises}, {locked}");
+            }
+            let last = open(&mut state, 4);
+            assert_eq!(state.focused_id(), Some(last), "control");
         }
     }
 
