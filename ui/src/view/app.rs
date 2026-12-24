@@ -1002,7 +1002,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
 
     /// Have Tab go on, or back, from the node of the id that `from` tells rather than from the
     /// one with the focus: for a search box that keeps the focus while the arrow keys go through
-    /// what is found.
+    /// what is found. If that leads to the one with the focus, it hears again that it has it.
     #[must_use]
     pub fn with_tab_from(mut self, from: fn(&M) -> Option<String>) -> Self {
         self.tab_hook = Some(from);
@@ -2792,11 +2792,16 @@ fn route_surface<Msg: Clone + 'static>(
                     let mut nodes = rt.root.descendants();
                     nodes.find(|node| node.id().is_some_and(|have| have.as_str() == id))
                 });
+                let is_told = told.is_some();
                 let from = told.or_else(|| rt.focus.focus());
                 let next = navigate(&rt.root, &rt.layout, from.as_ref(), dir)
                     .or_else(|| navigate(&rt.root, &rt.layout, None, dir));
-                if next.is_some() {
-                    rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
+                if let Some(next) = &next {
+                    // It comes back to the one with the focus from where the app told.
+                    if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
+                        rt.focused = None;
+                    }
+                    rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
             } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
                 // One that was disabled while it had the focus is not to act on
@@ -4719,7 +4724,7 @@ mod tests {
 
     /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
     /// none, or one that is not there.
-    // Mutation check: go on from the focus always, or never.
+    // Mutation check: go on from the focus always, or never; do not tell the one that has it.
     #[test]
     fn tab_goes_on_from_the_node_that_the_app_tells() {
         use crate::view::builders::{box_, button};
@@ -4727,7 +4732,7 @@ mod tests {
         use crate::window::keyboard::{KeyEvent, Mods};
         use xkbcommon::xkb::Keysym;
         type Model = (Option<String>, Vec<&'static str>);
-        let next = |told: Option<&str>, keysym: Keysym| {
+        let all = |told: Option<&str>, keysym: Keysym| {
             let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
             let sink = Rc::clone(&log);
             let key = KeyEvent {
@@ -4772,13 +4777,17 @@ mod tests {
                 ],
             )
             .expect("the offscreen loop runs");
-            let last = log.borrow().last().copied();
-            last.expect("something has the focus")
+            log.take()
+        };
+        let next = |told: Option<&str>, keysym: Keysym| {
+            all(told, keysym).pop().expect("something has the focus")
         };
         assert_eq!(next(Some("c"), Keysym::Tab), "d");
         assert_eq!(next(Some("d"), Keysym::ISO_Left_Tab), "c");
         assert_eq!(next(None, Keysym::Tab), "c");
         assert_eq!(next(Some("gone"), Keysym::Tab), "c");
+        // "b" had it already.
+        assert_eq!(all(Some("c"), Keysym::ISO_Left_Tab), ["b", "b"]);
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind

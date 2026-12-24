@@ -31,6 +31,7 @@ enum Event {
     Left,
     Right,
     Tab,
+    ShiftTab,
     /// `m` begins a name, and `x` none.
     Letter(char),
     /// The search box is cleared.
@@ -49,12 +50,13 @@ enum Event {
 }
 use Event::*;
 
-const EVENTS: [Event; 21] = [
+const EVENTS: [Event; 22] = [
     Up,
     Down,
     Left,
     Right,
     Tab,
+    ShiftTab,
     Letter('m'),
     Letter('x'),
     Clear,
@@ -223,6 +225,16 @@ impl Menu {
         let from = std::mem::replace(&mut self.focus, to);
         let left =
             find(&self.view, &from).and_then(|it| it.handlers.fire_unit(EventKind::FocusOut));
+        self.hears_of_focus(left);
+    }
+
+    /// What Tab goes on from.
+    fn tab_place(&self) -> String {
+        tab_from(&self.model).unwrap_or_else(|| self.focus.clone())
+    }
+
+    /// The one with the focus says that it has come, after what the one before said.
+    fn hears_of_focus(&mut self, left: Option<LauncherMsg>) {
         let came = find(&self.view, &self.focus).expect("it is there");
         let came = came.handlers.fire_unit(EventKind::FocusIn);
         let panel = find(&self.view, "launcher").expect("the panel");
@@ -250,14 +262,22 @@ impl Menu {
         if let Some(msg) = panel.handlers.fire_key(EventKind::KeyPressed, &key) {
             return self.fold(msg);
         }
-        if keysym == xkb::Keysym::Tab {
+        if matches!(keysym, xkb::Keysym::Tab | xkb::Keysym::ISO_Left_Tab) {
             let mut found = Vec::new();
             stops(&self.view, &mut found);
             let ids: Vec<_> = found.into_iter().filter_map(id).collect();
-            let from = tab_from(&self.model).unwrap_or_else(|| self.focus.clone());
-            let at = ids.iter().position(|id| *id == from);
-            let next = at.map_or(0, |at| (at + 1) % ids.len());
-            self.focus_on(ids[next].to_string());
+            let from = self.tab_place();
+            let at = ids.iter().position(|id| *id == from).expect("it is shown");
+            let by = if keysym == xkb::Keysym::Tab {
+                1
+            } else {
+                ids.len() - 1
+            };
+            let next = ids[(at + by) % ids.len()].to_string();
+            if next == self.focus {
+                return self.hears_of_focus(None);
+            }
+            self.focus_on(next);
         } else if let Some(text) = text.filter(|_| self.focus == AUTOFOCUS_ID) {
             let query = format!("{}{text}", self.model.query);
             self.fold(LauncherMsg::SearchChanged(query));
@@ -272,6 +292,7 @@ impl Menu {
             Left => self.key(xkb::Keysym::Left, None),
             Right => self.key(xkb::Keysym::Right, None),
             Tab => self.key(xkb::Keysym::Tab, None),
+            ShiftTab => self.key(xkb::Keysym::ISO_Left_Tab, None),
             // Two are enough to tell all apart.
             Letter(_) if self.model.query.len() > 1 => return false,
             Letter(c) => self.key(xkb::Keysym::from_char(c), Some(c)),
@@ -456,6 +477,37 @@ fn check_keys(events: &[Event]) -> Result<(), String> {
     } else if start.is_none() && menu.selected().as_ref() != rows.first() {
         return Err(format!("the first Down goes to {:?}", menu.selected()));
     }
+    // By what is gone on from. Only the focus may differ, from the search box to the selected row,
+    // which had none before.
+    for (on, back) in [(Tab, ShiftTab), (ShiftTab, Tab)] {
+        let mut menu = run(events).expect("it went well");
+        let place = menu.tab_place();
+        menu.happens(on);
+        if menu.tab_place() == place {
+            return Err(format!("{on:?} stays on {place}"));
+        }
+        menu.happens(back);
+        if menu.tab_place() != place {
+            let to = menu.tab_place();
+            return Err(format!("{on:?} and {back:?} lead from {place} to {to}"));
+        }
+    }
+    // From the marked one, be it selected or not.
+    if let Some(at) = marked
+        .as_ref()
+        .and_then(|it| rows.iter().position(|row| row == it))
+    {
+        for arrow in [Left, Right] {
+            let [mut menu, mut pressed] = [(); 2].map(|()| run(events).expect("it went well"));
+            menu.happens(arrow);
+            pressed.happens(Press(at));
+            pressed.happens(arrow);
+            if menu.selected() != pressed.selected() {
+                let (to, not) = (menu.selected(), pressed.selected());
+                return Err(format!("{arrow:?} leads to {to:?}, not {not:?}"));
+            }
+        }
+    }
     for (arrow, end) in [(Down, rows.last()), (Up, rows.first())] {
         for _ in 0..=rows.len() {
             menu.happens(arrow);
@@ -519,7 +571,8 @@ fn run(events: &[Event]) -> Option<Menu> {
 // arrows' way, or put them after all apps; let a letter without an app drop the selection;
 // leave the focus where it is after a list came; keep a selection whose row is gone;
 // have an app be a tile in two groups; keep Up and Down in a pane; have the first Down go to all
-// apps; send Tab on from the search box.
+// apps; send Tab on from the search box; do not tell the search box that Tab came back to it; have
+// Left and Right begin at the first entry in a search.
 #[test]
 fn the_focus_and_the_selection_are_one_wherever_the_user_goes() {
     let mut seen = HashSet::from([Menu::new().state()]);

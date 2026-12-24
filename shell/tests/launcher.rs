@@ -1852,6 +1852,36 @@ fn tab_goes_on_from_the_selected_result_of_a_search() {
     assert_eq!(row(), Some("RowFocused(All, App, \"b0\")"), "{log:?}");
 }
 
+/// Shift+Tab goes from the first result to the search box, which has the focus all the time, and
+/// Tab goes to that result again.
+// Mutation check: do not tell the one with the focus that Tab came back to it.
+#[test]
+fn shift_tab_goes_from_the_first_result_to_the_search_box() {
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_ISO_Left_Tab, KEY_Tab, KEY_Up, KEY_p};
+    let mut steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::keyboard_enter(1)),
+        ScriptStep::Capture,
+        key(KEY_p, Some("p")),
+        ScriptStep::Capture,
+    ];
+    for keysym in [KEY_Down, KEY_Up, KEY_ISO_Left_Tab, KEY_Tab] {
+        steps.extend([key(keysym, None), ScriptStep::Capture]);
+    }
+    let (_, log) = run_logged(pinned_model(), steps);
+    let up = log.iter().position(|msg| msg == "MoveUp");
+    assert_eq!(
+        log[up.expect("it went up") + 1..],
+        [
+            "SearchFocused(true)",
+            "FocusMoved",
+            "SearchFocused(false)",
+            "RowFocused(All, App, \"p0\")",
+            "FocusMoved",
+        ]
+    );
+}
+
 /// With nothing selected Enter presses the focused button; it does not launch
 /// the first app behind it.
 #[test]

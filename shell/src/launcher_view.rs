@@ -1786,6 +1786,16 @@ fn place(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
     find(Some(m.selected_pane)).or_else(|| find(None))
 }
 
+/// Where the arrow keys go on from: the selection, or the [top hit](LauncherModel::top_hit),
+/// which is marked already.
+fn place_marked(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
+    place(m, lines).or_else(|| {
+        m.top_hit(&m.results())?;
+        let first = lines.iter().position(|line| line.pane == Section::All)?;
+        Some((first, 0))
+    })
+}
+
 /// Select the cell at `(line, cell)` of `lines`, or nothing.
 fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> Cmd<LauncherMsg> {
     let found = at.and_then(|(line, cell)| {
@@ -1811,7 +1821,7 @@ fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> 
 /// addresses) plus the pane it is in, whose row of the app is the one marked.
 fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     let lines = m.lines(&m.results());
-    let Some((line, cell)) = place(m, &lines) else {
+    let Some((line, cell)) = place_marked(m, &lines) else {
         return select(m, &lines, Some((0, 0)));
     };
     let here = &lines[line];
@@ -1845,17 +1855,11 @@ fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
 
 /// Up/Down (extracted from [`update`]). They go a line up or down in all that
 /// is shown, whatever pane that is in, and there to the cell nearest in
-/// column, the last one where that line is shorter. With nothing selected they
-/// start at the first line or the last, or go on from the
-/// [top hit](LauncherModel::top_hit), which is marked already.
+/// column, the last one where that line is shorter. With nothing marked they
+/// start at the first line or the last.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    let lines = m.lines(&results);
-    let top = m.top_hit(&results).and_then(|_| {
-        let first = lines.iter().position(|line| line.pane == Section::All)?;
-        Some((first, 0))
-    });
-    let Some((line, cell)) = place(m, &lines).or(top) else {
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place_marked(m, &lines) else {
         let last = lines
             .last()
             .map(|line| (lines.len() - 1, line.cells.len() - 1));

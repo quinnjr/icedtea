@@ -171,9 +171,11 @@ they go to the nearest one, the last where that row is shorter. With nothing
 selected Down starts at the first line and Up at the last, and in a search both
 go on from the best match, which is marked. Left and Right go through tiles in
 reading order, from the end of one row to the start of the next and on into the
-neighbouring pane, and in a list they jump to the start of the next pane.
-Tab goes on from the selected row, and the arrow keys from what Tab came to; while
-a search is typed the search box keeps the keyboard until Tab.
+neighbouring pane, and in a list they jump to the start of the next pane; in a
+search they too go on from the best match.
+Tab and Shift+Tab go on and back from the selected row, and the arrow keys from
+what those came to; while a search is typed the search box keeps the keyboard
+until one of them leads to a row.
 
 **Selection and focus.** An app can be shown several times: as a tile, under
 "Recent" or "Most used", and in "All apps". Each of these is a row of its own.
