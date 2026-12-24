@@ -763,6 +763,17 @@ struct Held {
     is_snapped: bool,
 }
 
+/// What a maximized or snapped window was before it was dragged off its place.
+#[derive(Clone, Copy)]
+struct Loosened {
+    was: Held,
+    maximized_from: Option<Rectangle>,
+    snapped_from: Option<Rectangle>,
+}
+
+/// How far the pointer has to go until a maximized or snapped window follows it.
+const LOOSEN_AFTER: i32 = 8;
+
 pub struct State {
     pub window_manager: WindowManager,
     pub config: Config,
@@ -843,6 +854,8 @@ pub struct State {
     /// The window that is dragged or resized, as it was taken hold of; see
     /// [`Self::end_stale_grab`].
     held: Option<Held>,
+    /// Set by the drag that is under way, if it had to: see [`Self::loosen`].
+    loosened: Option<Loosened>,
     /// Set by `apply_action("quit")`; the event loop (task 5 reintroduces
     /// one) checks this each iteration and calls `stop()` once true.
     pub quitting: bool,
@@ -1632,6 +1645,7 @@ impl State {
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
             held: None,
+            loosened: None,
             quitting: false,
             session_locked: false,
             lock_screen: Default::default(),
@@ -6810,9 +6824,7 @@ impl State {
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
         if action == crate::decoration::DecorationAction::Move {
-            let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-            self.drag.begin(id, grab_offset);
-            self.held = self.held_as_it_is(id);
+            self.begin_drag(id, geo, pointer);
         } else {
             // A button action: give it its pressed color for the span of
             // applying it. Not a model mutation -- `ssd_press` is scene-only
@@ -6833,6 +6845,55 @@ impl State {
         }
         self.emit_pending();
         Some(())
+    }
+
+    fn begin_drag(&mut self, id: WindowId, frame: Rectangle, pointer: (i32, i32)) {
+        let grab_offset = (pointer.0 - frame.x, pointer.1 - frame.y);
+        self.drag.begin(id, grab_offset);
+        self.held = self.held_as_it_is(id);
+        self.loosened = None;
+    }
+
+    /// Have the window that is dragged float, if it is maximized or snapped: it gets the size
+    /// back that it had before, with the pointer at the same part of its title bar. Not for a
+    /// click, though: returns whether the window goes along with `pointer`.
+    fn loosen(&mut self, id: WindowId, pointer: (i32, i32)) -> bool {
+        let Some(was) = self.held_as_it_is(id) else {
+            return false;
+        };
+        if !(was.is_maximized || was.is_snapped) {
+            return true;
+        }
+        let (frame, (x, y)) = (was.geometry, self.drag.grab_offset());
+        let (right, down) = (pointer.0 - frame.x - x, pointer.1 - frame.y - y);
+        if right.abs().max(down.abs()) < LOOSEN_AFTER {
+            return false;
+        }
+        let loosened = Loosened {
+            was,
+            maximized_from: self.maximized_saved_geometry.remove(&id),
+            snapped_from: self.snap_saved_geometry.remove(&id),
+        };
+        // One that was snapped first and maximized then has not been free since before both.
+        let before = loosened.snapped_from.or(loosened.maximized_from);
+        let Rectangle { width, height, .. } = before.unwrap_or(frame);
+        let grab_offset = (x * width / frame.width.max(1), y.min(height - 1));
+        self.drag.begin(id, grab_offset);
+        let (x, y) = self.drag.move_to(pointer);
+        if was.is_maximized {
+            self.window_manager.set_maximized(id, false);
+        }
+        let geometry = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        self.window_manager.set_geometry(id, geometry);
+        self.held = self.held_as_it_is(id);
+        self.loosened = Some(loosened);
+        self.sync_window_to_scene(id);
+        true
     }
 
     /// What must stay as it is of window `id` for as long as the pointer holds it.
@@ -6879,7 +6940,17 @@ impl State {
             return false;
         };
         self.end_grab();
-        if let Some((id, geometry)) = resized {
+        let mut before = resized.map(|(_, geometry)| geometry);
+        if let Some(loosened) = self.loosened.take().filter(|_| resized.is_none()) {
+            before = Some(loosened.was.geometry);
+            self.window_manager
+                .set_maximized(id, loosened.was.is_maximized);
+            let maximized = loosened.maximized_from.map(|from| (id, from));
+            self.maximized_saved_geometry.extend(maximized);
+            let snapped = loosened.snapped_from.map(|from| (id, from));
+            self.snap_saved_geometry.extend(snapped);
+        }
+        if let Some(geometry) = before {
             self.window_manager.set_geometry(id, geometry);
         }
         self.sync_window_to_scene(id);
@@ -6961,7 +7032,8 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id).filter(|w| !w.fullscreen);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         // Baseline behavior: an interactive move raises and focuses, the
@@ -6971,9 +7043,7 @@ impl State {
             return;
         }
         self.sync_focus_change(previous);
-        let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-        self.drag.begin(id, grab_offset);
-        self.held = self.held_as_it_is(id);
+        self.begin_drag(id, geo, pointer);
         self.emit_pending();
     }
 
@@ -7045,7 +7115,9 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id);
+        let w = w.filter(|w| !w.fullscreen && !w.maximized);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         self.resize
@@ -7097,6 +7169,9 @@ impl State {
             return Some(());
         }
         let id = self.drag.window_id()?;
+        if !self.loosen(id, pointer) {
+            return Some(());
+        }
         self.move_dragged(id, pointer);
         let output_geo = self.usable_geo_for_pointer()?;
         let threshold = self.config.appearance.snap_gap.max(1) * 4;
@@ -7131,6 +7206,10 @@ impl State {
             return Some(());
         }
         let id = self.drag.window_id()?;
+        if !self.loosen(id, pointer) {
+            self.end_grab();
+            return Some(());
+        }
         let (x, y) = self.drag.move_to(pointer);
         self.snap_preview = None;
         self.sync_snap_preview();
@@ -11481,6 +11560,97 @@ mod tests {
             state.handle_pointer(PointerEvent::Release { pointer });
             assert_eq!(shown(&state), (before, before));
             assert!(!state.cancel_grab());
+        }
+    }
+
+    /// A maximized or snapped window that is dragged gets the size back from before, with the
+    /// pointer at the same part of its title bar, and goes along from there. A click leaves it
+    /// as it is, and so does a drag that is cancelled.
+    // Mutation checks: loosen it at once, or never; keep the size, or the pointer's distance to
+    // its left edge; keep it maximized or snapped; take the drag for ended by that; restore less
+    // than all when it is cancelled; go by the last drag then.
+    #[test]
+    fn a_window_that_is_dragged_off_its_place_floats_again() {
+        type Place = fn(&mut State, WindowId);
+        let places: [(&str, Place); 3] = [
+            ("maximized", |state, id| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            ("snapped", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("both", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+                state.set_maximized_target(id, true).unwrap();
+            }),
+        ];
+        for (name, place) in places {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let floating = Rectangle {
+                x: 100,
+                y: 100,
+                width: 300,
+                height: 200,
+            };
+            state.window_manager.set_geometry(id, floating).unwrap();
+            place(&mut state, id);
+            let is = |state: &State| {
+                let from = [&state.maximized_saved_geometry, &state.snap_saved_geometry];
+                let from = from.map(|from| from.get(&id).copied());
+                (state.held_as_it_is(id).unwrap(), from)
+            };
+            let placed = is(&state);
+            let frame = placed.0.geometry;
+            let press = (frame.x + frame.width / 2, frame.y + 10);
+            let near = (press.0 + LOOSEN_AFTER - 1, press.1 - LOOSEN_AFTER + 1);
+
+            state.handle_pointer(PointerEvent::Press { id, pointer: press });
+            state.handle_pointer(PointerEvent::Motion { pointer: near });
+            assert_eq!(state.snap_preview, None, "{name}");
+            state.handle_pointer(PointerEvent::Release { pointer: near });
+            assert_eq!(is(&state), placed, "{name}: a click");
+            assert_eq!(state.drag.window_id(), None, "{name}: a click");
+
+            for is_cancelled in [true, false] {
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                let to = (press.0 - 100, press.1 + 200);
+                for pointer in [(press.0, press.1 + LOOSEN_AFTER), to] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                    let w = state.window_manager.get(id).unwrap();
+                    let shown = Rectangle {
+                        x: pointer.0 - 150,
+                        y: pointer.1 - 10,
+                        ..floating
+                    };
+                    assert_eq!(state.shown_geometry(w), shown, "{name}");
+                }
+                if is_cancelled {
+                    assert!(state.cancel_grab());
+                    assert_eq!(is(&state), placed, "{name}: cancelled");
+                    continue;
+                }
+                state.handle_pointer(PointerEvent::Release { pointer: to });
+                let now = is(&state);
+                let geometry = Rectangle {
+                    x: to.0 - 150,
+                    y: to.1 - 10,
+                    ..floating
+                };
+                assert_eq!(now.0.geometry, geometry, "{name}");
+                assert!(!now.0.is_maximized && !now.0.is_snapped, "{name}");
+                assert_eq!(now.1, [None, None], "{name}");
+                // The next one had no place to be taken off.
+                let press = (geometry.x + 20, geometry.y + 5);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                state.handle_pointer(PointerEvent::Motion {
+                    pointer: (400, 500),
+                });
+                assert!(state.cancel_grab());
+                assert_eq!(is(&state), now, "{name}: cancelled later");
+            }
         }
     }
 
