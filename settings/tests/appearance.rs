@@ -266,9 +266,10 @@ fn a_colour_pick_changes_the_swatch() {
     )
     .expect("the palette panel never finished laying out");
 
-    // Pick the third palette entry: a mid-blue no theme uses for a control.
-    let index = 2usize;
-    let expected = icedtea_settings::pages::appearance::picker_palette()[index];
+    // Pick the first palette entry that is not one of the mode's own.
+    let index = 3usize;
+    let mode = icedtea_registry_schema::ColorScheme::default();
+    let expected = icedtea_settings::pages::appearance::picker_palette(mode)[index];
     let expected_rgb = (
         (expected.r * 255.0).round() as u8,
         (expected.g * 255.0).round() as u8,

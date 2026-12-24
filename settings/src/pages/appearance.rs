@@ -1,6 +1,7 @@
 //! The Appearance page: bar position/height, corner radius, snap gap,
 //! palette colors, and wallpaper.
 
+use icedtea_registry_schema::ColorScheme;
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
@@ -121,24 +122,21 @@ pub fn swatch(rgba: Rgba) -> View<Msg> {
     .content_height(SWATCH_H)
 }
 
-/// icedtea's own shipped colours: the config's default background,
-/// foreground and accent.
-///
-/// GTK's 45-swatch palette has none of them, so once a user changed a colour
-/// and applied it there was no way back to the shipped value from inside the
-/// app at all — the page offers no hex entry either. They lead the palette,
-/// on a row of their own.
-pub const ICEDTEA_DEFAULTS: [&str; 3] = ["#1e1e2e", "#cdd6f4", "#89b4fa"];
+/// The modes as the page offers them.
+pub const MODES: [(ColorScheme, &str); 2] =
+    [(ColorScheme::Light, "Light"), (ColorScheme::Dark, "Dark")];
 
-/// The palette the picker panel offers: [`ICEDTEA_DEFAULTS`] first, then
-/// GTK's own, with any duplicate of a default dropped so no colour appears
-/// twice.
+/// The palette the picker panel offers: the colours `scheme` itself has,
+/// background, foreground and accent, then GTK's own 45, with any duplicate
+/// dropped so no colour appears twice.
+///
+/// GTK's do not have those of icedtea, and the page offers no hex entry, so
+/// without them there would be no way back from a colour once chosen.
 #[must_use]
-pub fn picker_palette() -> Vec<Rgba> {
-    let mut palette: Vec<Rgba> = ICEDTEA_DEFAULTS
-        .iter()
-        .map(|hex| hex_to_rgba(hex))
-        .collect();
+pub fn picker_palette(scheme: ColorScheme) -> Vec<Rgba> {
+    let own = scheme.palette();
+    let own = [own.background, own.foreground, own.accent];
+    let mut palette: Vec<Rgba> = own.iter().map(|hex| hex_to_rgba(hex)).collect();
     for colour in ColorDialogC::default_palette() {
         if !palette.contains(&colour) {
             palette.push(colour);
@@ -148,8 +146,8 @@ pub fn picker_palette() -> Vec<Rgba> {
 }
 
 /// The palette panel, shown while `m.color_picker` names a slot.
-fn picker(slot: ColorSlot) -> View<Msg> {
-    let palette = picker_palette();
+fn picker(slot: ColorSlot, scheme: ColorScheme) -> View<Msg> {
+    let palette = picker_palette(scheme);
     let columns = 5u16;
     let buttons = palette.iter().enumerate().map(|(index, rgba)| {
         let packed = ColorDialogC::pack(*rgba);
@@ -185,8 +183,9 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     // open, so it starts at the top and needs the least scrolling. This
     // changes no id `opening_a_slot_reveals_the_palette_panel` asserts on, and
     // the rest-state gate never opens a picker.
+    let scheme = m.model.working.appearance.color_scheme;
     if let Some(slot) = m.color_picker {
-        return w::grid(crate::pages::wide_row(0, picker(slot)))
+        return w::grid(crate::pages::wide_row(0, picker(slot, scheme)))
             .row_spacing(10)
             .column_spacing(16)
             .margin(16, 16, 16, 16)
@@ -199,9 +198,21 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         .position(|p| *p == a.bar_position)
         .unwrap_or(0);
 
+    // What the title bars will have, of the user's and the mode's own.
+    let palette = a.palette.shown(scheme);
+
     let mut children: Vec<View<Msg>> = Vec::new();
     children.extend(crate::pages::labeled_row(
         0,
+        "Mode",
+        w::drop_down(&MODES.map(|(_, name)| name))
+            .selected(MODES.iter().position(|(it, _)| *it == scheme).unwrap_or(0))
+            .id("appearance_color_scheme")
+            .halign(Align::Start)
+            .on_selected(Msg::ColorSchemeSelected),
+    ));
+    children.extend(crate::pages::labeled_row(
+        1,
         "Bar position",
         w::box_(
             Orientation::Horizontal,
@@ -219,7 +230,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         .halign(Align::Start),
     ));
     children.extend(crate::pages::labeled_row(
-        1,
+        2,
         "Bar height",
         w::spin_button(
             f64::from(a.bar_height),
@@ -231,7 +242,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         .on_value_changed(Msg::BarHeightChanged),
     ));
     children.extend(crate::pages::labeled_row(
-        2,
+        3,
         "Corner radius",
         w::spin_button(f64::from(a.corner_radius), 0.0, f64::from(SPIN_MAX_PX))
             .step(1.0)
@@ -241,19 +252,19 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     for (index, (text, hex, slot, id)) in [
         (
             "Background",
-            a.palette.background.as_str(),
+            palette.background.as_str(),
             ColorSlot::Background,
             "appearance_background",
         ),
         (
             "Foreground",
-            a.palette.foreground.as_str(),
+            palette.foreground.as_str(),
             ColorSlot::Foreground,
             "appearance_foreground",
         ),
         (
             "Accent",
-            a.palette.accent.as_str(),
+            palette.accent.as_str(),
             ColorSlot::Accent,
             "appearance_accent",
         ),
@@ -262,7 +273,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     .enumerate()
     {
         children.extend(crate::pages::labeled_row(
-            3 + index as u16,
+            4 + index as u16,
             text,
             w::button_from(swatch(hex_to_rgba(hex)))
                 .id(id)
@@ -271,7 +282,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         ));
     }
     children.extend(crate::pages::labeled_row(
-        6,
+        7,
         "Wallpaper",
         crate::pages::wide_field(
             w::entry(m.wallpaper_text())
@@ -281,7 +292,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         ),
     ));
     children.extend(crate::pages::wide_row(
-        7,
+        8,
         w::box_(
             Orientation::Horizontal,
             [
@@ -299,7 +310,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         )
         .halign(Align::Start),
     ));
-    children.extend(crate::pages::wide_row(8, wallpaper_status(m)));
+    children.extend(crate::pages::wide_row(9, wallpaper_status(m)));
 
     w::grid(children)
         .row_spacing(10)
@@ -364,6 +375,7 @@ mod tests {
         let (m, _workers) = crate::app::tests::test_model();
         let ids = ids_of(m);
         for id in [
+            "appearance_color_scheme",
             "appearance_bar_position",
             "appearance_bar_position_when",
             "appearance_bar_height",
@@ -418,33 +430,24 @@ mod tests {
         );
     }
 
-    /// The colours icedtea itself ships are in the picker, so a user who
-    /// changed one has a way back to the default from inside the app.
+    /// The colours the mode has itself are in the picker, so a user who
+    /// changed one has a way back from inside the app.
     ///
-    /// Mutation check: offer `ColorDialogC::default_palette()` alone again
-    /// (what the page did) and every assertion here fails — none of the three
-    /// is in GTK's palette, and this page has no hex entry either.
+    /// Mutation check: offer `ColorDialogC::default_palette()` alone.
     #[test]
-    fn the_picker_offers_icedteas_own_defaults_first_and_only_once() {
-        use super::{ICEDTEA_DEFAULTS, picker_palette, rgba_to_hex};
-
-        let palette = picker_palette();
-        let hexes: Vec<String> = palette.iter().map(|c| rgba_to_hex(*c)).collect();
-        for (index, wanted) in ICEDTEA_DEFAULTS.iter().enumerate() {
-            assert_eq!(&hexes[index], wanted, "the shipped defaults lead");
+    fn the_picker_offers_the_modes_own_colours_first_and_only_once() {
+        use super::{picker_palette, rgba_to_hex};
+        for scheme in icedtea_registry_schema::ColorScheme::ALL {
+            let palette = picker_palette(scheme);
+            let hexes: Vec<String> = palette.iter().map(|c| rgba_to_hex(*c)).collect();
+            let own = scheme.palette();
+            let own = [own.background, own.foreground, own.accent];
+            assert_eq!(hexes[..3], own, "they lead");
+            for wanted in own {
+                assert_eq!(hexes.iter().filter(|hex| **hex == wanted).count(), 1);
+            }
+            assert!(palette.len() > 40, "GTK's own palette is still there");
         }
-        let defaults = icedtea_registry_schema::default_config().appearance.palette;
-        for wanted in [defaults.background, defaults.foreground, defaults.accent] {
-            assert_eq!(
-                hexes.iter().filter(|hex| **hex == wanted).count(),
-                1,
-                "{wanted} is offered exactly once"
-            );
-        }
-        assert!(
-            palette.len() >= ICEDTEA_DEFAULTS.len(),
-            "GTK's own palette is still there"
-        );
     }
 
     /// A relative path is resolved against the directory it was typed in, not
@@ -502,7 +505,7 @@ mod tests {
     /// this round trip fails on `#ffffff`. Restore.
     #[test]
     fn hex_rgba_round_trips() {
-        for hex in ["#1e1e2e", "#cdd6f4", "#89b4fa", "#000000", "#ffffff"] {
+        for hex in ["#241f31", "#f6f5f4", "#26a269", "#000000", "#ffffff"] {
             let rgba = hex_to_rgba(hex);
             assert_eq!(rgba_to_hex(rgba), hex);
         }
@@ -524,7 +527,7 @@ mod tests {
     /// Mutation check: swap `pack`/`unpack` in `packed_to_hex`; this fails.
     #[test]
     fn packed_round_trips_through_the_color_dialog_packing() {
-        for hex in ["#1e1e2e", "#cdd6f4", "#89b4fa", "#000000", "#ffffff"] {
+        for hex in ["#241f31", "#f6f5f4", "#26a269", "#000000", "#ffffff"] {
             assert_eq!(packed_to_hex(hex_to_packed(hex)), hex);
         }
     }
