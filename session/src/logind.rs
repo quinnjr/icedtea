@@ -781,11 +781,11 @@ const SUPERVISE_POLICY: SupervisePolicy = SupervisePolicy {
 /// This returns once it is subscribed. What comes from then on is kept, and
 /// forwarded once something is sent to the returned [`Sender`], or it is dropped.
 ///
-/// Each time that it is subscribed it looks whether the session that `resolve` finds is gone:
-/// nobody heard until then.
+/// Each time that it is subscribed it looks whether the session that `resolve` finds is gone,
+/// as nobody heard until then: see [`look_for_login`].
 pub fn spawn_signal_loop(
     session_path: OwnedObjectPath,
-    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + 'static,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + Sync + 'static,
     events: SharedLogindEvents,
 ) -> io::Result<(JoinHandle<()>, Sender<()>)> {
     let (subscribed, is_subscribed) = mpsc::channel();
@@ -802,25 +802,23 @@ pub fn spawn_signal_loop(
 /// restarts it. Never returns.
 fn supervise_signal_loop(
     session_path: OwnedObjectPath,
-    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath>,
+    resolve: impl Fn(&Connection) -> zbus::Result<OwnedObjectPath> + Send + Sync + 'static,
     events: SharedLogindEvents,
     subscribed: Sender<()>,
     started: Receiver<()>,
 ) -> ! {
+    let look: SharedLook = Arc::new(move |limit| {
+        let bus = zbus::connection::Builder::system()?;
+        let conn = icedtea_registry::bus::connect(bus, limit)?;
+        resolve(&conn).map(|_| ())
+    });
     supervise_with(
         SUPERVISE_POLICY,
         || {
             let bus = zbus::connection::Builder::system()?;
             let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
             let signals = zbus::block_on(subscribe(conn.clone().into_inner()))?;
-            // No answer is none that it is gone. A lock may wait behind this.
-            let bus = zbus::connection::Builder::system()?;
-            let gone = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)
-                .and_then(|conn| resolve(&conn))
-                .is_err_and(|err| is_login_gone(&err));
-            if gone {
-                events.login_is_gone();
-            }
+            look_for_login(&look, &events);
             // Both fail at once when it subscribes again later.
             let _ = subscribed.send(());
             let _ = started.recv();
@@ -830,6 +828,36 @@ fn supervise_signal_loop(
         exit_process,
     );
     unreachable!("supervise_with returns only after calling exit, which does not return")
+}
+
+/// Asks logind for the login session, for no longer than this.
+type SharedLook = Arc<dyn Fn(Duration) -> zbus::Result<()> + Send + Sync>;
+
+/// Tell `events` if the login session is gone. A lock may wait behind this, so a logind that takes
+/// longer is asked once more on the side, with all the time it may need. No answer is none that
+/// it is gone.
+fn look_for_login(look: &SharedLook, events: &SharedLogindEvents) {
+    let (again, tells) = (Arc::clone(look), Arc::clone(events));
+    let finds = move |looked: zbus::Result<()>| match looked {
+        Ok(()) => true,
+        Err(err) if is_login_gone(&err) => {
+            tells.login_is_gone();
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "logind does not say whether the login session is there");
+            false
+        }
+    };
+    if finds(look(LOGIND_CALL_TIMEOUT)) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("icedtea-session-login".to_string())
+        .spawn(move || finds(again(PATIENCE)));
+    if let Err(err) = spawned {
+        tracing::error!(%err, "cannot ask logind for the login session again");
+    }
 }
 
 /// [`std::process::exit`] behind a `()`-returning signature so it fits the
@@ -974,6 +1002,60 @@ fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A logind that is slow says so late, and nothing waits for that. It is asked twice at most.
+    // Mutation checks: ask once; ask again on the thread that locks; with the short limit; take
+    // silence for gone.
+    #[test]
+    fn a_login_that_is_gone_is_found_however_slow_logind_is() {
+        struct Gone(Mutex<Sender<()>>);
+        impl LogindEvents for Gone {
+            fn sleep_is_near(&self, _: bool) {}
+            fn prepare_for_sleep(&self, _: bool) {}
+            fn lock(&self) {}
+            fn unlock(&self) {}
+            fn login_is_gone(&self) {
+                let _ = self.0.lock().expect("not poisoned").send(());
+            }
+        }
+        let method_error = |name: &'static str| {
+            let call = zbus::message::Message::method_call("/", "GetSession");
+            let call = call.and_then(|call| call.build(&())).expect("a message");
+            zbus::Error::MethodError(name.try_into().expect("a name"), None, call)
+        };
+        let (long, short) = (PATIENCE, LOGIND_CALL_TIMEOUT);
+        for (takes, is_gone, asks) in [
+            (Duration::ZERO, true, &[short][..]),
+            (Duration::ZERO, false, &[short]),
+            (short * 2, true, &[short, long]),
+            (short * 2, false, &[short, long]),
+            (long * 2, true, &[short, long]),
+        ] {
+            let (asked, is_asked) = mpsc::channel();
+            let asked = Mutex::new(asked);
+            let (go_on, goes_on) = mpsc::channel::<()>();
+            let goes_on = Mutex::new(goes_on);
+            let look: SharedLook = Arc::new(move |limit| {
+                let _ = asked.lock().expect("not poisoned").send(limit);
+                if limit == PATIENCE {
+                    let _ = goes_on.lock().expect("not poisoned").recv();
+                }
+                match is_gone {
+                    _ if takes > limit => Err(method_error("org.freedesktop.DBus.Error.TimedOut")),
+                    true => Err(method_error("org.freedesktop.login1.NoSuchSession")),
+                    false => Ok(()),
+                }
+            });
+            let (told, is_told) = mpsc::channel();
+            let events: SharedLogindEvents = Arc::new(Gone(Mutex::new(told)));
+            look_for_login(&look, &events);
+            drop((look, events, go_on));
+            // Both end once all is said.
+            assert_eq!(is_asked.iter().collect::<Vec<_>>(), asks, "{takes:?}");
+            let tells = is_gone && takes < long;
+            assert_eq!(is_told.iter().count(), usize::from(tells), "{takes:?}");
+        }
+    }
 
     #[test]
     fn resolve_session_trusts_the_xdg_hint_when_the_pid_agrees() {
