@@ -25,7 +25,12 @@ systemctl --user --quiet is-active icedtea-session.target || {
     # The word of the logout that ended the last one, which may have been in this same login. The
     # daemon would take the new compositor for the last one, back after a crash.
     rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
-    # One that is left over reads neither again. Whoever asks for it starts it, and only once
+    # The language, by which the user's folders are named as well. Only what is set: without a name
+    # it would take all of the environment.
+    locale=$(env | sed -nE 's/^(LANG|LANGUAGE|LC_[A-Z]+)=.+/\1/p')
+    # shellcheck disable=SC2086 # a word for each
+    [ -z "$locale" ] || systemctl --user import-environment $locale || true
+    # One that is left over reads none of this again. Whoever asks for it starts it, and only once
     # the session is there: it cannot be restarted here.
     systemctl --user --no-block stop xdg-desktop-portal.service || true
     # Its backends lose their display at each logout, which is a failure to them. They come when

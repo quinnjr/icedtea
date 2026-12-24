@@ -11,3 +11,5 @@ PartOf=icedtea-session.target
 Type=exec
 ExecStart=/usr/bin/env icedtea-user-dirs
 RuntimeMaxSec=30
+# Then nor has the next login to wait for it.
+TimeoutStopSec=5

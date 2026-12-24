@@ -287,6 +287,17 @@ fn session_start_of(
     id: Option<&str>,
     desktop: Option<&str>,
 ) -> String {
+    session_start_with(tag, is_running, id, desktop, &[])
+}
+
+/// The same with these of the locale set, and no others.
+fn session_start_with(
+    tag: &str,
+    is_running: bool,
+    id: Option<&str>,
+    desktop: Option<&str>,
+    locale: &[(&str, &str)],
+) -> String {
     let dir = tmpdir(tag);
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
@@ -313,6 +324,13 @@ fn session_start_of(
     );
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-session-start");
     let mut start = Command::new(script);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("LANG") || text.starts_with("LC_") {
+            start.env_remove(&name);
+        }
+    }
+    start.envs(locale.iter().copied());
     start.env("XDG_RUNTIME_DIR", &runtime).env("PATH", path);
     match id {
         Some(id) => start.env("XDG_SESSION_ID", id),
@@ -510,6 +528,27 @@ fn session_start_imports_environment_then_starts_target() {
     assert!(at("reset-failed").is_some() && at("reset-failed") < at("start"));
 }
 
+/// The user's folders get their names by it. Without a name, `import-environment` takes all.
+// Mutation checks: leave out the import, or the look whether there is any.
+#[test]
+fn the_language_of_the_login_is_that_of_the_session() {
+    let set = [("LANG", "de_DE.UTF-8"), ("LC_TIME", "C"), ("LC_ALL", "")];
+    let argv = session_start_with("locale", false, Some("c1"), None, &set);
+    let imports: Vec<_> = argv.split("import-environment\n").skip(1).collect();
+    assert_eq!(imports.len(), 2, "{argv}");
+    let mut names: Vec<_> = imports[1].lines().take(2).collect();
+    names.sort();
+    assert_eq!(names, ["LANG", "LC_TIME"]);
+    assert!(
+        !argv.contains("LC_ALL") && !argv.contains("LANGUAGE"),
+        "{argv}"
+    );
+    let argv = session_start("no-locale", false, Some("c1"));
+    assert_eq!(argv.matches("import-environment").count(), 1, "{argv}");
+    let argv = session_start_with("locale-second", true, Some("c1"), None, &set);
+    assert!(!argv.contains("import-environment"), "{argv}");
+}
+
 /// A home without the package xdg-user-dirs, and the script run in it.
 struct Home(tempfile::TempDir);
 
@@ -533,15 +572,35 @@ impl Home {
     }
 
     fn login(&self) -> bool {
+        self.login_with(&[])
+    }
+
+    fn login_with(&self, env: &[(&str, PathBuf)]) -> bool {
+        self.command(env).status().expect("run").success()
+    }
+
+    fn command(&self, env: &[(&str, PathBuf)]) -> Command {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-user-dirs");
-        let status = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .arg(script)
             .env_clear()
             .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_DIRS", self.path("etc"))
-            .status();
-        status.expect("run").success()
+            .envs(env.iter().map(|(name, value)| (name, value)));
+        command
+    }
+
+    /// Have `script` run instead of one of its tools, with that one as `$real`.
+    fn replace(&self, tool: &str, script: &str) {
+        let path = self.path("bin").join(tool);
+        let real = fs::read_link(&path).expect("a link");
+        fs::remove_file(&path).expect("removed");
+        let script = format!("#!/bin/sh\nreal='{}'\n{script}\n", real.display());
+        fs::write(&path, script).expect("a tool");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&path, executable).expect("chmod");
     }
 
     /// The folders in the home, and what the file says.
@@ -627,6 +686,131 @@ fn no_folders_are_made_where_that_is_switched_off() {
         let made = (!all.is_empty(), file.is_some());
         assert_eq!(made, (is_on, is_on), "{system:?} {user:?}");
     }
+}
+
+/// Of the system's files the first counts, as always with `$XDG_CONFIG_DIRS`.
+// Mutation check: have the last one count.
+#[test]
+fn the_first_of_the_config_dirs_counts() {
+    for (first, second, is_on) in [
+        ("enabled=False", "enabled=True", false),
+        ("enabled=True", "enabled=False", true),
+        ("filename_encoding=UTF-8", "enabled=False", false),
+        ("enabled=", "enabled=True", false),
+    ] {
+        let home = Home::new();
+        fs::create_dir(home.path("second")).expect("a dir");
+        for (dir, text) in [("etc", first), ("second", second)] {
+            fs::write(home.path(dir).join("user-dirs.conf"), text).expect("a config");
+        }
+        let both = format!(
+            "{}:{}",
+            home.path("etc").display(),
+            home.path("second").display()
+        );
+        assert!(home.login_with(&[("XDG_CONFIG_DIRS", both.into())]));
+        assert_eq!(home.now().1.is_some(), is_on, "{first} {second}");
+    }
+}
+
+/// At the first login others make the same directories, each just before this one does.
+// Mutation checks: no `-p` for the config dir; no second look at a folder.
+#[test]
+fn others_may_make_the_same_folders_meanwhile() {
+    let home = Home::new();
+    home.replace(
+        "mkdir",
+        r#"for dir; do :; done; "$real" -p "$dir"; exec "$real" "$@""#,
+    );
+    assert!(home.login());
+    let (all, file) = home.now();
+    assert_eq!(all, FOLDERS);
+    let file = file.expect("the file");
+    assert_eq!(file.matches("_DIR=").count(), 9, "{file}");
+}
+
+#[test]
+fn the_config_dir_is_made_with_all_that_it_is_in() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    let config = home.path("home/a/b");
+    assert!(home.login_with(&[("XDG_CONFIG_HOME", config.clone())]));
+    assert!(config.join("user-dirs.dirs").exists());
+    let mode = fs::metadata(&config).expect("made").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+/// Somebody else's file stays, and is not said to be ours.
+// Mutation check: say so whatever `mv` did.
+#[test]
+fn a_file_that_comes_meanwhile_is_kept() {
+    for status in [0, 1] {
+        let home = Home::new();
+        let theirs =
+            format!(r#"for to; do :; done; echo theirs >"$to"; "$real" "$@"; exit {status}"#);
+        home.replace("mv", &theirs);
+        let out = home.command(&[]).output().expect("run");
+        assert!(out.status.success(), "{status}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(!said.contains("made the user's folders"), "{said}");
+        assert_eq!(home.now().1.as_deref(), Some("theirs\n"));
+        let config = fs::read_dir(home.path("home/.config")).expect("a dir");
+        assert_eq!(config.count(), 1, "nothing is left behind");
+    }
+}
+
+/// The tool would switch off for good what is not there, and may only not be mounted yet.
+// Mutation checks: run it in any case; leave out one of the steps of `configured`.
+#[test]
+fn the_tool_is_not_run_while_a_folder_is_missing() {
+    for (line, is_run) in [
+        (r#"XDG_MUSIC_DIR="$HOME/there""#, true),
+        (r#"XDG_MUSIC_DIR="$HOME/""#, true),
+        (r#"XDG_MUSIC_DIR="$HOME""#, true),
+        (r#"XDG_MUSIC_DIR="$HOME/a \"b\" \$c" # "x""#, true),
+        (r#"XDG_MUSIC_DIR="/usr""#, true),
+        // What the tool does not heed either.
+        (r#"#XDG_MUSIC_DIR="$HOME/gone""#, true),
+        (r#"XDG_MUSIC_DIR="gone""#, true),
+        (r#"XDG_MUSIC_DIR="$HOMEgone""#, true),
+        ("nonsense", true),
+        ("", true),
+        (r#"XDG_MUSIC_DIR="$HOME/gone""#, false),
+        (r#"  XDG_OTHER_DIR="$HOME/gone""#, false),
+        (r#"XDG_MUSIC_DIR="$HOME/there/\"""#, false),
+        (r#"XDG_MUSIC_DIR="/nonexistent/music""#, false),
+        (r#"XDG_MUSIC_DIR="$HOME/~""#, false),
+        (r#"XDG_MUSIC_DIR="$HOME/unclosed"#, false),
+    ] {
+        let home = Home::new();
+        let asked = home.path("asked");
+        let tool = home.path("bin/xdg-user-dirs-update");
+        fs::write(&tool, format!("#!/bin/sh\n: >'{}'\n", asked.display())).expect("a tool");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&tool, executable).expect("chmod");
+        for dir in ["there", ".config", r#"a "b" $c"#] {
+            fs::create_dir(home.path("home").join(dir)).expect("a dir");
+        }
+        // The missing one is not the last.
+        let text = format!("# comment\n{line}\nXDG_VIDEOS_DIR=\"$HOME/there\"\n");
+        let file = home.path("home/.config/user-dirs.dirs");
+        fs::write(&file, &text).expect("the file");
+        assert!(home.login(), "{line}");
+        assert_eq!(asked.exists(), is_run, "{line}");
+        assert_eq!(fs::read_to_string(&file).expect("the file"), text);
+    }
+    // A link to a disk that is not there.
+    let home = Home::new();
+    fake_tool(
+        &home.path("bin"),
+        "xdg-user-dirs-update",
+        &home.path("asked"),
+        3,
+    );
+    fs::create_dir(home.path("home/.config")).expect("a dir");
+    let link = home.path("home/.config/user-dirs.dirs");
+    std::os::unix::fs::symlink("/nonexistent/dirs", link).expect("a link");
+    assert!(home.login(), "it was run");
 }
 
 /// The tool does it all where it is installed.

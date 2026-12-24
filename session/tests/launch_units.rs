@@ -245,6 +245,7 @@ fn nothing_waits_for_the_folders_of_the_user() {
     for line in [
         "Type=exec",
         "RuntimeMaxSec=30",
+        "TimeoutStopSec=5",
         "Before=icedtea-shell.service",
         "ExecStart=/usr/bin/env icedtea-user-dirs",
     ] {

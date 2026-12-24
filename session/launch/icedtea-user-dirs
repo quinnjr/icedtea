@@ -3,42 +3,78 @@
 #
 # That is what xdg-user-dirs-update does, which Arch, Debian and Fedora all have in their package
 # xdg-user-dirs. Its own unit is started for graphical-session-pre.target, and its autostart entry
-# by the desktops that look at those. This session has neither, so it runs the tool itself. To run
-# it twice does no harm.
+# by the desktops that look at those. This session has neither, so it runs the tool itself.
+#
+# The tool switches off each folder of user-dirs.dirs that is not there, for good, and one may only
+# be on a disk that is not mounted yet. So it is not run while any is missing. The look may take for
+# ever on a disk that hangs: the unit ends it, and no part of the login waits for that.
 #
 # Without the package this does the least of the same: if there is no user-dirs.dirs, make the
 # folders and write it. One that is there is the user's, and nothing is changed or made again, not
 # even a folder that is gone. The names are the English ones: the others come with the package.
 set -eu
 
+[ -n "${HOME:-}" ] || { echo "icedtea-user-dirs: HOME is not set" >&2; exit 1; }
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+dirs=$config/user-dirs.dirs
+
+# Where the user's folders are to be, a line for each, by the lines that the tool heeds: "~" is the
+# home there, and the backslashes are gone.
+configured() {
+  LC_ALL=C sed -nE '
+    /^[[:blank:]]*XDG_[^[:blank:]=]+_DIR=?[[:blank:]]*"/!d
+    s/^[^"]*"//
+    s/^(([^"\\]|\\.)*).*/\1/
+    /^(\/|\$HOME(\/|$))/!d
+    s/^\$HOME/~/
+    s/\\(.)/\1/g
+    p' "$dirs"
+}
+
+if [ -e "$dirs" ]; then
+  command -v xdg-user-dirs-update >/dev/null 2>&1 || exit 0
+  folders=$(configured)
+  while IFS= read -r folder; do
+    case "$folder" in
+      '') continue ;;
+      '~'*) folder=$HOME${folder#?} ;;
+    esac
+    if [ ! -d "$folder" ]; then
+      echo "icedtea-user-dirs: $folder is not there; leaving user-dirs.dirs as it is"
+      exit 0
+    fi
+  done <<EOF
+$folders
+EOF
+# A link to nowhere is somebody's, and the tool would replace it.
+elif [ -L "$dirs" ]; then
+  exit 0
+fi
+
 if command -v xdg-user-dirs-update >/dev/null 2>&1; then
   exec xdg-user-dirs-update
 fi
 
-[ -n "${HOME:-}" ] || { echo "icedtea-user-dirs: HOME is not set" >&2; exit 1; }
-config=${XDG_CONFIG_HOME:-$HOME/.config}
-dirs=$config/user-dirs.dirs
-# Also a link to nowhere is somebody's.
-if [ -e "$dirs" ] || [ -L "$dirs" ]; then
-  exit 0
-fi
-
-# The user's own file counts more than that of the system, and in each the last line.
-enabled=true
+# The first file that says so counts, the user's own before those of the system, and in it the
+# last line.
+enabled==true
 IFS=:
-for file in ${XDG_CONFIG_DIRS:-/etc/xdg} "$config"; do
+for file in "$config" ${XDG_CONFIG_DIRS:-/etc/xdg}; do
   [ -f "$file/user-dirs.conf" ] || continue
-  line=$(sed -n 's/^[[:blank:]]*enabled=[[:blank:]]*//p' "$file/user-dirs.conf" | tail -n 1)
-  [ -z "$line" ] || enabled=$line
+  line=$(sed -n 's/^[[:blank:]]*enabled=[[:blank:]]*/=/p' "$file/user-dirs.conf" | tail -n 1)
+  if [ -n "$line" ]; then
+    enabled=$line
+    break
+  fi
 done
 unset IFS
 case "$enabled" in
-  1* | true* | True*) ;;
+  =1* | =true* | =True*) ;;
   *) exit 0 ;;
 esac
 
-# Only for the user, if it is made here.
-[ -d "$config" ] || mkdir -m 0700 "$config"
+# Only for the user, if it is made here. Others make it at the first login as well.
+[ -d "$config" ] || mkdir -p -m 0700 "$config"
 new=$(mktemp "$config/user-dirs.dirs.XXXXXX")
 trap 'rm -f "$new"' EXIT
 {
@@ -49,11 +85,17 @@ trap 'rm -f "$new"' EXIT
 for folder in DESKTOP=Desktop DOWNLOAD=Downloads TEMPLATES=Templates PUBLICSHARE=Public \
   DOCUMENTS=Documents MUSIC=Music PICTURES=Pictures VIDEOS=Videos PROJECTS=Projects; do
   name=${folder#*=}
-  # Something else may have the name.
-  if [ -d "$HOME/$name" ] || mkdir "$HOME/$name"; then
+  # Something else may have the name, or somebody else make it just now.
+  if [ -d "$HOME/$name" ] || mkdir "$HOME/$name" || [ -d "$HOME/$name" ]; then
     echo "XDG_${folder%%=*}_DIR=\"\$HOME/$name\"" >>"$new"
   fi
 done
 # Not over one that somebody else has written meanwhile.
-mv -n "$new" "$dirs"
-echo "icedtea-user-dirs: made the user's folders; for those in another language install xdg-user-dirs"
+mv -n "$new" "$dirs" || :
+if [ -e "$new" ]; then
+  [ -e "$dirs" ] || [ -L "$dirs" ] || exit 1
+  echo "icedtea-user-dirs: somebody else has written user-dirs.dirs; leaving it as it is"
+  exit 0
+fi
+echo "icedtea-user-dirs: made the user's folders, with English names. For those of your language" \
+  "install xdg-user-dirs and run xdg-user-dirs-update --force, which leaves these where they are"
