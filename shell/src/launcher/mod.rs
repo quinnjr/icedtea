@@ -556,11 +556,11 @@ pub fn power_timeout_message(action: PowerAction) -> String {
     format!("No answer to {name}. It was given up")
 }
 
-/// What to say if logind has it and does not say.
+/// What to say if logind has it and does not say, or the daemon has ended with it.
 #[must_use]
 pub fn power_silent_message(action: PowerAction) -> String {
     let name = power_name(action);
-    format!("No answer to {name} yet. It may still happen")
+    format!("No answer to {name}. It may still happen")
 }
 
 /// What to say if an earlier one of the same kind still waits, as of a key.

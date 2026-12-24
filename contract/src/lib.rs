@@ -5,8 +5,8 @@ pub mod notifications;
 pub mod pixels;
 pub mod types;
 
-/// What `icedtea-session <request>` exits with when it may still be done, as logind has it and
-/// does not say.
+/// What `icedtea-session <request>` exits with when it may still be done: logind has it and does
+/// not say, or the session daemon has ended with it.
 pub const SESSION_CLI_NO_ANSWER: u8 = 75;
 
 /// What it exits with when it asked for nothing, as an earlier one of the same kind still waits
