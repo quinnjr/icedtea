@@ -21,4 +21,36 @@ systemctl --user --quiet is-active icedtea-session.target ||
 # just reached its start limit would otherwise not be tried at all.
 systemctl --user reset-failed 'icedtea-*' || true
 
-exec systemctl --user start --wait icedtea-session.target
+target=icedtea-session.target
+status=0
+systemctl --user start --wait "$target" || status=$?
+
+# It waits over the session bus. When that goes, the desktop does not, and this must not end
+# before it: the login session would be closed under it. So look, from here on. That needs no
+# bus: is-active asks the manager on a socket of its own. Not another --wait, which would start
+# the session again if it ended just before.
+#
+# No answer at all is a manager that is being replaced (daemon-reexec), or one that is gone, and
+# all its units with it. The first takes a second or two.
+silent=0
+went_on=
+while [ "$status" -ne 0 ]; do
+    case "$(systemctl --user is-active "$target" 2>/dev/null || true)" in
+    inactive | failed) break ;;
+    '')
+        silent=$((silent + 1))
+        if [ "$silent" -ge 10 ]; then
+            echo "icedtea-session-start: the user manager is gone" >&2
+            break
+        fi
+        ;;
+    *)
+        silent=0
+        went_on=1
+        ;;
+    esac
+    sleep 1
+done
+# What --wait said was of the bus then.
+[ -z "$went_on" ] || exit 0
+exit "$status"

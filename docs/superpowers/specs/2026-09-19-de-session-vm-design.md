@@ -137,6 +137,9 @@ session) down.
 | The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
 | An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
 | Login from an X11 display manager | not offered | no entry in `xsessions/` |
+| The session bus goes, and comes back or not | the desktop goes on, and the login session with it: the compositor needs no bus | `icedtea-session-start` asks the user manager on its own socket, once a second, when `--wait` has lost the bus |
+| The user manager goes | its units are gone; the greeter is back after 10 s without an answer. One that is replaced (`daemon-reexec`) answers again after a second or two | `icedtea-session-start` |
+| The login session goes, and the user manager stays (lingering, or another login) | the desktop ends, as nothing can lock it any more | `SessionRemoved`, or no such session at the start: the session daemon exits with 78, and `ExecStopPost=` of its unit stops the target |
 | The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
 | Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
 
@@ -561,7 +564,8 @@ graphical/session variables the user manager needs (`systemctl --user
 import-environment XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
-greeter when it exits, so the command must block for the session's lifetime.
+greeter when it exits, so the command must block for the session's lifetime,
+which it does without the bus as well, by asking for the target's state.
 The target already stops when the compositor exits for good (D3), so the
 command returns on logout or on the compositor's bounded restart giving up.
 This is the same command a display manager runs on bare metal: the VM's boot

@@ -312,6 +312,93 @@ fn session_start(is_running: bool) -> String {
     argv
 }
 
+/// Run the start script to its end, where `--wait` returns `wait`, and the target is in each of
+/// `states` in turn when it is asked for, the last one from then on. `-` is no answer. Returns
+/// its status, how often it asked and how often it slept, and how often it started the target.
+fn session_end(tag: &str, wait: i32, states: &[&str]) -> (Option<i32>, usize, usize, usize) {
+    let dir = tmpdir(tag);
+    let at = |name: &str| dir.join(name).display().to_string();
+    fs::write(at("states"), states.join("\n") + "\n").expect("write");
+    let systemctl = format!(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *--quiet*) exit 3;;\n\
+         *is-active*)\n\
+         echo >> {asked}; n=$(wc -l < {asked}); state=$(sed -n \"${{n}}p\" {states})\n\
+         [ -n \"$state\" ] || state=$(tail -n 1 {states})\n\
+         [ \"$state\" != - ] || {{ echo 'Failed to connect' >&2; exit 1; }}\n\
+         echo \"$state\"; [ \"$state\" = active ] || exit 3;;\n\
+         *--wait*) echo >> {started}; exit {wait};;\nesac\n",
+        asked = at("asked"),
+        states = at("states"),
+        started = at("started"),
+    );
+    let sleep = format!("#!/bin/sh\necho >> {}\n", at("slept"));
+    for (name, script) in [("systemctl", systemctl), ("sleep", sleep)] {
+        fs::write(at(name), script).expect("write");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(at(name), executable).expect("chmod");
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("launch/icedtea-session-start");
+    let out = Command::new("timeout")
+        .arg("20")
+        .arg(script)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("PATH", format!("{}:{path}", dir.display()))
+        .output()
+        .expect("run");
+    let count = |name: &str| fs::read_to_string(at(name)).map_or(0, |all| all.lines().count());
+    let counts = (count("asked"), count("slept"), count("started"));
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.code(), counts.0, counts.1, counts.2)
+}
+
+/// The login session is closed when the script ends. That is when the desktop has, and not when
+/// only the bus went over which it waits.
+// Mutation checks: end with --wait; end with the first that does not answer, or never; take the
+// silences together; start it again; ask without a pause.
+#[test]
+fn the_start_script_ends_when_the_session_has() {
+    let silent = |times: usize| vec!["-"; times];
+    let nine = [silent(9), vec!["active"], silent(9), vec!["inactive"]].concat();
+    for (tag, wait, states, status, asked) in [
+        // As ever: nobody has to ask.
+        ("end-logout", 0, vec!["inactive"], 0, 0),
+        // It did not start, or gave up.
+        ("end-failed", 1, vec!["failed"], 1, 1),
+        // The bus went and the target with it, or was away while it ended.
+        ("end-both", 1, vec!["inactive"], 1, 1),
+        ("end-stops", 1, vec!["deactivating", "inactive"], 0, 2),
+        // The bus went, and came back or not.
+        (
+            "end-bus",
+            1,
+            vec!["active", "active", "active", "inactive"],
+            0,
+            4,
+        ),
+        (
+            "end-starts",
+            1,
+            vec!["activating", "active", "inactive"],
+            0,
+            3,
+        ),
+        // The manager was replaced, more than once.
+        ("end-reexec", 1, nine, 0, 20),
+        // It is gone.
+        ("end-manager", 1, silent(1), 1, 10),
+        ("end-later", 1, vec!["active", "-"], 0, 11),
+    ] {
+        let slept = asked.max(1) - 1;
+        assert_eq!(
+            session_end(tag, wait, &states),
+            (Some(status), asked, slept, 1),
+            "{tag}"
+        );
+    }
+}
+
 /// Another login of the same user: the session daemon goes on with its own.
 #[test]
 fn a_second_login_leaves_the_running_session_its_id() {
