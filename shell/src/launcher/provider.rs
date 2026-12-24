@@ -4,7 +4,7 @@
 //! [`SearchResult`]s; [`rank_results`] merges them with one deterministic
 //! total order. The pure core keeps no I/O on the hot path: the files
 //! provider is built once per open ([`FilesProvider::scan`] /
-//! [`FilesProvider::from_recent`]) and `search` only reads the cached index.
+//! [`FilesProvider::from_recent_within`]) and `search` only reads the cached index.
 //!
 //! No Wayland and no D-Bus here: selecting a result is the view's job, and
 //! the compositor spawn path is app-id-only (see the B1 spec's "Deferred
@@ -237,16 +237,7 @@ impl FilesProvider {
     ///
     /// The document is untrusted input, so every candidate is confined to
     /// `$HOME`: hidden or `..` components, symlinks, non-regular files, and
-    /// paths outside the home root are dropped. No home means no results.
-    pub fn from_recent(xbel: &str, limit: usize) -> Self {
-        let Some(home) = home_dir().and_then(|h| std::fs::canonicalize(h).ok()) else {
-            return Self::default();
-        };
-        Self::from_recent_within(xbel, limit, &home)
-    }
-
-    /// [`FilesProvider::from_recent`] with the confinement root injected, so
-    /// the rule is testable without touching the real `$HOME`.
+    /// paths outside the home root are dropped. `root` is that, canonical.
     fn from_recent_within(xbel: &str, limit: usize, root: &Path) -> Self {
         let entries = parse_recent(xbel, limit)
             .into_iter()
@@ -255,16 +246,17 @@ impl FilesProvider {
         Self::from_entries(entries, limit)
     }
 
-    /// The production index: the XDG user dirs plus the recent list, merged
-    /// and capped. Read-only; failures degrade to an empty provider.
-    pub fn from_env() -> Self {
-        let mut merged = Self::scan(&default_file_dirs(), MAX_FILE_RESULTS);
-        if let Ok(file) = std::fs::File::open(default_recent_path()) {
-            let mut bytes = Vec::new();
-            if file.take(MAX_RECENT_BYTES).read_to_end(&mut bytes).is_ok() {
-                let xbel = String::from_utf8_lossy(&bytes);
-                merged.merge(Self::from_recent(&xbel, MAX_FILE_RESULTS));
-            }
+    /// The production index: the files in `dirs` plus those of the list at `recent`, merged and
+    /// capped. Only what is under `home`. Read-only; failures degrade to an empty provider.
+    pub fn index(dirs: &[&Path], recent: &Path, home: &Path) -> Self {
+        let Ok(home) = std::fs::canonicalize(home) else {
+            return Self::default();
+        };
+        let dirs = dirs.iter().filter_map(|dir| confined_to_home(dir, &home));
+        let mut merged = Self::scan(&dirs.collect::<Vec<_>>(), MAX_FILE_RESULTS);
+        if let Ok(bytes) = read_bounded(recent, MAX_RECENT_BYTES) {
+            let xbel = String::from_utf8_lossy(&bytes);
+            merged.merge(Self::from_recent_within(&xbel, MAX_FILE_RESULTS, &home));
         }
         merged
     }
@@ -340,7 +332,7 @@ impl SearchProvider for FilesProvider {
 
 /// The real home directory, or `None` when `$HOME` is unset/empty. Never a
 /// literal `~`: that is not a path the filesystem resolves.
-fn home_dir() -> Option<PathBuf> {
+pub(super) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -374,33 +366,22 @@ fn file_entry_within(path: &Path, root: &Path) -> Option<FileEntry> {
 
 /// Canonical `dir` iff it is a directory under `home` (itself canonical).
 /// Keeps a rogue `XDG_*_DIR` (e.g. `/` or `/etc`) from indexing a whole
-/// tree, and drops the conventional fallback when it does not exist.
+/// tree.
 fn confined_to_home(dir: &Path, home: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(dir).ok()?;
     (canonical.is_dir() && canonical.starts_with(home)).then_some(canonical)
 }
 
-/// The default file-index roots: the XDG user dirs, falling back to the
-/// conventional `$HOME` names. Each must exist and resolve under the real
-/// `$HOME`; an unset home yields no roots.
-pub fn default_file_dirs() -> Vec<PathBuf> {
-    let Some(home) = home_dir().and_then(|h| std::fs::canonicalize(h).ok()) else {
-        return Vec::new();
-    };
-    [
-        ("XDG_DESKTOP_DIR", "Desktop"),
-        ("XDG_DOCUMENTS_DIR", "Documents"),
-        ("XDG_DOWNLOAD_DIR", "Downloads"),
-    ]
-    .into_iter()
-    .filter_map(|(var, fallback)| {
-        let dir = std::env::var_os(var)
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| home.join(fallback));
-        confined_to_home(&dir, &home)
-    })
-    .collect()
+/// The start of the file at `path`, as anybody may have written it. Not of a pipe, which would be
+/// waited for.
+pub(super) fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a file"));
+    }
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path)?;
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// The recent-files document path: `$XDG_DATA_HOME/recently-used.xbel`,
@@ -1025,14 +1006,5 @@ mod tests {
             vec!["stronger", "app", "settings", "file"],
             "score, then files last, then kind rank (App, Settings, File), then title/id"
         );
-    }
-
-    #[test]
-    fn default_file_dirs_keeps_only_existing_dirs() {
-        // Hermetic: clear the XDG vars so the conventional fallbacks apply,
-        // then it must be a subset of $HOME and only existing dirs.
-        for dir in default_file_dirs() {
-            assert!(dir.is_dir(), "only existing dirs are offered");
-        }
     }
 }

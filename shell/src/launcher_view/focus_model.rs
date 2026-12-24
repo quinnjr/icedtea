@@ -171,6 +171,12 @@ impl Menu {
         let apps = [("music", "Alpha"), ("files", "Mu"), ("mail", "Mail")];
         model.index = DesktopIndex::from_entries(apps.map(entry).to_vec());
         model.search_focused = true;
+        // One more button in the rail, which no search here finds.
+        model.folders = vec![Folder {
+            dir: crate::launcher::user_dirs::UserDir::Music,
+            name: "Folder".to_string(),
+            path: "/folder".to_string(),
+        }];
         let view = view(&model);
         Self {
             model,
