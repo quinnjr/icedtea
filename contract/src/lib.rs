@@ -18,8 +18,8 @@ pub const SESSION_CLI_EARLIER: u8 = 77;
 pub const SESSION_CLI_GAVE_UP: u8 = 76;
 
 /// How the line on stderr begins that says how it is about to exit, before it tells the user, and
-/// why: this, the number, a space, and the reason. It comes only if a request was not done.
-/// Nothing else there is meant for whoever asked.
+/// why: this, the number, a space, and the reason. It comes if the request was not
+/// done, and always if it was for a lock. Nothing else there is meant for whoever asked.
 pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";

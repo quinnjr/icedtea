@@ -135,25 +135,28 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         }
     };
     let (code, why) = match &undone {
-        Undone::GivenUp => (SESSION_CLI_GAVE_UP, ""),
-        Undone::Unknown => (SESSION_CLI_NO_ANSWER, ""),
-        Undone::Failed(why) => (FAILED, &**why),
+        Undone::GivenUp => (SESSION_CLI_GAVE_UP, String::new()),
+        Undone::Unknown => (SESSION_CLI_NO_ANSWER, String::new()),
+        Undone::Failed(why) => (FAILED, why.clone()),
     };
-    answer_with(code, why);
-    if let Err(err) = notice::tell_undone(member, undone) {
-        tracing::error!(%err, "cannot tell the user");
-    }
-    ExitCode::from(code)
+    answer_with(code, &why, || {
+        if let Err(err) = notice::tell_undone(member, undone) {
+            tracing::error!(%err, "cannot tell the user");
+        }
+    })
 }
 
 /// What a request that failed exits with.
 const FAILED: u8 = 1;
 
 /// Tell the menu, if it is that which asked, how this exits and why: see [`SESSION_CLI_ANSWER`].
-/// It may be gone by now, and the user is still to get the notice.
-fn answer_with(code: u8, why: &str) {
+/// Only then `tell` the user, which may take long. The menu may be gone by now, and the user is
+/// still to get the notice.
+fn answer_with(code: u8, why: &str, tell: impl FnOnce()) -> ExitCode {
     let why = why.replace('\n', " ");
     let _ = writeln!(std::io::stderr(), "{SESSION_CLI_ANSWER}{code} {why}");
+    tell();
+    ExitCode::from(code)
 }
 
 /// Why a request failed, for the user.
@@ -229,12 +232,16 @@ fn lock(waits: Option<File>) -> ExitCode {
     // From here on another request is a new one.
     drop(waits);
     // Somebody else may have locked.
-    let is_locked = result.is_ok() || screen.is_locked();
-    settle_notice(!is_locked, || is_locked || screen.is_locked());
-    if is_locked {
-        return ExitCode::SUCCESS;
+    match result {
+        Err(err) if !screen.is_locked() => {
+            tracing::error!(%err, "org.icedtea.Session call failed");
+            answer_with(FAILED, &reason(&err), || {
+                settle_notice(true, || screen.is_locked());
+            })
+        }
+        // There may be a notice to take away.
+        _ => answer_with(0, "", || settle_notice(false, || true)),
     }
-    call_outcome(result)
 }
 
 fn wait_for_lock(screen: &Arc<Screen>) -> zbus::Result<()> {
@@ -340,21 +347,6 @@ fn ask(
             let _ = answered.send(result.map(|_| ()));
         })?;
     Ok(answer)
-}
-
-/// Map a session method's result to an exit code: a successful call exits `0`,
-/// and any error — including the `org.icedtea.Session` service replying with a
-/// D-Bus error such as `Failed` (a logind operation that did not go through) —
-/// exits non-zero.
-fn call_outcome(result: zbus::Result<()>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(%err, "org.icedtea.Session call failed");
-            answer_with(FAILED, &reason(&err));
-            ExitCode::from(FAILED)
-        }
-    }
 }
 
 /// Boot the daemon: resolve this login session, open the buses, register
@@ -636,7 +628,6 @@ fn end_with(conn: &zbus::blocking::Connection, flow: &LockFlow, to: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use std::process::ExitCode;
 
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -648,7 +639,7 @@ mod tests {
     use icedtea_session::notice::Trouble;
     use icedtea_session::wm_client::RecordingWm;
 
-    use super::{POLICY_BUDGET, ask_for_name, call_outcome, go_by, parse_subcommand};
+    use super::{POLICY_BUDGET, ask_for_name, go_by, parse_subcommand};
 
     /// Nothing locks along with another daemon only because the bus is slow, but a bus that
     /// never says does not keep everything from locking.
@@ -772,17 +763,5 @@ mod tests {
     fn an_unknown_subcommand_has_no_wire_member() {
         assert_eq!(parse_subcommand("frobnicate"), None);
         assert_eq!(parse_subcommand(""), None);
-    }
-
-    /// A success reply exits `0`; any error reply — e.g. the service's
-    /// `fdo::Error::Failed` after logind rejected a power action — exits
-    /// non-zero instead of silently reporting success.
-    #[test]
-    fn a_failed_method_call_exits_non_zero() {
-        assert_eq!(call_outcome(Ok(())), ExitCode::SUCCESS);
-        assert_eq!(
-            call_outcome(Err(zbus::Error::Failure("suspend failed".to_string()))),
-            ExitCode::FAILURE
-        );
     }
 }

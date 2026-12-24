@@ -206,6 +206,7 @@ impl Notifications {
     fn close_notification(&self, id: u32) {
         assert_eq!(id, NOTIFICATION);
         self.0.lock().expect("not poisoned").push(GONE.to_string());
+        std::thread::sleep(self.2);
     }
 }
 
@@ -805,15 +806,26 @@ fn the_user_is_told_why_nothing_happens() {
 
 /// The menu has its answer before the user is told, and a notification daemon that says nothing is
 /// not waited for. The log has it then.
-// Mutation checks: wait for the notification daemon, or not at all; answer after that.
+// Mutation checks: wait for the notification daemon, or not at all; answer after that, also
+// if it is locked.
 #[test]
 fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
     let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(4)) else {
         return;
     };
-    for _ in 0..2 {
+    // The notice of a lock is worth more of a wait.
+    let cases = [
+        ("poweroff", false, 2, "user"),
+        ("poweroff", false, 2, "user"),
+        ("lock", false, 30, ""),
+        // It takes the notice away.
+        ("lock", true, 30, ""),
+    ];
+    for (what, is_locked, limit, logs) in cases {
+        desktop.is_locked.store(is_locked, Ordering::SeqCst);
+        let code = i32::from(!is_locked);
         let start = Instant::now();
-        let mut ask = desktop.ask("poweroff");
+        let mut ask = desktop.ask(what);
         let mut ask = ask
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -823,15 +835,19 @@ fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
         std::io::BufReader::new(said)
             .read_line(&mut answer)
             .expect("read");
-        assert!(answer.starts_with(SESSION_CLI_ANSWER), "{answer}");
+        let begins = format!("{SESSION_CLI_ANSWER}{code} ");
+        assert!(answer.starts_with(&begins), "{answer}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{what}: later");
         assert!(ask.try_wait().expect("look").is_none(), "it asks nobody");
         let output = ask.wait_with_output().expect("it ends");
-        assert_eq!(output.status.code(), Some(1));
-        assert!(start.elapsed() < Duration::from_secs(2), "it was held up");
+        assert_eq!(output.status.code(), Some(code));
+        let limit = Duration::from_secs(limit);
+        assert!(start.elapsed() < limit, "{what} was held up");
         let log = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(log.contains("cannot tell the user"), "{log}");
+        assert!(log.contains(logs), "{log}");
     }
-    assert_eq!(desktop.told(2), ["Could not Shut down"; 2]);
+    let undone = "Could not Shut down";
+    assert_eq!(desktop.told(4), [undone, undone, NOT_LOCKED, GONE]);
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.
