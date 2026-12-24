@@ -1001,9 +1001,12 @@ pub struct State {
     /// Whether the saved displays are known. Until then `config.displays` has only
     /// what was changed since the start, and none of it is saved.
     pub(crate) displays_loaded: bool,
-    /// The displays that were changed here since those are known. What is stored of them may
-    /// be older than `config.displays`, whether it is yet to be saved or was read before.
-    changed_displays: std::collections::HashSet<String>,
+    /// The displays that were changed here, each with the number of the save that has it last.
+    /// Until [`Self::forget_saved_displays`], what is read of them may be older than
+    /// `config.displays`.
+    changed_displays: HashMap<String, u64>,
+    /// How many saves `display_saver` was sent, and how many of those it is done with.
+    display_saves: (u64, std::sync::Arc<std::sync::atomic::AtomicU64>),
     /// The worker that writes displays, once one was changed: see
     /// [`Self::spawn_config_save`].
     display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
@@ -1543,15 +1546,17 @@ const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Have `save` write each of the `changes`, in their order, until the compositor is gone.
 /// What it does not take, as while the daemon is restarted, is written with the next one,
-/// or `again` later.
+/// or `again` later. `saved` is how many of the changes are written.
 fn save_displays(
     changes: &crossbeam_channel::Receiver<Vec<icedtea_registry_schema::DisplayConfig>>,
     mut save: impl FnMut(
         &[icedtea_registry_schema::DisplayConfig],
     ) -> Result<(), icedtea_registry::RegistryError>,
     again: std::time::Duration,
+    saved: &std::sync::atomic::AtomicU64,
 ) {
     use crossbeam_channel::RecvTimeoutError;
+    let mut received = 0;
     let mut unsaved: Vec<icedtea_registry_schema::DisplayConfig> = Vec::new();
     loop {
         let changed = match unsaved.is_empty() {
@@ -1559,12 +1564,18 @@ fn save_displays(
             false => changes.recv_timeout(again),
         };
         match changed {
-            Ok(changed) => State::keep_changed_displays(&mut unsaved, &changed),
+            Ok(changed) => {
+                received += 1;
+                State::keep_changed_displays(&mut unsaved, &changed);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         match save(&unsaved) {
-            Ok(()) => unsaved.clear(),
+            Ok(()) => {
+                unsaved.clear();
+                saved.store(received, std::sync::atomic::Ordering::SeqCst);
+            }
             Err(err) => tracing::error!(%err, "the displays are yet to be saved"),
         }
     }
@@ -1632,6 +1643,7 @@ impl State {
             in_loop: None,
             displays_loaded: true,
             changed_displays: Default::default(),
+            display_saves: Default::default(),
             display_saver: None,
             loading: None,
             cannot_disable_for_test: false,
@@ -4548,6 +4560,7 @@ impl State {
         let Some(registry) = self.registry.clone() else {
             return Vec::new();
         };
+        self.forget_saved_displays();
         match Config::load(&registry) {
             Ok(cfg) => self.apply_reloaded_config(cfg),
             Err(err) => {
@@ -4570,7 +4583,7 @@ impl State {
     ///
     /// The first config that could be read brings the saved displays. They apply to
     /// the outputs that are on, but for those that were changed before. A later one touches no
-    /// output, and one that was changed here stays as it is known here.
+    /// output, and one that was changed here and not saved when it was read stays as it is.
     pub fn apply_reloaded_config(&mut self, mut cfg: Config) -> Vec<Event> {
         let changed = match std::mem::replace(&mut self.displays_loaded, true) {
             true => None,
@@ -4580,7 +4593,7 @@ impl State {
             Self::keep_changed_displays(&mut cfg.displays, changed);
         } else {
             let mut ours = std::mem::take(&mut self.config.displays);
-            ours.retain(|display| self.changed_displays.contains(&display.name));
+            ours.retain(|display| self.changed_displays.contains_key(&display.name));
             Self::keep_changed_displays(&mut cfg.displays, &ours);
         }
         // Captured before `apply_config` overwrites `self.config` -- this is
@@ -4740,6 +4753,7 @@ impl State {
             .as_ref()
             .and_then(|w| w.try_clone().ok());
         let is_first = !self.displays_loaded;
+        self.forget_saved_displays();
         self.loading = Some(false);
         std::thread::spawn(move || {
             // After a failed load (the registry is unreachable) the render loop
@@ -4762,6 +4776,15 @@ impl State {
         });
     }
 
+    /// Before the settings are read: what is saved by now of the displays is in there.
+    fn forget_saved_displays(&mut self) {
+        let saved = self
+            .display_saves
+            .1
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.changed_displays.retain(|_, save| *save > saved);
+    }
+
     /// Persist what `config.displays` has for the outputs `names`, off the render loop:
     /// `output_configuration_applied` runs underneath a wlroots `extern "C"` frame, so
     /// it must never wait for the registry.
@@ -4771,29 +4794,34 @@ impl State {
     ///
     /// Before the saved displays are known this does nothing: the changes are saved
     /// once they are, see [`Self::apply_reloaded_config`].
-    fn spawn_config_save(&mut self, names: &[&str]) {
+    fn spawn_config_save(&mut self, names: &[impl AsRef<str>]) {
         if !self.displays_loaded {
             return;
         }
-        let changed = names.iter().map(ToString::to_string);
-        self.changed_displays.extend(changed);
         let Some(registry) = self.registry.clone() else {
             return;
         };
         let displays = self.config.displays.iter();
         let changed: Vec<_> = displays
-            .filter(|display| names.contains(&&*display.name))
+            .filter(|display| names.iter().any(|name| name.as_ref() == display.name))
             .cloned()
             .collect();
         if changed.is_empty() {
             return;
         }
+        self.display_saves.0 += 1;
+        for display in &changed {
+            let save = self.display_saves.0;
+            self.changed_displays.insert(display.name.clone(), save);
+        }
+        let saved = &self.display_saves.1;
         let saver = self.display_saver.get_or_insert_with(|| {
             let (saver, changes) = crossbeam_channel::unbounded();
             let save = move |displays: &[_]| {
                 icedtea_registry_schema::DisplayConfig::save_all(&registry, displays).map(|_| ())
             };
-            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN));
+            let saved = std::sync::Arc::clone(saved);
+            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN, &saved));
             saver
         });
         let _ = saver.send(changed);
@@ -5254,8 +5282,9 @@ impl State {
     /// replaced in place (preserving order), an unseen name is appended. This
     /// is the in-memory half of persistence; [`Self::spawn_config_save`]
     /// writes the result to redb. Heads with no name are skipped -- there is
-    /// no stable key to store them under.
-    fn upsert_displays_from_heads(&mut self, heads: &[wlr::AppliedHead]) {
+    /// no stable key to store them under. Returns those that this changed.
+    fn upsert_displays_from_heads(&mut self, heads: &[wlr::AppliedHead]) -> Vec<String> {
+        let before = self.config.displays.clone();
         for head in heads {
             let Some(name) = head.name.as_deref() else {
                 continue;
@@ -5272,7 +5301,7 @@ impl State {
             // What it has now is not the user's choice if theirs is yet to be read: see
             // `keep_changed_displays`.
             let has_mode = head.enabled || self.displays_loaded;
-            let entry = icedtea_registry_schema::DisplayConfig {
+            let mut entry = icedtea_registry_schema::DisplayConfig {
                 name: name.to_string(),
                 enabled: head.enabled,
                 width: if has_mode { head.width } else { 0 },
@@ -5284,11 +5313,19 @@ impl State {
                 transform: Self::transform_to_i32(head.transform),
             };
             if let Some(existing) = self.config.displays.iter_mut().find(|d| d.name == name) {
+                // The same but for its precision is no change.
+                if existing.scale as f32 == head.scale {
+                    entry.scale = existing.scale;
+                }
                 *existing = entry;
             } else {
                 self.config.displays.push(entry);
             }
         }
+        let now = self.config.displays.iter();
+        now.filter(|display| !before.contains(display))
+            .map(|display| display.name.clone())
+            .collect()
     }
 
     /// Re-home any window whose frame center now sits outside every output's
@@ -7999,10 +8036,8 @@ impl wlr::OutputHandler for State {
                 head
             })
             .collect();
-        self.upsert_displays_from_heads(&heads_to_persist);
-        let names = heads_to_persist.iter();
-        let names: Vec<&str> = names.filter_map(|head| head.name.as_deref()).collect();
-        self.spawn_config_save(&names);
+        let changed = self.upsert_displays_from_heads(&heads_to_persist);
+        self.spawn_config_save(&changed);
 
         // The trait doc REQUIRES this once the layout is settled and
         // persisted, so other bound managers see the fresh state + serial.
@@ -11491,25 +11526,67 @@ mod tests {
     }
 
     /// A reload that read an output before the change that was made here has been saved does not
-    /// take that back. It would come up at the next hotplug. Of all others it tells what somebody
-    /// else has stored.
-    // Mutation checks: take all that is stored, or none of it.
+    /// take that back. It would come up at the next hotplug. Of all others, and of that one from
+    /// then on, it tells what somebody else has stored.
+    // Mutation checks: take all that is stored, or none of it; forget it once it is saved, or
+    // never.
     #[test]
     fn a_reload_does_not_take_back_a_display_that_was_changed_here() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let hangs = std::sync::Arc::new(AtomicBool::new(true));
+        let is_held = std::sync::Arc::clone(&hangs);
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
+        state.registry = Some(Registry::direct_failing(store, move |_, _| {
+            while is_held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        }));
         state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
         let mut stored = state.config.clone();
         for display in &mut stored.displays {
             display.scale = 3.0;
         }
-        state.spawn_config_save(&["DP-1"]);
-        for _ in 0..2 {
+        let scales = |state: &mut State| {
             let _ = state.apply_reloaded_config(stored.clone());
             let displays = state.config.displays.iter();
-            let scales: Vec<_> = displays.map(|it| (&*it.name, it.scale)).collect();
-            assert_eq!(scales, [("DP-1", 1.0), ("DP-2", 3.0)]);
+            displays.map(|it| it.scale).collect::<Vec<_>>()
+        };
+        state.spawn_config_save(&["DP-1"]);
+        for _ in 0..2 {
+            state.forget_saved_displays();
+            assert_eq!(scales(&mut state), [1.0, 3.0], "it is not saved yet");
         }
+        // This one began to read before it was saved.
+        state.forget_saved_displays();
+        hangs.store(false, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while state.display_saves.1.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed().as_secs() < 20, "it is not saved");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(scales(&mut state), [1.0, 3.0], "it was read before");
+        state.forget_saved_displays();
+        assert_eq!(scales(&mut state), [3.0, 3.0]);
+    }
+
+    /// Whoever changes one output has to repeat what the others have.
+    // Mutation checks: name them all; take the precision of a scale for a change.
+    #[test]
+    fn an_output_that_is_only_repeated_is_not_changed() {
+        let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
+        let mut heads = [head("DP-1", true), head("DP-2", true), head("DP-3", true)];
+        heads[1].scale = 1.1;
+        assert_eq!(state.upsert_displays_from_heads(&heads).len(), 3);
+        state.config.displays[1].scale = 1.1;
+        assert_eq!(state.upsert_displays_from_heads(&heads), [""; 0]);
+        (heads[0].scale, heads[2].enabled) = (2.0, false);
+        let changed = state.upsert_displays_from_heads(&heads);
+        assert_eq!(changed, ["DP-1", "DP-3"]);
+        assert_eq!(state.config.displays[1].scale, 1.1);
     }
 
     /// Important #4: `snapshot().seq` must never go backwards across a
@@ -17392,7 +17469,9 @@ mod tests {
                 }
                 Ok(())
             };
-            save_displays(&changes, save, std::time::Duration::from_millis(1));
+            let saved = std::sync::atomic::AtomicU64::new(0);
+            save_displays(&changes, save, std::time::Duration::from_millis(1), &saved);
+            saved.into_inner()
         });
         let next = || {
             let tried = tries.recv_timeout(std::time::Duration::from_secs(5));
@@ -17406,7 +17485,8 @@ mod tests {
         changed.send(vec![display("DP-3", 3)]).unwrap();
         assert_eq!(next(), [("DP-3".to_string(), 3)]);
         drop(changed);
-        worker.join().expect("it ends with the compositor");
+        let saved = worker.join().expect("it ends with the compositor");
+        assert_eq!(saved, 4);
     }
 
     /// Another output is as this compositor last knew it, not as it is stored.
