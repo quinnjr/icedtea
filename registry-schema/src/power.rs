@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +132,12 @@ fn strict<T>(
     parse(value, path)
 }
 
+/// How long to wait before the next look at a policy that could not be read for so long. A
+/// lock may wait for it, and comes little later than it could have.
+fn retry_after(unread_for: Duration) -> Duration {
+    (unread_for / 4).clamp(RETRY_MIN, RETRY_MAX)
+}
+
 /// Read the policy with `load`, which is given the one before, until that works, and
 /// again whenever `changed` says so, for the life of the process. `tell` hears of each
 /// policy that is new, and of each failure: not to know the policy is not to have none.
@@ -141,15 +147,16 @@ fn follow_with(
     mut tell: impl FnMut(Result<Policy, RegistryError>),
 ) {
     let mut known: Option<Policy> = None;
-    let mut retry = RETRY_MIN;
+    // After a good look, from the next one on at the earliest.
+    let mut unread_since = Instant::now();
     loop {
         let wait = match load(known.as_ref().map(|known| &known.power)) {
             Ok(policy) => {
-                retry = RETRY_MIN;
                 if known.as_ref() != Some(&policy) {
                     known = Some(policy.clone());
                     tell(Ok(policy));
                 }
+                unread_since = Instant::now() + REFRESH;
                 REFRESH
             }
             Err(err) => {
@@ -158,9 +165,7 @@ fn follow_with(
                     known = None;
                 }
                 tell(Err(err));
-                let wait = retry;
-                retry = (retry * 2).min(RETRY_MAX);
-                wait
+                retry_after(unread_since.elapsed())
             }
         };
         match changed.recv_timeout(wait) {
@@ -305,6 +310,21 @@ mod tests {
             assert_eq!(own_lock_after(delay_max), after, "{delay_max:?}");
         }
         assert!(own_lock_after(ms(1000)) < ms(200));
+    }
+
+    /// A quarter of the time at most is lost.
+    // Mutation check: wait twice as long each time.
+    #[test]
+    fn a_policy_that_can_be_read_again_is_soon_known() {
+        let sec = Duration::from_secs;
+        for (unread_for, after) in [
+            (Duration::ZERO, RETRY_MIN),
+            (sec(1), RETRY_MIN),
+            (sec(12), sec(3)),
+            (sec(3600), RETRY_MAX),
+        ] {
+            assert_eq!(retry_after(unread_for), after, "{unread_for:?}");
+        }
     }
 
     fn with_locker(command: &str) -> Policy {
