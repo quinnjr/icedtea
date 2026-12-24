@@ -423,6 +423,8 @@ What it does enforce:
   given that mode when it is opened; the daemon is the only opener.
 - Path grammar, tag-vs-spec, `Choices`/`Range`, and the resource caps above. A
   runaway or malicious writer gets an error, not a full disk or an OOM'd daemon.
+- On a disk that is full, or fails, each write gets an error, and all that is stored can
+  still be read, also after a new start. The first write once there is room is stored.
 - Hostile input on the way in: ingested `Exec` lines are parsed, never
   shell-evaluated, with desktop-entry escaping validated; MIME XML is read
   element-wise with entity expansion and DTDs disabled and a size cap (no
