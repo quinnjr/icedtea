@@ -69,7 +69,6 @@ struct Pending {
     displayed: Option<bool>,
     /// This node is a scroll container ([`set_viewport`]).
     viewport: Option<crate::layout::Viewport>,
-    node: Option<Node>,
 }
 
 /// One node-keyed side table, safe against address reuse.
@@ -158,12 +157,11 @@ impl<T> NodeTable<T> {
             .retain(|_, (alive, _)| alive.strong_count() > 0);
     }
 
-    /// Every value whose node is still alive.
-    fn live_values(&self) -> impl Iterator<Item = &T> {
+    /// Every node that is still alive, and its value.
+    fn live(&self) -> impl Iterator<Item = (Node, &T)> {
         self.entries
             .values()
-            .filter(|(alive, _)| alive.strong_count() > 0)
-            .map(|(_, value)| value)
+            .filter_map(|(alive, value)| Some((Node::of_payload(alive.upgrade()?), value)))
     }
 }
 
@@ -439,7 +437,6 @@ pub(crate) fn set_container(node: &Node, container: Container) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.container = Some(container);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -451,7 +448,6 @@ pub(crate) fn mark_grid_children(node: &Node) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.grid_from_children = true;
-        entry.node = Some(node.clone());
     });
 }
 
@@ -463,7 +459,6 @@ pub(crate) fn mark_overlay_children(node: &Node) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.overlay_from_children = true;
-        entry.node = Some(node.clone());
     });
 }
 
@@ -842,7 +837,6 @@ pub(crate) fn set_child_layout(node: &Node, layout: ChildLayout) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.child_layout = Some(layout);
-        entry.node = Some(node.clone());
     });
     NODE_CHILD.with(|m| m.borrow_mut().insert(node, layout));
 }
@@ -873,7 +867,6 @@ pub(crate) fn set_aligned(node: &Node, name: PropName, asked: bool, layout: Chil
         if dropped {
             entry.child_layout = None;
             entry.unaligned = true;
-            entry.node = Some(node.clone());
         }
         dropped
     });
@@ -932,7 +925,6 @@ pub(crate) fn set_gap(node: &Node, spacing: f32, orientation: Orientation) {
             },
             orientation,
         ));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -948,7 +940,6 @@ pub(crate) fn set_size_request(node: &Node, width: f32, height: f32) {
         let entry = p.entry_mut(node);
         let clamp = |px: f32| if px.is_finite() { px.max(0.0) } else { 0.0 };
         entry.size_request = Some((clamp(width), clamp(height)));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -979,7 +970,6 @@ pub(crate) fn set_displayed(node: &Node, on: bool) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.displayed = Some(on);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -990,7 +980,6 @@ pub(crate) fn set_viewport(node: &Node, viewport: crate::layout::Viewport) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.viewport = Some(viewport);
-        entry.node = Some(node.clone());
     });
 }
 
@@ -1002,7 +991,6 @@ pub(crate) fn set_homogeneous(node: &Node, on: bool, orientation: Orientation) {
         let mut p = p.borrow_mut();
         let entry = p.entry_mut(node);
         entry.homogeneous = Some((on, orientation));
-        entry.node = Some(node.clone());
     });
 }
 
@@ -1026,30 +1014,29 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
         // controller wrote with `set_child_layout`, and the per-child
         // `Halign`/`Valign`/`Hexpand`/`Vexpand` props the central universal
         // pass now writes.
-        for entry in pending.live_values() {
-            let Some(node) = &entry.node else { continue };
+        for (node, entry) in pending.live() {
             if let Some(container) = entry.container {
-                tree.set_container(node, container);
+                tree.set_container(&node, container);
             }
             if let Some(child_layout) = entry.child_layout {
-                tree.set_child_layout(node, child_layout);
+                tree.set_child_layout(&node, child_layout);
             } else if entry.unaligned {
-                tree.clear_child_layout(node);
+                tree.clear_child_layout(&node);
             }
             if let Some(on) = entry.displayed {
-                tree.set_displayed(node, on);
+                tree.set_displayed(&node, on);
             }
             if let Some((w, h)) = entry.size_request {
-                tree.set_size_floor(node, w, h);
+                tree.set_size_floor(&node, w, h);
             }
             if let Some(viewport) = entry.viewport {
-                tree.set_viewport(node, viewport);
+                tree.set_viewport(&node, viewport);
             }
             if let Some((gap, orientation)) = entry.gap {
                 // GTK's own gap property and CSS `border-spacing` both
                 // apply; the larger wins, which is what GtkBox does when a
                 // theme sets both.
-                tree.set_gap_floor(node, gap, orientation == Orientation::Horizontal);
+                tree.set_gap_floor(&node, gap, orientation == Orientation::Horizontal);
             }
         }
         // Phase 2: container-derived child placements, recomputed from the
@@ -1061,8 +1048,7 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
         // interleaving the two (the old single pass) made this a race -- an
         // overlay child's `absolute` could be overwritten by its own
         // `Halign` prop record depending on iteration order.
-        for entry in pending.live_values() {
-            let Some(node) = &entry.node else { continue };
+        for (node, entry) in pending.live() {
             if let Some((on, orientation)) = entry.homogeneous {
                 let horizontal = orientation == Orientation::Horizontal;
                 for child in node.children() {
@@ -1135,12 +1121,8 @@ pub fn flush_layout(tree: &mut crate::layout::LayoutTree) {
 
 #[cfg(test)]
 mod side_table_tests {
-    use super::{
-        container_of, forget_subtree, props_of, record_props, set_container, set_text, text_of,
-    };
-    use crate::css::node::Node;
-    use crate::layout::{BoxDirection, Container};
-    use crate::view::{Prop, PropName, Props};
+    use super::*;
+    use crate::layout::{BoxDirection, LayoutTree};
 
     const CENTER: Container = Container::Center {
         direction: BoxDirection::Row,
@@ -1152,11 +1134,6 @@ mod side_table_tests {
     /// fails -- the allocator hands the dead node's address straight back
     /// (verified: 512 of 512 fresh nodes land on it) and `props_of` answers
     /// `Int(7)`, `text_of` `"dead"`, for a node nobody ever recorded.
-    ///
-    /// The two tables read here are the ones that hold no reference of their
-    /// own; `PENDING` (and `CONTAINERS`, written with it) keeps a strong
-    /// `Node`, which blocks reuse but leaks instead -- that half is
-    /// `forgetting_a_subtree_drops_every_entry_under_it` below.
     #[test]
     fn a_dead_node_never_lends_its_side_table_entry_to_a_fresh_one() {
         {
@@ -1179,6 +1156,33 @@ mod side_table_tests {
                 "a fresh node inherited a dead node's pooled row binding"
             );
         }
+    }
+
+    /// Nobody forgets the nodes of a popup that closes, by [`forget_subtree`].
+    // Mutation checks: keep the node in its record; do not purge the records.
+    #[test]
+    fn what_is_recorded_of_a_node_goes_with_it() {
+        let records = || PENDING.with(|p| p.borrow().entries.len());
+        let before = records();
+        let root = Node::new("box");
+        let child = Node::new("label");
+        root.append_child(&child);
+        set_container(&root, CENTER);
+        set_gap(&root, 6.0, Orientation::Vertical);
+        mark_grid_children(&root);
+        mark_overlay_children(&root);
+        set_homogeneous(&root, true, Orientation::Vertical);
+        set_viewport(&root, crate::layout::Viewport::default());
+        set_child_layout(&child, ChildLayout::default());
+        set_aligned(&child, PropName::Hexpand, false, centred_child_layout());
+        set_size_request(&child, 1.0, 1.0);
+        set_displayed(&child, false);
+        assert_eq!(records(), before + 2);
+        let kept = [&root, &child].map(|node| Rc::downgrade(&node.opaque_payload()));
+        drop((root, child));
+        assert!(kept.iter().all(|node| node.upgrade().is_none()));
+        flush_layout(&mut LayoutTree::new());
+        assert_eq!(records(), before);
     }
 
     /// Mutation: delete `forget_subtree`'s body (or `reconcile`'s call to it)

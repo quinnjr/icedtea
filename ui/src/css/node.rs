@@ -490,6 +490,11 @@ impl Node {
         Rc::clone(&self.0)
     }
 
+    /// The handle to the node of this [payload](Self::opaque_payload).
+    pub(crate) fn of_payload(payload: Rc<NodeInner>) -> Self {
+        Self(payload)
+    }
+
     /// Borrow the id without cloning it.
     pub(crate) fn borrow_id<R>(&self, f: impl FnOnce(Option<&CssString>) -> R) -> R {
         f(self.0.id.borrow().as_ref())
