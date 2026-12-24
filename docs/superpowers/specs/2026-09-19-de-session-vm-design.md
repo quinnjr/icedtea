@@ -235,8 +235,8 @@ that but the person in front of it. So what the user can do does not depend on i
   |---|---|---|
   | compositor, at the start | 3 s | starts on defaults, and reads the settings once the registry answers |
   | panel, at the start | 5 s | shows on defaults. When the settings come it has the pins, and starts again, once, if it is at the wrong edge |
-  | Start menu, opening | 1.5 s | shows without pins, and has them when they come, along with what was pinned meanwhile |
-  | Start menu, closing | not at all | a thread of the shell writes, and the next menu reads after that |
+  | Start menu, opening | not at all | shows what is known: a thread of the shell reads it at the start and when it changes. Before that it shows without pins, and has them when they come, along with what was pinned meanwhile |
+  | Start menu, closing | not at all | the next menu has what was changed at once. That thread writes it, tries until it works, and has the menu say so as long as it does not. What the registry refuses for good is dropped, and the menu says why |
   | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
   | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
   | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up. One for a lock waits without limit |

@@ -41,7 +41,7 @@ use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolv
 
 use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
-use crate::launcher::menu_store::{Loaded, MenuStore};
+use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
 use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
@@ -265,8 +265,8 @@ pub enum LauncherMsg {
     IconsResolved(Resolved),
     /// What the registry has of the menu, which took too long to wait for.
     ConfigCame(std::sync::Arc<Loaded>),
-    /// From the store: what was done here is not written yet.
-    NotSaved,
+    /// From the store: whether what the menus change can be saved.
+    Saving(Saving),
     /// How the power action went that was asked for: well, or what to say of it.
     PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
@@ -454,8 +454,10 @@ pub struct LauncherModel {
     pub answers: Option<InboxSender<LauncherMsg>>,
     /// The one that is under way, whichever menu it was asked for in, unless it is a lock.
     power: PowerLine,
-    /// It was in this one.
-    asked_power: bool,
+    /// What was asked for in this one, and is not answered yet, a lock as well.
+    asked: Vec<PowerAction>,
+    /// Whether what the menus change can be saved.
+    saving: Saving,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
@@ -659,7 +661,8 @@ impl LauncherModel {
             power_run: run_power_command,
             answers: None,
             power: PowerLine::default(),
-            asked_power: false,
+            asked: Vec::new(),
+            saving: Saving::default(),
             file_open: Rc::new(xdg_open),
             on_persist: None,
             waits_for_pins: false,
@@ -690,6 +693,7 @@ impl LauncherModel {
         if let Some(terminal) = &loaded.terminal {
             self.terminal.clone_from(terminal);
         }
+        self.saving.clone_from(&loaded.saving);
         // The rows may be in another order now.
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
@@ -748,16 +752,33 @@ impl LauncherModel {
         self.query.clear();
         self.mode = Mode::Pinned;
         self.selected = None;
-        self.status = self.power_waits_for().map(power_waiting_message);
+        self.status = None;
+        self.hear_of_power();
         self.logout_armed.set(false);
         self.open = true;
     }
 
-    /// The power action that is under way, if one is. This menu is the one to hear of it.
-    fn power_waits_for(&self) -> Option<PowerAction> {
+    /// This menu is the one to hear of the power action that is under way.
+    fn hear_of_power(&self) {
         let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
         power.answers.clone_from(&self.answers);
+    }
+
+    /// The power action that is under way, if one is.
+    fn power_waits_for(&self) -> Option<PowerAction> {
+        let power = self.power.lock().unwrap_or_else(|e| e.into_inner());
         power.waits_for
+    }
+
+    /// What there is to say: how the last thing went that was done here, or else what is so now.
+    #[must_use]
+    pub fn status_line(&self) -> Option<String> {
+        let waits_for = self.asked.last().copied();
+        let waits_for = waits_for.or_else(|| self.power_waits_for());
+        let status = self.status.clone();
+        status
+            .or_else(|| waits_for.map(power_waiting_message))
+            .or_else(|| self.saving.text())
     }
 
     /// The current filtered app list: the matcher over name + keywords +
@@ -1228,6 +1249,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::ConfigCame(_)
+        | LauncherMsg::Saving(_)
         | LauncherMsg::PowerAnswered(..) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
@@ -1481,29 +1503,25 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         // locker covers it).
         LauncherMsg::Power(action) => handle_power(m, action),
         LauncherMsg::PowerAnswered(action, answer) => {
-            match answer {
-                Ok(()) if m.asked_power => {
-                    m.status = None;
-                    m.close()
-                }
-                // Another menu has asked. This one was opened for something else.
-                Ok(()) => {
-                    let waiting = power_waiting_message(action);
-                    m.status.take_if(|status| *status == waiting);
-                    Cmd::None
-                }
-                Err(text) => {
-                    m.status = Some(text);
-                    Cmd::None
-                }
+            let asked = m.asked.iter().position(|asked| *asked == action);
+            if let Some(asked) = asked {
+                m.asked.remove(asked);
             }
+            match answer {
+                // Unless another menu has asked, and this one was opened for something else, or
+                // it still waits for something.
+                Ok(()) if asked.is_some() && m.asked.is_empty() => return m.close(),
+                Ok(()) => {}
+                Err(text) => m.status = Some(text),
+            }
+            Cmd::None
         }
         LauncherMsg::ConfigCame(loaded) => {
             m.config_came(&loaded);
             Cmd::None
         }
-        LauncherMsg::NotSaved => {
-            m.status = Some("Your pins could not be saved yet".to_string());
+        LauncherMsg::Saving(saving) => {
+            m.saving = saving;
             Cmd::None
         }
         LauncherMsg::Close => m.close(),
@@ -1528,9 +1546,9 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
     // A lock does no harm along with any other, or late. It waits for as long as it takes, and
     // must not keep the user from logging out.
     let is_lock = action == PowerAction::Lock;
-    if let Some(waits_for) = m.power_waits_for().filter(|_| !is_lock) {
-        // That may still be done, and this one with it.
-        m.status = Some(power_waiting_message(waits_for));
+    if !is_lock && m.power_waits_for().is_some() {
+        // That may still be done, and this one with it. The status line says so.
+        m.status = None;
         return m.close_menu();
     }
     if action == PowerAction::Logout && !m.logout_armed.replace(true) {
@@ -1556,6 +1574,7 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
         }
     };
     let thread = std::thread::Builder::new().name("launcher-power".into());
+    m.hear_of_power();
     // Held until it is noted, as the answer may come at once.
     let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
     match thread.spawn(ask) {
@@ -1563,8 +1582,8 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
             if !is_lock {
                 power.waits_for = Some(action);
             }
-            m.asked_power = true;
-            m.status = Some(power_waiting_message(action));
+            m.asked.push(action);
+            m.status = None;
         }
         Err(err) => m.status = Some(power_error_message(action, &err.to_string())),
     }
@@ -1946,7 +1965,7 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
 /// The column beside the rail: search, then content, then any status.
 fn column(m: &LauncherModel) -> View<LauncherMsg> {
     let mut column = vec![search_box(m), content(m).halign(Align::Fill).vexpand(true)];
-    if let Some(status) = &m.status {
+    if let Some(status) = m.status_line() {
         // Beside the power flyout, which is over the start of the column.
         let is_power = |menu: &ContextMenu| menu.target == MenuTarget::Power;
         let left = if m.menu.as_ref().is_some_and(is_power) {
@@ -1955,7 +1974,7 @@ fn column(m: &LauncherModel) -> View<LauncherMsg> {
             0
         };
         column.push(
-            label(status)
+            label(&status)
                 .wrap(true)
                 .margin(0, 0, 0, left)
                 .id("launcher_status"),
@@ -3058,7 +3077,7 @@ pub fn supervise(
 
     let shared = Shared {
         icons,
-        store: MenuStore::new(icedtea_registry_schema::connect),
+        store: MenuStore::new(icedtea_registry_schema::connect_in_time),
         power: PowerLine::default(),
     };
     // The reap tick: a reopen that arrives while the old menu is still
@@ -3199,7 +3218,7 @@ fn model_of_menu(
 }
 
 /// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time, and
-/// `tell_bar` the pins of the bar. The store tells `menu` if that cannot be written.
+/// `tell_bar` the pins of the bar.
 ///
 /// The bar's pinned prefix tracks the launcher live, not just at login. It is told whether or
 /// not the write-back works -- the session's pins are still what the bar should show -- but only
@@ -3208,7 +3227,6 @@ fn write_back(
     store: MenuStore,
     opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
     tell_bar: impl Fn(&[String]) + Clone + Send + 'static,
-    menu: InboxSender<LauncherMsg>,
 ) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
     Rc::new(move |launcher| {
         let before = opened
@@ -3218,15 +3236,12 @@ fn write_back(
         match before {
             Some(before) => {
                 tell_bar(&launcher.taskbar_pinned);
-                store.save(before, launcher, menu.clone());
+                store.save(&before, &launcher);
             }
-            None => store.join(launcher, tell_bar.clone()),
+            None => store.join(&launcher, tell_bar.clone()),
         }
     })
 }
-
-/// How long the menu waits for what it shows. It would come up empty and fill at once.
-const MENU_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// One launcher surface, start to dismissal (blocking, on its own thread).
 ///
@@ -3266,10 +3281,10 @@ fn run_surface(
         }
     };
     let mut model = model_of_menu(wm, bar_position, power, inbox.sender());
-    // The launcher's pins/tiles/recency live in the registry. If that takes too long the menu
+    // The launcher's pins/tiles/recency live in the registry. If they are not here yet the menu
     // opens without them, and has them once they come. Until then what is done is only added to
     // them: the defaults over a config that only failed to load would erase it.
-    match store.load(MENU_WAITS, inbox.sender()) {
+    match store.load(inbox.sender()) {
         Some(loaded) => model.config_came(&loaded),
         None => {
             tracing::warn!("the menu opens without its pins; they have yet to be read");
@@ -3296,7 +3311,6 @@ fn run_surface(
         store.clone(),
         Rc::clone(&model.opened),
         tell_bar,
-        inbox.sender(),
     ));
     model.open();
     let window = match icedtea_ui::window::Window::open(
@@ -4164,7 +4178,10 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
         assert!(inbox.try_recv().is_none(), "it was waited for");
         assert!(start.elapsed() < std::time::Duration::from_millis(600));
-        assert!(m.status.is_some(), "it says that it waits");
+        assert_eq!(
+            m.status_line(),
+            Some(power_waiting_message(PowerAction::Suspend))
+        );
         let answer = loop {
             assert!(start.elapsed() < std::time::Duration::from_secs(20));
             match inbox.try_recv() {
@@ -4202,6 +4219,7 @@ mod tests {
         let loaded = Loaded {
             launcher: launcher.clone(),
             terminal: Some("foot".to_string()),
+            ..Loaded::default()
         };
         let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
         assert_eq!(m.snapshot().pinned, ["stored", "early"]);
@@ -4235,7 +4253,7 @@ mod tests {
         };
         m.config_came(&Loaded {
             launcher,
-            terminal: None,
+            ..Loaded::default()
         });
         assert_eq!(title(&m), "Pinned");
         assert_eq!(m.snapshot().recency["music"], (5, 8), "both are counted");
@@ -4304,7 +4322,7 @@ mod tests {
             };
             let loaded = Loaded {
                 launcher,
-                terminal: None,
+                ..Loaded::default()
             };
             let _ = update(&mut m, LauncherMsg::ConfigCame(std::sync::Arc::new(loaded)));
             let _ = update(&mut m, msg);
@@ -4325,7 +4343,7 @@ mod tests {
             };
             LauncherMsg::ConfigCame(std::sync::Arc::new(Loaded {
                 launcher,
-                terminal: None,
+                ..Loaded::default()
             }))
         };
         for down in [0, 1, 2] {
@@ -4399,22 +4417,20 @@ mod tests {
             }
         };
         let (mut first, gone) = open();
-        assert_eq!(first.status, None);
+        assert_eq!(first.status_line(), None);
         let _ = update(&mut first, LauncherMsg::Power(PowerAction::Suspend));
         let _ = update(&mut first, LauncherMsg::Close);
         drop((first, gone));
 
         let (mut second, inbox) = open();
         let waits = Some(power_waiting_message(PowerAction::Suspend));
-        assert_eq!(second.status, waits);
-        second.status = None;
+        assert_eq!(second.status_line(), waits);
         let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
-        assert_eq!(second.status, waits);
+        assert_eq!(second.status_line(), waits);
         // Nor does the session end under it.
         for _ in 0..2 {
-            second.status = None;
             let _ = update(&mut second, LauncherMsg::Power(PowerAction::Logout));
-            assert_eq!(second.status, waits);
+            assert_eq!(second.status_line(), waits);
         }
         MAY_END.store(1, Ordering::SeqCst);
         let cmd = update(&mut second, next(&inbox));
@@ -4422,7 +4438,7 @@ mod tests {
             second.open && !quits(&cmd),
             "it was opened for something else"
         );
-        assert_eq!(second.status, None);
+        assert_eq!(second.status_line(), None);
         assert_eq!(RUNS.load(Ordering::SeqCst), 1);
 
         let _ = update(&mut second, LauncherMsg::Power(PowerAction::PowerOff));
@@ -4434,7 +4450,7 @@ mod tests {
         assert!(status.contains("refused"), "{status}");
         assert_eq!(RUNS.load(Ordering::SeqCst), 2);
         let (fourth, _inbox) = open();
-        assert_eq!(fourth.status, None, "it is over");
+        assert_eq!(fourth.status_line(), None, "it is over");
     }
 
     /// A lock may wait for as long as the session daemon hangs. It is no reason not to log out,
@@ -4466,6 +4482,53 @@ mod tests {
             assert!(start.elapsed().as_secs() < 20, "it was not asked for");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Two of them were asked for in this menu. Neither answer ends the wait for the other.
+    // Mutation checks: close with the first; say nothing more of the one that is left.
+    #[test]
+    fn an_answer_leaves_what_else_is_waited_for() {
+        use PowerAction::{Lock, Suspend};
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            loop {
+                std::thread::park();
+            }
+        }
+        for [first, second] in [[Lock, Suspend], [Suspend, Lock]] {
+            let (mut m, _) = seeded();
+            m.open = true;
+            m.power_run = hangs;
+            let _ = update(&mut m, LauncherMsg::Power(first));
+            let _ = update(&mut m, LauncherMsg::Power(second));
+            let cmd = update(&mut m, LauncherMsg::PowerAnswered(first, Ok(())));
+            assert!(m.open && !quits(&cmd), "{first:?}");
+            assert_eq!(m.status_line(), Some(power_waiting_message(second)));
+            let cmd = update(&mut m, LauncherMsg::PowerAnswered(second, Ok(())));
+            assert!(!m.open && quits(&cmd), "{second:?}");
+        }
+    }
+
+    /// The line says what is so: that the changes are not saved only as long as they are not, and
+    /// not in the place of a power action that is waited for. The user did none of that.
+    // Mutation checks: keep what was said; let it come first; have it disarm the log out.
+    #[test]
+    fn whether_the_pins_are_saved_is_said_for_as_long_as_it_is_so() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        let fails = Saving::Fails.text();
+        assert!(fails.is_some());
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
+        let _ = update(&mut m, LauncherMsg::Saving(Saving::Fails));
+        assert!(m.logout_armed.get(), "it asked for the second press");
+        assert_eq!(m.status_line(), fails);
+        m.power.lock().unwrap().waits_for = Some(PowerAction::Suspend);
+        let waits = Some(power_waiting_message(PowerAction::Suspend));
+        assert_eq!(m.status_line(), waits);
+        m.power.lock().unwrap().waits_for = None;
+        assert_eq!(m.status_line(), fails);
+        let _ = update(&mut m, LauncherMsg::Saving(Saving::Works));
+        assert_eq!(m.status_line(), None);
+        assert!(by_id(&view(&m), "launcher_status").is_none());
     }
 
     #[test]
@@ -4645,9 +4708,16 @@ mod tests {
         };
         let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
         let stored = || {
-            let limit = std::time::Duration::from_secs(20);
-            store.load(limit, tx.clone()).expect("it answers").launcher
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(loaded) = store.load(tx.clone()) {
+                    break loaded.launcher;
+                }
+                assert!(start.elapsed().as_secs() < 20, "it does not answer");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         };
+        let _ = stored();
         let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let told = std::sync::Arc::clone(&bar);
         let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
@@ -4656,7 +4726,6 @@ mod tests {
             store.clone(),
             m.opened.clone(),
             tell_bar.clone(),
-            tx.clone(),
         ));
         for (msg, is_stored) in cases {
             let _ = update(&mut m, msg());
@@ -4673,17 +4742,12 @@ mod tests {
 
         // The next menu has nothing of that yet.
         let (mut late, _) = seeded();
-        late.on_persist = Some(write_back(
-            store.clone(),
-            late.opened.clone(),
-            tell_bar,
-            tx.clone(),
-        ));
+        late.on_persist = Some(write_back(store.clone(), late.opened.clone(), tell_bar));
         let _ = update(&mut late, LauncherMsg::SetPinned(id(), true));
         assert!(!stored().pinned.contains(&id()), "it waits for the others");
         let there = Loaded {
             launcher: stored(),
-            terminal: None,
+            ..Loaded::default()
         };
         let _ = update(&mut late, LauncherMsg::ConfigCame(there.into()));
         assert!(stored().pinned.contains(&id()));
@@ -4739,14 +4803,14 @@ mod tests {
         m.power_run = ok_power;
         // First press arms: no quit, and the menu stays open.
         let cmd = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert!(!m.asked_power, "the first press only arms");
+        assert!(m.asked.is_empty(), "the first press only arms");
         assert!(m.open, "arming keeps the menu open");
         assert!(!quits(&cmd));
         assert!(m.logout_armed.get());
         // An intervening message disarms: the next press arms anew.
         let _ = update(&mut m, LauncherMsg::SearchChanged("x".into()));
         let _ = update(&mut m, LauncherMsg::Power(PowerAction::Logout));
-        assert!(!m.asked_power, "disarmed by the typing; arms again");
+        assert!(m.asked.is_empty(), "disarmed by the typing; arms again");
         // Second consecutive press quits.
         let (_, cmd) = press_power(&mut m, PowerAction::Logout);
         assert!(!m.open, "logout dismisses the menu");
@@ -7040,8 +7104,8 @@ mod tests {
             let _ = update(&mut m, msg);
         }
         assert!(asks());
-        assert!(!m.asked_power);
+        assert!(m.asked.is_empty());
         let _ = update(&mut m, logout());
-        assert!(m.asked_power);
+        assert_eq!(m.asked, [PowerAction::Logout]);
     }
 }
