@@ -83,13 +83,17 @@ impl Closes {
     }
 }
 
-/// A compositor whose screen is not locked.
-struct Unlocked;
+/// A compositor that has a lock, though a screen may still show the desktop.
+struct Locking(Arc<AtomicBool>);
 
 #[zbus::interface(name = "org.icedtea.Compositor")]
-impl Unlocked {
+impl Locking {
     fn lock_screen(&self) -> (bool, u8) {
-        (false, 0)
+        (true, icedtea_contract::LockScreenState::Shown as u8)
+    }
+
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -659,16 +663,15 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
 }
 
 /// A request for a lock ended without one, and left a notice that says so. Whatever locks later,
-/// that is over. If it says that a request waits, and that was ended, as with a compositor that
-/// crashed, it is over at once.
-// Mutation checks: leave it to the next request; take it away with an unlock; take away that of
-// a request that waits, or keep that of one which is gone.
+/// that is over once no screen shows the desktop, and not before.
+// Mutation checks: leave it to the next request; go by the lock, or by what is signalled.
 #[test]
 fn a_lock_takes_back_what_an_earlier_request_has_said() {
     let Some(login) = Login::new() else {
         eprintln!("{SKIP_MARKER} no dbus-daemon");
         return;
     };
+    let is_locked = Arc::new(AtomicBool::new(true));
     let closed = Arc::new(Mutex::new(Vec::new()));
     let path = "/org/freedesktop/Notifications";
     let served = login
@@ -677,7 +680,10 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
         .at(path, Closes(Arc::clone(&closed)));
     assert!(served.expect("serve"));
     let path = icedtea_contract::COMPOSITOR_PATH;
-    let served = login.conn.object_server().at(path, Unlocked);
+    let served = login
+        .conn
+        .object_server()
+        .at(path, Locking(Arc::clone(&is_locked)));
     assert!(served.expect("serve"));
     for name in [
         "org.freedesktop.Notifications",
@@ -687,17 +693,15 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
     }
     let notice = login.dir.path().join("icedtea-session-notice");
     let owner = login.conn.unique_name().expect("a name");
-    let mut ended = Command::new("true").spawn().expect("run it");
-    ended.wait().expect("it ends");
-    std::fs::write(&notice, format!("{owner} 4 {}", ended.id())).expect("write");
+    std::fs::write(&notice, format!("{owner} 4")).expect("write");
     let daemon = login.start();
     wait_for("end of the notice", || {
         !closed.lock().expect("lock").is_empty()
     });
     assert_eq!(std::mem::take(&mut *closed.lock().expect("lock")), [4]);
     drop(daemon);
-    let waits = format!("{owner} 5 {}", std::process::id());
-    std::fs::write(&notice, waits).expect("write");
+    is_locked.store(false, Ordering::SeqCst);
+    std::fs::write(&notice, format!("{owner} 5")).expect("write");
     let before = login.inhibits();
     let _daemon = login.start();
     wait_for("inhibitors", || login.inhibits() == before + 2);
@@ -713,11 +717,12 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
             .emit_signal(None::<&str>, path, iface, "SessionLockChanged", &news);
         sent.expect("emit");
     };
-    for _ in 0..20 {
-        changed(false);
+    for i in 0..20 {
+        changed(i % 2 == 0);
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(closed.lock().expect("lock").is_empty(), "it is not locked");
+    is_locked.store(true, Ordering::SeqCst);
     wait_for("end of the notice", || {
         changed(true);
         !closed.lock().expect("lock").is_empty()

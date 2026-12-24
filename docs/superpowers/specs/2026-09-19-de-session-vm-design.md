@@ -398,8 +398,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
 | A second session daemon is started | it exits, and the first goes on |
-| It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the screen may not be locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks, and the notice goes. Another request of the same kind ends at once, so that one lock comes of them all |
-| It ends with that request, or is not running | whoever asked tells the user that the screen is not locked |
+| It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the computer is not locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks. Another request of the same kind ends at once, so that one lock comes of them all |
+| It ends with that request, refuses it, cannot lock, or is not running | whoever asked tells the user the same |
 | Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
@@ -448,6 +448,7 @@ is back or unlocks from outside.
 | The locker does not lock | when the session is locked, or there is another locker or none |
 | It may have slept unlocked | when it was locked before the next sleep, there is another locker or none, or it is not to be locked before sleep |
 | Another program has the name | when that lets go of it |
+| Of a request for a lock that did not lock, which is one notice for all of them | when no screen shows the desktop any more, whoever locked |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
 the user disabled it in the settings, it was powered off, or it could not be

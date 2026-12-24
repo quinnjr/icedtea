@@ -11,8 +11,8 @@
 
 use std::fs::{File, TryLockError};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
@@ -28,7 +28,7 @@ use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
-use icedtea_session::wm_client::{LockScreen, WmClient as _, ZbusWmClient};
+use icedtea_session::wm_client::{WmClient as _, ZbusWmClient};
 
 fn main() -> ExitCode {
     // Install the subscriber before anything else, including the CLI path:
@@ -133,87 +133,73 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
 }
 
 /// Have the session locked. The request stays until there is an answer, or the daemon is gone:
-/// it does no harm when it comes late.
+/// it does no harm when it comes late. Whatever becomes of it, the user is told if the session
+/// is not locked by then.
 fn lock(waits: Option<File>) -> ExitCode {
-    let answer = match ask(SESSION, "Lock", None) {
-        Ok(answer) => answer,
-        Err(err) => {
-            tracing::error!(%err, "cannot ask for a lock");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut screen = Screen::default();
-    let mut wait = ANSWER;
-    let result = loop {
-        match answer.recv_timeout(wait) {
-            Ok(result) => break result,
-            Err(RecvTimeoutError::Disconnected) => {
-                break Err(zbus::Error::Failure("the call was given up".to_string()));
-            }
-            // Somebody else may have locked, or the daemon did and hangs since. It does not
-            // lock again once we have left.
-            Err(RecvTimeoutError::Timeout) if screen.is_locked() => break Ok(()),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if wait == ANSWER {
-            tracing::error!("no answer from the session daemon yet; waiting for it");
-            eprintln!("The screen is not known to be locked. It may still lock.");
-            screen.tell(Some(Trouble::NoAnswer));
-        }
-        wait = LOOK;
-    };
+    let screen = Arc::new(Screen::default());
+    let result = wait_for_lock(&screen);
     // From here on another request is a new one.
     drop(waits);
-    if screen.tell(trouble_of(&result)) {
+    // Somebody else may have locked.
+    let is_locked = result.is_ok() || screen.is_locked();
+    settle_notice(!is_locked, || is_locked || screen.is_locked());
+    if is_locked {
         return ExitCode::SUCCESS;
     }
     call_outcome(result)
 }
 
-/// What is wrong when a request for a lock ends like this and the screen is not locked. The
-/// daemon itself tells the user why it could not lock.
-fn trouble_of(result: &zbus::Result<()>) -> Option<Trouble> {
-    let without_daemon = [
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-        "org.freedesktop.DBus.Error.NoReply",
-    ];
-    match result {
-        Ok(()) => None,
-        Err(zbus::Error::MethodError(name, ..)) => match name.as_str() {
-            "org.freedesktop.DBus.Error.Failed" => None,
-            name if without_daemon.contains(&name) => Some(Trouble::NoDaemon),
-            _ => Some(Trouble::Refused),
-        },
-        Err(_) => Some(Trouble::NoDaemon),
+fn wait_for_lock(screen: &Arc<Screen>) -> zbus::Result<()> {
+    let answer = ask(SESSION, "Lock", None)?;
+    let mut wait = ANSWER;
+    loop {
+        match answer.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(zbus::Error::Failure("the call was given up".to_string()));
+            }
+            // Somebody else may have locked, or the daemon did and hangs since. It does not
+            // lock again once we have left.
+            Err(RecvTimeoutError::Timeout) if screen.is_locked() => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if wait == ANSWER {
+            tracing::error!("no answer from the session daemon yet; waiting for it");
+            eprintln!("The screen is not known to be locked. It may still lock.");
+            let screen = Arc::clone(screen);
+            settle_notice_aside(true, move || screen.is_locked());
+        }
+        wait = LOOK;
     }
 }
 
 /// What a request for a lock knows of the screen.
 #[derive(Default)]
-struct Screen(Option<ZbusWmClient>);
+struct Screen(Mutex<Option<ZbusWmClient>>);
 
 impl Screen {
-    fn is_locked(&mut self) -> bool {
-        if self.0.is_none() {
-            self.0 = ZbusWmClient::new().ok();
+    fn is_locked(&self) -> bool {
+        let mut wm = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if wm.is_none() {
+            *wm = ZbusWmClient::new().ok();
         }
-        self.0.as_ref().is_some_and(|wm| wm.is_locked())
+        wm.as_ref().is_some_and(|wm| wm.is_locked())
     }
+}
 
-    /// Tell the user of `trouble` in place of what a request has told them last, or take that
-    /// away if there is none. There is none if it is locked. Returns whether it is, and that
-    /// this was asked: it takes a while.
-    fn tell(&mut self, trouble: Option<Trouble>) -> bool {
-        let mut is_locked = false;
-        let told = notice::tell_of_request(|| {
-            is_locked = trouble.is_some() && self.is_locked();
-            trouble.filter(|_| !is_locked)
-        });
-        if let Err(err) = told {
-            tracing::error!(%err, "cannot tell the user");
-        }
-        is_locked
+/// See [`notice::settle`].
+fn settle_notice(asked: bool, is_locked: impl FnOnce() -> bool) {
+    if let Err(err) = notice::settle(asked, is_locked) {
+        tracing::error!(%err, "the user may not know whether it is locked");
+    }
+}
+
+/// The same for who cannot wait for a notification daemon that may hang.
+fn settle_notice_aside(asked: bool, is_locked: impl FnOnce() -> bool + Send + 'static) {
+    let name = "icedtea-session-settle".to_string();
+    let settle = move || settle_notice(asked, is_locked);
+    if let Err(err) = std::thread::Builder::new().name(name).spawn(settle) {
+        tracing::error!(%err, "the user may not know whether it is locked");
     }
 }
 
@@ -364,15 +350,20 @@ fn run_daemon() -> ExitCode {
     // is daemon-lifetime, so its handle is deliberately dropped (detached).
     let look_flow = Arc::clone(&flow);
     let lock_flow = Arc::clone(&flow);
+    let seen = Arc::clone(&wm);
+    // A request that told the user that it is not locked may have ended long ago.
+    let settle = move || {
+        let wm = Arc::clone(&seen);
+        settle_notice_aside(false, move || wm.is_locked());
+    };
+    let settle_on_change = settle.clone();
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
-        take_back_requests(matches!(screen, LockScreen::Locked(_)));
+        settle();
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);
-        if locked {
-            take_back_requests(true);
-        }
+        settle_on_change();
     });
     match wm.subscribe_lock_changed(look, on_change) {
         Ok(_subscription) => tracing::debug!("compositor SessionLockChanged subscription armed"),
@@ -420,20 +411,6 @@ fn run_daemon() -> ExitCode {
             );
             ExitCode::FAILURE
         }
-    }
-}
-
-/// What a request for a lock has told the user may be over ([`notice::take_back`]). The request
-/// itself may have ended long ago. Nothing waits for it, as the notification daemon may hang.
-fn take_back_requests(is_locked: bool) {
-    let take_back = move || {
-        if let Err(err) = notice::take_back(is_locked) {
-            tracing::warn!(%err, "a notice that it is not locked may still be there");
-        }
-    };
-    let name = "icedtea-session-take-back".to_string();
-    if let Err(err) = std::thread::Builder::new().name(name).spawn(take_back) {
-        tracing::warn!(%err, "a notice that it is not locked may still be there");
     }
 }
 

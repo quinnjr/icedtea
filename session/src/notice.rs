@@ -58,6 +58,9 @@ impl Locks {
     }
 }
 
+/// What it says as long as that is so.
+pub const NOT_LOCKED: &str = "This computer is not locked";
+
 /// Why the session is not locked, from the least serious to the most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trouble {
@@ -65,12 +68,6 @@ pub enum Trouble {
     PolicyDamaged,
     /// The setting that names the locker is damaged, but was read before.
     LockerRemembered,
-    /// The daemon does not answer whoever asks it for a lock, and says so in its place.
-    NoAnswer,
-    /// There is no daemon, as whoever asks it for a lock says in its place.
-    NoDaemon,
-    /// Whoever answers did not take the request, as whoever asked says in its place.
-    Refused,
     /// Another program has the name that `icedtea-session lock` calls.
     NameTaken,
     /// The machine may have slept the last time without being locked before.
@@ -87,12 +84,9 @@ pub enum Trouble {
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 11] = [
+    pub const ALL: [Trouble; 8] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
-        Self::NoAnswer,
-        Self::NoDaemon,
-        Self::Refused,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
@@ -110,12 +104,7 @@ impl Trouble {
             | Self::LockerDamaged
             | Self::LockerRemembered
             | Self::PolicyDamaged => true,
-            Self::NotLocking
-            | Self::SleptUnlocked
-            | Self::NameTaken
-            | Self::NoAnswer
-            | Self::NoDaemon
-            | Self::Refused => false,
+            Self::NotLocking | Self::SleptUnlocked | Self::NameTaken => false,
         }
     }
 
@@ -123,10 +112,9 @@ impl Trouble {
     pub fn title(self) -> &'static str {
         match self {
             Self::NameTaken => "Locking may not work",
-            Self::NoAnswer => "This computer may not be locked",
             Self::SleptUnlocked => "This computer may not have been locked",
             Self::LockerRemembered | Self::PolicyDamaged => "A lock setting is damaged",
-            _ => "This computer is not locked",
+            _ => NOT_LOCKED,
         }
     }
 
@@ -155,15 +143,6 @@ impl Trouble {
             }
             Self::NotLocking => {
                 "Check the lock command in the power settings. It was tried and did not lock."
-            }
-            Self::NoAnswer => {
-                "Look at the screen before you leave. What locks it does not answer. It may still lock."
-            }
-            Self::NoDaemon => {
-                "Try again in a moment, and look at the screen before you leave. What locks it has stopped."
-            }
-            Self::Refused => {
-                "Try again, and look at the screen before you leave. The request to lock it was refused."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -305,61 +284,24 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
     }))
 }
 
-/// Have the user know of what `decide` returns, and of nothing else that a request for a lock has
-/// told them, whichever program that was: there is one such notification. `decide` is called when
-/// nobody else can change that any more. So once it is locked, the last one to take it away is
-/// after all that did not know.
+/// Have the one notice that a lock was asked for and is not there go by what is true: there if
+/// a lock was `asked` for and `is_locked` says no, whatever became of the request, and gone if it
+/// says yes. Whoever changes it asks that when nobody else can change it any more.
 ///
 /// # Errors
 ///
 /// When there is no notification daemon, or it does not answer.
-pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result<()> {
-    change_told(|_| Some(decide()))
-}
-
-/// Take away what a request for a lock has told the user, if the screen `is_locked`, or if it
-/// says that a request waits which has been ended since, as with the compositor it came from.
-///
-/// # Errors
-///
-/// As [`tell_of_request`].
-pub fn take_back(is_locked: bool) -> zbus::Result<()> {
-    change_told(|last| {
-        let waits = last.split(' ').nth(2);
-        let is_gone = waits.is_some_and(|pid| !std::path::Path::new("/proc").join(pid).exists());
-        (is_locked || is_gone).then_some(None)
-    })
-}
-
-/// `decide` is given what was told last, and returns what to tell, if not that.
-fn change_told(decide: impl FnOnce(&str) -> Option<Option<Trouble>>) -> zbus::Result<()> {
-    let warn = |trouble: Trouble| {
-        let text = trouble.text(Locks::default());
-        Note::of(Warning { trouble, text })
-    };
-    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        // Better one too many than none.
-        return match decide("").flatten() {
-            Some(trouble) => show(&open()?, Some(warn(trouble)), 0).map(|_| ()),
-            None => Ok(()),
-        };
-    };
-    let path = std::path::Path::new(&dir).join("icedtea-session-notice");
-    let mut file = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    file.lock()?;
-    // The connection of the daemon that shows it, its number there, and the process that waits
-    // if it says that one does.
-    let mut last = String::new();
-    file.read_to_string(&mut last)?;
-    let Some(trouble) = decide(&last) else {
+pub fn settle(asked: bool, is_locked: impl FnOnce() -> bool) -> zbus::Result<()> {
+    let record = open_record();
+    if let Err(err) = &record {
+        tracing::warn!(%err, "it is not known whether the user was told before");
+    }
+    let last = record.as_ref().map_or("", |(_, last)| last);
+    if !asked && last.is_empty() {
         return Ok(());
-    };
-    if trouble.is_none() && last.is_empty() {
+    }
+    let is_locked = is_locked();
+    if is_locked && last.is_empty() || !is_locked && !asked {
         return Ok(());
     }
     let bus = open()?;
@@ -376,21 +318,43 @@ fn change_told(decide: impl FnOnce(&str) -> Option<Option<Trouble>>) -> zbus::Re
         .deserialize()?;
     // One that was started since gives the same number to somebody else's.
     let id = last.strip_prefix(&format!("{owner} "));
-    let id = id.and_then(|id| id.split(' ').next()?.parse().ok());
-    let id = id.unwrap_or(0);
-    let shown = match (trouble, id) {
+    let id = id.and_then(|id| id.parse().ok()).unwrap_or(0);
+    let note = (!is_locked).then(|| Note {
+        title: NOT_LOCKED,
+        text: "Look at the screen before you leave. Try again if it does not lock.".to_string(),
+        // Nobody could take it away.
+        stays: record.is_ok(),
+    });
+    let shown = match (&note, id) {
         (None, 0) => 0,
-        _ => show(&bus, trouble.map(warn), id)?,
+        _ => show(&bus, note, id)?,
     };
-    file.rewind()?;
-    file.set_len(0)?;
-    if shown != 0 {
-        write!(file, "{owner} {shown}")?;
-        if trouble == Some(Trouble::NoAnswer) {
-            write!(file, " {}", std::process::id())?;
+    if let Ok((mut file, _)) = record {
+        file.rewind()?;
+        file.set_len(0)?;
+        if shown != 0 {
+            write!(file, "{owner} {shown}")?;
         }
     }
     Ok(())
+}
+
+/// The file that says which notification that is: the connection of the daemon that shows it,
+/// and its number there. Nobody else has it until it is closed.
+fn open_record() -> std::io::Result<(File, String)> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| std::io::Error::other("no XDG_RUNTIME_DIR"))?;
+    let path = std::path::Path::new(&dir).join("icedtea-session-notice");
+    let mut file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    let mut last = Vec::new();
+    file.read_to_end(&mut last)?;
+    Ok((file, String::from_utf8_lossy(&last).into_owned()))
 }
 
 /// Tell the user that the request for `member`, which is not for a lock, is over.
