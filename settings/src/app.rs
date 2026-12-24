@@ -999,10 +999,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
 
 /// Whether folding `msg` changes the settings, or begins to.
 fn is_edit(msg: &Msg) -> bool {
-    let begins = matches!(
-        msg,
-        Msg::CaptureArmed(_) | Msg::WallpaperBrowse | Msg::WallpaperChosen(_)
-    );
+    let begins = matches!(msg, Msg::CaptureArmed(_) | Msg::WallpaperBrowse);
     begins || clears_status(msg)
 }
 
@@ -1030,6 +1027,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::TerminalEdited(_)
         | Msg::WallpaperEdited(_)
         | Msg::WallpaperCleared
+        | Msg::WallpaperChosen(_)
         | Msg::WorkspaceRenamed(..)
         | Msg::WorkspaceAdded
         | Msg::WorkspaceRemoved(_)
@@ -1046,7 +1044,6 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::ColorPickerClosed
         | Msg::Outputs(_)
         | Msg::WallpaperBrowse
-        | Msg::WallpaperChosen(_)
         | Msg::WallpaperValidated { .. }
         | Msg::WallpaperPickerFailed(_)
         | Msg::WallpaperPickerRested
@@ -1894,6 +1891,25 @@ pub(crate) mod tests {
         update(&mut m, Msg::WallpaperPickerCancelled);
         assert!(!m.browse_in_flight, "an answer releases the latch");
         assert!(matches!(update(&mut m, Msg::WallpaperBrowse), Cmd::Task(_)));
+    }
+
+    /// A wallpaper that is chosen after another try was cancelled is what counts.
+    // Mutation check: leave what the first one said.
+    #[test]
+    fn a_chosen_wallpaper_is_not_called_cancelled() {
+        let (mut m, workers) = test_model();
+        update(&mut m, Msg::WallpaperPickerCancelled);
+        assert_eq!(footer_text(&m), "Wallpaper selection cancelled", "control");
+        let dir = std::env::temp_dir().join(format!("icedtea-chosen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join("a.png");
+        std::fs::write(&path, b"x").expect("a file");
+        update(&mut m, Msg::WallpaperBrowse);
+        run_task(&update(&mut m, Msg::WallpaperChosen(path.clone())));
+        workers.settle(&mut m);
+        assert_eq!(m.wallpaper_text(), path.display().to_string());
+        assert_eq!(footer_text(&m), "Unsaved changes");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// The window was opened without the settings, as the registry hung.
