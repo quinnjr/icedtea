@@ -4,10 +4,12 @@
 mod x11;
 
 use icedtea_contract::{Rectangle, WindowId};
-use icedtea_harness::{Compositor, OutputChange, OutputManagerClient, TestClient};
+use icedtea_harness::{
+    Compositor, OutputChange, OutputManagerClient, TestClient, VirtualPointerClient,
+};
 use x11::*;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
 fn spawn() -> Compositor {
     icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
@@ -119,4 +121,100 @@ fn a_client_that_wants_negative_places_is_not_told_again_and_again() {
     outputs.sort();
     let expected = [("HEADLESS-1", (0, 720)), ("HEADLESS-2", (200, 0))];
     assert_eq!(outputs, expected.map(|(name, at)| (name.to_owned(), at)));
+}
+
+/// Either one that is switched off and on again is where it was, and so is the other one, also
+/// if nothing is said of a place.
+// Mutation check: do not have `tell_outputs` place one that is off, and take the place in each
+// head for one that a client asks for.
+#[test]
+fn an_output_that_is_off_for_a_while_comes_back_beside_the_other() {
+    let comp = spawn();
+    let places = || {
+        let outputs = OutputManagerClient::outputs(&comp.socket);
+        let mut outputs: Vec<_> = outputs.into_iter().map(|o| (o.name, o.position)).collect();
+        outputs.sort();
+        outputs
+    };
+    let before = places();
+    for name in ["HEADLESS-1", "HEADLESS-2"] {
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Disable);
+        OutputManagerClient::apply(&comp.socket, name, OutputChange::Enable);
+        assert_eq!(places(), before, "{name}");
+    }
+}
+
+/// The pointer that gets to the same point of an X11 window in one step, right after that has
+/// moved with its output, clicks where it is.
+#[test]
+#[ignore = "needs wlr 0.20.41, which tells X11 of such a step"]
+fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
+    const BTN_LEFT: u32 = 0x110;
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 400, 300);
+    let id = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    let events = ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS);
+    conn.change_window_attributes(win, &events).expect("ask");
+    conn.flush().expect("flush");
+    comp.settle();
+    let geometry = || {
+        let windows = comp.snapshot().windows;
+        windows.iter().find(|w| w.id == id).expect("gone").geometry
+    };
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut click = |x: i32, y: i32| {
+        // All outputs together are this large, whichever is above.
+        pointer.motion_absolute(f64::from(x), f64::from(y), 1280, 1440);
+        pointer.frame();
+        pointer.button(BTN_LEFT, true);
+        pointer.frame();
+        pointer.button(BTN_LEFT, false);
+        pointer.frame();
+        pointer.pump();
+        let deadline = std::time::Instant::now() + map_timeout();
+        loop {
+            match conn.poll_for_event().expect("connected") {
+                Some(x11rb::protocol::Event::ButtonPress(it)) => {
+                    return (it.event_x, it.event_y, it.root_x, it.root_y);
+                }
+                Some(_) => {}
+                None => {
+                    assert!(std::time::Instant::now() < deadline, "the click is lost");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    };
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let right = outputs.iter().find(|output| output.position == (1280, 0));
+    let right = &right.expect("they are in a row").name;
+    OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, 720));
+    let mut is_right = || {
+        let is = geometry();
+        let at = (is.x + 50, is.y + 28 + 60);
+        // X11 hears of the move on another connection than of the pointer.
+        let is_told = |it: &x11rb::protocol::xproto::GetGeometryReply| {
+            (i32::from(it.x), i32::from(it.y)) == (is.x, is.y + 28)
+        };
+        assert!(poll_x_geometry(&conn, win, map_timeout(), is_told));
+        let (x, y, root_x, root_y) = click(at.0, at.1);
+        assert_eq!((i32::from(root_x), i32::from(root_y)), at);
+        assert_eq!((x, y), (50, 60));
+    };
+    is_right();
+    for y in [-720, 1440, -720] {
+        OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, y));
+        is_right();
+    }
 }
