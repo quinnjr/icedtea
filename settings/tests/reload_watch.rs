@@ -394,12 +394,16 @@ fn a_bus_that_says_nothing_is_let_go_of() {
     drop(inbox);
 }
 
-/// What was told as a warning or worse from now on. There can be one in a process.
-fn warnings() -> Arc<Mutex<Vec<u8>>> {
-    struct Sink(Arc<Mutex<Vec<u8>>>);
+/// What each thread told as a warning or worse.
+type Told = Arc<Mutex<Vec<(std::thread::ThreadId, Vec<u8>)>>>;
+
+/// What is told from now on. There can be one in a process.
+fn warnings() -> Told {
+    struct Sink(Told);
     impl std::io::Write for Sink {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("not poisoned").extend(bytes);
+            let told = (std::thread::current().id(), bytes.to_vec());
+            self.0.lock().expect("not poisoned").push(told);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -416,6 +420,7 @@ fn warnings() -> Arc<Mutex<Vec<u8>>> {
 }
 
 /// Why there is no word of the compositor is told once for each time that the bus is away.
+/// The watchers of other tests may tell it as well.
 // Mutation checks: tell it at each try, or only the first time ever, or not at all.
 #[test]
 fn a_bus_that_is_away_is_told_of_once() {
@@ -424,11 +429,14 @@ fn a_bus_that_is_away_is_told_of_once() {
     let log = warnings();
     let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
     let address = format!("unix:path={}", socket.display());
-    let _watch = spawn_watch_on_bus(tx, Some(address)).expect("a watcher");
+    let watch = spawn_watch_on_bus(tx, Some(address)).expect("a watcher");
     for outage in 1..=2 {
         // It tries again each second.
         std::thread::sleep(Duration::from_millis(2500));
-        let log = String::from_utf8(log.lock().expect("not poisoned").clone()).expect("text");
+        let mut log = log.lock().expect("not poisoned").clone();
+        log.retain(|(thread, _)| *thread == watch.thread().id());
+        let log: Vec<u8> = log.into_iter().flat_map(|(_, told)| told).collect();
+        let log = String::from_utf8(log).expect("text");
         assert_eq!(log.matches("not told").count(), outage, "{log}");
         let Some(bus) = PrivateBus::spawn_at(&socket) else {
             eprintln!("LEXSKIP: no dbus-daemon");
