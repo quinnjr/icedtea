@@ -31,6 +31,7 @@ use crate::model::CaptureMods;
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let cfg = &m.model.working;
+    let taken = m.taken_over();
     let rows: Vec<View<Msg>> = action_list(cfg.workspace_names.len())
         .into_iter()
         .map(|action| {
@@ -38,10 +39,10 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                 .keybindings
                 .get(&action)
                 .map_or_else(|| "(unbound)".to_string(), format_combo);
-            let colliding = m
-                .conflicts
-                .iter()
-                .any(|(_, actions)| actions.contains(&action));
+            let colliding = m.conflicts.iter().any(|(_, actions)| {
+                let mut others = actions.iter().filter(|other| **other != action);
+                actions.contains(&action) && others.any(|other| !taken.contains(other))
+            });
             let mut combo = label(&text)
                 .id(&format!("kb_combo_{action}"))
                 .width_chars(20)
@@ -984,6 +985,79 @@ mod tests {
         let _ = update(&mut m, Msg::BarHeightChanged(40.0));
         assert_eq!(footer_text(&m), "Unsaved changes");
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
+    }
+
+    /// What has no row cannot be set here, so that it does not keep a listed action from its
+    /// shortcut: an action for a workspace that there is not gives it up. A power key has its
+    /// use, which the footer names. What is saved in conflict and partly set right is no new
+    /// conflict, in whatever order its modifiers are.
+    // Mutation checks: count the unlisted ones; have them keep the shortcut; let a power key go;
+    // compare a conflict to a saved one as a whole, or by the order of its modifiers.
+    #[test]
+    fn only_what_can_be_set_here_is_in_the_way() {
+        use crate::app::{footer_text, update};
+        use icedtea_ui::view::Cmd;
+        let combo = |modifiers: &[&str], key: &str| KeyCombo {
+            modifiers: modifiers.iter().map(|m| (*m).to_string()).collect(),
+            key: key.to_string(),
+        };
+        let model = |saved: &[(&str, KeyCombo)]| {
+            let (mut m, workers) = crate::app::tests::test_model();
+            m.model.working.workspace_names.truncate(4);
+            let own = saved.iter().cloned();
+            let own = own.map(|(action, combo)| (action.to_string(), combo));
+            m.model.working.keybindings.extend(own);
+            m.model.saved = m.model.working.clone();
+            (m, workers)
+        };
+        let set = |m: &mut SettingsModel, action: &str, combo: KeyCombo| {
+            m.model.working.keybindings.insert(action.into(), combo);
+            let _ = update(m, Msg::PageSelected(3));
+        };
+        let has_mark = |m: &SettingsModel, action: &str| {
+            let page = view(m);
+            let id = format!("kb_row_{action}");
+            let mut rows = page.children[0].children.iter();
+            let row = rows.find(|row| row.props.str(PropName::Id) == Some(id.as_str()));
+            let classes = row.unwrap().children[1].props.get(PropName::Classes);
+            matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|c| &**c == "conflict"))
+        };
+
+        let (mut m, _workers) = model(&[]);
+        set(&mut m, "close", combo(&["SUPER"], "KEY_7"));
+        assert!(!has_mark(&m, "close"));
+        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
+        let keys = &m.model.working.keybindings;
+        assert!(!keys.contains_key("workspace:7") && keys.contains_key("workspace:8"));
+        assert_eq!(keys["close"].key, "KEY_7");
+
+        let (mut m, _workers) = model(&[]);
+        set(&mut m, "close", combo(&["SUPER"], "KEY_3"));
+        assert!(has_mark(&m, "close") && has_mark(&m, "workspace:3"));
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        set(&mut m, "close", combo(&[], "XF86_Sleep"));
+        let text = "XF86_Sleep is for going to sleep. Set another for close to be able to apply";
+        assert_eq!(footer_text(&m), text);
+        assert!(has_mark(&m, "close"));
+        assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+
+        // Two that were set before their workspace went.
+        let (mut m, _workers) = model(&[]);
+        set(&mut m, "workspace:5", combo(&["SUPER"], "KEY_y"));
+        set(&mut m, "move_to_workspace:5", combo(&["SUPER"], "KEY_y"));
+        assert_eq!(footer_text(&m), "Unsaved changes");
+
+        let same = combo(&["SUPER", "SHIFT"], "KEY_y");
+        let other = combo(&["SHIFT", "SUPER"], "KEY_y");
+        let saved = ["close", "quit", "reload"].map(|action| (action, same.clone()));
+        let (mut m, _workers) = model(&saved);
+        set(&mut m, "quit", combo(&[], "KEY_F9"));
+        assert_eq!(footer_text(&m), "Unsaved changes", "partly set right");
+        set(&mut m, "close", other.clone());
+        assert_eq!(footer_text(&m), "Unsaved changes", "in another order");
+        set(&mut m, "fullscreen", other);
+        assert!(footer_text(&m).contains("close and fullscreen and reload"));
     }
 
     /// The conflicts list is recomputed after a capture, so the next

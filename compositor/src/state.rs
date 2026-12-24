@@ -1215,6 +1215,8 @@ pub struct State {
     /// check before calling `sync_seat_focus` to hand focus back to
     /// whatever the model says is focused.
     layer_focus: Option<wlr::LayerSurfaceId>,
+    /// The active keyboard shortcuts inhibitors, each with what had the focus when it came.
+    inhibitors: HashMap<wlr::ShortcutsInhibitorId, (Option<WindowId>, Option<wlr::LayerSurfaceId>)>,
     /// Source of [`LayerEntry::sequence`]. Monotonic and never reused, the
     /// same shape as `next_title_generation`.
     next_layer_sequence: u64,
@@ -1732,6 +1734,7 @@ impl State {
             opening: HashMap::new(),
             layers: HashMap::new(),
             hidden_bars: HashSet::new(),
+            inhibitors: HashMap::new(),
             layer_focus: None,
             next_layer_sequence: 0,
             popups: HashMap::new(),
@@ -6520,16 +6523,33 @@ impl State {
         if !self.alt_tab.is_active() {
             return;
         }
+        self.settle_cycling();
         let entries = self.alt_tab.entries().to_vec();
         let idx = self.alt_tab.index();
         self.alt_tab.end();
-        self.window_manager.end_cycling(&entries);
         self.emit(Event::AltTabState(AltTabState {
             active: false,
             entries,
             index: idx,
         }));
         self.emit_pending();
+    }
+
+    /// The window that an alt-tab session came to is brought forward, and of all those on
+    /// the way there neither the order of use nor the stacking keeps anything.
+    fn settle_cycling(&mut self) {
+        let entries = self.alt_tab.entries().to_vec();
+        self.window_manager.end_cycling(&entries);
+        if self.config.behavior.raise_on_focus {
+            for id in self.stacking_order_bottom_to_top() {
+                self.raise(id);
+            }
+        }
+        // Another one may have the focus by now, by a click or as this one is gone.
+        let chosen = entries.get(self.alt_tab.index()).copied();
+        if let Some(id) = chosen.filter(|id| self.focused_id() == Some(*id)) {
+            self.bring_forward(id);
+        }
     }
 
     /// The modifier flags `SeatHandler::key` should watch for alt-tab's end
@@ -6557,10 +6577,16 @@ impl State {
     /// never drives an inhibitor itself (clients do), so polling is the whole
     /// source of truth here. No runtime (every model-only unit test) reads as
     /// uninhibited.
+    ///
+    /// An inhibitor counts while what had the focus when it came has it. `wlr` keeps it active
+    /// wherever the focus goes, and does not say what it is of.
     fn shortcuts_inhibited(&self) -> bool {
-        self.wayland
-            .runtime()
-            .is_some_and(|rt| rt.shortcuts_inhibited())
+        let is_of_focus = |of: &(_, _)| *of == self.model_focus();
+        self.inhibitors.values().any(is_of_focus)
+            && self
+                .wayland
+                .runtime()
+                .is_some_and(|rt| rt.shortcuts_inhibited())
     }
 
     /// Human-readable name of the live keyboard's layout (M8), or `None`
@@ -6673,7 +6699,7 @@ impl State {
                 entries: self.alt_tab.entries().to_vec(),
                 index: self.alt_tab.index(),
             }));
-            self.window_manager.end_cycling(self.alt_tab.entries());
+            self.settle_cycling();
             self.alt_tab = input::AltTabMachine::new();
         }
 
@@ -9935,6 +9961,13 @@ impl State {
 }
 
 impl wlr::SeatHandler for State {
+    fn shortcuts_inhibitor_toggled(&mut self, id: wlr::ShortcutsInhibitorId, active: bool) {
+        match active {
+            true => self.inhibitors.insert(id, self.model_focus()),
+            false => self.inhibitors.remove(&id),
+        };
+    }
+
     fn key(&mut self, event: &wlr::KeyEvent<'_>) -> bool {
         let m = event.modifiers();
         let mods = to_model_modifiers(m.logo(), m.ctrl(), m.alt(), m.shift());
@@ -9983,7 +10016,9 @@ impl wlr::SeatHandler for State {
         // arm only ever sees lifecycle birth/destroy. Returning `false`, not
         // `true`: the key is not consumed, it is rerouted -- swallowing it
         // here would starve the very client that asked for it.
-        if self.shortcuts_inhibited() {
+        // But for the way out of the session.
+        let action = input::match_action(&self.config.keybindings, mods, event.keysym());
+        if self.shortcuts_inhibited() && action.as_deref() != Some("quit") {
             return false;
         }
 
@@ -17191,6 +17226,53 @@ mod tests {
             reset(&mut state);
             state.handle_command(crate::dbus::DbCommand::Focus(first));
             assert_eq!(top(&state), first, "{raises}, by the taskbar");
+        }
+    }
+
+    /// A switch by the keys brings the window forward that it ends on, whatever the focus does,
+    /// and leaves those on the way there where they were.
+    // Mutation checks: raise nowhere; do not stack anew where the focus raises; raise the chosen
+    // one though another one has the focus; not at a reload.
+    #[test]
+    fn a_switch_raises_only_the_window_that_it_ends_on() {
+        for (raises, is_reload) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.raise(id);
+                id
+            });
+            let painted = |state: &State| {
+                let all = state.window_manager.painted_windows();
+                all.map(|window| window.id).collect::<Vec<_>>()
+            };
+            let cycle = |state: &mut State| state.apply_action("cycle:alt_tab").unwrap();
+            let end = |state: &mut State| {
+                if is_reload {
+                    let mut cfg = state.config.clone();
+                    cfg.workspace_names.push("another".into());
+                    state.apply_config(cfg);
+                } else {
+                    state.end_alt_tab();
+                }
+            };
+            assert_eq!(painted(&state), [d, c, b, a]);
+            cycle(&mut state);
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(b));
+            end(&mut state);
+            assert_eq!(painted(&state), [b, d, c, a], "{raises} {is_reload}");
+
+            // The keyboard went elsewhere before the keys were let go of.
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(d));
+            state.window_manager.focus(a).unwrap();
+            end(&mut state);
+            let top = if raises { a } else { b };
+            assert_eq!(painted(&state)[0], top, "{raises} {is_reload}");
         }
     }
 

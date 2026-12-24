@@ -8,7 +8,7 @@
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
-    DropDownExt, GridExt, SpinButtonExt, box_, drop_down, grid, label, spin_button, switch,
+    BoxExt, DropDownExt, GridExt, SpinButtonExt, box_, drop_down, grid, label, spin_button, switch,
 };
 use icedtea_ui::widgets::types::Orientation;
 
@@ -160,6 +160,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     let st = &m.displays;
     let live = selection(st).is_some();
     let enabled = shown(st).is_some_and(|edit| edit.enabled);
+    let is_last = is_last_on(st);
 
     let res_labels = resolution_labels(st);
     let res_refs: Vec<&str> = res_labels.iter().map(String::as_str).collect();
@@ -170,11 +171,20 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         0,
         "Enabled",
-        switch(enabled)
-            .id("displays_enabled")
-            .halign(Align::Start)
-            .sensitive(live)
-            .on_toggle(Msg::HeadEnabledToggled),
+        box_(
+            Orientation::Horizontal,
+            [
+                switch(enabled)
+                    .id("displays_enabled")
+                    .sensitive(live && !is_last)
+                    .on_toggle(Msg::HeadEnabledToggled),
+                label(if is_last { "One display stays on" } else { "" })
+                    .id("displays_enabled_why")
+                    .valign(Align::Center),
+            ],
+        )
+        .spacing(8)
+        .halign(Align::Start),
     ));
     children.extend(crate::pages::labeled_row(
         1,
@@ -228,9 +238,19 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     .id("displays_controls")
 }
 
-/// Toggle the selected head's `enabled` flag.
+/// Whether the selected head is the only one that is on. The compositor would not switch that off.
+fn is_last_on(st: &DisplaysState) -> bool {
+    let edits = state::edits(st);
+    let is_on = |idx: usize| edits[idx].enabled;
+    selection(st).is_some_and(is_on) && edits.iter().filter(|edit| edit.enabled).count() == 1
+}
+
+/// Toggle the selected head's `enabled` flag, unless none would be left on.
 pub fn set_enabled(st: &mut DisplaysState, on: bool) {
     let Some(idx) = selection(st) else { return };
+    if !on && is_last_on(st) {
+        return;
+    }
     st.wish(idx).enabled = Some(on);
     repopulate(st);
 }
@@ -649,8 +669,8 @@ mod tests {
                 let expected = match off {
                     None => [(0, 0), (edge, 0), (edge + 1920, 0)],
                     Some(0) => [(0, 0), (1920, 0), (3840, 0)],
-                    // The one that is off keeps its place between them.
-                    _ => [(0, 0), (edge, 0), (edge + 1920, 0)],
+                    // The one that is off keeps its place, and leaves no gap.
+                    _ => [(0, 0), (edge, 0), (edge, 0)],
                 };
                 assert_eq!(places, expected, "{off:?}");
             }

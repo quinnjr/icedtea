@@ -640,6 +640,8 @@ pub struct App<M, Msg> {
         reason = "one boxed closure, at most one per app"
     )]
     frame_hook: Option<Box<dyn FnMut(&crate::window::Window)>>,
+    /// Whether the compositor's shortcuts are for the app, as the model is.
+    shortcuts_hook: Option<fn(&M) -> bool>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
     /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
     /// the compositor owns the rest of the drag. `None` (the default, and
@@ -896,6 +898,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             popup_hook: None,
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
+            shortcuts_hook: None,
             autofocus_first: false,
             autofocus_id: None,
             root_width_capped: false,
@@ -981,6 +984,14 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn on_frame(mut self, f: impl FnMut(&crate::window::Window) + 'static) -> Self {
         self.frame_hook = Some(Box::new(f));
+        self
+    }
+
+    /// Have the keys that are shortcuts of the compositor's while `wanted` says so, and the window
+    /// has the keyboard ([`crate::window::Window::keep_shortcuts`]).
+    #[must_use]
+    pub fn with_shortcuts_while(mut self, wanted: fn(&M) -> bool) -> Self {
+        self.shortcuts_hook = Some(wanted);
         self
     }
 
@@ -3590,6 +3601,9 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                     }
                     other => tracing::debug!(?other, "command not applicable to a window"),
                 }
+            }
+            if let Some(wanted) = self.shortcuts_hook {
+                window.keep_shortcuts(wanted(&self.model));
             }
             {
                 repair_focus(&mut rt);

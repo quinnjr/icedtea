@@ -13,6 +13,7 @@ use std::path::Path;
 
 use async_channel::Sender;
 use wayland_client::backend::ObjectId;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_output;
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
@@ -84,10 +85,15 @@ pub struct HeadEdit {
 /// the terminal event (`succeeded`/`failed`) can be matched back to the exact
 /// request that produced it, rather than a process-wide "last was test" flag a
 /// concurrent request would clobber.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ConfigData {
     pub is_test: bool,
+    asked: Asked,
 }
+
+/// Which heads were to be on, and which off.
+#[derive(Clone, Debug)]
+struct Asked(Vec<(ObjectId, bool)>);
 
 /// Messages the client pushes to the view over its async-channel sender.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +113,9 @@ pub enum OutputsMsg {
     /// A submitted configuration was rejected. `is_test` as in
     /// [`OutputsMsg::ApplySucceeded`].
     ApplyFailed { is_test: bool },
+    /// A configuration was reported as applied, but a display is on that was to be off, or the
+    /// other way round: the compositor took that back. Carries what the displays are like.
+    NotApplied(Vec<Head>),
     /// A submitted configuration was cancelled (superseded by a change the
     /// compositor made meanwhile); the client should re-read and retry.
     ApplyCancelled,
@@ -411,6 +420,10 @@ impl OutputsConnection {
             .clone()
             .ok_or(OutputsError::ManagerUnavailable)?;
 
+        let asked_of = |head: &HeadEntry| {
+            let edit = edits.iter().find(|e| e.name == head.name);
+            (head.proxy.id(), edit.map_or(head.enabled, |e| e.enabled))
+        };
         // Build the configuration from the CURRENT live head set, not from the
         // edit list. `zwlr_output_configuration_v1` requires that every head
         // the client currently knows about be configured (enabled or disabled);
@@ -425,13 +438,16 @@ impl OutputsConnection {
         let config = manager.create_configuration(
             self.state.serial,
             &self.qh,
-            ConfigData { is_test: !apply },
+            ConfigData {
+                is_test: !apply,
+                asked: Asked(self.state.heads.iter().map(asked_of).collect()),
+            },
         );
         for head in &self.state.heads {
             let edit = edits.iter().find(|e| e.name == head.name);
             let head_proxy = head.proxy.clone();
 
-            let enabled = edit.map(|e| e.enabled).unwrap_or(head.enabled);
+            let (_, enabled) = asked_of(head);
             if !enabled {
                 config.disable_head(&head_proxy);
                 continue;
@@ -652,12 +668,18 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for OutputsState {
         config: &ZwlrOutputConfigurationV1,
         event: zwlr_output_configuration_v1::Event,
         data: &ConfigData,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_output_configuration_v1::Event::Succeeded => {
                 config.destroy();
+                if !data.is_test {
+                    // wlroots says so before the compositor has a say. What that made of it is
+                    // sent by the time this is answered.
+                    let _ = conn.display().sync(qh, data.asked.clone());
+                    let _ = conn.flush();
+                }
                 state.emit(OutputsMsg::ApplySucceeded {
                     is_test: data.is_test,
                 });
@@ -673,6 +695,26 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for OutputsState {
                 state.emit(OutputsMsg::ApplyCancelled);
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Asked> for OutputsState {
+    fn event(
+        state: &mut Self,
+        _callback: &WlCallback,
+        _event: wl_callback::Event,
+        asked: &Asked,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let is_otherwise = |head: &HeadEntry| {
+            let asked = asked.0.iter().find(|(id, _)| *id == head.proxy.id());
+            asked.is_some_and(|(_, enabled)| *enabled != head.enabled)
+        };
+        if state.heads.iter().any(is_otherwise) {
+            let heads = state.heads.iter().map(HeadEntry::snapshot).collect();
+            state.emit(OutputsMsg::NotApplied(heads));
         }
     }
 }

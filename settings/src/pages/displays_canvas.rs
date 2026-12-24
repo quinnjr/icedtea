@@ -131,16 +131,20 @@ pub fn compute_view(rects: &[Rect], view_w: f64, view_h: f64, margin: f64) -> Vi
     }
 }
 
+/// The outputs from the lowest to the topmost one, as they are painted and hit: those that are
+/// off, those that are on, and the selected one, which may be dragged over the others.
+pub fn stacked(enabled: &[bool], selected: Option<usize>) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..enabled.len()).collect();
+    all.sort_by_key(|i| (selected == Some(*i), enabled[*i]));
+    all
+}
+
 /// Hit-test a canvas-space point against layout-space `rects` mapped through
-/// `view`. Returns the index of the topmost (last, i.e. drawn-on-top) rect that
-/// contains the point, or `None`.
-pub fn hit_test(rects: &[Rect], view: &View, px: f64, py: f64) -> Option<usize> {
-    for (i, r) in rects.iter().enumerate().rev() {
-        if view.to_canvas(r).contains(px, py) {
-            return Some(i);
-        }
-    }
-    None
+/// `view`. Returns the index of the topmost rect that contains the point, by
+/// their order in `stacked`, or `None`.
+pub fn hit_test(rects: &[Rect], stacked: &[usize], view: &View, px: f64, py: f64) -> Option<usize> {
+    let is_hit = |i: &usize| view.to_canvas(&rects[*i]).contains(px, py);
+    stacked.iter().copied().rev().find(is_hit)
 }
 
 /// Edge-snap a dragged rect (in layout space) against `others` and the `0,0`
@@ -206,7 +210,7 @@ fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
 /// It goes by nothing else, so that going back to a size goes back to its places. The sizes are
 /// those of [`head_rect`].
 pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
-    let mut all = put(Vec::new(), placed, now);
+    let mut all = put(Vec::new(), placed, now, false);
     if let (Some(from), Some(to)) = (content_bounds(placed), content_bounds(&all)) {
         for rect in &mut all {
             rect.x += from.0 - to.0;
@@ -227,7 +231,7 @@ pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
         .map(|name| placed.get(name).copied().unwrap_or(nowhere))
         .collect();
     let now: Vec<Rect> = there.values().chain(dragged.values()).copied().collect();
-    let all = put(fixed, &before, &now);
+    let all = put(fixed, &before, &now, false);
     there
         .into_keys()
         .chain(dragged.into_keys())
@@ -235,9 +239,50 @@ pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
         .collect()
 }
 
+/// Have each of `rects` next to another one. Those that are next to each other with the one that is
+/// `fixed` stay, or else the most that are, or the uppermost of them. The others go as near as
+/// there is room, along with their neighbours.
+pub fn joined(rects: &[Rect], fixed: Option<usize>) -> Vec<Rect> {
+    let group = |first: usize| {
+        let mut group = vec![first];
+        let mut at = 0;
+        while let Some(one) = group.get(at).copied() {
+            let near = (0..rects.len()).filter(|i| rects[*i].meets(&rects[one]).is_some());
+            let near: Vec<usize> = near.filter(|i| !group.contains(i)).collect();
+            group.extend(near);
+            at += 1;
+        }
+        group
+    };
+    let most = || {
+        let up = |i: usize| (rects[i].y, rects[i].x);
+        let by_place = |a: usize, b: usize| up(a).partial_cmp(&up(b)).unwrap_or(Ordering::Equal);
+        let groups = (0..rects.len()).map(|i| (i, group(i).len()));
+        groups.min_by(|a, b| b.1.cmp(&a.1).then_with(|| by_place(a.0, b.0)))
+    };
+    let Some(first) = fixed.or_else(|| most().map(|(i, _)| i)) else {
+        return Vec::new();
+    };
+    let mut order = group(first);
+    let there = order.iter().map(|i| rects[*i]).enumerate().collect();
+    let rest: Vec<usize> = (0..rects.len()).filter(|i| !order.contains(i)).collect();
+    order.extend(rest);
+    let before: Vec<Rect> = order.iter().map(|i| rects[*i]).collect();
+    let mut all = rects.to_vec();
+    for (i, rect) in order.into_iter().zip(put(there, &before, &before, true)) {
+        all[i] = rect;
+    }
+    all
+}
+
 /// Put the outputs that were as in `before`, and have the sizes of `now`, around those that are
-/// `there` already.
-fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect> {
+/// `there` already. One that was next to none goes next to another one if it `is_to_join`.
+fn put(
+    mut there: Vec<(usize, Rect)>,
+    before: &[Rect],
+    now: &[Rect],
+    is_to_join: bool,
+) -> Vec<Rect> {
     let sized = |i: usize, x, y| Rect::new(x, y, now[i].w, now[i].h);
     // As one reads them, so that it does not matter who comes first in the list.
     let mut left: Vec<usize> = (there.len()..before.len()).collect();
@@ -250,6 +295,15 @@ fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect
         let next = left
             .iter()
             .position(|i| there.iter().any(|o| is_near(i, o)));
+        let nearest = || {
+            let there: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
+            let by = |i: &usize| {
+                let to = nearest_fit(before[*i], &there).unwrap_or(before[*i]);
+                (to.x - before[*i].x).hypot(to.y - before[*i].y)
+            };
+            (0..left.len()).min_by(|a, b| by(&left[*a]).total_cmp(&by(&left[*b])))
+        };
+        let next = next.or_else(|| nearest().filter(|_| is_to_join));
         let i = left.remove(next.unwrap_or(0));
         let was = before[i];
         let mut places: Vec<Rect> = there
@@ -281,7 +335,7 @@ fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect
         let fits = |place: &Rect| {
             let meets = |(o, to): &(usize, Rect)| place.meets(to).map(|how| (*o, how));
             let meets: Vec<(usize, Meets)> = there.iter().filter_map(meets).collect();
-            (is_alone || !meets.is_empty())
+            ((is_alone && !is_to_join) || !meets.is_empty())
                 && meets
                     .iter()
                     .all(|(o, how)| *how == Meets::Beside || is_over(*o))
@@ -424,18 +478,21 @@ mod tests {
         let view = compute_view(&rects, 400.0, 300.0, 10.0);
         // A point inside the second head's canvas rect resolves to index 1.
         let c1 = view.to_canvas(&rects[1]);
-        let hit = hit_test(&rects, &view, c1.x + c1.w / 2.0, c1.y + c1.h / 2.0);
+        let hit = hit_test(&rects, &[0, 1], &view, c1.x + c1.w / 2.0, c1.y + c1.h / 2.0);
         assert_eq!(hit, Some(1));
         // A point inside the first head resolves to index 0.
         let c0 = view.to_canvas(&rects[0]);
-        assert_eq!(hit_test(&rects, &view, c0.x + 1.0, c0.y + 1.0), Some(0));
+        assert_eq!(
+            hit_test(&rects, &[0, 1], &view, c0.x + 1.0, c0.y + 1.0),
+            Some(0)
+        );
         // Well outside everything → None.
-        assert_eq!(hit_test(&rects, &view, 5.0, 5.0), None);
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 5.0, 5.0), None);
     }
 
     #[test]
     fn hit_test_topmost_wins_when_rects_overlap() {
-        // Two rects sharing space; the later one is "on top".
+        // Two rects sharing space.
         let rects = [
             Rect::new(0.0, 0.0, 100.0, 100.0),
             Rect::new(50.0, 50.0, 100.0, 100.0),
@@ -445,10 +502,11 @@ mod tests {
             off_x: 0.0,
             off_y: 0.0,
         };
-        // (60,60) is inside both; index 1 (drawn last) must win.
-        assert_eq!(hit_test(&rects, &view, 60.0, 60.0), Some(1));
+        // (60,60) is inside both; the one stacked last must win.
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 60.0, 60.0), Some(1));
+        assert_eq!(hit_test(&rects, &[1, 0], &view, 60.0, 60.0), Some(0));
         // (10,10) is only inside index 0.
-        assert_eq!(hit_test(&rects, &view, 10.0, 10.0), Some(0));
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 10.0, 10.0), Some(0));
     }
 
     #[test]

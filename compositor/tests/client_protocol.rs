@@ -4131,6 +4131,47 @@ fn destroying_the_input_method_cascades_its_popups_away() {
     );
 }
 
+/// An inhibitor is for the window that has the focus: another one that gets it has the
+/// shortcuts work. The way out of the session is not to be had in any case.
+// Mutation checks: count an inhibitor wherever the focus is; hold back what ends the session.
+#[test]
+fn an_inhibitor_does_not_outlast_the_focus_nor_hold_back_the_way_out() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    assert!(holder.wait_until(|c| c.has_input_serial()));
+    holder.inhibit();
+    let has = |inhibited: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if comp.snapshot().shortcuts_inhibited == inhibited {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    assert!(has(true));
+    let mut other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    assert!(other.wait_until(|c| c.has_input_serial()));
+    assert!(has(false), "the focus is elsewhere");
+    drop(other);
+    assert!(has(true), "and back");
+
+    vk.key_down(KEY_LEFTMETA);
+    vk.key_down(KEY_LEFTSHIFT);
+    vk.key_press(KEY_Q);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let is_up = || std::os::unix::net::UnixStream::connect(comp.socket_path()).is_ok();
+    while is_up() {
+        assert!(std::time::Instant::now() < deadline, "the session goes on");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Task 4: a keyboard-shortcuts inhibitor blocks the compositor's own
 /// keybindings while active and releases them after.
 ///

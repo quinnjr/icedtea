@@ -725,7 +725,7 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
         if code == 0 {
             assert!(shown.is_empty() && has_word, "{case}: {shown:?}");
         } else {
-            assert_eq!(shown, ["Could not Log out"], "{case}");
+            assert_eq!(shown, ["Could not log out"], "{case}");
             assert!(!has_word, "{case}: it is told twice");
         }
         if later.iter().any(|(.., is_back)| *is_back) {
@@ -761,7 +761,7 @@ fn a_logout_that_nobody_knows_of_is_lost() {
     desktop.served.request_name(SHOWS).expect("it is back");
     let status = ask.wait().expect("it ends");
     assert_eq!(status.code(), Some(i32::from(SESSION_CLI_NO_ANSWER)));
-    assert_eq!(desktop.shown(), ["Could not Log out"]);
+    assert_eq!(desktop.shown(), ["Could not log out"]);
 }
 
 /// Nothing can be written, as when the disk of the runtime directory is full. That is no reason
@@ -876,7 +876,7 @@ fn the_user_is_told_why_nothing_happens() {
         // The menu goes by this.
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(said, format!("{SESSION_CLI_ANSWER}1 {why}\n"));
-        assert_eq!(desktop.told(1), ["Could not Shut down"], "{why}");
+        assert_eq!(desktop.told(1), ["Could not shut down"], "{why}");
         assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
     };
     says("Nobody is there to do it.");
@@ -929,7 +929,7 @@ fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
         let log = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(log.contains(logs), "{log}");
     }
-    let undone = "Could not Shut down";
+    let undone = "Could not shut down";
     assert_eq!(desktop.told(4), [undone, undone, NOT_LOCKED, GONE]);
 }
 

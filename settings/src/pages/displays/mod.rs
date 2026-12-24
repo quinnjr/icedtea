@@ -331,6 +331,14 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                 m.displays_status = STATUS_REJECTED.to_string();
             }
         }
+        OutputsMsg::NotApplied(heads) => {
+            // Not the end of a request: that was the `ApplySucceeded` before it.
+            let st = &mut m.displays;
+            state::follow(st, heads);
+            controls::repopulate(st);
+            republish_view(st);
+            m.displays_status = STATUS_REJECTED.to_string();
+        }
         OutputsMsg::ApplyCancelled => {
             end_request(m);
             m.displays_status = STATUS_SUPERSEDED.to_string();
@@ -399,6 +407,43 @@ mod tests {
             !state::is_edited(&m.displays),
             "a real apply leaves nothing to apply"
         );
+    }
+
+    /// The only display that is on cannot be switched off, and the page says why. What the
+    /// compositor takes back is on again, though it was reported as applied.
+    // Mutation checks: let the last one be switched off; leave the switch on; keep what was asked.
+    #[test]
+    fn one_display_stays_on() {
+        use icedtea_ui::view::PropName;
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let heads = vec![head("DP-1", true), head("DP-2", false)];
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
+        m.displays.selected = Some(0);
+        let can_switch = |m: &crate::app::SettingsModel| {
+            fn find(view: &View<Msg>) -> Option<bool> {
+                let is_it = view.props.str(PropName::Id) == Some("displays_enabled");
+                let is_on = view.props.bool(PropName::Sensitive, true);
+                let below = || view.children.iter().find_map(find);
+                is_it.then_some(is_on).or_else(below)
+            }
+            find(&controls::view(m)).expect("the switch")
+        };
+        assert!(!can_switch(&m));
+        controls::set_enabled(&mut m.displays, false);
+        assert!(!state::is_edited(&m.displays));
+
+        m.displays.selected = Some(1);
+        controls::set_enabled(&mut m.displays, true);
+        m.displays.selected = Some(0);
+        assert!(can_switch(&m));
+        controls::set_enabled(&mut m.displays, false);
+        assert!(!edits(&m.displays)[0].enabled);
+        begin_request(&mut m, false);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        assert_eq!(m.displays_status, STATUS_APPLIED);
+        on_outputs(&mut m, &OutputsMsg::NotApplied(heads));
+        assert_eq!(m.displays_status, STATUS_REJECTED);
+        assert!(edits(&m.displays)[0].enabled && !state::is_edited(&m.displays));
     }
 
     /// Mutation check: make the `ApplyFailed { is_test: true }` arm reset the
@@ -867,7 +912,9 @@ mod tests {
                             Set::Turn(turn) => *turn != heads[*i].transform,
                             Set::Place(_) => true,
                         });
-                        let has_size = now.iter().any(|(_, set)| is_size(set));
+                        // One dragged to where it is has the others close up to it.
+                        let has_size = now.iter().any(|(_, set)| is_size(set))
+                            || !is_joined(&heads.each_ref().map(rect_on));
                         now.retain(|(i, set)| {
                             has_size || !is_put || *set != Set::Place((heads[*i].x, heads[*i].y))
                         });
@@ -944,6 +991,8 @@ mod tests {
         log: Vec<Happened>,
         /// How they were shown after the last drag, if nothing has changed under it.
         dragged: Option<[Option<(HeadEdit, Rect)>; 3]>,
+        /// Whether another one was not where it is on after a drag. It stays there then.
+        had_moved: bool,
     }
 
     const NAMES: [&str; 3] = ["DP-1", "DP-2", "DP-3"];
@@ -959,6 +1008,7 @@ mod tests {
                 sent: None,
                 log: Vec::new(),
                 dragged: None,
+                had_moved: false,
             }
         }
 
@@ -967,7 +1017,7 @@ mod tests {
             let page = (&self.page.heads, &self.page.wishes, &self.page.submitted);
             let was_switched = |i: usize| self.was_switched(i);
             let log = (replay(&self.log), [0, 1, 2].map(was_switched));
-            let rest = (self.page.selected, &self.dragged);
+            let rest = (self.page.selected, &self.dragged, self.had_moved);
             format!("{page:?}{log:?}{:?}{:?}{rest:?}", self.live, self.sent)
         }
 
@@ -1055,6 +1105,8 @@ mod tests {
                     return None;
                 }
                 let others = || (0..3).filter(|i| *i != last && before[*i].0.enabled);
+                let is_away = |i: usize| before[i].0.position != Some((live[i].x, live[i].y));
+                world.had_moved |= others().any(is_away);
                 let at = state::beside(st, was.at(last), (f64::from(to.0), f64::from(to.1)));
                 assert_eq!(at.is_none(), others().count() == 0, "there is a place");
                 let wanted = to;
@@ -1082,8 +1134,18 @@ mod tests {
                 world.page = st.clone();
                 let after = world.shown();
                 assert_eq!(after[last].0.position, Some(to), "it is where it was put");
+                let rest = std::array::from_fn(|i| {
+                    let is_there = before[i].0.enabled;
+                    let is = if i == last { &after } else { &before };
+                    is_there.then_some(is[i].1)
+                });
                 for i in (0..3).filter(|i| *i != last && before[*i].0.enabled) {
-                    assert_eq!(after[i], before[i], "a drag moves no other one");
+                    let is_moved = after[i] != before[i];
+                    world.had_moved |= is_moved;
+                    assert!(
+                        !is_moved || !is_joined(&rest),
+                        "only a gap moves another one"
+                    );
                 }
                 let is_there = |i: usize| before[i].0.enabled;
                 world.dragged = Some(std::array::from_fn(|i| {
@@ -1129,6 +1191,7 @@ mod tests {
             Do::Revert => {
                 revert(m);
                 world.log.push(Happened::Reverted);
+                world.had_moved &= world.sent.is_some();
                 world.dragged = None;
             }
             Do::Others(i) => {
@@ -1158,10 +1221,30 @@ mod tests {
         Some(world)
     }
 
+    fn rect_of(head: &Head) -> Rect {
+        let mode = head.current_mode.unwrap_or(head.modes[0]);
+        let (w, h) = (mode.width, mode.height);
+        let size = crate::pages::displays_canvas::head_rect;
+        size(w, h, head.scale, head.transform, head.x, head.y)
+    }
+
+    fn rect_on(head: &Head) -> Option<Rect> {
+        head.enabled.then(|| rect_of(head))
+    }
+
     fn is_beside(a: &Rect, b: &Rect) -> bool {
         let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
         let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
         x >= 0.0 && y >= 0.0 && x + y > 0.0
+    }
+
+    /// Whether all that are there are next to each other.
+    fn is_joined(rects: &[Option<Rect>; 3]) -> bool {
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let meets = |a: &Rect, b: &Rect| is_beside(a, b) || a.is_over(b);
+        let pairs = pairs.map(|(a, b)| Some(meets(&rects[a]?, &rects[b]?)));
+        let count = rects.iter().flatten().count();
+        pairs.iter().filter(|pair| **pair == Some(true)).count() + 1 >= count
     }
 
     fn check(m: &SettingsModel, world: &World, how: &str) {
@@ -1195,13 +1278,7 @@ mod tests {
 
         // Where they are.
         let is_over = |a: usize, b: usize| on(a) && on(b) && shown[a].1.is_over(&shown[b].1);
-        let rect = |i: usize| {
-            let head: &Head = &world.live[i];
-            let mode = head.current_mode.unwrap_or(head.modes[0]);
-            let (w, h) = (mode.width, mode.height);
-            let size = crate::pages::displays_canvas::head_rect;
-            size(w, h, head.scale, head.transform, head.x, head.y)
-        };
+        let rect = |i: usize| rect_of(&world.live[i]);
         let is_live = |i: usize| world.live[i].enabled;
         for (a, b) in [(0, 1), (0, 2), (1, 2)] {
             let is_on = is_live(a) && is_live(b) && rect(a).is_over(&rect(b));
@@ -1217,25 +1294,31 @@ mod tests {
                 (!is_live(i) || is_dragged(other)) && rect(i).is_over(&shown[other].1)
             });
             // One that made way stays where it went when the other one is dragged on.
-            let made_way = (0..3).any(is_dragged) && world.was_switched(i);
-            let is_taken = is_taken || made_way;
+            let made_way = world.had_moved || ((0..3).any(is_dragged) && world.was_switched(i));
+            // So does what a gap has moved.
+            let rest = |i: usize| on(i).then(|| if is_dragged(i) { shown[i].1 } else { rect(i) });
+            let is_taken = is_taken || made_way || !is_joined(&std::array::from_fn(rest));
             let is = (rect(i).x, rect(i).y);
             assert!(is_taken || place(i) == is, "{how}: {i} has moved");
         }
         let is_dragged = (0..3).any(is_dragged);
-        // No gap comes of a size.
-        let is_joined = |rects: &[Option<Rect>; 3]| {
-            let pairs = [(0, 1), (0, 2), (1, 2)];
-            let pairs = pairs.map(|(a, b)| Some(is_beside(&rects[a]?, &rects[b]?)));
-            let count = rects.iter().flatten().count();
-            pairs.iter().filter(|pair| **pair == Some(true)).count() + 1 >= count
-        };
-        if !is_dragged && (0..3).all(|i| on(i) == is_live(i)) {
-            let live = std::array::from_fn(|i| is_live(i).then(|| rect(i)));
-            let shown = std::array::from_fn(|i| on(i).then_some(shown[i].1));
-            assert!(!is_joined(&live) || is_joined(&shown), "{how}: a gap");
+        let live = world.live.each_ref().map(rect_on);
+        let all = std::array::from_fn(|i| on(i).then_some(shown[i].1));
+        // One that was dragged back to where it would be anyway was not dragged.
+        let mut wishes = world.page.wishes.heads.values();
+        let is_untouched = !is_joined(&live) && wishes.all(|wish| wish.place.is_none());
+        assert!(is_untouched || is_joined(&all), "{how}: a gap");
+        // One that is off can be seen, and switched on again.
+        for i in (0..3).filter(|i| !on(*i)) {
+            let is_hidden = (0..3).any(|other| other != i && shown[i].1.is_over(&shown[other].1));
+            assert!(!is_hidden, "{how}: {i} is hidden");
         }
         if let Some(dragged) = world.dragged.as_ref().filter(|_| is_dragged) {
+            let left = |i: usize| dragged[i].as_ref().filter(|_| on(i)).map(|was| was.1);
+            let is_new = |i: usize| on(i) && dragged[i].is_none();
+            let is_gone = |i: usize| !on(i) && dragged[i].is_some();
+            let is_gap = !is_joined(&std::array::from_fn(left))
+                || ((0..3).any(is_new) && (0..3).any(is_gone));
             let is_size = |i: usize| {
                 let was = dragged[i].as_ref();
                 was.is_none_or(|(_, was)| (was.w, was.h) == (shown[i].1.w, shown[i].1.h))
@@ -1247,7 +1330,7 @@ mod tests {
             {
                 let was = was.as_ref().map(|(_, was)| (was.x, was.y));
                 assert!(
-                    was.is_none_or(|was| was == place(i)),
+                    is_gap || was.is_none_or(|was| was == place(i)),
                     "{how}: {i} was put there"
                 );
             }
@@ -1482,6 +1565,41 @@ mod tests {
         heads[2].current_mode = Some(fixtures::mode(1280, 720, 60_000, false));
         state::follow(&mut page, &heads);
         assert_eq!(state::edits(&page)[2].position, Some((1920, 0)));
+    }
+
+    /// The rest closes up when the middle one is dragged away or switched off, with whatever
+    /// is next to them, and is back where it was with that. One that is off is still seen.
+    // Mutation checks: do not close up after a drag, or a switch; move the dragged one; have the
+    // neighbours stay behind.
+    #[test]
+    fn what_leaves_a_gap_has_the_rest_close_up() {
+        let mut page = DisplaysState::new();
+        let mut heads = three().to_vec();
+        // One above the last.
+        let mut above = heads[2].clone();
+        (above.name, above.y) = ("DP-4".into(), -1080);
+        heads.push(above);
+        state::follow(&mut page, &heads);
+        let places = |page: &DisplaysState, but: usize| {
+            let mut all: Vec<_> = edits(page)
+                .into_iter()
+                .map(|e| e.position.unwrap())
+                .collect();
+            all.remove(but);
+            all
+        };
+        let closed = [(0, 0), (1920, 0), (1920, -1080)];
+        state::place(&mut page, 1, (-1920, 0));
+        assert_eq!(places(&page, 1), closed);
+        assert_eq!(edits(&page)[1].position, Some((-1920, 0)));
+        page.wishes = Wishes::default();
+        page.wish(1).enabled = Some(false);
+        // The two that are next to each other stay.
+        assert_eq!(places(&page, 1), [(1920, 0), (3840, 0), (3840, -1080)]);
+        let (rects, _) = state::all_rects(&page);
+        assert!((0..4).all(|i| i == 1 || !rects[1].is_over(&rects[i])));
+        page.wish(1).enabled = Some(true);
+        assert_eq!(places(&page, 1), [(0, 0), (3840, 0), (3840, -1080)]);
     }
 
     /// Two are dragged, one next to the other, and then others change something.

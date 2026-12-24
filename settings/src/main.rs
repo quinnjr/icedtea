@@ -152,7 +152,10 @@ fn main() {
     // start — an environment variable is untrusted input.
     model.page = icedtea_settings::pages::page_from_env()
         .unwrap_or(icedtea_settings::pages::PageId::Appearance);
-    let mut app = App::new(model, update, view).with_inbox(inbox);
+    let mut app = App::new(model, update, view)
+        .with_inbox(inbox)
+        // A shortcut that is being set is not to be carried out.
+        .with_shortcuts_while(|m| m.capturing.is_some());
     if let (Some(id), Some(pump)) = (watch, pump) {
         app = app.on_fd(id, move || pump.drain());
     }

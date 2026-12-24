@@ -169,6 +169,8 @@ order, from the end of one row to the start of the next, and Up and Down go to
 the nearest tile in the row above or below, the last one where that row is
 shorter. Past a pane's edge they go on to the neighbouring pane. In a list Up
 and Down stay in it, and Left and Right jump to the start of the next pane.
+Tab goes on from there, and the arrow keys from what Tab came to; while a search
+is typed the search box keeps the keyboard until Tab.
 
 **No tile resizing.** `TileGroup` carries a single `size` for the whole group
 (`registry-schema/src/launcher.rs`), and there is no per-tile size anywhere in the schema, so

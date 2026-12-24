@@ -33,6 +33,9 @@ use wayland_client::{
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1;
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
@@ -780,6 +783,13 @@ pub(crate) struct WindowState {
     /// advertises one. Absence is not fatal (like `primary_manager`):
     /// typing works everywhere, IME composition just never starts.
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    /// Without it the compositor's shortcuts stay its own.
+    inhibit_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// See [`Window::keep_shortcuts`].
+    inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
+    /// Whether the window itself, and none of its popups, has the keyboard.
+    has_keyboard: bool,
     /// This window's `zwp_text_input_v3`, created from the manager + seat
     /// once both exist. `None` on a compositor without the manager.
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
@@ -870,6 +880,9 @@ impl WindowState {
             clipboard_shared: None,
             keymap: None,
             text_input_manager: None,
+            inhibit_manager: None,
+            inhibitor: None,
+            has_keyboard: false,
             text_input: None,
             ime_enabled: false,
             text_input_entered: false,
@@ -1927,6 +1940,25 @@ impl Window {
         }
     }
 
+    /// While `on`, and the window has the keyboard, have the compositor send it the keys that are
+    /// shortcuts of the compositor's as well.
+    pub fn keep_shortcuts(&mut self, on: bool) {
+        let state = &mut self.state;
+        if (on && state.has_keyboard) == state.inhibitor.is_some() {
+            return;
+        }
+        if let Some(inhibitor) = state.inhibitor.take() {
+            inhibitor.destroy();
+        } else if let (Some(manager), Some(seat)) = (&state.inhibit_manager, &state.seat) {
+            let surface = self.surface.wl_surface();
+            state.inhibitor =
+                Some(manager.inhibit_shortcuts(surface, seat, &self.queue.handle(), ()));
+        }
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "cannot ask for the shortcuts");
+        }
+    }
+
     /// Whether this window holds a `zwp_text_input_v3`: the compositor
     /// advertised the manager and the seat completed the pair. An app can
     /// use this to decide whether IME composition is even possible.
@@ -2972,6 +3004,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "zwp_primary_selection_device_manager_v1" => {
                 state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
             }
+            "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                state.inhibit_manager = Some(registry.bind(name, 1, qh, ()));
+            }
             // Bound at 1: every request and event the client uses
             // (enable/disable, surrounding text, content type, cursor
             // rectangle, commit, enter/leave, preedit/commit/delete, done)
@@ -3293,6 +3328,8 @@ delegate_noop!(WindowState: ignore wl_region::WlRegion);
 delegate_noop!(WindowState: ignore wl_shm::WlShm);
 delegate_noop!(WindowState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WindowState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(WindowState: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WindowState: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(WindowState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(WindowState: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(WindowState: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -3564,12 +3601,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
             } => {
                 state.seat_serial = Some(serial);
                 let target = state.target_of(&surface);
+                state.has_keyboard = target == SurfaceTarget::Window;
                 state
                     .events
                     .push(InputEvent::KeyboardEnter { serial, target });
             }
             wl_keyboard::Event::Leave { serial, .. } => {
                 state.seat_serial = Some(serial);
+                state.has_keyboard = false;
                 if let Some(keymap) = state.keymap.as_mut() {
                     keymap.clear_repeat();
                 }
