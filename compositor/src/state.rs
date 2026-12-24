@@ -1220,6 +1220,9 @@ pub struct State {
     /// (see `layer_surface_unmapped`'s doc, mirroring the toplevel
     /// unmapped/mapped distinction `Window::mapped` already draws).
     pub layers: HashMap<wlr::LayerSurfaceId, LayerEntry>,
+    /// The name of the output that a surface was on before it went to another one because that
+    /// was gone. It goes back there.
+    layer_homes: HashMap<wlr::LayerSurfaceId, String>,
     /// The bars that are out of sight under a fullscreen window
     /// ([`State::sync_hidden_bars`]).
     hidden_bars: HashSet<wlr::LayerSurfaceId>,
@@ -1761,6 +1764,7 @@ impl State {
             pending_decorations: HashMap::new(),
             opening: HashMap::new(),
             layers: HashMap::new(),
+            layer_homes: HashMap::new(),
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
@@ -3100,7 +3104,9 @@ impl State {
         let orphaned: Vec<wlr::LayerSurfaceId> = self
             .layers
             .iter()
-            .filter(|(_, entry)| !self.outputs.contains_key(&entry.output))
+            .filter(|(id, entry)| {
+                !self.outputs.contains_key(&entry.output) || self.home_of_layer(id).is_some()
+            })
             .map(|(&id, _)| id)
             .collect();
         if orphaned.is_empty() {
@@ -3141,7 +3147,12 @@ impl State {
                     .find(|(_, out)| out.geometry.contains(cx, cy))
                     .map(|(&idx, _)| idx)
             });
-            let Some(survivor) = hit.or_else(|| self.outputs.keys().min().copied()) else {
+            let home = self.home_of_layer(id);
+            if home.is_some() {
+                self.layer_homes.remove(id);
+            }
+            let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
+            let Some(survivor) = survivor else {
                 continue;
             };
             if let Some(entry) = self.layers.get_mut(id) {
@@ -3155,6 +3166,14 @@ impl State {
             self.configure_layer(*id);
         }
         self.arrange_layers();
+    }
+
+    /// The output that this surface had to leave, if it is back.
+    fn home_of_layer(&self, id: &wlr::LayerSurfaceId) -> Option<u32> {
+        let name = self.layer_homes.get(id).filter(|name| !name.is_empty())?;
+        let mut outputs = self.outputs.iter();
+        let (index, _) = outputs.find(|(_, output)| output.name == *name)?;
+        Some(*index)
     }
 
     /// The live `wlr::OutputId` behind this crate's own `u32` index, the
@@ -3253,6 +3272,12 @@ impl State {
     pub fn output_is_gone(&mut self, output: &OutputSurface) {
         let settled = output.settled.map(|(geometry, ..)| geometry);
         self.gone_outputs.push(settled.unwrap_or(output.geometry));
+        for (id, entry) in &self.layers {
+            if entry.output != NO_OUTPUT && !self.outputs.contains_key(&entry.output) {
+                let home = self.layer_homes.entry(*id);
+                home.or_insert_with(|| output.name.clone());
+            }
+        }
     }
 
     /// Have the windows follow their outputs, once any of those is another one than when this
@@ -5146,6 +5171,11 @@ impl State {
 
     /// The outputs that `heads` enable, and where they are to be.
     fn asked<'a>(&self, runtime: &wlr::Runtime, heads: &'a [wlr::AppliedHead]) -> Vec<Asked<'a>> {
+        let is_any_moved = heads.iter().filter(|head| head.enabled).any(|head| {
+            let mut on = self.outputs.values();
+            let on = on.find(|output| Some(&output.name) == head.name.as_ref());
+            on.is_some_and(|output| output.told != (head.x, head.y))
+        });
         let asked = heads.iter().filter(|head| head.enabled).filter_map(|head| {
             let name = head.name.as_deref()?;
             let on = self.outputs.iter().find(|(_, output)| output.name == name);
@@ -5158,7 +5188,9 @@ impl State {
             let size = size.map(|(_, _, width, height)| (width, height));
             let told = on.map(|(_, output)| output.told);
             let place = (head.x, head.y);
-            let is_said = told.is_some() || off.is_some_and(|(_, off)| off.told != place);
+            // No client is told where one is that is off, and some then say 0,0.
+            let is_guess = |told| place == told || (place == (0, 0) && !is_any_moved);
+            let is_said = told.is_some() || off.is_some_and(|(_, off)| !is_guess(off.told));
             Some(Asked {
                 name,
                 size: size.unwrap_or((head.width, head.height)),
@@ -9464,6 +9496,7 @@ impl wlr::ToplevelHandler for State {
             self.sync_seat_focus();
         }
         self.layers.remove(&id);
+        self.layer_homes.remove(&id);
         self.hidden_bars.remove(&id);
         self.arrange_layers();
     }
@@ -16351,6 +16384,47 @@ mod tests {
         );
     }
 
+    /// The bar goes back to its screen once that is there again, and only then: not to one that
+    /// it was on meanwhile.
+    // Mutation checks: do not go back; have the last screen be the one to go back to.
+    #[test]
+    fn a_layer_surface_returns_to_the_output_that_it_had_to_leave() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        let add = |state: &mut State, index: u32, name: &str| {
+            let geometry = Rectangle {
+                x: 800 * i32::try_from(index).expect("small"),
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            state.create_output(index, geometry);
+            state.outputs.get_mut(&index).expect("added").name = name.to_string();
+            state.resolve_orphaned_layers();
+        };
+        let remove = |state: &mut State, index: u32| {
+            let dead = state.outputs.remove(&index).expect("it is there");
+            state.output_is_gone(&dead);
+            state.resolve_orphaned_layers();
+        };
+        add(&mut state, 0, "A");
+        add(&mut state, 1, "B");
+        let id = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(id, top_panel_entry(30, true));
+        assert_eq!(state.layers[&id].output, 0);
+        remove(&mut state, 0);
+        assert_eq!(state.layers[&id].output, 1);
+        add(&mut state, 2, "C");
+        assert_eq!(state.layers[&id].output, 1, "that is not its own");
+        remove(&mut state, 1);
+        assert_eq!(state.layers[&id].output, 2);
+        add(&mut state, 3, "B");
+        assert_eq!(state.layers[&id].output, 2, "it was there meanwhile only");
+        add(&mut state, 4, "A");
+        assert_eq!(state.layers[&id].output, 4, "it is back");
+        assert!(state.layer_homes.is_empty());
+    }
+
     /// Task 8, M5: each orphaned entry re-homes to whichever surviving
     /// output its own last-known placement's frame center actually sits
     /// over, not a single survivor picked once for the whole batch (the
@@ -19763,7 +19837,11 @@ mod tests {
                         return;
                     };
                     let mut all = is.clone();
-                    all[i] = Some(state.off_outputs[&id].told);
+                    // Or the client does, which was told of no place.
+                    all[i] = Some(match i {
+                        2 => (0, 0),
+                        _ => state.off_outputs[&id].told,
+                    });
                     asks = Some(all);
                 }
                 Does::Power(i) => {
