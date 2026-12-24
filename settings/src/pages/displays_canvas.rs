@@ -8,6 +8,8 @@
 
 use std::cmp::Ordering;
 
+use super::displays::state::Places;
+
 /// An axis-aligned rectangle in an unspecified 2-D space (layout pixels for the
 /// model side, canvas pixels once mapped through a [`View`]). `f64` throughout
 /// so scaling never rounds mid-computation.
@@ -186,15 +188,50 @@ fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
 /// It goes by nothing else, so that going back to a size goes back to its places. The sizes are
 /// those of [`head_rect`].
 pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
-    let before = placed;
+    let mut all = put(Vec::new(), placed, now);
+    if let (Some(from), Some(to)) = (content_bounds(placed), content_bounds(&all)) {
+        for rect in &mut all {
+            rect.x += from.0 - to.0;
+            rect.y += from.1 - to.1;
+        }
+    }
+    all
+}
+
+/// Have the ones that were `dragged` next to those that are `there` as they were when all were
+/// as in `placed`. They go like in [`arranged`], and the others stay.
+pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
+    // One that is new was next to none.
+    const NOWHERE: Rect = Rect {
+        x: f64::INFINITY,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+    let fixed: Vec<(usize, Rect)> = there.values().copied().enumerate().collect();
+    let before = there.keys().chain(dragged.keys());
+    let before: Vec<Rect> = before
+        .map(|name| placed.get(name).copied().unwrap_or(NOWHERE))
+        .collect();
+    let now: Vec<Rect> = there.values().chain(dragged.values()).copied().collect();
+    let all = put(fixed, &before, &now);
+    there
+        .into_keys()
+        .chain(dragged.into_keys())
+        .zip(all)
+        .collect()
+}
+
+/// Put the outputs that were as in `before`, and have the sizes of `now`, around those that are
+/// `there` already.
+fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect> {
     let sized = |i: usize, x, y| Rect::new(x, y, now[i].w, now[i].h);
     // As one reads them, so that it does not matter who comes first in the list.
-    let mut left: Vec<usize> = (0..before.len()).collect();
+    let mut left: Vec<usize> = (there.len()..before.len()).collect();
     left.sort_by(|a, b| {
         let key = |i: &usize| [before[*i].y, before[*i].x, before[*i].h, before[*i].w];
         key(a).partial_cmp(&key(b)).unwrap_or(Ordering::Equal)
     });
-    let mut there: Vec<(usize, Rect)> = Vec::new();
     while !left.is_empty() {
         let is_near = |i: &usize, (o, _): &(usize, Rect)| before[*i].meets(&before[*o]).is_some();
         let next = left
@@ -242,14 +279,7 @@ pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
         there.push((i, place.unwrap_or(places[0])));
     }
     there.sort_by_key(|(i, _)| *i);
-    let mut all: Vec<Rect> = there.into_iter().map(|(_, to)| to).collect();
-    if let (Some(from), Some(to)) = (content_bounds(before), content_bounds(&all)) {
-        for rect in &mut all {
-            rect.x += from.0 - to.0;
-            rect.y += from.1 - to.1;
-        }
-    }
-    all
+    there.into_iter().map(|(_, to)| to).collect()
 }
 
 /// How two outputs meet.

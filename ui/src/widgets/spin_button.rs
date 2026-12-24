@@ -324,8 +324,10 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             (PropName::Value, Prop::Float(v)) => {
                 let before = self.adj.value;
                 self.adj.set_value(*v);
-                // The model repeats what is being typed, which is not done yet.
-                if self.typed && self.adj.value == before {
+                // The model repeats what is being typed, which is not done yet, as far as it
+                // shows.
+                let shows = |value| Self::format(value, self.digits);
+                if self.typed && shows(self.adj.value) == shows(before) {
                     return;
                 }
             }

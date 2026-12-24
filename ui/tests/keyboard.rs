@@ -1767,7 +1767,8 @@ fn shortcuts_work_with_the_locks_on() {
 }
 
 /// Mutation check: write the text out with every value the model gives back, or
-/// never, or only on one of Return and leaving; or keep it for another value.
+/// never, or only on one of Return and leaving; or keep it for another value, or
+/// not for one that reads the same.
 #[test]
 fn a_number_can_be_typed_into_a_spin_button() {
     use icedtea_ui::widgets::spin_button::SpinButtonExt;
@@ -1779,7 +1780,12 @@ fn a_number_can_be_typed_into_a_spin_button() {
         let spin = SpinButtonExt::digits(spin, 2);
         let spin = spin.on_value_changed(|value| {
             // One that this application does not take.
-            HELD.set(if value == 3.0 { 2.0 } else { value });
+            HELD.set(match value {
+                3.0 => 2.0,
+                // It keeps what reads the same.
+                1.254 => 1.25,
+                value => value,
+            });
             value
         });
         let other = w::button("").on_click(0.0);
@@ -1805,6 +1811,10 @@ fn a_number_can_be_typed_into_a_spin_button() {
         shown, 0,
         "another value than the typed one is shown at once"
     );
+    let (_, frames) = run(1.0, &with("1.254", RETURN));
+    let (_, want) = run(1.25, &[TAB]);
+    assert!(changed((&frames, 7), (&want, 1)) > 0, "it stays as typed");
+    assert_eq!(changed((&frames, 8), (&want, 1)), 0, "until it is entered");
     // Each typed, and how it ends.
     for (text, values, end) in [
         ("1.25", &["1.2", "1.25"][..], 1.25),
