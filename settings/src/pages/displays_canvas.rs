@@ -206,7 +206,7 @@ fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
 /// It goes by nothing else, so that going back to a size goes back to its places. The sizes are
 /// those of [`head_rect`].
 pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
-    let mut all = put(Vec::new(), placed, now);
+    let mut all = put(Vec::new(), placed, now, false);
     if let (Some(from), Some(to)) = (content_bounds(placed), content_bounds(&all)) {
         for rect in &mut all {
             rect.x += from.0 - to.0;
@@ -227,7 +227,7 @@ pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
         .map(|name| placed.get(name).copied().unwrap_or(nowhere))
         .collect();
     let now: Vec<Rect> = there.values().chain(dragged.values()).copied().collect();
-    let all = put(fixed, &before, &now);
+    let all = put(fixed, &before, &now, false);
     there
         .into_keys()
         .chain(dragged.into_keys())
@@ -235,9 +235,50 @@ pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
         .collect()
 }
 
+/// Have each of `rects` next to another one. Those that are next to each other with the one that is
+/// `fixed` stay, or else the most that are, or the uppermost of them. The others go as near as
+/// there is room, along with their neighbours.
+pub fn joined(rects: &[Rect], fixed: Option<usize>) -> Vec<Rect> {
+    let group = |first: usize| {
+        let mut group = vec![first];
+        let mut at = 0;
+        while let Some(one) = group.get(at).copied() {
+            let near = (0..rects.len()).filter(|i| rects[*i].meets(&rects[one]).is_some());
+            let near: Vec<usize> = near.filter(|i| !group.contains(i)).collect();
+            group.extend(near);
+            at += 1;
+        }
+        group
+    };
+    let most = || {
+        let up = |i: usize| (rects[i].y, rects[i].x);
+        let by_place = |a: usize, b: usize| up(a).partial_cmp(&up(b)).unwrap_or(Ordering::Equal);
+        let groups = (0..rects.len()).map(|i| (i, group(i).len()));
+        groups.min_by(|a, b| b.1.cmp(&a.1).then_with(|| by_place(a.0, b.0)))
+    };
+    let Some(first) = fixed.or_else(|| most().map(|(i, _)| i)) else {
+        return Vec::new();
+    };
+    let mut order = group(first);
+    let there = order.iter().map(|i| rects[*i]).enumerate().collect();
+    let rest: Vec<usize> = (0..rects.len()).filter(|i| !order.contains(i)).collect();
+    order.extend(rest);
+    let before: Vec<Rect> = order.iter().map(|i| rects[*i]).collect();
+    let mut all = rects.to_vec();
+    for (i, rect) in order.into_iter().zip(put(there, &before, &before, true)) {
+        all[i] = rect;
+    }
+    all
+}
+
 /// Put the outputs that were as in `before`, and have the sizes of `now`, around those that are
-/// `there` already.
-fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect> {
+/// `there` already. One that was next to none goes next to another one if it `is_to_join`.
+fn put(
+    mut there: Vec<(usize, Rect)>,
+    before: &[Rect],
+    now: &[Rect],
+    is_to_join: bool,
+) -> Vec<Rect> {
     let sized = |i: usize, x, y| Rect::new(x, y, now[i].w, now[i].h);
     // As one reads them, so that it does not matter who comes first in the list.
     let mut left: Vec<usize> = (there.len()..before.len()).collect();
@@ -250,6 +291,15 @@ fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect
         let next = left
             .iter()
             .position(|i| there.iter().any(|o| is_near(i, o)));
+        let nearest = || {
+            let there: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
+            let by = |i: &usize| {
+                let to = nearest_fit(before[*i], &there).unwrap_or(before[*i]);
+                (to.x - before[*i].x).hypot(to.y - before[*i].y)
+            };
+            (0..left.len()).min_by(|a, b| by(&left[*a]).total_cmp(&by(&left[*b])))
+        };
+        let next = next.or_else(|| nearest().filter(|_| is_to_join));
         let i = left.remove(next.unwrap_or(0));
         let was = before[i];
         let mut places: Vec<Rect> = there
@@ -281,7 +331,7 @@ fn put(mut there: Vec<(usize, Rect)>, before: &[Rect], now: &[Rect]) -> Vec<Rect
         let fits = |place: &Rect| {
             let meets = |(o, to): &(usize, Rect)| place.meets(to).map(|how| (*o, how));
             let meets: Vec<(usize, Meets)> = there.iter().filter_map(meets).collect();
-            (is_alone || !meets.is_empty())
+            ((is_alone && !is_to_join) || !meets.is_empty())
                 && meets
                     .iter()
                     .all(|(o, how)| *how == Meets::Beside || is_over(*o))

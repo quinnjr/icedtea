@@ -649,8 +649,8 @@ mod tests {
                 let expected = match off {
                     None => [(0, 0), (edge, 0), (edge + 1920, 0)],
                     Some(0) => [(0, 0), (1920, 0), (3840, 0)],
-                    // The one that is off keeps its place between them.
-                    _ => [(0, 0), (edge, 0), (edge + 1920, 0)],
+                    // The one that is off keeps its place, and leaves no gap.
+                    _ => [(0, 0), (edge, 0), (edge, 0)],
                 };
                 assert_eq!(places, expected, "{off:?}");
             }

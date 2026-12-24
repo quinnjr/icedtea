@@ -236,9 +236,11 @@ fn sized(heads: &[Head], wishes: &Wishes) -> Vec<HeadEdit> {
 /// Where the heads go that have the sizes of `edits`: as they are on, or as the last drag has left
 /// them. One that is switched off keeps its place among the others for when it is on again, with
 /// the size that it is on with. One that was in no arrangement goes where it was last on, or beside
-/// the others if one is there.
+/// the others if one is there. What a drag or a switch leaves between them closes up.
 fn arrangement(heads: &[Head], wishes: &Wishes, edits: &[HeadEdit]) -> Places {
     let live = places_on(heads);
+    let rects: Vec<Rect> = live.values().copied().collect();
+    let was_joined = displays_canvas::joined(&rects, None) == rects;
     let is_dragged = |name: &String| wishes.heads.get(name).is_some_and(|w| w.place.is_some());
     let on: Places = (heads.iter().zip(edits))
         .filter(|(_, edit)| edit.enabled)
@@ -268,7 +270,8 @@ fn arrangement(heads: &[Head], wishes: &Wishes, edits: &[HeadEdit]) -> Places {
         .filter(|(name, _)| on.contains_key(*name))
         .map(|(_, rect)| *rect)
         .collect();
-    for (name, rect) in on {
+    for (name, rect) in &on {
+        let (name, rect) = (name.clone(), *rect);
         if places.contains_key(&name) {
             continue;
         }
@@ -278,7 +281,20 @@ fn arrangement(heads: &[Head], wishes: &Wishes, edits: &[HeadEdit]) -> Places {
         there.push(rect);
         places.insert(name, rect);
     }
+    if was_joined || wishes.heads.keys().any(is_dragged) {
+        close_up(&mut places, |name| on.contains_key(name), None);
+    }
     places
+}
+
+/// Have those of `places` that are on next to each other. The one called `fixed` stays.
+fn close_up(places: &mut Places, is_on: impl Fn(&String) -> bool, fixed: Option<&String>) {
+    let on: Vec<&String> = places.keys().filter(|name| is_on(name)).collect();
+    let fixed = on.iter().position(|name| Some(*name) == fixed);
+    let rects: Vec<Rect> = on.iter().map(|name| places[*name]).collect();
+    let rects = displays_canvas::joined(&rects, fixed);
+    let on: Places = on.into_iter().cloned().zip(rects).collect();
+    places.extend(on);
 }
 
 /// The heads that are on, and where.
@@ -309,6 +325,7 @@ pub fn place(st: &mut DisplaysState, idx: usize, at: (i32, i32)) {
     let dragged = rect_of(&st.heads[idx], &edits[idx]);
     placed.insert(edits[idx].name.clone(), dragged);
     let is_on = |name: &String| edits.iter().any(|edit| edit.enabled && edit.name == *name);
+    close_up(&mut placed, is_on, Some(&edits[idx].name));
     let on = placed.iter().filter(|(name, _)| is_on(name));
     let on: Vec<Rect> = on.map(|(_, rect)| *rect).collect();
     // One that is off does not come back where there is another one now.
@@ -503,12 +520,22 @@ fn rect_of(head: &Head, edit: &HeadEdit) -> Rect {
 
 /// Every head's layout rect for drawing and hit-testing, and whether it is enabled. A disabled
 /// monitor stays visible on the canvas and can be re-selected to switch it back on: the caller
-/// greys out entries whose flag is `false`. (#10)
+/// greys out entries whose flag is `false`, and has room for each of them. (#10)
 pub fn all_rects(st: &DisplaysState) -> (Vec<Rect>, Vec<bool>) {
     let edits = edits(st);
     let all = st.heads.iter().zip(&edits);
-    all.map(|(head, edit)| (rect_of(head, edit), edit.enabled))
-        .unzip()
+    let (mut rects, enabled): (Vec<Rect>, Vec<bool>) = all
+        .map(|(head, edit)| (rect_of(head, edit), edit.enabled))
+        .unzip();
+    let on = rects.iter().zip(&enabled).filter(|(_, enabled)| **enabled);
+    let mut there: Vec<Rect> = on.map(|(rect, _)| *rect).collect();
+    for (rect, _) in rects.iter_mut().zip(&enabled).filter(|(_, on)| !**on) {
+        if there.iter().any(|other| rect.is_over(other)) {
+            *rect = displays_canvas::nearest_fit(*rect, &there).unwrap_or(*rect);
+        }
+        there.push(*rect);
+    }
+    (rects, enabled)
 }
 
 #[cfg(test)]
@@ -634,14 +661,15 @@ mod tests {
     fn untouched_heads_follow_external_changes() {
         // Two heads; the user touched only DP-1. HDMI-A-1 is left untouched.
         let mut hdmi = head("HDMI-A-1");
-        hdmi.x = 9000;
+        hdmi.x = 1920;
         let mut st = state_of(vec![head("DP-1"), hdmi.clone()]);
-        place(&mut st, 0, (100, 200));
+        place(&mut st, 0, (3840, 0));
 
         // An *external* actor moved and rescaled HDMI-A-1.
-        (hdmi.x, hdmi.y, hdmi.scale) = (4321, 8765, 2.0);
+        (hdmi.x, hdmi.y, hdmi.scale) = (2020, 200, 2.0);
         assert!(!follow(&mut st, &[head("DP-1"), hdmi.clone()]));
-        assert_eq!(edits(&st)[0].position, Some((100, 200)));
+        // The one that was put on its right still is there.
+        assert_eq!(edits(&st)[0].position, Some((2980, 200)));
         // HDMI-A-1 is as it is on, and not as it was. (#11)
         assert_eq!(edits(&st)[1], baseline_edit(&hdmi));
     }
