@@ -1183,7 +1183,7 @@ fn shown_at(screen: &mut icedtea_harness::ScreencopyClient) -> Option<(i32, i32)
 /// A window goes along with the pointer, while its client and the model hear of it only when
 /// it is let go of, also behind a lock screen.
 // Mutation checks: move the window only on release; sync all of it with each motion; go by the
-// model's place when something else syncs it.
+// model's place when something else syncs it; end the drag only after the window is synced.
 #[test]
 fn a_window_that_is_dragged_goes_along_with_the_pointer() {
     let comp = Compositor::spawn();
@@ -1249,6 +1249,26 @@ fn a_window_that_is_dragged_goes_along_with_the_pointer() {
     comp.wait_event(|e| matches!(e, Event::SessionLockChanged(false)));
     point(grab.0 + 180, grab.1 + 145);
     assert_eq!(shown_at(&mut screen), Some((after.x, after.y + 28)));
+
+    // Something else places it meanwhile.
+    button(true);
+    point(grab.0 + 100, grab.1 + 100);
+    assert_ne!(
+        shown_at(&mut screen),
+        Some((after.x, after.y + 28)),
+        "control"
+    );
+    let id = comp.snapshot().windows[0].id;
+    comp.send(icedtea_compositor::dbus::DbCommand::Maximize(id, true));
+    comp.settle();
+    let (maximized, is_maximized, _) = stands(&comp);
+    assert!(is_maximized);
+    let content = Some((maximized.x, maximized.y + 28));
+    assert_eq!(shown_at(&mut screen), content);
+    point(grab.0 + 120, grab.1 + 100);
+    button(false);
+    assert_eq!(stands(&comp).0, maximized);
+    assert_eq!(shown_at(&mut screen), content);
     client.detach();
 }
 

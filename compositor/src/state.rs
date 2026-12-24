@@ -751,6 +751,18 @@ struct Opening {
     fullscreen: bool,
 }
 
+/// What of a window decides where it is, as long as the pointer holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    id: WindowId,
+    geometry: Rectangle,
+    workspace: u32,
+    is_visible: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    is_snapped: bool,
+}
+
 pub struct State {
     pub window_manager: WindowManager,
     pub config: Config,
@@ -828,6 +840,9 @@ pub struct State {
     /// resize request will start one again once task 5 wires the inbound
     /// half of that protocol back up.
     pub resize: input::ResizeMachine,
+    /// The window that is dragged or resized, as it was taken hold of; see
+    /// [`Self::end_stale_grab`].
+    held: Option<Held>,
     /// Set by `apply_action("quit")`; the event loop (task 5 reintroduces
     /// one) checks this each iteration and calls `stop()` once true.
     pub quitting: bool,
@@ -1616,6 +1631,7 @@ impl State {
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
+            held: None,
             quitting: false,
             session_locked: false,
             lock_screen: Default::default(),
@@ -3330,6 +3346,7 @@ impl State {
     /// `forget_window` calls `sync_focus_change(None)` explicitly for exactly
     /// that reason.
     pub fn sync_window_to_scene(&mut self, id: WindowId) {
+        self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
         // `session_locked`'s doc); suspend this model's own layout/focus
@@ -4062,6 +4079,7 @@ impl State {
         self.fullscreen_saved_geometry.remove(&id);
         self.snap_saved_geometry.remove(&id);
         self.maximized_saved_geometry.remove(&id);
+        self.end_stale_grab();
         // The scene nodes went with `wayland.forget` above; this is their
         // CPU-side memo, and a window's title pixels must not outlive it
         // (ids are never reused, so a stale entry would simply leak).
@@ -6775,6 +6793,7 @@ impl State {
         if action == crate::decoration::DecorationAction::Move {
             let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
             self.drag.begin(id, grab_offset);
+            self.held = self.held_as_it_is(id);
         } else {
             // A button action: give it its pressed color for the span of
             // applying it. Not a model mutation -- `ssd_press` is scene-only
@@ -6795,6 +6814,39 @@ impl State {
         }
         self.emit_pending();
         Some(())
+    }
+
+    /// What must stay as it is of window `id` for as long as the pointer holds it.
+    fn held_as_it_is(&self, id: WindowId) -> Option<Held> {
+        let w = self.window_manager.get(id)?;
+        Some(Held {
+            id,
+            geometry: w.geometry,
+            workspace: w.workspace,
+            is_visible: self.window_manager.is_visible(w),
+            is_fullscreen: w.fullscreen,
+            is_maximized: w.maximized,
+            is_snapped: self.snap_saved_geometry.contains_key(&id),
+        })
+    }
+
+    /// A drag or a resize is over once something else decides where its window is, or whether
+    /// it is there at all: a key, its client, a command. What that says of it counts.
+    ///
+    /// Whatever changes a window has it synced, and so this is asked there, but for one that
+    /// is gone.
+    fn end_stale_grab(&mut self) {
+        let grabbed = self.drag.window_id().or(self.resize.window_id());
+        let Some(held) = self.held.filter(|held| grabbed == Some(held.id)) else {
+            return;
+        };
+        if self.held_as_it_is(held.id) == Some(held) {
+            return;
+        }
+        self.drag.cancel();
+        self.resize.end();
+        self.snap_preview = None;
+        self.sync_snap_preview();
     }
 
     /// The frame of `w` as it is on the screen.
@@ -6883,6 +6935,7 @@ impl State {
         self.sync_focus_change(previous);
         let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
         self.drag.begin(id, grab_offset);
+        self.held = self.held_as_it_is(id);
         self.emit_pending();
     }
 
@@ -6926,6 +6979,9 @@ impl State {
             "the client drew a different size than configured; reframing"
         );
         self.window_manager.set_geometry(window_id, frame);
+        if self.drag.window_id() == Some(window_id) {
+            self.held = self.held_as_it_is(window_id);
+        }
         self.sync_window_to_scene(window_id);
         self.emit_pending();
     }
@@ -6956,6 +7012,7 @@ impl State {
         };
         self.resize
             .begin(id, resize_edges_from_wlr(edges), geo, pointer);
+        self.held = self.held_as_it_is(id);
     }
 
     /// Pointer motion at `pointer` (output logical coordinates) during an
@@ -6996,6 +7053,7 @@ impl State {
         if let Some(id) = self.resize.window_id() {
             let geometry = self.resize.geometry_for(pointer)?;
             self.window_manager.set_geometry(id, geometry)?;
+            self.held = self.held_as_it_is(id);
             self.sync_window_to_scene(id);
             self.emit_pending();
             return Some(());
@@ -11201,6 +11259,144 @@ mod tests {
         let geo = state.window_manager.get(id).unwrap().geometry;
         assert_eq!(geo.width, 1000 / 2 - 16);
         assert_eq!(state.snap_preview, None);
+    }
+
+    /// Whatever else decides where a window is, or whether it is there, ends the drag or the
+    /// resize of it, and has the last word. All else leaves them be.
+    // Mutation checks: ask it only when a window is synced, or only when one is closed; leave out any of what is
+    // held; hold the window as it was before a step of the resize or before its client drew it;
+    // leave the preview.
+    #[test]
+    fn a_grab_ends_when_something_else_places_its_window() {
+        use wlr::ToplevelHandler as _;
+        type Change = fn(&mut State, WindowId, WindowId);
+        let ends: [(&str, Change); 14] = [
+            ("fullscreen", |state, id, _| {
+                state.set_fullscreen_target(id, true).unwrap();
+            }),
+            ("maximized", |state, id, _| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            // It is where it was, by chance.
+            ("fullscreen in place", |state, id, _| {
+                state.window_manager.set_fullscreen(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("maximized in place", |state, id, _| {
+                state.window_manager.set_maximized(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped in place", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                state.snap_saved_geometry.insert(id, geometry);
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped", |state, id, _| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("minimized", |state, id, _| {
+                state.set_minimized_and_reconcile(id, true).unwrap();
+            }),
+            ("taken along to another workspace", |state, id, _| {
+                state.move_to_workspace(id, 1).unwrap();
+            }),
+            ("left on its workspace", |state, _, _| {
+                state.switch_workspace(1).unwrap();
+            }),
+            ("unmapped", |state, _, _| {
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("unmapped behind another", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("placed", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                let x = geometry.x + 1;
+                let geometry = Rectangle { x, ..geometry };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("closed", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+            ("closed as the last one", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(2));
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+        ];
+        let stays: [(&str, Change); 4] = [
+            ("nothing", |_, _, _| {}),
+            ("the focus", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+            }),
+            ("another window", |state, _, other| {
+                state.set_maximized_target(other, true).unwrap();
+            }),
+            ("all synced", |state, _, _| state.sync_scene()),
+        ];
+        let cases = ends.iter().map(|case| (case, true));
+        for ((name, change), is_over) in cases.chain(stays.iter().map(|case| (case, false))) {
+            for resizes in [false, true] {
+                let case = format!("{name}, resizes: {resizes}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                let key = crate::wayland::ToplevelKey::for_test(1);
+                state.new_toplevel(crate::wayland::ToplevelKey::for_test(2), "b", "B", 1);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                let other = crate::wayland::ToplevelKey::for_test(2);
+                let other = state.wayland.window_for(other).unwrap();
+                let geometry = Rectangle {
+                    x: 100,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                let press = (120, 105);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                assert_eq!(state.drag.window_id(), Some(id), "{case}");
+                if resizes {
+                    state.drag.cancel();
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, geometry, press);
+                }
+                // Its client draws it smaller than it was told, which is not heeded in a resize.
+                let drawn = wlr::Box2D {
+                    x: 0,
+                    y: 0,
+                    width: 300,
+                    height: 200,
+                };
+                state.adopt_drawn_size(id, drawn);
+                for pointer in [(300, 300), (2, 400)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                assert_eq!(state.snap_preview.is_some(), !resizes, "{case}: control");
+
+                change(&mut state, id, other);
+                assert_eq!(state.snap_preview.is_none(), is_over || resizes, "{case}");
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed, (!is_over).then_some(id), "{case}");
+                let placed = state.window_manager.get(id).cloned();
+                if let Some(w) = placed.as_ref().filter(|_| is_over) {
+                    assert_eq!(state.shown_geometry(w), w.geometry, "{case}");
+                }
+                for pointer in [(310, 300), (320, 310)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                let pointer = (330, 320);
+                state.handle_pointer(PointerEvent::Release { pointer });
+                let now = state.window_manager.get(id).cloned();
+                let geometry = |w: Option<&crate::window::Window>| w.map(|w| w.geometry);
+                let has_moved = geometry(now.as_ref()) != geometry(placed.as_ref());
+                assert_eq!(has_moved, !is_over, "{case}");
+                assert_eq!(state.snap_preview, None, "{case}");
+            }
+        }
     }
 
     // --- Review fix-round tests (task-11-review.md) ---
