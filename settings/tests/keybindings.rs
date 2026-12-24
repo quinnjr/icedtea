@@ -510,6 +510,46 @@ fn shift_a_while_capturing_records_base_a_with_shift() {
     );
 }
 
+/// A shortcut that is in use is recorded while one is being set, and not carried out. After
+/// that it does what it did.
+// Mutation checks: do not ask the compositor for the keys; keep them when the capture is over.
+#[test]
+fn a_shortcut_in_use_is_recorded_and_not_carried_out() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_F: u32 = 33;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_close");
+    s.wait_for_line("msg CaptureArmed(\"close\")")
+        .expect("armed");
+    let wait = |s: &Settings, what: &dyn Fn(&icedtea_contract::Snapshot) -> bool| {
+        let started = Instant::now();
+        while started.elapsed() < REPORT_TIMEOUT {
+            if what(&s.compositor.snapshot()) {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+        false
+    };
+    let is_fullscreen = |shot: &icedtea_contract::Snapshot| shot.windows[0].fullscreen;
+    assert!(wait(&s, &|shot| shot.shortcuts_inhibited));
+    let press = |s: &mut Settings| {
+        s.keyboard.key_down(KEY_LEFTMETA);
+        s.keyboard.key_press(KEY_F);
+        s.keyboard.key_up(KEY_LEFTMETA);
+        s.keyboard.pump();
+    };
+    press(&mut s);
+    let line = s.wait_for_line("binding close ").expect("a binding");
+    assert_eq!(line, "binding close SUPER KEY_f");
+    assert!(wait(&s, &|shot| !shot.shortcuts_inhibited));
+    assert!(!is_fullscreen(&s.compositor.snapshot()));
+    press(&mut s);
+    assert!(wait(&s, &is_fullscreen));
+}
+
 /// Escape while armed cancels: nothing is bound, and the row is disarmed --
 /// proven by the positive control, a subsequent `b` that binds only after
 /// the row is armed again.

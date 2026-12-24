@@ -1215,6 +1215,8 @@ pub struct State {
     /// check before calling `sync_seat_focus` to hand focus back to
     /// whatever the model says is focused.
     layer_focus: Option<wlr::LayerSurfaceId>,
+    /// The active keyboard shortcuts inhibitors, each with what had the focus when it came.
+    inhibitors: HashMap<wlr::ShortcutsInhibitorId, (Option<WindowId>, Option<wlr::LayerSurfaceId>)>,
     /// Source of [`LayerEntry::sequence`]. Monotonic and never reused, the
     /// same shape as `next_title_generation`.
     next_layer_sequence: u64,
@@ -1732,6 +1734,7 @@ impl State {
             opening: HashMap::new(),
             layers: HashMap::new(),
             hidden_bars: HashSet::new(),
+            inhibitors: HashMap::new(),
             layer_focus: None,
             next_layer_sequence: 0,
             popups: HashMap::new(),
@@ -6574,10 +6577,16 @@ impl State {
     /// never drives an inhibitor itself (clients do), so polling is the whole
     /// source of truth here. No runtime (every model-only unit test) reads as
     /// uninhibited.
+    ///
+    /// An inhibitor counts while what had the focus when it came has it. `wlr` keeps it active
+    /// wherever the focus goes, and does not say what it is of.
     fn shortcuts_inhibited(&self) -> bool {
-        self.wayland
-            .runtime()
-            .is_some_and(|rt| rt.shortcuts_inhibited())
+        let is_of_focus = |of: &(_, _)| *of == self.model_focus();
+        self.inhibitors.values().any(is_of_focus)
+            && self
+                .wayland
+                .runtime()
+                .is_some_and(|rt| rt.shortcuts_inhibited())
     }
 
     /// Human-readable name of the live keyboard's layout (M8), or `None`
@@ -9952,6 +9961,13 @@ impl State {
 }
 
 impl wlr::SeatHandler for State {
+    fn shortcuts_inhibitor_toggled(&mut self, id: wlr::ShortcutsInhibitorId, active: bool) {
+        match active {
+            true => self.inhibitors.insert(id, self.model_focus()),
+            false => self.inhibitors.remove(&id),
+        };
+    }
+
     fn key(&mut self, event: &wlr::KeyEvent<'_>) -> bool {
         let m = event.modifiers();
         let mods = to_model_modifiers(m.logo(), m.ctrl(), m.alt(), m.shift());
@@ -10000,7 +10016,9 @@ impl wlr::SeatHandler for State {
         // arm only ever sees lifecycle birth/destroy. Returning `false`, not
         // `true`: the key is not consumed, it is rerouted -- swallowing it
         // here would starve the very client that asked for it.
-        if self.shortcuts_inhibited() {
+        // But for the way out of the session.
+        let action = input::match_action(&self.config.keybindings, mods, event.keysym());
+        if self.shortcuts_inhibited() && action.as_deref() != Some("quit") {
             return false;
         }
 
