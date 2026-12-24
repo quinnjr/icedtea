@@ -353,8 +353,9 @@ fn the_window_opens_as_wide_as_its_tabs() {
     );
 }
 
-/// Escape closes the palette, as it does any dialog, and changes nothing.
-// Mutation checks: leave the focus where it was; do not take the key.
+/// Escape closes the palette, as it does any dialog, and changes nothing. The keys go on from the
+/// swatch that opened it.
+// Mutation checks: leave the focus where it was, before or after; do not take the key.
 #[test]
 fn escape_closes_the_palette() {
     let compositor = Compositor::spawn();
@@ -387,8 +388,17 @@ fn escape_closes_the_palette() {
     keyboard.key_press(KEY_ESC);
     keyboard.pump();
     wait_for("msg ColorPickerClosed");
-    let report = std::fs::read_to_string(report.path()).expect("the report");
-    assert!(!report.contains("Picked"), "{report}");
+    let said = || std::fs::read_to_string(report.path()).expect("the report");
+    assert!(!said().contains("Picked"), "{}", said());
+
+    const KEY_ENTER: u32 = 28;
+    keyboard.key_press(KEY_ENTER);
+    keyboard.pump();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while said().matches("msg ColorPickerOpened(Accent)").count() < 2 {
+        assert!(std::time::Instant::now() < deadline, "{}", said());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The Behavior page's only handler shape, end to end: a switch click reaches

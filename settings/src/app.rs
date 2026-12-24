@@ -543,6 +543,17 @@ fn set_wallpaper(m: &mut SettingsModel, text: String) -> Cmd<Msg> {
     Cmd::Task(Rc::new(move || handles.validate_wallpaper(text.clone())))
 }
 
+/// The button that has the focus goes with the palette, and the one that opened it is back.
+fn close_color_picker(m: &mut SettingsModel) -> Cmd<Msg> {
+    let opener = match m.color_picker.take() {
+        Some(ColorSlot::Background) => "appearance_background",
+        Some(ColorSlot::Foreground) => "appearance_foreground",
+        Some(ColorSlot::Accent) => "appearance_accent",
+        None => return Cmd::None,
+    };
+    Cmd::FocusId(opener.to_string())
+}
+
 /// Fold one message into the model.
 ///
 /// Never blocks and never calls D-Bus: outbound work leaves through
@@ -736,27 +747,21 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             // Tab leads from the switcher to the palette.
             Cmd::FocusId("nav".to_string())
         }
-        Msg::ColorPickerClosed => {
-            m.color_picker = None;
-            Cmd::None
-        }
+        Msg::ColorPickerClosed => close_color_picker(m),
         Msg::BackgroundPicked(packed) => {
             m.model.working.appearance.palette.background =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::ForegroundPicked(packed) => {
             m.model.working.appearance.palette.foreground =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::AccentPicked(packed) => {
             m.model.working.appearance.palette.accent =
                 crate::pages::appearance::packed_to_hex(packed);
-            m.color_picker = None;
-            Cmd::None
+            close_color_picker(m)
         }
         Msg::SnapGapChanged(v) => {
             m.model.working.appearance.snap_gap = crate::pages::appearance::spin_px(v);
@@ -1439,7 +1444,9 @@ pub(crate) mod tests {
         update(&mut m, Msg::ColorPickerOpened(ColorSlot::Accent));
         assert_eq!(m.color_picker, Some(ColorSlot::Accent));
         let packed = crate::pages::appearance::hex_to_packed("#89b4fa");
-        update(&mut m, Msg::AccentPicked(packed));
+        let cmd = update(&mut m, Msg::AccentPicked(packed));
+        // The keys go on from where the user opened it.
+        assert!(matches!(cmd, Cmd::FocusId(id) if id == "appearance_accent"));
         assert_eq!(m.model.working.appearance.palette.accent, "#89b4fa");
         assert_eq!(m.color_picker, None, "picking closes the picker");
     }

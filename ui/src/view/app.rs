@@ -2965,6 +2965,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         rt.cmds.push(cmd);
         folded = true;
     }
+    let mut focus = None;
     for cmd in std::mem::take(&mut rt.cmds)
         .into_iter()
         .flat_map(Cmd::flatten)
@@ -2984,20 +2985,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
             Cmd::Focus(node) => rt
                 .focus
                 .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-            Cmd::FocusId(id) => {
-                // The popup on top first: it is what the user is looking at.
-                let popups = rt.popups.iter().rev().map(|popup| &popup.root);
-                let node = popups
-                    .chain([&rt.root])
-                    .flat_map(Node::descendants)
-                    .find(|node| node.id().is_some_and(|have| have.as_str() == id));
-                match node {
-                    Some(node) => rt
-                        .focus
-                        .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
-                    None => tracing::warn!(%id, "no widget to focus"),
-                }
-            }
+            Cmd::FocusId(id) => focus = Some(id),
             Cmd::Quit | Cmd::CloseWindow => rt.quit = true,
             // Outside `update`, after every queued message has been folded
             // (M5-D3). Not window-bound, so it is never returned to `run`.
@@ -3018,6 +3006,21 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
         cancel_disabled_press(rt, fonts, icons, clipboard, clock);
+    }
+    // It may name what only the new view has.
+    if let Some(id) = focus {
+        // The popup on top first: it is what the user is looking at.
+        let popups = rt.popups.iter().rev().map(|popup| &popup.root);
+        let node = popups
+            .chain([&rt.root])
+            .flat_map(Node::descendants)
+            .find(|node| node.id().is_some_and(|have| have.as_str() == id));
+        match node {
+            Some(node) => rt
+                .focus
+                .set_focus(Some(&node), crate::window::focus::FocusCause::Programmatic),
+            None => tracing::warn!(%id, "no widget to focus"),
+        }
     }
     unhandled
 }
