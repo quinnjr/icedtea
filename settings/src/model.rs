@@ -205,6 +205,19 @@ pub fn duplicate_bindings(cfg: &Config) -> Vec<(KeyCombo, Vec<String>)> {
     groups
 }
 
+/// Of the groups that share a combo in `cfg` the ones with an action that did not have that
+/// combo in `saved` along with another one.
+pub fn new_duplicates(cfg: &Config, saved: &Config) -> Vec<(KeyCombo, Vec<String>)> {
+    let saved = duplicate_bindings(saved);
+    let mut groups = duplicate_bindings(cfg);
+    groups.retain(|(combo, actions)| {
+        let mut before = saved.iter();
+        let before = before.find(|(other, _)| combo_identity(other) == combo_identity(combo));
+        before.is_none_or(|(_, before)| actions.iter().any(|action| !before.contains(action)))
+    });
+    groups
+}
+
 /// Whether `s` is a `#RRGGBB` hex color: a leading `#` followed by exactly
 /// six ASCII hex digits.
 pub fn valid_hex(s: &str) -> bool {

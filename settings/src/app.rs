@@ -199,12 +199,38 @@ impl SettingsModel {
     }
 
     /// The shortcuts that the user has given to more than one action, which cannot be applied:
-    /// only one of the actions would come of them. One that is saved like that is in nobody's way.
+    /// only one of the actions would come of them. One that is saved like that is in nobody's way,
+    /// nor is one that is [taken over](Self::taken_over).
     #[must_use]
-    pub fn new_conflicts(&self) -> Vec<&(icedtea_registry_schema::KeyCombo, Vec<String>)> {
-        let saved = crate::model::duplicate_bindings(&self.model.saved);
-        let is_new = |conflict: &&(_, _)| !saved.contains(conflict);
-        self.conflicts.iter().filter(is_new).collect()
+    pub fn new_conflicts(&self) -> Vec<(icedtea_registry_schema::KeyCombo, Vec<String>)> {
+        let working = &self.model.working;
+        let listed = pages::keybindings::action_list(working.workspace_names.len());
+        let taken = self.taken_over();
+        let mut groups = crate::model::new_duplicates(working, &self.model.saved);
+        for (_, actions) in &mut groups {
+            actions.retain(|action| !taken.contains(action));
+        }
+        groups.retain(|(_, actions)| {
+            actions.len() > 1 && actions.iter().any(|action| listed.contains(action))
+        });
+        groups
+    }
+
+    /// The actions for workspaces that there are not, whose shortcut the user has given to one
+    /// that the page lists. They have none once that is applied.
+    #[must_use]
+    pub fn taken_over(&self) -> Vec<String> {
+        let working = &self.model.working;
+        let listed = pages::keybindings::action_list(working.workspace_names.len());
+        let is_listed = |action: &String| listed.contains(action);
+        let groups = crate::model::new_duplicates(working, &self.model.saved);
+        let groups = groups.into_iter().map(|(_, actions)| actions);
+        let taken = groups.filter(|actions| actions.iter().any(is_listed));
+        let is_for_none = |action: &String| {
+            let kinds = ["workspace:", "move_to_workspace:"];
+            !is_listed(action) && kinds.iter().any(|kind| action.starts_with(kind))
+        };
+        taken.flatten().filter(is_for_none).collect()
     }
 
     /// What is in the wallpaper's field: what the user has typed there, unless it is known to
@@ -596,6 +622,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::Apply if !m.model.is_loaded || !m.new_conflicts().is_empty() => Cmd::None,
         Msg::Apply => {
+            for action in m.taken_over() {
+                m.model.working.keybindings.remove(&action);
+            }
             let cfg = m.model.working.clone();
             // What an earlier Apply has written by the time of this one is not known.
             let mut since = [&m.maybe_applied[..], &m.applying].concat();
@@ -1145,12 +1174,30 @@ pub fn footer_text(m: &SettingsModel) -> String {
 
 /// Which shortcut is for which actions, if that is why nothing can be applied.
 fn conflict_text(m: &SettingsModel) -> String {
-    let text = |(combo, actions): &(_, Vec<String>)| {
-        let (combo, actions) = (
-            pages::keybindings::format_combo(combo),
-            actions.join(" and "),
-        );
-        format!("{combo} is set for {actions}. Set another for one of them to be able to apply")
+    let listed = pages::keybindings::action_list(m.model.working.workspace_names.len());
+    let text = |(combo, actions): (_, Vec<String>)| {
+        let combo = pages::keybindings::format_combo(&combo);
+        let (listed, others): (Vec<_>, Vec<_>) = actions
+            .into_iter()
+            .partition(|action| listed.contains(action));
+        if others.is_empty() {
+            let actions = listed.join(" and ");
+            return format!(
+                "{combo} is set for {actions}. Set another for one of them to be able to apply"
+            );
+        }
+        // One that has no row, as those of the power keys.
+        let others: Vec<_> = others
+            .iter()
+            .map(|action| match action.as_str() {
+                "spawn:icedtea-session lock" => "locking the screen",
+                "spawn:icedtea-session suspend" => "going to sleep",
+                "spawn:icedtea-session hibernate" => "hibernating",
+                action => action,
+            })
+            .collect();
+        let (others, listed) = (others.join(" and "), listed.join(" and "));
+        format!("{combo} is for {others}. Set another for {listed} to be able to apply")
     };
     let first = m.new_conflicts().into_iter().next();
     first.map(text).unwrap_or_default()
