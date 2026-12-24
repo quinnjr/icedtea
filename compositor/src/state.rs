@@ -13068,6 +13068,10 @@ mod tests {
     fn a_terminal_app_is_handed_to_the_terminal_word_by_word() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
+        // The one that opens by default depends on what is installed here.
+        let (default, options) = terminal_argv("").unwrap();
+        let vim = ["vim", "a b", "$HOME;x"].map(String::from);
+        let by_default = [vec![default], options, vim.to_vec()].concat();
         let entry = LaunchEntry {
             exec: "vim \"a b\" $HOME;x".into(),
             terminal: true,
@@ -13076,7 +13080,7 @@ mod tests {
             let (program, args) = state.launch_argv(&entry)?;
             Some([vec![program], args].concat())
         };
-        assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
+        assert_eq!(argv(&state).unwrap(), by_default);
         state.config.behavior.terminal = "'/opt/my term' -e".into();
         assert_eq!(
             argv(&state).unwrap(),
@@ -13084,7 +13088,7 @@ mod tests {
         );
         for blank in ["", " ", "''"] {
             state.config.behavior.terminal = blank.into();
-            assert_eq!(argv(&state).unwrap(), ["foot", "vim", "a b", "$HOME;x"]);
+            assert_eq!(argv(&state).unwrap(), by_default);
         }
     }
 
@@ -13104,14 +13108,15 @@ mod tests {
             Some([vec![program], args].concat().join("|"))
         };
         let mut terminal = |setting| opens(setting, "terminal");
-        assert_eq!(terminal("foot").as_deref(), Some("foot"));
+        let default = terminal_argv("").map(|(program, _)| program);
+        assert_eq!(terminal("foot"), default);
         assert_eq!(terminal("alacritty -e").as_deref(), Some("alacritty"));
         assert_eq!(
             terminal("'/opt/my term' --title x --").as_deref(),
             Some("/opt/my term|--title|x")
         );
         for blank in ["", " ", "''"] {
-            assert_eq!(terminal(blank).as_deref(), Some("foot"), "the default");
+            assert_eq!(terminal(blank), default, "the default");
         }
         assert_eq!(opens("foot", "kitty -e").as_deref(), Some("kitty|-e"));
         assert_eq!(opens("foot", "terminal x").as_deref(), Some("terminal|x"));
