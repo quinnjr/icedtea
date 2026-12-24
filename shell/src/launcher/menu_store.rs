@@ -46,6 +46,7 @@ impl Saving {
 }
 
 type Told = Box<dyn FnOnce(&[String]) + Send>;
+type Bar = Box<dyn Fn(&[String]) + Send>;
 
 #[derive(Default)]
 struct State {
@@ -60,6 +61,8 @@ struct State {
     is_old: bool,
     /// Who takes the pins of the bar, once there are those that are stored.
     bars: Vec<Told>,
+    /// Who takes them each time that a change of them was dropped.
+    bar: Option<Bar>,
     /// The menu that was opened last.
     menu: Option<InboxSender<LauncherMsg>>,
 }
@@ -148,6 +151,11 @@ impl MenuStore {
         Some(loaded)
     }
 
+    /// Have `bar` take the pins of the bar whenever a change of them is dropped.
+    pub fn set_bar(&self, bar: impl Fn(&[String]) + Send + 'static) {
+        self.state().bar = Some(Box::new(bar));
+    }
+
     /// Have what `now` has that `before` had not, for the next menu and in the registry.
     pub fn save(&self, before: &LauncherConfig, now: &LauncherConfig) {
         self.state().wanted.take_changes(before, now);
@@ -186,6 +194,10 @@ impl MenuStore {
         let mut failures = 0;
         loop {
             let mut state = self.state();
+            // However that has come about: a change may have been undone.
+            if !state.is_unsaved() {
+                state.set_saving(Saving::Works);
+            }
             while !state.is_old && !state.is_unsaved() {
                 let woken = self.0.1.wait(state);
                 state = woken.unwrap_or_else(PoisonError::into_inner);
@@ -245,12 +257,13 @@ impl MenuStore {
         Ok(())
     }
 
-    /// Write each part that has changed. One that the registry would refuse each time is as it
-    /// is stored from then on.
+    /// Write each part that has changed. One that the registry would refuse each time, or of
+    /// which it keeps what is damaged, is as it is stored from then on, and the menu that is
+    /// open and the bar hear what that is.
     fn write(&self, registry: &Registry) -> Result<(), RegistryError> {
         for take in LauncherConfig::PARTS {
             let state = self.state();
-            let Some(stored) = state.stored.clone() else {
+            let Some(mut stored) = state.stored.clone() else {
                 return Ok(());
             };
             let wanted = state.wanted.clone();
@@ -260,24 +273,38 @@ impl MenuStore {
             if next == stored {
                 continue;
             }
-            let written = persist_launcher_config(registry, &stored, &next);
-            let mut state = self.state();
-            match written {
-                Ok(()) => state.stored = Some(next),
-                Err(err) if err.is_passing() => return Err(err),
-                Err(err) => {
-                    tracing::error!(%err, "a change to the menu is dropped");
-                    state.set_saving(Saving::Refused(err.to_string()));
-                    // Unless it was changed again.
-                    let mut same = state.wanted.clone();
-                    take(&mut same, &wanted);
-                    if same == state.wanted {
-                        take(&mut state.wanted, &stored);
-                    }
+            let why = match persist_launcher_config(registry, &stored, &next) {
+                Ok(damaged) if damaged.is_empty() => {
+                    self.state().stored = Some(next);
+                    continue;
                 }
+                Ok(damaged) => {
+                    // The rest of the part is stored.
+                    take(&mut stored, &LauncherConfig::load(registry)?);
+                    format!("{} is damaged", damaged.join(", "))
+                }
+                Err(err) if err.is_passing() => return Err(err),
+                Err(err) => err.to_string(),
+            };
+            tracing::error!(%why, "a change to the menu is dropped");
+            let mut state = self.state();
+            state.stored = Some(stored.clone());
+            state.set_saving(Saving::Refused(why));
+            // Unless it was changed again.
+            let mut same = state.wanted.clone();
+            take(&mut same, &wanted);
+            if same == state.wanted {
+                take(&mut state.wanted, &stored);
+                let mut now = wanted.clone();
+                take(&mut now, &stored);
+                if now.taskbar_pinned != wanted.taskbar_pinned
+                    && let Some(bar) = &state.bar
+                {
+                    bar(&now.taskbar_pinned);
+                }
+                state.tell_menu(LauncherMsg::Dropped(Arc::new((wanted, now))));
             }
         }
-        self.state().set_saving(Saving::Works);
         Ok(())
     }
 }
@@ -427,6 +454,22 @@ mod tests {
                 assert_eq!(news(&last), Saving::Works);
             }
         }
+    }
+
+    /// A pin that could not be saved is taken away again: there is nothing left to save.
+    // Mutation check: say so only after a write.
+    #[test]
+    fn a_change_that_is_undone_needs_no_saving() {
+        let (registry, state) = fake();
+        let store = store(&registry);
+        let (opened, inbox) = open(&store);
+        state.store(FAILS, Ordering::SeqCst);
+        let pinned = config(&["stored", "pin"]);
+        store.save(&opened, &pinned);
+        assert_eq!(news(&inbox), Saving::Fails);
+        store.save(&pinned, &opened);
+        assert_eq!(news(&inbox), Saving::Works);
+        assert_eq!(open(&store).0, opened);
     }
 
     /// The disk is full, and what is read again meanwhile, as others have changed it, has none of

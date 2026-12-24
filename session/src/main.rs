@@ -23,7 +23,7 @@ use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::{LOCKING, LockFlow};
 use icedtea_session::idle;
-use icedtea_session::logind::{self, Logind, ZbusLogind};
+use icedtea_session::logind::{self, Logind, ZbusLogind, resolve_session};
 use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
@@ -307,7 +307,9 @@ fn run_daemon() -> ExitCode {
     // Before anyone can ask us for a lock, which comes back as a signal. It is kept
     // until the rest is ready.
     let events: logind::SharedLogindEvents = flow.clone();
-    let (signal, start) = match logind::spawn_signal_loop(session_path, events) {
+    let resolve =
+        move |bus: &_| resolve_session(bus, xdg_session_id.as_deref(), std::process::id());
+    let (signal, start) = match logind::spawn_signal_loop(session_path, resolve, events) {
         Ok(spawned) => spawned,
         Err(err) => {
             tracing::error!(%err, "could not spawn the logind signal thread; exiting");

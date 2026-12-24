@@ -14,8 +14,11 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 #
 # Not over those of a session that is running: its daemon would lock this one,
 # and nothing once this one is closed.
-systemctl --user --quiet is-active icedtea-session.target ||
+systemctl --user --quiet is-active icedtea-session.target || {
     systemctl --user import-environment XDG_SESSION_TYPE XDG_SESSION_ID || true
+    # The manager may still have the one of an earlier login, which is gone.
+    [ -n "${XDG_SESSION_ID:-}" ] || systemctl --user unset-environment XDG_SESSION_ID || true
+}
 
 # What the last session gave up on starts with a clean count: a compositor that
 # just reached its start limit would otherwise not be tried at all.

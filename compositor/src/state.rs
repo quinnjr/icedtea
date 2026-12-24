@@ -1001,6 +1001,9 @@ pub struct State {
     /// Whether the saved displays are known. Until then `config.displays` has only
     /// what was changed since the start, and none of it is saved.
     pub(crate) displays_loaded: bool,
+    /// The displays that were changed here since those are known. What is stored of them may
+    /// be older than `config.displays`, whether it is yet to be saved or was read before.
+    changed_displays: std::collections::HashSet<String>,
     /// The worker that writes displays, once one was changed: see
     /// [`Self::spawn_config_save`].
     display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
@@ -1628,6 +1631,7 @@ impl State {
             #[cfg(test)]
             in_loop: None,
             displays_loaded: true,
+            changed_displays: Default::default(),
             display_saver: None,
             loading: None,
             cannot_disable_for_test: false,
@@ -4514,8 +4518,7 @@ impl State {
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
-    /// Synchronously reload the config from `self.config_path` (falling
-    /// back to `icedtea_registry_schema::default_db_path()` when unset) and apply it.
+    /// Synchronously reload the config from `self.registry` and apply it.
     /// Returns the events `apply_config` produced (which already includes a
     /// trailing `Event::ConfigReloaded` -- see that method's doc -- so
     /// nothing is pushed again here).
@@ -4566,7 +4569,8 @@ impl State {
     /// to inspect what was produced.
     ///
     /// The first config that could be read brings the saved displays. They apply to
-    /// the outputs that are on, but for those that were changed before.
+    /// the outputs that are on, but for those that were changed before. A later one touches no
+    /// output, and one that was changed here stays as it is known here.
     pub fn apply_reloaded_config(&mut self, mut cfg: Config) -> Vec<Event> {
         let changed = match std::mem::replace(&mut self.displays_loaded, true) {
             true => None,
@@ -4574,6 +4578,10 @@ impl State {
         };
         if let Some(changed) = &changed {
             Self::keep_changed_displays(&mut cfg.displays, changed);
+        } else {
+            let mut ours = std::mem::take(&mut self.config.displays);
+            ours.retain(|display| self.changed_displays.contains(&display.name));
+            Self::keep_changed_displays(&mut cfg.displays, &ours);
         }
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
@@ -4767,6 +4775,8 @@ impl State {
         if !self.displays_loaded {
             return;
         }
+        let changed = names.iter().map(ToString::to_string);
+        self.changed_displays.extend(changed);
         let Some(registry) = self.registry.clone() else {
             return;
         };
@@ -6531,64 +6541,66 @@ impl State {
     /// the M3 rewrite: a `SUPER+SHIFT+r` / D-Bus `ReloadConfig` no longer
     /// abandons every client to a permanently-invisible, unmodelled limbo.
     ///
-    /// A reload does still cancel *transient* UI state, because it can be
-    /// mid-interaction: `drag`, `resize`, `snap_preview`, and any alt-tab
-    /// session are reset. Resetting an active alt-tab is a state change with
-    /// no natural event, so the terminal `AltTabState{active: false, ..}` is
-    /// appended to `events` (rather than via `end_alt_tab()`, which would
-    /// flush on its own) so a shell overlay rendered from the last
-    /// `active: true` gets its dismiss signal in order with the reload's
-    /// other events.
+    /// Anybody may cause a reload at any time, by a change of any setting, so
+    /// only what differs from the config in use is applied. What the user is in
+    /// the middle of goes on, unless it goes by a setting that changed: a drag
+    /// and its snap preview by those of snapping, an alt-tab session by the
+    /// keybindings and the workspaces, and a resize by none. The end of an
+    /// alt-tab session is a state change with no natural event, so the terminal
+    /// `AltTabState{active: false, ..}` is appended to `events` (rather than via
+    /// `end_alt_tab()`, which would flush on its own) so a shell overlay
+    /// rendered from the last `active: true` gets its dismiss signal in order
+    /// with the reload's other events.
     ///
     /// The workspace list is reconciled in place by
     /// [`WindowManager::set_workspace_names`]: names are renamed/extended/
     /// truncated, and a window on a now-removed workspace index migrates to
-    /// workspace 0. One `WorkspaceList` (and one `ConfigReloaded`) is emitted.
+    /// workspace 0. One `WorkspaceList` is emitted if they changed, and one
+    /// `ConfigReloaded` always: whoever asked for the reload waits for it.
     pub fn apply_config(&mut self, cfg: Config) -> Vec<Event> {
         let mut events: Vec<Event> = Vec::new();
 
-        // A reload can land mid-interaction: drop any in-flight drag/resize
-        // and clear the snap preview. Unlike the old behavior, this does NOT
-        // close the windows those interactions referenced -- the rows stay.
-        self.drag = input::DragMachine::new();
-        self.resize = input::ResizeMachine::new();
-        // Resetting an active alt-tab session is a state change with no
-        // natural event, so emit the terminal `AltTabState{active: false}`
-        // here (appended to `events` so it drains in order with the reload's
-        // `WorkspaceList`/`ConfigReloaded`, instead of `end_alt_tab()`
-        // jumping the queue via its own flush).
-        if self.alt_tab.is_active() {
+        let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
+        if snapping(&cfg) != snapping(&self.config) {
+            self.drag = input::DragMachine::new();
+            self.snap_preview = None;
+            self.sync_snap_preview();
+        }
+        let has_other_keys = cfg.keybindings != self.config.keybindings;
+        let has_other_workspaces = cfg.workspace_names != self.config.workspace_names;
+        if self.alt_tab.is_active() && (has_other_keys || has_other_workspaces) {
             events.push(Event::AltTabState(AltTabState {
                 active: false,
                 entries: self.alt_tab.entries().to_vec(),
                 index: self.alt_tab.index(),
             }));
+            self.alt_tab = input::AltTabMachine::new();
         }
-        self.alt_tab = input::AltTabMachine::new();
-        self.snap_preview = None;
-        self.sync_snap_preview();
 
         // Review finding I4: revalidate keybindings against the new config.
-        input::warn_about_keybindings(&cfg.keybindings);
-        // Reconcile the workspace list in place -- no window row is dropped;
-        // a window on a removed workspace index migrates to workspace 0.
-        self.window_manager
-            .set_workspace_names(cfg.workspace_names.clone());
-
-        // Mirrors review finding I6 (`forget_window`'s same guard): a
-        // truncated/clamped active workspace can leave migrated windows
-        // sitting visible with no `focused_window`, since
-        // `set_workspace_names` clears each migrated window's own
-        // `focused` flag but never re-picks a successor. Belt-and-braces --
-        // a no-op when focus is already valid -- picking the MRU candidate
-        // here (rather than a manual seat call) lets the existing
-        // `apply_reloaded_config`/`sync_scene` path carry it to the seat.
-        if self.window_manager.focused_window().is_none() {
-            let active = self.window_manager.active_workspace();
-            self.window_manager.refocus_after_hide(active);
+        if has_other_keys {
+            input::warn_about_keybindings(&cfg.keybindings);
         }
+        if has_other_workspaces {
+            // Reconcile the workspace list in place -- no window row is dropped;
+            // a window on a removed workspace index migrates to workspace 0.
+            self.window_manager
+                .set_workspace_names(cfg.workspace_names.clone());
 
-        events.push(Event::WorkspaceList(self.window_manager.workspace_info()));
+            // Mirrors review finding I6 (`forget_window`'s same guard): a
+            // truncated/clamped active workspace can leave migrated windows
+            // sitting visible with no `focused_window`, since
+            // `set_workspace_names` clears each migrated window's own
+            // `focused` flag but never re-picks a successor. Belt-and-braces --
+            // a no-op when focus is already valid -- picking the MRU candidate
+            // here (rather than a manual seat call) lets the existing
+            // `apply_reloaded_config`/`sync_scene` path carry it to the seat.
+            if self.window_manager.focused_window().is_none() {
+                let active = self.window_manager.active_workspace();
+                self.window_manager.refocus_after_hide(active);
+            }
+            events.push(Event::WorkspaceList(self.window_manager.workspace_info()));
+        }
         events.push(Event::ConfigReloaded(cfg.appearance.clone().into()));
         // A new palette is a theme change, and the icon theme may have
         // changed with it. Other reloads keep every raster.
@@ -11399,51 +11411,105 @@ mod tests {
         assert!(state.window_manager.get(a).is_none());
     }
 
-    /// Important #3 (adjacent staleness bugs on the reload seam): a reload
-    /// mid-drag/mid-alt-tab must not leave `drag`/`alt_tab`/`snap_preview`
-    /// referencing windows that `apply_config` is about to discard.
+    /// What the user is in the middle of ends only with a change of the settings that it goes
+    /// by. Anybody may save any other at any time.
+    // Mutation checks: end each of them always, or never; go by the bindings or the
+    // workspaces only.
     #[test]
-    fn apply_config_resets_drag_alt_tab_and_snap_preview() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(default_config(), tx);
-        state.outputs.insert(
-            0,
-            OutputSurface::new(Rectangle {
+    fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
+        type Change = fn(&mut Config);
+        let cases: [(&str, Change, bool, bool); 7] = [
+            ("nothing", |_| {}, true, true),
+            (
+                "others",
+                |cfg| {
+                    cfg.appearance.wallpaper = Some("/other.png".into());
+                    cfg.appearance.palette.accent = "#ffffff".into();
+                    cfg.behavior.raise_on_focus = !cfg.behavior.raise_on_focus;
+                    cfg.launcher.pinned.push("other".into());
+                },
+                true,
+                true,
+            ),
+            ("displays", |cfg| cfg.displays.clear(), true, true),
+            ("snap", |cfg| cfg.behavior.snap_enabled ^= true, false, true),
+            ("gap", |cfg| cfg.appearance.snap_gap += 1, false, true),
+            ("keys", |cfg| cfg.keybindings.clear(), true, false),
+            (
+                "workspaces",
+                |cfg| cfg.workspace_names.push("more".into()),
+                true,
+                false,
+            ),
+        ];
+        for (name, change, drags, cycles) in cases {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            state.outputs.insert(
+                0,
+                OutputSurface::new(Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 800,
+                }),
+            );
+            let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
+            let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
+
+            state.drag.begin(a, (5, 5));
+            let right = input::ResizeEdges {
+                right: true,
+                ..Default::default()
+            };
+            state.resize.begin(a, right, DEFAULT_GEO, (5, 5));
+            state.alt_tab.start(vec![a, b]);
+            state.snap_preview = Some(Rectangle {
                 x: 0,
                 y: 0,
-                width: 1000,
+                width: 500,
                 height: 800,
-            }),
-        );
-        let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
-        let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
+            });
+            assert!(state.resize.window_id().is_some());
 
-        state.drag.begin(a, (5, 5));
-        state.alt_tab.start(vec![a, b]);
-        state.snap_preview = Some(Rectangle {
-            x: 0,
-            y: 0,
-            width: 500,
-            height: 800,
-        });
-        assert!(state.drag.window_id().is_some());
-        assert!(state.alt_tab.is_active());
-        assert!(state.snap_preview.is_some());
+            let mut cfg = state.config.clone();
+            change(&mut cfg);
+            let events = state.apply_reloaded_config(cfg.clone());
 
-        let _ = state.apply_config(icedtea_registry_schema::default_config());
+            assert_eq!(state.config, cfg, "{name}");
+            assert_eq!(state.drag.window_id().is_some(), drags, "{name}");
+            assert_eq!(state.snap_preview.is_some(), drags, "{name}");
+            assert!(state.resize.window_id().is_some(), "{name}");
+            assert_eq!(state.alt_tab.is_active(), cycles, "{name}");
+            let ended = |event: &Event| {
+                matches!(event, Event::AltTabState(AltTabState { active: false, .. }))
+            };
+            assert_eq!(events.iter().any(ended), !cycles, "{name}");
+            let is_reload = |event: &&Event| matches!(event, Event::ConfigReloaded(_));
+            assert_eq!(events.iter().filter(is_reload).count(), 1, "{name}");
+        }
+    }
 
-        assert!(
-            state.drag.window_id().is_none(),
-            "drag must not survive a reload mid-drag"
-        );
-        assert!(
-            !state.alt_tab.is_active(),
-            "alt-tab session must not survive a reload mid-cycle"
-        );
-        assert!(
-            state.snap_preview.is_none(),
-            "a stale snap preview must not render forever after reload"
-        );
+    /// A reload that read an output before the change that was made here has been saved does not
+    /// take that back. It would come up at the next hotplug. Of all others it tells what somebody
+    /// else has stored.
+    // Mutation checks: take all that is stored, or none of it.
+    #[test]
+    fn a_reload_does_not_take_back_a_display_that_was_changed_here() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.upsert_displays_from_heads(&[head("DP-1", true), head("DP-2", true)]);
+        let mut stored = state.config.clone();
+        for display in &mut stored.displays {
+            display.scale = 3.0;
+        }
+        state.spawn_config_save(&["DP-1"]);
+        for _ in 0..2 {
+            let _ = state.apply_reloaded_config(stored.clone());
+            let displays = state.config.displays.iter();
+            let scales: Vec<_> = displays.map(|it| (&*it.name, it.scale)).collect();
+            assert_eq!(scales, [("DP-1", 1.0), ("DP-2", 3.0)]);
+        }
     }
 
     /// Important #4: `snapshot().seq` must never go backwards across a
@@ -11497,7 +11563,9 @@ mod tests {
         state.apply_action("cycle:alt_tab").unwrap();
         assert!(state.alt_tab.is_active());
 
-        let events = state.apply_config(icedtea_registry_schema::default_config());
+        let mut cfg = icedtea_registry_schema::default_config();
+        cfg.keybindings.clear();
+        let events = state.apply_config(cfg);
 
         assert!(
             events

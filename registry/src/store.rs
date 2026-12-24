@@ -680,7 +680,6 @@ mod tests {
         assert!(!store.was_changed(height).unwrap());
     }
 
-    /// redb asserts on a file like this one.
     /// Memory that counts how often a disk would have to keep all that was written so far.
     #[derive(Debug, Default)]
     struct Counting(redb::backends::InMemoryBackend, Arc<AtomicUsize>);

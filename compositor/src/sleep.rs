@@ -314,7 +314,7 @@ fn hold_sleep(
     Err(zbus::Error::Failure("the system bus is gone".to_string()))
 }
 
-/// Take in what was read of the policy, and return whether the registry answered.
+/// Take in what was read of the policy.
 fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) {
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     match policy {

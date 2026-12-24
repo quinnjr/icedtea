@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
-use icedtea_session::logind::{LogindCall, PowerAction, RecordingLogind};
+use icedtea_session::logind::{Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::notice::NOT_LOCKED;
 use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall, WmClient};
@@ -277,13 +277,16 @@ impl Desktop {
         };
         let address = self.bus.address.as_str();
         let daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), address);
+        let daemon = daemon.expect("a daemon");
+        let stuck = Stuck(Arc::clone(&hangs));
+        daemon.object_server().at("/stuck", stuck).expect("serve");
         let client = zbus::blocking::connection::Builder::address(address)
             .and_then(|b| b.method_timeout(Duration::from_millis(200)).build())
             .expect("a client");
-        let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
-        let held = client.call_method(name, SESSION_PATH, iface, "IsLocked", &());
+        let (name, iface) = (Some(SESSION_BUS_NAME), Some("org.icedtea.Stuck"));
+        let held = client.call_method(name, "/stuck", iface, "Hang", &());
         held.expect_err("it hangs");
-        (logind, hangs, daemon.expect("a daemon"))
+        (logind, hangs, daemon)
     }
 
     /// `icedtea-session <what>` in this session.
@@ -299,6 +302,120 @@ impl Desktop {
     /// What was shown since the last time.
     fn shown(&self) -> Vec<String> {
         std::mem::take(&mut *self.shown.lock().expect("not poisoned"))
+    }
+}
+
+/// Holds up the one thread of its connection, as when all of the daemon is stopped.
+struct Stuck(Arc<AtomicBool>);
+
+#[zbus::interface(name = "org.icedtea.Stuck")]
+impl Stuck {
+    fn hang(&self) {
+        while self.0.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// logind or the compositor lets one call wait, and not the others: a lock is taken all the
+/// same, and what a key press or the menu asks for. Two power actions do not go on at once.
+// Mutation checks: do the work of any of them where they are served; let both go on.
+#[test]
+fn no_call_waits_for_what_another_one_waits_for() {
+    struct Slow(Arc<RecordingLogind>, Arc<AtomicBool>);
+    impl Logind for Slow {
+        fn session_path(&self) -> zbus::zvariant::OwnedObjectPath {
+            self.0.session_path()
+        }
+        fn inhibit(
+            &self,
+            what: &str,
+            why: &str,
+            mode: icedtea_session::logind::InhibitMode,
+        ) -> std::io::Result<std::os::fd::OwnedFd> {
+            self.0.inhibit(what, why, mode)
+        }
+        fn lock(&self) -> std::io::Result<()> {
+            self.0.lock()
+        }
+        fn unlock(&self) -> std::io::Result<()> {
+            self.0.unlock()
+        }
+        fn power(&self, action: PowerAction, until: Expiry) -> std::io::Result<()> {
+            self.0.power(action, until)?;
+            while self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+    }
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let logind = Arc::new(RecordingLogind::new("/session"));
+    let hangs = Arc::new(AtomicBool::new(true));
+    let screen = Screen {
+        hangs: Arc::default(),
+        is_locked: Arc::clone(&desktop.is_locked),
+        logind: Arc::clone(&logind),
+        locks: AtomicU32::new(0),
+    };
+    let slow = Slow(Arc::clone(&logind), Arc::clone(&hangs));
+    let address = desktop.bus.address.as_str();
+    let _daemon = service::spawn_on_bus(Arc::new(slow), Arc::new(screen), address);
+    let suspended = LogindCall::Power(PowerAction::Suspend);
+    let rebooted = LogindCall::Power(PowerAction::Reboot);
+
+    let mut suspend = desktop.ask("suspend").spawn().expect("run it");
+    wait_for("logind is not asked", || count(&logind, &suspended) == 1);
+    let mut reboot = desktop.ask("reboot").spawn().expect("run it");
+    let start = Instant::now();
+    let lock = desktop.ask("lock").status().expect("run it");
+    assert!(lock.success() && start.elapsed() < Duration::from_secs(4));
+    assert!(desktop.is_locked.load(Ordering::SeqCst));
+    assert_eq!(count(&logind, &rebooted), 0);
+    hangs.store(false, Ordering::SeqCst);
+    for asks in [&mut suspend, &mut reboot] {
+        assert!(asks.wait().expect("it ends").success());
+    }
+    assert_eq!(count(&logind, &rebooted), 1);
+
+    // The compositor hangs, for a lock as well as for who only asks.
+    let screen = Screen {
+        hangs: Arc::clone(&hangs),
+        is_locked: Arc::default(),
+        logind: Arc::clone(&logind),
+        locks: AtomicU32::new(0),
+    };
+    let bus = support::spawn().expect("another bus");
+    let _daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), &bus.address);
+    hangs.store(true, Ordering::SeqCst);
+    let (before, start) = (count(&logind, &suspended), Instant::now());
+    let client = || {
+        let bus = zbus::blocking::connection::Builder::address(bus.address.as_str());
+        let bus = bus.and_then(|bus| bus.method_timeout(Duration::from_secs(10)).build());
+        bus.expect("a client")
+    };
+    let waits = ["Lock", "IsLocked"].map(|member| {
+        let client = client();
+        std::thread::spawn(move || {
+            let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+            let _ = client.call_method(name, SESSION_PATH, iface, member, &());
+        })
+    });
+    let locks = count(&logind, &LogindCall::Lock);
+    wait_for("the lock is not taken", || {
+        count(&logind, &LogindCall::Lock) > locks || start.elapsed() > Duration::from_secs(1)
+    });
+    let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+    let until = Expiry::of_now();
+    let done = client().call_method(name, SESSION_PATH, iface, "Suspend", &until);
+    done.expect("suspended");
+    assert_eq!(count(&logind, &suspended), before + 1);
+    assert!(start.elapsed() < Duration::from_secs(8), "it waited");
+    hangs.store(false, Ordering::SeqCst);
+    for waits in waits {
+        waits.join().expect("it ends");
     }
 }
 
