@@ -58,6 +58,8 @@ struct State {
     is_old: bool,
     /// The menu that was opened last.
     menu: Option<InboxSender<LauncherMsg>>,
+    /// How often the apps may have become others: see [`MenuStore::look_again`].
+    looks: u64,
 }
 
 impl State {
@@ -105,7 +107,8 @@ pub struct MenuStore(Arc<(Mutex<State>, Condvar)>);
 
 impl MenuStore {
     /// `connect` opens the registry, which is read at once. `bar` is given the pins of the bar
-    /// whenever they are others than before, whether or not they can be saved.
+    /// whenever they are others than before, whether or not they can be saved, and whenever it is
+    /// to look again which apps these are.
     pub fn new(
         connect: impl Fn() -> Result<Registry, RegistryError> + Send + 'static,
         bar: impl Fn(&[String]) + Send + 'static,
@@ -161,21 +164,27 @@ impl MenuStore {
         self.has_changed();
     }
 
+    /// Have the bar look its pins up again: a menu reads the apps that there are as it opens, and
+    /// some may be installed or gone by the time it closes.
+    pub fn look_again(&self) {
+        self.state().looks += 1;
+        self.has_changed();
+    }
+
     /// Keep `bar` up to date, for ever. Whatever it does, no menu waits for it.
     fn tell(&self, bar: impl Fn(&[String])) {
         let mut told = None;
         let mut state = self.state();
         loop {
-            let now = &state.wanted.taskbar_pinned;
+            let now = (state.wanted.taskbar_pinned.clone(), state.looks);
             // Not before it is known what is stored: these replace what the bar has.
-            if state.stored.is_none() || told.as_ref() == Some(now) {
+            if state.stored.is_none() || told.as_ref() == Some(&now) {
                 let woken = self.0.1.wait(state);
                 state = woken.unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
-            let now = now.clone();
             drop(state);
-            bar(&now);
+            bar(&now.0);
             told = Some(now);
             state = self.state();
         }
@@ -567,6 +576,25 @@ mod tests {
             let stored = LauncherConfig::load(&registry).expect("load");
             (stored.pinned == ["stored", "one", "two", "three"]).then_some(stored)
         });
+    }
+
+    /// The pins are the same, but the app of one is gone, or there again.
+    // Mutation checks: tell the bar only of other pins; tell it for ever.
+    #[test]
+    fn the_bar_looks_its_pins_up_again_when_the_apps_may_be_others() {
+        let (registry, _) = fake();
+        let (told, bar) = mpsc::channel();
+        let store = MenuStore::new(
+            move || Ok(registry.clone()),
+            move |pins| drop(told.send(pins.to_vec())),
+        );
+        assert_eq!(bar.recv_timeout(LONG).expect("told"), [""; 0]);
+        for _ in 0..2 {
+            store.look_again();
+            assert_eq!(bar.recv_timeout(LONG).expect("told again"), [""; 0]);
+        }
+        let more = bar.recv_timeout(Duration::from_millis(300));
+        assert!(more.is_err(), "{more:?}");
     }
 
     /// The bar takes its time, as with a home directory that hangs, and the registry refuses a

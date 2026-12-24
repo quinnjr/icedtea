@@ -461,6 +461,8 @@ pub struct LauncherModel {
     asked: Vec<PowerAction>,
     /// Whether what the menus change can be saved.
     saving: Saving,
+    /// What was refused of it. Only the next change by the user takes that away.
+    refused: Option<Saving>,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
@@ -667,6 +669,7 @@ impl LauncherModel {
             power: PowerLine::default(),
             asked: Vec::new(),
             saving: Saving::default(),
+            refused: None,
             file_open: Rc::new(xdg_open),
             on_persist: None,
             waits_for_pins: false,
@@ -688,8 +691,18 @@ impl LauncherModel {
         if let Some(terminal) = &loaded.terminal {
             self.terminal.clone_from(terminal);
         }
-        self.saving.clone_from(&loaded.saving);
-        self.save();
+        self.persist();
+        self.hear_of_saving(loaded.saving.clone());
+    }
+
+    fn hear_of_saving(&mut self, saving: Saving) {
+        if matches!(saving, Saving::Refused(_)) {
+            self.refused = Some(saving);
+            // There is nothing left of that.
+            self.saving = Saving::Works;
+        } else {
+            self.saving = saving;
+        }
     }
 
     /// Have each part that is still as in `dropped` as it is `stored`: the registry does not
@@ -808,7 +821,7 @@ impl LauncherModel {
         let status = self.status.clone();
         status
             .or_else(|| waits_for.map(power_waiting_message))
-            .or_else(|| self.saving.text())
+            .or_else(|| self.refused.as_ref().unwrap_or(&self.saving).text())
     }
 
     /// The current filtered app list: the matcher over name + keywords +
@@ -1162,14 +1175,16 @@ impl LauncherModel {
         self.open_file(&dir)
     }
 
+    /// Write back what the user has just changed. The store says so if it refuses this as well.
+    fn save(&mut self) {
+        self.refused = None;
+        self.persist();
+    }
+
     /// Write back what was done so far. The session may end with the menu still open.
     ///
     /// Not before there is what is stored: what is done here is added to that, once.
-    fn save(&mut self) {
-        // That was of an earlier change. The store says so if it refuses this one as well.
-        if matches!(self.saving, Saving::Refused(_)) {
-            self.saving = Saving::Works;
-        }
+    fn persist(&self) {
         if self.opened.borrow().is_some()
             && let Some(persist) = &self.on_persist
         {
@@ -1566,7 +1581,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::Saving(saving) => {
-            m.saving = saving;
+            m.hear_of_saving(saving);
             Cmd::None
         }
         LauncherMsg::Dropped(dropped) => {
@@ -3350,6 +3365,7 @@ fn run_surface(
     // and what was launched on every close, on the thread of the store: the menu goes at once.
     model.on_persist = Some(write_back(store.clone(), Rc::clone(&model.opened)));
     model.open();
+    store.look_again();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
         crate::style::sheet(),
@@ -3410,6 +3426,7 @@ fn run_surface(
     if let Err(err) = app.run(window) {
         crate::note_end("the launcher", &err);
     }
+    store.look_again();
     // Completion first: the supervisor may open the next menu off this,
     // and it must never see a stale slot. Then the panel notification.
     let _ = done.send(());
@@ -4626,6 +4643,37 @@ mod tests {
         assert!(by_id(&view(&m), "launcher_status").is_none());
     }
 
+    /// Whatever the registry does by itself, before the menu is there or while it is open.
+    // Mutation checks: drop what is refused when the settings come; have the next news take its
+    // place; keep it when the user changes something.
+    #[test]
+    fn a_refusal_is_said_until_the_user_changes_something() {
+        let refused = Saving::Refused("no room".to_string());
+        let loaded = |saving: &Saving| Loaded {
+            saving: saving.clone(),
+            ..Loaded::default()
+        };
+        for is_open in [false, true] {
+            let (mut m, _) = seeded();
+            m.on_persist = Some(Rc::new(|_| {}));
+            if is_open {
+                let _ = update(&mut m, LauncherMsg::Saving(refused.clone()));
+                let _ = update(
+                    &mut m,
+                    LauncherMsg::ConfigCame(loaded(&Saving::Works).into()),
+                );
+            } else {
+                m.config_came(&loaded(&refused));
+            }
+            for next in [Saving::Fails, Saving::Works, Saving::Fails] {
+                assert_eq!(m.status_line(), refused.text());
+                let _ = update(&mut m, LauncherMsg::Saving(next));
+            }
+            let _ = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
+            assert_eq!(m.status_line(), Saving::Fails.text());
+        }
+    }
+
     #[test]
     fn power_cli_success_closes_the_menu() {
         let (mut m, wm) = seeded();
@@ -4922,7 +4970,7 @@ mod tests {
             ] {
                 let _ = update(&mut m, pin);
                 while !hear(&mut m) {}
-                let text = m.saving.text().expect("it is said");
+                let text = m.status_line().expect("it is said");
                 assert!(text.contains("cannot be saved"), "{text}");
                 assert_eq!(m.snapshot().pinned, pins);
                 assert_eq!(m.snapshot().taskbar_pinned, pins);
@@ -4941,7 +4989,7 @@ mod tests {
             }
             let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
             let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
-            assert_eq!(m.saving.text(), None, "that was of the change before");
+            assert_eq!(m.status_line(), None, "that was of the change before");
             wait_for("it is not saved", &mut || {
                 stored().pinned.last().is_some_and(|last| last == "music")
             });
