@@ -16,6 +16,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_PATH};
@@ -391,4 +392,50 @@ fn a_bus_that_says_nothing_is_let_go_of() {
     let mut said = Vec::new();
     client.read_to_end(&mut said).expect("it hangs up");
     drop(inbox);
+}
+
+/// What was told as a warning or worse from now on. There can be one in a process.
+fn warnings() -> Arc<Mutex<Vec<u8>>> {
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("not poisoned").extend(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .init();
+    log
+}
+
+/// Why there is no word of the compositor is told once for each time that the bus is away.
+// Mutation checks: tell it at each try, or only the first time ever, or not at all.
+#[test]
+fn a_bus_that_is_away_is_told_of_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("bus");
+    let log = warnings();
+    let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
+    let address = format!("unix:path={}", socket.display());
+    let _watch = spawn_watch_on_bus(tx, Some(address)).expect("a watcher");
+    for outage in 1..=2 {
+        // It tries again each second.
+        std::thread::sleep(Duration::from_millis(2500));
+        let log = String::from_utf8(log.lock().expect("not poisoned").clone()).expect("text");
+        assert_eq!(log.matches("not told").count(), outage, "{log}");
+        let Some(bus) = PrivateBus::spawn_at(&socket) else {
+            eprintln!("LEXSKIP: no dbus-daemon");
+            return;
+        };
+        let compositor = Emitter::open(&bus.address);
+        assert!(emit_until_received(&compositor, "ConfigReloaded", &inbox).is_some());
+        while inbox.try_recv().is_some() {}
+    }
 }
