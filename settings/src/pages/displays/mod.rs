@@ -1417,6 +1417,60 @@ mod tests {
         }
     }
 
+    /// One that is to be off is in nobody's way, also when others change something.
+    // Mutation check: put the dragged one among all that are on yet.
+    #[test]
+    fn a_display_goes_where_one_is_that_is_switched_off() {
+        let mut page = DisplaysState::new();
+        let mut heads = three();
+        state::follow(&mut page, &heads);
+        page.wish(1).enabled = Some(false);
+        state::place(&mut page, 2, (1920, 0));
+        heads[2].current_mode = Some(fixtures::mode(1280, 720, 60_000, false));
+        state::follow(&mut page, &heads);
+        assert_eq!(state::edits(&page)[2].position, Some((1920, 0)));
+    }
+
+    /// Two are dragged, one next to the other, and then others change something.
+    // Mutation check: forget the place of one as long as the arrangement has it.
+    #[test]
+    fn each_display_that_was_dragged_stays_where_it_was_put() {
+        let mut page = DisplaysState::new();
+        let mut heads = three();
+        state::follow(&mut page, &heads);
+        state::place(&mut page, 2, (-1920, 0));
+        state::place(&mut page, 1, (-3840, 0));
+        heads[0].scale = 2.0;
+        state::follow(&mut page, &heads);
+        let places = state::edits(&page).into_iter().map(|edit| edit.position);
+        let is = [(0, 0), (-3840, 0), (-1920, 0)].map(Some);
+        assert_eq!(places.collect::<Vec<_>>(), is);
+    }
+
+    /// One that is off has no place to change, and one that is dragged back sets nothing.
+    // Mutation checks: drag any; have it placed where it was.
+    #[test]
+    fn a_drag_that_changes_nothing_sets_nothing() {
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let st = &mut m.displays;
+        let mut heads = three();
+        heads[2].enabled = false;
+        state::follow(st, &heads);
+        for (head, is_dragged) in [(2, false), (1, true)] {
+            republish_view(st);
+            let at = st.view.to_canvas(&state::all_rects(st).0[head]);
+            let (x, y) = (at.x + 2.0, at.y + 2.0);
+            canvas::drag_began(st, x, y);
+            assert_eq!(st.selected, Some(head));
+            canvas::dragged(st, x, y + 40.0);
+            assert_eq!(st.wishes != state::Wishes::default(), is_dragged, "{head}");
+            // Beyond the threshold, and it snaps back.
+            let by = state::DRAG_THRESHOLD * 0.75;
+            canvas::drag_ended(st, x + by, y + by);
+            assert_eq!(st.wishes, state::Wishes::default(), "{head}");
+        }
+    }
+
     /// Revert re-baselines the edits, clears dirty, and empties the status —
     /// the GTK `revert_btn` handler exactly.
     ///

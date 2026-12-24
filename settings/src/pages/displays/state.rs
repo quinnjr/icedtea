@@ -250,10 +250,7 @@ fn arrangement(heads: &[Head], wishes: &Wishes, edits: &[HeadEdit]) -> Places {
     let base = if !wishes.heads.keys().any(is_dragged) {
         live
     } else if wishes.seen.as_ref() == Some(&live) {
-        let mut placed = wishes.placed.clone();
-        placed
-            .retain(|name, _| live.contains_key(name) || on.contains_key(name) || is_dragged(name));
-        placed
+        wishes.placed.clone()
     } else {
         let is_there = |name: &String| on.contains_key(name) && !is_dragged(name);
         let there = live.into_iter().filter(|(name, _)| is_there(name));
@@ -356,7 +353,6 @@ pub fn accept(st: &mut DisplaysState, submitted: &Wishes) {
     // What was dragged since was so among all of this.
     st.wishes.seen = Some(places_on(&st.heads));
     forget(&mut st.wishes, submitted);
-    settle(&st.heads, &mut st.wishes);
 }
 
 /// It was refused.
@@ -364,7 +360,6 @@ pub fn refuse(st: &mut DisplaysState, submitted: &Wishes) {
     forget(&mut st.wishes, submitted);
     // What was dragged since was so among what is taken back.
     st.wishes.seen = None;
-    settle(&st.heads, &mut st.wishes);
 }
 
 /// The heads are told. What the user has set stays, and the rest is as it is told.

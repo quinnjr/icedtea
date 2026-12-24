@@ -201,17 +201,12 @@ pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
 /// Have the ones that were `dragged` next to those that are `there` as they were when all were
 /// as in `placed`. They go like in [`arranged`], and the others stay.
 pub fn put_among(there: Places, placed: &Places, dragged: Places) -> Places {
-    // One that is new was next to none.
-    const NOWHERE: Rect = Rect {
-        x: f64::INFINITY,
-        y: 0.0,
-        w: 0.0,
-        h: 0.0,
-    };
+    // One that is new was next to none: this meets nothing.
+    let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
     let fixed: Vec<(usize, Rect)> = there.values().copied().enumerate().collect();
     let before = there.keys().chain(dragged.keys());
     let before: Vec<Rect> = before
-        .map(|name| placed.get(name).copied().unwrap_or(NOWHERE))
+        .map(|name| placed.get(name).copied().unwrap_or(nowhere))
         .collect();
     let now: Vec<Rect> = there.values().chain(dragged.values()).copied().collect();
     let all = put(fixed, &before, &now);
