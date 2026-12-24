@@ -24,6 +24,7 @@ pub mod launcher;
 pub mod loading;
 pub mod power;
 pub mod scan;
+pub mod theme;
 pub mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -38,6 +39,7 @@ pub use keybindings::KeyCombo;
 pub use keys::{MODIFIER_TOKENS, key_name_to_keysym, keysym_to_key_name};
 pub use launcher::{LauncherConfig, TileGroup, default_tile_size};
 pub use power::Power;
+pub use theme::ColorScheme;
 
 /// The whole settings surface in one value, with the same field names the old
 /// `icedtea-config::Config` had. Consumers hold this in memory exactly as
@@ -58,15 +60,12 @@ impl Default for Config {
         Config {
             keybindings: keybindings::default_bindings().into_iter().collect(),
             appearance: Appearance {
+                color_scheme: theme::ColorScheme::default(),
                 bar_position: "bottom".into(),
                 bar_height: 42,
                 corner_radius: 8,
                 snap_gap: 8,
-                palette: Palette {
-                    background: "#1e1e2e".into(),
-                    foreground: "#cdd6f4".into(),
-                    accent: "#89b4fa".into(),
-                },
+                palette: Palette::default(),
                 wallpaper: None,
             },
             launcher: LauncherConfig::default(),
@@ -707,6 +706,7 @@ mod tests {
     fn unusual() -> Config {
         let mut config = default_config();
         config.appearance = Appearance {
+            color_scheme: ColorScheme::Light,
             bar_position: "top".into(),
             bar_height: 41,
             corner_radius: 3,

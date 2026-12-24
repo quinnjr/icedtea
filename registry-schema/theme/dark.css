@@ -1,0 +1,37 @@
+/* The dark mode: flat black and grey. Nothing but these tokens is in here, by what they are for,
+   and nothing in the sheets of the programs has a colour of its own: another theme is another
+   file like this one. A colour may be translucent. */
+
+/* Where things are. */
+@define-color bar_bg #111111;
+@define-color sidebar_bg #111111;
+@define-color window_bg #1a1a1a;
+@define-color raised_bg #242424;
+@define-color shadow rgba(0, 0, 0, 0.55);
+@define-color line #383838;
+
+/* What can be used. */
+@define-color control_bg #2d2d2d;
+@define-color control_hover_bg #383838;
+@define-color control_active_bg #444444;
+@define-color control_border #808080;
+@define-color field_bg #1a1a1a;
+
+/* What is to be read. */
+@define-color text #f2f2f2;
+@define-color text_dim #b0b0b0;
+@define-color text_disabled #7a7a7a;
+
+/* What stands out. `accent` is a line or a mark, `accent_bg` lies under `accent_fg`. */
+@define-color accent #6b9bd8;
+@define-color accent_bg #2f64a5;
+@define-color accent_hover_bg #3a70b3;
+@define-color accent_fg #ffffff;
+@define-color error_text #ff9a9a;
+@define-color error_bg #8f2d35;
+@define-color error_fg #ffffff;
+@define-color attention #ffa348;
+
+/* The title bars, which the compositor draws. */
+@define-color title_bg #242424;
+@define-color title_fg #f2f2f2;

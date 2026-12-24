@@ -1,0 +1,30 @@
+/* The light mode. See `dark.css`. */
+
+@define-color bar_bg #e6e6e6;
+@define-color sidebar_bg #e6e6e6;
+@define-color window_bg #f5f5f5;
+@define-color raised_bg #ffffff;
+@define-color shadow rgba(0, 0, 0, 0.3);
+@define-color line #cccccc;
+
+@define-color control_bg #dedede;
+@define-color control_hover_bg #d0d0d0;
+@define-color control_active_bg #c0c0c0;
+@define-color control_border #767676;
+@define-color field_bg #ffffff;
+
+@define-color text #1a1a1a;
+@define-color text_dim #4d4d4d;
+@define-color text_disabled #808080;
+
+@define-color accent #1f5fa8;
+@define-color accent_bg #1f5fa8;
+@define-color accent_hover_bg #1a5190;
+@define-color accent_fg #ffffff;
+@define-color error_text #a31520;
+@define-color error_bg #b3261e;
+@define-color error_fg #ffffff;
+@define-color attention #9c4a00;
+
+@define-color title_bg #f0f0f0;
+@define-color title_fg #111111;
