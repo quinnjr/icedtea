@@ -1,0 +1,290 @@
+# Maintainer: PLACEHOLDER <maintainer at example dot org>
+
+# Builds the develop branch. For a release: drop `-git` from the names, the
+# pkgver(), and provides/conflicts, and take `#tag=v$pkgver` as the source.
+pkgbase=icedtea-git
+pkgname=(icedtea-git icedtea-theming-git icedtea-desktop-git)
+pkgver=0.1.0.r1597.ge4a5e40
+pkgrel=1
+pkgdesc='Wayland desktop environment written in Rust'
+arch=(x86_64)
+url='https://github.com/quinnjr/icedtea'
+license=('MIT OR Apache-2.0')
+makedepends=(
+  cargo
+  clang # bindgen, for wlroots' headers
+  dbus
+  fontconfig
+  git
+  libdrm
+  libinput
+  libxcb
+  libxkbcommon
+  mesa
+  pixman
+  pkgconf
+  wayland
+  wayland-protocols
+  wlroots0.20
+  xorg-xwayland
+)
+# Arch's flags have C compiled for GCC's LTO, which Rust's linker cannot read.
+options=(!lto)
+source=("icedtea::git+$url.git#branch=develop")
+b2sums=('SKIP')
+
+# What is built, by crate. Everything else in the workspace is a library or a
+# tool for its development. package() fails if a unit starts something that is
+# missing here.
+_crates=(
+  icedtea-clipboard
+  icedtea-compositor
+  icedtea-notifications
+  icedtea-registry-cli
+  icedtea-registryd
+  icedtea-session
+  icedtea-settings
+  icedtea-shell
+)
+
+pkgver() {
+  cd icedtea
+  # There is no release to count from yet.
+  local version
+  version=$(sed -n '/^\[workspace\.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd icedtea
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd icedtea
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release "${_crates[@]/#/--package=}"
+}
+
+# No check(): the tests start compositors, D-Bus daemons and lockers next to
+# the session of whoever builds this. They are run in the repository.
+
+package_icedtea-git() {
+  pkgdesc='Wayland desktop environment written in Rust: compositor, shell, settings and session'
+  license=('MIT OR Apache-2.0' 'LGPL-2.1-or-later') # the latter: GTK's style sheets in icedtea-ui
+  depends=(
+    # Linked.
+    fontconfig
+    gcc-libs
+    glibc
+    libxcb
+    libxkbcommon
+    pixman
+    wayland
+    wlroots0.20
+    # Called: the units and their scripts, and what opens files.
+    gawk
+    coreutils
+    dbus
+    systemd
+    xdg-utils
+    # Looked for: icons, and any font at all.
+    adwaita-icon-theme
+    hicolor-icon-theme
+    ttf-font
+    # Asked: shutting down, the user's folders, and choosing a file.
+    polkit
+    xdg-desktop-portal
+    xdg-desktop-portal-gtk
+    xdg-user-dirs
+  )
+  optdepends=(
+    'icedtea-theming: the same look for GTK, Qt and terminals'
+    'icedtea-desktop: the programs and services of a full desktop'
+    'alacritty: terminal, opened if foot is not installed'
+    'foot: small terminal that needs no OpenGL'
+    'xorg-xwayland: programs for X11'
+    'swaylock: lock the screen (set it as locker_command)'
+    'xdg-desktop-portal-wlr: share the screen'
+    'networkmanager: networks'
+    'pipewire-pulse: sound'
+    'wireplumber: sound devices'
+    'bluez: Bluetooth'
+    'upower: battery'
+    'power-profiles-daemon: power modes'
+    'greetd: login manager'
+    'greetd-regreet: login screen for greetd that follows GTK 4 themes, in a compositor such as cage'
+    'greetd-gtkgreet: smaller login screen for greetd'
+  )
+  provides=("icedtea=$pkgver")
+  conflicts=(icedtea)
+
+  cd icedtea
+  local crate unit program
+  for crate in "${_crates[@]}"; do
+    # The one crate whose program has another name.
+    install -Dm755 "$srcdir/target/release/${crate/#icedtea-registry-cli/registry}" -t "$pkgdir/usr/bin"
+  done
+  install -Dm755 session/launch/icedtea-* -t "$pkgdir/usr/bin"
+  install -Dm644 session/launch/units/* -t "$pkgdir/usr/lib/systemd/user"
+  for unit in session/launch/units/*.service; do
+    for program in $(sed -nE 's|^Exec[A-Za-z]*=-?/usr/bin/env (icedtea-[a-z-]+).*|\1|p' "$unit"); do
+      if [[ ! -x "$pkgdir/usr/bin/$program" ]]; then
+        echo "$unit starts $program, which is not packaged" >&2
+        return 1
+      fi
+    done
+  done
+  # wlroots aborts when its seat goes, so a seatd has to outlive the session.
+  # Without one logind has the seat, and this says nothing.
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/user@.service.d/10-icedtea-seatd.conf" <<'END'
+[Unit]
+After=seatd.service
+END
+
+  install -Dm644 session/launch/icedtea.desktop -t "$pkgdir/usr/share/wayland-sessions"
+  install -Dm644 session/assets/default-wallpaper.png -t "$pkgdir/usr/share/icedtea"
+  install -Dm644 settings/data/org.icedtea.Settings.desktop -t "$pkgdir/usr/share/applications"
+  install -d "$pkgdir/usr/share/icons"
+  cp -r --no-preserve=ownership,mode {shell,settings}/data/icons/hicolor "$pkgdir/usr/share/icons/"
+  # Who answers for the portals, once the shell tells light from dark.
+  if [[ -d session/launch/portal ]]; then
+    install -Dm644 session/launch/portal/icedtea.portal -t "$pkgdir/usr/share/xdg-desktop-portal/portals"
+    install -Dm644 session/launch/portal/icedtea-portals.conf -t "$pkgdir/usr/share/xdg-desktop-portal"
+  fi
+
+  # Arch has the texts of the other licences.
+  install -Dm644 LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_icedtea-theming-git() {
+  pkgdesc='One look for GTK, Qt and terminals in an icedtea session'
+  arch=(any)
+  depends=(
+    icedtea
+    # GTK 3 and 4. The dark GTK 3 theme is in gnome-themes-extra. The legacy
+    # icons are the ones in colour, which GTK 3 programs still ask for.
+    adwaita-cursors
+    adwaita-fonts
+    adwaita-icon-theme
+    adwaita-icon-theme-legacy
+    dconf
+    gnome-themes-extra
+    gsettings-desktop-schemas
+    # Qt takes its look from GTK 3.
+    gtk3
+    # Fonts for what Adwaita Sans has no letters for.
+    noto-fonts
+    noto-fonts-emoji
+  )
+  optdepends=(
+    'noto-fonts-cjk: Chinese, Japanese and Korean'
+    'qt5-wayland: Qt 5 programs without Xwayland'
+    'qt6-wayland: more of Wayland for Qt 6 programs'
+    'adw-gtk-theme: GTK 3 theme that looks like libadwaita'
+    'papirus-icon-theme: icons for many more programs'
+    'nwg-look: choose GTK themes, icons and fonts'
+  )
+  provides=("icedtea-theming=$pkgver")
+  conflicts=(icedtea-theming)
+
+  cd icedtea/packaging/theming
+  install -Dm644 90_icedtea.gschema.override -t "$pkgdir/usr/share/glib-2.0/schemas"
+  install -Dm644 alacritty/*.toml -t "$pkgdir/usr/share/icedtea/alacritty"
+  install -Dm644 xdg/alacritty/alacritty.toml -t "$pkgdir/usr/share/icedtea/xdg/alacritty"
+  install -Dm644 xdg/foot/foot.ini -t "$pkgdir/usr/share/icedtea/xdg/foot"
+  # The units that start programs: Super+Return and the start menu, files opened
+  # from the menu, and files opened in Thunar.
+  local unit
+  for unit in compositor shell thunar; do
+    install -Dm644 session-env.conf "$pkgdir/usr/lib/systemd/user/icedtea-$unit.service.d/20-theming.conf"
+  done
+
+  install -Dm644 ../../LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_icedtea-desktop-git() {
+  pkgdesc='A full icedtea desktop: programs that follow GTK themes, and the services they need'
+  arch=(any)
+  depends=(
+    icedtea
+    icedtea-theming
+    # Files, and what mounts drives, phones and network shares.
+    thunar
+    thunar-archive-plugin
+    thunar-volman
+    tumbler
+    gvfs
+    gvfs-gphoto2
+    gvfs-mtp
+    gvfs-smb
+    # One program for each task.
+    alacritty
+    atril
+    engrampa
+    firefox
+    gnome-disk-utility
+    mate-calc
+    mate-system-monitor
+    mousepad
+    rhythmbox
+    ristretto
+    system-config-printer
+    totem
+    xfce4-screenshooter
+    # Settings that icedtea has no pages for.
+    blueman
+    nm-connection-editor
+    pavucontrol
+    # In the background.
+    gnome-keyring
+    mate-polkit
+    xdg-desktop-portal-wlr
+    xdg-terminal-exec
+    xorg-xwayland
+    # Services. None is enabled by a package.
+    bluez
+    cups
+    networkmanager
+    pipewire-pulse
+    power-profiles-daemon
+    upower
+    wireplumber
+  )
+  optdepends=(
+    'libreoffice-fresh: office programs'
+    'claws-mail: mail, follows GTK themes'
+    'evolution: mail, calendar and contacts, follows GTK themes'
+    'simple-scan: scanning (libadwaita: ignores themes)'
+    'gucharmap: characters'
+    'transmission-gtk: BitTorrent'
+    'ffmpegthumbnailer: previews of videos in Thunar'
+    'gst-libav: more formats for Totem and Rhythmbox'
+    'gst-plugins-ugly: more formats for Totem and Rhythmbox'
+    'gvfs-afc: iPhones and iPads'
+    'gvfs-nfs: NFS shares'
+    '7zip: 7z archives in Engrampa'
+    'unrar: RAR archives in Engrampa'
+    'cups-pk-helper: change printers without being root'
+    'slurp: choose the screen to share'
+    'swaylock: lock the screen (set it as locker_command)'
+  )
+  provides=("icedtea-desktop=$pkgver")
+  conflicts=(icedtea-desktop)
+
+  cd icedtea/packaging
+  install -Dm644 desktop/icedtea-mimeapps.list -t "$pkgdir/usr/share/applications"
+  install -Dm644 desktop/icedtea-xdg-terminals.list -t "$pkgdir/usr/share/xdg-terminal-exec"
+  install -Dm644 desktop/xdg/Thunar/uca.xml -t "$pkgdir/usr/share/icedtea/xdg/Thunar"
+  install -Dm644 desktop/units/*.service -t "$pkgdir/usr/lib/systemd/user"
+  # A package's way to add to the session: the target takes in what is here.
+  local unit
+  install -d "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
+  for unit in desktop/units/*.service; do
+    ln -s "../${unit##*/}" -t "$pkgdir/usr/lib/systemd/user/icedtea-session.target.wants"
+  done
+
+  install -Dm644 ../LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
+}

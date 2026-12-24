@@ -85,6 +85,29 @@ wlroots picks the backend from `WAYLAND_DISPLAY` or `DISPLAY`; `WLR_BACKENDS=x11
 or `wayland` insists on one. The installed session is a Wayland session only:
 display managers do not offer it under X11.
 
+## Installing on Arch Linux
+
+`packaging/arch` builds three packages from the `develop` branch:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+| Package | What it is |
+|---------|------------|
+| `icedtea-git` | The desktop itself. |
+| `icedtea-theming-git` | One look for GTK 3 and 4, Qt and terminals, in icedtea sessions only. |
+| `icedtea-desktop-git` | Programs and services for a full desktop. Needs the other two. |
+
+No service is enabled. For networks, Bluetooth, power modes and printing:
+
+```sh
+sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon cups.socket
+```
+
+A login manager that starts Wayland sessions offers `icedtea`; none is installed.
+
 ## License
 
 Licensed under either of
