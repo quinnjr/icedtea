@@ -5,9 +5,10 @@
 # xdg-user-dirs. Its own unit is started for graphical-session-pre.target, and its autostart entry
 # by the desktops that look at those. This session has neither, so it runs the tool itself.
 #
-# The tool switches off each folder of user-dirs.dirs that is not there, for good, and one may only
-# be on a disk that is not mounted yet. So it is not run while any is missing. The look may take for
-# ever on a disk that hangs: the unit ends it, and no part of the login waits for that.
+# The tool switches off each folder of user-dirs.dirs that is not there, for good, if its
+# user-dirs.defaults has it too, and one may only be on a disk that is not mounted yet. So it is not
+# run while any of those is missing. The look may take for ever on a disk that hangs: the unit ends
+# it, and no part of the login waits for that.
 #
 # Without the package this does the least of the same: if there is no user-dirs.dirs, make the
 # folders and write it. One that is there is the user's, and nothing is changed or made again, not
@@ -18,25 +19,49 @@ set -eu
 config=${XDG_CONFIG_HOME:-$HOME/.config}
 dirs=$config/user-dirs.dirs
 
-# Where the user's folders are to be, a line for each, by the lines that the tool heeds: "~" is the
-# home there, and the backslashes are gone.
+# The user's folders, a line for each, by the lines that the tool heeds: "MUSIC ~/Music", where "~"
+# is the home, and the backslashes are gone.
 configured() {
   LC_ALL=C sed -nE '
     /^[[:blank:]]*XDG_[^[:blank:]=]+_DIR=?[[:blank:]]*"/!d
-    s/^[^"]*"//
-    s/^(([^"\\]|\\.)*).*/\1/
-    /^(\/|\$HOME(\/|$))/!d
-    s/^\$HOME/~/
+    s/^[[:blank:]]*XDG_([^"]*)_DIR=?[[:blank:]]*"(([^"\\]|\\.)*).*/\1 \2/
+    /^[^ ]* (\/|\$HOME(\/|$))/!d
+    s/^([^ ]* )\$HOME/\1~/
     s/\\(.)/\1/g
     p' "$dirs"
+}
+
+# The keys of the first user-dirs.defaults that there is, which is the one the tool reads: " DESKTOP
+# MUSIC " in one line. Without one it does nothing.
+defaults() {
+  IFS=:
+  for dir in "$config" ${XDG_CONFIG_DIRS:-/etc/xdg}; do
+    [ -f "$dir/user-dirs.defaults" ] || continue
+    LC_ALL=C sed -nE '
+      /^[[:blank:]]*([^#=[:blank:]]+)[[:blank:]]*=.*/{
+        s//\1/
+        H
+      }
+      ${
+        x
+        s/\n/ /g
+        s/$/ /p
+      }' "$dir/user-dirs.defaults"
+    break
+  done
+  unset IFS
 }
 
 if [ -e "$dirs" ]; then
   command -v xdg-user-dirs-update >/dev/null 2>&1 || exit 0
   folders=$(configured)
-  while IFS= read -r folder; do
+  defaults=$(defaults)
+  while IFS= read -r line; do
+    case "$defaults" in
+      *" ${line%% *} "*) folder=${line#* } ;;
+      *) continue ;;
+    esac
     case "$folder" in
-      '') continue ;;
       '~'*) folder=$HOME${folder#?} ;;
     esac
     if [ ! -d "$folder" ]; then
@@ -75,8 +100,11 @@ esac
 
 # Only for the user, if it is made here. Others make it at the first login as well.
 [ -d "$config" ] || mkdir -p -m 0700 "$config"
-new=$(mktemp "$config/user-dirs.dirs.XXXXXX")
+new=
 trap 'rm -f "$new"' EXIT
+# Not every shell does that when it is stopped.
+trap 'exit 1' HUP INT TERM
+new=$(mktemp "$config/user-dirs.dirs.XXXXXX")
 {
   echo '# Written by icedtea-user-dirs, as xdg-user-dirs is not installed.'
   echo '# A folder is "$HOME/name" or an absolute path. "$HOME/" switches it off.'
@@ -85,8 +113,9 @@ trap 'rm -f "$new"' EXIT
 for folder in DESKTOP=Desktop DOWNLOAD=Downloads TEMPLATES=Templates PUBLICSHARE=Public \
   DOCUMENTS=Documents MUSIC=Music PICTURES=Pictures VIDEOS=Videos PROJECTS=Projects; do
   name=${folder#*=}
-  # Something else may have the name, or somebody else make it just now.
-  if [ -d "$HOME/$name" ] || mkdir "$HOME/$name" || [ -d "$HOME/$name" ]; then
+  # It may be a link to a disk that is not mounted yet. Something else may have the name, or
+  # somebody else make it just now.
+  if [ -L "$HOME/$name" ] || [ -d "$HOME/$name" ] || mkdir "$HOME/$name" || [ -d "$HOME/$name" ]; then
     echo "XDG_${folder%%=*}_DIR=\"\$HOME/$name\"" >>"$new"
   fi
 done

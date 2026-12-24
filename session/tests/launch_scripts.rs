@@ -534,19 +534,26 @@ fn session_start_imports_environment_then_starts_target() {
 fn the_language_of_the_login_is_that_of_the_session() {
     let set = [("LANG", "de_DE.UTF-8"), ("LC_TIME", "C"), ("LC_ALL", "")];
     let argv = session_start_with("locale", false, Some("c1"), None, &set);
-    let imports: Vec<_> = argv.split("import-environment\n").skip(1).collect();
+    // What an earlier login has left goes first, and what is empty here is not set.
+    let (before, imported) = argv.rsplit_once("import-environment\n").expect("imported");
+    let (_, unset) = before.rsplit_once("unset-environment\n").expect("unset");
+    for name in ["LANG", "LANGUAGE", "LC_ALL", "LC_TIME", "LC_MESSAGES"] {
+        assert!(unset.lines().any(|line| line == name), "{name}: {argv}");
+    }
+    let imports: Vec<_> = argv.split("\nimport-environment\n").skip(1).collect();
     assert_eq!(imports.len(), 2, "{argv}");
     let mut names: Vec<_> = imports[1].lines().take(2).collect();
     names.sort();
     assert_eq!(names, ["LANG", "LC_TIME"]);
     assert!(
-        !argv.contains("LC_ALL") && !argv.contains("LANGUAGE"),
+        !imported.contains("LC_ALL") && !imported.contains("LANGUAGE"),
         "{argv}"
     );
     let argv = session_start("no-locale", false, Some("c1"));
-    assert_eq!(argv.matches("import-environment").count(), 1, "{argv}");
+    assert_eq!(argv.matches("\nimport-environment").count(), 1, "{argv}");
+    assert!(argv.contains("\nLC_ALL\n"), "{argv}");
     let argv = session_start_with("locale-second", true, Some("c1"), None, &set);
-    assert!(!argv.contains("import-environment"), "{argv}");
+    assert!(!argv.contains("-environment"), "{argv}");
 }
 
 /// A home without the package xdg-user-dirs, and the script run in it.
@@ -603,6 +610,14 @@ impl Home {
         fs::set_permissions(&path, executable).expect("chmod");
     }
 
+    /// The package is installed. Its tool makes the file `asked` when it is run.
+    fn have_the_tool(&self, asked: &Path) {
+        let tool = self.path("bin/xdg-user-dirs-update");
+        fs::write(&tool, format!("#!/bin/sh\n: >'{}'\n", asked.display())).expect("a tool");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&tool, executable).expect("chmod");
+    }
+
     /// The folders in the home, and what the file says.
     fn now(&self) -> (Vec<String>, Option<String>) {
         let all = fs::read_dir(self.path("home")).expect("a home").flatten();
@@ -657,6 +672,29 @@ fn the_folders_of_the_user_are_made_once_and_then_left_alone() {
     std::os::unix::fs::symlink("/nonexistent/dirs", &dirs).expect("a link");
     assert!(home.login());
     assert!(!home.path("home/Videos").exists());
+}
+
+/// A folder on a disk that is not mounted yet has its line, which nothing would write later.
+#[test]
+fn a_link_to_nowhere_is_a_folder_of_the_user() {
+    let home = Home::new();
+    std::os::unix::fs::symlink("/nonexistent/music", home.path("home/Music")).expect("a link");
+    assert!(home.login());
+    let file = home.now().1.expect("the file");
+    assert!(file.contains("XDG_MUSIC_DIR=\"$HOME/Music\"\n"), "{file}");
+}
+
+/// The unit stops it after a while.
+// Mutation check: have only the trap for EXIT.
+#[test]
+fn nothing_is_left_behind_when_it_is_stopped() {
+    let home = Home::new();
+    fs::create_dir(home.path("home/.config")).expect("a dir");
+    home.replace("mkdir", "kill -TERM \"$PPID\"");
+    assert!(!home.login());
+    assert_eq!(home.now(), (Vec::new(), None));
+    let config = fs::read_dir(home.path("home/.config")).expect("a dir");
+    assert_eq!(config.count(), 0);
 }
 
 /// `enabled` in user-dirs.conf, of the system and of the user, who has the last word.
@@ -760,7 +798,8 @@ fn a_file_that_comes_meanwhile_is_kept() {
 }
 
 /// The tool would switch off for good what is not there, and may only not be mounted yet.
-// Mutation checks: run it in any case; leave out one of the steps of `configured`.
+// Mutation checks: run it in any case; leave out one of the steps of `configured`, or heed the
+// folders that are not in the defaults.
 #[test]
 fn the_tool_is_not_run_while_a_folder_is_missing() {
     for (line, is_run) in [
@@ -776,7 +815,10 @@ fn the_tool_is_not_run_while_a_folder_is_missing() {
         ("nonsense", true),
         ("", true),
         (r#"XDG_MUSIC_DIR="$HOME/gone""#, false),
-        (r#"  XDG_OTHER_DIR="$HOME/gone""#, false),
+        (r#"  XDG_PROJECTS_DIR="$HOME/gone""#, false),
+        // What the tool leaves alone, as its defaults have no such thing.
+        (r#"XDG_SCREENSHOTS_DIR="$HOME/gone""#, true),
+        (r#"XDG_OLD_DIR="$HOME/gone""#, true),
         (r#"XDG_MUSIC_DIR="$HOME/there/\"""#, false),
         (r#"XDG_MUSIC_DIR="/nonexistent/music""#, false),
         (r#"XDG_MUSIC_DIR="$HOME/~""#, false),
@@ -784,13 +826,13 @@ fn the_tool_is_not_run_while_a_folder_is_missing() {
     ] {
         let home = Home::new();
         let asked = home.path("asked");
-        let tool = home.path("bin/xdg-user-dirs-update");
-        fs::write(&tool, format!("#!/bin/sh\n: >'{}'\n", asked.display())).expect("a tool");
-        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        fs::set_permissions(&tool, executable).expect("chmod");
+        home.have_the_tool(&asked);
         for dir in ["there", ".config", r#"a "b" $c"#] {
             fs::create_dir(home.path("home").join(dir)).expect("a dir");
         }
+        let defaults =
+            "# OLD=Old\nDESKTOP=Desktop\n PROJECTS = Projects\nMUSIC=Music\nVIDEOS=Videos\n";
+        fs::write(home.path("etc/user-dirs.defaults"), defaults).expect("the defaults");
         // The missing one is not the last.
         let text = format!("# comment\n{line}\nXDG_VIDEOS_DIR=\"$HOME/there\"\n");
         let file = home.path("home/.config/user-dirs.dirs");
@@ -798,6 +840,26 @@ fn the_tool_is_not_run_while_a_folder_is_missing() {
         assert!(home.login(), "{line}");
         assert_eq!(asked.exists(), is_run, "{line}");
         assert_eq!(fs::read_to_string(&file).expect("the file"), text);
+    }
+    // The user's own defaults count alone, and without any the tool does nothing.
+    for (system, user, is_run) in [
+        (Some("MUSIC=Music\n"), Some("VIDEOS=Videos\n"), true),
+        (Some("VIDEOS=Videos\n"), Some("MUSIC=Music"), false),
+        (None, None, true),
+    ] {
+        let home = Home::new();
+        let asked = home.path("asked");
+        home.have_the_tool(&asked);
+        fs::create_dir(home.path("home/.config")).expect("a dir");
+        for (dir, text) in [("etc", system), ("home/.config", user)] {
+            if let Some(text) = text {
+                fs::write(home.path(dir).join("user-dirs.defaults"), text).expect("defaults");
+            }
+        }
+        let file = home.path("home/.config/user-dirs.dirs");
+        fs::write(file, "XDG_MUSIC_DIR=\"$HOME/gone\"\n").expect("the file");
+        assert!(home.login());
+        assert_eq!(asked.exists(), is_run, "{system:?} {user:?}");
     }
     // A link to a disk that is not there.
     let home = Home::new();

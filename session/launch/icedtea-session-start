@@ -25,8 +25,12 @@ systemctl --user --quiet is-active icedtea-session.target || {
     # The word of the logout that ended the last one, which may have been in this same login. The
     # daemon would take the new compositor for the last one, back after a crash.
     rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
-    # The language, by which the user's folders are named as well. Only what is set: without a name
-    # it would take all of the environment.
+    # The language, by which the user's folders are named as well: all of it, so without what an
+    # earlier login has left. The manager's own settings are not touched by that, and count again.
+    systemctl --user unset-environment LANG LANGUAGE LC_ALL LC_ADDRESS LC_COLLATE LC_CTYPE \
+        LC_IDENTIFICATION LC_MEASUREMENT LC_MESSAGES LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER \
+        LC_TELEPHONE LC_TIME || true
+    # Only what is set: without a name it would take all of the environment.
     locale=$(env | sed -nE 's/^(LANG|LANGUAGE|LC_[A-Z]+)=.+/\1/p')
     # shellcheck disable=SC2086 # a word for each
     [ -z "$locale" ] || systemctl --user import-environment $locale || true
