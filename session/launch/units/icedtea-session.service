@@ -26,4 +26,4 @@ ExecStart=/usr/bin/env icedtea-session
 Restart=always
 RestartSec=1
 RestartSteps=5
-RestartMaxDelaySec=30
+RestartMaxDelaySec=10

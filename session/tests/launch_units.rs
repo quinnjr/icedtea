@@ -233,18 +233,37 @@ fn the_session_daemon_waits_for_the_compositor_bus_name() {
     );
 }
 
-/// Nothing else locks the screen. However it ends, and however often, it is back.
+/// However they end, and however often, they are back: the bus may be away for a while, and
+/// nothing else locks the screen. One that is broken is not started all the time. The session
+/// does not go on without a compositor, so that is given up on.
 #[test]
-fn the_session_daemon_is_never_given_up_on() {
-    let unit =
-        std::fs::read_to_string(units_dir().join("icedtea-session.service")).expect("session unit");
-    for line in [
-        "Restart=always",
-        "StartLimitIntervalSec=0",
-        "RestartMaxDelaySec=30",
+fn only_the_compositor_is_given_up_on() {
+    for name in [
+        "clipboard",
+        "notifications",
+        "registryd",
+        "session",
+        "shell",
     ] {
-        assert!(unit.lines().any(|found| found == line), "{line}");
+        let unit = std::fs::read_to_string(units_dir().join(format!("icedtea-{name}.service")))
+            .expect("unit file");
+        let restart = match name {
+            "session" => "Restart=always",
+            _ => "Restart=on-failure",
+        };
+        for line in [
+            restart,
+            "StartLimitIntervalSec=0",
+            "RestartSec=1",
+            "RestartSteps=5",
+            "RestartMaxDelaySec=10",
+        ] {
+            assert!(unit.lines().any(|found| found == line), "{name}: {line}");
+        }
     }
+    let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
+        .expect("compositor unit");
+    assert!(compositor.lines().any(|line| line == "StartLimitBurst=5"));
 }
 
 #[test]

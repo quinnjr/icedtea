@@ -7,8 +7,9 @@ Documentation=https://github.com/quinnjr/icedtea
 Before=icedtea-compositor.service icedtea-notifications.service icedtea-session.service icedtea-clipboard.service icedtea-shell.service
 # Ends with the session.
 PartOf=icedtea-session.target
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Never given up on: the bus may be away for a while. The steps below keep one that is
+# broken from being started all the time.
+StartLimitIntervalSec=0
 
 [Service]
 # Not Type=dbus: that would hold back the units above until it has its bus name, and
@@ -19,6 +20,8 @@ Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-registryd
 Restart=on-failure
 RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=10
 # It starts no program, and talks to the session bus alone.
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX

@@ -22,10 +22,14 @@ pub struct Loaded {
 
 type Told = Box<dyn FnOnce(&[String]) + Send>;
 
+/// What there was, and what there is now.
+type Change = (LauncherConfig, LauncherConfig);
+
 enum Request {
     Load(mpsc::Sender<Loaded>),
-    /// What there was when the menu was opened, and what there is now.
-    Save(Box<(LauncherConfig, LauncherConfig)>),
+    /// What is new in a menu since the last time, and that menu, which hears if it cannot be
+    /// written.
+    Save(Box<Change>, InboxSender<LauncherMsg>),
     /// What was pinned and launched in a menu that closed before it had what is stored, and
     /// who takes the pins of the bar then.
     Join(Box<LauncherConfig>, Told),
@@ -75,9 +79,15 @@ impl MenuStore {
         None
     }
 
-    /// Write what `now` has that `opened` had not.
-    pub fn save(&self, opened: LauncherConfig, now: LauncherConfig) {
-        let _ = self.0.send(Request::Save(Box::new((opened, now))));
+    /// Write what `now` has that `before` had not. If that fails, `menu` is told, and it is
+    /// written along with the next, or for the next menu, which has it all the same.
+    pub fn save(
+        &self,
+        before: LauncherConfig,
+        now: LauncherConfig,
+        menu: InboxSender<LauncherMsg>,
+    ) {
+        let _ = self.0.send(Request::Save(Box::new((before, now)), menu));
     }
 
     /// Add what a menu has that never had what is stored, and give `told` the pins of the bar
@@ -92,40 +102,67 @@ impl MenuStore {
 
 fn serve(asked: &mpsc::Receiver<Request>, connect: impl Fn() -> Result<Registry, RegistryError>) {
     let mut opened = None;
+    // What could not be written yet, since what is stored.
+    let mut unsaved = None;
     while let Ok(request) = asked.recv() {
         let registry = opened.get_or_insert_with(|| until_it_works(&connect));
         match request {
             Request::Load(reply) => {
-                let launcher = until_it_works(|| LauncherConfig::load(registry));
+                let (_, launcher) = read(registry, &mut unsaved);
                 let terminal = Behavior::load(registry)
                     .inspect_err(|err| tracing::warn!(%err, "the terminal setting is unreadable"))
                     .ok()
                     .map(|behavior| behavior.terminal);
                 let _ = reply.send(Loaded { launcher, terminal });
             }
-            Request::Save(change) => save(registry, &change.0, &change.1),
+            Request::Save(change, menu) => {
+                let (before, now) = *change;
+                let stored = unsaved.take().map_or(before, |(stored, _)| stored);
+                if !save(registry, (stored, now), &mut unsaved) {
+                    // It may be gone by now.
+                    let _ = menu.send(LauncherMsg::NotSaved);
+                }
+            }
             Request::Join(early, told) => {
-                let stored = until_it_works(|| LauncherConfig::load(registry));
-                let mut now = stored.clone();
+                let (stored, mut now) = read(registry, &mut unsaved);
                 now.join(&early);
                 told(&now.taskbar_pinned);
-                save(registry, &stored, &now);
+                save(registry, (stored, now), &mut unsaved);
             }
         }
     }
 }
 
-fn save(registry: &Registry, opened: &LauncherConfig, now: &LauncherConfig) {
+/// What is stored, and what there is to be: the same, unless some of it is still `unsaved` after
+/// another try.
+fn read(registry: &Registry, unsaved: &mut Option<Change>) -> Change {
+    if let Some(change) = unsaved.take() {
+        save(registry, change, unsaved);
+    }
+    unsaved.clone().unwrap_or_else(|| {
+        let stored = until_it_works(|| LauncherConfig::load(registry));
+        (stored.clone(), stored)
+    })
+}
+
+/// Whether the change is written. If not, it is `unsaved`, unless the registry would refuse it
+/// each time, and all that comes along with it.
+fn save(registry: &Registry, change: Change, unsaved: &mut Option<Change>) -> bool {
     let mut tries = 1;
-    while let Err(err) = persist_launcher_config(registry, opened, now) {
-        if !matches!(err, RegistryError::Unavailable(_)) || tries == SAVE_TRIES {
-            tracing::warn!(%err, "launcher write-back failed; reopen may show stale pins/recency");
-            return;
+    while let Err(err) = persist_launcher_config(registry, &change.0, &change.1) {
+        let is_away = matches!(err, RegistryError::Unavailable(_));
+        if !is_away || tries == SAVE_TRIES {
+            tracing::warn!(%err, "launcher write-back failed");
+            let may_work = is_away || matches!(err, RegistryError::Storage(_));
+            *unsaved = may_work.then_some(change);
+            return false;
         }
         std::thread::sleep(SAVE_AGAIN * 2u32.pow(tries));
         tries += 1;
         until_it_works(|| LauncherConfig::load(registry));
     }
+    *unsaved = None;
+    true
 }
 
 #[cfg(test)]
@@ -212,8 +249,12 @@ mod tests {
         let (_inbox, tx) = Inbox::new().expect("an inbox");
         let opened = store.load(LONG, tx.clone()).expect("it answers").launcher;
         state.store(FAILS, Ordering::SeqCst);
-        store.save(opened, config(&["stored", "first"]));
-        store.save(config(&["stored", "first"]), config(&["second"]));
+        store.save(opened, config(&["stored", "first"]), tx.clone());
+        store.save(
+            config(&["stored", "first"]),
+            config(&["second"]),
+            tx.clone(),
+        );
         let all = SAVE_AGAIN * 2u32.pow(SAVE_TRIES + 1);
         std::thread::sleep(all * 2);
         state.store(ANSWERS, Ordering::SeqCst);
@@ -233,7 +274,7 @@ mod tests {
             let opened = store.load(LONG, tx.clone()).expect("it answers").launcher;
             state.store(trouble, Ordering::SeqCst);
             let start = Instant::now();
-            store.save(opened, config(&["stored", "new"]));
+            store.save(opened, config(&["stored", "new"]), tx.clone());
             assert!(start.elapsed() < Duration::from_secs(1), "it waited");
             let back = Arc::clone(&state);
             std::thread::spawn(move || {
@@ -271,5 +312,67 @@ mod tests {
         assert_eq!(next.pinned, ["stored", "one", "two"]);
         assert_eq!(next.recency["app"], (2, 2));
         assert_eq!(bar.try_iter().last().expect("told"), ["one", "two"]);
+    }
+
+    /// The registry refuses to write, as with a full disk. What was pinned is stored with
+    /// whatever is saved once it can, or for the next menu, and is in that menu before.
+    // Mutation checks: forget what failed; count it as stored; tell nobody; give the next menu
+    // only what is stored; write all of it over what was changed elsewhere meanwhile.
+    #[test]
+    fn a_pin_that_could_not_be_saved_is_saved_with_the_next() {
+        let store_of = || {
+            let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
+            let store = Arc::new(Mutex::new(store));
+            let direct = Registry::direct(Arc::clone(&store));
+            config(&["stored"]).save(&direct).expect("save");
+            (store, direct)
+        };
+        for again in ["a launch", "the next menu", "an early pin"] {
+            let (memory, direct) = store_of();
+            let full = Arc::new(AtomicU8::new(1));
+            let is_full = Arc::clone(&full);
+            let registry = Registry::direct_failing(memory, move |what, _| {
+                // For longer than one save is tried.
+                ["set", "set_many", "commit"].contains(&what) && is_full.load(Ordering::SeqCst) == 1
+            });
+            let store = store(&registry);
+            let (inbox, tx) = Inbox::new().expect("an inbox");
+            let opened = store.load(LONG, tx.clone()).expect("it answers").launcher;
+            store.save(opened, config(&["stored", "pin"]), tx.clone());
+            let start = Instant::now();
+            while !matches!(inbox.try_recv(), Some(LauncherMsg::NotSaved)) {
+                assert!(start.elapsed() < LONG, "nobody is told");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let next = store.load(LONG, tx.clone()).expect("it answers").launcher;
+            assert_eq!(next.pinned, ["stored", "pin"], "{again}");
+            assert_eq!(
+                LauncherConfig::load(&direct).expect("load").pinned,
+                ["stored"]
+            );
+            let elsewhere = LauncherConfig {
+                taskbar_pinned: vec!["theirs".to_string()],
+                ..config(&["stored"])
+            };
+            elsewhere.save(&direct).expect("save");
+            full.store(0, Ordering::SeqCst);
+            let pins: &[&str] = match again {
+                "a launch" => {
+                    let mut launched = next.clone();
+                    launched.recency.insert("app".to_string(), (1, 1));
+                    store.save(next, launched, tx.clone());
+                    &["stored", "pin"]
+                }
+                "an early pin" => {
+                    store.join(config(&["more"]), |_| {});
+                    &["stored", "pin", "more"]
+                }
+                _ => &["stored", "pin"],
+            };
+            store.load(LONG, tx).expect("it answers");
+            let stored = LauncherConfig::load(&direct).expect("load");
+            assert_eq!(stored.pinned, pins, "{again}");
+            assert_eq!(stored.taskbar_pinned, ["theirs"], "{again}");
+        }
     }
 }

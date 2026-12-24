@@ -990,7 +990,7 @@ impl Drop for Compositor {
     fn drop(&mut self) {
         // The production shutdown path: `Quit` on the command channel plus a
         // wake, which `State::should_stop` honours through `quitting`.
-        let _ = self.commands.send(DbCommand::Quit);
+        let _ = self.commands.send(DbCommand::Quit(Instant::now()));
         icedtea_compositor::backend::wake(&self.wake);
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()

@@ -35,11 +35,13 @@ use crate::flow::LockFlow;
 /// The idle client's Wayland state: the bound notifier/seat and the one
 /// notification object it requested.
 struct IdleClient {
-    flow: Arc<LockFlow>,
     timeout_ms: u32,
     notifier: Option<idle_notifier::ExtIdleNotifierV1>,
     seat: Option<WlSeat>,
     notification: Option<idle_notification::ExtIdleNotificationV1>,
+    /// What came since the last look: that the user is back, and that they are idle, after that.
+    is_back: bool,
+    is_idle: bool,
 }
 
 impl IdleClient {
@@ -95,8 +97,11 @@ impl Dispatch<idle_notification::ExtIdleNotificationV1, ()> for IdleClient {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            idle_notification::Event::Idled => state.flow.on_idle(),
-            idle_notification::Event::Resumed => state.flow.on_resumed(),
+            idle_notification::Event::Idled => state.is_idle = true,
+            idle_notification::Event::Resumed => {
+                state.is_back = true;
+                state.is_idle = false;
+            }
             // `Event` is `#[non_exhaustive]`; a future event is a no-op.
             _ => {}
         }
@@ -211,11 +216,12 @@ fn run_session(conn: &Connection, timeout_ms: u32, flow: &Arc<LockFlow>) -> Sess
     let _registry = conn.display().get_registry(&qh, ());
 
     let mut client = IdleClient {
-        flow: Arc::clone(flow),
         timeout_ms,
         notifier: None,
         seat: None,
         notification: None,
+        is_back: false,
+        is_idle: false,
     };
 
     if queue.roundtrip(&mut client).is_err() {
@@ -246,7 +252,16 @@ fn run_session(conn: &Connection, timeout_ms: u32, flow: &Arc<LockFlow>) -> Sess
 
     loop {
         match queue.blocking_dispatch(&mut client) {
-            Ok(_) => {}
+            // This has read all that came while we hung: nobody is to be locked out who was idle
+            // then and is back.
+            Ok(_) => {
+                if std::mem::take(&mut client.is_back) {
+                    flow.on_resumed();
+                }
+                if std::mem::take(&mut client.is_idle) {
+                    flow.on_idle();
+                }
+            }
             Err(err) => {
                 tracing::info!(%err, "ext-idle-notify connection ended");
                 return SessionEnd::Disconnected;

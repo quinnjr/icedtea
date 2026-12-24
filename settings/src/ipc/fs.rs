@@ -11,6 +11,7 @@
 //! which holds up neither the checks of a path nor the end of the program.
 
 use icedtea_registry::Registry;
+use icedtea_registry_schema::loading::until_it_works;
 use icedtea_ui::view::InboxSender;
 
 use crate::app::Msg;
@@ -20,9 +21,13 @@ pub enum FsRequest {
     /// Does this typed-or-portal-supplied path name an image this app can
     /// use? Answered with [`Msg::WallpaperValidated`].
     ValidateWallpaper { text: String },
-    /// Read the registry back, for Revert. Answered with [`Msg::ConfigLoaded`], which has
-    /// the same number.
-    LoadConfig { registry: Registry, number: u64 },
+    /// Read the registry back. Answered with [`Msg::ConfigLoaded`], which has the same number,
+    /// and only once it works if this `insists`.
+    LoadConfig {
+        registry: Registry,
+        number: u64,
+        insists: bool,
+    },
     /// Stop once everything already queued is served.
     Shutdown,
 }
@@ -48,8 +53,12 @@ pub fn spawn(
                         result: crate::model::validate_wallpaper(&text)
                             .map(|path| path.display().to_string()),
                     },
-                    FsRequest::LoadConfig { registry, number } => {
-                        load(registry, number, tx.clone());
+                    FsRequest::LoadConfig {
+                        registry,
+                        number,
+                        insists,
+                    } => {
+                        load(registry, number, insists, tx.clone());
                         continue;
                     }
                 };
@@ -63,10 +72,14 @@ pub fn spawn(
         .ok()
 }
 
-fn load(registry: Registry, number: u64, tx: InboxSender<Msg>) {
+fn load(registry: Registry, number: u64, insists: bool, tx: InboxSender<Msg>) {
     let failed = tx.clone();
     let work = move || {
-        let result = crate::model::load(&registry);
+        let read = || crate::model::load(&registry);
+        let result = match insists {
+            true => Ok(until_it_works(read)),
+            false => read(),
+        };
         let _ = tx.send(Msg::ConfigLoaded { number, result });
     };
     let thread = std::thread::Builder::new().name("settings-load".to_string());
@@ -84,6 +97,34 @@ mod tests {
     use icedtea_ui::view::Inbox;
 
     use super::*;
+
+    /// Nobody asks again for a read that insists.
+    // Mutation check: fail as the others do.
+    #[test]
+    fn a_read_that_insists_is_tried_until_it_works() {
+        for insists in [true, false] {
+            let schema = icedtea_registry_schema::schema();
+            let store = icedtea_registry::Store::in_memory(schema).expect("a store");
+            let calls = std::sync::atomic::AtomicU32::new(0);
+            let registry = Registry::direct_failing(Arc::new(Mutex::new(store)), move |_, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+            });
+            let (inbox, tx) = Inbox::new().expect("an inbox");
+            load(registry, 7, insists, tx);
+            let start = Instant::now();
+            let answer = loop {
+                if let Some(answer) = inbox.try_recv() {
+                    break answer;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let Msg::ConfigLoaded { number: 7, result } = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(result.is_ok(), insists);
+        }
+    }
 
     /// A registry that hangs does not keep the path that is typed meanwhile from being
     /// checked, nor the program from ending. What it says at last is told.
@@ -116,6 +157,7 @@ mod tests {
             FsRequest::LoadConfig {
                 registry,
                 number: 7,
+                insists: false,
             },
             FsRequest::ValidateWallpaper {
                 text: "/nonexistent".to_string(),

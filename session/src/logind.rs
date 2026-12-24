@@ -278,9 +278,13 @@ impl Drop for PowerKeyInhibitor {
     }
 }
 
+/// How the system bus is opened.
+type Connect = dyn Fn() -> zbus::Result<Connection> + Send + Sync;
+
 /// The production [`Logind`] over the system bus.
 pub struct ZbusLogind {
     conn: Connection,
+    connect: Box<Connect>,
     session_path: OwnedObjectPath,
     /// What it said last.
     delay_max: Mutex<Duration>,
@@ -291,35 +295,51 @@ impl ZbusLogind {
     /// `Err` if the bus is unavailable or no session can be resolved — the
     /// binary treats that as fatal.
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
-        let bus = zbus::connection::Builder::system()?;
-        let conn = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)?;
-        Self::with_connection(conn, xdg_session_id, pid)
+        let connect = || {
+            let bus = zbus::connection::Builder::system()?;
+            icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)
+        };
+        Self::with_connections(connect, xdg_session_id, pid)
     }
 
-    /// Resolve the session over an already-open system connection.
-    pub fn with_connection(
-        conn: Connection,
+    /// Resolve the session over the bus that `connect` opens, for this and for each power
+    /// action.
+    pub fn with_connections(
+        connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
         xdg_session_id: Option<&str>,
         pid: u32,
     ) -> zbus::Result<Self> {
+        let conn = connect()?;
         let session_path = resolve_session(&conn, xdg_session_id, pid)?;
         Ok(Self {
             conn,
+            connect: Box::new(connect),
             session_path,
             delay_max: Mutex::new(INHIBIT_DELAY_MAX),
         })
     }
 
-    /// The one that all calls go over.
+    /// The one that all calls go over but for the power actions.
     pub fn connection(&self) -> Connection {
         self.conn.clone()
     }
 
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
-        // To fill the cache takes a call that has no time limit.
-        ManagerProxyBlocking::builder(&self.conn)
-            .cache_properties(CacheProperties::No)
-            .build()
+        manager_on(&self.conn)
+    }
+
+    /// `act` over a connection that is there only as long as it is waited for. A logind that
+    /// hangs and goes on later refuses it: it asks the bus who called.
+    fn power_action(
+        &self,
+        act: impl FnOnce(&ManagerProxyBlocking<'_>) -> zbus::Result<()>,
+    ) -> io::Result<()> {
+        let conn = (self.connect)().map_err(io::Error::other)?;
+        let done = manager_on(&conn).and_then(|manager| act(&manager));
+        if let Err(err) = conn.close() {
+            tracing::warn!(%err, "a power action may still be asked for");
+        }
+        done.map_err(io::Error::other)
     }
 
     fn session(&self) -> zbus::Result<SessionProxyBlocking<'_>> {
@@ -327,6 +347,13 @@ impl ZbusLogind {
             .path(self.session_path.clone())?
             .build()
     }
+}
+
+fn manager_on(conn: &Connection) -> zbus::Result<ManagerProxyBlocking<'_>> {
+    // To fill the cache takes a call that has no time limit.
+    ManagerProxyBlocking::builder(conn)
+        .cache_properties(CacheProperties::No)
+        .build()
 }
 
 impl Logind for ZbusLogind {
@@ -368,31 +395,19 @@ impl Logind for ZbusLogind {
     }
 
     fn suspend(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .suspend(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
+        self.power_action(|manager| manager.suspend(POWER_ACTION_INTERACTIVE))
     }
 
     fn hibernate(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .hibernate(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
+        self.power_action(|manager| manager.hibernate(POWER_ACTION_INTERACTIVE))
     }
 
     fn power_off(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .power_off(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
+        self.power_action(|manager| manager.power_off(POWER_ACTION_INTERACTIVE))
     }
 
     fn reboot(&self) -> io::Result<()> {
-        self.manager()
-            .map_err(io::Error::other)?
-            .reboot(POWER_ACTION_INTERACTIVE)
-            .map_err(io::Error::other)
+        self.power_action(|manager| manager.reboot(POWER_ACTION_INTERACTIVE))
     }
 }
 

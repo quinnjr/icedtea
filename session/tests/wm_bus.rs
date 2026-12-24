@@ -99,6 +99,25 @@ impl CompositorStub {
     }
 }
 
+/// A compositor that answers whoever wants to end the session only after a while, and has noted
+/// by then whether they were still there.
+struct Hangs(std::sync::mpsc::Sender<bool>);
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl Hangs {
+    async fn quit(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) {
+        std::thread::sleep(COMPOSITOR_CALL_TIMEOUT * 2);
+        let dbus = zbus::fdo::DBusProxy::new(bus).await.expect("the bus");
+        let sender = header.sender().expect("a sender").to_owned();
+        let is_there = dbus.name_has_owner(sender.into()).await.expect("an answer");
+        let _ = self.0.send(is_there);
+    }
+}
+
 /// The fake compositor on its own private bus.
 struct FakeCompositor {
     bus: PrivateBus,
@@ -500,4 +519,25 @@ fn calls_go_on_after_the_bus_dropped_the_connection() {
         std::thread::sleep(takes);
         assert_eq!(conns.lock().unwrap().len(), 2, "{takes:?}");
     }
+}
+
+/// The real one asks the bus who calls, and refuses who has left. So the session does not end
+/// long after the user was told that it cannot be.
+// Mutation check: ask over the connection that stays.
+#[test]
+fn nobody_waits_any_more_for_a_logout_that_was_given_up() {
+    let Some(bus) = PrivateBus::spawn() else {
+        eprintln!("LEXSKIP: a logout that was given up skipped — {NO_BUS}");
+        return;
+    };
+    let (noted, is_there) = std::sync::mpsc::channel();
+    let _service = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
+        .and_then(|b| b.serve_at(COMPOSITOR_PATH, Hangs(noted)))
+        .and_then(|b| b.build())
+        .expect("a compositor");
+    let wm = client_at(&bus.address).expect("build the client");
+    assert!(!wm.quit());
+    let is_there = is_there.recv_timeout(Duration::from_secs(20));
+    assert!(!is_there.expect("it goes on"));
 }

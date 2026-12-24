@@ -119,8 +119,24 @@ impl ManagerIface {
         self.record("power_off", interactive);
     }
 
-    fn reboot(&self, interactive: bool) {
+    /// The real one asks the bus who calls, too, and refuses one that has left.
+    async fn reboot(
+        &self,
+        interactive: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        while self.recorded.stalls.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sender = header.sender().expect("a sender").to_owned();
+        let dbus = zbus::fdo::DBusProxy::new(bus).await?;
+        if !dbus.name_has_owner(sender.into()).await? {
+            self.record("refused", interactive);
+            return Err(zbus::fdo::Error::AccessDenied("who are you".to_string()));
+        }
         self.record("reboot", interactive);
+        Ok(())
     }
 }
 
@@ -197,11 +213,14 @@ impl FakeLogind {
 
     /// A `ZbusLogind` whose discovery and calls go to this fake.
     fn logind(&self, xdg_session_id: Option<&str>, pid: u32) -> ZbusLogind {
-        let conn = zbus::blocking::connection::Builder::address(self.bus.address.as_str())
-            .expect("connect to the private bus")
-            .build()
-            .expect("build the client connection");
-        ZbusLogind::with_connection(conn, xdg_session_id, pid).expect("resolve the fake session")
+        let address = self.bus.address.clone();
+        let connect = move || {
+            zbus::blocking::connection::Builder::address(address.as_str())?
+                .method_timeout(LOGIND_CALL_TIMEOUT)
+                .build()
+        };
+        ZbusLogind::with_connections(connect, xdg_session_id, pid)
+            .expect("resolve the fake session")
     }
 
     fn clear_calls(&self) {
@@ -368,10 +387,7 @@ fn a_logind_that_stalls_does_not_block_the_daemon() {
         return;
     };
     fake.recorded.stalls.store(true, Ordering::SeqCst);
-    let conn = zbus::blocking::connection::Builder::address(fake.bus.address.as_str())
-        .and_then(|bus| bus.method_timeout(LOGIND_CALL_TIMEOUT).build())
-        .expect("build the client connection");
-    let logind = ZbusLogind::with_connection(conn, None, 4242).expect("resolve the session");
+    let logind = fake.logind(None, 4242);
     let (done, is_done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let inhibitor = SleepInhibitor::acquire(&logind);
@@ -411,6 +427,27 @@ fn power_actions_are_non_interactive_on_the_wire() {
         vec![false; 4],
         "power actions must reach logind non-interactively"
     );
+}
+
+/// A logind that goes on after it was given up on does not do then what the user was told has
+/// failed.
+// Mutation check: ask over the connection that stays.
+#[test]
+fn a_logind_that_goes_on_late_refuses_the_power_action() {
+    let Some(fake) = fake_logind("a_logind_that_goes_on_late_refuses_the_power_action") else {
+        return;
+    };
+    let logind = fake.logind(None, 4242);
+    fake.recorded.stalls.store(true, Ordering::SeqCst);
+    fake.clear_calls();
+    logind.reboot().expect_err("it stalls");
+    fake.recorded.stalls.store(false, Ordering::SeqCst);
+    let start = Instant::now();
+    while fake.calls().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.calls(), ["refused(false)"]);
 }
 
 /// `Session.Lock`/`Session.Unlock` reach the session object.

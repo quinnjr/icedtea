@@ -4,11 +4,14 @@
 //! believe to be locked does not read it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use icedtea_registry_schema::Power;
+use zbus::blocking::Connection;
 use zbus::connection::Builder;
 use zbus::zvariant::Value;
 
@@ -66,6 +69,8 @@ pub enum Trouble {
     NoAnswer,
     /// There is no daemon, as whoever asks it for a lock says in its place.
     NoDaemon,
+    /// Whoever answers did not take the request, as whoever asked says in its place.
+    Refused,
     /// Another program has the name that `icedtea-session lock` calls.
     NameTaken,
     /// The machine may have slept the last time without being locked before.
@@ -82,11 +87,12 @@ pub enum Trouble {
 
 impl Trouble {
     /// All there are, in their order.
-    pub const ALL: [Trouble; 10] = [
+    pub const ALL: [Trouble; 11] = [
         Self::PolicyDamaged,
         Self::LockerRemembered,
         Self::NoAnswer,
         Self::NoDaemon,
+        Self::Refused,
         Self::NameTaken,
         Self::SleptUnlocked,
         Self::NotLocking,
@@ -108,7 +114,8 @@ impl Trouble {
             | Self::SleptUnlocked
             | Self::NameTaken
             | Self::NoAnswer
-            | Self::NoDaemon => false,
+            | Self::NoDaemon
+            | Self::Refused => false,
         }
     }
 
@@ -154,6 +161,9 @@ impl Trouble {
             }
             Self::NoDaemon => {
                 "Try again in a moment, and look at the screen before you leave. What locks it has stopped."
+            }
+            Self::Refused => {
+                "Try again, and look at the screen before you leave. The request to lock it was refused."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -283,7 +293,11 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
     let (troubles, received) = std::sync::mpsc::channel::<Option<Warning>>();
     std::thread::Builder::new()
         .name("icedtea-session-notice".to_string())
-        .spawn(move || deliver(&received, RETRY, show))?;
+        .spawn(move || {
+            deliver(&received, RETRY, |warning, replaces| {
+                show(&open()?, warning.map(Note::of), replaces)
+            })
+        })?;
     let troubles = Mutex::<Sender<Option<Warning>>>::new(troubles);
     Ok(Box::new(move |trouble| {
         let troubles = troubles.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,22 +305,113 @@ pub fn notifier() -> std::io::Result<Box<Tell>> {
     }))
 }
 
-/// Show `trouble` once, from a program that ends after that, in place of the notification
-/// `replaces`, unless that is 0. `None` takes that one away. Returns the one that is shown then.
+/// Have the user know of what `decide` returns, and of nothing else that a request for a lock has
+/// told them, whichever program that was: there is one such notification. `decide` is called when
+/// nobody else can change that any more. So once it is locked, the last one to take it away is
+/// after all that did not know.
 ///
 /// # Errors
 ///
 /// When there is no notification daemon, or it does not answer.
-pub fn show_once(trouble: Option<Trouble>, replaces: u32) -> zbus::Result<u32> {
-    let text = |trouble: Trouble| trouble.text(Locks::default());
-    let warning = trouble.map(|trouble| Warning {
-        trouble,
-        text: text(trouble),
-    });
-    if warning.is_none() && replaces == 0 {
-        return Ok(0);
+pub fn tell_of_request(decide: impl FnOnce() -> Option<Trouble>) -> zbus::Result<()> {
+    change_told(|_| Some(decide()))
+}
+
+/// Take away what a request for a lock has told the user, if the screen `is_locked`, or if it
+/// says that a request waits which has been ended since, as with the compositor it came from.
+///
+/// # Errors
+///
+/// As [`tell_of_request`].
+pub fn take_back(is_locked: bool) -> zbus::Result<()> {
+    change_told(|last| {
+        let waits = last.split(' ').nth(2);
+        let is_gone = waits.is_some_and(|pid| !std::path::Path::new("/proc").join(pid).exists());
+        (is_locked || is_gone).then_some(None)
+    })
+}
+
+/// `decide` is given what was told last, and returns what to tell, if not that.
+fn change_told(decide: impl FnOnce(&str) -> Option<Option<Trouble>>) -> zbus::Result<()> {
+    let warn = |trouble: Trouble| {
+        let text = trouble.text(Locks::default());
+        Note::of(Warning { trouble, text })
+    };
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        // Better one too many than none.
+        return match decide("").flatten() {
+            Some(trouble) => show(&open()?, Some(warn(trouble)), 0).map(|_| ()),
+            None => Ok(()),
+        };
+    };
+    let path = std::path::Path::new(&dir).join("icedtea-session-notice");
+    let mut file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    // The connection of the daemon that shows it, its number there, and the process that waits
+    // if it says that one does.
+    let mut last = String::new();
+    file.read_to_string(&mut last)?;
+    let Some(trouble) = decide(&last) else {
+        return Ok(());
+    };
+    if trouble.is_none() && last.is_empty() {
+        return Ok(());
     }
-    show(warning, replaces)
+    let bus = open()?;
+    let dbus = "org.freedesktop.DBus";
+    let owner: String = bus
+        .call_method(
+            Some(dbus),
+            "/org/freedesktop/DBus",
+            Some(dbus),
+            "GetNameOwner",
+            &NAME,
+        )?
+        .body()
+        .deserialize()?;
+    // One that was started since gives the same number to somebody else's.
+    let id = last.strip_prefix(&format!("{owner} "));
+    let id = id.and_then(|id| id.split(' ').next()?.parse().ok());
+    let id = id.unwrap_or(0);
+    let shown = match (trouble, id) {
+        (None, 0) => 0,
+        _ => show(&bus, trouble.map(warn), id)?,
+    };
+    file.rewind()?;
+    file.set_len(0)?;
+    if shown != 0 {
+        write!(file, "{owner} {shown}")?;
+        if trouble == Some(Trouble::NoAnswer) {
+            write!(file, " {}", std::process::id())?;
+        }
+    }
+    Ok(())
+}
+
+/// Tell the user that the request for `member`, which is not for a lock, is withdrawn.
+///
+/// # Errors
+///
+/// When there is no notification daemon, or it does not answer.
+pub fn tell_given_up(member: &str) -> zbus::Result<()> {
+    let title = match member {
+        "PowerOff" => "Shut down was given up",
+        "Reboot" => "Restart was given up",
+        "Suspend" => "Suspend was given up",
+        "Hibernate" => "Hibernate was given up",
+        _ => "Log out was given up",
+    };
+    let note = Note {
+        title,
+        text: "There was no answer in time. Ask again if you still want it.".to_string(),
+        stays: false,
+    };
+    show(&open()?, Some(note), 0).map(|_| ())
 }
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told
@@ -344,39 +449,63 @@ fn deliver<T: Clone + std::fmt::Debug>(
     }
 }
 
-/// Replaces the one before. It stays until it is dismissed, or there is no trouble.
-///
-/// Only a daemon that answers is told of it. One that hangs would get it with each
-/// try, and show them all if it ever went on.
-fn show(warning: Option<Warning>, replaces: u32) -> zbus::Result<u32> {
-    let name = "org.freedesktop.Notifications";
-    let path = "/org/freedesktop/Notifications";
-    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
-    match bus.call_method(Some(name), path, Some(name), "GetServerInformation", &()) {
-        // That it does not know the question is an answer.
-        Ok(_) | Err(zbus::Error::MethodError(..)) => {}
-        Err(err) => return Err(err),
+const NAME: &str = "org.freedesktop.Notifications";
+const PATH: &str = "/org/freedesktop/Notifications";
+
+/// What a notification says.
+struct Note {
+    title: &'static str,
+    text: String,
+    /// Until it is dismissed or taken away.
+    stays: bool,
+}
+
+impl Note {
+    fn of(warning: Warning) -> Note {
+        Note {
+            title: warning.trouble.title(),
+            text: warning.text,
+            stays: true,
+        }
     }
-    let Some(Warning { trouble, text }) = warning else {
-        return match bus.call_method(Some(name), path, Some(name), "CloseNotification", &replaces) {
+}
+
+/// The bus, if there is a notification daemon that answers.
+///
+/// One that hangs is told of nothing. It would get it with each try, and show them all if it
+/// ever went on.
+fn open() -> zbus::Result<Connection> {
+    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
+    match bus.call_method(Some(NAME), PATH, Some(NAME), "GetServerInformation", &()) {
+        // That it does not know the question is an answer.
+        Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(bus),
+        Err(err) => Err(err),
+    }
+}
+
+/// Replaces the one before, which is taken away for `None`. Returns the one that is shown then.
+fn show(bus: &Connection, note: Option<Note>, replaces: u32) -> zbus::Result<u32> {
+    let Some(Note { title, text, stays }) = note else {
+        return match bus.call_method(Some(NAME), PATH, Some(NAME), "CloseNotification", &replaces) {
             // It was dismissed.
             Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(0),
             Err(err) => Err(err),
         };
     };
-    let critical = HashMap::from([("urgency", Value::U8(2))]);
+    let (urgency, timeout) = if stays { (2, 0_i32) } else { (1, -1) };
+    let hints = HashMap::from([("urgency", Value::U8(urgency))]);
     let actions: [&str; 0] = [];
     let content = (
         "icedtea",
         replaces,
         "dialog-warning",
-        trouble.title(),
+        title,
         text,
         &actions[..],
-        critical,
-        0_i32,
+        hints,
+        timeout,
     );
-    bus.call_method(Some(name), path, Some(name), "Notify", &content)?
+    bus.call_method(Some(NAME), PATH, Some(NAME), "Notify", &content)?
         .body()
         .deserialize()
 }

@@ -188,11 +188,14 @@ impl Config {
         self.replaced(paths, from).unwrap_or_else(|| from.clone())
     }
 
-    /// These settings, but with what a user edits that is not the same in `now` as it was
-    /// `before`. `None` if these cannot be put together, as with a value that is not allowed.
+    /// These settings, but with what a user edits that is not the same in `now` as in each of
+    /// those that it may have been before. `None` if these cannot be put together, as with a value that is not allowed.
     #[must_use]
-    pub fn with_changes(&self, now: &Config, before: &Config) -> Option<Config> {
-        let changed = changes(now.user_entries(), [before.user_entries()]);
+    pub fn with_changes(&self, now: &Config, before: &[&Config]) -> Option<Config> {
+        let changed = changes(
+            now.user_entries(),
+            before.iter().map(|it| it.user_entries()),
+        );
         let paths = changed.set.into_iter().map(|(path, _)| path);
         let paths: Vec<String> = paths.chain(changed.unset).collect();
         self.replaced(&paths, now)

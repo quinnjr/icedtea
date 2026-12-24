@@ -427,7 +427,7 @@ pub fn run() -> wlr::Result<()> {
     state.drain_wallpaper();
 
     dbus_quit_signal.store(true, Ordering::Relaxed);
-    let _ = dbus_emitter_thread.join();
+    dbus::wait_for_emitter(&dbus_emitter_thread);
     ended
 }
 
