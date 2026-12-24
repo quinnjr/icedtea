@@ -21,6 +21,17 @@ pub(crate) fn labeled_row(row: u16, text: &str, control: View<Msg>) -> [View<Msg
     ]
 }
 
+/// How narrow a text field gets, in px.
+const FIELD_MIN_PX: i32 = 320;
+
+/// A text field as wide as its row, whatever is in it.
+pub(crate) fn wide_field(entry: View<Msg>) -> View<Msg> {
+    entry
+        .hexpand(true)
+        .halign(Align::Fill)
+        .width_request(FIELD_MIN_PX)
+}
+
 /// One row whose `control` spans both columns, for controls with no label of
 /// their own (Appearance's wallpaper buttons and palette panel).
 pub(crate) fn wide_row(row: u16, control: View<Msg>) -> [View<Msg>; 1] {

@@ -13,7 +13,7 @@ use icedtea_ui::view::builders::{self as w, EntryExt, GridExt, SpinButtonExt};
 
 use crate::app::{Msg, SettingsModel};
 use crate::pages::appearance::SPIN_MAX_PX;
-use crate::pages::labeled_row;
+use crate::pages::{labeled_row, wide_field};
 
 /// The Behavior page.
 #[must_use]
@@ -60,16 +60,17 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         labeled_row(
             4,
             "Terminal",
-            w::entry(&b.terminal)
-                .placeholder(DEFAULT_TERMINAL)
-                .tooltip(
-                    "Opened by Super+Return, and by apps that need a terminal. An app's command \
-                     is added at the end, after an option that takes one, if yours needs it \
-                     (alacritty -e).",
-                )
-                .id("behavior_terminal")
-                .hexpand(true)
-                .on_change(|command| Msg::TerminalEdited(command.to_string())),
+            wide_field(
+                w::entry(&b.terminal)
+                    .placeholder(DEFAULT_TERMINAL)
+                    .tooltip(
+                        "Opened by Super+Return, and by apps that need a terminal. An app's \
+                         command is added at the end, after an option that takes one, if yours \
+                         needs it (alacritty -e).",
+                    )
+                    .id("behavior_terminal")
+                    .on_change(|command| Msg::TerminalEdited(command.to_string())),
+            ),
         ),
     ];
 

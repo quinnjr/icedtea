@@ -73,10 +73,11 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                 box_(
                     Orientation::Horizontal,
                     [
-                        entry(name)
-                            .id(&format!("ws_name_{i}"))
-                            .hexpand(true)
-                            .on_change(move |text| Msg::WorkspaceRenamed(i, text.to_string())),
+                        crate::pages::wide_field(
+                            entry(name)
+                                .id(&format!("ws_name_{i}"))
+                                .on_change(move |text| Msg::WorkspaceRenamed(i, text.to_string())),
+                        ),
                         button("Remove")
                             .id(&format!("ws_remove_{i}"))
                             .sensitive(removable)

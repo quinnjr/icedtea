@@ -2896,6 +2896,42 @@ pub(crate) mod tests {
             .expect("the settings tree lays out")
     }
 
+    /// A text field is as wide whatever is in it.
+    // Mutation checks: do not have it fill its row; leave out the least width.
+    #[test]
+    fn a_text_field_does_not_shrink_to_its_text() {
+        for (page, id) in [
+            (PageId::Appearance, "appearance_wallpaper_entry"),
+            (PageId::Behavior, "behavior_terminal"),
+            (PageId::Workspaces, "ws_name_0"),
+        ] {
+            let width = |text: &str| {
+                let (mut m, _workers) = test_model();
+                m.page = page;
+                m.model.working.behavior.terminal = text.to_string();
+                m.model.working.workspace_names[0] = text.to_string();
+                m.wallpaper_typed = Some((text.to_string(), None));
+                m.wallpaper_error = Some("An error that is wider than the field is. ".repeat(3));
+                let probe = probe_of(m);
+                let mut nodes = probe.root().descendants();
+                let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+                let node = node.expect(id);
+                let row = node.parent().expect("a row");
+                let [is, all] = [&node, &row].map(|node| {
+                    let allocation = probe.allocation(node).expect("an allocation");
+                    allocation.border_box.x + allocation.border_box.width
+                });
+                let left = probe.allocation(&node).expect("one").border_box.x;
+                if page == PageId::Appearance {
+                    assert!(all - is < 1.0, "{id} ends at {is} of {all}");
+                }
+                is - left
+            };
+            assert!(width("a") >= 320.0, "{id}");
+            assert!((width("a") - width("foot")).abs() < 0.5, "{id}");
+        }
+    }
+
     /// The switcher is wider than the window, so it has a scrollbar, which
     /// must not cover the tabs: it would take the clicks meant for them.
     #[test]

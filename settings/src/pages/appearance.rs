@@ -263,11 +263,12 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         6,
         "Wallpaper",
-        w::entry(m.wallpaper_text())
-            .placeholder("/path/to/image.png")
-            .id("appearance_wallpaper_entry")
-            .hexpand(true)
-            .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        crate::pages::wide_field(
+            w::entry(m.wallpaper_text())
+                .placeholder("/path/to/image.png")
+                .id("appearance_wallpaper_entry")
+                .on_change(|s| Msg::WallpaperEdited(s.to_string())),
+        ),
     ));
     children.extend(crate::pages::wide_row(
         7,
