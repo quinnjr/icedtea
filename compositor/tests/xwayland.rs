@@ -80,7 +80,8 @@ fn x11_test_guard() -> MutexGuard<'static, ()> {
 use icedtea_compositor::dbus::DbCommand;
 use icedtea_contract::WindowId;
 use icedtea_harness::{
-    Compositor, DataControlClient, TestClient, VirtualPointerClient, advertised_globals,
+    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
+    advertised_globals,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -780,7 +781,14 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
     comp.settle();
 
     // The client asks the WM to begin an interactive move.
-    send_net_wm_moveresize(&conn, screen.root, win, px as u32, py as u32);
+    send_net_wm_moveresize(
+        &conn,
+        screen.root,
+        win,
+        px as u32,
+        py as u32,
+        NET_WM_MOVERESIZE_MOVE,
+    );
     conn.flush().expect("flush _NET_WM_MOVERESIZE");
     comp.settle();
 
@@ -844,6 +852,70 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
 
     conn.destroy_window(win).expect("destroy X11 window");
     conn.flush().expect("flush destroy");
+}
+
+/// Behind the lock an X11 client starts neither a move nor a resize with the pointer that was
+/// pressed over it before. Either would take the focus, or the window along.
+// Mutation checks: leave out the check of the lock in `begin_client_move` or
+// `begin_client_resize`; ask while the session is not locked, for the control.
+#[test]
+fn an_x11_client_starts_no_grab_behind_the_lock() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    const RESIZE_BOTTOMRIGHT: u32 = 4;
+    for direction in [NET_WM_MOVERESIZE_MOVE, RESIZE_BOTTOMRIGHT] {
+        for locks in [false, true] {
+            let comp = Compositor::spawn();
+            let Some(display) = comp.xwayland_display() else {
+                eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+                return;
+            };
+            let (conn, screen_num) = connect_with_retry(&display);
+            let screen = conn.setup().roots[screen_num].clone();
+            let win = map_managed_x11(&conn, &screen, 400, 300);
+            let window = poll_for_window(&comp, map_timeout()).expect("no window");
+            let (id, before) = (window.id, window.geometry);
+            let (width, height) = comp.output_size();
+            let (width, height) = (width as u32, height as u32);
+            let (x, y) = (
+                f64::from(before.x + before.width / 2),
+                f64::from(before.y + before.height / 2),
+            );
+            let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+            pointer.motion_absolute(x, y, width, height);
+            pointer.frame();
+            pointer.button(BTN_LEFT, true);
+            pointer.frame();
+            comp.settle();
+
+            let mut locker = SessionLockClient::spawn(&comp.socket);
+            if locks {
+                locker.lock();
+                assert!(locker.wait_locked(), "not locked");
+            }
+            send_net_wm_moveresize(&conn, screen.root, win, x as u32, y as u32, direction);
+            // The compositor has read it once it has answered what comes after it.
+            conn.get_input_focus().expect("ask").reply().expect("reply");
+            std::thread::sleep(Duration::from_millis(300));
+            comp.settle();
+            if locks {
+                locker.unlock();
+                assert!(!comp.session_locked(), "still locked");
+            }
+            pointer.motion_absolute(x + 60.0, y + 45.0, width, height);
+            pointer.frame();
+            pointer.button(BTN_LEFT, false);
+            pointer.frame();
+            comp.settle();
+
+            let after = comp.snapshot().windows;
+            let after = after.iter().find(|w| w.id == id).expect("gone").geometry;
+            assert_eq!(after == before, locks, "{direction}: {before:?}, {after:?}");
+        }
+    }
 }
 
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
@@ -2079,14 +2151,21 @@ fn map_managed_x11_asking(
     win
 }
 
-/// Send an EWMH `_NET_WM_MOVERESIZE` "move" client message to the root, the way
-/// a real X11 app asks the WM to start an interactive drag of its title bar.
+/// Send an EWMH `_NET_WM_MOVERESIZE` client message to the root, "move" or another `direction`,
+/// the way a real X11 app asks the WM to start an interactive drag of its title bar.
 /// `x_root`/`y_root` are advisory (wlroots' xwm starts the grab from the live
 /// pointer regardless), passed as the current press point for faithfulness.
-fn send_net_wm_moveresize(conn: &impl Connection, root: u32, win: u32, x_root: u32, y_root: u32) {
+fn send_net_wm_moveresize(
+    conn: &impl Connection,
+    root: u32,
+    win: u32,
+    x_root: u32,
+    y_root: u32,
+    direction: u32,
+) {
     let atom = intern(conn, b"_NET_WM_MOVERESIZE");
     // data: [x_root, y_root, direction, button, source-indication].
-    let data = [x_root, y_root, NET_WM_MOVERESIZE_MOVE, BTN_LEFT, 1];
+    let data = [x_root, y_root, direction, BTN_LEFT, 1];
     let event = ClientMessageEvent::new(32, win, atom, data);
     conn.send_event(
         false,

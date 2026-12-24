@@ -4579,6 +4579,9 @@ impl State {
         toplevel: crate::wayland::ToplevelKey,
         target: bool,
     ) -> bool {
+    /// Refused behind the lock, where nobody sees who covers the desktop. The
+    /// way back is not.
+    ///
         let Some(id) = self.wayland.window_for(toplevel) else {
             return false;
         };
@@ -4592,6 +4595,7 @@ impl State {
     /// Synchronously reload the config from `self.registry` and apply it.
     /// Returns the events `apply_config` produced (which already includes a
     /// trailing `Event::ConfigReloaded` -- see that method's doc -- so
+        let changes = changes && !(target && self.session_locked);
     /// nothing is pushed again here).
     ///
     /// This is the *synchronous* load+apply path -- both the load and the
@@ -4610,6 +4614,7 @@ impl State {
     /// `Event::ConfigReloaded(self.config.appearance.clone())` after calling
     /// `apply_config`. `apply_config` (task 11) already appends its own
     /// `Event::ConfigReloaded(cfg.appearance.clone())` to the vec it
+        let changes = changes && !(target && self.session_locked);
     /// returns, so following the sample literally would emit the signal
     /// twice per reload -- a genuine duplicate-event bug, not just
     /// transcription noise (the standing human ruling is to fix genuine
@@ -7054,6 +7059,13 @@ impl State {
     /// the size), maximized (xdg-shell obliges the client to fill the
     /// size it is given, and a window a rule maximizes at map must not be
     /// shrunk to the placeholder it first drew), fullscreen (the client is
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client move request while the session is locked"
+            );
+            return;
+        }
     /// centred and letterboxed rather than reframed), or for an empty
     /// geometry (nothing drawn yet).
     fn adopt_drawn_size(&mut self, window_id: WindowId, drawn: wlr::Box2D) {
@@ -7137,6 +7149,13 @@ impl State {
     /// pointer" hit test already computed.
     ///
     /// Finding F12: the real `SeatHandler::pointer_motion` needs that answer
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client resize request while the session is locked"
+            );
+            return;
+        }
     /// for its own cursor-shape tracking anyway, and `window_at_point` walks
     /// the windows -- so it is
     /// computed once there and threaded through here rather than recomputed
@@ -7539,9 +7558,9 @@ impl State {
     /// session unlocks -- the same hole finding F1 closed for
     /// `request_activate` and click-to-focus.
     ///
-    /// Split out of the two handlers, rather than inlined, so the policy has
-    /// one name and one definition. It is deliberately *not* unit tested:
-    /// with no `wlr::Runtime` attached both handlers bottom out in
+    /// Asked in `begin_client_move`/`begin_client_resize` themselves, so that it
+    /// holds for xdg and X11 clients alike. It is deliberately *not* unit tested:
+    /// with no `wlr::Runtime` attached both bottom out in
     /// `begin_client_move`'s own `pointer_position` guard (see its doc's
     /// "finding 6, testing" note), so a unit test can only ever re-state
     /// this one-line predicate back to itself -- it stays green with both
@@ -8687,8 +8706,8 @@ impl wlr::ToplevelHandler for State {
         self.restage_opening(key, toplevel);
     }
 
-    /// Re-review: gated on the lock, like `request_activate` and the F1
-    /// click-to-focus path. `begin_client_move` runs both
+    /// Re-review: gated on the lock in `begin_client_move`, like
+    /// `request_activate` and the F1 click-to-focus path. That one runs both
     /// `WindowManager::focus` and `sync_focus_change`, so an
     /// `xdg_toplevel.move` arriving from a background client behind the lock
     /// screen would re-pick who owns the keyboard the instant the session
@@ -8705,13 +8724,6 @@ impl wlr::ToplevelHandler for State {
     /// `pointer_pressed`/`runtime()`/`window_at_point` guards long before
     /// `focus`, so a unit test cannot tell a refusal from those.
     fn request_move(&mut self, id: wlr::ToplevelId) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                "refusing a client move request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -8761,14 +8773,6 @@ impl wlr::ToplevelHandler for State {
     /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
     /// that geometry, since focus would say nothing here.
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                ?edges,
-                "refusing a client resize request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -9431,9 +9435,13 @@ impl wlr::ToplevelHandler for State {
     fn xwayland_request_activate(&mut self, id: wlr::XwaylandSurfaceId) {
         if self.session_locked {
             tracing::debug!(
+        // Behind the lock as in `reconcile_maximized`.
                 ?id,
                 "ignoring X11 activate request while the session is locked"
             );
+        if maximized && self.session_locked {
+            return;
+        }
             return;
         }
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
@@ -9441,6 +9449,9 @@ impl wlr::ToplevelHandler for State {
         };
         let focused = self.focused_id();
         if focused == Some(window_id) {
+        if fullscreen && self.session_locked {
+            return;
+        }
             return;
         }
         let active_workspace = self.window_manager.active_workspace();
@@ -9448,6 +9459,10 @@ impl wlr::ToplevelHandler for State {
             .window_manager
             .get(window_id)
             .is_some_and(|w| w.mapped && !w.minimized && w.workspace == active_workspace);
+        // It hands the focus to another window.
+        if self.session_locked {
+            return;
+        }
         // Written as the real call rather than a hardcoded `false` so the
         // two protocols cannot drift: if the policy ever grows a case a
         // token-less request satisfies, this picks it up for free.
@@ -16561,6 +16576,76 @@ mod tests {
                 .attention,
             "arriving on the workspace answers the hint on its focused window"
         );
+    /// Behind the lock no client covers the desktop, or hands the focus on. It may still leave
+    /// what it is in, and all of it goes again once the session is unlocked.
+    // Mutation checks: leave any of the checks out; refuse the way back.
+    #[test]
+    fn a_client_does_not_change_the_desktop_behind_the_lock() {
+        use wlr::{SeatHandler as _, ToplevelHandler as _};
+        type Ask = fn(&mut State, wlr::XwaylandSurfaceId, bool);
+        type Is = fn(&crate::window::Window) -> bool;
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        let asks: [(&str, Ask, Is, bool); 5] = [
+            (
+                "maximize, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_maximized(key, on);
+                },
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_fullscreen(key, on);
+                },
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "maximize, X11",
+                |state, sid, on| state.xwayland_request_maximize(sid, on),
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, X11",
+                |state, sid, on| state.xwayland_request_fullscreen(sid, on),
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "minimize, X11",
+                |state, sid, on| state.xwayland_request_minimize(sid, on),
+                |w| w.minimized,
+                false,
+            ),
+        ];
+        for (name, ask, is, leaves) in asks {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.window_manager.add_window("b", "B", 2, DEFAULT_GEO);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let sid = wlr::XwaylandSurfaceId::dangling_for_test();
+            state.xwayland_windows.insert(sid, id);
+            state.window_manager.focus(id).unwrap();
+            let is_so = |state: &State| is(state.window_manager.get(id).unwrap());
+
+            state.session_lock_changed(true);
+            ask(&mut state, sid, true);
+            assert!(!is_so(&state), "{name}");
+            assert_eq!(state.focused_id(), Some(id), "{name}");
+            state.session_lock_changed(false);
+            ask(&mut state, sid, true);
+            assert!(is_so(&state), "{name}, unlocked");
+            state.session_lock_changed(true);
+            ask(&mut state, sid, false);
+            assert_eq!(is_so(&state), !leaves, "{name}, back");
+        }
+    }
+
     }
 
     /// Minor-1: `arrange_layers` must reconfigure every mapped panel on
