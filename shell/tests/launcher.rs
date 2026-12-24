@@ -640,7 +640,7 @@ fn pin_and_recency_survive_close_and_reopen() {
         let reg = registry.clone();
         let opened = model.snapshot();
         model.on_persist = Some(Rc::new(move |cfg| {
-            persist_launcher_config(&reg, &opened, &cfg).expect("test write-back")
+            persist_launcher_config(&reg, &opened, &cfg).expect("test write-back");
         }));
         let _ = launcher_view::update(&mut model, LauncherMsg::SetPinned("music".into(), true));
         let _ = launcher_view::update(
@@ -719,7 +719,7 @@ fn a_launch_of_an_app_with_an_odd_name_is_saved_and_costs_no_other() {
         let reg = registry.clone();
         let opened = model.snapshot();
         model.on_persist = Some(Rc::new(move |cfg| {
-            persist_launcher_config(&reg, &opened, &cfg).expect("the launcher is saved")
+            persist_launcher_config(&reg, &opened, &cfg).expect("the launcher is saved");
         }));
         let _ = launcher_view::update(
             &mut model,
@@ -780,7 +780,7 @@ fn tile_reorder_round_trips_through_save_and_reopen() {
         let reg = registry.clone();
         let opened = model.snapshot();
         model.on_persist = Some(Rc::new(move |cfg| {
-            persist_launcher_config(&reg, &opened, &cfg).expect("test write-back")
+            persist_launcher_config(&reg, &opened, &cfg).expect("test write-back");
         }));
         let _ = launcher_view::update(
             &mut model,
@@ -877,7 +877,7 @@ fn open_type_launch_reaches_the_compositor_and_records_recency() {
     let reg = registry.clone();
     let opened = model.snapshot();
     model.on_persist = Some(Rc::new(move |cfg| {
-        persist_launcher_config(&reg, &opened, &cfg).expect("test write-back")
+        persist_launcher_config(&reg, &opened, &cfg).expect("test write-back");
     }));
 
     let clock = Rc::new(ManualClock::new());

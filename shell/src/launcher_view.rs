@@ -36,6 +36,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use xkbcommon::xkb;
 
 use icedtea_registry::RegistryError;
+use icedtea_registry_schema::LauncherConfig;
 use icedtea_registry_schema::behavior::{DEFAULT_TERMINAL, terminal_argv};
 use icedtea_ui::icons::entry::{self, desktop_paths, fingerprint, try_exec_resolves};
 
@@ -267,6 +268,8 @@ pub enum LauncherMsg {
     ConfigCame(std::sync::Arc<Loaded>),
     /// From the store: whether what the menus change can be saved.
     Saving(Saving),
+    /// From the store: a change is dropped, so what was the first is the second again.
+    Dropped(std::sync::Arc<(LauncherConfig, LauncherConfig)>),
     /// How the power action went that was asked for: well, or what to say of it.
     PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
@@ -485,7 +488,8 @@ struct PowerState {
 }
 
 /// Persist what `launcher` has that differs from `opened`, the snapshot of when the menu
-/// was opened: most times nothing, as with Escape.
+/// was opened: most times nothing, as with Escape. Returns the paths that were left as they are,
+/// since what is stored there is damaged.
 ///
 /// The old lock/busy retry is gone by construction: the daemon is the sole
 /// writer, so a second writer cannot hold the file.
@@ -493,8 +497,8 @@ pub fn persist_launcher_config(
     registry: &icedtea_registry::Registry,
     opened: &icedtea_registry_schema::LauncherConfig,
     launcher: &icedtea_registry_schema::LauncherConfig,
-) -> Result<(), RegistryError> {
-    launcher.save_changes(opened, registry).map(|_| ())
+) -> Result<Vec<String>, RegistryError> {
+    launcher.save_changes(opened, registry)
 }
 
 /// The one real power invocation: `program` + `args` is exactly
@@ -673,33 +677,59 @@ impl LauncherModel {
     /// Take what the registry has. What was pinned before it came is kept beside it, and is
     /// a change to it.
     pub fn config_came(&mut self, loaded: &Loaded) {
-        let early = self.snapshot();
+        self.keep_selection(|menu| {
+            let early = menu.snapshot();
+            menu.reset(&loaded.launcher);
+            let mut joined = menu.snapshot();
+            joined.join(&early);
+            menu.seed(&joined);
+        });
+        self.waits_for_pins = false;
+        if let Some(terminal) = &loaded.terminal {
+            self.terminal.clone_from(terminal);
+        }
+        self.saving.clone_from(&loaded.saving);
+        self.save();
+    }
+
+    /// Have each part that is still as in `dropped` as it is `stored`: the registry does not
+    /// take it. What was changed since is on its way there.
+    fn change_dropped(&mut self, dropped: &LauncherConfig, stored: &LauncherConfig) {
+        let mut now = self.snapshot();
+        for take in LauncherConfig::PARTS {
+            let mut same = now.clone();
+            take(&mut same, dropped);
+            if same == now {
+                take(&mut now, stored);
+            }
+        }
+        self.keep_selection(|menu| menu.reset(&now));
+    }
+
+    /// Start over from `config`, which is in the registry.
+    fn reset(&mut self, config: &LauncherConfig) {
+        self.pins = PinStore::default();
+        self.tiles = TileStore::default();
+        self.recency = RecencyStore::default();
+        self.taskbar_pins = TaskbarPins::default();
+        self.seed(config);
+        *self.opened.borrow_mut() = Some(self.snapshot());
+    }
+
+    /// Do `change`, which may put the rows in another order, and leave selected what is.
+    fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
         // What Enter opens, which the user has seen by now.
         let before = self.results();
         let selected = self.selected.and_then(|i| before.get(i));
         let is_top_hit = selected.is_none();
         let opens = selected.or_else(|| self.top_hit(&before));
         let opens = opens.map(|result| (result.kind, result.id.clone()));
-        self.pins = PinStore::default();
-        self.tiles = TileStore::default();
-        self.recency = RecencyStore::default();
-        self.taskbar_pins = TaskbarPins::default();
-        self.seed(&loaded.launcher);
-        *self.opened.borrow_mut() = Some(self.snapshot());
-        let mut joined = self.snapshot();
-        joined.join(&early);
-        self.seed(&joined);
-        self.waits_for_pins = false;
-        if let Some(terminal) = &loaded.terminal {
-            self.terminal.clone_from(terminal);
-        }
-        self.saving.clone_from(&loaded.saving);
+        change(self);
         // The rows may be in another order now.
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
         self.selected = now.filter(|at| !(is_top_hit && *at == 0));
         self.selections += 1;
-        self.save();
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -1250,6 +1280,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::ConfigCame(_)
         | LauncherMsg::Saving(_)
+        | LauncherMsg::Dropped(_)
         | LauncherMsg::PowerAnswered(..) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
@@ -1522,6 +1553,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::Saving(saving) => {
             m.saving = saving;
+            Cmd::None
+        }
+        LauncherMsg::Dropped(dropped) => {
+            m.change_dropped(&dropped.0, &dropped.1);
             Cmd::None
         }
         LauncherMsg::Close => m.close(),
@@ -3228,6 +3263,7 @@ fn write_back(
     opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
     tell_bar: impl Fn(&[String]) + Clone + Send + 'static,
 ) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
+    store.set_bar(tell_bar.clone());
     Rc::new(move |launcher| {
         let before = opened
             .borrow_mut()
@@ -3235,8 +3271,9 @@ fn write_back(
             .map(|opened| std::mem::replace(opened, launcher.clone()));
         match before {
             Some(before) => {
-                tell_bar(&launcher.taskbar_pinned);
                 store.save(&before, &launcher);
+                // Later than what the store may have to say of the change before.
+                tell_bar(&launcher.taskbar_pinned);
             }
             None => store.join(&launcher, tell_bar.clone()),
         }
@@ -4753,6 +4790,141 @@ mod tests {
         assert!(stored().pinned.contains(&id()));
         let _ = update(&mut late, launch());
         assert_eq!(stored().recency["music"].0, 2);
+    }
+
+    /// The registry does not take a pin: one too many, or what it has of the pins is damaged. The
+    /// menu that is open and the bar go back to what is stored. What the user does next is saved,
+    /// and not refused with what they see no more of.
+    // Mutation checks: tell the menu nothing, or the bar; take what was left out for stored; have
+    // the menu drop what was changed since.
+    #[test]
+    fn a_change_that_is_dropped_is_gone_from_the_menu_and_the_bar() {
+        use icedtea_registry_schema::launcher::{PINNED, TASKBAR_PINNED, recency_path};
+        let full: Vec<String> = (0..icedtea_registry::limits::MAX_LIST_LEN)
+            .map(|i| format!("app{i}"))
+            .collect();
+        for damaged in [&[][..], &[PINNED, TASKBAR_PINNED]] {
+            let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+            let store = store.expect("a store");
+            let pins = match damaged {
+                [] => full.clone(),
+                _ => Vec::new(),
+            };
+            for path in damaged {
+                store.set_raw(path, &[250, 1]).expect("a damaged value");
+            }
+            let memory = std::sync::Arc::new(std::sync::Mutex::new(store));
+            let registry = icedtea_registry::Registry::direct(memory);
+            if damaged.is_empty() {
+                let config = LauncherConfig {
+                    pinned: full.clone(),
+                    taskbar_pinned: full.clone(),
+                    ..Default::default()
+                };
+                config.save(&registry).expect("save");
+            }
+            let stored = || LauncherConfig::load(&registry).expect("load");
+            let connect = registry.clone();
+            let store = MenuStore::new(move || Ok(connect.clone()));
+            let (inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+            let wait_for = |what: &str, is_so: &mut dyn FnMut() -> bool| {
+                let start = std::time::Instant::now();
+                while !is_so() {
+                    assert!(start.elapsed().as_secs() < 20, "{what}");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let mut loaded = None;
+            wait_for("no pins", &mut || {
+                loaded = store.load(tx.clone());
+                loaded.is_some()
+            });
+            while inbox.try_recv().is_some() {}
+            let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = std::sync::Arc::clone(&bar);
+            let (mut m, _) = seeded();
+            m.reset(&loaded.expect("the pins").launcher);
+            let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
+            m.on_persist = Some(write_back(store.clone(), m.opened.clone(), tell_bar));
+
+            let hear = |m: &mut LauncherModel| {
+                let mut news = None;
+                wait_for("nobody is told", &mut || {
+                    news = inbox.try_recv();
+                    news.is_some()
+                });
+                let news = news.expect("news");
+                let is_dropped = matches!(news, LauncherMsg::Dropped(_));
+                let _ = update(m, news);
+                is_dropped
+            };
+            for pin in [
+                LauncherMsg::SetPinned("music".into(), true),
+                LauncherMsg::PinToTaskbar("music".into()),
+            ] {
+                let _ = update(&mut m, pin);
+                while !hear(&mut m) {}
+                let text = m.saving.text().expect("it is said");
+                assert!(text.contains("cannot be saved"), "{text}");
+                assert_eq!(m.snapshot().pinned, pins);
+                assert_eq!(m.snapshot().taskbar_pinned, pins);
+                assert_eq!(
+                    m.snapshot(),
+                    m.opened.borrow().clone().expect("it is known")
+                );
+            }
+            assert_eq!(*bar.lock().expect("the bar"), pins);
+
+            // What was damaged is cleared, and what was full has room.
+            for path in damaged {
+                registry.unset(path).expect("unset");
+            }
+            let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
+            let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+            wait_for("it is not saved", &mut || {
+                stored().pinned.last().is_some_and(|last| last == "music")
+            });
+
+            // The menu was changed again before it hears of it.
+            let before = m.snapshot();
+            let _ = update(&mut m, LauncherMsg::SetPinned("files".into(), false));
+            let now = m.snapshot();
+            let old = LauncherConfig {
+                pinned: vec!["old".into()],
+                ..before.clone()
+            };
+            let news = LauncherMsg::Dropped((old, LauncherConfig::default()).into());
+            let _ = update(&mut m, news);
+            assert_eq!(m.snapshot().pinned, now.pinned);
+        }
+
+        // Of the launches, all but the damaged one is stored.
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+        let store = store.expect("a store");
+        store.set_raw(&recency_path("bad"), &[250, 1]).expect("set");
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let registry = icedtea_registry::Registry::direct(memory);
+        let connect = registry.clone();
+        let store = MenuStore::new(move || Ok(connect.clone()));
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let launched = LauncherConfig {
+            recency: ["bad", "good"].map(|id| (id.to_string(), (1, 1))).into(),
+            ..Default::default()
+        };
+        store.join(&launched, |_| {});
+        let good = LauncherConfig {
+            recency: [("good".to_string(), (1, 1))].into(),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        while store
+            .load(tx.clone())
+            .is_none_or(|loaded| loaded.launcher != good)
+        {
+            assert!(start.elapsed().as_secs() < 20, "it is not dropped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(LauncherConfig::load(&registry).expect("load"), good);
     }
 
     #[test]
