@@ -14,6 +14,7 @@ use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::{as_record_list, as_str, as_str_list, as_u64, fixed, spec};
 
+pub const ROOT: &str = "/org/icedtea/launcher";
 pub const PINNED: &str = "/org/icedtea/launcher/pinned";
 /// App ids pinned to the taskbar, in pin order.
 pub const TASKBAR_PINNED: &str = "/org/icedtea/launcher/taskbar_pinned";

@@ -1185,6 +1185,46 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
     assert!(now.contains(&undocked), "{now:?}");
 }
 
+/// Whoever changes a setting, the compositor goes by it, and by the last of many. It needs no
+/// call from the settings app.
+// Mutation check: do not follow it.
+#[test]
+fn a_setting_that_is_changed_elsewhere_is_followed() {
+    use icedtea_registry::{Registry, Value};
+    use icedtea_registry_schema::workspaces::NAMES;
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema());
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store.expect("a store")));
+    // SAFETY: nothing else in this test reads or writes the environment now.
+    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &session.address) };
+    let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
+    let _served = icedtea_registry::service::spawn(store, changes_rx, changes_tx).expect("serve");
+    let (_compositor, _socket) = session.start_with(|compositor| {
+        compositor.env_remove("ICEDTEA_REGISTRY_DB");
+    });
+    let names = || {
+        let state: icedtea_contract::Snapshot = session.call("GetState").expect("the state");
+        let names = state.workspaces.into_iter().map(|workspace| workspace.name);
+        names.collect::<Vec<_>>()
+    };
+    let registry = Registry::connect().expect("the registry");
+    for round in 0..5 {
+        let last = vec![format!("{round}"), "last".to_string()];
+        for i in 0..20 {
+            let value = Value::StrList(vec![format!("{round}.{i}")]);
+            registry.set(NAMES, &value).expect("set");
+        }
+        registry
+            .set(NAMES, &Value::StrList(last.clone()))
+            .expect("set");
+        wait_for("the last names", || (names() == last).then_some(()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(names(), last, "an older one came later");
+    }
+}
+
 /// `wlr` does as the client says, which would leave nothing to undo it on.
 #[test]
 fn the_last_output_is_not_disabled() {

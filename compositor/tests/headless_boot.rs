@@ -311,7 +311,7 @@ fn a_config_reload_wakes_an_idle_loop_via_its_wake_pipe() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let mut reloaded = icedtea_registry_schema::default_config();
         reloaded.workspace_names = vec!["alpha".into(), "beta".into(), "gamma".into()];
-        let _ = reload_tx.send(reloaded);
+        let _ = reload_tx.send(Some(reloaded));
         icedtea_compositor::backend::wake(&reload_wake_write);
 
         // Bounded backstop: give the loop time to wake, drain, and apply
