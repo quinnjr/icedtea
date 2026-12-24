@@ -157,12 +157,14 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         let button = expected.last().copied().unwrap_or("files");
         let (x, y) = middle(&menu, &format!("launcher_rail_{button}")).expect("a button");
         let bar = f64::from(height) - surface - 28.0;
-        click(x, bar + y);
         let wanted = match there.last() {
             Some(at) => path(all[*at].1),
             None => home.path().to_path_buf(),
         };
+        // It is laid out before it is on the screen, and a click until then is not for it.
         let opened = wait_for("a folder to open", || {
+            click(x, bar + y);
+            std::thread::sleep(Duration::from_millis(200));
             let opened = std::fs::read_to_string(path("opened")).ok()?;
             (!opened.is_empty()).then_some(opened)
         });
