@@ -2,6 +2,7 @@
 name = "icedtea-icons"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 # The freedesktop icon-theme engine: lookup, SVG/PNG rasterisation and GTK's

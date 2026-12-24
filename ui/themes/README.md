@@ -47,5 +47,5 @@ user's own theme (`$GTK_THEME`'s
 
 GTK is licensed under the GNU Lesser General Public License, version 2.1 or
 later. All three files are part of GTK and are redistributed here under the
-LGPL-2.1-or-later, unmodified. See
+LGPL-2.1-or-later, unmodified. The licence text is in [COPYING](COPYING); see also
 <https://gitlab.gnome.org/GNOME/gtk/-/blob/main/COPYING>.
