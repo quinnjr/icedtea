@@ -264,6 +264,34 @@ pub(crate) mod looks {
 mod tests {
     use super::*;
 
+    /// Every window has the sheet of the look there is, and the same one until that changes.
+    // Mutation check: keep the first; compile it each time.
+    #[test]
+    fn a_sheet_follows_the_look() {
+        let sheet = following::<()>(For::Panel);
+        let first = sheet(&());
+        assert!(Rc::ptr_eq(&first, &sheet(&())));
+        set_look(Look {
+            scheme: ColorScheme::Light,
+            ..Look::default()
+        });
+        let second = sheet(&());
+        let of = |scheme| {
+            let sheet = sheet_in(
+                &Look {
+                    scheme,
+                    ..Look::default()
+                },
+                For::Panel,
+            );
+            format!("{:?}", sheet.colors.get("window_bg"))
+        };
+        let has = |sheet: &CompiledSheet| format!("{:?}", sheet.colors.get("window_bg"));
+        assert_ne!(of(ColorScheme::Dark), of(ColorScheme::Light));
+        assert_eq!(has(&first), of(ColorScheme::Dark));
+        assert_eq!(has(&second), of(ColorScheme::Light));
+    }
+
     /// A theme can replace every colour there is.
     // Mutation check: write one out in `style.css`.
     #[test]

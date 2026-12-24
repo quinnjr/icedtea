@@ -3637,6 +3637,9 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::MoveDown);
         m.status = Some("It did not start".into());
         shows(&m);
+        // One with something after its name.
+        let _ = update(&mut m, LauncherMsg::SearchChanged("displays".into()));
+        shows(&m);
         let target = MenuTarget::App {
             id: "firefox".into(),
         };
