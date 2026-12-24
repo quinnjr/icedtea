@@ -176,7 +176,10 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
                         session_id,
                         "XDG_SESSION_ID lookup failed; falling back to the pid-derived session"
                     );
-                    return conn.get_session_by_pid(pid);
+                    let by_pid = conn.get_session_by_pid(pid);
+                    // logind may know that session all the same, if it could not say so now.
+                    let is_open = !is_login_gone(&err);
+                    return by_pid.map_err(|by_pid| if is_open { err } else { by_pid });
                 }
             };
             match conn.get_session_by_pid(pid) {
@@ -194,6 +197,20 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
         }
         None => conn.get_session_by_pid(pid),
     }
+}
+
+/// What the daemon exits with when its login session is gone. Its unit ends the desktop then:
+/// nothing can lock it any more.
+pub const LOGIN_GONE: u8 = 78;
+
+/// Whether logind says that there is no such login session, and not only that it cannot tell.
+#[must_use]
+pub fn is_login_gone(err: &zbus::Error) -> bool {
+    let zbus::Error::MethodError(name, ..) = err else {
+        return false;
+    };
+    let kind = name.strip_prefix("org.freedesktop.login1.");
+    matches!(kind, Some("NoSuchSession" | "NoSessionForPID"))
 }
 
 /// The `logind` operations the session daemon performs. Abstracted so the
@@ -668,6 +685,8 @@ pub enum LogindSignal {
     Lock,
     /// `Session.Unlock()` on this session.
     Unlock,
+    /// `Manager.SessionRemoved(id, path)`, of any session.
+    SessionRemoved,
 }
 
 /// Classify an incoming logind signal from its interface, member, and object
@@ -682,6 +701,7 @@ pub fn classify_signal(
 ) -> Option<LogindSignal> {
     match (interface, member) {
         (Some(MANAGER_IFACE), Some("PrepareForSleep")) => Some(LogindSignal::PrepareForSleep),
+        (Some(MANAGER_IFACE), Some("SessionRemoved")) => Some(LogindSignal::SessionRemoved),
         (Some("org.freedesktop.login1.Session"), Some("Lock")) if path == Some(session_path) => {
             Some(LogindSignal::Lock)
         }
@@ -704,6 +724,8 @@ pub trait LogindEvents: Send + Sync {
     fn lock(&self);
     /// An explicit `Session.Unlock`.
     fn unlock(&self);
+    /// This login session is no more.
+    fn login_is_gone(&self);
 }
 
 /// A shared [`LogindEvents`] sink.
@@ -926,6 +948,12 @@ fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> boo
         },
         Some(LogindSignal::Lock) => events.lock(),
         Some(LogindSignal::Unlock) => events.unlock(),
+        Some(LogindSignal::SessionRemoved) => {
+            let removed = message.body().deserialize::<(String, OwnedObjectPath)>();
+            if removed.is_ok_and(|(_, path)| path.as_str() == session_path) {
+                events.login_is_gone();
+            }
+        }
         None => {}
     }
     false
@@ -1031,7 +1059,8 @@ mod tests {
             .with_hint_lookup_error("NoSuchSession")
             .with_pid_lookup_error("NoSuchProcess");
         let err = resolve_session(&logind, Some("c1"), 4242).expect_err("both lookups fail");
-        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchProcess"));
+        // Which is not that there is no such session.
+        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchSession"));
     }
 
     #[test]

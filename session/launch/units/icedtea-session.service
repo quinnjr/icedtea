@@ -25,3 +25,8 @@ ExecStart=/usr/bin/env icedtea-session
 # Also after a SIGTERM that systemd did not send.
 Restart=always
 RestartSec=2
+# The login session is gone, killed or closed from outside, and the desktop lives on, as
+# another login of the same user or lingering keeps the user manager. Nothing can lock it any
+# more, so it ends.
+RestartPreventExitStatus=78
+ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" != 78 ] || exec systemctl --user --no-block stop icedtea-session.target'

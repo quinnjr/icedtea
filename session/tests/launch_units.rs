@@ -262,6 +262,20 @@ fn only_the_compositor_is_given_up_on() {
     assert!(compositor.lines().any(|line| line == "StartLimitBurst=5"));
 }
 
+/// Without its login session the desktop cannot be locked. The daemon finds that out, and its
+/// unit ends the session instead of starting it again.
+#[test]
+fn the_desktop_ends_with_its_login_session() {
+    let gone = icedtea_session::logind::LOGIN_GONE;
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-session.service")).expect("unit");
+    let has = |wanted: &str| unit.lines().any(|line| line == wanted);
+    assert!(has(&format!("RestartPreventExitStatus={gone}")));
+    let stop = "systemctl --user --no-block stop icedtea-session.target";
+    assert!(has(&format!(
+        "ExecStopPost=-/bin/sh -c '[ \"$$EXIT_STATUS\" != {gone} ] || exec {stop}'"
+    )));
+}
+
 #[test]
 fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
     let unit = std::fs::read_to_string(units_dir().join("icedtea-wayland-env.service"))

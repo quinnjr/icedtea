@@ -280,6 +280,10 @@ fn run_daemon() -> ExitCode {
     let xdg_session_id = std::env::var("XDG_SESSION_ID").ok();
     let logind = match ZbusLogind::connect(xdg_session_id.as_deref(), std::process::id()) {
         Ok(logind) => logind,
+        Err(err) if logind::is_login_gone(&err) => {
+            tracing::error!(%err, "no login session to lock; the desktop ends");
+            return ExitCode::from(logind::LOGIN_GONE);
+        }
         Err(err) => {
             tracing::error!(%err, "could not resolve this logind session; exiting");
             return ExitCode::FAILURE;

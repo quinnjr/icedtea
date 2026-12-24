@@ -23,10 +23,30 @@ const SESSION_PATH: &str = "/org/freedesktop/login1/session/c1";
 #[derive(Default, Clone)]
 struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
 
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.login1")]
+enum LoginError {
+    #[zbus(error)]
+    Zbus(zbus::Error),
+    NoSuchSession(String),
+    NoSessionForPID(String),
+    Busy(String),
+}
+
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
-    fn get_session(&self, _id: &str) -> OwnedObjectPath {
-        SESSION_PATH.try_into().expect("a path")
+    fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LoginError> {
+        match id {
+            "gone" => Err(LoginError::NoSuchSession(String::new())),
+            "busy" => Err(LoginError::Busy(String::new())),
+            _ => Ok(SESSION_PATH.try_into().expect("a path")),
+        }
+    }
+
+    /// The daemon is a service of the user manager, which is in no session.
+    #[zbus(name = "GetSessionByPID")]
+    fn get_session_by_pid(&self, _pid: u32) -> Result<OwnedObjectPath, LoginError> {
+        Err(LoginError::NoSessionForPID(String::new()))
     }
 
     async fn inhibit(
@@ -286,6 +306,47 @@ fn a_second_daemon_leaves_the_locking_to_the_first() {
 
 /// A slow bus is not one without another daemon, nor is each caller on it a stranger.
 // Mutation check: give the claim, or the look at who calls, the limit of the compositor.
+/// Once the login session is gone nothing can lock the desktop. The daemon says so to its unit,
+/// whether it runs then or is started later, but not if logind cannot tell, nor for another
+/// session.
+// Mutation checks: go by any failure, or by none; by what the pid says if the id was not looked
+// up; by the end of any session, or of none.
+#[test]
+fn a_daemon_whose_login_session_is_gone_says_so() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let gone = Some(i32::from(icedtea_session::logind::LOGIN_GONE));
+    for (id, code) in [("gone", gone), ("", gone), ("busy", Some(1))] {
+        let mut daemon = login.command(Stdio::null());
+        let status = daemon.env("XDG_SESSION_ID", id).status().expect("run");
+        assert_eq!(status.code(), code, "{id:?}");
+    }
+
+    let mut daemon = login.start();
+    wait_for("the daemon to run", || login.inhibits() > 0);
+    let removed = |id: &str| {
+        let path = format!("{LOGIND_PATH}/session/{id}");
+        let path = OwnedObjectPath::try_from(path).expect("a path");
+        let manager = "org.freedesktop.login1.Manager";
+        let signal = (None::<&str>, LOGIND_PATH, manager, "SessionRemoved");
+        let (to, at, iface, member) = signal;
+        let sent = login.conn.emit_signal(to, at, iface, member, &(id, path));
+        sent.expect("emit");
+    };
+    removed("c2");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(daemon.0.try_wait().expect("wait").is_none(), "not this one");
+    removed("c1");
+    let mut status = None;
+    wait_for("the daemon to end", || {
+        status = daemon.0.try_wait().expect("wait");
+        status.is_some()
+    });
+    assert_eq!(status.and_then(|status| status.code()), gone);
+}
+
 #[test]
 fn a_slow_bus_is_waited_for() {
     const SLOW: Duration = Duration::from_millis(900);

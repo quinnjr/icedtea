@@ -290,6 +290,10 @@ impl LogindEvents for RecordingEvents {
     fn unlock(&self) {
         self.unlocks.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn login_is_gone(&self) {
+        panic!("no login session is ended here");
+    }
 }
 
 fn fake_logind(test: &str) -> Option<FakeLogind> {

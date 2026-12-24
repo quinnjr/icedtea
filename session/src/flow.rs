@@ -35,7 +35,7 @@ use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
 use crate::keeper::{Bell, Keeper, Next, RECONNECT_POLL, backoff};
 use crate::logind::{
-    InhibitMode, Logind, LogindEvents, PowerAction, PowerKeyInhibitor, SleepInhibitor,
+    InhibitMode, LOGIN_GONE, Logind, LogindEvents, PowerAction, PowerKeyInhibitor, SleepInhibitor,
 };
 use crate::notice::{Locks, Notice, Tell, Trouble};
 use crate::policy::{self, Decision, LockReason};
@@ -1747,6 +1747,11 @@ impl LogindEvents for LockFlow {
 
     fn unlock(&self) {
         self.on_unlock();
+    }
+
+    fn login_is_gone(&self) {
+        tracing::error!("the login session is gone; the desktop ends with it");
+        std::process::exit(LOGIN_GONE.into());
     }
 }
 
