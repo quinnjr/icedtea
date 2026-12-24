@@ -7865,13 +7865,15 @@ impl wlr::OutputHandler for State {
         // A client has to say something of every output, so it repeats what is told of those
         // that it does not mean. So what is stored are the heads that say something new of
         // what is on now. If none does, that is what the client means: keep it all like this.
+        // But not before it is known what was saved: what is on now is not what it was meant
+        // to be then.
         let mut stored: Vec<&str> = heads
             .iter()
             .filter(|head| self.is_news(&runtime, head))
             .filter_map(|head| head.name.as_deref())
             .collect();
-        let is_news = !stored.is_empty();
-        if !is_news {
+        let keeps_all = stored.is_empty() && self.displays_loaded;
+        if keeps_all {
             stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
         }
         // Where those were that are disabled now.
@@ -7896,7 +7898,7 @@ impl wlr::OutputHandler for State {
                     if !head.enabled {
                         let mut off = self.off_outputs.values_mut();
                         let off = off.find(|off| off.name == head_name);
-                        if let Some(off) = off.filter(|_| !is_news) {
+                        if let Some(off) = off.filter(|_| keeps_all) {
                             off.why = OffReason::Disabled;
                         }
                     } else if let Some(oid) = self.take_disabled_output(head_name) {
@@ -17512,12 +17514,12 @@ mod tests {
     /// What becomes of an Apply over two outputs, whatever it says of them, is stored of them,
     /// and was last known of that: what it changes is stored, or all if it changes nothing.
     /// From then on that is what a reload leaves and a hotplug brings, also if it could not be
-    /// stored.
+    /// stored. Before the saved displays were read it is only what it changes.
     // Mutation checks: store all, or what is new against `config.displays`; store nothing if
-    // nothing is new; take what was left alone for stored.
+    // nothing is new; take what was left alone for stored; store all before they were read.
     #[test]
     fn an_apply_stores_what_it_changes_or_else_everything() {
-        for number in 0..3 * 3 * 4 * 2 {
+        for number in 0..3 * 3 * 4 * 3 {
             with_headless_outputs(
                 2,
                 |_| {},
@@ -17546,7 +17548,8 @@ mod tests {
         let says = [SAYS[number % 3], SAYS[number / 3 % 3]];
         let before = STORED[number / 9 % 4];
         let is_known = number / 36 == 1;
-        let case = format!("{says:?} over {before:?}, known: {is_known}");
+        let is_loaded = number / 36 < 2;
+        let case = format!("{says:?} over {before:?}, known: {is_known}, loaded: {is_loaded}");
 
         let mut outputs: Vec<_> = state
             .output_ids
@@ -17590,14 +17593,18 @@ mod tests {
         let is_stored = is_stored.cloned().unwrap_or_default();
         displays::DisplayConfig::save_all(&registry, &is_stored).unwrap();
         state.registry = Some(registry.clone());
-        state.displays_loaded = true;
+        state.displays_loaded = is_loaded;
         // What was known is right, or somebody else has stored something since.
         state.config.displays = match (is_known, before) {
             (true, _) => is_stored.clone(),
             (false, Stored::Other) => is_now.clone(),
             (false, _) => other.clone(),
         };
-        let known = state.config.displays.clone();
+        let mut known = state.config.displays.clone();
+        if !is_loaded {
+            state.config.displays.clear();
+            known = is_stored.clone();
+        }
 
         let mut heads = live.clone();
         for ((applied, says), (name, id)) in heads.iter_mut().zip(says).zip(&outputs) {
@@ -17621,7 +17628,7 @@ mod tests {
         let find = |of: &[displays::DisplayConfig], name: &str| {
             of.iter().find(|display| display.name == name).cloned()
         };
-        let is_kept = says == [Says::Same; 2];
+        let is_kept = says == [Says::Same; 2] && is_loaded;
         let mut in_store = Vec::new();
         let mut in_use = Vec::new();
         for (at, now) in is_now.iter().enumerate() {
@@ -17652,7 +17659,10 @@ mod tests {
             });
         }
         let saves = state.display_saves.0;
-        assert_eq!(saves, 1, "{case}: something is stored");
+        assert_eq!(saves, u64::from(is_loaded), "{case}: something is stored");
+        if !is_loaded {
+            state.reload_config_from_disk();
+        }
         let start = std::time::Instant::now();
         while displays::DisplayConfig::load_all(&registry).unwrap() != in_store {
             let stored = displays::DisplayConfig::load_all(&registry);
