@@ -280,6 +280,11 @@ impl SettingsDriver {
         driver
     }
 
+    /// Look where the window is: it goes along with its output.
+    pub fn find_window(&mut self) {
+        (self.origin, self.window_size) = self.wait_for_window_origin();
+    }
+
     /// Poll the compositor's own model for this settings window's placement.
     ///
     /// # Panics
@@ -367,7 +372,7 @@ impl SettingsDriver {
     }
 
     /// Every line the settings process has reported so far.
-    pub fn lines(&self) -> Vec<String> {
+    fn lines(&self) -> Vec<String> {
         std::fs::read_to_string(&self.report)
             .unwrap_or_default()
             .lines()

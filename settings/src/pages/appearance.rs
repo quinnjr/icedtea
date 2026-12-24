@@ -166,8 +166,8 @@ fn accents(m: &SettingsModel) -> View<Msg> {
         .id("appearance_accent")
         .on_click(Msg::ColorPickerOpened(ColorSlot::Accent));
     let dots = w::box_(Orientation::Horizontal, dots).spacing(4);
-    // In a narrow window the button is below them.
-    let direction = match m.is_narrow {
+    // The button is below them if there is no room beside.
+    let direction = match m.is_narrow || !is_listed {
         true => Orientation::Vertical,
         false => Orientation::Horizontal,
     };

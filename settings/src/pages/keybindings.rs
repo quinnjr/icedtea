@@ -82,8 +82,9 @@ pub fn action_name(action: &str) -> String {
     describe(action).1
 }
 
-/// How wide the column of the keys is, in px.
-const KEYS_PX: i32 = 200;
+/// How wide the column of the keys is, in px, and how wide it is in a narrow window.
+const KEYS_PX: i32 = 210;
+const KEYS_NARROW_PX: i32 = 170;
 
 /// The page called Shortcuts.
 ///
@@ -134,7 +135,7 @@ fn action_row(m: &SettingsModel, taken: &[String], action: &str) -> View<Msg> {
     };
     let keys = crate::pages::line(keys)
         .spacing(5)
-        .width_request(KEYS_PX)
+        .width_request(if m.is_narrow { KEYS_NARROW_PX } else { KEYS_PX })
         .hexpand(false)
         .id(&format!("kb_combo_{action}"));
     let keys = match rivals.is_empty() {

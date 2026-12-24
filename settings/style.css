@@ -98,6 +98,12 @@
     min-height: 44px;
 }
 
+/* The names have more lines there. */
+.narrow .page .setting {
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+
 .note {
     color: @text_dim;
     font-size: 12px;
@@ -137,6 +143,7 @@
 #content spinbutton {
     min-width: 108px;
     padding: 0 0 0 10px;
+    -gtk-icon-size: 14px;
 }
 
 #content button.swatch {
@@ -177,10 +184,6 @@
     min-width: 32px;
     padding: 0;
     background-color: transparent;
-}
-
-#content spinbutton button image {
-    -gtk-icon-size: 12px;
 }
 
 #content button:focus-visible,

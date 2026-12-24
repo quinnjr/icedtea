@@ -65,8 +65,14 @@ fn the_bar_comes_and_goes_with_what_there_is_to_apply() {
     );
 
     driver.wait_shown("apply", true);
-    let before = ["revert", "apply"].map(|id| driver.alloc(id));
-    let apply = &before[1];
+    // Where they are in the window.
+    let buttons = |driver: &SettingsDriver| {
+        let canvas = driver.alloc("displays_canvas");
+        let buttons = ["revert", "apply"].map(|id| driver.alloc(id));
+        buttons.map(|it| (it.x - canvas.x, it.y - canvas.y, it.w, it.h))
+    };
+    let before = buttons(&driver);
+    let apply = driver.alloc("apply");
 
     // Retry the click like the other pointer gates: a button sent back to back with the motion
     // that first entered the surface can be dropped before focus is assigned. Once the model is
@@ -92,23 +98,13 @@ fn the_bar_comes_and_goes_with_what_there_is_to_apply() {
     driver.wait_shown("apply", false);
     driver.wait_shown("footer", false);
 
-    // The display is on the other side now.
+    // The display is on the other side now, and the window with it.
+    driver.find_window();
     let canvas = driver.alloc("displays_canvas");
     let y = canvas.y + canvas.h / 2;
     driver.drag((canvas.x + canvas.w * 3 / 4, y), (canvas.x + 8, y));
-    assert!(
-        driver.wait_state("displays.dirty", "true", REACT),
-        "it is at {:?}, in {canvas:?}: {:#?}",
-        driver.state("displays.position"),
-        driver
-            .lines()
-            .iter()
-            .filter(|l| l.starts_with("msg "))
-            .rev()
-            .take(25)
-            .collect::<Vec<_>>()
-    );
+    assert!(driver.wait_state("displays.dirty", "true", REACT));
     driver.wait_shown("apply", true);
-    let after = ["revert", "apply"].map(|id| driver.alloc(id));
+    let after = buttons(&driver);
     assert_eq!(after, before);
 }

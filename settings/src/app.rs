@@ -115,7 +115,7 @@ enum Failure {
 }
 
 /// How wide the window is at least for the names of the pages to be beside them.
-pub const WIDE_PX: u32 = 940;
+pub const WIDE_PX: u32 = 930;
 
 /// How long the bar says something that is well, and that nothing has to be done about.
 const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3060,10 +3060,20 @@ pub(crate) mod tests {
     pub(crate) fn probe_of(mut m: SettingsModel) -> icedtea_ui::view::app::Probe<Msg> {
         // As the first frame would tell it.
         m.is_narrow = true;
+        probe_in(m, (480, 420))
+    }
+
+    /// The same in a window of that `size`.
+    fn probe_in(m: SettingsModel, size: (u32, u32)) -> icedtea_ui::view::app::Probe<Msg> {
+        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile(&format!(
+            "{}\n{}",
+            icedtea_ui::BUNDLED_ADWAITA_LIGHT,
+            include_str!("../style.css")
+        ));
         icedtea_ui::view::App::new(m, update, view)
             .probe(
-                (480, 420),
-                icedtea_ui::app::compile_theme(&icedtea_ui::app::ThemeSource::Bundled),
+                size,
+                sheet,
                 icedtea_ui::text::FontDatabase::probe_only(),
                 icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
                 std::rc::Rc::new(icedtea_ui::anim::ManualClock::new()),
@@ -3115,7 +3125,7 @@ pub(crate) mod tests {
         for (is_narrow, width) in [(false, 212.0), (true, 52.0)] {
             let (mut m, _dir, _workers) = model();
             update(&mut m, Msg::Narrowed(is_narrow));
-            let probe = probe_of(m);
+            let probe = probe_in(m, (480, 420));
             let [list, page, row] =
                 ["sidebar", "appearance", "nav_displays"].map(|id| box_of(&probe, id));
             assert_eq!(
@@ -3124,6 +3134,42 @@ pub(crate) mod tests {
             );
             assert_eq!((page.x, page.width), (width, 480.0 - width));
             assert!(row.width == width && row.bottom() <= 420.0, "{row:?}");
+        }
+    }
+
+    /// Every control is as wide as it is to be, and in the window, down to 640 px.
+    // Mutation checks: keep the wide column of names, or the wide padding, in a narrow window; have
+    // it narrow only below 800 px; put the button beside the colours.
+    #[test]
+    fn there_is_room_for_the_controls() {
+        for page in PageId::ALL {
+            let layout = |width: u32| {
+                let (mut m, _dir, _workers) = model();
+                m.page = page;
+                m.is_narrow = width < super::WIDE_PX;
+                // A colour more than there is by itself.
+                m.model.working.appearance.palette.accent = "#123456".to_string();
+                m.model.working.appearance.bar_height += 1;
+                m.capturing = Some("snap:left".to_string());
+                edit_display(&mut m);
+                let probe = probe_in(m, (width, 460));
+                let nodes = probe.root().descendants();
+                let nodes = nodes.filter(|node| ["button", "switch"].contains(&&*node.name()));
+                let boxes = nodes.filter_map(|node| {
+                    let place = probe.allocation(&node)?.border_box;
+                    Some((node.id()?.as_str().to_string(), place))
+                });
+                boxes.collect::<Vec<_>>()
+            };
+            let free = layout(1400);
+            assert!(!free.is_empty());
+            for width in [640, 853, super::WIDE_PX, 960] {
+                for ((id, it), (_, free)) in layout(width).iter().zip(&free) {
+                    let is_whole = (it.width - free.width).abs() < 0.5;
+                    let is_within = it.right() <= width as f32 - 12.0;
+                    assert!(is_whole && is_within, "{id} in {width}: {it:?}, {free:?}");
+                }
+            }
         }
     }
 
@@ -3267,7 +3313,8 @@ pub(crate) mod tests {
             m.model.damaged = (0..damaged)
                 .map(|n| format!("/org/icedtea/appearance/some_long_setting_{n}"))
                 .collect();
-            let probe = probe_of(m);
+            m.is_narrow = true;
+            let probe = probe_in(m, (640, 420));
             ["status", "status_scroll", "apply"].map(|id| box_of(&probe, id))
         };
         let [one, view, apply] = layout(0);
@@ -3276,10 +3323,10 @@ pub(crate) mod tests {
             (middle(view) - middle(apply)).abs() <= 1.0,
             "{view:?}, {apply:?}"
         );
-        for (damaged, scrolls) in [(3, false), (40, true)] {
+        for (damaged, scrolls) in [(2, false), (40, true)] {
             let [text, view, buttons] = layout(damaged);
             assert!(text.height > one.height * 2.0, "{text:?}");
-            assert!(view.x + text.width <= 480.0, "{text:?} in {view:?}");
+            assert!(view.x + text.width <= 640.0, "{text:?} in {view:?}");
             assert_eq!(
                 text.height > view.height + 1.0,
                 scrolls,
