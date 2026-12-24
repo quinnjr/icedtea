@@ -4,7 +4,8 @@
 //!
 //! All of it is on one thread. Whoever sleeps there lets the next thing happen meanwhile, so
 //! what happens while the daemon waits is gone through as well. And one of its threads may be
-//! slow at one point, before or after an answer of the compositor, while the others go on.
+//! slow at one point, before or after an answer of the compositor or once it has started a
+//! locker, while the others go on.
 
 use std::cell::{Cell, RefCell};
 use std::os::fd::OwnedFd;
@@ -14,9 +15,11 @@ use std::sync::atomic::AtomicU8;
 
 use icedtea_contract::LockScreenState;
 use icedtea_registry::signals::Gap;
+use icedtea_registry_schema::power::BACKOFF_MIN;
 use zbus::zvariant::OwnedObjectPath;
 
 use super::*;
+use crate::keeper::STARTED;
 use crate::logind::{INHIBIT_DELAY_MAX, PowerAction};
 use crate::world::{OTHER, World};
 use icedtea_contract::Expiry;
@@ -84,7 +87,7 @@ enum Who {
 }
 
 /// Where a thread is slow: at this point of what it does. There is one before and one after
-/// each answer of the compositor.
+/// each answer of the compositor, and one where [`world::is_between`] says so.
 #[derive(Debug, Clone, Copy)]
 struct Pause {
     who: Who,
@@ -307,6 +310,11 @@ struct Model {
     was_started_locked: Cell<bool>,
     /// How often it had been locked by then.
     started_at: Cell<u32>,
+    spawned_at: Cell<Instant>,
+    /// When it failed to lock soon after that, unless there is a reason since to try again at once.
+    failed_at: Cell<Option<Instant>>,
+    /// The keeper has begun to look since.
+    is_failure_seen: Cell<bool>,
     sleep: Cell<Option<Sleep>>,
     is_asleep: Cell<bool>,
     /// A lock was asked for, and there was none since.
@@ -462,8 +470,16 @@ impl World for Here {
         if !model.is_locked.get() && !model.may_lock.get() && !is_for_locked {
             model.is_wrong("a lock that nobody asked for");
         }
+        let failed_at = model.failed_at.take();
+        let is_at_once = failed_at.is_some_and(|at| model.now.get() - at < BACKOFF_MIN);
+        // Who is asked for a lock does not wait, nor does one for a session that is locked.
+        let is_retry = model.runs.get() == Some(Who::Keeper) && model.is_failure_seen.get();
+        if is_at_once && is_retry && !is_for_locked && !model.is_locked.get() {
+            model.is_wrong("a locker that has just failed is tried again at once");
+        }
         model.was_started_locked.set(model.is_locked.get());
         model.started_at.set(model.locks.get());
+        model.spawned_at.set(model.now.get());
         let locker = Arc::new(AtomicU8::new(RUNS));
         let pid = model.add_locker(&locker, None);
         *model.new_locker.borrow_mut() = Some(Arc::clone(&locker));
@@ -513,6 +529,10 @@ impl World for Here {
         // It is reaped.
         found.is_adopted &= !is_gone;
         is_gone
+    }
+
+    fn is_between(&self) {
+        model().may_pause();
     }
 }
 
@@ -578,6 +598,9 @@ impl Model {
             is_lock_missed: Cell::new(false),
             was_started_locked: Cell::new(false),
             started_at: Cell::new(0),
+            spawned_at: Cell::new(Instant::now()),
+            failed_at: Cell::new(None),
+            is_failure_seen: Cell::new(false),
             sleep: Cell::new(None),
             is_asleep: Cell::new(false),
             must_lock: Cell::new(false),
@@ -950,7 +973,15 @@ impl Model {
             }
             Dies => {
                 let locker = self.locker(RUNS).or_else(|| self.locker(HAS_LOCKED));
-                locker.expect("a locker").store(FAILED, Ordering::Relaxed);
+                let locker = locker.expect("a locker");
+                let now = self.now.get();
+                let is_new = now - self.spawned_at.get() < STARTED;
+                // Without an answer of the compositor it says nothing about the locker.
+                let is_new = is_new && !self.was_silent.get();
+                let is_early = is_new && locker.load(Ordering::Relaxed) == RUNS;
+                self.failed_at.set(is_early.then_some(now));
+                self.is_failure_seen.set(false);
+                locker.store(FAILED, Ordering::Relaxed);
             }
             Unlocked => {
                 let locker = self.locker(HAS_LOCKED).expect("a locker");
@@ -995,6 +1026,8 @@ impl Model {
                     .set(self.may_lock.get() || self.is_lock_unheard());
                 let is_locked = self.is_locked.get();
                 self.locks.set(u32::from(is_locked));
+                // It says nothing about the locker that it failed with that one.
+                self.failed_at.set(None);
                 self.crashes.set(self.crashes.get() + 1);
                 Self::send(&self.compositor, Signal::NewCompositor);
                 if is_locked {
@@ -1174,6 +1207,8 @@ impl Model {
     }
 
     fn hear_of_sleep(&self, is_near: bool) {
+        // The user may be waiting for a lock screen after it.
+        self.failed_at.set(None);
         if let Some(mut sleep) = self.sleep.get().filter(|_| is_near) {
             sleep.is_known = true;
             sleep.is_beyond_telling |= sleep.has_woken && self.is_locked.get();
@@ -1216,6 +1251,9 @@ impl Model {
                     signal
                 };
                 has_heard = true;
+                if matches!(signal, Signal::Lock(_)) {
+                    self.failed_at.set(None);
+                }
                 // It may be the echo of the last unlock.
                 let is_live = |it: &SelfUnlockMarker| it.expires_at > self.now.get();
                 let is_echo = self.flow().state().self_unlock_gens.iter().any(is_live);
@@ -1283,6 +1321,7 @@ impl Model {
             return false;
         };
         keeper.wait(&self.flow().bell, Some(Duration::ZERO));
+        self.is_failure_seen.set(true);
         let next = self.run_as(Who::Keeper, || self.flow().look(&mut keeper));
         self.keeper_due.set(next.map(|next| self.now.get() + next));
         *self.keeper.borrow_mut() = Some(keeper);
@@ -1639,7 +1678,7 @@ const LONGER_SPLIT: [&[Event]; 20] = [
 ];
 
 /// How many points a thread may be slow at.
-const POINTS: u8 = 10;
+const POINTS: u8 = 11;
 
 /// The first of those that go wrong are as short as can be: nothing that begins with one of
 /// them is gone through. `MODEL_LENGTH=7` takes half a minute, and so does `MODEL_SPLIT=6`, for
@@ -1655,7 +1694,8 @@ const POINTS: u8 = 10;
 // unlock of the one before; drop an inhibitor that a sleep left; take no answer for an unlock, or no count for a lock;
 // forget news that came while there was no answer; end only the locker that ran as an unlock
 // came, or none in the background, or what a newer one put there; tell logind of an unlock
-// though it is locked again; ask for the count after the screen. With the inhibitor, also hear the answer
+// though it is locked again; ask for the count after the screen; try a locker again at once
+// whose end is heard of before the lock that it was for. With the inhibitor, also hear the answer
 // before what was sent before it, in the model.
 #[test]
 fn whatever_happens_the_session_is_locked_when_it_is_to_be() {

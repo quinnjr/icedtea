@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::LockScreenState;
+use icedtea_registry_schema::power::BACKOFF_MIN;
 use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{LogindCall, RecordingLogind};
 use icedtea_session::notice::Trouble;
@@ -536,12 +537,21 @@ fn an_idle_lock_that_the_user_cancels_is_not_tried_again() {
                 flow.on_lock();
             }
         });
+        let since = Instant::now();
         session.flow.on_idle();
         session.wait_for_lockers(1);
         std::thread::sleep(Duration::from_millis(100));
         session.flow.on_resumed();
-        std::thread::sleep(Duration::from_secs(2));
-        session.no_more_lockers_than(1);
+        let was_away = since.elapsed();
+        std::thread::sleep(Duration::from_millis(500));
+        // As long as the user is away one that failed is tried again, but not at once.
+        let count = session.lockers().len();
+        assert!(
+            count == 1 || was_away >= BACKOFF_MIN,
+            "{count} in {was_away:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        session.no_more_lockers_than(count);
         let told = match is_broken {
             true => vec![Trouble::NotLocking],
             false => vec![],
@@ -550,7 +560,7 @@ fn an_idle_lock_that_the_user_cancels_is_not_tried_again() {
         // The same locker, for a user who asks for the lock.
         session.flow.on_lock();
         session.flow.on_resumed();
-        session.wait_for_lockers(3);
+        session.wait_for_lockers(count + 2);
     }
 }
 
