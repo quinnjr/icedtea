@@ -6,7 +6,6 @@ PartOf=icedtea-session.target
 
 [Service]
 Type=simple
-Environment=GDK_BACKEND=wayland
 ExecStart=/usr/lib/mate-polkit/polkit-mate-authentication-agent-1
 Restart=on-failure
 RestartSec=2
