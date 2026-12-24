@@ -3,7 +3,7 @@
 //! Registered exactly like `clipboard/src/service.rs::spawn`: `serve_at(...)`
 //! while connecting to the session bus, and `request_name(...)` once connected.
 //! Every method answers from a trait seam ([`Logind`] for lock/power, [`WmClient`]
-//! for the compositor's lock state and `Quit`), so the whole surface is
+//! for the compositor's lock state), so the whole surface is
 //! unit-testable with `RecordingLogind`/`RecordingWm` and no bus.
 //!
 //! A method never panics on a foreign (D-Bus dispatch) thread: the logind
@@ -17,13 +17,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use icedtea_contract::Expiry;
 use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
 
-use crate::logind::Logind;
+use crate::logind::{Logind, PowerAction};
 use crate::wm_client::{LockState, WmClient};
 
 /// How long `Lock()` waits for the compositor to confirm the session actually
@@ -52,7 +53,7 @@ enum LockConfirm {
 }
 
 /// Pure same-UID policy for the mutation gate: a caller may drive
-/// `Lock`/`Suspend`/`Hibernate`/`PowerOff`/`Reboot`/`LogOut` only when its UID
+/// `Lock`/`Suspend`/`Hibernate`/`PowerOff`/`Reboot` only when its UID
 /// equals this process's own. Extracted so the policy itself (`==`, nothing
 /// subtler) is unit-testable without a bus.
 ///
@@ -247,17 +248,6 @@ impl SessionInterface {
     }
 }
 
-/// Run one logind operation and, on failure, turn its `io::Error` into a D-Bus
-/// error reply naming the operation. A successful logind call replies `Ok`;
-/// a failed one makes the caller's `call_method` return `Err`, which the CLI
-/// turns into a non-zero exit — the action's outcome is never swallowed.
-fn call_logind(operation: &str, result: io::Result<()>) -> zbus::fdo::Result<()> {
-    result.map_err(|err| {
-        tracing::warn!(%err, operation, "org.icedtea.Session logind call failed");
-        zbus::fdo::Error::Failed(format!("{operation} failed: {err}"))
-    })
-}
-
 #[interface(name = "org.icedtea.Session")]
 impl SessionInterface {
     /// `Session.Lock()` on the login1 proxy, confirmed against the compositor.
@@ -277,37 +267,37 @@ impl SessionInterface {
 
     /// `Manager.Suspend(false)`: `false` is logind's non-interactive flag (this
     /// call already comes from the authenticated session's own daemon; see
-    /// `ZbusLogind`).
-    fn suspend(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+    /// `ZbusLogind`). This and the others hold `until` then: a caller from before that is
+    /// refused.
+    fn suspend(&self, until: Expiry, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
         self.authorize(&header)?;
-        self.op_suspend()
+        self.op_power(PowerAction::Suspend, until)
     }
 
     /// `Manager.Hibernate(false)`.
-    fn hibernate(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+    fn hibernate(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
         self.authorize(&header)?;
-        self.op_hibernate()
+        self.op_power(PowerAction::Hibernate, until)
     }
 
     /// `Manager.PowerOff(false)`.
-    fn power_off(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+    fn power_off(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
         self.authorize(&header)?;
-        self.op_power_off()
+        self.op_power(PowerAction::PowerOff, until)
     }
 
     /// `Manager.Reboot(false)`.
-    fn reboot(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+    fn reboot(&self, until: Expiry, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
         self.authorize(&header)?;
-        self.op_reboot()
-    }
-
-    /// Forward to `org.icedtea.Compositor`'s `Quit` via [`WmClient`]. A `false`
-    /// from `quit` (compositor unreachable) is an error reply, so the CLI's
-    /// `logout` exits non-zero rather than reporting a logout that did not
-    /// happen.
-    fn log_out(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_log_out()
+        self.op_power(PowerAction::Reboot, until)
     }
 
     /// Mirror the compositor's `IsLocked` value. Read-only, deliberately
@@ -320,7 +310,9 @@ impl SessionInterface {
 impl SessionInterface {
     /// The `Lock` operation body, without the sender gate.
     fn op_lock(&self) -> zbus::fdo::Result<()> {
-        call_logind("lock", self.logind.lock())?;
+        self.logind
+            .lock()
+            .map_err(|err| zbus::fdo::Error::Failed(format!("lock failed: {err}")))?;
         match self.confirm_locked() {
             LockConfirm::Confirmed => Ok(()),
             LockConfirm::Unreachable => {
@@ -343,35 +335,19 @@ impl SessionInterface {
         }
     }
 
-    /// The `Suspend` operation body, without the sender gate.
-    fn op_suspend(&self) -> zbus::fdo::Result<()> {
-        call_logind("suspend", self.logind.suspend())
-    }
-
-    /// The `Hibernate` operation body, without the sender gate.
-    fn op_hibernate(&self) -> zbus::fdo::Result<()> {
-        call_logind("hibernate", self.logind.hibernate())
-    }
-
-    /// The `PowerOff` operation body, without the sender gate.
-    fn op_power_off(&self) -> zbus::fdo::Result<()> {
-        call_logind("power_off", self.logind.power_off())
-    }
-
-    /// The `Reboot` operation body, without the sender gate.
-    fn op_reboot(&self) -> zbus::fdo::Result<()> {
-        call_logind("reboot", self.logind.reboot())
-    }
-
-    /// The `LogOut` operation body, without the sender gate.
-    fn op_log_out(&self) -> zbus::fdo::Result<()> {
-        if self.wm.quit() {
-            return Ok(());
-        }
-        tracing::warn!("org.icedtea.Session.LogOut failed: compositor unreachable");
-        Err(zbus::fdo::Error::Failed(
-            "log out failed: compositor unreachable".to_string(),
-        ))
+    /// The body of the power operations, without the sender gate. An error says whether it may
+    /// still happen: `TimedOut` is that it does not, and `NoReply` that logind has it.
+    fn op_power(&self, action: PowerAction, until: Expiry) -> zbus::fdo::Result<()> {
+        self.logind.power(action, until).map_err(|err| {
+            let member = action.member();
+            tracing::warn!(%err, member, "org.icedtea.Session logind call failed");
+            let what = format!("{member} failed: {err}");
+            match err.kind() {
+                io::ErrorKind::TimedOut => zbus::fdo::Error::TimedOut(what),
+                io::ErrorKind::WouldBlock => zbus::fdo::Error::NoReply(what),
+                _ => zbus::fdo::Error::Failed(what),
+            }
+        })
     }
 }
 
@@ -522,9 +498,6 @@ mod tests {
                 .pop_front()
                 .unwrap_or(self.fallback)
         }
-        fn quit(&self) -> bool {
-            true
-        }
     }
 
     fn scripted_service(states: impl IntoIterator<Item = LockState>) -> SessionInterface {
@@ -547,7 +520,7 @@ mod tests {
     /// A [`Logind`] whose every fallible operation fails, to prove the service
     /// turns a failed logind call into a D-Bus error reply rather than a
     /// success reply.
-    struct FailingLogind;
+    struct FailingLogind(io::ErrorKind);
 
     impl Logind for FailingLogind {
         fn session_path(&self) -> OwnedObjectPath {
@@ -563,46 +536,8 @@ mod tests {
         fn unlock(&self) -> io::Result<()> {
             Err(io::Error::other("logind unavailable"))
         }
-        fn suspend(&self) -> io::Result<()> {
-            Err(io::Error::other("logind unavailable"))
-        }
-        fn hibernate(&self) -> io::Result<()> {
-            Err(io::Error::other("logind unavailable"))
-        }
-        fn power_off(&self) -> io::Result<()> {
-            Err(io::Error::other("logind unavailable"))
-        }
-        fn reboot(&self) -> io::Result<()> {
-            Err(io::Error::other("logind unavailable"))
-        }
-    }
-
-    /// `LogOut()` must reach the compositor's `Quit()` exactly once — not zero
-    /// (the session never ends) and not twice (a double logout).
-    #[test]
-    fn log_out_forwards_exactly_once_to_quit() {
-        let (iface, _logind, wm) = service(false);
-        iface.op_log_out().expect("recording wm accepts quit");
-        assert_eq!(wm.calls(), vec![WmCall::Quit]);
-    }
-
-    /// A compositor that refuses `Quit` (unreachable/dead bus) must be an error
-    /// reply: the CLI's `logout` then exits non-zero instead of reporting a
-    /// logout that never happened.
-    #[test]
-    fn log_out_is_an_error_reply_when_the_compositor_refuses() {
-        let iface = SessionInterface::new(
-            Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1")),
-            Arc::new(RecordingWm::with_quit_result(false, false)),
-        );
-        match iface.op_log_out() {
-            Err(zbus::fdo::Error::Failed(message)) => {
-                assert!(
-                    message.contains("log out"),
-                    "names the operation: {message}"
-                );
-            }
-            other => panic!("expected fdo::Error::Failed, got {other:?}"),
+        fn power(&self, _: PowerAction, _: Expiry) -> io::Result<()> {
+            Err(self.0.into())
         }
     }
 
@@ -639,31 +574,25 @@ mod tests {
     }
 
     #[test]
-    fn suspend_calls_logind_once() {
-        let (iface, logind, _wm) = service(false);
-        iface.op_suspend().expect("recording logind succeeds");
-        assert_eq!(logind.calls(), vec![LogindCall::Suspend]);
-    }
-
-    #[test]
-    fn hibernate_calls_logind_once() {
-        let (iface, logind, _wm) = service(false);
-        iface.op_hibernate().expect("recording logind succeeds");
-        assert_eq!(logind.calls(), vec![LogindCall::Hibernate]);
-    }
-
-    #[test]
-    fn power_off_calls_logind_once() {
-        let (iface, logind, _wm) = service(false);
-        iface.op_power_off().expect("recording logind succeeds");
-        assert_eq!(logind.calls(), vec![LogindCall::PowerOff]);
-    }
-
-    #[test]
-    fn reboot_calls_logind_once() {
-        let (iface, logind, _wm) = service(false);
-        iface.op_reboot().expect("recording logind succeeds");
-        assert_eq!(logind.calls(), vec![LogindCall::Reboot]);
+    fn each_power_action_calls_logind_once_while_it_is_expected() {
+        for action in [
+            PowerAction::Suspend,
+            PowerAction::Hibernate,
+            PowerAction::PowerOff,
+            PowerAction::Reboot,
+        ] {
+            let (iface, logind, _wm) = service(false);
+            let late = iface.op_power(action, Expiry::after(Duration::ZERO));
+            assert!(
+                matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
+                "{late:?}"
+            );
+            assert_eq!(logind.calls(), []);
+            iface
+                .op_power(action, Expiry::of_now())
+                .expect("recording logind succeeds");
+            assert_eq!(logind.calls(), [LogindCall::Power(action)]);
+        }
     }
 
     #[test]
@@ -680,14 +609,16 @@ mod tests {
     /// non-zero instead of reporting a power action that never happened.
     #[test]
     fn a_failing_logind_call_is_reported_as_an_fdo_error_reply() {
-        let iface =
-            SessionInterface::new(Arc::new(FailingLogind), Arc::new(RecordingWm::new(false)));
+        let iface = SessionInterface::new(
+            Arc::new(FailingLogind(io::ErrorKind::Other)),
+            Arc::new(RecordingWm::new(false)),
+        );
         for (operation, result) in [
             ("lock", iface.op_lock()),
-            ("suspend", iface.op_suspend()),
-            ("hibernate", iface.op_hibernate()),
-            ("power_off", iface.op_power_off()),
-            ("reboot", iface.op_reboot()),
+            (
+                "Reboot",
+                iface.op_power(PowerAction::Reboot, Expiry::of_now()),
+            ),
         ] {
             match result {
                 Err(zbus::fdo::Error::Failed(message)) => {
@@ -699,6 +630,25 @@ mod tests {
                 other => panic!("{operation}: expected fdo::Error::Failed, got {other:?}"),
             }
         }
+    }
+
+    /// Whoever asked has to know whether it may still happen.
+    // Mutation check: take one for the other.
+    #[test]
+    fn a_power_action_that_failed_says_whether_it_may_still_happen() {
+        let fails_as = |kind| {
+            let logind = Arc::new(FailingLogind(kind));
+            let iface = SessionInterface::new(logind, Arc::new(RecordingWm::new(false)));
+            let failed = iface.op_power(PowerAction::Reboot, Expiry::of_now());
+            failed.expect_err("it fails")
+        };
+        let over = fails_as(io::ErrorKind::TimedOut);
+        assert!(matches!(over, zbus::fdo::Error::TimedOut(_)), "{over:?}");
+        let unknown = fails_as(io::ErrorKind::WouldBlock);
+        assert!(
+            matches!(unknown, zbus::fdo::Error::NoReply(_)),
+            "{unknown:?}"
+        );
     }
 
     /// Pin the wire surface: every spec method is exposed under its PascalCase
@@ -716,7 +666,6 @@ mod tests {
             "Hibernate",
             "PowerOff",
             "Reboot",
-            "LogOut",
             "IsLocked",
         ] {
             assert!(

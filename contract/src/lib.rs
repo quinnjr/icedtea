@@ -1,19 +1,17 @@
 pub mod clipboard;
 pub mod event;
+pub mod expiry;
 pub mod notifications;
 pub mod pixels;
 pub mod types;
 
-/// What `icedtea-session <request>` exits with when an earlier one of the same kind still waits
-/// for the session daemon: that may still be done, and this one was not asked for as well.
+/// What `icedtea-session <request>` exits with when there is no answer yet, and it may still be
+/// done: an earlier one of the same kind waits, or logind has it.
 pub const SESSION_CLI_NO_ANSWER: u8 = 75;
 
-/// What it exits with when there was no answer in time and the request, which was not for a
-/// lock, is withdrawn: it is not done any more.
+/// What it exits with when the request, which was not for a lock, is over: it is not done any
+/// more.
 pub const SESSION_CLI_GAVE_UP: u8 = 76;
-
-/// How long a request to end or suspend the session is good for. Nobody expects it after that.
-pub const POWER_REQUEST_LASTS: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
@@ -60,6 +58,8 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   and `LockCount()->(u)`, by which to tell whether that one has locked.
 ///   `IsLocked` and `SessionLockChanged(true)` wait until no screen shows the
 ///   desktop any more; `LockScreen` tells of the lock from its request on.
+/// * `9` -- `Quit(t)`: until when it holds (an [`Expiry`]). A client from before is refused, as
+///   the session could end long after it asked. It answers when the session is about to end.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -67,7 +67,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 8;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 9;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides
@@ -95,6 +95,7 @@ impl LockScreenState {
 
 pub use clipboard::{CLIP_BUS_NAME, CLIP_PATH, ClipEntry, ClipKind};
 pub use event::{Event, SeqEvent};
+pub use expiry::{Expiry, POWER_REQUEST_LASTS};
 pub use notifications::{
     CloseReason, DEFAULT_ACTION, Icon, MAX_NOTIFICATIONS, NOTIF_BUS_NAME, NOTIF_PATH, Notification,
     NotificationAction, NotificationKey, Urgency,

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use icedtea_registry::bus::PATIENCE;
+use icedtea_contract::Expiry;
+use icedtea_registry::bus::{PATIENCE, within};
 use icedtea_registry::signals::{Heard, Signals};
 use icedtea_registry_schema::power::inhibitor_holds_for;
 use zbus::Message;
@@ -103,11 +104,6 @@ trait Manager {
         mode: &str,
     ) -> zbus::Result<zbus::zvariant::OwnedFd>;
 
-    fn suspend(&self, interactive: bool) -> zbus::Result<()>;
-    fn hibernate(&self, interactive: bool) -> zbus::Result<()>;
-    fn power_off(&self, interactive: bool) -> zbus::Result<()>;
-    fn reboot(&self, interactive: bool) -> zbus::Result<()>;
-
     #[zbus(property(emits_changed_signal = "false"), name = "InhibitDelayMaxUSec")]
     fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
 }
@@ -180,7 +176,10 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
                         session_id,
                         "XDG_SESSION_ID lookup failed; falling back to the pid-derived session"
                     );
-                    return conn.get_session_by_pid(pid);
+                    let by_pid = conn.get_session_by_pid(pid);
+                    // logind may know that session all the same, if it could not say so now.
+                    let is_open = !is_login_gone(&err);
+                    return by_pid.map_err(|by_pid| if is_open { err } else { by_pid });
                 }
             };
             match conn.get_session_by_pid(pid) {
@@ -200,6 +199,20 @@ pub fn resolve_session<C: SessionResolver + ?Sized>(
     }
 }
 
+/// What the daemon exits with when its login session is gone. Its unit ends the desktop then:
+/// nothing can lock it any more.
+pub const LOGIN_GONE: u8 = 78;
+
+/// Whether logind says that there is no such login session, and not only that it cannot tell.
+#[must_use]
+pub fn is_login_gone(err: &zbus::Error) -> bool {
+    let zbus::Error::MethodError(name, ..) = err else {
+        return false;
+    };
+    let kind = name.strip_prefix("org.freedesktop.login1.");
+    matches!(kind, Some("NoSuchSession" | "NoSessionForPID"))
+}
+
 /// The `logind` operations the session daemon performs. Abstracted so the
 /// service/policy layers depend on behavior a test can record rather than a
 /// live system bus.
@@ -216,10 +229,38 @@ pub trait Logind {
     }
     fn lock(&self) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
-    fn suspend(&self) -> io::Result<()>;
-    fn hibernate(&self) -> io::Result<()>;
-    fn power_off(&self) -> io::Result<()>;
-    fn reboot(&self) -> io::Result<()>;
+    /// Have the machine do `action`, unless the request for it is over by now, which is
+    /// [`io::ErrorKind::TimedOut`]. [`io::ErrorKind::WouldBlock`] is that logind has it and did
+    /// not answer until then: it may still do it.
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()>;
+}
+
+/// What logind does with the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Suspend,
+    Hibernate,
+    PowerOff,
+    Reboot,
+}
+
+impl PowerAction {
+    /// The method for it, of logind as well as of this daemon.
+    #[must_use]
+    pub fn member(self) -> &'static str {
+        match self {
+            Self::Suspend => "Suspend",
+            Self::Hibernate => "Hibernate",
+            Self::PowerOff => "PowerOff",
+            Self::Reboot => "Reboot",
+        }
+    }
+}
+
+/// How long there is for a request, or that it is over.
+fn time_left(until: Expiry) -> io::Result<Duration> {
+    let over = || io::Error::new(io::ErrorKind::TimedOut, "it was asked for too long ago");
+    until.left().ok_or_else(over)
 }
 
 /// The `"sleep"` delay inhibitor, held as a `Drop` guard. Closing the fd is
@@ -278,8 +319,8 @@ impl Drop for PowerKeyInhibitor {
     }
 }
 
-/// How the system bus is opened.
-type Connect = dyn Fn() -> zbus::Result<Connection> + Send + Sync;
+/// How the system bus is opened, with this limit for each call.
+type Connect = dyn Fn(Duration) -> zbus::Result<Connection> + Send + Sync;
 
 /// The production [`Logind`] over the system bus.
 pub struct ZbusLogind {
@@ -295,9 +336,9 @@ impl ZbusLogind {
     /// `Err` if the bus is unavailable or no session can be resolved — the
     /// binary treats that as fatal.
     pub fn connect(xdg_session_id: Option<&str>, pid: u32) -> zbus::Result<Self> {
-        let connect = || {
+        let connect = |limit| {
             let bus = zbus::connection::Builder::system()?;
-            icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)
+            icedtea_registry::bus::connect(bus, limit)
         };
         Self::with_connections(connect, xdg_session_id, pid)
     }
@@ -305,11 +346,11 @@ impl ZbusLogind {
     /// Resolve the session over the bus that `connect` opens, for this and for each power
     /// action.
     pub fn with_connections(
-        connect: impl Fn() -> zbus::Result<Connection> + Send + Sync + 'static,
+        connect: impl Fn(Duration) -> zbus::Result<Connection> + Send + Sync + 'static,
         xdg_session_id: Option<&str>,
         pid: u32,
     ) -> zbus::Result<Self> {
-        let conn = connect()?;
+        let conn = connect(LOGIND_CALL_TIMEOUT)?;
         let session_path = resolve_session(&conn, xdg_session_id, pid)?;
         Ok(Self {
             conn,
@@ -325,21 +366,10 @@ impl ZbusLogind {
     }
 
     fn manager(&self) -> zbus::Result<ManagerProxyBlocking<'_>> {
-        manager_on(&self.conn)
-    }
-
-    /// `act` over a connection that is there only as long as it is waited for. A logind that
-    /// hangs and goes on later refuses it: it asks the bus who called.
-    fn power_action(
-        &self,
-        act: impl FnOnce(&ManagerProxyBlocking<'_>) -> zbus::Result<()>,
-    ) -> io::Result<()> {
-        let conn = (self.connect)().map_err(io::Error::other)?;
-        let done = manager_on(&conn).and_then(|manager| act(&manager));
-        if let Err(err) = conn.close() {
-            tracing::warn!(%err, "a power action may still be asked for");
-        }
-        done.map_err(io::Error::other)
+        // To fill the cache takes a call that has no time limit.
+        ManagerProxyBlocking::builder(&self.conn)
+            .cache_properties(CacheProperties::No)
+            .build()
     }
 
     fn session(&self) -> zbus::Result<SessionProxyBlocking<'_>> {
@@ -347,13 +377,6 @@ impl ZbusLogind {
             .path(self.session_path.clone())?
             .build()
     }
-}
-
-fn manager_on(conn: &Connection) -> zbus::Result<ManagerProxyBlocking<'_>> {
-    // To fill the cache takes a call that has no time limit.
-    ManagerProxyBlocking::builder(conn)
-        .cache_properties(CacheProperties::No)
-        .build()
 }
 
 impl Logind for ZbusLogind {
@@ -394,20 +417,25 @@ impl Logind for ZbusLogind {
             .map_err(io::Error::other)
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        self.power_action(|manager| manager.suspend(POWER_ACTION_INTERACTIVE))
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        self.power_action(|manager| manager.hibernate(POWER_ACTION_INTERACTIVE))
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        self.power_action(|manager| manager.power_off(POWER_ACTION_INTERACTIVE))
-    }
-
-    fn reboot(&self) -> io::Result<()> {
-        self.power_action(|manager| manager.reboot(POWER_ACTION_INTERACTIVE))
+    /// Over a connection of its own: zbus has one limit for all calls of a connection, and that
+    /// for the others is far too short to ask polkit in. It also ends with the wait, and logind
+    /// refuses who has left when it gets to them. What is left is a logind that was at it
+    /// already.
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+        let conn = (self.connect)(Duration::MAX).map_err(io::Error::other)?;
+        // To connect may have taken a while.
+        let left = time_left(until)?;
+        let (name, iface) = (Some(LOGIND_BUS_NAME), Some(MANAGER_IFACE));
+        let (member, body) = (action.member(), &POWER_ACTION_INTERACTIVE);
+        let call = conn
+            .inner()
+            .call_method(name, MANAGER_PATH, iface, member, body);
+        let done = within(left, call);
+        let _ = conn.close();
+        match done {
+            Some(done) => done.map(|_| ()).map_err(io::Error::other),
+            None => Err(io::ErrorKind::WouldBlock.into()),
+        }
     }
 }
 
@@ -427,10 +455,7 @@ pub enum LogindCall {
     },
     Lock,
     Unlock,
-    Suspend,
-    Hibernate,
-    PowerOff,
-    Reboot,
+    Power(PowerAction),
 }
 
 /// A test hook invoked synchronously when [`RecordingLogind::lock`] runs,
@@ -644,23 +669,9 @@ impl Logind for RecordingLogind {
         Ok(())
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        self.record(LogindCall::Suspend);
-        Ok(())
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        self.record(LogindCall::Hibernate);
-        Ok(())
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        self.record(LogindCall::PowerOff);
-        Ok(())
-    }
-
-    fn reboot(&self) -> io::Result<()> {
-        self.record(LogindCall::Reboot);
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+        time_left(until)?;
+        self.record(LogindCall::Power(action));
         Ok(())
     }
 }
@@ -674,6 +685,8 @@ pub enum LogindSignal {
     Lock,
     /// `Session.Unlock()` on this session.
     Unlock,
+    /// `Manager.SessionRemoved(id, path)`, of any session.
+    SessionRemoved,
 }
 
 /// Classify an incoming logind signal from its interface, member, and object
@@ -688,6 +701,7 @@ pub fn classify_signal(
 ) -> Option<LogindSignal> {
     match (interface, member) {
         (Some(MANAGER_IFACE), Some("PrepareForSleep")) => Some(LogindSignal::PrepareForSleep),
+        (Some(MANAGER_IFACE), Some("SessionRemoved")) => Some(LogindSignal::SessionRemoved),
         (Some("org.freedesktop.login1.Session"), Some("Lock")) if path == Some(session_path) => {
             Some(LogindSignal::Lock)
         }
@@ -710,6 +724,8 @@ pub trait LogindEvents: Send + Sync {
     fn lock(&self);
     /// An explicit `Session.Unlock`.
     fn unlock(&self);
+    /// This login session is no more.
+    fn login_is_gone(&self);
 }
 
 /// A shared [`LogindEvents`] sink.
@@ -932,6 +948,12 @@ fn tell(message: &Message, session_path: &str, events: &dyn LogindEvents) -> boo
         },
         Some(LogindSignal::Lock) => events.lock(),
         Some(LogindSignal::Unlock) => events.unlock(),
+        Some(LogindSignal::SessionRemoved) => {
+            let removed = message.body().deserialize::<(String, OwnedObjectPath)>();
+            if removed.is_ok_and(|(_, path)| path.as_str() == session_path) {
+                events.login_is_gone();
+            }
+        }
         None => {}
     }
     false
@@ -1037,7 +1059,8 @@ mod tests {
             .with_hint_lookup_error("NoSuchSession")
             .with_pid_lookup_error("NoSuchProcess");
         let err = resolve_session(&logind, Some("c1"), 4242).expect_err("both lookups fail");
-        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchProcess"));
+        // Which is not that there is no such session.
+        assert!(matches!(err, zbus::Error::Failure(message) if message == "NoSuchSession"));
     }
 
     #[test]
@@ -1052,10 +1075,8 @@ mod tests {
             .expect("inhibit returns an fd");
         logind.lock().expect("lock");
         logind.unlock().expect("unlock");
-        logind.suspend().expect("suspend");
-        logind.hibernate().expect("hibernate");
-        logind.power_off().expect("power off");
-        logind.reboot().expect("reboot");
+        let power = logind.power(PowerAction::Suspend, Expiry::of_now());
+        power.expect("suspend");
         assert_eq!(
             logind.calls(),
             vec![
@@ -1066,10 +1087,7 @@ mod tests {
                 },
                 LogindCall::Lock,
                 LogindCall::Unlock,
-                LogindCall::Suspend,
-                LogindCall::Hibernate,
-                LogindCall::PowerOff,
-                LogindCall::Reboot,
+                LogindCall::Power(PowerAction::Suspend),
             ]
         );
     }

@@ -23,10 +23,30 @@ const SESSION_PATH: &str = "/org/freedesktop/login1/session/c1";
 #[derive(Default, Clone)]
 struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
 
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.login1")]
+enum LoginError {
+    #[zbus(error)]
+    Zbus(zbus::Error),
+    NoSuchSession(String),
+    NoSessionForPID(String),
+    Busy(String),
+}
+
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
-    fn get_session(&self, _id: &str) -> OwnedObjectPath {
-        SESSION_PATH.try_into().expect("a path")
+    fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LoginError> {
+        match id {
+            "gone" => Err(LoginError::NoSuchSession(String::new())),
+            "busy" => Err(LoginError::Busy(String::new())),
+            _ => Ok(SESSION_PATH.try_into().expect("a path")),
+        }
+    }
+
+    /// The daemon is a service of the user manager, which is in no session.
+    #[zbus(name = "GetSessionByPID")]
+    fn get_session_by_pid(&self, _pid: u32) -> Result<OwnedObjectPath, LoginError> {
+        Err(LoginError::NoSessionForPID(String::new()))
     }
 
     async fn inhibit(
@@ -83,13 +103,17 @@ impl Closes {
     }
 }
 
-/// A compositor whose screen is not locked.
-struct Unlocked;
+/// A compositor that has a lock, though a screen may still show the desktop.
+struct Locking(Arc<AtomicBool>);
 
 #[zbus::interface(name = "org.icedtea.Compositor")]
-impl Unlocked {
+impl Locking {
     fn lock_screen(&self) -> (bool, u8) {
-        (false, 0)
+        (true, icedtea_contract::LockScreenState::Shown as u8)
+    }
+
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -282,6 +306,47 @@ fn a_second_daemon_leaves_the_locking_to_the_first() {
 
 /// A slow bus is not one without another daemon, nor is each caller on it a stranger.
 // Mutation check: give the claim, or the look at who calls, the limit of the compositor.
+/// Once the login session is gone nothing can lock the desktop. The daemon says so to its unit,
+/// whether it runs then or is started later, but not if logind cannot tell, nor for another
+/// session.
+// Mutation checks: go by any failure, or by none; by what the pid says if the id was not looked
+// up; by the end of any session, or of none.
+#[test]
+fn a_daemon_whose_login_session_is_gone_says_so() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let gone = Some(i32::from(icedtea_session::logind::LOGIN_GONE));
+    for (id, code) in [("gone", gone), ("", gone), ("busy", Some(1))] {
+        let mut daemon = login.command(Stdio::null());
+        let status = daemon.env("XDG_SESSION_ID", id).status().expect("run");
+        assert_eq!(status.code(), code, "{id:?}");
+    }
+
+    let mut daemon = login.start();
+    wait_for("the daemon to run", || login.inhibits() > 0);
+    let removed = |id: &str| {
+        let path = format!("{LOGIND_PATH}/session/{id}");
+        let path = OwnedObjectPath::try_from(path).expect("a path");
+        let manager = "org.freedesktop.login1.Manager";
+        let signal = (None::<&str>, LOGIND_PATH, manager, "SessionRemoved");
+        let (to, at, iface, member) = signal;
+        let sent = login.conn.emit_signal(to, at, iface, member, &(id, path));
+        sent.expect("emit");
+    };
+    removed("c2");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(daemon.0.try_wait().expect("wait").is_none(), "not this one");
+    removed("c1");
+    let mut status = None;
+    wait_for("the daemon to end", || {
+        status = daemon.0.try_wait().expect("wait");
+        status.is_some()
+    });
+    assert_eq!(status.and_then(|status| status.code()), gone);
+}
+
 #[test]
 fn a_slow_bus_is_waited_for() {
     const SLOW: Duration = Duration::from_millis(900);
@@ -306,9 +371,10 @@ fn a_slow_bus_is_waited_for() {
     use icedtea_session::service::{SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
     let name = Some(SESSION_BUS_NAME);
     let (path, interface) = (SESSION_PATH, Some(SESSION_IFACE));
+    let until = icedtea_contract::Expiry::of_now();
     let called = login
         .conn
-        .call_method(name, path, interface, "Suspend", &());
+        .call_method(name, path, interface, "Suspend", &until);
     // The logind here cannot, but it was asked.
     let Err(zbus::Error::MethodError(error, text, _)) = called else {
         panic!("{called:?}");
@@ -658,16 +724,15 @@ fn a_damaged_lock_setting_does_not_switch_the_lock_off() {
 }
 
 /// A request for a lock ended without one, and left a notice that says so. Whatever locks later,
-/// that is over. If it says that a request waits, and that was ended, as with a compositor that
-/// crashed, it is over at once.
-// Mutation checks: leave it to the next request; take it away with an unlock; take away that of
-// a request that waits, or keep that of one which is gone.
+/// that is over once no screen shows the desktop, and not before.
+// Mutation checks: leave it to the next request; go by the lock, or by what is signalled.
 #[test]
 fn a_lock_takes_back_what_an_earlier_request_has_said() {
     let Some(login) = Login::new() else {
         eprintln!("{SKIP_MARKER} no dbus-daemon");
         return;
     };
+    let is_locked = Arc::new(AtomicBool::new(true));
     let closed = Arc::new(Mutex::new(Vec::new()));
     let path = "/org/freedesktop/Notifications";
     let served = login
@@ -676,7 +741,10 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
         .at(path, Closes(Arc::clone(&closed)));
     assert!(served.expect("serve"));
     let path = icedtea_contract::COMPOSITOR_PATH;
-    let served = login.conn.object_server().at(path, Unlocked);
+    let served = login
+        .conn
+        .object_server()
+        .at(path, Locking(Arc::clone(&is_locked)));
     assert!(served.expect("serve"));
     for name in [
         "org.freedesktop.Notifications",
@@ -686,17 +754,15 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
     }
     let notice = login.dir.path().join("icedtea-session-notice");
     let owner = login.conn.unique_name().expect("a name");
-    let mut ended = Command::new("true").spawn().expect("run it");
-    ended.wait().expect("it ends");
-    std::fs::write(&notice, format!("{owner} 4 {}", ended.id())).expect("write");
+    std::fs::write(&notice, format!("{owner} 4")).expect("write");
     let daemon = login.start();
     wait_for("end of the notice", || {
         !closed.lock().expect("lock").is_empty()
     });
     assert_eq!(std::mem::take(&mut *closed.lock().expect("lock")), [4]);
     drop(daemon);
-    let waits = format!("{owner} 5 {}", std::process::id());
-    std::fs::write(&notice, waits).expect("write");
+    is_locked.store(false, Ordering::SeqCst);
+    std::fs::write(&notice, format!("{owner} 5")).expect("write");
     let before = login.inhibits();
     let _daemon = login.start();
     wait_for("inhibitors", || login.inhibits() == before + 2);
@@ -712,11 +778,12 @@ fn a_lock_takes_back_what_an_earlier_request_has_said() {
             .emit_signal(None::<&str>, path, iface, "SessionLockChanged", &news);
         sent.expect("emit");
     };
-    for _ in 0..20 {
-        changed(false);
+    for i in 0..20 {
+        changed(i % 2 == 0);
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(closed.lock().expect("lock").is_empty(), "it is not locked");
+    is_locked.store(true, Ordering::SeqCst);
     wait_for("end of the notice", || {
         changed(true);
         !closed.lock().expect("lock").is_empty()

@@ -512,22 +512,21 @@ fn is_executable(path: &Path) -> bool {
 
 /// The exact CLI invocation a [`PowerAction`] runs: program plus subcommand.
 ///
-/// `Logout` is `None`: it takes the compositor quit path (no CLI). Every
-/// other action calls the A3 `icedtea-session` helper, which forwards to
-/// `org.icedtea.Session` over the session bus. The program is the absolute
+/// Each action calls the A3 `icedtea-session` helper, which forwards to
+/// `org.icedtea.Session`, or for `Logout` to the compositor, over the session bus. The program is the absolute
 /// path resolved once by [`session_cli_program`] (falling back to the bare
 /// name only when the binary is not installed), so a privileged action never
 /// depends on the `PATH` in effect at click time.
 #[must_use]
-pub fn power_argv(action: PowerAction) -> Option<(&'static str, &'static [&'static str])> {
-    let program = session_cli_program();
-    match action {
-        PowerAction::Lock => Some((program, &["lock"])),
-        PowerAction::Logout => None,
-        PowerAction::Suspend => Some((program, &["suspend"])),
-        PowerAction::Reboot => Some((program, &["reboot"])),
-        PowerAction::PowerOff => Some((program, &["poweroff"])),
-    }
+pub fn power_argv(action: PowerAction) -> (&'static str, &'static [&'static str]) {
+    let args: &[&str] = match action {
+        PowerAction::Lock => &["lock"],
+        PowerAction::Logout => &["logout"],
+        PowerAction::Suspend => &["suspend"],
+        PowerAction::Reboot => &["reboot"],
+        PowerAction::PowerOff => &["poweroff"],
+    };
+    (session_cli_program(), args)
 }
 
 /// The launcher status line for a failed [`PowerAction`]: it names the
@@ -550,14 +549,15 @@ pub(crate) fn power_name(action: PowerAction) -> &'static str {
     }
 }
 
-/// What to say if there was no answer in time: the request is withdrawn.
+/// What to say if there was no answer in time: it is not done any more.
 #[must_use]
 pub fn power_timeout_message(action: PowerAction) -> String {
     let name = power_name(action);
     format!("No answer to {name}. It was given up")
 }
 
-/// What to say if an earlier one of the same kind still waits, as somebody else's.
+/// What to say if an earlier one of the same kind still waits, as somebody else's, or if logind
+/// has it and does not say.
 #[must_use]
 pub fn power_earlier_message(action: PowerAction) -> String {
     let name = power_name(action);
@@ -1140,11 +1140,12 @@ mod tests {
     fn power_argv_matches_the_session_cli_contract() {
         for (action, subcommand) in [
             (PowerAction::Lock, "lock"),
+            (PowerAction::Logout, "logout"),
             (PowerAction::Suspend, "suspend"),
             (PowerAction::Reboot, "reboot"),
             (PowerAction::PowerOff, "poweroff"),
         ] {
-            let (program, args) = power_argv(action).expect("a session-CLI invocation");
+            let (program, args) = power_argv(action);
             assert_eq!(
                 args,
                 [subcommand].as_slice(),
@@ -1160,11 +1161,6 @@ mod tests {
                  or the bare name when not, got {program:?}"
             );
         }
-        assert_eq!(
-            power_argv(PowerAction::Logout),
-            None,
-            "logout takes the compositor quit path, never a shell-out"
-        );
     }
 
     /// The resolution rule: the first executable of the name wins, an

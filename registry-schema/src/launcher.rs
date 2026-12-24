@@ -14,6 +14,7 @@ use icedtea_registry::{Batch, KeySpec, Registry, RegistryError, Tag, Value};
 
 use crate::{as_record_list, as_str, as_str_list, as_u64, fixed, spec};
 
+pub const ROOT: &str = "/org/icedtea/launcher";
 pub const PINNED: &str = "/org/icedtea/launcher/pinned";
 /// App ids pinned to the taskbar, in pin order.
 pub const TASKBAR_PINNED: &str = "/org/icedtea/launcher/taskbar_pinned";
@@ -159,7 +160,29 @@ fn commit(reg: &Registry, batch: Batch) -> Result<Vec<String>, RegistryError> {
     Err(RegistryError::Stale)
 }
 
+/// Takes one part of the second into the first.
+type TakePart = fn(&mut LauncherConfig, &LauncherConfig);
+
 impl LauncherConfig {
+    /// The parts that are changed and saved one without the other.
+    pub const PARTS: [TakePart; 4] = [
+        |to, from| to.pinned.clone_from(&from.pinned),
+        |to, from| to.tile_groups.clone_from(&from.tile_groups),
+        |to, from| to.recency.clone_from(&from.recency),
+        |to, from| to.taskbar_pinned.clone_from(&from.taskbar_pinned),
+    ];
+
+    /// Take in the parts that are not the same in `now` as they were `before`.
+    pub fn take_changes(&mut self, before: &LauncherConfig, now: &LauncherConfig) {
+        for take in Self::PARTS {
+            let mut changed = before.clone();
+            take(&mut changed, now);
+            if changed != *before {
+                take(self, now);
+            }
+        }
+    }
+
     pub fn load(reg: &Registry) -> Result<LauncherConfig, RegistryError> {
         let recency = crate::rows(reg, RECENCY_ROOT, |_, row, path| recency_of(&row, path))?
             .into_iter()

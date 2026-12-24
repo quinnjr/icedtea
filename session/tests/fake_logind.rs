@@ -19,10 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::Expiry;
 use icedtea_session::flow::LockFlow;
 use icedtea_session::logind::{
     INHIBIT_DELAY_MAX, INHIBIT_MARGIN, INHIBIT_WHO, InhibitMode, LOGIND_CALL_TIMEOUT, Logind,
-    LogindEvents, SharedLogindEvents, SleepInhibitor, ZbusLogind, run_signal_loop_on,
+    LogindEvents, PowerAction, SharedLogindEvents, SleepInhibitor, ZbusLogind, run_signal_loop_on,
 };
 use icedtea_session::wm_client::RecordingWm;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
@@ -214,9 +215,9 @@ impl FakeLogind {
     /// A `ZbusLogind` whose discovery and calls go to this fake.
     fn logind(&self, xdg_session_id: Option<&str>, pid: u32) -> ZbusLogind {
         let address = self.bus.address.clone();
-        let connect = move || {
+        let connect = move |limit| {
             zbus::blocking::connection::Builder::address(address.as_str())?
-                .method_timeout(LOGIND_CALL_TIMEOUT)
+                .method_timeout(limit)
                 .build()
         };
         ZbusLogind::with_connections(connect, xdg_session_id, pid)
@@ -288,6 +289,10 @@ impl LogindEvents for RecordingEvents {
 
     fn unlock(&self) {
         self.unlocks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn login_is_gone(&self) {
+        panic!("no login session is ended here");
     }
 }
 
@@ -411,10 +416,17 @@ fn power_actions_are_non_interactive_on_the_wire() {
         return;
     };
     let logind = fake.logind(None, 4242);
-    logind.suspend().expect("suspend");
-    logind.hibernate().expect("hibernate");
-    logind.power_off().expect("power off");
-    logind.reboot().expect("reboot");
+    fake.clear_calls();
+    for action in [
+        PowerAction::Suspend,
+        PowerAction::Hibernate,
+        PowerAction::PowerOff,
+        PowerAction::Reboot,
+    ] {
+        logind.power(action, Expiry::of_now()).expect("it answers");
+    }
+    let calls = ["suspend", "hibernate", "power_off", "reboot"];
+    assert_eq!(fake.calls(), calls.map(|call| format!("{call}(false)")));
 
     let seen = fake
         .recorded
@@ -429,8 +441,52 @@ fn power_actions_are_non_interactive_on_the_wire() {
     );
 }
 
-/// A logind that goes on after it was given up on does not do then what the user was told has
-/// failed.
+/// polkit may take its time. That is no reason to call it a failure.
+// Mutation check: give logind no longer than for any other call.
+#[test]
+fn a_logind_that_takes_its_time_is_waited_for() {
+    let Some(fake) = fake_logind("a_logind_that_takes_its_time_is_waited_for") else {
+        return;
+    };
+    let logind = fake.logind(None, 4242);
+    fake.recorded.stalls.store(true, Ordering::SeqCst);
+    let recorded = Arc::clone(&fake.recorded);
+    std::thread::spawn(move || {
+        std::thread::sleep(LOGIND_CALL_TIMEOUT * 2);
+        recorded.stalls.store(false, Ordering::SeqCst);
+    });
+    logind
+        .power(PowerAction::Reboot, Expiry::of_now())
+        .expect("it answers in time");
+}
+
+/// The bus takes longer to let us in than the request holds. logind never hears of it.
+// Mutation check: look at the time before that.
+#[test]
+fn nothing_is_asked_of_logind_once_the_request_is_over() {
+    let Some(fake) = fake_logind("nothing_is_asked_of_logind_once_the_request_is_over") else {
+        return;
+    };
+    let address = fake.bus.address.clone();
+    let delay = Duration::from_millis(300);
+    let connect = move |limit| {
+        std::thread::sleep(delay);
+        zbus::blocking::connection::Builder::address(address.as_str())?
+            .method_timeout(limit)
+            .build()
+    };
+    let logind = ZbusLogind::with_connections(connect, None, 4242).expect("the session");
+    fake.clear_calls();
+    let late = logind.power(PowerAction::Suspend, Expiry::after(delay / 2));
+    assert_eq!(
+        late.expect_err("too late").kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert_eq!(fake.calls(), Vec::<String>::new());
+}
+
+/// A logind that goes on after that was over does not do it then, though it has the call: it
+/// asks who called, and they have left.
 // Mutation check: ask over the connection that stays.
 #[test]
 fn a_logind_that_goes_on_late_refuses_the_power_action() {
@@ -440,8 +496,14 @@ fn a_logind_that_goes_on_late_refuses_the_power_action() {
     let logind = fake.logind(None, 4242);
     fake.recorded.stalls.store(true, Ordering::SeqCst);
     fake.clear_calls();
-    logind.reboot().expect_err("it stalls");
+    let until = Expiry::after(Duration::from_millis(300));
+    let unknown = logind.power(PowerAction::Reboot, until);
+    assert_eq!(
+        unknown.expect_err("it stalls").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     fake.recorded.stalls.store(false, Ordering::SeqCst);
+    logind.lock().expect("other calls go on");
     let start = Instant::now();
     while fake.calls().is_empty() {
         assert!(start.elapsed() < Duration::from_secs(20), "nothing came");

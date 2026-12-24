@@ -138,7 +138,8 @@ fn a_headless_compositor_boots_runs_and_stops() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -237,7 +238,8 @@ fn a_dbus_command_wakes_an_idle_loop_via_its_wake_pipe() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&wake_write);
     });
@@ -309,14 +311,15 @@ fn a_config_reload_wakes_an_idle_loop_via_its_wake_pipe() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let mut reloaded = icedtea_registry_schema::default_config();
         reloaded.workspace_names = vec!["alpha".into(), "beta".into(), "gamma".into()];
-        let _ = reload_tx.send(reloaded);
+        let _ = reload_tx.send(Some(reloaded));
         icedtea_compositor::backend::wake(&reload_wake_write);
 
         // Bounded backstop: give the loop time to wake, drain, and apply
         // the reload before asking it to stop.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -405,7 +408,8 @@ fn wallpaper_decode_wake_pipe_survives_the_worker_thread_exiting() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });
@@ -1008,7 +1012,8 @@ fn a_decoded_wallpaper_gets_one_buffer_node_per_output() {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let _ = cmd_tx.send(icedtea_compositor::dbus::DbCommand::Quit(
-            std::time::Instant::now(),
+            icedtea_contract::Expiry::of_now(),
+            crossbeam_channel::bounded(1).0,
         ));
         icedtea_compositor::backend::wake(&cmd_wake_write);
     });

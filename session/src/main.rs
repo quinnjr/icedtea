@@ -5,15 +5,20 @@
 //! the logind signal/inhibitor flow, and (when `lock_idle_timeout_ms` is set)
 //! starts the `ext_idle_notifier_v1` idle→lock client. With a subcommand
 //! (`lock`, `suspend`, `hibernate`, `poweroff`, `reboot`, `logout`) it is a
-//! thin CLI that calls the matching `org.icedtea.Session` method over the
-//! session bus and exits — non-zero when no daemon is there, never a panic.
+//! thin CLI that calls the matching `org.icedtea.Session` method, or for
+//! `logout` the compositor's `Quit`, over the session bus and exits — non-zero
+//! when no daemon is there, never a panic.
 
 use std::fs::{File, TryLockError};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::{
+    COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, POWER_REQUEST_LASTS,
+    SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+};
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::{LOCKING, LockFlow};
@@ -23,8 +28,7 @@ use icedtea_session::notice::{self, Trouble};
 use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
-use icedtea_session::wm_client::{LockScreen, WmClient as _, ZbusWmClient};
-use zbus::blocking::Connection;
+use icedtea_session::wm_client::{WmClient as _, ZbusWmClient};
 
 fn main() -> ExitCode {
     // Install the subscriber before anything else, including the CLI path:
@@ -51,8 +55,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Map a CLI subcommand to its `org.icedtea.Session` wire member. `None` for
-/// anything the daemon's surface does not name.
+/// Map a CLI subcommand to its wire member, of `org.icedtea.Session` or the
+/// compositor. `None` for anything that neither names.
 fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
     Some(match subcommand {
         "lock" => "Lock",
@@ -60,7 +64,7 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
         "hibernate" => "Hibernate",
         "poweroff" => "PowerOff",
         "reboot" => "Reboot",
-        "logout" => "LogOut",
+        "logout" => "Quit",
         _ => return None,
     })
 }
@@ -68,24 +72,14 @@ fn parse_subcommand(subcommand: &str) -> Option<&'static str> {
 /// The CLI: one method call, then exit. Every failure — no bus, no daemon, a
 /// rejected call — is a non-zero exit and a log line, never a panic. The
 /// method's reply (if any) is ignored; the side effect is the point.
-///
-/// The daemon asks the bus who it is that calls, and refuses one that has left by the time it
-/// gets to the call. So a request is there for as long as its connection is. One for a lock
-/// stays until there is an answer, or the daemon is gone: it does no harm when it comes late.
-/// Any other is withdrawn after [`GIVE_UP`]: nobody expects the machine to go off by then.
 fn call_session(member: &'static str) -> ExitCode {
-    let started = Instant::now();
-    let is_lock = member == "Lock";
     // Held for as long as this one waits. The daemon would do a second request after the first,
-    // and lock again when the user has unlocked by then.
+    // and lock or suspend again when the user is back by then.
     let waits = match only_one(member) {
         Ok(waits) => Some(waits),
         Err(TryLockError::WouldBlock) => {
-            tracing::error!(
-                member,
-                "an earlier request still waits for the session daemon"
-            );
-            return ExitCode::from(icedtea_contract::SESSION_CLI_NO_ANSWER);
+            tracing::error!(member, "an earlier request still waits for its answer");
+            return ExitCode::from(SESSION_CLI_NO_ANSWER);
         }
         // Better two than none.
         Err(TryLockError::Error(err)) => {
@@ -93,104 +87,119 @@ fn call_session(member: &'static str) -> ExitCode {
             None
         }
     };
-    let asked = zbus::connection::Builder::session()
-        .and_then(|bus| bus::connect(bus, Duration::MAX))
-        .and_then(|conn| Ok((ask(conn.clone(), member)?, conn)));
-    let (answer, conn) = match asked {
-        Ok(asked) => asked,
-        Err(err) => {
-            tracing::error!(%err, "session bus unavailable; cannot reach org.icedtea.Session");
-            return ExitCode::FAILURE;
-        }
+    match member {
+        "Lock" => lock(waits),
+        _ => end_session(member, waits),
+    }
+}
+
+/// Any request but one for a lock. It holds until its [`Expiry`], which whoever carries it out
+/// looks at, so there is nothing to take back here. The session itself is the compositor's to
+/// end, which is asked without the daemon in between.
+fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
+    let until = Expiry::of_now();
+    let whom = match member {
+        "Quit" => (COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, COMPOSITOR_IFACE),
+        _ => SESSION,
     };
-    let mut screen = Screen::default();
-    let mut wait = ANSWER;
-    let result = loop {
-        match answer.recv_timeout(wait) {
-            Ok(result) => break result,
-            Err(RecvTimeoutError::Disconnected) => {
-                break Err(zbus::Error::Failure("the call was given up".to_string()));
-            }
-            // Somebody else may have locked, or the daemon did and hangs since. It does not
-            // lock again once we have left.
-            Err(RecvTimeoutError::Timeout) if is_lock && screen.is_locked() => break Ok(()),
-            Err(RecvTimeoutError::Timeout) if !is_lock && started.elapsed() >= GIVE_UP => {
-                if let Err(err) = conn.close() {
-                    tracing::error!(%err, member, "cannot withdraw the request");
-                }
-                drop(waits);
-                tracing::error!(member, "no answer from the session daemon; given up");
-                if let Err(err) = notice::tell_given_up(member) {
-                    tracing::error!(%err, "cannot tell the user");
-                }
-                return ExitCode::from(icedtea_contract::SESSION_CLI_GAVE_UP);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if wait == ANSWER {
-            tracing::error!(
-                member,
-                "no answer from the session daemon yet; waiting for it"
-            );
-            if is_lock {
-                eprintln!("The screen is not known to be locked. It may still lock.");
-                screen.tell(Some(Trouble::NoAnswer));
-            }
-        }
-        wait = LOOK;
+    let answer = match ask(whom, member, Some(until)) {
+        Ok(answer) => answer.recv_timeout(POWER_REQUEST_LASTS + GRACE),
+        Err(err) => Ok(Err(err.into())),
     };
+    drop(waits);
+    // Who hung until then does not do it any more when it goes on.
+    let mut is_over = answer.is_err();
+    match answer {
+        Ok(Ok(())) => return ExitCode::SUCCESS,
+        Ok(Err(err)) => {
+            tracing::error!(%err, member, "no success");
+            if let zbus::Error::MethodError(name, ..) = err {
+                is_over = name == "org.freedesktop.DBus.Error.TimedOut";
+                // logind has it, or whoever had it has ended.
+                if name == "org.freedesktop.DBus.Error.NoReply" {
+                    return ExitCode::from(SESSION_CLI_NO_ANSWER);
+                }
+            }
+        }
+        Err(_) => tracing::error!(member, "no answer in time; given up"),
+    }
+    if !is_over {
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = notice::tell_given_up(member) {
+        tracing::error!(%err, "cannot tell the user");
+    }
+    ExitCode::from(SESSION_CLI_GAVE_UP)
+}
+
+/// Have the session locked. The request stays until there is an answer, or the daemon is gone:
+/// it does no harm when it comes late. Whatever becomes of it, the user is told if the session
+/// is not locked by then.
+fn lock(waits: Option<File>) -> ExitCode {
+    let screen = Arc::new(Screen::default());
+    let result = wait_for_lock(&screen);
     // From here on another request is a new one.
     drop(waits);
-    if is_lock && screen.tell(trouble_of(&result)) {
+    // Somebody else may have locked.
+    let is_locked = result.is_ok() || screen.is_locked();
+    settle_notice(!is_locked, || is_locked || screen.is_locked());
+    if is_locked {
         return ExitCode::SUCCESS;
     }
     call_outcome(result)
 }
 
-/// What is wrong when a request for a lock ends like this and the screen is not locked. The
-/// daemon itself tells the user why it could not lock.
-fn trouble_of(result: &zbus::Result<()>) -> Option<Trouble> {
-    let without_daemon = [
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-        "org.freedesktop.DBus.Error.NoReply",
-    ];
-    match result {
-        Ok(()) => None,
-        Err(zbus::Error::MethodError(name, ..)) => match name.as_str() {
-            "org.freedesktop.DBus.Error.Failed" => None,
-            name if without_daemon.contains(&name) => Some(Trouble::NoDaemon),
-            _ => Some(Trouble::Refused),
-        },
-        Err(_) => Some(Trouble::NoDaemon),
+fn wait_for_lock(screen: &Arc<Screen>) -> zbus::Result<()> {
+    let answer = ask(SESSION, "Lock", None)?;
+    let mut wait = ANSWER;
+    loop {
+        match answer.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(zbus::Error::Failure("the call was given up".to_string()));
+            }
+            // Somebody else may have locked, or the daemon did and hangs since. It does not
+            // lock again once we have left.
+            Err(RecvTimeoutError::Timeout) if screen.is_locked() => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if wait == ANSWER {
+            tracing::error!("no answer from the session daemon yet; waiting for it");
+            eprintln!("The screen is not known to be locked. It may still lock.");
+            let screen = Arc::clone(screen);
+            settle_notice_aside(true, move || screen.is_locked());
+        }
+        wait = LOOK;
     }
 }
 
 /// What a request for a lock knows of the screen.
 #[derive(Default)]
-struct Screen(Option<ZbusWmClient>);
+struct Screen(Mutex<Option<ZbusWmClient>>);
 
 impl Screen {
-    fn is_locked(&mut self) -> bool {
-        if self.0.is_none() {
-            self.0 = ZbusWmClient::new().ok();
+    fn is_locked(&self) -> bool {
+        let mut wm = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if wm.is_none() {
+            *wm = ZbusWmClient::new().ok();
         }
-        self.0.as_ref().is_some_and(|wm| wm.is_locked())
+        wm.as_ref().is_some_and(|wm| wm.is_locked())
     }
+}
 
-    /// Tell the user of `trouble` in place of what a request has told them last, or take that
-    /// away if there is none. There is none if it is locked. Returns whether it is, and that
-    /// this was asked: it takes a while.
-    fn tell(&mut self, trouble: Option<Trouble>) -> bool {
-        let mut is_locked = false;
-        let told = notice::tell_of_request(|| {
-            is_locked = trouble.is_some() && self.is_locked();
-            trouble.filter(|_| !is_locked)
-        });
-        if let Err(err) = told {
-            tracing::error!(%err, "cannot tell the user");
-        }
-        is_locked
+/// See [`notice::settle`].
+fn settle_notice(asked: bool, is_locked: impl FnOnce() -> bool) {
+    if let Err(err) = notice::settle(asked, is_locked) {
+        tracing::error!(%err, "the user may not know whether it is locked");
+    }
+}
+
+/// The same for who cannot wait for a notification daemon that may hang.
+fn settle_notice_aside(asked: bool, is_locked: impl FnOnce() -> bool + Send + 'static) {
+    let name = "icedtea-session-settle".to_string();
+    let settle = move || settle_notice(asked, is_locked);
+    if let Err(err) = std::thread::Builder::new().name(name).spawn(settle) {
+        tracing::error!(%err, "the user may not know whether it is locked");
     }
 }
 
@@ -201,8 +210,8 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// How often to look whether it is locked after that.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// How long any request but one for a lock is good for.
-const GIVE_UP: Duration = icedtea_contract::POWER_REQUEST_LASTS;
+/// How long the answer to a request that is over takes to get here.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// The file by which a request knows that it is the only one of its kind that waits. The kernel
 /// lets go of it when we end, however that comes.
@@ -217,14 +226,29 @@ fn only_one(member: &str) -> Result<File, TryLockError> {
     Ok(file)
 }
 
-/// Call `member`. The answer comes from the receiver, however long it takes.
-fn ask(conn: Connection, member: &'static str) -> zbus::Result<Receiver<zbus::Result<()>>> {
+/// Who is asked: a name on the bus, an object there, and its interface.
+type Whom = (&'static str, &'static str, &'static str);
+
+const SESSION: Whom = (SESSION_BUS_NAME, SESSION_PATH, SESSION_IFACE);
+
+/// Call `member`. The answer comes from the receiver, however long it takes, and also if it is
+/// the bus that hangs.
+fn ask(
+    (name, path, iface): Whom,
+    member: &'static str,
+    until: Option<Expiry>,
+) -> std::io::Result<Receiver<zbus::Result<()>>> {
     let (answered, answer) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("icedtea-session-ask".to_string())
         .spawn(move || {
-            let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
-            let result = conn.call_method(name, SESSION_PATH, iface, member, &());
+            let conn = zbus::connection::Builder::session()
+                .and_then(|bus| bus::connect(bus, Duration::MAX));
+            let (name, iface) = (Some(name), Some(iface));
+            let result = conn.and_then(|conn| match until {
+                Some(until) => conn.call_method(name, path, iface, member, &until),
+                None => conn.call_method(name, path, iface, member, &()),
+            });
             let _ = answered.send(result.map(|_| ()));
         })?;
     Ok(answer)
@@ -256,6 +280,10 @@ fn run_daemon() -> ExitCode {
     let xdg_session_id = std::env::var("XDG_SESSION_ID").ok();
     let logind = match ZbusLogind::connect(xdg_session_id.as_deref(), std::process::id()) {
         Ok(logind) => logind,
+        Err(err) if logind::is_login_gone(&err) => {
+            tracing::error!(%err, "no login session to lock; the desktop ends");
+            return ExitCode::from(logind::LOGIN_GONE);
+        }
         Err(err) => {
             tracing::error!(%err, "could not resolve this logind session; exiting");
             return ExitCode::FAILURE;
@@ -326,15 +354,20 @@ fn run_daemon() -> ExitCode {
     // is daemon-lifetime, so its handle is deliberately dropped (detached).
     let look_flow = Arc::clone(&flow);
     let lock_flow = Arc::clone(&flow);
+    let seen = Arc::clone(&wm);
+    // A request that told the user that it is not locked may have ended long ago.
+    let settle = move || {
+        let wm = Arc::clone(&seen);
+        settle_notice_aside(false, move || wm.is_locked());
+    };
+    let settle_on_change = settle.clone();
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
-        take_back_requests(matches!(screen, LockScreen::Locked(_)));
+        settle();
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);
-        if locked {
-            take_back_requests(true);
-        }
+        settle_on_change();
     });
     match wm.subscribe_lock_changed(look, on_change) {
         Ok(_subscription) => tracing::debug!("compositor SessionLockChanged subscription armed"),
@@ -382,20 +415,6 @@ fn run_daemon() -> ExitCode {
             );
             ExitCode::FAILURE
         }
-    }
-}
-
-/// What a request for a lock has told the user may be over ([`notice::take_back`]). The request
-/// itself may have ended long ago. Nothing waits for it, as the notification daemon may hang.
-fn take_back_requests(is_locked: bool) {
-    let take_back = move || {
-        if let Err(err) = notice::take_back(is_locked) {
-            tracing::warn!(%err, "a notice that it is not locked may still be there");
-        }
-    };
-    let name = "icedtea-session-take-back".to_string();
-    if let Err(err) = std::thread::Builder::new().name(name).spawn(take_back) {
-        tracing::warn!(%err, "a notice that it is not locked may still be there");
     }
 }
 
@@ -655,7 +674,7 @@ mod tests {
         assert_eq!(parse_subcommand("hibernate"), Some("Hibernate"));
         assert_eq!(parse_subcommand("poweroff"), Some("PowerOff"));
         assert_eq!(parse_subcommand("reboot"), Some("Reboot"));
-        assert_eq!(parse_subcommand("logout"), Some("LogOut"));
+        assert_eq!(parse_subcommand("logout"), Some("Quit"));
     }
 
     #[test]

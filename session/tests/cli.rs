@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
-use icedtea_session::logind::{LogindCall, RecordingLogind};
-use icedtea_session::notice::Trouble;
+use icedtea_session::logind::{LogindCall, PowerAction, RecordingLogind};
+use icedtea_session::notice::NOT_LOCKED;
 use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall, WmClient};
 
@@ -34,7 +34,7 @@ fn run(args: &[&str]) -> Output {
 /// Every subcommand reaches exactly one service method. The service runs
 /// in-process with recording seams on a private bus, and a client on that bus
 /// invokes each member in turn; the recorded call sequences must be exactly
-/// one call per subcommand (`LogOut` → `Quit`).
+/// one call per subcommand. `logout` is the compositor's.
 #[test]
 fn each_subcommand_reaches_exactly_one_service_call() {
     let Some(bus) = support::spawn() else {
@@ -53,41 +53,28 @@ fn each_subcommand_reaches_exactly_one_service_call() {
         .expect("private bus address")
         .build()
         .expect("client connects to the private bus");
-    let call = |member: &str| {
-        client
-            .call_method(
-                Some(SESSION_BUS_NAME),
-                SESSION_PATH,
-                Some(SESSION_IFACE),
-                member,
-                &(),
-            )
-            .unwrap_or_else(|err| panic!("call {member} failed: {err}"));
-    };
-
-    call("Lock");
-    call("Suspend");
-    call("Hibernate");
-    call("PowerOff");
-    call("Reboot");
-    call("LogOut");
-
-    assert_eq!(
-        logind.calls(),
-        vec![
-            LogindCall::Lock,
-            LogindCall::Suspend,
-            LogindCall::Hibernate,
-            LogindCall::PowerOff,
-            LogindCall::Reboot,
-        ],
-        "each power/lock subcommand reached logind exactly once"
-    );
-    assert_eq!(
-        wm.calls(),
-        vec![WmCall::IsLocked, WmCall::Quit],
-        "Lock confirmed against the compositor; LogOut forwarded to Quit"
-    );
+    let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+    let locked = client.call_method(name, SESSION_PATH, iface, "Lock", &());
+    locked.expect("it is locked");
+    assert_eq!(logind.calls(), [LogindCall::Lock]);
+    assert_eq!(wm.calls(), [WmCall::IsLocked]);
+    let actions = [
+        PowerAction::Suspend,
+        PowerAction::Hibernate,
+        PowerAction::PowerOff,
+        PowerAction::Reboot,
+    ];
+    for action in actions {
+        let member = action.member();
+        // As a caller from before the expiry, whose request could come late.
+        let old = client.call_method(name, SESSION_PATH, iface, member, &());
+        assert!(old.is_err(), "{member}");
+        let until = Expiry::of_now();
+        let done = client.call_method(name, SESSION_PATH, iface, member, &until);
+        done.unwrap_or_else(|err| panic!("call {member} failed: {err}"));
+    }
+    let calls = logind.calls();
+    assert_eq!(calls[1..], actions.map(LogindCall::Power));
 }
 
 #[test]
@@ -140,13 +127,16 @@ impl Hangs {
     }
 }
 
-/// A daemon that takes no request.
-struct Refuses;
+/// A daemon that takes no request, or fails with it.
+struct Refuses(bool);
 
 #[zbus::interface(name = "org.icedtea.Session")]
 impl Refuses {
     fn lock(&self) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::AccessDenied("who are you".to_string()))
+        Err(match self.0 {
+            true => zbus::fdo::Error::Failed("logind does not".to_string()),
+            false => zbus::fdo::Error::AccessDenied("who are you".to_string()),
+        })
     }
 }
 
@@ -156,6 +146,26 @@ struct Compositor(Arc<AtomicBool>);
 impl Compositor {
     fn is_locked(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// It never gets to that.
+    async fn quit(&self, _until: Expiry) {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A daemon that could not have the machine suspended in time, or does not know.
+struct TooLate(bool);
+
+#[zbus::interface(name = "org.icedtea.Session")]
+impl TooLate {
+    fn suspend(&self, until: Expiry) -> zbus::fdo::Result<()> {
+        assert!(until.left().is_some(), "it is over at once");
+        let why = "logind is slow".to_string();
+        Err(match self.0 {
+            true => zbus::fdo::Error::TimedOut(why),
+            false => zbus::fdo::Error::NoReply(why),
+        })
     }
 }
 
@@ -321,10 +331,6 @@ impl WmClient for Screen {
         }
         self.is_locked.load(Ordering::SeqCst)
     }
-
-    fn quit(&self) -> bool {
-        false
-    }
 }
 
 fn count(logind: &RecordingLogind, call: &LogindCall) -> u32 {
@@ -348,13 +354,12 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     lock.stdout(std::process::Stdio::piped());
     let mut lock = lock.spawn().expect("run it");
     let mut suspend = desktop.ask("suspend").spawn().expect("run it");
-    let may_not_be = Trouble::NoAnswer.title();
     let mut shown = Vec::new();
     wait_for("the user is not told", || {
         shown.extend(desktop.shown());
         !shown.is_empty()
     });
-    assert_eq!(shown, [may_not_be]);
+    assert_eq!(shown, [NOT_LOCKED]);
     for what in ["lock", "lock", "suspend"] {
         let start = Instant::now();
         let status = desktop.ask(what).status().expect("run it");
@@ -380,7 +385,7 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     desktop.is_locked.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(count(&logind, &LogindCall::Lock), 1);
-    assert_eq!(count(&logind, &LogindCall::Suspend), 1);
+    assert_eq!(count(&logind, &LogindCall::Power(PowerAction::Suspend)), 1);
     // The next one is a new one.
     assert!(desktop.ask("lock").status().expect("run it").success());
     assert_eq!(count(&logind, &LogindCall::Lock), 2);
@@ -411,7 +416,7 @@ fn a_lock_that_is_there_is_not_waited_for() {
         });
         assert!(lock.wait().expect("its end").success());
         shown.extend(desktop.shown());
-        let says = [Trouble::NoAnswer.title(), GONE];
+        let says = [NOT_LOCKED, GONE];
         assert_eq!(shown, says[..if is_late { 2 } else { 0 }]);
         assert_eq!(asked.swap(0, Ordering::SeqCst), 1, "it is asked once");
     }
@@ -435,11 +440,10 @@ fn a_lock_fails_when_the_daemon_ends_with_the_request() {
         daemon.close().expect("it ends");
         let output = lock.wait_with_output().expect("it ends");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let title = Trouble::NoDaemon.title();
         // The first one is still there when the next request is made.
         let says = match is_late {
-            true => format!("instead: {title}"),
-            false => title.to_string(),
+            true => format!("instead: {NOT_LOCKED}"),
+            false => NOT_LOCKED.to_string(),
         };
         assert_eq!(desktop.shown(), [says]);
     }
@@ -447,7 +451,7 @@ fn a_lock_fails_when_the_daemon_ends_with_the_request() {
 
 /// Nobody expects the machine to go off long after they asked for that. What the daemon did not
 /// get to in time it refuses, and the user knows.
-// Mutation checks: leave the connection open; wait as for a lock; say nothing.
+// Mutation checks: do not look at the expiry in the daemon; wait as for a lock; say nothing.
 #[test]
 fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     let Some(desktop) = Desktop::new() else {
@@ -471,11 +475,29 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     hangs.store(false, Ordering::SeqCst);
     // It is done after those before it.
     assert!(desktop.ask("suspend").status().expect("run it").success());
-    assert_eq!(logind.calls(), [LogindCall::Suspend]);
+    assert_eq!(logind.calls(), [LogindCall::Power(PowerAction::Suspend)]);
+}
+
+/// Only what does not happen any more is given up.
+// Mutation check: take one for the other.
+#[test]
+fn what_may_still_happen_is_not_given_up() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    for (is_over, code, says) in [
+        (true, SESSION_CLI_GAVE_UP, vec!["Suspend was given up"]),
+        (false, SESSION_CLI_NO_ANSWER, vec![]),
+    ] {
+        let _daemon = desktop.serve(TooLate(is_over));
+        let status = desktop.ask("suspend").status().expect("run it");
+        assert_eq!(status.code(), Some(i32::from(code)));
+        assert_eq!(desktop.shown(), says);
+    }
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.
-// Mutation check: withdraw it by ending, after the user was told.
+// Mutation check: tell the user before it is over.
 #[test]
 fn what_the_user_is_told_was_given_up_is_not_done_any_more() {
     let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(2)) else {
@@ -491,12 +513,12 @@ fn what_the_user_is_told_was_given_up_is_not_done_any_more() {
     hangs.store(false, Ordering::SeqCst);
     assert!(!ask.wait().expect("it ends").success());
     assert!(desktop.ask("suspend").status().expect("run it").success());
-    assert_eq!(logind.calls(), [LogindCall::Suspend]);
+    assert_eq!(logind.calls(), [LogindCall::Power(PowerAction::Suspend)]);
 }
 
 /// Whoever asks is told of the lock in one notification, whichever process it is. The daemon
 /// refuses: nothing may lock any more. A lock takes it away.
-// Mutation checks: forget the last one; tell nobody of a refusal; replace a notification that
+// Mutation checks: forget the last one; tell nobody of a refusal or a failure; replace a notification that
 // another daemon gave the same number.
 #[test]
 fn there_is_one_notice_for_all_requests() {
@@ -504,16 +526,14 @@ fn there_is_one_notice_for_all_requests() {
         return;
     };
     let lock = || desktop.ask("lock").status().expect("run it").code();
-    let without = Trouble::NoDaemon.title();
-    let refused = Trouble::Refused.title();
     assert_eq!(lock(), Some(1));
-    assert_eq!(desktop.shown(), [without]);
-    let daemon = desktop.serve(Refuses);
-    for _ in 0..2 {
+    assert_eq!(desktop.shown(), [NOT_LOCKED]);
+    for fails in [false, true] {
+        let daemon = desktop.serve(Refuses(fails));
         assert_eq!(lock(), Some(1));
-        assert_eq!(desktop.shown(), [format!("instead: {refused}")]);
+        assert_eq!(desktop.shown(), [format!("instead: {NOT_LOCKED}")]);
+        daemon.close().expect("it ends");
     }
-    daemon.close().expect("it ends");
 
     let name = "org.freedesktop.Notifications";
     desktop.served.release_name(name).expect("it ends");
@@ -526,7 +546,7 @@ fn there_is_one_notice_for_all_requests() {
         .and_then(|b| b.build());
     let _other = other.expect("another one");
     assert_eq!(lock(), Some(1));
-    assert_eq!(desktop.shown(), [without]);
+    assert_eq!(desktop.shown(), [NOT_LOCKED]);
 
     desktop.is_locked.store(true, Ordering::SeqCst);
     assert_eq!(lock(), Some(0));
@@ -536,7 +556,7 @@ fn there_is_one_notice_for_all_requests() {
 }
 
 /// Nobody has the request then, and the user is told that it is not locked, unless it is.
-// Mutation checks: tell nobody; say that it may still lock; do not ask the compositor; tell of
+// Mutation checks: tell nobody; do not ask the compositor; tell of
 // other requests as well.
 #[test]
 fn a_lock_without_a_daemon_tells_the_user() {
@@ -547,8 +567,7 @@ fn a_lock_without_a_daemon_tells_the_user() {
         desktop.is_locked.store(locked, Ordering::SeqCst);
         let status = desktop.ask("lock").status().expect("run it");
         assert_eq!(status.code(), Some(i32::from(!locked)), "{status}");
-        let title = Trouble::NoDaemon.title().to_string();
-        let says = if locked { GONE.to_string() } else { title };
+        let says = if locked { GONE } else { NOT_LOCKED };
         assert_eq!(desktop.shown(), [says]);
     }
     desktop.is_locked.store(false, Ordering::SeqCst);
@@ -557,4 +576,49 @@ fn a_lock_without_a_daemon_tells_the_user() {
         Some(1)
     );
     assert_eq!(desktop.shown(), Vec::<String>::new());
+}
+
+/// What is known of the last notice cannot be read, so it cannot be taken away either. The user
+/// is told all the same, once the daemon is late and once it has ended.
+// Mutation check: end with the error.
+#[test]
+fn the_user_is_told_without_a_record_of_it() {
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let record = desktop.runtime_dir.path().join("icedtea-session-notice");
+    std::fs::create_dir(record).expect("in its place");
+    let daemon = desktop.daemon(&Arc::default());
+    let lock = desktop.ask("lock").spawn().expect("run it");
+    wait_for("the user is not told", || desktop.shown() == [NOT_LOCKED]);
+    daemon.close().expect("it ends");
+    let output = lock.wait_with_output().expect("it ends");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(desktop.shown(), [NOT_LOCKED]);
+}
+
+/// The notification daemon takes its time as the first request tells the user. The lock comes
+/// and goes meanwhile, and the next request is a new one.
+// Mutation checks: tell the user in the thread that waits; keep the next one from asking until
+// the user was told.
+#[test]
+fn a_notification_daemon_that_hangs_keeps_nobody_from_locking() {
+    let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(4)) else {
+        return;
+    };
+    let (logind, hangs, _daemon) = desktop.real_daemon_that_hangs();
+    let mut first = desktop.ask("lock").spawn().expect("run it");
+    wait_for("the user is not told", || desktop.shown() == [NOT_LOCKED]);
+    let told = Instant::now();
+    hangs.store(false, Ordering::SeqCst);
+    wait_for("no lock", || desktop.is_locked.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(500));
+    desktop.is_locked.store(false, Ordering::SeqCst);
+    let mut second = desktop.ask("lock").spawn().expect("run it");
+    wait_for("no second lock", || count(&logind, &LogindCall::Lock) == 2);
+    assert!(told.elapsed() < Duration::from_secs(3), "it was held up");
+    for asks in [&mut first, &mut second] {
+        assert!(asks.wait().expect("it ends").success());
+    }
+    assert_eq!(desktop.shown(), [GONE]);
 }

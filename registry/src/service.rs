@@ -89,7 +89,7 @@ fn to_fdo(err: RegistryError) -> zbus::fdo::Error {
 }
 
 fn decode_checked(value: &[u8], tag: u8) -> Result<Value, RegistryError> {
-    let decoded = Value::decode(value).map_err(|e| RegistryError::Storage(e.to_string()))?;
+    let decoded = Value::decode(value).map_err(|e| RegistryError::Schema(e.to_string()))?;
     if decoded.tag().as_u8() != tag {
         return Err(RegistryError::TypeMismatch {
             path: "<wire>".into(),

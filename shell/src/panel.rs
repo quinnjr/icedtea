@@ -372,10 +372,6 @@ impl CompositorCommands for Offline {
         tracing::warn!(app_id, "no session bus; spawn_app dropped");
         false
     }
-    fn quit(&self) -> bool {
-        tracing::warn!("no session bus; quit dropped");
-        false
-    }
 }
 
 impl ClipCommands for Offline {
@@ -1212,7 +1208,7 @@ mod tests {
     /// `shell/tests/launcher.rs`, `shell/src/launcher_view.rs`'s unit
     /// tests — threading genuinely differs, so no structural unification).
     /// Each must implement every [`CompositorCommands`] method:
-    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`, `quit`.
+    /// `focus_window`, `close_window`, `set_workspace`, `spawn_app`.
     #[derive(Default)]
     pub(crate) struct MockWm {
         pub(crate) calls: RefCell<Vec<(String, u32)>>,
@@ -1231,10 +1227,6 @@ mod tests {
         }
         fn spawn_app(&self, app_id: &str) -> bool {
             self.spawns.borrow_mut().push(app_id.to_string());
-            true
-        }
-        fn quit(&self) -> bool {
-            self.calls.borrow_mut().push(("quit".into(), 0));
             true
         }
     }

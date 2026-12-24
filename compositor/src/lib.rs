@@ -41,8 +41,8 @@ const BOOT_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 const BOOT_ASKS: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The settings, if they can be read within `limit`. The registry daemon is started along
-/// with us, and may not be there at first. If they cannot, `sleep::guard` has them read as soon
-/// as it answers.
+/// with us, and may not be there at first. If they cannot, [`follow_settings`] has them read as
+/// soon as it answers.
 fn config_within(
     registry: icedtea_registry::Registry,
     limit: std::time::Duration,
@@ -63,6 +63,41 @@ fn config_within(
         .unwrap_or_else(|_| Err("the registry does not answer".to_string()))
         .inspect_err(|err| tracing::error!(%err, "starting with default settings"))
         .ok()
+}
+
+/// Have the settings read again whenever they have changed, by whomever.
+fn follow_settings(registry: icedtea_registry::Registry, ask: sleep::Loop) {
+    let ask = Arc::new(ask);
+    let follow = move || {
+        icedtea_registry_schema::loading::until_it_works(|| {
+            let ask = Arc::clone(&ask);
+            registry.watch(
+                icedtea_registry_schema::ROOT.to_string(),
+                move |changes, _| {
+                    if concerns_us(changes) {
+                        ask.send(dbus::DbCommand::ReloadConfig);
+                    }
+                },
+            )
+        });
+        // They may have changed since the start, or not have been there yet.
+        ask.send(dbus::DbCommand::ReloadConfig);
+    };
+    let thread = std::thread::Builder::new().name("icedtea-settings".to_string());
+    if let Err(err) = thread.spawn(follow) {
+        tracing::error!(%err, "settings that are changed elsewhere need a reload");
+    }
+}
+
+/// Whether any of `changes` is for the compositor. None is that some may have been missed.
+/// The menu writes at each launch, and the displays are written here: what is read of them may
+/// be older than what they are.
+fn concerns_us(changes: &[(String, bool)]) -> bool {
+    use icedtea_registry::path::is_path_prefix;
+    use icedtea_registry_schema::{displays, launcher};
+    let is_other =
+        |path: &str| is_path_prefix(displays::ROOT, path) || is_path_prefix(launcher::ROOT, path);
+    changes.is_empty() || changes.iter().any(|(path, _)| !is_other(path))
 }
 
 fn cannot_lock(err: std::io::Error) -> wlr::Error {
@@ -318,7 +353,7 @@ pub fn run() -> wlr::Result<()> {
     state.set_command_receiver(cmd_rx);
 
     let (config_reload_tx, config_reload_rx) =
-        crossbeam_channel::unbounded::<icedtea_registry_schema::Config>();
+        crossbeam_channel::unbounded::<Option<icedtea_registry_schema::Config>>();
     state.set_config_reload_sender(config_reload_tx);
     state.set_config_reload_receiver(config_reload_rx);
 
@@ -382,9 +417,13 @@ pub fn run() -> wlr::Result<()> {
     match cmd_wake_write.try_clone() {
         Ok(wake) => {
             let ask = sleep::Loop::new(cmd_tx.clone(), wake);
-            sleep::guard(ask, &socket, state.registry.clone(), has_config);
+            sleep::guard(ask, &socket, state.registry.clone());
         }
         Err(err) => tracing::error!(%err, "sleep will not wait for this compositor"),
+    }
+
+    if let (Some(registry), Ok(wake)) = (state.registry.clone(), cmd_wake_write.try_clone()) {
+        follow_settings(registry, sleep::Loop::new(cmd_tx.clone(), wake));
     }
 
     let dbus_quit_signal = Arc::new(AtomicBool::new(false));
@@ -545,7 +584,7 @@ mod tests {
     use icedtea_registry::{Registry, Store};
 
     /// A registry that hangs costs the settings for now, and not the desktop. What it says
-    /// later is read once `sleep::guard` hears from it.
+    /// later is read as soon as it answers.
     // Mutation checks: load without a limit; ask only once.
     #[test]
     fn a_registry_that_hangs_does_not_keep_the_screen_black() {
@@ -574,6 +613,21 @@ mod tests {
         assert!(super::config_within(hangs, short).is_none());
         assert!(start.elapsed() < Duration::from_secs(10));
         drop(go_on);
+    }
+
+    // Mutation checks: go by each change, or by the first; by none that was missed.
+    #[test]
+    fn a_launch_or_a_moved_display_is_no_reason_to_read_the_settings() {
+        use icedtea_registry_schema::{appearance, displays, launcher};
+        let changed = |paths: &[&str]| {
+            let changes: Vec<_> = paths.iter().map(|path| (path.to_string(), true)).collect();
+            super::concerns_us(&changes)
+        };
+        let launch = launcher::recency_path("foot");
+        let display = format!("{}/DP-1", displays::ROOT);
+        assert!(!changed(&[&launch, &display, launcher::PINNED]));
+        assert!(changed(&[&launch, appearance::WALLPAPER]));
+        assert!(changed(&[]), "some may have been missed");
     }
 
     #[test]

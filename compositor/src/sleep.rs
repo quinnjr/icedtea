@@ -54,7 +54,7 @@ impl Loop {
         Self { commands, wake }
     }
 
-    fn send(&self, command: DbCommand) {
+    pub(crate) fn send(&self, command: DbCommand) {
         let _ = self.commands.send(command);
         crate::backend::wake(&self.wake);
     }
@@ -66,17 +66,14 @@ impl Loop {
     }
 }
 
-/// Hold sleep from here on, for the compositor at `socket`. `has_config` is
-/// whether the settings were read at the start; if not, have them read once the
-/// registry is there.
-pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_config: bool) {
+/// Hold sleep from here on, for the compositor at `socket`.
+pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>) {
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
         return;
     };
     let socket = Path::new(&runtime_dir).join(socket);
     let policy = Arc::new(Mutex::new(None::<Power>));
     let known = Arc::clone(&policy);
-    let mut has_config = has_config;
     let reload = ask.commands.clone();
     let wake = ask.wake.try_clone();
     let followed = icedtea_registry_schema::power::follow(registry, connect, move |policy| {
@@ -86,12 +83,7 @@ pub(crate) fn guard(ask: Loop, socket: &str, registry: Option<Registry>, has_con
                 crate::backend::wake(wake);
             }
         }
-        if learn(&known, policy) && !std::mem::replace(&mut has_config, true) {
-            let _ = reload.send(DbCommand::ReloadConfig);
-            if let Ok(wake) = &wake {
-                crate::backend::wake(wake);
-            }
-        }
+        learn(&known, policy);
     });
     if let Err(err) = followed {
         tracing::error!(%err, "cannot follow whether to lock before sleep");
@@ -323,7 +315,7 @@ fn hold_sleep(
 }
 
 /// Take in what was read of the policy, and return whether the registry answered.
-fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) -> bool {
+fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) {
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     match policy {
         Ok(Policy { power, damaged }) => {
@@ -331,18 +323,15 @@ fn learn(known: &Mutex<Option<Power>>, policy: Result<Policy, RegistryError>) ->
                 tracing::warn!(?damaged, "damaged lock settings; locking all the same");
             }
             *known = Some(power);
-            true
         }
         // There may be a locker, so it does not count as there being none.
         Err(err) if is_damage(&err) => {
             tracing::warn!(%err, "cannot read which locker there is");
             *known = None;
-            true
         }
         // What was known before still holds.
         Err(err) => {
             tracing::warn!(%err, "cannot read whether to lock before sleep");
-            false
         }
     }
 }

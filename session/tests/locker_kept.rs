@@ -71,10 +71,6 @@ impl WmClient for FakeWm {
             compositor: String::new(),
         })
     }
-
-    fn quit(&self) -> bool {
-        false
-    }
 }
 
 struct Session {

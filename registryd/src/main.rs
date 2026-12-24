@@ -285,26 +285,22 @@ fn settle(store: &Store, old: Option<&Path>, is_import: bool) -> Result<(), Regi
     if plan.unbind {
         unbind(store)?;
     }
-    if plan.mark_unbound {
-        store.mark_done(UNBOUND)?;
-    }
-    let Some(old) = old else {
-        return Ok(());
+    let taken = match (old, plan.take) {
+        (Some(old), Take::Keybindings | Take::All) => imported
+            .map_or_else(|| read_old(old), Ok)
+            .and_then(|config| import(store, old, config, plan)),
+        _ => Ok(()),
     };
-    if plan.take != Take::Nothing {
-        let config = match imported {
-            Some(imported) => imported,
-            None => read_old(old)?,
-        };
-        import(store, old, config, plan)?;
-    }
-    if plan.mark_keybindings {
-        store.mark_done(KEYBINDINGS)?;
-    }
-    if plan.stamp {
-        store.stamp_schema_version(SCHEMA_VERSION)?;
-    }
-    Ok(())
+    // All at once: a slow disk takes its time for each commit, and the desktop waits for the
+    // first settings.
+    let is_settled = old.is_some() && taken.is_ok();
+    let steps = [
+        (plan.mark_unbound, UNBOUND),
+        (plan.mark_keybindings && is_settled, KEYBINDINGS),
+    ];
+    let done: Vec<&str> = steps.iter().filter(|it| it.0).map(|it| it.1).collect();
+    store.mark_done(&done, (plan.stamp && is_settled).then_some(SCHEMA_VERSION))?;
+    taken
 }
 
 /// Give each keybinding that an earlier version of the registry removed a row.
@@ -392,6 +388,27 @@ fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The old file cannot be read, which is tried again. Not so what was done before that: the
+    /// user may put a shortcut back to its default until then.
+    // Mutation checks: mark nothing if it fails, or all; mark nothing at all.
+    #[test]
+    fn a_failed_import_is_all_that_is_tried_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = dir.path().join("config.redb");
+        std::fs::write(&old, "damaged").expect("write");
+        let store = Store::in_memory(icedtea_registry_schema::schema()).expect("a store");
+        settle(&store, Some(&old), false).expect_err("it is damaged");
+        let settled = || {
+            let is_done = |step| store.is_done(step).expect("read");
+            let version = store.schema_version().expect("read");
+            (is_done(UNBOUND), is_done(KEYBINDINGS), version)
+        };
+        assert_eq!(settled(), (true, false, None));
+        std::fs::remove_file(&old).expect("remove");
+        settle(&store, Some(&old), false).expect("there is none");
+        assert_eq!(settled(), (true, true, Some(SCHEMA_VERSION)));
+    }
 
     /// Every combination of what can be found. `None` stands for each value.
     // Mutation check: change any condition of `plan`.

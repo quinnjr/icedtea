@@ -24,14 +24,6 @@ use crate::taskbar::CompositorUpdate;
 /// every launch silently reports `false`.
 const SPAWN_APP_MEMBER: &str = "SpawnApp";
 
-/// Wire member for `CompositorCommands::quit`, kept as a named constant for
-/// the same reason as [`SPAWN_APP_MEMBER`].
-///
-/// A reminder, not a guard — the real pin is the compositor introspection
-/// test (`quit_is_exposed_as_quit_with_no_arguments`): if the literals
-/// disagree, the logout call reaches no method and the session never ends.
-const QUIT_MEMBER: &str = "Quit";
-
 /// Spawn the signal worker. It seeds with `GetState`, then forwards every
 /// `org.icedtea.Compositor` signal as a [`CompositorUpdate`] until the bus drops.
 ///
@@ -241,11 +233,6 @@ pub trait CompositorCommands {
     /// unknown id, an unparseable `Exec`, a spawn failure, or a dead bus) --
     /// never panics: this runs on the panel's loop thread.
     fn spawn_app(&self, app_id: &str) -> bool;
-    /// End the session through the compositor's `Quit` path (the launcher
-    /// power row's log-out). Returns whether the call was issued: a dead
-    /// bus means the session is already going away (`false`), never a
-    /// panic on the panel's loop thread.
-    fn quit(&self) -> bool;
 }
 
 /// Issues `org.icedtea.Compositor` commands from the panel's loop thread.
@@ -296,22 +283,6 @@ impl CompositorCommands for CompositorProxy {
             "SetWorkspace",
             &(id,),
         );
-    }
-    // The logout path: `Quit` ends the session through the same
-    // `CompositorInterface` the other commands call into (see
-    // `compositor/src/dbus.rs`'s `quit`). The bool is whether the call
-    // was issued, so the launcher can tell a dead bus (already going
-    // away) from a delivered logout.
-    fn quit(&self) -> bool {
-        self.conn
-            .call_method(
-                Some(COMPOSITOR_BUS_NAME),
-                COMPOSITOR_PATH,
-                Some(COMPOSITOR_IFACE),
-                QUIT_MEMBER,
-                &(),
-            )
-            .is_ok()
     }
     // The wire member is `SpawnApp` (see `focus_window`'s comment), and
     // unlike the fire-and-forget commands above this one reads the reply:
@@ -374,13 +345,5 @@ mod tests {
     #[test]
     fn spawn_app_member_matches_the_compositor_interface() {
         assert_eq!(SPAWN_APP_MEMBER, "SpawnApp");
-    }
-
-    /// Pins the `Quit` wire member the logout path calls: it must stay
-    /// identical to the member `compositor/src/dbus.rs`'s `quit` exposes
-    /// (`fn quit` → `Quit`, the same zbus PascalCase rule as `SpawnApp`).
-    #[test]
-    fn quit_member_matches_the_compositor_interface() {
-        assert_eq!(QUIT_MEMBER, "Quit");
     }
 }

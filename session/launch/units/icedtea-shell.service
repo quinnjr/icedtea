@@ -6,8 +6,9 @@ Wants=icedtea-wayland-env.service icedtea-clipboard.service
 # Ends with the session: left behind, it would be restarted without a
 # compositor, and bring that up again where there is nobody logged in.
 PartOf=icedtea-session.target
-# Never given up on: the bus may be away for a while. The steps below keep one that is
-# broken from being started all the time.
+# Never given up on: the bus may be away for a while. RestartSec= keeps one that is
+# broken from being started all the time. It does not grow with RestartSteps=: systemd
+# counts all restarts of a session for that, however well the program ran in between.
 StartLimitIntervalSec=0
 
 [Service]
@@ -21,6 +22,4 @@ Restart=on-failure
 # there is another one.
 SuccessExitStatus=75
 RestartForceExitStatus=75
-RestartSec=1
-RestartSteps=5
-RestartMaxDelaySec=10
+RestartSec=2

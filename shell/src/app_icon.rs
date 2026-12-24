@@ -434,9 +434,6 @@ mod tests {
         fn spawn_app(&self, _: &str) -> bool {
             false
         }
-        fn quit(&self) -> bool {
-            false
-        }
     }
 
     /// `icons` in a row, drawn from the table's theme in yellow.

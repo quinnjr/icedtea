@@ -234,8 +234,8 @@ fn the_session_daemon_waits_for_the_compositor_bus_name() {
 }
 
 /// However they end, and however often, they are back: the bus may be away for a while, and
-/// nothing else locks the screen. One that is broken is not started all the time. The session
-/// does not go on without a compositor, so that is given up on.
+/// nothing else locks the screen. That takes no longer the tenth time. One that is broken is not
+/// started all the time. The session does not go on without a compositor, so that is given up on.
 #[test]
 fn only_the_compositor_is_given_up_on() {
     for name in [
@@ -251,19 +251,29 @@ fn only_the_compositor_is_given_up_on() {
             "session" => "Restart=always",
             _ => "Restart=on-failure",
         };
-        for line in [
-            restart,
-            "StartLimitIntervalSec=0",
-            "RestartSec=1",
-            "RestartSteps=5",
-            "RestartMaxDelaySec=10",
-        ] {
+        for line in [restart, "StartLimitIntervalSec=0", "RestartSec=2"] {
             assert!(unit.lines().any(|found| found == line), "{name}: {line}");
         }
+        // systemd does not start to count anew after one that ran well for days.
+        assert!(!unit.lines().any(|line| line.starts_with("RestartSteps=")));
     }
     let compositor = std::fs::read_to_string(units_dir().join("icedtea-compositor.service"))
         .expect("compositor unit");
     assert!(compositor.lines().any(|line| line == "StartLimitBurst=5"));
+}
+
+/// Without its login session the desktop cannot be locked. The daemon finds that out, and its
+/// unit ends the session instead of starting it again.
+#[test]
+fn the_desktop_ends_with_its_login_session() {
+    let gone = icedtea_session::logind::LOGIN_GONE;
+    let unit = std::fs::read_to_string(units_dir().join("icedtea-session.service")).expect("unit");
+    let has = |wanted: &str| unit.lines().any(|line| line == wanted);
+    assert!(has(&format!("RestartPreventExitStatus={gone}")));
+    let stop = "systemctl --user --no-block stop icedtea-session.target";
+    assert!(has(&format!(
+        "ExecStopPost=-/bin/sh -c '[ \"$$EXIT_STATUS\" != {gone} ] || exec {stop}'"
+    )));
 }
 
 #[test]

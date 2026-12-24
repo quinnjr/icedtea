@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use icedtea_contract::Expiry;
 use icedtea_session::flow::LockFlow;
-use icedtea_session::logind::{InhibitMode, Logind, LogindCall, RecordingLogind};
+use icedtea_session::logind::{InhibitMode, Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::wm_client::{RecordingWm, WmClient};
 use zbus::zvariant::OwnedObjectPath;
 
@@ -45,10 +46,6 @@ impl WmClient for MarkerWm {
         }
         locked
     }
-
-    fn quit(&self) -> bool {
-        false
-    }
 }
 
 /// A [`WmClient`] whose lock state the test flips explicitly. Unlike
@@ -79,10 +76,6 @@ impl WmClient for GateWm {
             self.observed_locked.store(true, Ordering::SeqCst);
         }
         locked
-    }
-
-    fn quit(&self) -> bool {
-        false
     }
 }
 
@@ -133,20 +126,8 @@ impl Logind for DeferredLogind {
         self.inner.unlock()
     }
 
-    fn suspend(&self) -> std::io::Result<()> {
-        self.inner.suspend()
-    }
-
-    fn hibernate(&self) -> std::io::Result<()> {
-        self.inner.hibernate()
-    }
-
-    fn power_off(&self) -> std::io::Result<()> {
-        self.inner.power_off()
-    }
-
-    fn reboot(&self) -> std::io::Result<()> {
-        self.inner.reboot()
+    fn power(&self, action: PowerAction, until: Expiry) -> std::io::Result<()> {
+        self.inner.power(action, until)
     }
 }
 

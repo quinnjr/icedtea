@@ -133,10 +133,13 @@ session) down.
 | Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
 | Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
 | Another service crashes | that service alone is restarted | `Wants=` |
-| Another service fails each time | it is tried again every 10 s; the session goes on without it | `RestartSteps=`, `Wants=` |
+| Another service fails each time | it is tried again every 2 s; the session goes on without it | `StartLimitIntervalSec=0`, `Wants=`. Not `RestartSteps=`: systemd counts all restarts of a session for that, however well the program ran in between |
 | The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
 | An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
 | Login from an X11 display manager | not offered | no entry in `xsessions/` |
+| The session bus goes, and comes back or not | the desktop goes on, and the login session with it: the compositor needs no bus | `icedtea-session-start` asks the user manager on its own socket, once a second, when `--wait` has lost the bus |
+| The user manager goes | its units are gone; the greeter is back after 10 s without an answer. One that is replaced (`daemon-reexec`) answers again after a second or two | `icedtea-session-start` |
+| The login session goes, and the user manager stays (lingering, or another login) | the desktop ends, as nothing can lock it any more | `SessionRemoved`, or no such session at the start: the session daemon exits with 78, and `ExecStopPost=` of its unit stops the target |
 | The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
 | Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
 
@@ -235,13 +238,21 @@ that but the person in front of it. So what the user can do does not depend on i
   |---|---|---|
   | compositor, at the start | 3 s | starts on defaults, and reads the settings once the registry answers |
   | panel, at the start | 5 s | shows on defaults. When the settings come it has the pins, and starts again, once, if it is at the wrong edge |
-  | Start menu, opening | 1.5 s | shows without pins, and has them when they come, along with what was pinned meanwhile |
-  | Start menu, closing | not at all | a thread of the shell writes, and the next menu reads after that |
+  | Start menu, opening | not at all | shows what is known: a thread of the shell reads it at the start and when it changes. Before that it shows without pins, and has them when they come, along with what was pinned meanwhile |
+  | Start menu, closing | not at all | the next menu has what was changed at once. That thread writes it, tries until it works, and has the menu say so as long as it does not. What the registry refuses for good is dropped, and the menu says why |
   | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
   | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
-  | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up: the request is withdrawn, so that the machine does not go off long after. One for a lock waits without limit |
+  | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up. One for a lock waits without limit |
 
   Who has yet to read a value never writes one.
+- *Nothing goes off late.* A request to suspend, hibernate, shut down, restart or log out
+  says until when it holds, 25 s from when it was made, on the clock that all processes share
+  and that goes on in sleep (`CLOCK_BOOTTIME`). Whoever carries it out looks at that last of
+  all: the daemon just before it asks logind, the compositor just before it ends. So it does
+  not matter who hangs on the way. One that names a later time is refused, and so is one that
+  names none. Who asked is told that it was given up once it cannot happen any more. What is
+  left is a call that logind has and does not answer: that one may still happen, and the menu
+  says so. `icedtea-session logout` asks the compositor itself, not the daemon.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon
@@ -390,8 +401,8 @@ that but the person in front of it. So what the user can do does not depend on i
 | It keeps crashing | the session ends |
 | The session daemon crashes while locked | its locker goes with it; the new daemon starts one |
 | A second session daemon is started | it exits, and the first goes on |
-| It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the screen may not be locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks, and the notice goes. Another request of the same kind ends at once, so that one lock comes of them all |
-| It ends with that request, or is not running | whoever asked tells the user that the screen is not locked |
+| It hangs as someone asks it for a lock | whoever asked tells the user after 5 s that the computer is not locked, and waits: the daemon refuses a caller that is gone. Once it goes on it locks. Another request of the same kind ends at once, so that one lock comes of them all |
+| It ends with that request, refuses it, cannot lock, or is not running | whoever asked tells the user the same |
 | Another program has its bus name | it locks all the same, and the user is told |
 | The registry is down when it starts | it waits for it, and has a locked session's locker started then |
 | Suspend before the settings could be read | locked, with the notice if no locker comes |
@@ -440,6 +451,7 @@ is back or unlocks from outside.
 | The locker does not lock | when the session is locked, or there is another locker or none |
 | It may have slept unlocked | when it was locked before the next sleep, there is another locker or none, or it is not to be locked before sleep |
 | Another program has the name | when that lets go of it |
+| Of a request for a lock that did not lock, which is one notice for all of them | when no screen shows the desktop any more, whoever locked |
 
 *Outputs.* An output is off for one of three reasons, which are recorded with it:
 the user disabled it in the settings, it was powered off, or it could not be
@@ -552,7 +564,8 @@ graphical/session variables the user manager needs (`systemctl --user
 import-environment XDG_SESSION_TYPE XDG_SESSION_ID`) and runs
 `systemctl --user start --wait icedtea-session.target`. `--wait` is
 load-bearing: wdm hands the display to the session command and returns to the
-greeter when it exits, so the command must block for the session's lifetime.
+greeter when it exits, so the command must block for the session's lifetime,
+which it does without the bus as well, by asking for the target's state.
 The target already stops when the compositor exits for good (D3), so the
 command returns on logout or on the compositor's bounded restart giving up.
 This is the same command a display manager runs on bare metal: the VM's boot
@@ -676,8 +689,8 @@ generated, redistributable image kept in the repo.
 
 ## Failure handling
 
-- A unit that exits non-zero is restarted (`Restart=on-failure`), later each time up to
-  10 s. Only the compositor is given up on (`StartLimitBurst`/`StartLimitIntervalSec`).
+- A unit that exits non-zero is restarted (`Restart=on-failure`) after 2 s, the
+  compositor after 1 s. Only the compositor is given up on (`StartLimitBurst`/`StartLimitIntervalSec`).
 - Giving up on the compositor stops `icedtea-session.target` (D3); the verification
   script reports the inactive unit and its journal tail.
 - `icedtea-wait` failing exits the dependent unit non-zero, so a missing

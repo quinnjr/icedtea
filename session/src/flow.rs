@@ -34,12 +34,15 @@ use icedtea_registry_schema::power::{INHIBIT_MARGIN, LOCKER_COMMAND, Policy, own
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
 use crate::keeper::{Bell, Keeper, Next, RECONNECT_POLL, backoff};
-use crate::logind::{InhibitMode, Logind, LogindEvents, PowerKeyInhibitor, SleepInhibitor};
+use crate::logind::{
+    InhibitMode, LOGIN_GONE, Logind, LogindEvents, PowerAction, PowerKeyInhibitor, SleepInhibitor,
+};
 use crate::notice::{Locks, Notice, Tell, Trouble};
 use crate::policy::{self, Decision, LockReason};
 use crate::service::{SharedLogind, SharedWm};
 use crate::wm_client::{LockCount, LockScreen, LockState, WmClient};
 use crate::world;
+use icedtea_contract::Expiry;
 
 /// How often the bounded pre-sleep wait re-checks `IsLocked()`.
 pub const SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -383,20 +386,8 @@ impl Logind for SureLogind {
         self.inner.unlock()
     }
 
-    fn suspend(&self) -> io::Result<()> {
-        self.inner.suspend()
-    }
-
-    fn hibernate(&self) -> io::Result<()> {
-        self.inner.hibernate()
-    }
-
-    fn power_off(&self) -> io::Result<()> {
-        self.inner.power_off()
-    }
-
-    fn reboot(&self) -> io::Result<()> {
-        self.inner.reboot()
+    fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+        self.inner.power(action, until)
     }
 }
 
@@ -1757,6 +1748,11 @@ impl LogindEvents for LockFlow {
     fn unlock(&self) {
         self.on_unlock();
     }
+
+    fn login_is_gone(&self) {
+        tracing::error!("the login session is gone; the desktop ends with it");
+        std::process::exit(LOGIN_GONE.into());
+    }
 }
 
 /// Whether the policy names the same locker as `before`. One that was not read yet did
@@ -2130,20 +2126,8 @@ mod tests {
             Ok(())
         }
 
-        fn suspend(&self) -> io::Result<()> {
-            self.inner.suspend()
-        }
-
-        fn hibernate(&self) -> io::Result<()> {
-            self.inner.hibernate()
-        }
-
-        fn power_off(&self) -> io::Result<()> {
-            self.inner.power_off()
-        }
-
-        fn reboot(&self) -> io::Result<()> {
-            self.inner.reboot()
+        fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+            self.inner.power(action, until)
         }
     }
 
@@ -2169,10 +2153,6 @@ mod tests {
             assert!(!both.expect("lock").1.timed_out(), "nobody else asked");
             false
         }
-
-        fn quit(&self) -> bool {
-            false
-        }
     }
 
     /// A [`WmClient`] whose tri-state read is permanently `Unreachable`, so the
@@ -2187,10 +2167,6 @@ mod tests {
 
         fn lock_state(&self) -> LockState {
             LockState::Unreachable
-        }
-
-        fn quit(&self) -> bool {
-            false
         }
     }
 
@@ -2229,10 +2205,6 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front()
                 .unwrap_or(self.fallback)
-        }
-
-        fn quit(&self) -> bool {
-            false
         }
     }
 
@@ -3042,10 +3014,6 @@ mod tests {
                     false => LockScreen::Unlocked,
                 }
             }
-
-            fn quit(&self) -> bool {
-                false
-            }
         }
         let wm = Arc::new(DarkWm::default());
         let flow = Arc::new(LockFlow::with_timing(
@@ -3097,10 +3065,6 @@ mod tests {
         fn is_locked(&self) -> bool {
             std::thread::sleep(self.1);
             self.0
-        }
-
-        fn quit(&self) -> bool {
-            false
         }
     }
 
@@ -3316,17 +3280,8 @@ mod tests {
             fn unlock(&self) -> io::Result<()> {
                 self.0.unlock()
             }
-            fn suspend(&self) -> io::Result<()> {
-                self.0.suspend()
-            }
-            fn hibernate(&self) -> io::Result<()> {
-                self.0.hibernate()
-            }
-            fn power_off(&self) -> io::Result<()> {
-                self.0.power_off()
-            }
-            fn reboot(&self) -> io::Result<()> {
-                self.0.reboot()
+            fn power(&self, action: PowerAction, until: Expiry) -> io::Result<()> {
+                self.0.power(action, until)
             }
         }
         let logind = Arc::new(Overtaken(
@@ -3374,10 +3329,6 @@ mod tests {
                     then();
                 }
                 self.0
-            }
-
-            fn quit(&self) -> bool {
-                false
             }
         }
         for is_locked in [false, true] {
@@ -3445,10 +3396,6 @@ mod tests {
 
         fn lock_screen(&self) -> LockScreen {
             LockScreen::Locked(icedtea_contract::LockScreenState::Shown)
-        }
-
-        fn quit(&self) -> bool {
-            false
         }
     }
 
@@ -3586,10 +3533,6 @@ mod tests {
         fn is_locked(&self) -> bool {
             self.0.load(Ordering::SeqCst)
         }
-
-        fn quit(&self) -> bool {
-            false
-        }
     }
 
     /// Whether nothing holds up a suspend by now.
@@ -3631,10 +3574,6 @@ mod tests {
             fn is_locked(&self) -> bool {
                 // Without a backtrace: to print one can take seconds on a busy machine.
                 std::panic::resume_unwind(Box::new("on purpose"));
-            }
-
-            fn quit(&self) -> bool {
-                false
             }
         }
         let logind = Arc::new(RecordingLogind::new("/session"));
@@ -4024,10 +3963,6 @@ mod tests {
             }
             false
         }
-
-        fn quit(&self) -> bool {
-            false
-        }
     }
 
     /// The compositor says that the session is unlocked, and then does not answer whether it
@@ -4340,10 +4275,6 @@ mod tests {
             let is_locked = self.0.load(Ordering::SeqCst);
             self.1.fetch_add(1, Ordering::SeqCst);
             is_locked
-        }
-
-        fn quit(&self) -> bool {
-            false
         }
     }
 

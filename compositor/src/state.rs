@@ -903,12 +903,12 @@ pub struct State {
     /// `Config` back over this from a worker thread so the redb I/O + JSON
     /// parse never blocks the caller's loop; `None` before that wiring
     /// exists is a no-op (nothing to reload into).
-    config_reload_tx: Option<crossbeam_channel::Sender<Config>>,
+    config_reload_tx: Option<crossbeam_channel::Sender<Option<Config>>>,
     /// Paired receiving half of `config_reload_tx`, drained once per turn by
     /// `drain_config_reload`. `None` until `set_config_reload_receiver`
     /// wires it -- tests that only exercise the sender side (the reload
     /// tests below) never set this.
-    config_reload_rx: Option<crossbeam_channel::Receiver<Config>>,
+    config_reload_rx: Option<crossbeam_channel::Receiver<Option<Config>>>,
     /// Which model output index each library output id maps to.
     ///
     /// Kept because `OutputHandler::destroyed` is given only an id, and the
@@ -1004,9 +1004,9 @@ pub struct State {
     /// The worker that writes displays, once one was changed: see
     /// [`Self::spawn_config_save`].
     display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
-    /// Whether a worker is at the first load, which it tries until it succeeds, and
-    /// if so, whether another was asked for meanwhile.
-    first_load: Option<bool>,
+    /// Whether a worker loads the settings, and if so, whether they were asked for again since:
+    /// there is one at a time, or what an older one has read could come last.
+    loading: Option<bool>,
     /// Whether [`Self::light_output`] is to fail, which it does for no headless
     /// output by itself.
     #[doc(hidden)]
@@ -1629,7 +1629,7 @@ impl State {
             in_loop: None,
             displays_loaded: true,
             display_saver: None,
-            first_load: None,
+            loading: None,
             cannot_disable_for_test: false,
             cannot_light_for_test: Default::default(),
             stuck_output_for_test: Default::default(),
@@ -1680,7 +1680,7 @@ impl State {
     /// sender goes to the worker thread `spawn_config_reload` spins up, and
     /// the loop drains the receiver itself (via `drain_config_reload`) now
     /// that there is no event-source abstraction to do it.
-    pub fn set_config_reload_sender(&mut self, tx: crossbeam_channel::Sender<Config>) {
+    pub fn set_config_reload_sender(&mut self, tx: crossbeam_channel::Sender<Option<Config>>) {
         self.config_reload_tx = Some(tx);
     }
 
@@ -1688,7 +1688,7 @@ impl State {
     /// somewhere to read from. Separate from `set_config_reload_sender`
     /// because the tests wire only the sender and read the receiver
     /// themselves.
-    pub fn set_config_reload_receiver(&mut self, rx: crossbeam_channel::Receiver<Config>) {
+    pub fn set_config_reload_receiver(&mut self, rx: crossbeam_channel::Receiver<Option<Config>>) {
         self.config_reload_rx = Some(rx);
     }
 
@@ -1700,9 +1700,16 @@ impl State {
         let Some(rx) = self.config_reload_rx.as_ref() else {
             return;
         };
-        let pending: Vec<Config> = rx.try_iter().collect();
-        for cfg in pending {
+        let Ok(loaded) = rx.try_recv() else {
+            return;
+        };
+        let is_asked_again = self.loading.take() == Some(true);
+        if let Some(cfg) = loaded {
             let _ = self.apply_reloaded_config(cfg);
+        }
+        // It may have been read before what the other request was for.
+        if is_asked_again {
+            self.spawn_config_reload();
         }
     }
 
@@ -4568,11 +4575,6 @@ impl State {
         if let Some(changed) = &changed {
             Self::keep_changed_displays(&mut cfg.displays, changed);
         }
-        // It may have been read before what the other request was for.
-        if self.first_load.take() == Some(true) {
-            self.spawn_config_reload();
-        }
-
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
         // than merely being reapplied. Resolved through the same fallback the
@@ -4708,7 +4710,7 @@ impl State {
     /// hasn't been wired yet (only possible before `set_config_reload_sender`
     /// has run).
     fn spawn_config_reload(&mut self) {
-        if let Some(asked_again) = &mut self.first_load {
+        if let Some(asked_again) = &mut self.loading {
             *asked_again = true;
             return;
         }
@@ -4730,29 +4732,24 @@ impl State {
             .as_ref()
             .and_then(|w| w.try_clone().ok());
         let is_first = !self.displays_loaded;
-        self.first_load = is_first.then_some(false);
+        self.loading = Some(false);
         std::thread::spawn(move || {
-            // A failed load (the registry is unreachable) sends nothing so the
-            // render loop keeps its current `self.config`; only a real result is
-            // shipped and woken on. The first one is tried until it succeeds:
-            // nobody else asks for it again, and no display is saved without it.
-            loop {
-                match Config::load(&registry) {
-                    Ok(cfg) => {
-                        let _ = tx.send(cfg);
-                        if let Some(wake) = wake {
-                            crate::backend::wake(&wake);
-                        }
-                        return;
-                    }
-                    Err(err) => {
+            // After a failed load (the registry is unreachable) the render loop
+            // keeps its current `self.config`. The first one is tried until it
+            // succeeds: no display is saved without it.
+            let load = || Config::load(&registry);
+            let loaded = if is_first {
+                Some(icedtea_registry_schema::loading::until_it_works(load))
+            } else {
+                load()
+                    .inspect_err(|err| {
                         tracing::warn!(%err, "config reload failed; keeping current config");
-                    }
-                }
-                if !is_first {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                    })
+                    .ok()
+            };
+            let _ = tx.send(loaded);
+            if let Some(wake) = wake {
+                crate::backend::wake(&wake);
             }
         });
     }
@@ -5698,10 +5695,11 @@ impl State {
                 self.spawn_config_reload();
                 return Some(());
             }
-            DbCommand::Quit(asked) if asked.elapsed() < icedtea_contract::POWER_REQUEST_LASTS => {
+            DbCommand::Quit(until, reply) if until.left().is_some() => {
                 self.quitting = true;
+                let _ = reply.send(());
             }
-            DbCommand::Quit(_) => {
+            DbCommand::Quit(..) => {
                 tracing::warn!("not logging out, as that was asked for long ago");
             }
             DbCommand::SpawnApp { app_id, reply } => {
@@ -11621,7 +11619,7 @@ mod tests {
         cfg.save(&registry).unwrap();
         state.registry = Some(registry);
 
-        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
         state.set_config_reload_sender(reload_tx);
 
         assert_eq!(
@@ -11637,7 +11635,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match reload_rx.try_recv() {
                 Ok(cfg) => {
-                    received = Some(cfg);
+                    received = cfg;
                     break;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -11675,7 +11673,7 @@ mod tests {
         cfg.save(&registry).unwrap();
         state.registry = Some(registry);
 
-        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
         state.set_config_reload_sender(reload_tx);
 
         assert_eq!(state.apply_action("reload"), Some(()));
@@ -11685,7 +11683,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             match reload_rx.try_recv() {
                 Ok(cfg) => {
-                    received = Some(cfg);
+                    received = cfg;
                     break;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -13866,14 +13864,15 @@ mod tests {
     fn handle_command_quit_sets_the_quitting_flag() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        // Mutation check: go by every one.
+        // Mutation checks: go by every one; answer for every one.
         let quit = crate::dbus::DbCommand::Quit;
-        let now = std::time::Instant::now();
-        let long_ago = now.checked_sub(icedtea_contract::POWER_REQUEST_LASTS);
-        let _ = state.handle_command(quit(long_ago.expect("the machine runs for longer")));
-        assert!(!state.quitting, "nobody expects that any more");
-        assert_eq!(state.handle_command(quit(now)), Some(()));
-        assert!(state.quitting);
+        for (time, ends) in [(0, false), (10, true)] {
+            let until = icedtea_contract::Expiry::after(std::time::Duration::from_secs(time));
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            assert_eq!(state.handle_command(quit(until, reply)), Some(()));
+            assert_eq!(state.quitting, ends, "nobody expects that any more");
+            assert_eq!(answer.recv().is_ok(), ends);
+        }
     }
 
     /// Reload audit (Step 3): a config with a new background color lands
@@ -17538,26 +17537,73 @@ mod tests {
     }
 
     #[test]
-    fn the_first_load_is_not_started_twice_and_misses_no_request() {
+    fn no_two_loads_run_at_once_and_no_request_is_missed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.registry = Some(direct_registry(&dir.path().join("registry.redb")));
         state.displays_loaded = false;
         let (loaded_tx, loaded) = crossbeam_channel::unbounded();
-        state.config_reload_tx = Some(loaded_tx);
-        let second = std::time::Duration::from_secs(1);
-        for _ in 0..3 {
-            state.spawn_config_reload();
+        state.set_config_reload_sender(loaded_tx);
+        state.set_config_reload_receiver(loaded.clone());
+        let is_loaded = |time: f32| {
+            let start = std::time::Instant::now();
+            while loaded.is_empty() && start.elapsed().as_secs_f32() < time {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            loaded.len() == 1
+        };
+        // The second time it is not the first load any more.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                state.spawn_config_reload();
+            }
+            assert!(is_loaded(5.0));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(loaded.len(), 1, "another worker");
+            state.drain_config_reload();
+            assert!(is_loaded(5.0), "it was asked for again");
+            state.drain_config_reload();
+            assert!(!is_loaded(0.5), "it goes on");
         }
-        let first = loaded.recv_timeout(5 * second).expect("the first");
-        assert!(loaded.recv_timeout(second).is_err(), "another worker");
-        state.apply_reloaded_config(first);
-        let again = loaded.recv_timeout(5 * second).expect("what was asked for");
-        state.apply_reloaded_config(again);
-        assert!(loaded.recv_timeout(second).is_err(), "it goes on");
-        state.spawn_config_reload();
-        loaded.recv_timeout(5 * second).expect("as ever");
+    }
+
+    /// One that fails is over as well: the next one that is asked for is read.
+    // Mutation check: say nothing of a failure.
+    #[test]
+    fn a_load_that_fails_keeps_no_other_from_being_done() {
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_away = std::sync::Arc::clone(&fails);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        state.registry = Some(Registry::direct_failing(store.clone(), move |_, _| {
+            is_away.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        state.displays_loaded = true;
+        let (loaded_tx, loaded) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(loaded_tx);
+        state.set_config_reload_receiver(loaded.clone());
+        let load = |state: &mut State| {
+            state.spawn_config_reload();
+            let start = std::time::Instant::now();
+            while loaded.is_empty() {
+                assert!(start.elapsed().as_secs() < 10, "nothing comes of it");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            state.drain_config_reload();
+        };
+        let names = vec!["A".to_string()];
+        let value = icedtea_registry::Value::StrList(names.clone());
+        let direct = Registry::direct(store);
+        let path = icedtea_registry_schema::workspaces::NAMES;
+        direct.set(path, &value).expect("set");
+        load(&mut state);
+        assert_ne!(state.config.workspace_names, names);
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        load(&mut state);
+        assert_eq!(state.config.workspace_names, names);
     }
 
     #[test]
@@ -17642,12 +17688,13 @@ mod tests {
         registry
             .set(names, &icedtea_registry::Value::StrList(three.clone()))
             .unwrap();
-        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Config>();
+        let (reload_tx, reload_rx) = crossbeam_channel::unbounded::<Option<Config>>();
         state.set_config_reload_sender(reload_tx);
         assert_eq!(state.apply_action("reload"), Some(()));
         let reloaded = reload_rx
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the reload goes through");
+            .expect("the reload goes through")
+            .expect("the settings");
         state.apply_reloaded_config(reloaded);
         assert_eq!(state.config.workspace_names, three);
 
