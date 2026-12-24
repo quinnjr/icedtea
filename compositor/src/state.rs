@@ -4076,6 +4076,14 @@ impl State {
         self.window_manager.raise(id);
     }
 
+    /// Raise `id` as the user has asked for the window itself, by its title bar or its
+    /// taskbar entry, and not only for its content: whether the focus raises is no matter.
+    fn bring_forward(&mut self, id: WindowId) {
+        self.raise(id);
+        self.sync_hidden_bars();
+        self.restack_snap_preview();
+    }
+
     /// The visible windows from bottom to top as they are to be stacked where the
     /// focus raises — reverse focus-MRU, since [`WindowManager::windows`] yields
     /// most-recently-focused first. This is the order [`sync_scene`](Self::sync_scene)
@@ -5745,6 +5753,7 @@ impl State {
                 // happened.
                 self.release_layer_focus();
                 self.sync_focus_change(previous);
+                self.bring_forward(id);
             }
             DbCommand::Close(id) => self.request_close(id),
             DbCommand::Minimize(id, value) => {
@@ -6825,6 +6834,9 @@ impl State {
         // through unconverted here; only the drag `grab_offset` below is a
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
+        if action != crate::decoration::DecorationAction::None {
+            self.bring_forward(id);
+        }
         if action == crate::decoration::DecorationAction::Move {
             self.begin_drag(id, geo, pointer);
         } else {
@@ -7078,6 +7090,7 @@ impl State {
             return;
         }
         self.sync_focus_change(previous);
+        self.bring_forward(id);
         self.begin_drag(id, geo, pointer);
         self.emit_pending();
     }
@@ -17128,6 +17141,56 @@ mod tests {
             }
             let last = open(&mut state, 4);
             assert_eq!(state.focused_id(), Some(last), "control");
+        }
+    }
+
+    /// Where the focus does not raise, the title bar and the taskbar entry of a window bring
+    /// it forward all the same. A click into its content only gives it the keyboard.
+    // Mutation checks: raise nowhere; raise at any press.
+    #[test]
+    fn a_title_bar_and_a_taskbar_entry_raise_whatever_the_focus_does() {
+        let below = Rectangle {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        let above = Rectangle {
+            x: 200,
+            y: 200,
+            ..below
+        };
+        let content = (110, 300);
+        let title = (120, 110);
+        for raises in [true, false] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [first, second] = [(1, below), (2, above)].map(|(n, at)| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.window_manager.set_geometry(id, at);
+                id
+            });
+            let top = |state: &State| state.window_manager.painted_windows().next().unwrap().id;
+            let reset = |state: &mut State| {
+                state.window_manager.focus(second).unwrap();
+                state.raise(second);
+            };
+            let press = |state: &mut State, pointer| {
+                state.handle_pointer(PointerEvent::Press { id: first, pointer });
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(state.focused_id(), Some(first), "{raises}");
+            };
+            reset(&mut state);
+            press(&mut state, content);
+            assert_eq!(top(&state) == first, raises, "into the content");
+            // Also of the one that has the keyboard already.
+            press(&mut state, title);
+            assert_eq!(top(&state), first, "{raises}, by the title bar");
+            reset(&mut state);
+            state.handle_command(crate::dbus::DbCommand::Focus(first));
+            assert_eq!(top(&state), first, "{raises}, by the taskbar");
         }
     }
 

@@ -1395,7 +1395,7 @@ fn escape_takes_a_drag_back() {
 }
 
 /// The preview of a snap is right below the window that is dragged, whether or not that is the
-/// topmost one, and stays there when the windows are put in order again.
+/// topmost one still, and stays there when the windows are put in order again.
 // Mutation checks: put it above all; raise the dragged one alone, or none; leave it after a
 // reload, which raises them all.
 #[test]
@@ -1431,7 +1431,7 @@ fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
             comp.settle();
         }
     };
-    // Without a raise the first one stays below the second, and is dragged from there.
+    // The drag brings the first one forward, and then the second one comes above it.
     for (raises, dragged, other) in [(true, "second", "first"), (false, "first", "second")] {
         let path = "/org/icedtea/behavior/raise_on_focus";
         registry.set(path, &Value::Bool(raises)).unwrap();
@@ -1450,6 +1450,13 @@ fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
         // The left half, with the window at its lower end.
         let to = (1, oh - 100);
         point(to.0, to.1, None);
+        if !raises {
+            let windows = comp.snapshot().windows;
+            let other = windows.iter().find(|window| window.title == other);
+            let id = other.expect("it is there").id;
+            comp.send(icedtea_compositor::dbus::DbCommand::Focus(id));
+            comp.settle();
+        }
         let mut is_grey = |x: i32, y: i32| {
             let rgb = screen.capture().rgb(x as usize, y as usize);
             rgb.iter().all(|c| c.abs_diff(0x80) <= 2)

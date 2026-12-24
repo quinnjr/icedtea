@@ -1210,7 +1210,10 @@ fn window_info(comp: &Compositor, id: icedtea_contract::WindowId) -> icedtea_con
 /// the lock.
 #[test]
 fn a_client_move_request_from_the_pointer_owner_takes_focus() {
-    let comp = Compositor::spawn();
+    // B comes forward as well, even where the focus does not raise.
+    let mut config = icedtea_registry_schema::default_config();
+    config.behavior.raise_on_focus = false;
+    let comp = Compositor::spawn_configured(config);
     let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
     let mut fx = grab_fixture(&comp, &mut vp);
 
@@ -1223,6 +1226,25 @@ fn a_client_move_request_from_the_pointer_owner_takes_focus() {
         !window_info(&comp, fx.a_id).focused,
         "focus must have left A"
     );
+
+    vp.button(BTN_LEFT, false);
+    let [a, b] = [fx.a_id, fx.b_id].map(|id| window_info(&comp, id).geometry);
+    let end = |a: i32, a_size: i32, b: i32, b_size: i32| (a + a_size).min(b + b_size);
+    // In the last part of both.
+    let x = end(a.x, a.width, b.x, b.width) - 5;
+    let y = end(a.y, a.height, b.y, b.height) - 5;
+    assert!(
+        x > a.x.max(b.x) && y > a.y.max(b.y),
+        "control: {a:?}, {b:?}"
+    );
+    let (width, height) = comp.output_size();
+    vp.motion_absolute(f64::from(x), f64::from(y), width as u32, height as u32);
+    vp.frame();
+    vp.button(BTN_LEFT, true);
+    vp.button(BTN_LEFT, false);
+    vp.frame();
+    comp.settle();
+    assert!(window_info(&comp, fx.b_id).focused, "B is still below A");
 
     fx.a.detach();
     fx.b.detach();
