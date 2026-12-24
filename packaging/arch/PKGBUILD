@@ -1,4 +1,4 @@
-# Maintainer: PLACEHOLDER <maintainer at example dot org>
+# Maintainer: Joseph Quinn <423821+quinnjr@users.noreply.github.com>
 
 # Builds the develop branch. For a release: drop `-git` from the names, the
 # pkgver(), and provides/conflicts, and take `#tag=v$pkgver` as the source.
