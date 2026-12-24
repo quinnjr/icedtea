@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::css::node::Node;
 use crate::icons::builtin::Builtin;
 use crate::layout::Rect;
+use crate::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use crate::view::controller::{Controller, Event, EventCx};
 use crate::view::{BuildCx, EventKind, Handler, Kind, Prop, PropName, Props, View};
 use crate::widgets::edit::{EditOutcome, TextEditState};
@@ -120,6 +121,8 @@ pub struct SpinButtonC {
     entered: bool,
     /// How far it was scrolled since the last step, in px.
     scrolled: f32,
+    /// [`Self::room`], and what it is for.
+    room: Option<(TextStyle, [String; 2], f32)>,
 }
 
 /// The pixel width (horizontal form) or height (vertical form) reserved for
@@ -201,6 +204,35 @@ impl SpinButtonC {
         for part in order {
             node.append_child(part);
         }
+    }
+
+    /// The width of the widest number that there can be, for the steppers to stay where they are
+    /// whatever the value is.
+    fn room(&mut self, cx: &mut BuildCx<'_>) -> f32 {
+        // A number that needs more is none that is meant to be reached.
+        const MOST_CHARS: usize = 12;
+        let style = self.edit.layouts.style().clone();
+        let ends = [self.adj.lower, self.adj.upper].map(|end| Self::format(end, self.digits));
+        if let Some((for_style, for_ends, room)) = &self.room
+            && *for_style == style
+            && *for_ends == ends
+        {
+            return *room;
+        }
+        let mut width = |digit: char, text: &str| {
+            let of_digit = |c: char| if c.is_ascii_digit() { digit } else { c };
+            let text: String = text.chars().take(MOST_CHARS).map(of_digit).collect();
+            let none = (WrapMode::None, Ellipsize::None);
+            TextLayout::build(&text, &style, cx.fonts, None, none.0, none.1)
+                .size()
+                .0
+        };
+        let widths = ends
+            .iter()
+            .flat_map(|end| ('0'..='9').map(move |digit| (digit, end)));
+        let room = widths.fold(0.0, |most: f32, (digit, end)| most.max(width(digit, end)));
+        self.room = Some((style, ends, room));
+        room
     }
 
     fn sync_text(&mut self, cx: &mut BuildCx<'_>) {
@@ -314,6 +346,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
             typed: false,
             entered: false,
             scrolled: 0.0,
+            room: None,
         };
         this.arrange(node);
         this
@@ -540,6 +573,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         // `ScaleC`'s controllers hit the same gap; see [`STEPPER_SIZE`]).
         self.edit.reshape(cx);
         let (text_w, text_h) = self.edit.layout.size();
+        let text_w = text_w.max(self.room(cx));
         Some(match self.orientation {
             Orientation::Horizontal => (text_w + 2.0 * STEPPER_SIZE, text_h.max(STEPPER_SIZE)),
             Orientation::Vertical => (text_w.max(STEPPER_SIZE), text_h + 2.0 * STEPPER_SIZE),
@@ -575,5 +609,50 @@ impl<Msg: Clone + 'static> Controller<Msg> for SpinButtonC {
         crate::paint::icon::paint_builtin(canvas, Builtin::SpinPlus, shift(up), style, cx);
         crate::paint::icon::paint_builtin(canvas, Builtin::SpinMinus, shift(down), style, cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::app::App;
+
+    /// The steppers stay where they are when the number gets another digit, and it has the room
+    /// for the widest one that there can be.
+    // Mutation checks: measure the text alone; leave out one of the ends, or the digits after the
+    // point.
+    #[test]
+    fn a_longer_number_does_not_move_the_steppers() {
+        let width = |value: f64, ends: (f64, f64), digits: u32| {
+            let probe = App::new(
+                (),
+                |(), (): ()| crate::view::Cmd::None,
+                move |()| {
+                    let spin = spin_button(value, ends.0, ends.1).digits(digits);
+                    crate::view::builders::box_(
+                        Orientation::Horizontal,
+                        [spin.id("spin").halign(crate::layout::Align::Start)],
+                    )
+                },
+            )
+            .probe(
+                (400, 60),
+                crate::css::cascade::CompiledSheet::compile(""),
+                crate::text::FontDatabase::probe_only(),
+                crate::icons::IconTheme::with_name_and_roots("hicolor", vec![]),
+                Rc::new(crate::anim::ManualClock::new()),
+            )
+            .expect("it lays out");
+            let mut nodes = probe.root().descendants();
+            let spin = nodes.find(|node| node.id().is_some_and(|id| id.as_str() == "spin"));
+            let spin = probe.allocation(&spin.expect("the spin button"));
+            spin.expect("an allocation").border_box.width
+        };
+        for (ends, digits) in [((0.0, 1000.0), 0), ((-1000.0, 1.0), 0), ((0.5, 4.0), 2)] {
+            let all = [ends.0, 1.0, ends.1].map(|value| width(value, ends, digits));
+            assert!(all.iter().all(|one| *one == all[0]), "{ends:?}: {all:?}");
+        }
+        assert!(width(1.0, (0.0, 1000.0), 0) > width(1.0, (0.0, 9.0), 0));
+        assert!(width(1.0, (0.0, 1e300), 0) < 300.0);
     }
 }
