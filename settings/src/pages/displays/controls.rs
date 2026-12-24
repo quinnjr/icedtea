@@ -141,15 +141,16 @@ pub fn scale_value(st: &DisplaysState) -> f64 {
     typed.unwrap_or_else(|| reads_as(head.scale))
 }
 
-/// `"{x}, {y}"`, or an em dash when nothing is selected.
+/// `"{x}, {y}"`, or an em dash when nothing is selected, or what is off and so is nowhere: it
+/// is drawn where there is room.
 #[must_use]
 pub fn position_text(st: &DisplaysState) -> String {
     match shown(st) {
-        Some(edit) => {
+        Some(edit) if edit.enabled => {
             let (x, y) = edit.position.unwrap_or((0, 0));
             format!("{x}, {y}")
         }
-        None => "\u{2014}".to_string(),
+        _ => "\u{2014}".to_string(),
     }
 }
 
@@ -389,9 +390,15 @@ mod tests {
     #[test]
     fn the_position_text_is_the_edits_position_or_an_em_dash() {
         let mut st = state_with(multi_mode_head());
+        let mut other = st.heads[0].clone();
+        other.name = "another".to_owned();
+        other.x = -5000;
+        st.heads.push(other);
         assert_eq!(position_text(&st), "0, 0");
         state::place(&mut st, 0, (1920, -180));
         assert_eq!(position_text(&st), "1920, -180");
+        set_enabled(&mut st, false);
+        assert_eq!(position_text(&st), "\u{2014}");
         st.selected = None;
         repopulate(&mut st);
         assert_eq!(position_text(&st), "\u{2014}");
