@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use icedtea_icons::entry;
 use icedtea_registry::Registry;
 use icedtea_registry_schema::Config;
 use icedtea_registry_schema::behavior::{parse_spawn_argv, terminal_argv};
+use icedtea_registry_schema::displays;
 // `SeatHandler` for the M7 test-hook arms in `handle_command`, which drive
 // the real touch/gesture notifications (`touch_cancelled`,
 // `gesture_began/ended`) on the loop thread.
@@ -1002,11 +1004,12 @@ pub struct State {
     /// what was changed since the start, and none of it is saved.
     pub(crate) displays_loaded: bool,
     /// The displays that were changed here, each with the number of the save that has it last.
-    /// Until [`Self::forget_saved_displays`], what is read of them may be older than
-    /// `config.displays`.
+    /// They are as in `config.displays`, whatever is read of them, until a read begins when
+    /// the registry is known to have that save: see [`Self::forget_saved_displays`].
     changed_displays: HashMap<String, u64>,
-    /// How many saves `display_saver` was sent, and how many of those it is done with.
-    display_saves: (u64, std::sync::Arc<std::sync::atomic::AtomicU64>),
+    /// How many saves `display_saver` was sent, and which of those the registry has of each
+    /// display.
+    display_saves: (u64, StoredDisplays),
     /// The worker that writes displays, once one was changed: see
     /// [`Self::spawn_config_save`].
     display_saver: Option<crossbeam_channel::Sender<Vec<icedtea_registry_schema::DisplayConfig>>>,
@@ -1544,16 +1547,20 @@ pub struct LaunchEntry {
 /// How long after a failed save the displays are saved again.
 const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The number of the last save of each display that the registry has.
+type StoredDisplays = std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>;
+
 /// Have `save` write each of the `changes`, in their order, until the compositor is gone.
 /// What it does not take, as while the daemon is restarted, is written with the next one,
-/// or `again` later. `saved` is how many of the changes are written.
+/// or `again` later. It returns the paths that it left alone, as they cannot be read: these are
+/// not `stored`.
 fn save_displays(
     changes: &crossbeam_channel::Receiver<Vec<icedtea_registry_schema::DisplayConfig>>,
     mut save: impl FnMut(
         &[icedtea_registry_schema::DisplayConfig],
-    ) -> Result<(), icedtea_registry::RegistryError>,
+    ) -> Result<Vec<String>, icedtea_registry::RegistryError>,
     again: std::time::Duration,
-    saved: &std::sync::atomic::AtomicU64,
+    stored: &StoredDisplays,
 ) {
     use crossbeam_channel::RecvTimeoutError;
     let mut received = 0;
@@ -1572,9 +1579,11 @@ fn save_displays(
             Err(RecvTimeoutError::Disconnected) => return,
         }
         match save(&unsaved) {
-            Ok(()) => {
-                unsaved.clear();
-                saved.store(received, std::sync::atomic::Ordering::SeqCst);
+            Ok(left) => {
+                let mut names: Vec<_> = unsaved.drain(..).map(|display| display.name).collect();
+                names.retain(|name| !left.contains(&displays::output_root(name)));
+                let mut stored = stored.lock().unwrap_or_else(PoisonError::into_inner);
+                stored.extend(names.into_iter().map(|name| (name, received)));
             }
             Err(err) => tracing::error!(%err, "the displays are yet to be saved"),
         }
@@ -4776,13 +4785,12 @@ impl State {
         });
     }
 
-    /// Before the settings are read: what is saved by now of the displays is in there.
+    /// Before the settings are read: what is stored by now of the displays is in there.
     fn forget_saved_displays(&mut self) {
-        let saved = self
-            .display_saves
-            .1
-            .load(std::sync::atomic::Ordering::SeqCst);
-        self.changed_displays.retain(|_, save| *save > saved);
+        let stored = self.display_saves.1.lock();
+        let stored = stored.unwrap_or_else(PoisonError::into_inner);
+        self.changed_displays
+            .retain(|name, save| stored.get(name).is_none_or(|stored| stored < save));
     }
 
     /// Persist what `config.displays` has for the outputs `names`, off the render loop:
@@ -4814,14 +4822,14 @@ impl State {
             let save = self.display_saves.0;
             self.changed_displays.insert(display.name.clone(), save);
         }
-        let saved = &self.display_saves.1;
+        let stored = &self.display_saves.1;
         let saver = self.display_saver.get_or_insert_with(|| {
             let (saver, changes) = crossbeam_channel::unbounded();
             let save = move |displays: &[_]| {
-                icedtea_registry_schema::DisplayConfig::save_all(&registry, displays).map(|_| ())
+                icedtea_registry_schema::DisplayConfig::save_all(&registry, displays)
             };
-            let saved = std::sync::Arc::clone(saved);
-            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN, &saved));
+            let stored = std::sync::Arc::clone(stored);
+            std::thread::spawn(move || save_displays(&changes, save, SAVE_AGAIN, &stored));
             saver
         });
         let _ = saver.send(changed);
@@ -5171,36 +5179,33 @@ impl State {
         None
     }
 
-    /// Whether `heads` say anything of an output that is on, or is to be, that is
-    /// not so already.
-    fn is_news(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> bool {
-        heads.iter().any(|head| {
-            let Some(name) = head.name.as_deref() else {
-                return false;
-            };
-            let Some((index, output)) = self.outputs.iter().find(|(_, o)| o.name == name) else {
-                return head.enabled;
-            };
-            let id = self.output_ids.iter().find(|(_, i)| *i == index);
-            // The model has learned of that already. Nothing else tells of a mode or
-            // a transform: what is saved need not be what the output took.
-            if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
-                return true;
-            }
-            let is_placed = id
-                .and_then(|(id, _)| runtime.output_layout_box(*id))
-                .is_none_or(|(x, y, width, height)| {
-                    let now = icedtea_contract::Rectangle {
-                        x,
-                        y,
-                        width,
-                        height,
-                    };
-                    now == output.geometry
-                });
-            let is_scaled = (output.scale - f64::from(head.scale)).abs() < 1e-3;
-            !(head.enabled && is_placed && is_scaled)
-        })
+    /// Whether `head` says anything of its output that is not so already. What is saved, or
+    /// known of that, does not count: it need not be what the output is like.
+    fn is_news(&self, runtime: &wlr::Runtime, head: &wlr::AppliedHead) -> bool {
+        let Some(name) = head.name.as_deref() else {
+            return false;
+        };
+        let Some((index, output)) = self.outputs.iter().find(|(_, o)| o.name == name) else {
+            return head.enabled;
+        };
+        let id = self.output_ids.iter().find(|(_, i)| *i == index);
+        // The model has learned of that already. Nothing else tells of a mode or a transform.
+        if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
+            return true;
+        }
+        let is_placed = id
+            .and_then(|(id, _)| runtime.output_layout_box(*id))
+            .is_none_or(|(x, y, width, height)| {
+                let now = icedtea_contract::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                now == output.geometry
+            });
+        let is_scaled = (output.scale - f64::from(head.scale)).abs() < 1e-3;
+        !(head.enabled && is_placed && is_scaled)
     }
 
     /// Whether disabling the active output at `index` right now would strand
@@ -5282,9 +5287,8 @@ impl State {
     /// replaced in place (preserving order), an unseen name is appended. This
     /// is the in-memory half of persistence; [`Self::spawn_config_save`]
     /// writes the result to redb. Heads with no name are skipped -- there is
-    /// no stable key to store them under. Returns those that this changed.
-    fn upsert_displays_from_heads(&mut self, heads: &[wlr::AppliedHead]) -> Vec<String> {
-        let before = self.config.displays.clone();
+    /// no stable key to store them under.
+    fn upsert_displays_from_heads(&mut self, heads: &[wlr::AppliedHead]) {
         for head in heads {
             let Some(name) = head.name.as_deref() else {
                 continue;
@@ -5322,10 +5326,6 @@ impl State {
                 self.config.displays.push(entry);
             }
         }
-        let now = self.config.displays.iter();
-        now.filter(|display| !before.contains(display))
-            .map(|display| display.name.clone())
-            .collect()
     }
 
     /// Re-home any window whose frame center now sits outside every output's
@@ -7842,25 +7842,18 @@ impl wlr::OutputHandler for State {
         // thing standing between the session and an unrecoverable black screen.
         let batch_enables = heads.iter().any(|h| h.enabled);
 
-        // A client has to say something of every output, so it repeats what is told
-        // of those that it does not mean: also that one is off which is only powered
-        // off. If that is all it says, though, it is what it means.
-        let is_news = self.is_news(&runtime, &heads);
-
-        // Connector names that this leaves as they were: off already, or the last
-        // one on, which is not disabled (review finding #6). What such a head
-        // says -- disabled, and no mode -- must not replace what is saved.
-        //
-        // Nor must what is only repeated of an output replace what is saved for it, if
-        // that is yet to be read.
-        let mut unchanged: Vec<String> = heads
+        // A client has to say something of every output, so it repeats what is told of those
+        // that it does not mean. So what is stored are the heads that say something new of
+        // what is on now. If none does, that is what the client means: keep it all like this.
+        let mut stored: Vec<&str> = heads
             .iter()
-            .filter(|head| {
-                let is_repeated = || !self.is_news(&runtime, std::slice::from_ref(head));
-                !self.displays_loaded && head.enabled && is_repeated()
-            })
-            .filter_map(|head| head.name.clone())
+            .filter(|head| self.is_news(&runtime, head))
+            .filter_map(|head| head.name.as_deref())
             .collect();
+        let is_news = !stored.is_empty();
+        if !is_news {
+            stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
+        }
         // Where those were that are disabled now.
         let mut places: Vec<(String, i32, i32)> = Vec::new();
 
@@ -7878,14 +7871,13 @@ impl wlr::OutputHandler for State {
                 Some(index) => index,
                 None => {
                     // It was off. If it is being enabled, `wlr` has lit it: take
-                    // it in. If not, it stays off, from now on because the user
-                    // wants it so.
+                    // it in. If not, it stays off. It may only be powered off, and is
+                    // disabled from now on if that is what the client means.
                     if !head.enabled {
                         let mut off = self.off_outputs.values_mut();
                         let off = off.find(|off| off.name == head_name);
-                        match off.filter(|off| off.why != OffReason::Disabled && !is_news) {
-                            Some(off) => off.why = OffReason::Disabled,
-                            None => unchanged.push(head_name.to_string()),
+                        if let Some(off) = off.filter(|_| !is_news) {
+                            off.why = OffReason::Disabled;
                         }
                     } else if let Some(oid) = self.take_disabled_output(head_name) {
                         let has_mode = head.width > 0 && head.height > 0;
@@ -7911,8 +7903,7 @@ impl wlr::OutputHandler for State {
             if head.enabled {
                 let mut stand_in = self.stand_in.iter().copied();
                 if let Some(id) = stand_in.find(|id| self.output_ids.get(id) == Some(&index)) {
-                    if !self.is_news(&runtime, std::slice::from_ref(head)) {
-                        unchanged.push(head_name.to_string());
+                    if !stored.contains(&head_name) {
                         continue;
                     }
                     // The user wants it like this, and so wants it.
@@ -7973,7 +7964,7 @@ impl wlr::OutputHandler for State {
                     // not record enabled=false (0x0 mode) for the output we just
                     // kept live -- that would lose its saved mode/scale/
                     // transform/position on the next boot.
-                    unchanged.push(head_name.to_string());
+                    stored.retain(|name| *name != head_name);
                     if let Some(id) = self.relight_output(&runtime, index, head_name) {
                         let why = match self.stand_in.contains(&id) {
                             true => OffReason::Disabled,
@@ -8017,14 +8008,10 @@ impl wlr::OutputHandler for State {
         self.emit_pending();
         self.resolve_orphaned_layers();
 
-        // Persist: upsert each applied head into `config.displays`, then
-        // write off-loop, but for the heads that did not change.
+        // Persist: upsert these heads into `config.displays`, then write off-loop.
         let heads_to_persist: Vec<wlr::AppliedHead> = heads
             .iter()
-            .filter(|h| match h.name.as_deref() {
-                Some(name) => !unchanged.iter().any(|r| r == name),
-                None => true,
-            })
+            .filter(|h| h.name.as_deref().is_some_and(|name| stored.contains(&name)))
             .map(|head| {
                 let mut head = head.clone();
                 let place = places
@@ -8036,8 +8023,8 @@ impl wlr::OutputHandler for State {
                 head
             })
             .collect();
-        let changed = self.upsert_displays_from_heads(&heads_to_persist);
-        self.spawn_config_save(&changed);
+        self.upsert_displays_from_heads(&heads_to_persist);
+        self.spawn_config_save(&stored);
 
         // The trait doc REQUIRES this once the layout is settled and
         // persisted, so other bound managers see the fresh state + serial.
@@ -11564,29 +11551,13 @@ mod tests {
         state.forget_saved_displays();
         hangs.store(false, Ordering::SeqCst);
         let start = std::time::Instant::now();
-        while state.display_saves.1.load(Ordering::SeqCst) == 0 {
+        while state.display_saves.1.lock().unwrap().is_empty() {
             assert!(start.elapsed().as_secs() < 20, "it is not saved");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(scales(&mut state), [1.0, 3.0], "it was read before");
         state.forget_saved_displays();
         assert_eq!(scales(&mut state), [3.0, 3.0]);
-    }
-
-    /// Whoever changes one output has to repeat what the others have.
-    // Mutation checks: name them all; take the precision of a scale for a change.
-    #[test]
-    fn an_output_that_is_only_repeated_is_not_changed() {
-        let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
-        let mut heads = [head("DP-1", true), head("DP-2", true), head("DP-3", true)];
-        heads[1].scale = 1.1;
-        assert_eq!(state.upsert_displays_from_heads(&heads).len(), 3);
-        state.config.displays[1].scale = 1.1;
-        assert_eq!(state.upsert_displays_from_heads(&heads), [""; 0]);
-        (heads[0].scale, heads[2].enabled) = (2.0, false);
-        let changed = state.upsert_displays_from_heads(&heads);
-        assert_eq!(changed, ["DP-1", "DP-3"]);
-        assert_eq!(state.config.displays[1].scale, 1.1);
     }
 
     /// Important #4: `snapshot().seq` must never go backwards across a
@@ -17467,11 +17438,12 @@ mod tests {
                     left_to_fail -= 1;
                     return Err(icedtea_registry::RegistryError::Unavailable("gone".into()));
                 }
-                Ok(())
+                // It cannot be read there, and is left alone.
+                Ok(vec![displays::output_root("DP-2")])
             };
-            let saved = std::sync::atomic::AtomicU64::new(0);
-            save_displays(&changes, save, std::time::Duration::from_millis(1), &saved);
-            saved.into_inner()
+            let stored = StoredDisplays::default();
+            save_displays(&changes, save, std::time::Duration::from_millis(1), &stored);
+            stored
         });
         let next = || {
             let tried = tries.recv_timeout(std::time::Duration::from_secs(5));
@@ -17485,8 +17457,9 @@ mod tests {
         changed.send(vec![display("DP-3", 3)]).unwrap();
         assert_eq!(next(), [("DP-3".to_string(), 3)]);
         drop(changed);
-        let saved = worker.join().expect("it ends with the compositor");
-        assert_eq!(saved, 4);
+        let stored = worker.join().expect("it ends with the compositor");
+        let expected = HashMap::from([("DP-1".to_string(), 3), ("DP-3".to_string(), 4)]);
+        assert_eq!(*stored.lock().unwrap(), expected);
     }
 
     /// Another output is as this compositor last knew it, not as it is stored.
@@ -17506,6 +17479,177 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(stored(), state.config.displays[..1]);
+    }
+
+    /// What becomes of an Apply over two outputs, whatever it says of them, is stored of them,
+    /// and was last known of that: what it changes is stored, or all if it changes nothing.
+    /// From then on that is what a reload leaves and a hotplug brings, also if it could not be
+    /// stored.
+    // Mutation checks: store all, or what is new against `config.displays`; store nothing if
+    // nothing is new; take what was left alone for stored.
+    #[test]
+    fn an_apply_stores_what_it_changes_or_else_everything() {
+        for number in 0..3 * 3 * 4 * 2 {
+            with_headless_outputs(
+                2,
+                |_| {},
+                move |state, runtime| an_apply_is_stored(state, runtime, number),
+            );
+        }
+    }
+
+    fn an_apply_is_stored(state: &mut State, runtime: &wlr::Runtime, number: usize) {
+        use wlr::OutputHandler as _;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Says {
+            Same,
+            Scale,
+            Off,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stored {
+            Same,
+            Other,
+            Nothing,
+            Damage,
+        }
+        const SAYS: [Says; 3] = [Says::Same, Says::Scale, Says::Off];
+        const STORED: [Stored; 4] = [Stored::Same, Stored::Other, Stored::Nothing, Stored::Damage];
+        let says = [SAYS[number % 3], SAYS[number / 3 % 3]];
+        let before = STORED[number / 9 % 4];
+        let is_known = number / 36 == 1;
+        let case = format!("{says:?} over {before:?}, known: {is_known}");
+
+        let mut outputs: Vec<_> = state
+            .output_ids
+            .iter()
+            .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+            .collect();
+        outputs.sort_by(|a, b| a.0.cmp(&b.0));
+        let live: Vec<_> = outputs
+            .iter()
+            .map(|(name, id)| {
+                let (x, y, width, height) = runtime.output_layout_box(*id).expect("it is on");
+                wlr::AppliedHead {
+                    width,
+                    height,
+                    x,
+                    y,
+                    ..head(name, true)
+                }
+            })
+            .collect();
+        state.upsert_displays_from_heads(&live);
+        let is_now = std::mem::take(&mut state.config.displays);
+        let mut other = is_now.clone();
+        for display in &mut other {
+            display.scale = 3.0;
+        }
+
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let is_stored = match before {
+            Stored::Same => Some(&is_now),
+            Stored::Other => Some(&other),
+            Stored::Nothing | Stored::Damage => None,
+        };
+        if before == Stored::Damage {
+            for display in &is_now {
+                let path = displays::output_root(&display.name);
+                store.set_raw(&path, &[250, 1]).unwrap();
+            }
+        }
+        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let is_stored = is_stored.cloned().unwrap_or_default();
+        displays::DisplayConfig::save_all(&registry, &is_stored).unwrap();
+        state.registry = Some(registry.clone());
+        state.displays_loaded = true;
+        // What was known is right, or somebody else has stored something since.
+        state.config.displays = match (is_known, before) {
+            (true, _) => is_stored.clone(),
+            (false, Stored::Other) => is_now.clone(),
+            (false, _) => other.clone(),
+        };
+        let known = state.config.displays.clone();
+
+        let mut heads = live.clone();
+        for ((applied, says), (name, id)) in heads.iter_mut().zip(says).zip(&outputs) {
+            match says {
+                Says::Same => {}
+                Says::Scale => applied.scale = 2.0,
+                Says::Off => {
+                    let output = runtime.output(*id).expect("it is there");
+                    output.disable().expect("off");
+                    let (width, height) = (0, 0);
+                    *applied = wlr::AppliedHead {
+                        width,
+                        height,
+                        ..head(name, false)
+                    };
+                }
+            }
+        }
+        state.output_configuration_applied(heads);
+
+        let find = |of: &[displays::DisplayConfig], name: &str| {
+            of.iter().find(|display| display.name == name).cloned()
+        };
+        let is_kept = says == [Says::Same; 2];
+        let mut in_store = Vec::new();
+        let mut in_use = Vec::new();
+        for (at, now) in is_now.iter().enumerate() {
+            let stored = find(&is_stored, &now.name);
+            let wanted = match says[at] {
+                Says::Same => is_kept.then(|| now.clone()),
+                Says::Scale => Some(displays::DisplayConfig {
+                    scale: 2.0,
+                    ..now.clone()
+                }),
+                // The last one stays on, and nothing is stored of that.
+                Says::Off if says[0] == Says::Off && at == 1 => None,
+                Says::Off => {
+                    let had = find(&known, &now.name);
+                    let mut had = had.unwrap_or_else(|| displays::DisplayConfig {
+                        width: 0,
+                        height: 0,
+                        ..now.clone()
+                    });
+                    had.enabled = false;
+                    Some(had)
+                }
+            };
+            in_use.extend(wanted.clone().or(stored.clone()));
+            in_store.extend(match before {
+                Stored::Damage => None,
+                _ => wanted.or(stored),
+            });
+        }
+        let saves = state.display_saves.0;
+        assert_eq!(saves, 1, "{case}: something is stored");
+        let start = std::time::Instant::now();
+        while displays::DisplayConfig::load_all(&registry).unwrap() != in_store {
+            let stored = displays::DisplayConfig::load_all(&registry);
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "{case}: {stored:?}, not {in_store:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The second one certainly begins after it is known what became of the save.
+        for _ in 0..2 {
+            state.reload_config_from_disk();
+            state.config.displays.sort_by(|a, b| a.name.cmp(&b.name));
+            assert_eq!(state.config.displays, in_use, "{case}: after a reload");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // As when it is plugged in again.
+        for (name, id) in &outputs {
+            let output = runtime.output(*id).expect("it is there");
+            let scale = state
+                .light_output(runtime, &output, name)
+                .expect("it is lit");
+            let wanted = find(&in_use, name).map_or(1.0, |display| display.scale);
+            assert_eq!(scale, wanted, "{case}: after a hotplug");
+        }
     }
 
     #[test]

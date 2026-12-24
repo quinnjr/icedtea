@@ -90,13 +90,10 @@ fn follow_settings(registry: icedtea_registry::Registry, ask: sleep::Loop) {
 }
 
 /// Whether any of `changes` is for the compositor. None is that some may have been missed.
-/// The menu writes at each launch, and the displays are written here: what is read of them may
-/// be older than what they are.
+/// The menu writes at each launch.
 fn concerns_us(changes: &[(String, bool)]) -> bool {
     use icedtea_registry::path::is_path_prefix;
-    use icedtea_registry_schema::{displays, launcher};
-    let is_other =
-        |path: &str| is_path_prefix(displays::ROOT, path) || is_path_prefix(launcher::ROOT, path);
+    let is_other = |path: &str| is_path_prefix(icedtea_registry_schema::launcher::ROOT, path);
     changes.is_empty() || changes.iter().any(|(path, _)| !is_other(path))
 }
 
@@ -617,7 +614,7 @@ mod tests {
 
     // Mutation checks: go by each change, or by the first; by none that was missed.
     #[test]
-    fn a_launch_or_a_moved_display_is_no_reason_to_read_the_settings() {
+    fn a_launch_is_no_reason_to_read_the_settings() {
         use icedtea_registry_schema::{appearance, displays, launcher};
         let changed = |paths: &[&str]| {
             let changes: Vec<_> = paths.iter().map(|path| (path.to_string(), true)).collect();
@@ -625,7 +622,8 @@ mod tests {
         };
         let launch = launcher::recency_path("foot");
         let display = format!("{}/DP-1", displays::ROOT);
-        assert!(!changed(&[&launch, &display, launcher::PINNED]));
+        assert!(!changed(&[&launch, launcher::PINNED]));
+        assert!(changed(&[&display]), "the next hotplug goes by it");
         assert!(changed(&[&launch, appearance::WALLPAPER]));
         assert!(changed(&[]), "some may have been missed");
     }
