@@ -459,8 +459,6 @@ pub struct LauncherModel {
     power: PowerLine,
     /// What was asked for in this one, and is not answered yet, a lock as well.
     asked: Vec<PowerAction>,
-    /// What was asked for in this one, too, and is left to an earlier request.
-    left: Option<PowerAction>,
     /// Whether what the menus change can be saved.
     saving: Saving,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
@@ -668,7 +666,6 @@ impl LauncherModel {
             answers: None,
             power: PowerLine::default(),
             asked: Vec::new(),
-            left: None,
             saving: Saving::default(),
             file_open: Rc::new(xdg_open),
             on_persist: None,
@@ -1542,14 +1539,15 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.asked.remove(asked);
             }
             match answer {
-                // Unless another menu has asked, and this one was opened for something else, or
-                // it still waits for something.
                 Ok(()) => {
-                    let was_left = m.left.take_if(|left| *left == action).is_some();
-                    if m.status == Some(power_earlier_message(action)) {
+                    let was_left = m.status == Some(power_earlier_message(action));
+                    if was_left {
                         m.status = None;
                     }
-                    if (asked.is_some() || was_left) && m.asked.is_empty() {
+                    // Unless another menu has asked, and this one was opened for something else,
+                    // or it still waits for something, or has something else to say.
+                    let is_ours = asked.is_some() || was_left;
+                    if is_ours && m.asked.is_empty() && m.status.is_none() {
                         return m.close();
                     }
                 }
@@ -4557,10 +4555,40 @@ mod tests {
             }
             let earlier = Err(power_earlier_message(Lock));
             let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            assert_eq!(m.status, Some(power_earlier_message(Lock)));
+            let says = (!asks.is_empty()).then(|| power_earlier_message(Lock));
+            assert_eq!(m.status, says);
             let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
             assert_eq!(quits(&cmd), closes, "{asks:?}");
             assert_eq!(m.status, None, "{asks:?}");
+        }
+    }
+
+    /// Something else was asked for beside a lock, and failed. The lock covers that, and it is
+    /// there to be read after it.
+    // Mutation check: close whatever there is to say.
+    #[test]
+    fn a_lock_does_not_close_the_menu_over_what_failed() {
+        use PowerAction::{Lock, Suspend};
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            loop {
+                std::thread::park();
+            }
+        }
+        for is_left in [true, false] {
+            let (mut m, _) = seeded();
+            m.open = true;
+            m.power_run = hangs;
+            let _ = update(&mut m, LauncherMsg::Power(Lock));
+            if is_left {
+                let earlier = Err(power_earlier_message(Lock));
+                let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
+            }
+            let _ = update(&mut m, LauncherMsg::Power(Suspend));
+            let refused = LauncherMsg::PowerAnswered(Suspend, Err("refused".into()));
+            let _ = update(&mut m, refused);
+            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
+            assert!(m.open && !quits(&cmd), "{is_left}");
+            assert_eq!(m.status_line().as_deref(), Some("refused"));
         }
     }
 
