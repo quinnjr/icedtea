@@ -611,8 +611,6 @@ mod tests {
         assert_eq!(st.edits[0].transform, Some(0), "out of range falls back");
     }
 
-    /// Mutation check: drop the `dirty = true` from `set_scale`; this fails.
-    /// Restore.
     /// Each of the controls that give an output another size. One that is off has no place among
     /// the others, neither the one that is changed nor another.
     // Mutation checks: have either control set its value alone; go by all heads.
@@ -649,6 +647,8 @@ mod tests {
         }
     }
 
+    /// Mutation check: drop the `dirty = true` from `resize`; this fails.
+    /// Restore.
     #[test]
     fn setting_a_scale_writes_it_and_dirties_the_page() {
         let mut st = state_with(multi_mode_head());
