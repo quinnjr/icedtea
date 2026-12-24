@@ -607,9 +607,10 @@ impl TextEditState {
         canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
     }
 
-    /// Paint the placeholder at the content origin, at the half strength
-    /// GTK gives `text > placeholder`, while the buffer and any composition
-    /// are empty.
+    /// Paint the placeholder at the content origin while the buffer and any
+    /// composition are empty: in the sheet's `placeholder_text_color`, the name
+    /// that GTK 3's themes have for it, or else at the half strength GTK 4 gives
+    /// `text > placeholder`.
     pub fn paint_placeholder(
         &self,
         canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
@@ -620,7 +621,13 @@ impl TextEditState {
         if self.placeholder.is_empty() || !self.buffer.is_empty() || self.preedit.is_some() {
             return;
         }
-        let color = style.color();
+        let text = style.color();
+        let named = cx.colors.get("placeholder_text_color");
+        let color = named.and_then(|color| color.resolve(&cx.color_ctx(text)));
+        let color = color.unwrap_or(crate::css::value::Rgba {
+            a: text.a * 0.5,
+            ..text
+        });
         TextLayout::build(
             &self.placeholder,
             &TextStyle::from_computed(style),
@@ -629,14 +636,7 @@ impl TextEditState {
             WrapMode::None,
             Ellipsize::End,
         )
-        .draw(
-            canvas,
-            (content.x, content.y),
-            crate::css::value::Rgba {
-                a: color.a * 0.5,
-                ..color
-            },
-        );
+        .draw(canvas, (content.x, content.y), color);
     }
 
     /// Apply an IME `commit_string`: splice `text` over the selection, record
@@ -915,6 +915,35 @@ mod tests {
         let parent = Node::new("entry");
         let state = TextEditState::build(&parent, text, &mut hx.cx());
         (hx, state)
+    }
+
+    /// A sheet can say what colour the placeholder has, and has it as it says.
+    // Mutation check: go by the text's colour whatever the sheet says.
+    #[test]
+    fn the_placeholder_has_the_colour_the_sheet_gives_it() {
+        use crate::view::builders::EntryExt;
+        use crate::view::{Cmd, app::App, app::ScriptStep};
+        let shows_red = |name: &str| {
+            let css = format!("@define-color {name} #ff0000;\nentry {{ color: #000000; }}");
+            let frames = App::new(
+                (),
+                |(): &mut (), ()| Cmd::None,
+                |(): &()| EntryExt::placeholder(crate::widgets::entry::entry(""), "HHHH"),
+            )
+            .with_sheet(crate::css::cascade::CompiledSheet::compile(&css))
+            .with_fonts(crate::text::FontDatabase::new())
+            .run_offscreen(
+                (200, 40),
+                std::rc::Rc::new(crate::anim::ManualClock::new()),
+                vec![ScriptStep::Capture],
+            )
+            .expect("the offscreen loop runs");
+            (0..40 * 200)
+                .filter_map(|at| frames.pixel(0, at % 200, at / 200))
+                .any(|(r, g, _, a)| a > 200 && r > 200 && g < 60)
+        };
+        assert!(shows_red("placeholder_text_color"));
+        assert!(!shows_red("another_color"));
     }
 
     /// The placeholder shows in an empty entry, goes with the first

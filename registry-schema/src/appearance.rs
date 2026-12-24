@@ -7,6 +7,8 @@ use icedtea_registry::{KeySpec, Registry, RegistryError, Tag, Value};
 use crate::theme::{ColorScheme, FOLLOWS_MODE};
 use crate::{as_opt_str, as_str, as_u64, fixed, spec, spec_choices, spec_nullable, spec_range};
 
+/// What all of these are under.
+pub const ROOT: &str = "/org/icedtea/appearance";
 /// `light` or `dark`: see [`crate::theme`].
 pub const COLOR_SCHEME: &str = "/org/icedtea/appearance/color_scheme";
 pub const BAR_POSITION: &str = "/org/icedtea/appearance/bar_position";

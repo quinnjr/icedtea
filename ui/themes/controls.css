@@ -1,0 +1,278 @@
+/* The flat look of our programs, over the bundled Adwaita: that has the metrics, this the
+   colours, all of them tokens of the mode (`registry-schema/theme`). It is a layer of its own,
+   so each rule here wins over any of Adwaita's: a state that is to be seen has to be here. */
+
+/* What GTK's own themes call them. */
+@define-color theme_fg_color @text;
+@define-color theme_text_color @text;
+@define-color theme_bg_color @window_bg;
+@define-color theme_base_color @field_bg;
+@define-color theme_selected_bg_color @accent_bg;
+@define-color theme_selected_fg_color @accent_fg;
+@define-color insensitive_fg_color @text_disabled;
+@define-color placeholder_text_color @text_dim;
+@define-color borders @line;
+@define-color error_color @error_text;
+@define-color warning_color @attention;
+@define-color accent_color @accent;
+
+.background {
+    background-color: @window_bg;
+    color: @text;
+}
+
+.view,
+list,
+listview {
+    background-color: transparent;
+    color: @text;
+}
+
+label:disabled {
+    color: @text_disabled;
+}
+
+label.error,
+label.error:disabled {
+    color: @error_text;
+}
+
+label > selection,
+text > selection {
+    background-color: @accent_bg;
+    color: @accent_fg;
+}
+
+separator {
+    background-color: @line;
+    background-image: none;
+}
+
+/* Buttons are a surface without a border. */
+button {
+    background-color: @control_bg;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    text-shadow: none;
+    color: @text;
+}
+
+button:hover {
+    background-color: @control_hover_bg;
+}
+
+button:active,
+button:checked {
+    background-color: @control_active_bg;
+}
+
+button:disabled {
+    background-color: transparent;
+    border-color: @line;
+    color: @text_disabled;
+}
+
+button.flat {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+button.flat:hover {
+    background-color: @control_hover_bg;
+}
+
+button.flat:active,
+button.flat:checked {
+    background-color: @control_active_bg;
+}
+
+button.suggested-action {
+    background-color: @accent_bg;
+    color: @accent_fg;
+}
+
+button.suggested-action:hover,
+button.suggested-action:active {
+    background-color: @accent_hover_bg;
+}
+
+button.suggested-action:disabled {
+    background-color: transparent;
+    color: @text_disabled;
+}
+
+button.destructive-action {
+    background-color: @error_bg;
+    color: @error_fg;
+}
+
+/* The page that is shown. */
+stackswitcher > button {
+    background-color: transparent;
+}
+
+stackswitcher > button:hover {
+    background-color: @control_hover_bg;
+}
+
+stackswitcher > button:checked {
+    background-color: @control_active_bg;
+    box-shadow: inset 0 -2px @accent;
+}
+
+/* What is filled in has a border, which says where. */
+entry,
+spinbutton {
+    background-color: @field_bg;
+    background-image: none;
+    border-color: @control_border;
+    box-shadow: none;
+    color: @text;
+}
+
+entry:focus-within,
+spinbutton:focus-within {
+    border-color: @accent;
+    outline: 1px solid @accent;
+    outline-offset: -2px;
+}
+
+entry:disabled,
+spinbutton:disabled {
+    background-color: transparent;
+    border-color: @line;
+    color: @text_disabled;
+}
+
+entry > text > placeholder,
+spinbutton > text > placeholder {
+    color: @text_dim;
+    opacity: 1;
+}
+
+spinbutton > button.up:not(.flat),
+spinbutton > button.down:not(.flat) {
+    background-color: transparent;
+    border-color: @line;
+    color: @text;
+}
+
+spinbutton > button.up:not(.flat):hover,
+spinbutton > button.down:not(.flat):hover {
+    background-color: @control_hover_bg;
+}
+
+spinbutton > button.up:not(.flat):active,
+spinbutton > button.down:not(.flat):active {
+    background-color: @control_active_bg;
+}
+
+spinbutton > button.up:not(.flat):disabled,
+spinbutton > button.down:not(.flat):disabled {
+    background-color: transparent;
+    color: @text_disabled;
+}
+
+switch {
+    background-color: @field_bg;
+    border-color: @control_border;
+}
+
+switch > slider,
+switch:hover > slider {
+    background-color: @control_border;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+}
+
+switch:checked {
+    background-color: @accent_bg;
+    border-color: @accent_bg;
+}
+
+switch:checked > slider {
+    background-color: @accent_fg;
+}
+
+switch:disabled {
+    background-color: transparent;
+    border-color: @line;
+}
+
+switch:disabled > image {
+    color: @text_disabled;
+}
+
+switch:disabled > slider {
+    background-color: @line;
+}
+
+/* The focus, after the states it goes with. */
+button:focus:focus-visible,
+switch:focus:focus-visible,
+row:focus:focus-visible {
+    outline: 2px solid @accent;
+    outline-offset: -2px;
+}
+
+button.suggested-action:focus:focus-visible {
+    outline-color: @accent_fg;
+    outline-offset: -3px;
+}
+
+/* A list that is pulled down. */
+popover.background > arrow,
+popover.background > contents {
+    background-color: @raised_bg;
+    border-color: @line;
+    box-shadow: 0 2px 8px @shadow;
+    color: @text;
+}
+
+row {
+    background-color: transparent;
+    color: @text;
+}
+
+row:hover {
+    background-color: @control_hover_bg;
+}
+
+row:selected,
+dropdown popover listview > row.activatable:selected,
+dropdown popover listview > row.activatable:selected:hover {
+    background-color: @control_active_bg;
+    color: @text;
+}
+
+tooltip.background {
+    background-color: @raised_bg;
+    border: 1px solid @line;
+    box-shadow: none;
+    color: @text;
+}
+
+scrollbar {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+scrollbar > range > trough > slider,
+scrollbar.overlay-indicator:not(.dragging):not(.hovering) > range > trough > slider {
+    background-color: @control_border;
+}
+
+scrollbar.overlay-indicator:not(.dragging):not(.hovering) > range > trough > slider {
+    border-color: transparent;
+}
+
+scrollbar > range > trough > slider:hover,
+scrollbar > range > trough > slider:hover:active {
+    background-color: @text_dim;
+}
+
+scrollbar > range > trough > slider:disabled {
+    background-color: transparent;
+}

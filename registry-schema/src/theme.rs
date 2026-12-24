@@ -78,6 +78,25 @@ impl ColorScheme {
         found.unwrap_or_else(|| panic!("no token {token} in the {} mode", self.name()))
     }
 
+    /// The colours of the mode that are not grey: what stands out, and errors.
+    #[must_use]
+    pub fn hues(self) -> Vec<[u8; 3]> {
+        let names = [
+            "accent",
+            "accent_bg",
+            "accent_hover_bg",
+            "accent_fg",
+            "error_text",
+            "error_bg",
+            "error_fg",
+            "attention",
+        ];
+        names
+            .into_iter()
+            .filter_map(|name| channels(self.token(name)))
+            .collect()
+    }
+
     /// The palette of the mode itself.
     #[must_use]
     pub fn palette(self) -> Palette {
@@ -278,6 +297,19 @@ mod tests {
                     is_neutral || HUED.contains(&name),
                     "{mode:?} {name}: {value}"
                 );
+            }
+        }
+    }
+
+    /// What cannot be used now need not be read, but it can.
+    // Mutation check: make the dark `text_disabled` #5a5a5a.
+    #[test]
+    fn what_is_disabled_is_still_to_be_seen() {
+        for mode in ColorScheme::ALL {
+            for surface in ["bar_bg", "window_bg", "raised_bg", "field_bg"] {
+                let [text, on] = ["text_disabled", surface].map(|name| channels(mode.token(name)));
+                let ratio = contrast(text.unwrap(), on.unwrap());
+                assert!(ratio >= MARK_CONTRAST, "{mode:?} on {surface}: {ratio}");
             }
         }
     }
