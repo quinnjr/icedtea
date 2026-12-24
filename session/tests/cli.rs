@@ -494,8 +494,13 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     assert_eq!(shown, [NOT_LOCKED]);
     for what in ["lock", "lock", "suspend"] {
         let start = Instant::now();
-        let status = desktop.ask(what).status().expect("run it");
-        assert_eq!(status.code(), Some(i32::from(SESSION_CLI_EARLIER)));
+        let output = desktop.ask(what).output().expect("run it");
+        assert_eq!(output.status.code(), Some(i32::from(SESSION_CLI_EARLIER)));
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(
+            said,
+            format!("{SESSION_CLI_ANSWER}{SESSION_CLI_EARLIER} \n")
+        );
         assert!(start.elapsed() < Duration::from_secs(4), "it waits as well");
     }
     for asks in [&mut lock, &mut suspend] {

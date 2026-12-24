@@ -80,7 +80,7 @@ fn call_session(member: &'static str) -> ExitCode {
         Ok(waits) => Some(waits),
         Err(TryLockError::WouldBlock) => {
             tracing::error!(member, "an earlier request still waits for its answer");
-            return ExitCode::from(SESSION_CLI_EARLIER);
+            return answer_with(SESSION_CLI_EARLIER, "", || {});
         }
         // Better two than none.
         Err(TryLockError::Error(err)) => {
