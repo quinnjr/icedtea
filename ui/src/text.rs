@@ -521,6 +521,8 @@ impl FontDatabase {
         self.typefaces.clear();
         self.faces.clear();
         self.shapes.clear();
+        #[cfg(feature = "fontconfig")]
+        MATCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -3299,7 +3301,8 @@ mod tests {
         assert!(!face.family.is_empty());
     }
 
-    /// Mutation checks: ask fontconfig each time; do not keep what it answers.
+    /// Mutation checks: ask fontconfig each time; do not keep what it answers, or keep it when
+    /// the caches are cleared.
     #[cfg(feature = "fontconfig")]
     #[test]
     fn fontconfig_is_asked_once_by_all_databases() {
@@ -3322,6 +3325,8 @@ mod tests {
         matched.insert(key, other.clone());
         drop(matched);
         assert_eq!(FontDatabase::new().match_face(&query), other);
+        db.clear_caches();
+        assert_eq!(db.match_face(&query), answer);
     }
 
     #[test]
