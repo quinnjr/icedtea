@@ -117,9 +117,8 @@ systemd user unit files, and a small wait helper.
 
 Every service is `Type=simple` (the two oneshots excepted), `Restart=on-failure`
 (the session daemon `Restart=always`), and logs to the journal. Only the compositor
-has a `StartLimitBurst`. All others are started again after 1 s, and after 10 s in the
-end, for as long as the session is there: a bus that is away for a minute would
-otherwise end them for good. A desktop without a
+has a `StartLimitBurst`. All others are started again after 2 s, for as long as the
+session is there: a bus that is away for a minute would otherwise end them for good. A desktop without a
 compositor is not a degraded session, it is no session, so the target
 `Requires=` it and its exit for good ends the target. The other units are
 `Wants` so that a crashing shell cannot take the compositor (and with it the
@@ -139,9 +138,28 @@ session) down.
 | Login from an X11 display manager | not offered | no entry in `xsessions/` |
 | The session bus goes, and comes back or not | the desktop goes on, and the login session with it: the compositor needs no bus | `icedtea-session-start` asks the user manager on its own socket, once a second, when `--wait` has lost the bus |
 | The user manager goes | its units are gone; the greeter is back after 10 s without an answer. One that is replaced (`daemon-reexec`) answers again after a second or two | `icedtea-session-start` |
-| The login session goes, and the user manager stays (lingering, or another login) | the desktop ends, as nothing can lock it any more | `SessionRemoved`, or no such session at the start: the session daemon exits with 78, and `ExecStopPost=` of its unit stops the target |
+| The login session goes, and the user manager stays (lingering, or another login) | the desktop ends, as nothing can lock it any more | logind, as below: the session daemon exits with 78, and `ExecStopPost=` of its unit stops the target |
 | The next login after that | starts with a clean count | `reset-failed` in `icedtea-session-start` |
 | Two waiters at once, or one while the compositor starts | neither sees the other | `icedtea-wait` looks for a listening socket and takes no lock |
+
+That the login session is gone is only what logind says of one that there was. When the
+daemon starts, and each time that it is subscribed to logind's signals anew, as one may have
+been missed, it looks its session up by the `XDG_SESSION_ID` that `icedtea-session-start` gave
+to the user manager, and by its own pid:
+
+| The id | logind says of it | and of the pid | Then |
+|---|---|---|---|
+| given | it is there | any, or an error | the daemon goes on with it, or with the one of the pid if that is another |
+| given | any error | a session | goes on with that one |
+| given | `NoSuchSession` | none, or an error | gone: the desktop ends |
+| given | another error, or no answer | none, or an error | not known: the daemon starts anew and asks again, or goes on if it ran already. The desktop stays |
+| none, or empty | – | a session | goes on with it |
+| none, or empty | – | none, or an error | there never was one: the same as not known. The desktop stays, without a lock |
+| any | `SessionRemoved`, for this session | – | gone: the desktop ends |
+| any | `SessionRemoved`, for another | – | nothing |
+
+An id of an earlier login must not be taken for one that was given, so
+`icedtea-session-start` removes it from the user manager if its own login has none.
 
 The apps the compositor starts live in its cgroup, so its crash still takes them
 along; a scope of their own would let native clients at least outlive it.
@@ -225,7 +243,9 @@ that but the person in front of it. So what the user can do does not depend on i
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
-  for again, with a growing delay. The compositor does not wait for logind at all, but
+  for again, with a growing delay. The session daemon does each thing that it is asked for
+  on a thread of its own: a suspend that logind sits on keeps nobody from locking. Of the
+  power actions there is one at a time. The compositor does not wait for logind at all, but
   hears its answer along with the news of sleep, however late. How long logind waits is
   what it said last. To the session daemon, a registry daemon that hangs is one that
   cannot be read. A caller that the bus does not name in time is refused.
@@ -239,12 +259,19 @@ that but the person in front of it. So what the user can do does not depend on i
   | compositor, at the start | 3 s | starts on defaults, and reads the settings once the registry answers |
   | panel, at the start | 5 s | shows on defaults. When the settings come it has the pins, and starts again, once, if it is at the wrong edge |
   | Start menu, opening | not at all | shows what is known: a thread of the shell reads it at the start and when it changes. Before that it shows without pins, and has them when they come, along with what was pinned meanwhile |
-  | Start menu, closing | not at all | the next menu has what was changed at once. That thread writes it, tries until it works, and has the menu say so as long as it does not. What the registry refuses for good is dropped, and the menu says why |
+  | Start menu, closing | not at all | the next menu has what was changed at once. That thread writes it, tries until it works, and has the menu say so as long as it does not. What the registry refuses for good, or cannot replace as it is damaged, is dropped. The menu says why, and it and the panel show what is stored |
   | Settings, at the start | 3 s | says that it could not read them, and has them when they come, unless something else was asked for since |
   | Settings, reverting | not at all | says that it reads. What it reads is not taken after a later Revert or Apply |
   | the menu's power actions | not at all | says that it waits, and after 25 s that it was given up. One for a lock waits without limit |
 
   Who has yet to read a value never writes one.
+- *Settings that change.* The compositor reads them again whenever anybody has changed one that
+  it goes by, and applies only what differs from those in use. So a drag, a resize or an
+  Alt-Tab goes on, but for a drag when those of snapping change, and for Alt-Tab when the
+  keybindings or the workspaces do. The outputs stay as they are. What was changed of one here
+  counts more than what is stored of it, which may be older. What else is stored of one, as
+  by `registry set`, is read with the next change of another setting, and applies when that
+  output is switched on again.
 - *Nothing goes off late.* A request to suspend, hibernate, shut down, restart or log out
   says until when it holds, 25 s from when it was made, on the clock that all processes share
   and that goes on in sleep (`CLOCK_BOOTTIME`). Whoever carries it out looks at that last of
