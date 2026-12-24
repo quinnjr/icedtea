@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 async-channel = "2"
+async-lock = "3"
 icedtea-contract = { path = "../contract" }
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
