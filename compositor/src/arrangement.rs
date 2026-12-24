@@ -438,7 +438,8 @@ mod tests {
     }
 
     /// Nor do they if one is on that the request says nothing of.
-    // Mutation check: have it keep its distance to those that are off.
+    // Mutation checks: have it keep its distance to those that are off; place it together with
+    // those that the request names.
     #[test]
     fn one_that_a_request_leaves_out_does_not_make_way_for_those_that_are_off() {
         const PLACES: [i32; 4] = [0, 3, 4, 8];
@@ -470,7 +471,10 @@ mod tests {
             ];
             all.ask(&request);
             without.ask(&request);
-            assert_eq!(all.places(&on), without.places(&on), "{all:?}");
+            let is = all.places(&on);
+            assert_eq!(is, without.places(&on), "{all:?}");
+            // And what it does say is so.
+            assert_eq!(is[1], (is[0].0 - 4, is[0].1), "{all:?}");
         }
     }
 

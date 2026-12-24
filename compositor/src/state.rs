@@ -19764,7 +19764,8 @@ mod tests {
                             refresh_mhz: 0,
                             x,
                             y: 0,
-                            scale: 1.0,
+                            // It cannot be that, and so is not as large as that says.
+                            scale: 100.0,
                             transform: 0,
                         },
                     )
