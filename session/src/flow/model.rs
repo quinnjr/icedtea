@@ -67,6 +67,8 @@ enum Event {
     Released,
     /// The daemon loses a connection for good, while there is a lock to come, or sleep.
     DaemonEnds,
+    /// The settings can be read, and say what the locker is.
+    PolicyRead,
 }
 use Event::*;
 
@@ -95,7 +97,7 @@ impl Pause {
     }
 }
 
-const EVENTS: [Event; 28] = [
+const EVENTS: [Event; 29] = [
     LockAsked,
     UnlockAsked,
     DaemonAsked,
@@ -124,6 +126,7 @@ const EVENTS: [Event; 28] = [
     HeldUp(Who::Worker),
     Released,
     DaemonEnds,
+    PolicyRead,
 ];
 
 /// What a run begins with.
@@ -137,6 +140,8 @@ struct Start {
     held_by: Holds,
     /// logind never gives the daemon an inhibitor.
     is_refused: bool,
+    /// Each daemon that starts has the settings before anything else happens.
+    has_policy: bool,
     /// If there is one, it is about what the threads do at once, and not about connections.
     pause: Option<Pause>,
 }
@@ -511,14 +516,20 @@ impl World for Here {
     }
 }
 
-/// That of a daemon that starts, and what it tells the user.
-fn new_flow(told: &Arc<Mutex<Vec<Trouble>>>) -> Arc<LockFlow> {
-    let flow = LockFlow::without_policy(Arc::new(ModelLogind), Arc::new(ModelWm));
+fn read_policy(flow: &LockFlow) {
     flow.set_policy(Power {
         locker_command: Some("locker".to_string()),
         lock_before_sleep: true,
         ..Power::default()
     });
+}
+
+/// That of a daemon that starts, and what it tells the user.
+fn new_flow(start: Start, told: &Arc<Mutex<Vec<Trouble>>>) -> Arc<LockFlow> {
+    let flow = LockFlow::without_policy(Arc::new(ModelLogind), Arc::new(ModelWm));
+    if start.has_policy {
+        read_policy(&flow);
+    }
     flow.adopts.store(true, Ordering::Relaxed);
     let sink = Arc::clone(told);
     flow.tell_user_with(Box::new(move |told| {
@@ -548,7 +559,7 @@ impl Model {
             sleepers: Cell::new(0),
             events: RefCell::new(events.iter().copied().collect()),
             then: RefCell::default(),
-            flow: RefCell::new(new_flow(&told)),
+            flow: RefCell::new(new_flow(start, &told)),
             is_up: Cell::new(false),
             keeper: RefCell::new(Some(Keeper::default())),
             keeper_due: Cell::new(None),
@@ -635,7 +646,7 @@ impl Model {
         self.threads.borrow_mut().clear();
         self.new_locker.take();
         self.told.lock().unwrap().clear();
-        *self.flow.borrow_mut() = new_flow(&self.told);
+        *self.flow.borrow_mut() = new_flow(self.start, &self.told);
         *self.keeper.borrow_mut() = Some(Keeper::default());
         self.must_lock.set(false);
         self.unheard_since.set(None);
@@ -838,6 +849,7 @@ impl Model {
                     && !self.has_lost_one.get()
                     && (self.must_lock.get() || sleep.is_some())
             }
+            PolicyRead => self.flow().policy().is_none(),
             Ends => self.locker(HAS_UNLOCKED).is_some(),
             GoesBackground => is_split && self.in_front().is_some(),
             Silent => is_split && !self.was_silent.get(),
@@ -970,6 +982,7 @@ impl Model {
                 }
             }
             Answers => self.is_silent.set(false),
+            PolicyRead => read_policy(&self.flow()),
             AMinutePasses => self.pass(Duration::from_secs(61)),
             CompositorCrashes(ends) => {
                 for locker in &*self.lockers.borrow() {
@@ -1360,7 +1373,8 @@ impl Model {
             None => {
                 self.note_what_may_follow();
                 let last = [
-                    Answers, GoesOn, Released, Ends, Resumed, Subscribed, Listens, Answered, Locks,
+                    PolicyRead, Answers, GoesOn, Released, Ends, Resumed, Subscribed, Listens,
+                    Answered, Locks,
                 ];
                 for event in last {
                     if self.can(event) {
@@ -1666,10 +1680,21 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
                     is_locked,
                     held_by,
                     is_refused,
+                    has_policy: true,
                     pause: None,
                 });
             }
         }
+        // The settings come late. Before sleep the compositor locks then.
+        starts.push(Start {
+            cuts: (false, false),
+            is_up: true,
+            is_locked,
+            held_by: Holds::Compositor,
+            is_refused: false,
+            has_policy: false,
+            pause: None,
+        });
     }
     let mut runs: Vec<_> = starts
         .into_iter()
@@ -1690,6 +1715,7 @@ fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
                     is_locked: false,
                     held_by: Holds::Nobody,
                     is_refused: false,
+                    has_policy: true,
                     pause: Some(Pause { who, point }),
                 };
                 runs.push((start, begun, split));

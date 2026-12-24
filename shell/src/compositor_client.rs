@@ -135,12 +135,13 @@ pub async fn run(tx: Sender<CompositorUpdate>, address: Option<&str>) -> zbus::R
         let Some((seq, update)) = update_of(&signal) else {
             continue;
         };
-        // The snapshot tells nothing of gestures and the lid.
+        // The snapshot tells nothing of gestures, the lid and the lock.
         let is_signal_only = matches!(
             update,
             CompositorUpdate::GestureBegan
                 | CompositorUpdate::GestureEnded
                 | CompositorUpdate::SwitchToggled { .. }
+                | CompositorUpdate::Locked
         );
         if seq <= seen && !is_signal_only {
             continue;
@@ -217,6 +218,10 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
         "SwitchToggled" => {
             let (seq, lid_closed) = body.deserialize::<(u64, bool)>().ok()?;
             (seq, CompositorUpdate::SwitchToggled { lid_closed })
+        }
+        "SessionLockChanged" => {
+            let (seq, is_locked) = body.deserialize::<(u64, bool)>().ok()?;
+            (seq, is_locked.then_some(CompositorUpdate::Locked)?)
         }
         _ => return None,
     })

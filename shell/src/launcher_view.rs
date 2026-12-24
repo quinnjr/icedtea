@@ -47,8 +47,9 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_earlier_message, power_error_message, power_name, power_timeout_message,
-    power_waiting_message, rank_results, run_power_command as core_run_power_command,
+    power_argv, power_earlier_message, power_error_message, power_name, power_silent_message,
+    power_timeout_message, power_waiting_message, rank_results,
+    run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
 
@@ -461,6 +462,8 @@ pub struct LauncherModel {
     asked: Vec<PowerAction>,
     /// Whether what the menus change can be saved.
     saving: Saving,
+    /// What was refused of it. Only the next change by the user takes that away.
+    refused: Option<Saving>,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
     /// (the power row's pattern); tests inject a recorder so no test execs.
     file_open: FileOpener,
@@ -520,6 +523,8 @@ fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
         Err(std::io::ErrorKind::TimedOut.into())
     } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
         Err(std::io::ErrorKind::WouldBlock.into())
+    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_EARLIER)) {
+        Err(std::io::ErrorKind::ResourceBusy.into())
     } else {
         Err(std::io::Error::other(format!(
             "{program} exited with {status}"
@@ -667,6 +672,7 @@ impl LauncherModel {
             power: PowerLine::default(),
             asked: Vec::new(),
             saving: Saving::default(),
+            refused: None,
             file_open: Rc::new(xdg_open),
             on_persist: None,
             waits_for_pins: false,
@@ -688,8 +694,18 @@ impl LauncherModel {
         if let Some(terminal) = &loaded.terminal {
             self.terminal.clone_from(terminal);
         }
-        self.saving.clone_from(&loaded.saving);
-        self.save();
+        self.persist();
+        self.hear_of_saving(loaded.saving.clone());
+    }
+
+    fn hear_of_saving(&mut self, saving: Saving) {
+        if matches!(saving, Saving::Refused(_)) {
+            self.refused = Some(saving);
+            // There is nothing left of that.
+            self.saving = Saving::Works;
+        } else {
+            self.saving = saving;
+        }
     }
 
     /// Have each part that is still as in `dropped` as it is `stored`: the registry does not
@@ -808,7 +824,7 @@ impl LauncherModel {
         let status = self.status.clone();
         status
             .or_else(|| waits_for.map(power_waiting_message))
-            .or_else(|| self.saving.text())
+            .or_else(|| self.refused.as_ref().unwrap_or(&self.saving).text())
     }
 
     /// The current filtered app list: the matcher over name + keywords +
@@ -1162,14 +1178,16 @@ impl LauncherModel {
         self.open_file(&dir)
     }
 
+    /// Write back what the user has just changed. The store says so if it refuses this as well.
+    fn save(&mut self) {
+        self.refused = None;
+        self.persist();
+    }
+
     /// Write back what was done so far. The session may end with the menu still open.
     ///
     /// Not before there is what is stored: what is done here is added to that, once.
-    fn save(&mut self) {
-        // That was of an earlier change. The store says so if it refuses this one as well.
-        if matches!(self.saving, Saving::Refused(_)) {
-            self.saving = Saving::Works;
-        }
+    fn persist(&self) {
         if self.opened.borrow().is_some()
             && let Some(persist) = &self.on_persist
         {
@@ -1534,8 +1552,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
         // [`power_argv`]. A failed call surfaces as `m.status`, never silently;
-        // a success dismisses the menu (the session is going away, or the
-        // locker covers it).
+        // a success dismisses the menu, as the session is going away.
         LauncherMsg::Power(action) => handle_power(m, action),
         LauncherMsg::PowerAnswered(action, answer) => {
             let asked = m.asked.iter().position(|asked| *asked == action);
@@ -1543,20 +1560,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.asked.remove(asked);
             }
             match answer {
-                Ok(()) => {
-                    let was_left = m.status == Some(power_earlier_message(action));
-                    if was_left {
-                        m.status = None;
-                    }
-                    // Unless another menu has asked, and this one was opened for something else,
-                    // or it still waits for something, or has something else to say.
-                    let is_ours = asked.is_some() || was_left;
-                    if is_ours && m.asked.is_empty() && m.status.is_none() {
-                        return m.close();
-                    }
-                }
-                // Whoever asked for that is gone.
-                Err(text) if asked.is_none() && text == power_earlier_message(action) => {}
+                // Unless another menu has asked, and this one was opened for something else. The
+                // screen that locks closes any of them: see `panel::update`.
+                Ok(()) if asked.is_some() && action != PowerAction::Lock => return m.close(),
+                Ok(()) => {}
                 Err(text) => m.status = Some(text),
             }
             Cmd::None
@@ -1566,7 +1573,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::Saving(saving) => {
-            m.saving = saving;
+            m.hear_of_saving(saving);
             Cmd::None
         }
         LauncherMsg::Dropped(dropped) => {
@@ -1581,7 +1588,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
 fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::TimedOut => power_timeout_message(action),
-        std::io::ErrorKind::WouldBlock => power_earlier_message(action),
+        std::io::ErrorKind::WouldBlock => power_silent_message(action),
+        std::io::ErrorKind::ResourceBusy => power_earlier_message(action),
         _ => power_error_message(action, &err.to_string()),
     }
 }
@@ -3350,6 +3358,7 @@ fn run_surface(
     // and what was launched on every close, on the thread of the store: the menu goes at once.
     model.on_persist = Some(write_back(store.clone(), Rc::clone(&model.opened)));
     model.open();
+    store.look_again();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
         crate::style::sheet(),
@@ -3410,6 +3419,7 @@ fn run_surface(
     if let Err(err) = app.run(window) {
         crate::note_end("the launcher", &err);
     }
+    store.look_again();
     // Completion first: the supervisor may open the next menu off this,
     // and it must never see a stale slot. Then the panel notification.
     let _ = done.send(());
@@ -4521,85 +4531,34 @@ mod tests {
         }
     }
 
-    /// An earlier request for the lock goes on, so the one of this menu has ended. Once the lock
-    /// comes, there is nothing left to say of it, nor to wait for.
-    // Mutation checks: leave the line; leave the menu; close also one that has not asked, or that
-    // waits for something else.
+    /// The screen that locks closes the menu, and not the answer to who asked. That of anything
+    /// else does so in the menu that has asked, whatever became of a lock.
+    // Mutation checks: close with a lock; wait for that before closing; close any menu.
     #[test]
-    fn a_lock_that_was_left_to_an_earlier_request_ends_the_wait_as_well() {
+    fn a_lock_is_no_reason_of_the_menu_to_close_or_to_stay() {
         use PowerAction::{Lock, Suspend};
         fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
             loop {
                 std::thread::park();
             }
         }
-        for (asks, closes) in [(&[Lock][..], true), (&[], false), (&[Lock, Suspend], false)] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            for ask in asks {
-                let _ = update(&mut m, LauncherMsg::Power(*ask));
+        for (asks, closes) in [(&[Lock, Suspend][..], true), (&[Lock], false)] {
+            for answer in [None, Some(Ok(())), Some(Err("refused".to_string()))] {
+                let (mut m, _) = seeded();
+                m.open = true;
+                m.power_run = hangs;
+                for ask in asks {
+                    let _ = update(&mut m, LauncherMsg::Power(*ask));
+                }
+                if let Some(answer) = answer {
+                    let says = answer.clone().err();
+                    let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, answer));
+                    assert!(m.open && !quits(&cmd));
+                    assert_eq!(m.status, says);
+                }
+                let cmd = update(&mut m, LauncherMsg::PowerAnswered(Suspend, Ok(())));
+                assert_eq!(quits(&cmd), closes, "{asks:?}");
             }
-            let earlier = Err(power_earlier_message(Lock));
-            let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            let says = (!asks.is_empty()).then(|| power_earlier_message(Lock));
-            assert_eq!(m.status, says);
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
-            assert_eq!(quits(&cmd), closes, "{asks:?}");
-            assert_eq!(m.status, None, "{asks:?}");
-        }
-    }
-
-    /// Something else was asked for beside a lock, and failed. The lock covers that, and it is
-    /// there to be read after it.
-    // Mutation check: close whatever there is to say.
-    #[test]
-    fn a_lock_does_not_close_the_menu_over_what_failed() {
-        use PowerAction::{Lock, Suspend};
-        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
-            loop {
-                std::thread::park();
-            }
-        }
-        for is_left in [true, false] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            let _ = update(&mut m, LauncherMsg::Power(Lock));
-            if is_left {
-                let earlier = Err(power_earlier_message(Lock));
-                let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            }
-            let _ = update(&mut m, LauncherMsg::Power(Suspend));
-            let refused = LauncherMsg::PowerAnswered(Suspend, Err("refused".into()));
-            let _ = update(&mut m, refused);
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
-            assert!(m.open && !quits(&cmd), "{is_left}");
-            assert_eq!(m.status_line().as_deref(), Some("refused"));
-        }
-    }
-
-    /// Two of them were asked for in this menu. Neither answer ends the wait for the other.
-    // Mutation checks: close with the first; say nothing more of the one that is left.
-    #[test]
-    fn an_answer_leaves_what_else_is_waited_for() {
-        use PowerAction::{Lock, Suspend};
-        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
-            loop {
-                std::thread::park();
-            }
-        }
-        for [first, second] in [[Lock, Suspend], [Suspend, Lock]] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            let _ = update(&mut m, LauncherMsg::Power(first));
-            let _ = update(&mut m, LauncherMsg::Power(second));
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(first, Ok(())));
-            assert!(m.open && !quits(&cmd), "{first:?}");
-            assert_eq!(m.status_line(), Some(power_waiting_message(second)));
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(second, Ok(())));
-            assert!(!m.open && quits(&cmd), "{second:?}");
         }
     }
 
@@ -4624,6 +4583,37 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::Saving(Saving::Works));
         assert_eq!(m.status_line(), None);
         assert!(by_id(&view(&m), "launcher_status").is_none());
+    }
+
+    /// Whatever the registry does by itself, before the menu is there or while it is open.
+    // Mutation checks: drop what is refused when the settings come; have the next news take its
+    // place; keep it when the user changes something.
+    #[test]
+    fn a_refusal_is_said_until_the_user_changes_something() {
+        let refused = Saving::Refused("no room".to_string());
+        let loaded = |saving: &Saving| Loaded {
+            saving: saving.clone(),
+            ..Loaded::default()
+        };
+        for is_open in [false, true] {
+            let (mut m, _) = seeded();
+            m.on_persist = Some(Rc::new(|_| {}));
+            if is_open {
+                let _ = update(&mut m, LauncherMsg::Saving(refused.clone()));
+                let _ = update(
+                    &mut m,
+                    LauncherMsg::ConfigCame(loaded(&Saving::Works).into()),
+                );
+            } else {
+                m.config_came(&loaded(&refused));
+            }
+            for next in [Saving::Fails, Saving::Works, Saving::Fails] {
+                assert_eq!(m.status_line(), refused.text());
+                let _ = update(&mut m, LauncherMsg::Saving(next));
+            }
+            let _ = update(&mut m, LauncherMsg::PinToTaskbar("music".into()));
+            assert_eq!(m.status_line(), Saving::Fails.text());
+        }
     }
 
     #[test]
@@ -4695,18 +4685,19 @@ mod tests {
             run_power_command(&denied, &[]).is_err(),
             "exit 3 is a refusal"
         );
-        let late = stub(&dir, "late.sh", icedtea_contract::SESSION_CLI_NO_ANSWER);
-        let err = run_power_command(&late, &[]).expect_err("no answer");
-        assert_eq!(
-            power_failure(PowerAction::Lock, &err),
-            power_earlier_message(PowerAction::Lock)
-        );
-        let given_up = stub(&dir, "given-up.sh", icedtea_contract::SESSION_CLI_GAVE_UP);
-        let err = run_power_command(&given_up, &[]).expect_err("no answer");
-        assert_eq!(
-            power_failure(PowerAction::Suspend, &err),
-            power_timeout_message(PowerAction::Suspend)
-        );
+        for (code, says) in [
+            (
+                icedtea_contract::SESSION_CLI_NO_ANSWER,
+                power_silent_message as fn(PowerAction) -> String,
+            ),
+            (icedtea_contract::SESSION_CLI_EARLIER, power_earlier_message),
+            (icedtea_contract::SESSION_CLI_GAVE_UP, power_timeout_message),
+        ] {
+            let late = stub(&dir, &format!("late-{code}.sh"), code);
+            let err = run_power_command(&late, &[]).expect_err("no answer");
+            let action = PowerAction::Suspend;
+            assert_eq!(power_failure(action, &err), says(action));
+        }
         // It has a limit of its own, and the line is not free before it has ended.
         let slow = stub(&dir, "slow.sh", 0);
         let done = dir.join("done");
@@ -4922,7 +4913,7 @@ mod tests {
             ] {
                 let _ = update(&mut m, pin);
                 while !hear(&mut m) {}
-                let text = m.saving.text().expect("it is said");
+                let text = m.status_line().expect("it is said");
                 assert!(text.contains("cannot be saved"), "{text}");
                 assert_eq!(m.snapshot().pinned, pins);
                 assert_eq!(m.snapshot().taskbar_pinned, pins);
@@ -4941,7 +4932,7 @@ mod tests {
             }
             let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
             let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
-            assert_eq!(m.saving.text(), None, "that was of the change before");
+            assert_eq!(m.status_line(), None, "that was of the change before");
             wait_for("it is not saved", &mut || {
                 stored().pinned.last().is_some_and(|last| last == "music")
             });

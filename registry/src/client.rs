@@ -367,6 +367,8 @@ impl Registry {
                     }
                 }
                 tracing::warn!("not told of changes in the registry; subscribing again");
+                // The first failure tells why, and the others nothing new.
+                let mut is_said = false;
                 signals = loop {
                     std::thread::sleep(bus::RECONNECT);
                     let Some(connect) = connect.upgrade() else {
@@ -374,7 +376,11 @@ impl Registry {
                     };
                     match subscribe(&connect) {
                         Ok(signals) => break signals,
-                        Err(err) => tracing::debug!(%err, "cannot subscribe to the registry"),
+                        Err(err) => {
+                            if !std::mem::replace(&mut is_said, true) {
+                                tracing::warn!(%err, "cannot subscribe to the registry yet");
+                            }
+                        }
                     }
                 };
                 if connect.strong_count() == 0 {

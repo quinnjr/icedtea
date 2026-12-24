@@ -156,7 +156,7 @@ runtime fusion is attempted; the two loops communicate only through channels.
 
 ### Deliberate carve-outs
 
-- Drag-to-edge snap preview is compositor-drawn (translucent GL rectangles);
+- A window that is dragged goes along with the pointer; its client and the shell hear of its new place when it is let go of. Drag-to-edge snap preview is compositor-drawn (translucent GL rectangles);
   it tracks the pointer at frame rate and never round-trips over DBus.
 - Alt+Tab is compositor-driven (it owns the keyboard); the shell is a pure
   renderer of the switcher UI.

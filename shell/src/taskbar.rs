@@ -54,6 +54,8 @@ pub enum CompositorUpdate {
     SwitchToggled {
         lid_closed: bool,
     },
+    /// The screen was locked, by whomever.
+    Locked,
 }
 
 impl TaskbarModel {
@@ -88,6 +90,8 @@ impl TaskbarModel {
             CompositorUpdate::GestureBegan => self.gesture_active = true,
             CompositorUpdate::GestureEnded => self.gesture_active = false,
             CompositorUpdate::SwitchToggled { lid_closed } => self.lid_closed = lid_closed,
+            // The panel's: see its `update`.
+            CompositorUpdate::Locked => {}
         }
     }
 }

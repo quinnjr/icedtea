@@ -203,17 +203,26 @@ pub fn spawn_worker_on_bus(
 /// `address` selects the bus: `None` is the session bus (production), `Some`
 /// is a named address a test owns (see [`spawn_watch_on_bus`]).
 fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
+    // Of an outage only the first failure is told.
+    let mut is_said = false;
     loop {
-        let Err(err) = watch_once(tx, address) else {
+        let Err(err) = watch_once(tx, address, || is_said = false) else {
             return;
         };
-        tracing::debug!(%err, "no ConfigReloaded subscription; trying again");
+        if !std::mem::replace(&mut is_said, true) {
+            tracing::warn!(%err, "not told when the settings are read again; trying until it works");
+        }
         std::thread::sleep(RECONNECT);
     }
 }
 
-/// One connection, until it is lost. `Ok` once the app is gone.
-fn watch_once(tx: &InboxSender<Msg>, address: Option<&str>) -> zbus::Result<()> {
+/// One connection, until it is lost. `Ok` once the app is gone. It `works` once it is
+/// subscribed.
+fn watch_once(
+    tx: &InboxSender<Msg>,
+    address: Option<&str>,
+    works: impl FnOnce(),
+) -> zbus::Result<()> {
     let conn = connect(bus_at(address)?, PATIENCE)?.into_inner();
     zbus::block_on(async {
         let rule = zbus::MatchRule::builder()
@@ -223,6 +232,7 @@ fn watch_once(tx: &InboxSender<Msg>, address: Option<&str>) -> zbus::Result<()> 
             .path(icedtea_contract::COMPOSITOR_PATH)?
             .build();
         let mut signals = Signals::subscribe(conn, COMPOSITOR_BUS_NAME, rule, None).await?;
+        works();
         while let Some(signal) = signals.next().await {
             let is_reloaded = signal.is_ok_and(|signal| {
                 let header = signal.header();

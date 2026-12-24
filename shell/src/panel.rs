@@ -283,6 +283,27 @@ pub fn sync_icons(m: &mut PanelModel) {
         .sync(windows.map(|w| (w.id.0, w.app_id.as_str())), pins);
 }
 
+/// Open the menu, or close the one that is open.
+fn toggle_launcher(m: &mut PanelModel) {
+    m.launcher_open = !m.launcher_open;
+    let ctl = if m.launcher_open {
+        m.launcher_opened += 1;
+        LauncherCtl::Open(m.launcher_opened)
+    } else {
+        LauncherCtl::Close
+    };
+    // Report the new state to the supervisor thread that owns the
+    // launcher surface (B1 Task 5). `None` means no supervisor runs
+    // — the bit still folds, only the surface boot is skipped. A
+    // dead receiver means the supervisor thread died; the menu
+    // simply never opens, and the warning is the diagnosis.
+    if let Some(tx) = &m.launcher_ctl
+        && tx.send(ctl).is_err()
+    {
+        tracing::warn!("the launcher supervisor is gone; Start does nothing");
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Msg {
@@ -401,6 +422,11 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.shortcuts_inhibited = s.shortcuts_inhibited;
                 m.keyboard_layout = s.keyboard_layout.clone();
             }
+            // Once the screen locks the menu closes, whoever asked for that. It would be there
+            // when it is unlocked, and whatever failed meanwhile has a notice of its own.
+            if matches!(*u, CompositorUpdate::Locked) && m.launcher_open {
+                toggle_launcher(m);
+            }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
             sync_icons(m);
             Cmd::None
@@ -440,23 +466,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::WindowPointerUp { .. } => Cmd::None,
         Msg::StartClicked => {
-            m.launcher_open = !m.launcher_open;
-            let ctl = if m.launcher_open {
-                m.launcher_opened += 1;
-                LauncherCtl::Open(m.launcher_opened)
-            } else {
-                LauncherCtl::Close
-            };
-            // Report the new state to the supervisor thread that owns the
-            // launcher surface (B1 Task 5). `None` means no supervisor runs
-            // — the bit still folds, only the surface boot is skipped. A
-            // dead receiver means the supervisor thread died; the menu
-            // simply never opens, and the warning is the diagnosis.
-            if let Some(tx) = &m.launcher_ctl
-                && tx.send(ctl).is_err()
-            {
-                tracing::warn!("the launcher supervisor is gone; Start does nothing");
-            }
+            toggle_launcher(m);
             Cmd::None
         }
         Msg::LauncherClosed(number) => {
@@ -2709,6 +2719,24 @@ mod tests {
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+    }
+
+    // Mutation checks: leave it open; open it with a lock.
+    #[test]
+    fn the_menu_closes_once_the_screen_locks() {
+        let (mut m, _, _) = panel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.launcher_ctl = Some(tx);
+        let _ = update(&mut m, Msg::StartClicked);
+        assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+        for closes in [
+            Ok(LauncherCtl::Close),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+        ] {
+            let _ = update(&mut m, Msg::Compositor(CompositorUpdate::Locked.into()));
+            assert!(!m.launcher_open);
+            assert_eq!(rx.try_recv(), closes);
+        }
     }
 
     /// B1 Task 5 (RED): without a supervisor (the integration harness, unit

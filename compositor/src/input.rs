@@ -269,6 +269,8 @@ pub enum DragResult {
 pub struct DragMachine {
     window_id: Option<WindowId>,
     grab_offset: (i32, i32),
+    /// Where the window is by now, once it was moved.
+    position: Option<(i32, i32)>,
     preview_zone: Option<SnapZone>,
 }
 
@@ -283,6 +285,7 @@ impl DragMachine {
         Self {
             window_id: None,
             grab_offset: (0, 0),
+            position: None,
             preview_zone: None,
         }
     }
@@ -290,11 +293,24 @@ impl DragMachine {
     pub fn begin(&mut self, window_id: WindowId, grab_offset: (i32, i32)) {
         self.window_id = Some(window_id);
         self.grab_offset = grab_offset;
+        self.position = None;
         self.preview_zone = None;
     }
 
     pub fn motion(&mut self, pointer: (i32, i32), output: Rectangle, threshold: i32) {
         self.preview_zone = snap_zone_for_point(output, pointer, threshold);
+    }
+
+    /// Take the window along to `pointer`. Returns its top-left corner there.
+    pub fn move_to(&mut self, pointer: (i32, i32)) -> (i32, i32) {
+        let (dx, dy) = self.grab_offset;
+        *self.position.insert((pointer.0 - dx, pointer.1 - dy))
+    }
+
+    /// Where `window_id` is shown while it is dragged. The model has it at its old place until
+    /// it is let go of, and so nobody has to be told of each step.
+    pub fn position_of(&self, window_id: WindowId) -> Option<(i32, i32)> {
+        self.position.filter(|_| self.window_id == Some(window_id))
     }
 
     pub fn preview_zone(&self) -> Option<SnapZone> {
@@ -308,13 +324,6 @@ impl DragMachine {
     /// before calling `end()`.
     pub fn window_id(&self) -> Option<WindowId> {
         self.window_id
-    }
-
-    /// The pointer-to-window-origin offset captured at `begin()`, used to
-    /// compute the window's new top-left from the pointer position on a
-    /// plain (non-snapped) move.
-    pub fn grab_offset(&self) -> (i32, i32) {
-        self.grab_offset
     }
 
     // Alias named per the brief's Interfaces section (`drag_result()` for

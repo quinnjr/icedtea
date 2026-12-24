@@ -41,10 +41,31 @@ fn a_subscription_that_fails_is_tried_again() {
     assert_eq!((next(), next()), (Ok(false), Ok(true)));
 }
 
+/// What was told as a warning or worse from now on. There can be one in a process.
+fn warnings() -> Arc<Mutex<Vec<u8>>> {
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("not poisoned").extend(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .init();
+    log
+}
+
 /// The bus may drop only the connection that tells of the changes. It is made again, even if
 /// not at once, for as long as someone has the handle.
 // Mutation checks: end with the connection; do not tell of the gap; give up at the first
-// failure; do not look for the handle.
+// failure; do not look for the handle; tell why each time, or never.
 #[test]
 fn a_watch_that_is_dropped_is_made_again() {
     let Some(bus) = private_bus::spawn() else {
@@ -56,12 +77,13 @@ fn a_watch_that_is_dropped_is_made_again() {
         .and_then(|bus| bus.name(icedtea_registry::REGISTRY_BUS_NAME))
         .and_then(|bus| bus.build())
         .expect("the name");
+    let log = warnings();
     let (opened, connections) = mpsc::channel();
     let tries = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&tries);
     let registry = Registry::with_connections(move || {
-        // The calls, the watch, and then the first try to have that again.
-        if count.fetch_add(1, Ordering::SeqCst) == 2 {
+        // The calls, the watch, and then the first tries to have that again.
+        if [2, 3].contains(&count.fetch_add(1, Ordering::SeqCst)) {
             return Err(zbus::Error::Failure("no more connections".to_string()));
         }
         let conn = Builder::address(address.as_str())?.build()?;
@@ -100,9 +122,11 @@ fn a_watch_that_is_dropped_is_made_again() {
     let watch = connections.recv().expect("one for the watch");
     watch.close().expect("close");
     assert_eq!(next(), (Vec::new(), 0));
-    assert_eq!(tries.load(Ordering::SeqCst), 4);
+    assert_eq!(tries.load(Ordering::SeqCst), 5);
     let sent = change(2);
     assert_eq!(next(), sent);
+    let log = String::from_utf8(log.lock().expect("not poisoned").clone()).expect("text");
+    assert_eq!(log.matches("no more connections").count(), 1, "{log}");
 
     drop(registry);
     let watch = connections.recv().expect("one for the watch");
@@ -110,7 +134,7 @@ fn a_watch_that_is_dropped_is_made_again() {
     // It hangs up instead of calling.
     let more = hears.recv_timeout(Duration::from_secs(10));
     assert_eq!(more, Err(mpsc::RecvTimeoutError::Disconnected));
-    assert_eq!(tries.load(Ordering::SeqCst), 4);
+    assert_eq!(tries.load(Ordering::SeqCst), 5);
 }
 
 /// Counts what it is asked.

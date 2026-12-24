@@ -788,9 +788,29 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
     // engages) and release to drop.
     const DX: i32 = 60;
     const DY: i32 = 45;
+    let place = || {
+        let geometry = conn
+            .get_geometry(win)
+            .expect("ask")
+            .reply()
+            .expect("a reply");
+        (i32::from(geometry.x), i32::from(geometry.y))
+    };
+    let before = place();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut button_at = |dx, dy| {
+        let bar = icedtea_compositor::decoration::title_bar_rect(g0);
+        let button = icedtea_compositor::decoration::button_rects(bar)[0];
+        let (x, y) = (button.x + dx + 2, button.y + dy + 2);
+        screen.capture().rgb(x as usize, y as usize)
+    };
+    let button = button_at(0, 0);
+    assert_ne!(button_at(DX, DY), button, "control");
     vp.motion_absolute(px + DX as f64, py + DY as f64, ow, oh);
     vp.frame();
     comp.settle();
+    assert_eq!(place(), before, "it is told of its place at the end");
+    assert_eq!(button_at(DX, DY), button, "the title bar comes along");
     vp.button(BTN_LEFT, false);
     vp.frame();
     comp.settle();
@@ -812,6 +832,14 @@ fn interactive_move_via_net_wm_moveresize_moves_the_window() {
         moved.geometry.y,
         g0.y,
         g0.y + DY
+    );
+    let after = |place: &x11rb::protocol::xproto::GetGeometryReply| {
+        (i32::from(place.x), i32::from(place.y)) == (before.0 + DX, before.1 + DY)
+    };
+    assert!(
+        poll_x_geometry(&conn, win, map_timeout(), after),
+        "{before:?}, {:?}",
+        place()
     );
 
     conn.destroy_window(win).expect("destroy X11 window");

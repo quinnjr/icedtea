@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, POWER_REQUEST_LASTS,
-    SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
@@ -79,7 +79,7 @@ fn call_session(member: &'static str) -> ExitCode {
         Ok(waits) => Some(waits),
         Err(TryLockError::WouldBlock) => {
             tracing::error!(member, "an earlier request still waits for its answer");
-            return ExitCode::from(SESSION_CLI_NO_ANSWER);
+            return ExitCode::from(SESSION_CLI_EARLIER);
         }
         // Better two than none.
         Err(TryLockError::Error(err)) => {
@@ -118,8 +118,7 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             };
             code = match name.as_str() {
                 "org.freedesktop.DBus.Error.TimedOut" => SESSION_CLI_GAVE_UP,
-                // logind has it, or whoever had it has ended.
-                "org.freedesktop.DBus.Error.NoReply" => SESSION_CLI_NO_ANSWER,
+                service::NO_ANSWER => SESSION_CLI_NO_ANSWER,
                 _ => return ExitCode::FAILURE,
             };
         }
