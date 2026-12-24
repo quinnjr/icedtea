@@ -266,6 +266,8 @@ pub enum LauncherMsg {
     IconsResolved(Resolved),
     /// What the registry has of the menu, which took too long to wait for.
     ConfigCame(std::sync::Arc<Loaded>),
+    /// From the store: what was done here is not written yet.
+    NotSaved,
     /// How the power action went that was asked for: well, or what to say of it.
     PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
@@ -1499,6 +1501,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::ConfigCame(loaded) => {
             m.config_came(&loaded);
+            Cmd::None
+        }
+        LauncherMsg::NotSaved => {
+            m.status = Some("Your pins could not be saved yet".to_string());
             Cmd::None
         }
         LauncherMsg::Close => m.close(),
@@ -3207,7 +3213,7 @@ fn model_of_menu(
 }
 
 /// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time, and
-/// `tell_bar` the pins of the bar.
+/// `tell_bar` the pins of the bar. The store tells `menu` if that cannot be written.
 ///
 /// The bar's pinned prefix tracks the launcher live, not just at login. It is told whether or
 /// not the write-back works -- the session's pins are still what the bar should show -- but only
@@ -3216,6 +3222,7 @@ fn write_back(
     store: MenuStore,
     opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
     tell_bar: impl Fn(&[String]) + Clone + Send + 'static,
+    menu: InboxSender<LauncherMsg>,
 ) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
     Rc::new(move |launcher| {
         let before = opened
@@ -3225,7 +3232,7 @@ fn write_back(
         match before {
             Some(before) => {
                 tell_bar(&launcher.taskbar_pinned);
-                store.save(before, launcher);
+                store.save(before, launcher, menu.clone());
             }
             None => store.join(launcher, tell_bar.clone()),
         }
@@ -3303,6 +3310,7 @@ fn run_surface(
         store.clone(),
         Rc::clone(&model.opened),
         tell_bar,
+        inbox.sender(),
     ));
     model.open();
     let window = match icedtea_ui::window::Window::open(
@@ -4639,6 +4647,7 @@ mod tests {
             store.clone(),
             m.opened.clone(),
             tell_bar.clone(),
+            tx.clone(),
         ));
         for (msg, is_stored) in cases {
             let _ = update(&mut m, msg());
@@ -4655,7 +4664,12 @@ mod tests {
 
         // The next menu has nothing of that yet.
         let (mut late, _) = seeded();
-        late.on_persist = Some(write_back(store.clone(), late.opened.clone(), tell_bar));
+        late.on_persist = Some(write_back(
+            store.clone(),
+            late.opened.clone(),
+            tell_bar,
+            tx.clone(),
+        ));
         let _ = update(&mut late, LauncherMsg::SetPinned(id(), true));
         assert!(!stored().pinned.contains(&id()), "it waits for the others");
         let there = Loaded {
