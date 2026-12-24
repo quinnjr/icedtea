@@ -1828,6 +1828,7 @@ fn close_popup<Msg>(rt: &mut Runtime<Msg>, key: PopupKey) {
             rt.dnd = None;
         }
         rt.popups.truncate(index);
+        crate::icons::heap::closed();
     }
 }
 

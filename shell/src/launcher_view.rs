@@ -3171,7 +3171,9 @@ fn reap(running: &mut Option<LiveMenu>) {
     let Some(menu) = running.take() else {
         return;
     };
-    if let Err(payload) = menu.handle.join() {
+    let ended = menu.handle.join();
+    icedtea_ui::icons::heap::closed();
+    if let Err(payload) = ended {
         // The payload is `Box<dyn Any>`: report a string one, note any
         // other, and free the slot either way.
         if let Some(msg) = payload.downcast_ref::<String>() {
