@@ -141,6 +141,8 @@ pub struct Drag {
     pub start: (i32, i32),
     /// Where all were placed is again as it was in this when it ends where it began.
     pub before: Wishes,
+    /// Where the pointer has it, if that is a drag yet. It goes [beside](place) the others.
+    pub at: Option<Rect>,
 }
 
 /// A fresh edit mirroring a head's current state — the baseline the controls
@@ -286,7 +288,20 @@ fn places_on(heads: &[Head]) -> Places {
         .collect()
 }
 
-/// The user drags the head `idx`, which is on, to `at`, and has all of them as they are shown then.
+/// Where the head `idx` goes that the user drags to `at`: next to another one that is on.
+pub fn beside(st: &DisplaysState, idx: usize, at: (f64, f64)) -> Option<(i32, i32)> {
+    let (rects, enabled) = all_rects(st);
+    let dragged = Rect::new(at.0, at.1, rects[idx].w, rects[idx].h);
+    let others = rects.into_iter().zip(enabled).enumerate();
+    let others: Vec<Rect> = others
+        .filter(|(i, (_, enabled))| *enabled && *i != idx)
+        .map(|(_, (rect, _))| rect)
+        .collect();
+    displays_canvas::dropped(dragged, &others, SNAP_THRESHOLD)
+}
+
+/// The user drags the head `idx`, which is on, to `at`, which is [`beside`] the others, and has
+/// all of them as they are shown then.
 pub fn place(st: &mut DisplaysState, idx: usize, at: (i32, i32)) {
     let mut edits = edits(st);
     let mut placed = arrangement(&st.heads, &st.wishes, &edits);
