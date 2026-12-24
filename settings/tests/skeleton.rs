@@ -43,20 +43,11 @@ fn wait_for_window(
     }
 }
 
-/// The window opens, paints, and the switcher navigates; the footer step here
-/// proves only that an **insensitive** Apply (the model is clean) dispatches
-/// nothing — not Apply's dirty-guard behaviour.
+/// The window opens, paints, and the list of the pages navigates. While nothing is changed there
+/// is no bar with an Apply that could be clicked; what it does on a changed model is in
+/// `interaction.rs`.
 ///
-/// The sensitive-Apply path (a dirty model queues a save task and sets the
-/// "Applying" status) is not exercisable on this bus-less harness — the Apply
-/// path needs a reload worker with a compositor to reach, which does not exist
-/// here — so it is covered instead by the unit test
-/// `apply_queues_a_task_and_says_so` in `settings/src/app.rs`
-/// (`icedtea_settings::app::tests`). That is the real sensitive-Apply gate;
-/// this test only pins the disabled-button-does-nothing half.
-///
-/// Mutation check: remove `.on_selected(Msg::PageSelected)` from `nav`; the
-/// `page displays` wait fails. Restore.
+/// Mutation checks: remove `.on_selected(Msg::PageSelected)` from `nav`; have the bar always.
 #[test]
 fn the_first_toplevel_app_run_paints_and_navigates() {
     let comp = icedtea_harness::Compositor::spawn();
@@ -81,15 +72,7 @@ fn the_first_toplevel_app_run_paints_and_navigates() {
         "no probe block: the window never laid out\n{:?}",
         app.lines()
     );
-    for id in [
-        "nav",
-        "pages",
-        "footer",
-        "status",
-        "revert",
-        "apply",
-        "appearance",
-    ] {
+    for id in ["nav", "pages", "appearance"] {
         assert!(
             app.point(id).is_some(),
             "#{id} is missing from the report\n{:?}",
@@ -128,16 +111,17 @@ fn the_first_toplevel_app_run_paints_and_navigates() {
         "the settings window painted nothing over the harness background"
     );
 
-    // 2. The switcher navigates: click the fifth switcher button.
-    let nav = app.point("nav").expect("#nav is laid out");
-    let (_, _, nav_w, _) = app.allocation("nav").expect("#nav has an allocation");
-    // Five equal-width linked buttons; the fifth's centre is at 90% of the width.
-    let displays_local = (nav.0 - (nav_w as i32) / 2 + (nav_w as i32 * 9) / 10, nav.1);
+    for id in ["footer", "apply", "revert"] {
+        assert!(app.point(id).is_none(), "nothing is changed: no #{id}");
+    }
+
+    // 2. The list navigates: click its last page.
+    let displays_local = app.point("nav_displays").expect("it is laid out");
     let (displays_x, displays_y) = to_screen(displays_local);
     support::click_fixed(&mut pointer, displays_x, displays_y);
     assert!(
         app.wait_line("page displays", SETTLE).is_some(),
-        "the switcher did not select the Displays page\n{:?}",
+        "the list did not select the Displays page\n{:?}",
         app.lines()
     );
     // Waited for, not read once: `page displays` is written by the *fold*,
@@ -155,33 +139,6 @@ fn the_first_toplevel_app_run_paints_and_navigates() {
     assert!(
         app.wait_line("probe displays ", SETTLE).is_some(),
         "the Displays page body never entered the tree\n{:?}",
-        app.lines()
-    );
-
-    // 3. The footer responds: Apply is insensitive while clean, and clicking
-    //    it changes nothing — the model is not dirty.
-    //
-    // The window matters: the plan's original 2s is vacuous, because this
-    // file's own SETTLE budget (45s, above `appearance.rs`'s measured ~18s/
-    // frame report latency) shows a fold's status line takes many seconds to
-    // reach the report — so within 2s "status Applying" could not appear even
-    // if the regression this guards (a clean/insensitive Apply wrongly
-    // starting a save) were present, and the assertion would pass either way.
-    // Waiting the full SETTLE fixes that: a save started by the inert click
-    // *would* have surfaced "status Applying" well inside SETTLE (it is set
-    // synchronously in the `Apply` fold, before its `Cmd::Task`), so a `None`
-    // after SETTLE is real evidence of absence, not an unwinnable race. (A
-    // positive control driving a *sensitive* Apply was tried and rejected:
-    // the Apply path depends on a reload worker that has no compositor to
-    // reach on this headless harness bus, so it is gated insensitive here and
-    // cannot serve as a liveness proof — the durable full-window wait is the
-    // robust equivalent.)
-    let apply_local = app.point("apply").expect("#apply is laid out");
-    let (ax, ay) = to_screen(apply_local);
-    support::click_fixed(&mut pointer, ax, ay);
-    assert!(
-        app.wait_line("status Applying", SETTLE).is_none(),
-        "an insensitive Apply must not start a save\n{:?}",
         app.lines()
     );
 }

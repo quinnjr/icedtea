@@ -404,39 +404,46 @@ impl Settings {
         self.pointer.pump();
     }
 
+    /// Turn the wheel over the page until what is below its end is in the window.
+    fn scroll_to(&mut self, id: &str) {
+        self.wait_for_alloc(id);
+        let (w, h) = self.content_size;
+        let (x, y) = self.to_screen(w - 60, h / 2);
+        let (out_w, out_h) = self.output;
+        for _ in 0..40 {
+            let at = self.alloc(id);
+            if at.is_some_and(|it| it.1 + it.3 < h - 70) {
+                // It is where it stays once the wheel has had its effect.
+                std::thread::sleep(Duration::from_millis(500));
+                if self.alloc(id) == at {
+                    return;
+                }
+                continue;
+            }
+            self.pointer
+                .motion_absolute(f64::from(x), f64::from(y), out_w, out_h);
+            self.pointer.frame();
+            self.pointer.pump();
+            std::thread::sleep(POLL);
+            self.pointer.axis(0.0, 60.0);
+            self.pointer.frame();
+            self.pointer.pump();
+            std::thread::sleep(POLL * 4);
+        }
+    }
+
     /// Click the centre of the widget with this id.
     fn click_id(&mut self, id: &str) {
+        self.scroll_to(id);
         let (x, y, w, h) = self.wait_for_click_target(id);
         let (sx, sy) = self.to_screen(x + w / 2, y + h / 2);
         self.click(sx, sy);
     }
 
-    /// Click the `index`-th `StackSwitcher` button, in `PageId::ALL` order.
-    ///
-    /// Derived, never hard-coded: the switcher's five `button.text-button`
-    /// subnodes are the probe points labelled `button<N>` whose centres fall
-    /// inside `#nav`'s allocation, and their `label` children are labelled
-    /// `label<N>` so they never collide with the filter.
+    /// Click the `index`-th page in the list of them, in `PageId::ALL` order.
     fn select_page(&mut self, index: usize) {
-        let (nx, ny, nw, nh) = self.wait_for_alloc("nav");
-        let mut buttons: Vec<(i32, i32)> = self
-            .probes()
-            .into_iter()
-            .filter(|(label, x, y)| {
-                label.starts_with("button") && *x >= nx && *x < nx + nw && *y >= ny && *y < ny + nh
-            })
-            .map(|(_, x, y)| (x, y))
-            .collect();
-        buttons.sort_unstable();
-        assert_eq!(
-            buttons.len(),
-            5,
-            "the switcher must offer one button per PageId; found {buttons:?} in \
-             nav ({nx},{ny},{nw},{nh})"
-        );
-        let (bx, by) = buttons[index];
-        let (sx, sy) = self.to_screen(bx, by);
-        self.click(sx, sy);
+        let page = icedtea_settings::pages::PageId::ALL[index];
+        self.click_id(&format!("nav_{}", page.name()));
     }
 
     /// One screencopy frame.
@@ -881,9 +888,9 @@ fn rest_state_gate(
     // `wait_for_click_target` trusts for the same "is this on screen" question.
     let (win_w, win_h) = s.content_size;
     let frame = s.capture();
-    // The page background: two pixels in from the client area's top-left
-    // corner, which is the root box's own fill in every bundled theme.
-    let (bx, by) = s.to_screen(2, 2);
+    // The page background: in the padding of the page, beside the list of the pages.
+    let (nx, _, nw, _) = s.wait_for_alloc("sidebar");
+    let (bx, by) = s.to_screen(nx + nw + 10, 40);
     let background =
         pixel_at(&frame, bx, by).expect("the client area's corner is inside the captured frame");
 
@@ -1023,7 +1030,7 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_light_theme() {
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",
@@ -1040,7 +1047,7 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_dark_theme() {
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",
@@ -1057,7 +1064,7 @@ fn keybindings_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme(
         PAGE_KEYBINDINGS,
         KEYBINDINGS_PREFIXES,
         &[
-            "keybindings_list",
+            "kb_row_close",
             "kb_row_close",
             "kb_combo_close",
             "kb_set_close",

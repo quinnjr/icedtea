@@ -5,19 +5,7 @@ mod support;
 
 use std::time::Duration;
 
-use icedtea_settings::pages::displays::canvas::CANVAS_BG;
 use support::{REACT, SettingsDriver, TEST_THEME};
-
-/// [`CANVAS_BG`] as the `u8` triple a screencopy pixel compares against —
-/// `settings/tests/appearance.rs`'s own `Rgba` → `(u8, u8, u8)` conversion,
-/// verbatim.
-fn canvas_bg_rgb() -> (u8, u8, u8) {
-    (
-        (CANVAS_BG.r * 255.0).round() as u8,
-        (CANVAS_BG.g * 255.0).round() as u8,
-        (CANVAS_BG.b * 255.0).round() as u8,
-    )
-}
 
 /// Every id the Displays page is contractually required to expose
 /// (M5 contract §2.3's widget-id list, the `displays.*` row).
@@ -28,11 +16,6 @@ const DISPLAYS_IDS: &[&str] = &[
     "displays_refresh",
     "displays_scale",
     "displays_transform",
-    "displays_position",
-    "displays_status",
-    "displays_test",
-    "displays_revert",
-    "displays_apply",
 ];
 
 /// The rest-state gate: at rest, in `theme`, every probe point of the Displays
@@ -85,29 +68,15 @@ fn displays_page_paints_every_probe_point_at_rest_in_the_high_contrast_theme() {
     displays_page_paints_at_rest("hc");
 }
 
-/// The canvas specifically: its own backdrop must be [`CANVAS_BG`], not
-/// merely "some colour that differs from the window background" — a
-/// transparent/gutted `draw()` lets the harness wallpaper bleed through the
-/// drawing area, which *also* differs from the plain page background and
-/// would pass a differs-from-page check by accident. Sampling a point inside
-/// the canvas rect but away from every head tile (the margin band
-/// `displays_canvas::compute_view` always leaves around the content, per
-/// `state::CANVAS_MARGIN`) and asserting it is [`CANVAS_BG`] catches that: the
-/// real `draw()` fills the whole rect with `CANVAS_BG` as its first
-/// statement, but a canvas that painted nothing shows wallpaper, not
-/// `CANVAS_BG`, at that point.
-///
-/// Mutation check: make `CANVAS_BG` equal the theme's window background; this
-/// fails (the assertion below no longer distinguishes canvas from page).
-/// Mutation check 2 (the whole gate, not just this assertion): gut
-/// `canvas::draw`'s body so it issues no `draw_rect` calls at all; the sampled
-/// point then reads harness wallpaper instead of `CANVAS_BG` and this fails.
-/// Restore both.
+/// The canvas specifically: its own backdrop is that of the area around it, which is not that of
+/// the page. A point inside the canvas rect but away from every head tile is sampled: the margin
+/// band `displays_canvas::compute_view` always leaves around the content, per
+/// `state::CANVAS_MARGIN`.
+// Mutation checks: paint the canvas in another colour; misspell the token of the area's.
 #[test]
 fn the_canvas_paints_its_own_backdrop() {
     let mut driver = SettingsDriver::open(TEST_THEME, "displays");
     assert!(driver.wait_state("displays.dirty", "false", REACT));
-    let expected = canvas_bg_rgb();
     // Just inside the canvas rect's top-left corner: within the margin band
     // every layout leaves around the content (`state::CANVAS_MARGIN`, 16
     // canvas px), so no head tile ever reaches it regardless of how many
@@ -116,20 +85,21 @@ fn the_canvas_paints_its_own_backdrop() {
     // Where that is gets read again for every look: the page moves down as its
     // first frames settle, and the canvas is no longer where the first had it.
     let started = std::time::Instant::now();
+    let mut expected;
     let inside = loop {
         let canvas = driver.alloc("displays_canvas");
         let inside = driver.pixel(canvas.x + 4, canvas.y + 4);
+        let desk = driver.alloc("displays_desk");
+        expected = driver.pixel(desk.x + 20, desk.y + desk.h / 2);
         if support::matches(inside, expected) || started.elapsed() >= REACT {
             break inside;
         }
         std::thread::sleep(support::POLL);
     };
-    let footer = driver.alloc("displays_footer");
-    let page = driver.pixel(footer.x + 2, footer.y + footer.h / 2);
+    let page = driver.background();
     assert!(
         support::matches(inside, expected),
-        "the canvas backdrop {inside:?} does not match CANVAS_BG {expected:?} \
-         (a blank/transparent draw() would show the harness wallpaper here instead)"
+        "the canvas backdrop {inside:?} is not that of the area around it, {expected:?}"
     );
     assert!(
         !support::matches(inside, page),
@@ -173,7 +143,7 @@ fn the_displays_page_comes_up_live_under_the_harness() {
         !labels.iter().any(|l| l == "displays_unavailable"),
         "output management should be available under the harness; got {labels:?}"
     );
-    assert!(labels.iter().any(|l| l == "displays_apply"));
+    assert!(labels.iter().any(|l| l == "displays_canvas"));
     let _ = Duration::from_secs(0); // keep the import honest if REACT is unused
 }
 
@@ -325,7 +295,10 @@ fn a_scale_can_be_typed_and_reverted() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    let revert = driver.alloc("displays_revert");
+    let revert = {
+        driver.wait_shown("revert", true);
+        driver.alloc("revert")
+    };
     driver.click(revert.x + revert.w / 2, revert.y + revert.h / 2);
     assert!(driver.wait_state("displays.scale", "1", REACT));
     let deadline = std::time::Instant::now() + REACT;

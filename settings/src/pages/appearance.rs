@@ -1,5 +1,4 @@
-//! The Appearance page: bar position/height, corner radius, snap gap,
-//! palette colors, and wallpaper.
+//! The Appearance page: colours, wallpaper, and where the taskbar is and how high.
 
 use icedtea_ui::css::value::Rgba;
 use icedtea_ui::layout::Align;
@@ -7,11 +6,13 @@ use icedtea_ui::view::View;
 use icedtea_ui::view::builders::{
     self as w, BoxExt, DrawingAreaExt, DropDownExt, EntryExt, GridExt, PictureExt, SpinButtonExt,
 };
+use icedtea_ui::widgets::ContentFit;
 use icedtea_ui::widgets::color_dialog::ColorDialogC;
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{ColorSlot, Msg, SettingsModel};
 use crate::model::{BAR_POSITIONS, valid_hex};
+use crate::pages::{body, column, group, row, text};
 
 /// Parse a `#RRGGBB` string into an opaque toolkit colour; falls back to
 /// opaque black for anything `valid_hex` rejects (should not happen for
@@ -104,14 +105,8 @@ pub const BAR_HEIGHT_MIN_PX: i32 = 1;
 const SWATCH_W: i32 = 40;
 const SWATCH_H: i32 = 22;
 
-/// A flat rectangle of `rgba`.
-///
-/// Deviation P2-D11: `color_dialog_button`'s own chrome lives on a subnode
-/// that never gets a taffy allocation, so `ColorDialogButtonC::on_event`'s
-/// `local_rect` is always `None` and the widget cannot be clicked in a live
-/// window (`ui/src/widgets/scrollbar.rs:309-317` documents the same shape).
-/// A `drawing_area` is an ordinary leaf with a real allocation, a real probe
-/// point, and P0's three-argument `Prop::Draw`.
+/// A flat rectangle of `rgba`, on a button: that of a `color_dialog_button` cannot be clicked in
+/// a live window (`ui/src/widgets/scrollbar.rs` has why).
 #[must_use]
 pub fn swatch(rgba: Rgba) -> View<Msg> {
     w::drawing_area(move |canvas, rect, _cx| {
@@ -119,6 +114,69 @@ pub fn swatch(rgba: Rgba) -> View<Msg> {
     })
     .content_width(SWATCH_W)
     .content_height(SWATCH_H)
+}
+
+/// How wide a colour is that is there to be clicked.
+const DOT_PX: i32 = 24;
+
+/// The accent colours there are to choose from at a click.
+pub const ACCENTS: [(&str, &str); 6] = [
+    ("Blue", "#89b4fa"),
+    ("Teal", "#7fd6cc"),
+    ("Green", "#a6e3a1"),
+    ("Orange", "#fab387"),
+    ("Pink", "#f5a9d3"),
+    ("Purple", "#cba6f7"),
+];
+
+/// The accent colours, with the one there is marked: the user's own comes after the others.
+fn accents(m: &SettingsModel) -> View<Msg> {
+    let accent = m.model.working.appearance.palette.accent.as_str();
+    let is_listed = ACCENTS
+        .iter()
+        .any(|(_, hex)| hex.eq_ignore_ascii_case(accent));
+    let own = (!is_listed).then_some(("Your own colour", accent));
+    let dots = ACCENTS.into_iter().chain(own).map(|(name, hex)| {
+        let rgba = hex_to_rgba(hex);
+        let dot = w::drawing_area(move |canvas, rect, _cx| {
+            canvas.draw_oval(&rect.to_skia(), &icedtea_ui::paint::fill_paint(rgba));
+        })
+        .content_width(DOT_PX)
+        .content_height(DOT_PX);
+        let is_it = hex.eq_ignore_ascii_case(accent);
+        let button = w::button_from(dot)
+            .class("dot")
+            .id(&format!(
+                "appearance_accent_{}",
+                hex.trim_start_matches('#')
+            ))
+            .tooltip(name)
+            .accessible_name(&match is_it {
+                true => format!("{name}, selected"),
+                false => name.to_string(),
+            })
+            .key(hex)
+            .on_click(Msg::AccentPicked(hex_to_packed(hex)));
+        match is_it {
+            true => button.class("chosen"),
+            false => button,
+        }
+    });
+    let more = w::button("Own colour\u{2026}")
+        .id("appearance_accent")
+        .on_click(Msg::ColorPickerOpened(ColorSlot::Accent));
+    let dots = w::box_(Orientation::Horizontal, dots).spacing(4);
+    // In a narrow window the button is below them.
+    let direction = match m.is_narrow {
+        true => Orientation::Vertical,
+        false => Orientation::Horizontal,
+    };
+    w::box_(
+        direction,
+        [dots, more].map(|part| part.halign(Align::Start)),
+    )
+    .spacing(6)
+    .halign(Align::Start)
 }
 
 /// icedtea's own shipped colours: the config's default background,
@@ -147,10 +205,17 @@ pub fn picker_palette() -> Vec<Rgba> {
     palette
 }
 
-/// The palette panel, shown while `m.color_picker` names a slot.
+/// How many colours there are in a line of the palette.
+const PALETTE_COLUMNS: u16 = 8;
+
+/// The palette for `slot`, in place of the page.
 fn picker(slot: ColorSlot) -> View<Msg> {
+    let title = match slot {
+        ColorSlot::Background => "Title bar background",
+        ColorSlot::Foreground => "Title bar text",
+        ColorSlot::Accent => "Accent colour",
+    };
     let palette = picker_palette();
-    let columns = 5u16;
     let buttons = palette.iter().enumerate().map(|(index, rgba)| {
         let packed = ColorDialogC::pack(*rgba);
         let msg = match slot {
@@ -159,175 +224,177 @@ fn picker(slot: ColorSlot) -> View<Msg> {
             ColorSlot::Accent => Msg::AccentPicked(packed),
         };
         w::button_from(swatch(*rgba))
+            .class("swatch")
             .id(&format!("appearance_swatch_{index}"))
+            .accessible_name(&rgba_to_hex(*rgba))
             .key(index)
-            .at(index as u16 % columns, index as u16 / columns)
+            .at(
+                index as u16 % PALETTE_COLUMNS,
+                index as u16 / PALETTE_COLUMNS,
+            )
             .on_click(msg)
     });
-    w::box_(
-        Orientation::Vertical,
-        [
-            w::grid(buttons).row_spacing(4).column_spacing(4),
-            w::button("Close")
-                .id("appearance_picker_close")
-                .halign(Align::Start)
-                .on_click(Msg::ColorPickerClosed),
-        ],
-    )
-    .id("appearance_picker")
+    let back = w::button("Back")
+        .id("appearance_picker_close")
+        .halign(Align::Start)
+        .on_click(Msg::ColorPickerClosed);
+    let palette = w::grid(buttons)
+        .row_spacing(4)
+        .column_spacing(4)
+        .halign(Align::Start);
+    body(title, [back, palette]).id("appearance_picker")
 }
 
 /// The Appearance page.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
-    // Deviation P2-D18: a picker is 45 swatches (9 rows), taller than the rest
-    // of the page has room for. It replaces the other rows while a slot is
-    // open, so it starts at the top and needs the least scrolling. This
-    // changes no id `opening_a_slot_reveals_the_palette_panel` asserts on, and
-    // the rest-state gate never opens a picker.
+    // The palette is taller than the rest of the page has room for. In its place it starts at
+    // the top and needs the least scrolling.
     if let Some(slot) = m.color_picker {
-        return w::grid(crate::pages::wide_row(0, picker(slot)))
-            .row_spacing(10)
-            .column_spacing(16)
-            .margin(16, 16, 16, 16)
-            .id("appearance");
+        return column([picker(slot)]).id("appearance");
     }
+    let a = &m.model.working.appearance;
+    let own = |id: &str, name: &str, hex: &str, slot: ColorSlot| {
+        let button = w::button_from(swatch(hex_to_rgba(hex)))
+            .id(id)
+            .tooltip(name)
+            .on_click(Msg::ColorPickerOpened(slot));
+        let name = w::label(name).valign(Align::Center);
+        w::box_(Orientation::Horizontal, [button, name]).spacing(8)
+    };
+    let title_bars = w::box_(
+        Orientation::Horizontal,
+        [
+            own(
+                "appearance_background",
+                "Background",
+                &a.palette.background,
+                ColorSlot::Background,
+            ),
+            own(
+                "appearance_foreground",
+                "Text",
+                &a.palette.foreground,
+                ColorSlot::Foreground,
+            ),
+        ],
+    )
+    .spacing(20);
+    let colours = group(
+        "Colours",
+        [
+            row(m.is_narrow, "Accent colour", "", accents(m)),
+            row(m.is_narrow, "Title bars", "", title_bars),
+        ],
+    );
+    body("Appearance", [colours, wallpaper(m), taskbar(m)]).id("appearance")
+}
 
+/// Where the taskbar is, and how high.
+fn taskbar(m: &SettingsModel) -> View<Msg> {
     let a = &m.model.working.appearance;
     let position = BAR_POSITIONS
         .iter()
         .position(|p| *p == a.bar_position)
         .unwrap_or(0);
-
-    let mut children: Vec<View<Msg>> = Vec::new();
-    children.extend(crate::pages::labeled_row(
-        0,
-        "Bar position",
-        w::box_(
-            Orientation::Horizontal,
-            [
-                w::drop_down(&BAR_POSITIONS)
-                    .selected(position)
-                    .id("appearance_bar_position")
-                    .on_selected(Msg::BarPositionSelected),
-                w::label("Moves at the next login")
-                    .id("appearance_bar_position_when")
-                    .valign(Align::Center),
-            ],
-        )
-        .spacing(8)
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::labeled_row(
-        1,
-        "Bar height",
-        w::spin_button(
-            f64::from(a.bar_height),
-            f64::from(BAR_HEIGHT_MIN_PX),
-            f64::from(SPIN_MAX_PX),
-        )
-        .step(1.0)
-        .id("appearance_bar_height")
-        .on_value_changed(Msg::BarHeightChanged),
-    ));
-    children.extend(crate::pages::labeled_row(
-        2,
-        "Corner radius",
-        w::spin_button(f64::from(a.corner_radius), 0.0, f64::from(SPIN_MAX_PX))
-            .step(1.0)
-            .id("appearance_corner_radius")
-            .on_value_changed(Msg::CornerRadiusChanged),
-    ));
-    for (index, (text, hex, slot, id)) in [
-        (
-            "Background",
-            a.palette.background.as_str(),
-            ColorSlot::Background,
-            "appearance_background",
-        ),
-        (
-            "Foreground",
-            a.palette.foreground.as_str(),
-            ColorSlot::Foreground,
-            "appearance_foreground",
-        ),
-        (
-            "Accent",
-            a.palette.accent.as_str(),
-            ColorSlot::Accent,
-            "appearance_accent",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        children.extend(crate::pages::labeled_row(
-            3 + index as u16,
-            text,
-            w::button_from(swatch(hex_to_rgba(hex)))
-                .id(id)
-                .halign(Align::Start)
-                .on_click(Msg::ColorPickerOpened(slot)),
-        ));
-    }
-    children.extend(crate::pages::labeled_row(
-        6,
-        "Wallpaper",
-        crate::pages::wide_field(
-            w::entry(m.wallpaper_text())
-                .placeholder("/path/to/image.png")
-                .id("appearance_wallpaper_entry")
-                .on_change(|s| Msg::WallpaperEdited(s.to_string())),
-        ),
-    ));
-    children.extend(crate::pages::wide_row(
-        7,
-        w::box_(
-            Orientation::Horizontal,
-            [
-                w::button("Choose\u{2026}")
-                    .id("appearance_wallpaper_browse")
-                    // Insensitive while a chooser is already up, not merely
-                    // ignored in `update`: a live button that does nothing is
-                    // what makes a user click it twice.
-                    .sensitive(m.portal_available && !m.browse_in_flight)
-                    .on_click(Msg::WallpaperBrowse),
-                w::button("Clear")
-                    .id("appearance_wallpaper_clear")
-                    .on_click(Msg::WallpaperCleared),
-            ],
-        )
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::wide_row(8, wallpaper_status(m)));
-
-    w::grid(children)
-        .row_spacing(10)
-        .column_spacing(16)
-        .margin(16, 16, 16, 16)
-        .id("appearance")
+    let names = BAR_POSITIONS.map(|position| match position {
+        "top" => "Top",
+        "bottom" => "Bottom",
+        position => position,
+    });
+    let position = w::drop_down(&names)
+        .selected(position)
+        .id("appearance_bar_position")
+        .accessible_name("Taskbar position")
+        .on_selected(Msg::BarPositionSelected);
+    let when = w::label("Moves at the next login")
+        .id("appearance_bar_position_when")
+        .class("note")
+        .valign(Align::Center);
+    let position = w::box_(Orientation::Horizontal, [position, when]).spacing(12);
+    let height = w::spin_button(
+        f64::from(a.bar_height),
+        f64::from(BAR_HEIGHT_MIN_PX),
+        f64::from(SPIN_MAX_PX),
+    )
+    .step(1.0)
+    .id("appearance_bar_height")
+    .on_value_changed(Msg::BarHeightChanged);
+    group(
+        "Taskbar",
+        [
+            row(m.is_narrow, "Position", "", position),
+            row(m.is_narrow, "Height", "In pixels", height),
+        ],
+    )
 }
 
-/// The row under the wallpaper buttons: the error, or a preview of the image
-/// the model currently holds, or nothing to say.
-fn wallpaper_status(m: &SettingsModel) -> View<Msg> {
-    if let Some(error) = &m.wallpaper_error {
-        return w::label(error)
-            .halign(Align::Start)
-            .classes(&["error"])
-            .id("appearance_wallpaper_status");
-    }
-    match &m.model.working.appearance.wallpaper {
-        Some(path) => w::picture(std::path::Path::new(path))
+/// How large the picture of the wallpaper is.
+const PREVIEW_W: i32 = 150;
+const PREVIEW_H: i32 = 88;
+
+/// The wallpaper: a picture of it, which it is, and what there is to do about it.
+fn wallpaper(m: &SettingsModel) -> View<Msg> {
+    let current = m.model.working.appearance.wallpaper.as_deref();
+    let path = current.map(std::path::Path::new);
+    let preview = match path {
+        Some(path) => w::picture(path)
             .can_shrink(true)
-            .width_request(128)
-            .height_request(72)
-            .halign(Align::Start)
-            .id("appearance_wallpaper_status"),
-        None => w::label("No wallpaper")
-            .halign(Align::Start)
-            .id("appearance_wallpaper_status"),
+            .content_fit(ContentFit::Cover)
+            .width_request(PREVIEW_W)
+            .height_request(PREVIEW_H)
+            .id("appearance_wallpaper_preview"),
+        None => w::box_(Orientation::Horizontal, [])
+            .width_request(PREVIEW_W)
+            .height_request(PREVIEW_H)
+            .class("no-wallpaper"),
+    };
+    let name = path.and_then(std::path::Path::file_name);
+    let name = name.map(|name| name.to_string_lossy());
+    let folder = path.and_then(std::path::Path::parent);
+    let status = match (&m.wallpaper_error, folder) {
+        (Some(error), _) => text(error).classes(&["note", "error"]),
+        (None, Some(folder)) => text(&format!("In {}", folder.display())).class("note"),
+        (None, None) => text("The desktop has one plain colour").class("note"),
     }
+    .id("appearance_wallpaper_status");
+    let field = w::entry(m.wallpaper_text())
+        .placeholder("/path/to/image.png")
+        .id("appearance_wallpaper_entry")
+        .accessible_name("Path of the wallpaper")
+        .on_change(|s| Msg::WallpaperEdited(s.to_string()));
+    let buttons = w::box_(
+        Orientation::Horizontal,
+        [
+            w::button("Choose a picture\u{2026}")
+                .id("appearance_wallpaper_browse")
+                // Insensitive while a chooser is already up, not merely
+                // ignored in `update`: a live button that does nothing is
+                // what makes a user click it twice.
+                .sensitive(m.portal_available && !m.browse_in_flight)
+                .on_click(Msg::WallpaperBrowse),
+            w::button("Remove")
+                .id("appearance_wallpaper_clear")
+                .sensitive(!m.wallpaper_text().is_empty())
+                .on_click(Msg::WallpaperCleared),
+        ],
+    )
+    .spacing(8)
+    .halign(Align::Start);
+    let about = column([
+        text(name.as_deref().unwrap_or("No wallpaper")),
+        status,
+        crate::pages::wide_field(field),
+        buttons,
+    ])
+    .spacing(8)
+    .hexpand(true);
+    let parts = w::box_(
+        Orientation::Horizontal,
+        [preview.hexpand(false).valign(Align::Start), about],
+    );
+    let parts = parts.spacing(20).halign(Align::Fill).class("setting");
+    group("Wallpaper", [parts])
 }
 
 #[cfg(test)]
@@ -367,7 +434,6 @@ mod tests {
             "appearance_bar_position",
             "appearance_bar_position_when",
             "appearance_bar_height",
-            "appearance_corner_radius",
             "appearance_background",
             "appearance_foreground",
             "appearance_accent",

@@ -12,12 +12,13 @@
 use icedtea_registry_schema::Config;
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{BoxExt, box_, list_box, list_box_row};
-use icedtea_ui::widgets::Orientation;
+use icedtea_ui::view::builders::BoxExt;
 use icedtea_ui::widgets::button::button;
 use icedtea_ui::widgets::entry::entry;
+use icedtea_ui::widgets::label::label;
 
 use crate::app::{Msg, SettingsModel};
+use crate::pages::{body, column, group, line};
 
 /// Whether the Remove buttons are sensitive: never at the last row.
 #[must_use]
@@ -69,40 +70,34 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            list_box_row(
-                box_(
-                    Orientation::Horizontal,
-                    [
-                        crate::pages::wide_field(
-                            entry(name)
-                                .id(&format!("ws_name_{i}"))
-                                .on_change(move |text| Msg::WorkspaceRenamed(i, text.to_string())),
-                        ),
-                        button("Remove")
-                            .id(&format!("ws_remove_{i}"))
-                            .sensitive(removable)
-                            .on_click(Msg::WorkspaceRemoved(i)),
-                    ],
-                )
-                .spacing(8),
-            )
-            .key(i)
-            .id(&format!("ws_row_{i}"))
+            let number = (i + 1).to_string();
+            let field = entry(name)
+                .id(&format!("ws_name_{i}"))
+                .width_request(230)
+                .accessible_name(&format!("Name of workspace {number}"))
+                .on_change(move |text| Msg::WorkspaceRenamed(i, text.to_string()));
+            let remove = button("Remove")
+                .id(&format!("ws_remove_{i}"))
+                .sensitive(removable)
+                .accessible_name(&format!("Remove workspace {number}"))
+                .on_click(Msg::WorkspaceRemoved(i));
+            // As wide as two digits, for the fields to be in line.
+            let number = label(&number).class("key").width_request(16);
+            line([number, field, remove])
+                .spacing(14)
+                .class("setting")
+                .key(i)
+                .id(&format!("ws_row_{i}"))
         })
         .collect();
 
-    box_(
-        Orientation::Vertical,
-        [
-            list_box(rows).id("workspaces_list"),
-            button("Add workspace")
-                .id("workspaces_add")
-                .halign(Align::Start)
-                .on_click(Msg::WorkspaceAdded),
-        ],
-    )
-    .spacing(8)
-    .margin(16, 16, 16, 16)
+    let add = button("Add a workspace")
+        .id("workspaces_add")
+        .halign(Align::Start)
+        .on_click(Msg::WorkspaceAdded);
+    let list = column(rows).id("workspaces_list");
+    let list = group("Your workspaces", [list]);
+    body("Workspaces", [list, add]).id("workspaces")
 }
 
 /// The name to give a newly added workspace: the smallest positive integer
@@ -147,6 +142,7 @@ pub fn prune_orphaned_workspace_bindings(cfg: &mut icedtea_registry_schema::Conf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::find::{by_id, ids_with};
     use icedtea_registry_schema::KeyCombo;
 
     #[test]
@@ -429,25 +425,17 @@ mod tests {
     fn each_workspace_row_carries_its_own_ids_and_index() {
         let m = model_with(&["alpha", "beta"]);
         let page = view(&m);
-        let list = &page.children[0];
-        assert_eq!(list.kind, Kind::ListBox);
-        assert_eq!(list.props.str(PropName::Id), Some("workspaces_list"));
-        assert_eq!(list.children.len(), 2, "one row per workspace name");
+        assert!(by_id(&page, "workspaces_list").is_some());
+        assert_eq!(
+            ids_with(&page, "ws_row_").len(),
+            2,
+            "one row per workspace name"
+        );
 
         for (i, expected) in ["alpha", "beta"].iter().enumerate() {
-            let row = &list.children[i];
-            assert_eq!(row.kind, Kind::ListBoxRow);
-            assert_eq!(
-                row.props.str(PropName::Id),
-                Some(format!("ws_row_{i}").as_str())
-            );
-            let row_box = &row.children[0];
-            let name = &row_box.children[0];
+            let row = by_id(&page, &format!("ws_row_{i}")).expect("the row");
+            let name = by_id(row, &format!("ws_name_{i}")).expect("the field");
             assert_eq!(name.kind, Kind::Entry);
-            assert_eq!(
-                name.props.str(PropName::Id),
-                Some(format!("ws_name_{i}").as_str())
-            );
             assert_eq!(name.props.str(PropName::Text), Some(*expected));
 
             let renamed = name
@@ -459,11 +447,7 @@ mod tests {
                 "row {i} emitted {renamed:?}"
             );
 
-            let remove = &row_box.children[1];
-            assert_eq!(
-                remove.props.str(PropName::Id),
-                Some(format!("ws_remove_{i}").as_str())
-            );
+            let remove = by_id(row, &format!("ws_remove_{i}")).expect("the button");
             let removed = remove
                 .handlers
                 .fire_unit(EventKind::Click)
@@ -483,11 +467,8 @@ mod tests {
     fn workspace_rows_are_keyed_by_index() {
         let m = model_with(&["alpha", "beta", "gamma"]);
         let page = view(&m);
-        let keys: Vec<_> = page.children[0]
-            .children
-            .iter()
-            .map(|row| row.key.clone())
-            .collect();
+        let list = by_id(&page, "workspaces_list").expect("the list");
+        let keys: Vec<_> = list.children.iter().map(|row| row.key.clone()).collect();
         assert_eq!(
             keys,
             vec![
@@ -507,7 +488,7 @@ mod tests {
     fn the_last_workspaces_remove_button_is_insensitive() {
         let one = model_with(&["only"]);
         let page = view(&one);
-        let remove = &page.children[0].children[0].children[0].children[1];
+        let remove = by_id(&page, "ws_remove_0").expect("the button");
         assert_eq!(
             remove.props.get(PropName::Sensitive),
             Some(&icedtea_ui::view::Prop::Bool(false))
@@ -515,8 +496,8 @@ mod tests {
 
         let two = model_with(&["one", "two"]);
         let page = view(&two);
-        for row in &page.children[0].children {
-            let remove = &row.children[0].children[1];
+        for i in 0..2 {
+            let remove = by_id(&page, &format!("ws_remove_{i}")).expect("the button");
             assert_eq!(
                 remove.props.get(PropName::Sensitive),
                 Some(&icedtea_ui::view::Prop::Bool(true))
@@ -524,7 +505,7 @@ mod tests {
         }
     }
 
-    /// Add is the page's second child and emits `WorkspaceAdded`.
+    /// Add emits `WorkspaceAdded`.
     ///
     /// Mutation check: change the message to `Msg::WorkspaceRemoved(0)`;
     /// this fails. Restore.
@@ -532,8 +513,7 @@ mod tests {
     fn the_add_button_emits_workspace_added() {
         let m = model_with(&["alpha"]);
         let page = view(&m);
-        let add = &page.children[1];
-        assert_eq!(add.props.str(PropName::Id), Some("workspaces_add"));
+        let add = by_id(&page, "workspaces_add").expect("the button");
         assert!(matches!(
             add.handlers.fire_unit(EventKind::Click),
             Some(Msg::WorkspaceAdded)

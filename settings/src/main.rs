@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use icedtea_registry_schema::loading::{in_background, until_it_works};
-use icedtea_settings::app::{Msg, SettingsModel, update, view};
+use icedtea_settings::app::{Msg, SettingsModel, WIDE_PX, update, view};
 use icedtea_settings::ipc;
 use icedtea_settings::model::load;
 use icedtea_settings::outputs::pump::OutputsPump;
@@ -22,8 +22,8 @@ use icedtea_ui::window::{Role, SurfaceSpec, Window};
 
 const APP_ID: &str = icedtea_contract::SETTINGS_APP_ID;
 const TITLE: &str = "icedtea Settings";
-/// Wide enough for the tabs, side by side.
-const SIZE: (u32, u32) = (720, 540);
+/// Where there is less room, the compositor gives it what there is.
+const SIZE: (u32, u32) = (960, 700);
 /// How long the window has nothing in it for the settings to come.
 const WINDOW_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 const STYLE: &str = include_str!("../style.css");
@@ -96,6 +96,7 @@ fn main() {
         }
     };
     let seed_tx = tx.clone();
+    let seen_tx = tx.clone();
     let workers = ipc::spawn(tx);
 
     // A missing output-management global is not fatal: the Displays page
@@ -152,8 +153,15 @@ fn main() {
     // start — an environment variable is untrusted input.
     model.page = icedtea_settings::pages::page_from_env()
         .unwrap_or(icedtea_settings::pages::PageId::Appearance);
+    let mut is_narrow = model.is_narrow;
     let mut app = App::new(model, update, view)
         .with_inbox(inbox)
+        .on_frame(move |window| {
+            let is_now = window.size().0 < WIDE_PX;
+            if is_now != is_narrow && seen_tx.send(Msg::Narrowed(is_now)).is_ok() {
+                is_narrow = is_now;
+            }
+        })
         // A shortcut that is being set is not to be carried out.
         .with_shortcuts_while(|m| m.capturing.is_some());
     if let (Some(id), Some(pump)) = (watch, pump) {

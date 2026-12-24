@@ -151,18 +151,15 @@ fn apply_reaches_reload_config_on_the_mock() {
 
     let mut driver = SettingsDriver::open_on_bus(TEST_THEME, "behavior", Some(&bus.address));
 
-    // Dirty the model with a switch, which enables Apply, and click that.
+    // Dirty the model with a switch, which brings Apply, and click that.
     //
     // A `GtkSwitch` alternates, and a frame can take seconds here: a click
-    // taken for lost may only be late, and the retry then undoes it. Apply is
-    // insensitive on the clean model that leaves, however often it is clicked.
+    // taken for lost may only be late, and the retry then undoes it: there is no
+    // Apply on the clean model that leaves.
     // So every round starts from what the app says its model is, and is given
     // up once the app has said "clean" for a while without having applied.
     //
-    // The action cluster leads the footer (`#status` follows with `hexpand`),
-    // so the buttons' positions do not depend on the status text — the
-    // invariant the footer regression broke. Assert Apply is fully inside the
-    // window, then click it.
+    // Assert Apply is fully inside the window, then click it.
     const SETTLED: Duration = Duration::from_secs(10);
     let switch = driver.alloc("behavior_raise_on_focus");
     let mut called = false;
@@ -173,6 +170,7 @@ fn apply_reaches_reload_config_on_the_mock() {
                 continue;
             }
         }
+        driver.wait_shown("apply", true);
         let apply = driver.alloc("apply");
         assert!(
             apply.x + apply.w <= driver.window_right(),

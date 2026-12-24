@@ -353,16 +353,7 @@ impl SettingsDriver {
     /// everywhere, so a widget that painted nothing would still read as
     /// "painted something" by inheriting the plain page background.
     ///
-    /// This instead samples a point just *below* the page's own root box, in
-    /// the window's own remaining space beneath it — the app footer's chrome,
-    /// not the page's `.margin(12, 12, 12, 12)` band itself (`root.h` already
-    /// includes that margin, so `root.y + root.h` is the margin's *outer*
-    /// edge, not a point inside it). A point just *above* the root box lands
-    /// in the nav switcher's own chrome instead (confirmed live: a beige/tan
-    /// sample, not the plain page background every widget rect is measured
-    /// against), so only the space below is used.
-    ///
-    /// [`boot_background`]: Self::boot_background
+    /// This instead samples a point in the padding of the page, left of all that is on it.
     ///
     /// # Panics
     ///
@@ -371,13 +362,12 @@ impl SettingsDriver {
     pub fn background(&mut self) -> (u8, u8, u8) {
         let root = self.alloc(&self.page_root.clone());
         let frame = self.capture();
-        let x = (root.x + 10).max(0) as u32;
-        let y = (root.y + root.h + 10).max(0) as u32;
-        pixel_at(&frame, x, y).expect("a point below the page's own root box is inside the frame")
+        let (x, y) = ((root.x + 10).max(0) as u32, (root.y + 40).max(0) as u32);
+        pixel_at(&frame, x, y).expect("a point in the page's padding is inside the frame")
     }
 
     /// Every line the settings process has reported so far.
-    fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         std::fs::read_to_string(&self.report)
             .unwrap_or_default()
             .lines()
@@ -456,6 +446,34 @@ impl SettingsDriver {
         found.unwrap_or_else(|| panic!("no allocation line for {id:?}"))
     }
 
+    /// Whether `id` is in the window as it was last laid out.
+    #[must_use]
+    pub fn is_shown(&self, id: &str) -> bool {
+        let lines = self.lines();
+        let last = lines.iter().rposition(|line| line.starts_with("frame "));
+        let wanted = format!("alloc {id} ");
+        lines[last.unwrap_or(0)..]
+            .iter()
+            .any(|line| line.starts_with(&wanted))
+    }
+
+    /// Wait until `id` is in the window, or is not any more.
+    ///
+    /// # Panics
+    ///
+    /// If it does not get so in time.
+    pub fn wait_shown(&self, id: &str, is_shown: bool) {
+        let started = Instant::now();
+        while self.is_shown(id) != is_shown {
+            assert!(
+                started.elapsed() < REACT,
+                "{id}: is it there? It should be {is_shown}; {:?}",
+                self.lines()
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// The most recent `state <key> <value…>` value, if any.
     #[must_use]
     pub fn state(&self, key: &str) -> Option<String> {
@@ -521,11 +539,11 @@ impl SettingsDriver {
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix("status "))
-            .is_some_and(|status| status.trim() == "Unsaved changes")
+            .is_some_and(|status| status.trim() == icedtea_settings::app::UNSAVED)
     }
 
     /// Wait for the model's dirty state to *change from* `before` and return
-    /// the new state: `Some(true)` for dirty (`Unsaved changes`), `Some(false)`
+    /// the new state: `Some(true)` for dirty (`UNSAVED`), `Some(false)`
     /// for clean (`""`), `None` if it never changed.
     ///
     /// This is the signal a **toggle** must wait on, rather than polling for a
@@ -546,7 +564,7 @@ impl SettingsDriver {
             let current = current.trim();
             if current != before {
                 return match current {
-                    "Unsaved changes" => Some(true),
+                    icedtea_settings::app::UNSAVED => Some(true),
                     "" => Some(false),
                     _ => None,
                 };

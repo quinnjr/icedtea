@@ -108,6 +108,38 @@ Every widget writes back into the working-copy `Config` and sets `dirty`.
 through the worker; on success clears `dirty` and snapshots. **Revert**
 reloads `load_or_default` and repopulates.
 
+### Look and arrangement
+
+Chosen by the user from mock-ups (2026-12-24): flat, as the settings of Windows 10
+are. This section replaces what the ones above say of the window and of the
+pages' order; what a page changes, and how that is saved, is as it was.
+
+- **Window:** 960x700, or what the output has room for. The list of the pages is
+  at the left (212 px: icon, name, and a stripe in the accent colour at the
+  current one), the page beside it, at the top, and scrolls. Below 940 px of
+  width the list has only its icons, and the names of the settings a column of
+  160 px.
+- **Pages:** Appearance, Windows (`behavior`), Workspaces, Shortcuts
+  (`keybindings`), Displays. The names in brackets stay for
+  `$ICEDTEA_SETTINGS_PAGE`. Name, title, icon and the words that the start menu
+  finds a page by are one table, `icedtea_contract::SETTINGS_PAGES`.
+- **A page** is its title, then groups of rows: the name of the setting in a
+  column of 260 px, with a note under it if one is needed, and the control
+  beside it. No boxes, but on Displays, which has the arrangement and the
+  settings of the selected display in cards.
+- **One bar** at the bottom, for as long as there is something to say, with one
+  Revert and one Apply for all pages, for as long as there is something to
+  apply. Each part (the saved settings, the displays) is applied if nothing is
+  in its own way. What is well is said for five seconds; what is wrong stays
+  until something is done about it.
+- **Shortcuts** are grouped, each action by what it does and its keys on caps. An
+  action in the store that the program does not know has a row under "Other",
+  by its name there. What a shortcut is in conflict with is beside it.
+- **Not shown:** the corner radius (nothing draws it; the stored value stays) and
+  a display's position in numbers.
+- **Colours** are the tokens of the mode, by what they are for; the sheet and the
+  canvas have none of their own.
+
 ## Testing (automated-only where feasible)
 
 - **Core unit tests (`settings/src/model.rs`):** save→reload round-trips a

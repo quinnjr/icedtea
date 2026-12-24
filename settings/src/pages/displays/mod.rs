@@ -66,45 +66,36 @@ pub(crate) mod fixtures {
 
 use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{BoxExt, box_, button, label};
+use icedtea_ui::view::builders::{BoxExt, box_};
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
 use crate::outputs::OutputsMsg;
 use crate::pages::displays::state::{DisplaysState, Wishes};
+use crate::pages::{body, column, text};
 
-/// The whole Displays page.
-///
-/// Either the "output management unavailable" explanation, or the canvas, the
-/// per-head panel and the page's own footer — the GTK page's `unavailable`
-/// label / `content` box pair, now a branch instead of two visibility flags.
+/// The whole Displays page: where the displays are, and what there is to set of the selected one;
+/// or that there is no way to.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     if !m.outputs_available {
-        return box_(
-            Orientation::Vertical,
-            [label(UNAVAILABLE_TEXT)
-                .id("displays_unavailable")
-                .halign(Align::Center)
-                .valign(Align::Center)],
-        )
-        .id("displays");
+        let why = text(UNAVAILABLE_TEXT).id("displays_unavailable");
+        return body("Displays", [why]).id("displays");
     }
-    box_(
+    let desk = box_(
         Orientation::Vertical,
-        [
-            box_(
-                Orientation::Horizontal,
-                [canvas::view(m), controls::view(m)],
-            )
-            .spacing(12u32)
-            .id("displays_content"),
-            footer(m),
-        ],
+        [canvas::view(m).halign(Align::Center)],
     )
-    .spacing(8u32)
-    .margin(12, 12, 12, 12)
-    .id("displays")
+    .halign(Align::Fill)
+    .id("displays_desk");
+    let how = text("Drag a screen to where it stands on your desk. Click one to change it.");
+    let arrangement = column([
+        text("Arrangement").class("card-title"),
+        desk,
+        how.class("note"),
+    ])
+    .spacing(8);
+    body("Displays", [arrangement, controls::view(m)]).id("displays")
 }
 
 /// Shown instead of the page when there is no compositor to talk to.
@@ -126,18 +117,6 @@ pub const STATUS_SUPERSEDED: &str = "Configuration superseded \u{2014} re-readin
 pub const STATUS_TESTING: &str = "Testing\u{2026}";
 /// A real apply is in flight.
 pub const STATUS_APPLYING: &str = "Applying\u{2026}";
-/// Shown in place of an empty `displays_status`: nothing has happened yet,
-/// but the label must still say something.
-///
-/// The page keeps an empty status label out of the tree on purpose: idle
-/// reads as "Ready" rather than blank. The original reason — that `hexpand`
-/// was inert for a plain `Container::Box` child, so an empty label measured
-/// zero-width and never painted — no longer holds, since the alignment and
-/// expansion props are honored on plain children now. The product choice
-/// stands on its own: an empty label paints no glyphs whatever width it is
-/// given, and "Ready" is the honest idle status anyway.
-pub const STATUS_READY: &str = "Ready";
-
 /// Recompute and publish the canvas view for the current edits.
 ///
 /// The GTK page did this from inside the draw callback; an Elm paint callback
@@ -216,61 +195,22 @@ pub fn revert(m: &mut SettingsModel) {
 }
 
 /// Have the page idle, unless a Test or an Apply is under way.
-fn clear_status(m: &mut SettingsModel) {
+pub(crate) fn clear_status(m: &mut SettingsModel) {
     if !m.displays_in_flight {
         m.displays_status = String::new();
     }
 }
 
-/// The page's own footer: status, Test, Revert, Apply.
-///
-/// The shared model footer never touches Displays — this page does not go
-/// through the redb working copy at all, the compositor persists applied
-/// layouts on its side.
-///
-/// Apply is held insensitive while a request is outstanding so a
-/// `HeadsChanged`-driven repaint cannot re-enable it under one (state.rs
-/// finding #15); Test is held for the same reason.
-///
-/// The action cluster leads and the status label takes the remaining width
-/// (`hexpand`). `displays_status` changes at runtime (`on_outputs`, `submit`),
-/// so a leading status label would move Test/Revert/Apply whenever its text
-/// changed — the same invariant `settings/src/app.rs::footer` pins for the
-/// shared footer. Leading the cluster keeps the buttons' hit targets fixed
-/// whatever the status says.
+/// Whether there is something to apply that can be.
 #[must_use]
-pub fn footer(m: &SettingsModel) -> View<Msg> {
-    let dirty = state::is_edited(&m.displays);
-    let busy = m.displays_in_flight;
-    let live = m.outputs_available;
-    let status = if m.displays_status.is_empty() {
-        STATUS_READY
-    } else {
-        m.displays_status.as_str()
-    };
-    box_(
-        Orientation::Horizontal,
-        [
-            button("Test")
-                .id("displays_test")
-                .sensitive(live && !busy)
-                .on_click(Msg::DisplaysTest),
-            button("Revert")
-                .id("displays_revert")
-                .sensitive(live && dirty)
-                .on_click(Msg::DisplaysRevert),
-            button("Apply")
-                .id("displays_apply")
-                .sensitive(live && dirty && !busy)
-                .on_click(Msg::DisplaysApply),
-            label(status)
-                .id("displays_status")
-                .hexpand(true)
-                .halign(Align::Start),
-        ],
-    )
-    .spacing(8u32)
-    .id("displays_footer")
+pub fn can_apply(m: &SettingsModel) -> bool {
+    can_revert(m) && !m.displays_in_flight
+}
+
+/// Whether there is something that the user has set and that is not applied.
+#[must_use]
+pub fn can_revert(m: &SettingsModel) -> bool {
+    m.outputs_available && state::is_edited(&m.displays)
 }
 
 /// Fold one `zwlr_output_management_v1` message into the model.
@@ -1391,13 +1331,9 @@ mod tests {
             (edit.enabled || was.enabled) && reads(edit) != reads(was)
         });
         assert_eq!(state::is_edited(&world.page), is_edited, "{how}: {sets:?}");
-        let is_on = |button: &View<Msg>| {
-            use icedtea_ui::view::PropName;
-            button.props.bool(PropName::Sensitive, true)
-        };
-        let on: Vec<bool> = footer(m).children[..3].iter().map(is_on).collect();
+        let on = [can_revert(m), can_apply(m)];
         let is_free = !m.displays_in_flight;
-        assert_eq!(on, [is_free, is_edited, is_edited && is_free], "{how}");
+        assert_eq!(on, [is_edited, is_edited && is_free], "{how}");
         assert_eq!(m.displays_in_flight, world.sent.is_some(), "{how}");
         assert!(is_free || m.displays_status == STATUS_APPLYING, "{how}");
     }
@@ -1794,7 +1730,7 @@ mod tests {
     /// no `ids_of` (reconciliation, matching `pages::displays::controls`'s
     /// own `view_ids`: contract §4.4's id is `PropName::Id` on `Props`, and
     /// `View`'s `children` is a plain public field) — this walks the raw,
-    /// unbuilt tree `footer` returns directly.
+    /// unbuilt tree `view` returns directly.
     fn view_ids(v: &icedtea_ui::view::View<crate::app::Msg>) -> Vec<String> {
         fn walk(v: &icedtea_ui::view::View<crate::app::Msg>, out: &mut Vec<String>) {
             if let Some(id) = v.props.str(icedtea_ui::view::PropName::Id) {
@@ -1807,26 +1743,6 @@ mod tests {
         let mut out = Vec::new();
         walk(v, &mut out);
         out
-    }
-
-    /// Mutation check: drop `.sensitive(...)` from the Apply button; the
-    /// footer's id set is unchanged but the interaction gate in Task 11 fails.
-    /// Assert the ids here so a rename is caught early.
-    #[test]
-    fn the_footer_ids_are_the_contract_ids() {
-        let m = dirty_model();
-        let ids = view_ids(&footer(&m));
-        for id in [
-            "displays_status",
-            "displays_test",
-            "displays_revert",
-            "displays_apply",
-        ] {
-            assert!(
-                ids.iter().any(|got| got == id),
-                "missing id {id}; got {ids:?}"
-            );
-        }
     }
 
     /// Mutation check: return the content branch unconditionally from `view`;
@@ -1846,7 +1762,7 @@ mod tests {
     /// Mutation check: drop `controls::view(m)` from the content branch; the
     /// `displays_enabled` id disappears and this fails. Restore.
     #[test]
-    fn an_available_page_shows_canvas_controls_and_footer() {
+    fn an_available_page_shows_canvas_and_controls() {
         let mut m = dirty_model();
         m.outputs_available = true;
         let ids = view_ids(&view(&m));
@@ -1857,11 +1773,6 @@ mod tests {
             "displays_refresh",
             "displays_scale",
             "displays_transform",
-            "displays_position",
-            "displays_status",
-            "displays_test",
-            "displays_revert",
-            "displays_apply",
         ] {
             assert!(
                 ids.iter().any(|got| got == id),

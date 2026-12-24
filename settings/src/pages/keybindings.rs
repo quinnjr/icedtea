@@ -1,84 +1,181 @@
-//! The Keybindings page: a scrollable list, one row per action, showing its
-//! current `KeyCombo` and a **Set** button that puts the row into capture
+//! The page called Shortcuts: one row per action, showing its
+//! current `KeyCombo` and a **Change** button that puts the row into capture
 //! mode (next key press becomes the new binding).
 //!
 //! The action set is the fixed set the compositor always recognizes
-//! (`close`, `fullscreen`, ...) plus `workspace:N`/`move_to_workspace:N`
+//! (`close`, `fullscreen`, ...), whatever else has a shortcut in the store, plus `workspace:N`/`move_to_workspace:N`
 //! generated for `1..=workspace_names.len()` -- so this page's row set
 //! tracks the Workspaces page's row count.
 
 use icedtea_registry_schema::KeyCombo;
+use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{BoxExt, box_, scrolled_window};
+use icedtea_ui::view::builders::{BoxExt, box_};
 use icedtea_ui::widgets::Orientation;
 use icedtea_ui::widgets::button::button;
-use icedtea_ui::widgets::label::{LabelExt, label};
+use icedtea_ui::widgets::label::label;
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 
 use crate::app::{Msg, SettingsModel};
 use crate::model::CaptureMods;
 
-/// The Keybindings page body.
+/// The groups that the page has the actions in, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Windows,
+    Workspaces,
+    System,
+    /// Those that this program does not know.
+    Other,
+}
+
+impl Group {
+    const ALL: [(Group, &str); 4] = [
+        (Group::Windows, "Windows"),
+        (Group::Workspaces, "Workspaces"),
+        (Group::System, "System"),
+        (Group::Other, "Other"),
+    ];
+}
+
+/// What `action` does, in words, and the group it is in. One that this program does not know has
+/// only its own name.
+fn describe(action: &str) -> (Group, String) {
+    if let Some((kind, number)) = action.split_once(':')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        match kind {
+            "workspace" => return (Group::Workspaces, format!("Go to workspace {number}")),
+            "move_to_workspace" => {
+                return (
+                    Group::Workspaces,
+                    format!("Move window to workspace {number}"),
+                );
+            }
+            _ => {}
+        }
+    }
+    let (group, name) = match action {
+        "close" => (Group::Windows, "Close window"),
+        "fullscreen" => (Group::Windows, "Full screen"),
+        "cycle:alt_tab" => (Group::Windows, "Switch between windows"),
+        "snap:left" => (Group::Windows, "Snap to the left"),
+        "snap:right" => (Group::Windows, "Snap to the right"),
+        "snap:up" => (Group::Windows, "Snap up"),
+        "snap:down" => (Group::Windows, "Snap down"),
+        SNAP_RESTORE => (Group::Windows, "Restore a snapped window"),
+        "spawn:terminal" => (Group::System, "Open a terminal"),
+        "reload" => (Group::System, "Reload the settings"),
+        "quit" => (Group::System, "Log out"),
+        "spawn:icedtea-session lock" => (Group::System, "Lock the screen"),
+        "spawn:icedtea-session suspend" => (Group::System, "Go to sleep"),
+        "spawn:icedtea-session hibernate" => (Group::System, "Hibernate"),
+        action => (Group::Other, action),
+    };
+    (group, name.to_string())
+}
+
+/// What `action` is called.
+#[must_use]
+pub fn action_name(action: &str) -> String {
+    describe(action).1
+}
+
+/// How wide the column of the keys is, in px.
+const KEYS_PX: i32 = 200;
+
+/// The page called Shortcuts.
 ///
 /// Pure: it reads `m.model.working.keybindings`, `m.capturing` and
-/// `m.conflicts`, and never writes. The action set is recomputed from
-/// `working.workspace_names.len()` on every call, which is why the GTK
-/// `RebuildSlot` forward-reference between this page and the Workspaces
-/// page disappears -- this page cannot go stale.
+/// `m.conflicts`, and never writes. The action set is recomputed on every call: this page
+/// cannot go stale when the workspaces change.
 ///
 /// Rows are keyed by action, so adding a workspace inserts two rows without
 /// rebuilding (and re-arming) any of the others.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
-    let cfg = &m.model.working;
     let taken = m.taken_over();
-    let rows: Vec<View<Msg>> = action_list(cfg.workspace_names.len())
-        .into_iter()
-        .map(|action| {
-            let text = cfg
-                .keybindings
-                .get(&action)
-                .map_or_else(|| "(unbound)".to_string(), format_combo);
-            let colliding = m.conflicts.iter().any(|(_, actions)| {
-                let mut others = actions.iter().filter(|other| **other != action);
-                actions.contains(&action) && others.any(|other| !taken.contains(other))
-            });
-            let mut combo = label(&text)
-                .id(&format!("kb_combo_{action}"))
-                .width_chars(20)
-                .xalign(0.0)
-                .hexpand(true);
-            if colliding {
-                combo = combo.classes(&["conflict"]);
-            }
-            let armed = m.capturing.as_deref() == Some(action.as_str());
-            let set_label = if armed { "Press a key…" } else { "Set" };
-            let armed_action = action.clone();
-            box_(
-                Orientation::Horizontal,
-                [
-                    label(&action).width_chars(24).xalign(0.0),
-                    combo,
-                    button(set_label)
-                        .id(&format!("kb_set_{action}"))
-                        .on_click(Msg::CaptureArmed(armed_action)),
-                ],
-            )
-            .spacing(12)
-            .key(action.clone())
-            .id(&format!("kb_row_{action}"))
-        })
-        .collect();
+    let actions = action_list(&m.model.working);
+    let groups = Group::ALL.into_iter().filter_map(|(group, title)| {
+        let mut rows = actions
+            .iter()
+            .filter(|action| describe(action).0 == group)
+            .map(|action| action_row(m, &taken, action))
+            .peekable();
+        rows.peek()?;
+        Some(crate::pages::group(title, rows).key(title))
+    });
+    let list = crate::pages::column(groups)
+        .spacing(24)
+        .id("keybindings_list");
+    crate::pages::body("Shortcuts", [list]).id("keybindings")
+}
 
-    scrolled_window(
-        box_(Orientation::Vertical, rows)
-            .spacing(4)
-            .margin(16, 16, 16, 16),
+/// The other actions that have the shortcut of `action`, but for those that lose it.
+fn rivals(m: &SettingsModel, taken: &[String], action: &str) -> Vec<String> {
+    let sharing = m.conflicts.iter().map(|(_, actions)| actions);
+    let sharing = sharing.filter(|actions| actions.iter().any(|other| other == action));
+    let others = sharing.flatten().filter(|other| *other != action);
+    others
+        .filter(|other| !taken.contains(other))
+        .map(|other| action_name(other))
+        .collect()
+}
+
+/// One shortcut: what it does, its keys, and the button to set others.
+fn action_row(m: &SettingsModel, taken: &[String], action: &str) -> View<Msg> {
+    let name = action_name(action);
+    let rivals = rivals(m, taken, action);
+    let armed = m.capturing.as_deref() == Some(action);
+    let keys = match m.model.working.keybindings.get(action) {
+        Some(combo) => key_caps(combo),
+        None => vec![label("Not set").class("note").halign(Align::Start)],
+    };
+    let keys = crate::pages::line(keys)
+        .spacing(5)
+        .width_request(KEYS_PX)
+        .hexpand(false)
+        .id(&format!("kb_combo_{action}"));
+    let keys = match rivals.is_empty() {
+        true => keys,
+        false => keys.class("conflict"),
+    };
+    let change = button(if armed {
+        "Press the keys\u{2026}"
+    } else {
+        "Change"
+    })
+    .id(&format!("kb_set_{action}"))
+    .accessible_name(&match armed {
+        true => format!("{name}: press the keys, or Escape"),
+        false => format!("Change {name}"),
+    })
+    .on_click(Msg::CaptureArmed(action.to_string()));
+    let control = box_(
+        Orientation::Horizontal,
+        [keys, change].map(|part| part.valign(Align::Center)),
     )
-    .id("keybindings_list")
-    .halign(icedtea_ui::layout::Align::Fill)
-    .vexpand(true)
-    .hexpand(true)
+    .spacing(16);
+    let note = match rivals.is_empty() {
+        _ if armed => "Escape leaves it as it is".to_string(),
+        true => String::new(),
+        false => format!("Also set for {}", rivals.join(" and ")),
+    };
+    let row = crate::pages::row(m.is_narrow, &name, &note, control).class("slim");
+    let row = match rivals.is_empty() || armed {
+        true => row,
+        false => row.class("in-conflict"),
+    };
+    row.key(action.to_string()).id(&format!("kb_row_{action}"))
+}
+
+/// The keys of `combo`, each on a cap of its own.
+fn key_caps(combo: &KeyCombo) -> Vec<View<Msg>> {
+    let names = key_names(combo).into_iter();
+    names
+        .map(|name| label(&name).class("key").halign(Align::Start))
+        .collect()
 }
 
 /// The fixed part of the action set -- always present regardless of
@@ -164,28 +261,57 @@ fn write_binding_line(
     writeln!(file, "binding {action} {mods} {}", combo.key)
 }
 
-/// The full action set for a config with `workspace_count` workspaces: the
-/// fixed actions plus a generated `workspace:N`/`move_to_workspace:N` pair
-/// for every `1..=workspace_count`.
-pub fn action_list(workspace_count: usize) -> Vec<String> {
+/// All actions that there is a row for: the fixed ones, a `workspace:N` and a
+/// `move_to_workspace:N` for each workspace, and whatever else `cfg` has a shortcut for. The
+/// shortcuts for workspaces that there are not have no row: they do nothing.
+#[must_use]
+pub fn action_list(cfg: &icedtea_registry_schema::Config) -> Vec<String> {
     let mut actions: Vec<String> = FIXED_ACTIONS.iter().map(|s| s.to_string()).collect();
     actions.push(SNAP_RESTORE.to_string());
-    for n in 1..=workspace_count {
+    for n in 1..=cfg.workspace_names.len() {
         actions.push(format!("workspace:{n}"));
         actions.push(format!("move_to_workspace:{n}"));
     }
+    let is_new =
+        |action: &&String| describe(action).0 != Group::Workspaces && !actions.contains(*action);
+    let mut others: Vec<String> = cfg.keybindings.keys().filter(is_new).cloned().collect();
+    others.sort();
+    actions.extend(others);
     actions
 }
 
-/// Render a `KeyCombo` the way the brief specifies: `SUPER+SHIFT+q` --
-/// modifiers in the order they're stored (always `MODIFIER_TOKENS` order,
-/// per `combo_from_keysym`) followed by the key name with its `KEY_` prefix
-/// stripped.
-pub fn format_combo(combo: &KeyCombo) -> String {
+/// What is on the keys of `combo`: the modifiers in the order they are stored in, always that of
+/// `MODIFIER_TOKENS`, and then the key.
+#[must_use]
+pub fn key_names(combo: &KeyCombo) -> Vec<String> {
+    let modifiers = combo.modifiers.iter().map(|name| match name.as_str() {
+        "SUPER" => "Super".to_string(),
+        "SHIFT" => "Shift".to_string(),
+        "CTRL" => "Ctrl".to_string(),
+        "ALT" => "Alt".to_string(),
+        name => name.to_string(),
+    });
     let key = combo.key.strip_prefix("KEY_").unwrap_or(&combo.key);
-    let mut parts = combo.modifiers.clone();
-    parts.push(key.to_string());
-    parts.join("+")
+    let mut letters = key.chars();
+    let key = match (key, letters.next(), letters.next()) {
+        ("Left", ..) => "\u{2190}".to_string(),
+        ("Up", ..) => "\u{2191}".to_string(),
+        ("Right", ..) => "\u{2192}".to_string(),
+        ("Down", ..) => "\u{2193}".to_string(),
+        ("space", ..) => "Space".to_string(),
+        ("XF86_PowerOff", ..) => "Power button".to_string(),
+        ("XF86_Sleep", ..) => "Sleep key".to_string(),
+        ("XF86_Hibernate", ..) => "Hibernate key".to_string(),
+        (_, Some(letter), None) => letter.to_uppercase().collect(),
+        _ => key.trim_start_matches("XF86_").replace('_', " "),
+    };
+    modifiers.chain([key]).collect()
+}
+
+/// `combo` as it is called in a text: `Super+Shift+Q`.
+#[must_use]
+pub fn format_combo(combo: &KeyCombo) -> String {
+    key_names(combo).join("+")
 }
 
 /// Pick the keysym a capture stores, given the two the key event carries.
@@ -247,10 +373,14 @@ pub fn capture_key(armed: bool, ev: &KeyEvent) -> Option<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::find::{by_id, ids_with, texts};
 
     #[test]
     fn action_list_is_fixed_plus_generated_workspace_pairs() {
-        let actions = action_list(2);
+        let mut cfg = icedtea_registry_schema::default_config();
+        cfg.workspace_names.truncate(2);
+        cfg.keybindings.clear();
+        let actions = action_list(&cfg);
         for fixed in FIXED_ACTIONS {
             assert!(
                 actions.contains(&fixed.to_string()),
@@ -276,7 +406,7 @@ mod tests {
         // action for the actual default workspace count is covered, not
         // that every pre-bound key shows up as a row.
         let cfg = icedtea_registry_schema::default_config();
-        let actions = action_list(cfg.workspace_names.len());
+        let actions = action_list(&cfg);
         for n in 1..=cfg.workspace_names.len() {
             let ws = format!("workspace:{n}");
             let mv = format!("move_to_workspace:{n}");
@@ -305,7 +435,7 @@ mod tests {
             modifiers: vec!["SUPER".to_string(), "SHIFT".to_string()],
             key: "KEY_q".to_string(),
         };
-        assert_eq!(format_combo(&combo), "SUPER+SHIFT+q");
+        assert_eq!(format_combo(&combo), "Super+Shift+Q");
     }
 
     #[test]
@@ -315,6 +445,58 @@ mod tests {
             key: "KEY_F5".to_string(),
         };
         assert_eq!(format_combo(&combo), "F5");
+    }
+
+    /// Keys are called what is on them, and each action by what it does. What this program does
+    /// not know has the name that it has in the store, and a row, after the others.
+    // Mutation checks: leave out an arm of `key_names`; take any number for that of a workspace;
+    // leave the other actions out of the list, or put one there for a workspace that there is not.
+    #[test]
+    fn keys_and_actions_have_names() {
+        let names = |modifiers: &[&str], key: &str| {
+            let modifiers = modifiers.iter().map(|name| (*name).to_string()).collect();
+            let key = key.to_string();
+            key_names(&KeyCombo { modifiers, key }).join(" ")
+        };
+        assert_eq!(
+            names(&["SUPER", "CTRL", "ALT"], "KEY_Left"),
+            "Super Ctrl Alt \u{2190}"
+        );
+        assert_eq!(names(&[], "XF86_PowerOff"), "Power button");
+        assert_eq!(names(&["SHIFT"], "KEY_Page_Down"), "Shift Page Down");
+        assert_eq!(names(&[], "KEY_\u{e9}"), "\u{c9}");
+
+        assert_eq!(
+            action_name("move_to_workspace:3"),
+            "Move window to workspace 3"
+        );
+        assert_eq!(action_name("workspace:next"), "workspace:next");
+        assert_eq!(action_name("spawn:foot"), "spawn:foot");
+
+        let mut m = model_with_workspaces(2);
+        let all = m.model.working.keybindings.clone();
+        let combo = all["close"].clone();
+        m.model
+            .working
+            .keybindings
+            .insert("spawn:foot".into(), combo);
+        let known = action_list(&m.model.working)
+            .into_iter()
+            .filter(|action| action_name(action) == *action)
+            .collect::<Vec<_>>();
+        assert_eq!(known, ["spawn:foot"], "all else has a name");
+        let groups: Vec<_> = view(&m).children[1]
+            .children
+            .iter()
+            .map(|it| it.key.clone())
+            .collect();
+        let named = |name: &str| Some(icedtea_ui::view::Key::Name(name.into()));
+        assert_eq!(
+            groups,
+            ["Windows", "Workspaces", "System", "Other"].map(named)
+        );
+        let listed = action_list(&m.model.working);
+        assert!(!listed.contains(&"workspace:3".to_string()) && all.contains_key("workspace:3"));
     }
 
     /// `KEY_NoSymbol` is 0; a keycode the keymap does not map reports it as
@@ -345,7 +527,7 @@ mod tests {
     /// would leave `app.rs` re-implementing the action set.
     #[test]
     fn the_pure_surface_is_public() {
-        fn takes_fn(_: fn(usize) -> Vec<String>) {}
+        fn takes_fn(_: fn(&icedtea_registry_schema::Config) -> Vec<String>) {}
         takes_fn(crate::pages::keybindings::action_list);
         assert_eq!(crate::pages::keybindings::FIXED_ACTIONS.len(), 10);
     }
@@ -643,7 +825,7 @@ mod tests {
     use icedtea_ui::css::node::Node;
     use icedtea_ui::css::registry::Prop as CssProp;
     use icedtea_ui::css::select::MatchCx;
-    use icedtea_ui::view::{EventKind, Kind, Prop, PropName};
+    use icedtea_ui::view::{EventKind, Prop, PropName};
 
     /// A `SettingsModel` on a throwaway db, with `workspace_names` set so
     /// `action_list`'s generated rows are predictable.
@@ -657,8 +839,13 @@ mod tests {
         m
     }
 
+    /// The row of `action`, and what `id` stands for in it.
+    fn part<'a>(page: &'a View<Msg>, id: &str) -> &'a View<Msg> {
+        by_id(page, id).unwrap_or_else(|| panic!("no #{id}"))
+    }
+
     /// One keyed row per `action_list` entry, with the three ids the gates
-    /// address and the `CaptureArmed` message the Set button emits.
+    /// address and the `CaptureArmed` message the Change button emits.
     ///
     /// Mutation check: key the rows by index instead of by action; the key
     /// assertion fails. Restore.
@@ -666,40 +853,22 @@ mod tests {
     fn one_keyed_row_per_action_with_its_own_ids() {
         let m = model_with_workspaces(2);
         let page = view(&m);
-        assert_eq!(page.kind, Kind::ScrolledWindow);
-        assert_eq!(page.props.str(PropName::Id), Some("keybindings_list"));
+        assert!(by_id(&page, "keybindings_list").is_some());
+        let actions = action_list(&m.model.working);
+        assert_eq!(ids_with(&page, "kb_row_").len(), actions.len());
 
-        let rows = &page.children[0].children;
-        let actions = action_list(2);
-        assert_eq!(rows.len(), actions.len(), "one row per action");
-
-        for (row, action) in rows.iter().zip(actions.iter()) {
-            assert_eq!(
-                row.props.str(PropName::Id),
-                Some(format!("kb_row_{action}").as_str())
-            );
+        for action in &actions {
+            let row = part(&page, &format!("kb_row_{action}"));
             assert_eq!(
                 row.key,
                 Some(icedtea_ui::view::Key::Name(action.as_str().into()))
             );
-            assert_eq!(
-                row.children[0].props.str(PropName::Label),
-                Some(action.as_str())
-            );
-            assert_eq!(
-                row.children[1].props.str(PropName::Id),
-                Some(format!("kb_combo_{action}").as_str())
-            );
-
-            let set = &row.children[2];
-            assert_eq!(
-                set.props.str(PropName::Id),
-                Some(format!("kb_set_{action}").as_str())
-            );
-            let armed = set
+            assert_eq!(texts(row)[0], action_name(action));
+            assert!(by_id(row, &format!("kb_combo_{action}")).is_some());
+            let armed = part(row, &format!("kb_set_{action}"))
                 .handlers
                 .fire_unit(EventKind::Click)
-                .expect("Set emits a Click");
+                .expect("Change emits a Click");
             assert!(
                 matches!(&armed, Msg::CaptureArmed(a) if a == action),
                 "row {action} emitted {armed:?}"
@@ -707,13 +876,11 @@ mod tests {
         }
     }
 
-    /// The combo label shows `format_combo` when bound and `(unbound)` when
-    /// not -- `sync_rows`' two branches, now computed.
+    /// The keys are on caps, one each, and without any it says so.
     ///
-    /// Mutation check: drop the `(unbound)` branch and render an empty
-    /// string; this fails. Restore.
+    /// Mutation check: leave out either arm.
     #[test]
-    fn the_combo_label_shows_the_binding_or_unbound() {
+    fn the_keys_of_a_shortcut_are_shown_or_that_there_are_none() {
         let mut m = model_with_workspaces(1);
         m.model.working.keybindings.insert(
             "close".to_string(),
@@ -725,43 +892,39 @@ mod tests {
         m.model.working.keybindings.remove("quit");
 
         let page = view(&m);
-        let rows = &page.children[0].children;
-        let combo_of = |action: &str| -> String {
-            rows.iter()
-                .find(|r| r.props.str(PropName::Id) == Some(format!("kb_row_{action}").as_str()))
-                .and_then(|r| r.children[1].props.str(PropName::Label))
-                .expect("a combo label")
-                .to_string()
-        };
-        assert_eq!(combo_of("close"), "SUPER+q");
-        assert_eq!(combo_of("quit"), "(unbound)");
+        assert_eq!(texts(part(&page, "kb_combo_close")), ["Super", "Q"]);
+        assert_eq!(texts(part(&page, "kb_combo_quit")), ["Not set"]);
     }
 
-    /// The armed row's Set button says so; every other row still says "Set".
+    /// The armed row's button says so; every other row still says "Change".
     ///
-    /// Mutation check: always render "Set"; this fails. Restore.
+    /// Mutation check: always render "Change"; this fails. Restore.
     #[test]
     fn the_armed_rows_button_prompts_for_a_key() {
         let mut m = model_with_workspaces(1);
         m.capturing = Some("fullscreen".to_string());
         let page = view(&m);
-        let rows = &page.children[0].children;
-        let label_of = |action: &str| -> String {
-            rows.iter()
-                .find(|r| r.props.str(PropName::Id) == Some(format!("kb_row_{action}").as_str()))
-                .and_then(|r| r.children[2].props.str(PropName::Label))
-                .expect("a Set button label")
-                .to_string()
-        };
-        assert_eq!(label_of("fullscreen"), "Press a key…");
-        assert_eq!(label_of("close"), "Set");
+        assert_eq!(
+            texts(part(&page, "kb_set_fullscreen")),
+            ["Press the keys\u{2026}"]
+        );
+        assert_eq!(texts(part(&page, "kb_set_close")), ["Change"]);
+        let row = texts(part(&page, "kb_row_fullscreen"));
+        assert_eq!(row[1], "Escape leaves it as it is");
     }
 
-    /// A conflicting binding's combo label carries the `conflict` class; a
-    /// clean one does not. This is what replaces `install_conflict_css`.
+    /// Whether the keys of `action` are marked as in conflict.
+    fn is_marked(page: &View<Msg>, action: &str) -> bool {
+        let classes = part(page, &format!("kb_combo_{action}"))
+            .props
+            .get(PropName::Classes);
+        matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|c| &**c == "conflict"))
+    }
+
+    /// A conflicting binding's keys carry the `conflict` class, and the row says what else they
+    /// are for; a clean one does not.
     ///
-    /// Mutation check: add the class unconditionally; the `close` assertion
-    /// fails. Restore.
+    /// Mutation checks: add the class unconditionally; name the action itself.
     #[test]
     fn a_conflicting_row_carries_the_conflict_class() {
         let mut m = model_with_workspaces(1);
@@ -769,37 +932,30 @@ mod tests {
             modifiers: vec![],
             key: "KEY_a".to_string(),
         };
-        m.model
-            .working
-            .keybindings
-            .insert("close".to_string(), combo.clone());
-        m.model
-            .working
-            .keybindings
-            .insert("quit".to_string(), combo.clone());
+        for action in ["close", "quit"] {
+            let keys = &mut m.model.working.keybindings;
+            keys.insert(action.to_string(), combo.clone());
+        }
         m.conflicts = crate::model::duplicate_bindings(&m.model.working);
 
         let page = view(&m);
-        let rows = &page.children[0].children;
-        let classes_of = |action: &str| -> Vec<String> {
-            rows.iter()
-                .find(|r| r.props.str(PropName::Id) == Some(format!("kb_row_{action}").as_str()))
-                .and_then(|r| match r.children[1].props.get(PropName::Classes) {
-                    Some(Prop::Classes(list)) => Some(list.iter().map(|c| c.to_string()).collect()),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
-        assert!(classes_of("close").contains(&"conflict".to_string()));
-        assert!(classes_of("quit").contains(&"conflict".to_string()));
+        assert!(is_marked(&page, "close") && is_marked(&page, "quit"));
         assert!(
-            !classes_of("reload").contains(&"conflict".to_string()),
+            !is_marked(&page, "reload"),
             "an unconflicted row is not flagged"
+        );
+        assert_eq!(
+            texts(part(&page, "kb_row_close"))[1],
+            "Also set for Log out"
+        );
+        assert_eq!(
+            texts(part(&page, "kb_row_quit"))[1],
+            "Also set for Close window"
         );
     }
 
-    /// The settings sheet actually styles that class: a `label.conflict`
-    /// wins a `color` declaration a plain `label` does not, once
+    /// The settings sheet actually styles that class: the cap of a key in a
+    /// `.conflict` wins a `color` declaration the cap of another does not, once
     /// `settings/style.css` is layered over the Adwaita stack the way
     /// `main.rs` layers it.
     ///
@@ -815,10 +971,12 @@ mod tests {
         let sheet = CompiledSheet::compile(&css);
         let mut cx = MatchCx::new();
         let window = Node::with_classes("window", &["background"]);
-        let plain = Node::new("label");
-        let flagged = Node::with_classes("label", &["conflict"]);
+        let plain = Node::with_classes("label", &["key"]);
+        let keys = Node::with_classes("box", &["conflict"]);
+        let flagged = Node::with_classes("label", &["key"]);
         window.append_child(&plain);
-        window.append_child(&flagged);
+        window.append_child(&keys);
+        keys.append_child(&flagged);
 
         let plain_color = cascade(&sheet, &plain, &mut cx)
             .winner(CssProp::Color)
@@ -970,12 +1128,15 @@ mod tests {
         assert_eq!(is_on(&m), Some(true), "control");
         capture(&mut m, "quit", KEY_a);
         let text = footer_text(&m);
-        assert!(text.starts_with("a is set for close and quit."), "{text}");
+        assert!(
+            text.starts_with("A is set for Close window and Log out."),
+            "{text}"
+        );
         assert_eq!(is_on(&m), Some(false));
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
         let conflicting = m.model.working.clone();
         capture(&mut m, "quit", KEY_b);
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED);
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
 
         // Saved by hand.
@@ -983,7 +1144,7 @@ mod tests {
         m.model.saved = conflicting.clone();
         m.model.working = conflicting;
         let _ = update(&mut m, Msg::BarHeightChanged(40.0));
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED);
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
     }
 
@@ -1014,19 +1175,12 @@ mod tests {
             m.model.working.keybindings.insert(action.into(), combo);
             let _ = update(m, Msg::PageSelected(3));
         };
-        let has_mark = |m: &SettingsModel, action: &str| {
-            let page = view(m);
-            let id = format!("kb_row_{action}");
-            let mut rows = page.children[0].children.iter();
-            let row = rows.find(|row| row.props.str(PropName::Id) == Some(id.as_str()));
-            let classes = row.unwrap().children[1].props.get(PropName::Classes);
-            matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|c| &**c == "conflict"))
-        };
+        let has_mark = |m: &SettingsModel, action: &str| is_marked(&view(m), action);
 
         let (mut m, _workers) = model(&[]);
         set(&mut m, "close", combo(&["SUPER"], "KEY_7"));
         assert!(!has_mark(&m, "close"));
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED);
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::Task(_)));
         let keys = &m.model.working.keybindings;
         assert!(!keys.contains_key("workspace:7") && keys.contains_key("workspace:8"));
@@ -1037,22 +1191,23 @@ mod tests {
         assert!(has_mark(&m, "close") && has_mark(&m, "workspace:3"));
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
         set(&mut m, "close", combo(&[], "XF86_Sleep"));
-        let text = "XF86_Sleep is for going to sleep. Set another for close to be able to apply";
+        let text = "Sleep key is set for Close window and Go to sleep. Set another for one of them to \
+                    be able to apply";
         assert_eq!(footer_text(&m), text);
         assert!(has_mark(&m, "close"));
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
         // As the keys come when they are pressed, whatever the defaults call them.
         for (keysym, what) in [
-            (xkbcommon::xkb::keysyms::KEY_XF86PowerOff, "locking"),
-            (xkbcommon::xkb::keysyms::KEY_XF86Sleep, "going to sleep"),
-            (xkbcommon::xkb::keysyms::KEY_XF86Hibernate, "hibernating"),
+            (xkbcommon::xkb::keysyms::KEY_XF86PowerOff, "Lock the screen"),
+            (xkbcommon::xkb::keysyms::KEY_XF86Sleep, "Go to sleep"),
+            (xkbcommon::xkb::keysyms::KEY_XF86Hibernate, "Hibernate"),
         ] {
             let (mut m, _workers) = model(&[]);
             let mods = CaptureMods::default();
             let _ = update(&mut m, Msg::CaptureArmed("close".to_string()));
             let _ = update(&mut m, Msg::KeyCaptured { keysym, mods });
             assert!(has_mark(&m, "close"), "{what}");
-            assert!(footer_text(&m).contains(&format!("is for {what}")));
+            assert!(footer_text(&m).contains(what));
             assert!(matches!(update(&mut m, Msg::Apply), Cmd::None), "{what}");
         }
 
@@ -1060,18 +1215,18 @@ mod tests {
         let (mut m, _workers) = model(&[]);
         set(&mut m, "workspace:5", combo(&["SUPER"], "KEY_y"));
         set(&mut m, "move_to_workspace:5", combo(&["SUPER"], "KEY_y"));
-        assert_eq!(footer_text(&m), "Unsaved changes");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED);
 
         let same = combo(&["SUPER", "SHIFT"], "KEY_y");
         let other = combo(&["SHIFT", "SUPER"], "KEY_y");
         let saved = ["close", "quit", "reload"].map(|action| (action, same.clone()));
         let (mut m, _workers) = model(&saved);
         set(&mut m, "quit", combo(&[], "KEY_F9"));
-        assert_eq!(footer_text(&m), "Unsaved changes", "partly set right");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED, "partly set right");
         set(&mut m, "close", other.clone());
-        assert_eq!(footer_text(&m), "Unsaved changes", "in another order");
+        assert_eq!(footer_text(&m), crate::app::UNSAVED, "in another order");
         set(&mut m, "fullscreen", other);
-        assert!(footer_text(&m).contains("close and fullscreen and reload"));
+        assert!(footer_text(&m).contains("Close window and Full screen and Reload"));
     }
 
     /// The conflicts list is recomputed after a capture, so the next

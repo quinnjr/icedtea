@@ -49,7 +49,6 @@ fn the_settings_window_maps_and_reports_its_widgets() {
 const APPEARANCE_REST_IDS: &[&str] = &[
     "appearance_bar_position",
     "appearance_bar_height",
-    "appearance_corner_radius",
     "appearance_background",
     "appearance_foreground",
     "appearance_accent",
@@ -333,24 +332,24 @@ fn a_colour_pick_changes_the_swatch() {
     );
 }
 
-/// It opens wide enough for its tabs, which are as wide as they ask to be.
-// Mutation checks: ask for less than the tabs take; have the first size the compositor
+/// It opens as large as it asks to be, with the list of the pages at the left of a page that has
+/// the rest.
+// Mutation checks: have the first size the compositor
 // names win in the toolkit.
 #[test]
-fn the_window_opens_as_wide_as_its_tabs() {
+fn the_window_opens_with_the_pages_beside_their_list() {
     let compositor = Compositor::spawn();
     let socket = compositor.socket_path().to_string_lossy().to_string();
     let config = seeded_config_dir(|_| {});
     let report = tempfile::NamedTempFile::new().expect("report file");
     let _settings = spawn_settings(&socket, config.path(), "", "appearance", report.path());
     let window = wait_for_window(&compositor);
-    wait_for_prefix(report.path(), "alloc nav ", Duration::from_secs(30)).expect("the tabs");
-    let tabs = latest_allocations(report.path()).remove("nav");
-    let tabs = tabs.expect("the tabs");
-    assert!(
-        tabs.x >= 0.0 && tabs.x + tabs.width <= window.width as f32,
-        "{tabs:?} in {window:?}"
-    );
+    assert_eq!(window.width, 960);
+    wait_for_prefix(report.path(), "alloc nav ", Duration::from_secs(30)).expect("the list");
+    let mut allocations = latest_allocations(report.path());
+    let [list, page] = ["sidebar", "appearance"].map(|id| allocations.remove(id).expect(id));
+    assert_eq!((list.x, list.width), (0.0, 212.0));
+    assert_eq!((page.x, page.width), (212.0, 748.0));
 }
 
 /// Escape closes the palette, as it does any dialog, and changes nothing. The keys go on from the
@@ -424,8 +423,6 @@ fn toggling_raise_on_focus_repaints_the_switch_and_the_footer() {
         Duration::from_secs(45),
     )
     .expect("the behavior page never reported its first switch");
-    wait_for_prefix(report.path(), "alloc apply ", Duration::from_secs(45))
-        .expect("the footer never reported its Apply button");
     let geometry = wait_for_window(&compositor);
     let (ox, oy) = client_origin(geometry);
 
@@ -480,7 +477,7 @@ fn toggling_raise_on_focus_repaints_the_switch_and_the_footer() {
     // swallow.
     wait_for_prefix(
         report.path(),
-        "status Unsaved changes",
+        "status You have changes",
         Duration::from_secs(180),
     )
     .expect("the footer never recomputed after the edit");

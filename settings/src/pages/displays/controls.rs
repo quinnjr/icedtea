@@ -5,12 +5,8 @@
 //! disappear: [`repopulate`] keeps only the model half — the two option
 //! vectors a dropdown index maps back through — and [`view`] renders them.
 
-use icedtea_ui::layout::Align;
 use icedtea_ui::view::View;
-use icedtea_ui::view::builders::{
-    BoxExt, DropDownExt, GridExt, SpinButtonExt, box_, drop_down, grid, label, spin_button, switch,
-};
-use icedtea_ui::widgets::types::Orientation;
+use icedtea_ui::view::builders::{DropDownExt, SpinButtonExt, drop_down, spin_button, switch};
 
 use crate::app::{Msg, SettingsModel};
 use crate::outputs::{Head, HeadEdit, ModeRequest};
@@ -18,6 +14,7 @@ use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
 };
+use crate::pages::{card, card_row};
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -141,102 +138,83 @@ pub fn scale_value(st: &DisplaysState) -> f64 {
     typed.unwrap_or_else(|| reads_as(head.scale))
 }
 
-/// `"{x}, {y}"`, or an em dash when nothing is selected, or what is off and so is nowhere: it
-/// is drawn where there is room.
-#[must_use]
-pub fn position_text(st: &DisplaysState) -> String {
-    match shown(st) {
-        Some(edit) if edit.enabled => {
-            let (x, y) = edit.position.unwrap_or((0, 0));
-            format!("{x}, {y}")
-        }
-        _ => "\u{2014}".to_string(),
+/// What a display is called: the screen of a laptop by where it is, another by what it says of
+/// itself, and by its connector if it says nothing.
+fn display_name(head: &Head) -> String {
+    let is_built_in = ["eDP", "LVDS", "DSI"]
+        .iter()
+        .any(|kind| head.name.starts_with(kind));
+    let said = head.description.trim();
+    match (is_built_in, said.is_empty()) {
+        (true, _) => format!("Built-in screen ({})", head.name),
+        (false, true) => head.name.clone(),
+        (false, false) if said.contains(&head.name) => said.to_string(),
+        (false, false) => format!("{said} ({})", head.name),
     }
 }
 
-/// The per-head panel: enabled, resolution, refresh, scale, transform,
-/// position — the same six controls, in the same order, as the GTK grid.
+/// What there is to set of the selected display, in a card.
 #[must_use]
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let st = &m.displays;
     let live = selection(st).is_some();
     let enabled = shown(st).is_some_and(|edit| edit.enabled);
     let is_last = is_last_on(st);
+    let title = selection(st).map_or("No screen".to_string(), |idx| display_name(&st.heads[idx]));
 
     let res_labels = resolution_labels(st);
     let res_refs: Vec<&str> = res_labels.iter().map(String::as_str).collect();
     let ref_labels = refresh_labels(st);
     let ref_refs: Vec<&str> = ref_labels.iter().map(String::as_str).collect();
 
-    let mut children: Vec<View<Msg>> = Vec::with_capacity(12);
-    children.extend(crate::pages::labeled_row(
-        0,
-        "Enabled",
-        box_(
-            Orientation::Horizontal,
-            [
-                switch(enabled)
-                    .id("displays_enabled")
-                    .sensitive(live && !is_last)
-                    .on_toggle(Msg::HeadEnabledToggled),
-                label(if is_last { "One display stays on" } else { "" })
-                    .id("displays_enabled_why")
-                    .valign(Align::Center),
-            ],
-        )
-        .spacing(8)
-        .halign(Align::Start),
-    ));
-    children.extend(crate::pages::labeled_row(
-        1,
-        "Resolution",
-        drop_down(&res_refs)
-            .selected(resolution_index(st))
-            .id("displays_resolution")
-            .sensitive(live && !res_refs.is_empty())
-            .on_selected(Msg::ResolutionSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        2,
-        "Refresh",
-        drop_down(&ref_refs)
-            .selected(refresh_index(st))
-            .id("displays_refresh")
-            .sensitive(live && !ref_refs.is_empty())
-            .on_selected(Msg::RefreshSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        3,
-        "Scale",
-        spin_button(scale_value(st), SCALE_MIN, SCALE_MAX)
-            .step(SCALE_STEP)
-            .digits(SCALE_DIGITS)
-            .id("displays_scale")
-            .sensitive(live)
-            .on_value_changed(Msg::HeadScaleChanged),
-    ));
-    children.extend(crate::pages::labeled_row(
-        4,
-        "Transform",
-        drop_down(&TRANSFORM_LABELS)
-            .selected(transform_index(st))
-            .id("displays_transform")
-            .sensitive(live)
-            .on_selected(Msg::TransformSelected),
-    ));
-    children.extend(crate::pages::labeled_row(
-        5,
-        "Position",
-        label(&position_text(st))
-            .id("displays_position")
-            .halign(Align::Start),
-    ));
-
-    box_(
-        Orientation::Vertical,
-        [grid(children).row_spacing(8u32).column_spacing(12u32)],
-    )
-    .id("displays_controls")
+    let rows = [
+        card_row(
+            "Use this screen",
+            if is_last { "One display stays on" } else { "" },
+            switch(enabled)
+                .id("displays_enabled")
+                .sensitive(live && !is_last)
+                .on_toggle(Msg::HeadEnabledToggled),
+        ),
+        card_row(
+            "Resolution",
+            "",
+            drop_down(&res_refs)
+                .selected(resolution_index(st))
+                .id("displays_resolution")
+                .sensitive(live && !res_refs.is_empty())
+                .on_selected(Msg::ResolutionSelected),
+        ),
+        card_row(
+            "Refresh rate",
+            "",
+            drop_down(&ref_refs)
+                .selected(refresh_index(st))
+                .id("displays_refresh")
+                .sensitive(live && !ref_refs.is_empty())
+                .on_selected(Msg::RefreshSelected),
+        ),
+        card_row(
+            "Size of text and windows",
+            "2 is twice as large as 1",
+            spin_button(scale_value(st), SCALE_MIN, SCALE_MAX)
+                .step(SCALE_STEP)
+                .digits(SCALE_DIGITS)
+                .id("displays_scale")
+                .sensitive(live)
+                .on_value_changed(Msg::HeadScaleChanged),
+        ),
+        card_row(
+            "Rotation",
+            "",
+            drop_down(&TRANSFORM_LABELS)
+                .selected(transform_index(st))
+                .id("displays_transform")
+                .sensitive(live)
+                .on_selected(Msg::TransformSelected),
+        ),
+    ];
+    card(&title, rows).id("displays_controls")
 }
 
 /// Whether the selected head is the only one that is on. The compositor would not switch that off.
@@ -385,25 +363,6 @@ mod tests {
         );
     }
 
-    /// Mutation check: return `"—"` from `position_text` unconditionally; this
-    /// fails on the selected case. Restore.
-    #[test]
-    fn the_position_text_is_the_edits_position_or_an_em_dash() {
-        let mut st = state_with(multi_mode_head());
-        let mut other = st.heads[0].clone();
-        other.name = "another".to_owned();
-        other.x = -5000;
-        st.heads.push(other);
-        assert_eq!(position_text(&st), "0, 0");
-        state::place(&mut st, 0, (1920, -180));
-        assert_eq!(position_text(&st), "1920, -180");
-        set_enabled(&mut st, false);
-        assert_eq!(position_text(&st), "\u{2014}");
-        st.selected = None;
-        repopulate(&mut st);
-        assert_eq!(position_text(&st), "\u{2014}");
-    }
-
     /// With nothing selected every list empties and the scale falls back to 1.
     ///
     /// Mutation check: drop the `_ =>` arm of `repopulate`; the stale option
@@ -428,7 +387,6 @@ mod tests {
         st.selected = Some(7);
         repopulate(&mut st);
         assert!(st.res_options.is_empty());
-        assert_eq!(position_text(&st), "\u{2014}");
     }
 
     /// Mutation check: drop the `.id("displays_transform")` from `view`; the
@@ -451,6 +409,23 @@ mod tests {
         out
     }
 
+    /// What the card is about: a laptop's own screen by where it is, others by what they say.
+    // Mutation check: change the order of the arms.
+    #[test]
+    fn a_display_has_a_name_that_tells_it_apart() {
+        for (name, description, called) in [
+            ("eDP-1", "BOE 0x0BCA", "Built-in screen (eDP-1)"),
+            ("DP-2", "Dell U2720Q", "Dell U2720Q (DP-2)"),
+            ("DP-2", "Dell U2720Q (DP-2)", "Dell U2720Q (DP-2)"),
+            ("HDMI-A-1", " ", "HDMI-A-1"),
+        ] {
+            let mut head = multi_mode_head();
+            head.name = name.to_string();
+            head.description = description.to_string();
+            assert_eq!(display_name(&head), called);
+        }
+    }
+
     #[test]
     fn the_control_panel_ids_are_the_contract_ids() {
         let (m, _workers) = crate::app::tests::test_model();
@@ -461,7 +436,6 @@ mod tests {
             "displays_refresh",
             "displays_scale",
             "displays_transform",
-            "displays_position",
         ] {
             assert!(
                 ids.iter().any(|got| got == id),
