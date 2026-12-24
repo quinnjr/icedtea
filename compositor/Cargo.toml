@@ -50,7 +50,7 @@ cosmic-text = "0.14"
 # installs a handler that writes one byte to a socket, and the read end
 # becomes an ordinary wlr fd source. signalfd(2) would need `unsafe` in this
 # crate, which the project's unsafe policy does not permit.
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # Borrowed-fd reads for the shutdown source's handler. `FdHandler::fd_ready`
 # hands out a BorrowedFd that must not be closed, which rules out wrapping it
@@ -76,7 +76,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tempfile = "3"
 wlr = "0.20.40"
 crossbeam-channel.workspace = true
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # The shared client-driven harness (extracted from what used to be
 # tests/support). `client_protocol.rs` drives it; the clipboard/shell crates

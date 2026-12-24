@@ -1053,8 +1053,8 @@ mod tests {
 
     /// Nothing is written at a start with nothing to change, and nothing of ours is kept by the
     /// disk. What redb syncs by itself is counted here, so that a new version of it which takes
-    /// more is seen: it marks the file as in use, and repairs one that was not closed, which is
-    /// each, as the daemon ends with the session.
+    /// more is seen: it marks the file as in use, and repairs one that was not closed, as after
+    /// a crash.
     // Mutation check: commit the tables each time.
     #[test]
     fn a_start_syncs_only_what_redb_does_by_itself() {
