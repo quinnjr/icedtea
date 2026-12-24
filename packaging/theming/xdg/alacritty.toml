@@ -1,7 +1,10 @@
-# Alacritty in an icedtea session. It looks here before two of the places where
-# the user may have a file, so this only imports: later ones win, missing ones
-# are skipped, and the user's come last. One in ~/.config/alacritty or
-# ~/.config/alacritty.toml is found before this and replaces it.
+# Alacritty in an icedtea session. It reads one file, and finds this one before
+# ~/.alacritty.toml, so that is imported: later ones win, missing ones are
+# skipped. One in ~/.config/alacritty or ~/.config/alacritty.toml is found before
+# this and replaces it.
+#
+# No other file belongs here. Alacritty adds lists up, so with a second file of
+# the user's or the system's, key bindings would come from both.
 [general]
 import = [
   "/usr/share/icedtea/alacritty/font.toml",
@@ -9,10 +12,5 @@ import = [
   # Where the desktop can say light or dark. Alacritty reloads it while it runs,
   # if it was there when it started.
   "~/.local/state/icedtea/alacritty.toml",
-  "/etc/alacritty/alacritty.toml",
-  # The old format, which Alacritty still reads.
-  "~/.alacritty.yml",
-  "~/.config/alacritty.yml",
-  "~/.config/alacritty/alacritty.yml",
   "~/.alacritty.toml",
 ]
