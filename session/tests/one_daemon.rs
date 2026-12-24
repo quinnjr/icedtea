@@ -631,7 +631,7 @@ fn that_there_is_no_locker_is_told_once() {
     let lock = lock.arg("lock").stderr(Stdio::piped()).output();
     let lock = lock.expect("run it");
     assert_eq!(lock.status.code(), Some(1));
-    let text = "Set a lock command in the power settings";
+    let text = "Run “registry set /org/icedtea/power/locker_command";
     let answer = String::from_utf8_lossy(&lock.stderr);
     assert!(answer.contains(text), "{answer}");
     let texts = told.1.lock().expect("lock").clone();
