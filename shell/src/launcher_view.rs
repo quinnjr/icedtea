@@ -245,8 +245,6 @@ pub enum LauncherMsg {
     /// The keyboard focus came to the row of an app or a result, which has the selection then:
     /// Tab and the arrow keys go on from the same place.
     RowFocused(Section, ProviderKind, String),
-    /// Tab in the search box: to the selection, that the arrow keys moved from there.
-    FocusSelected,
     /// The search box got or lost the keyboard focus.
     SearchFocused(bool),
     /// Dismiss the open context menu (Escape).
@@ -1533,7 +1531,6 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.row_focused = true;
             Cmd::None
         }
-        LauncherMsg::FocusSelected => m.focus_selected(),
         LauncherMsg::ContextMenuDismissed => m.close_menu(),
         LauncherMsg::MenuAnchorReady => {
             // The hook published the pending node's box (or an empty map when
@@ -1789,6 +1786,16 @@ fn place(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
     find(Some(m.selected_pane)).or_else(|| find(None))
 }
 
+/// Where the arrow keys go on from: the selection, or the [top hit](LauncherModel::top_hit),
+/// which is marked already.
+fn place_marked(m: &LauncherModel, lines: &[Line]) -> Option<(usize, usize)> {
+    place(m, lines).or_else(|| {
+        m.top_hit(&m.results())?;
+        let first = lines.iter().position(|line| line.pane == Section::All)?;
+        Some((first, 0))
+    })
+}
+
 /// Select the cell at `(line, cell)` of `lines`, or nothing.
 fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> Cmd<LauncherMsg> {
     let found = at.and_then(|(line, cell)| {
@@ -1814,7 +1821,7 @@ fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> 
 /// addresses) plus the pane it is in, whose row of the app is the one marked.
 fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     let lines = m.lines(&m.results());
-    let Some((line, cell)) = place(m, &lines) else {
+    let Some((line, cell)) = place_marked(m, &lines) else {
         return select(m, &lines, Some((0, 0)));
     };
     let here = &lines[line];
@@ -1846,27 +1853,18 @@ fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     select(m, &lines, to.or(Some((line, cell))))
 }
 
-/// Up/Down (extracted from [`update`]). Among tiles they go to the tile above
-/// or below, the last one where that line is shorter, and from a pane's edge
-/// into the next pane; a list keeps them, clamped at both ends. With nothing
-/// selected they enter the All pane, from its near end, or go on from the
-/// [top hit](LauncherModel::top_hit), which is marked already.
+/// Up/Down (extracted from [`update`]). They go a line up or down in all that
+/// is shown, whatever pane that is in, and there to the cell nearest in
+/// column, the last one where that line is shorter. With nothing marked they
+/// start at the first line or the last.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let results = m.results();
-    let lines = m.lines(&results);
-    let Some((line, cell)) = place(m, &lines) else {
-        let all = |line: &Line| line.pane == Section::All;
-        let to = if up {
-            lines.iter().rposition(all)
-        } else {
-            let on = usize::from(m.top_hit(&results).is_some());
-            let first = lines.iter().position(all);
-            first.map(|first| (first + on).min(lines.len() - 1))
-        };
-        let to = to.map(|line| (line, if up { lines[line].cells.len() - 1 } else { 0 }));
-        return select(m, &lines, to);
+    let lines = m.lines(&m.results());
+    let Some((line, cell)) = place_marked(m, &lines) else {
+        let last = lines
+            .last()
+            .map(|line| (lines.len() - 1, line.cells.len() - 1));
+        return select(m, &lines, if up { last } else { Some((0, 0)) });
     };
-    let here = &lines[line];
     let next = if up {
         line.checked_sub(1)
     } else {
@@ -1874,9 +1872,8 @@ fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
     };
     let to = next
         .and_then(|next| Some((next, lines.get(next)?)))
-        .filter(|(_, other)| here.grid || other.pane == here.pane)
         .map(|(next, other)| {
-            let column = here.cells[cell].0;
+            let column = lines[line].cells[cell].0;
             let cell = other.cells.iter().rposition(|&(at, _)| at <= column);
             (next, cell.unwrap_or(0))
         });
@@ -2109,7 +2106,6 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         Mode::Pinned | Mode::Results => typed,
     };
     let selected = m.selected.is_some();
-    let searching = m.search_focused;
     let panel = box_(Orientation::Horizontal, [left_rail(m), column(m)])
         .id("launcher")
         // The panel is its whole surface, less the shadow's room.
@@ -2117,13 +2113,7 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         .vexpand(true)
         // The panel holds every control, so it sees every key first.
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| {
-            let is_tab = ev.keysym == xkb::Keysym::Tab && !ev.mods.contains(Mods::SHIFT);
-            if is_tab && ev.pressed && searching && selected {
-                return Some(LauncherMsg::FocusSelected);
-            }
-            root_key(ev, menu_open, selected, text_key)
-        });
+        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key));
     let surface = box_(Orientation::Vertical, [panel])
         .id("launcher_surface")
         .halign(Align::Fill)
@@ -2133,6 +2123,14 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
     } else {
         surface
     }
+}
+
+/// Where Tab goes on from while the search box has the focus and the arrow keys go through what
+/// is found: from the selected row.
+#[must_use]
+pub fn tab_from(m: &LauncherModel) -> Option<String> {
+    let is_apart = m.search_focused && m.selected.is_some();
+    is_apart.then(|| selected_node_id(m, &m.results()))?
 }
 
 /// The column beside the rail: search, then content, then any status.
@@ -2277,9 +2275,9 @@ fn pinned_content(
         box_(
             Orientation::Vertical,
             if tiled {
-                vec![all_tiles(m, results, top)]
+                vec![all_tiles(m, results)]
             } else {
-                vec![pinned_tiles(m, results, top), tiles_pane(m, results, &ids)]
+                vec![pinned_tiles(m, results), tiles_pane(m, results, &ids)]
             },
         )
         .id("launcher_content")
@@ -2477,7 +2475,6 @@ fn app_tile(
     section: Section,
     entry: &DesktopEntry,
     results: &[SearchResult],
-    top: Option<&str>,
 ) -> View<LauncherMsg> {
     let mut tile = entry_button(
         section,
@@ -2490,9 +2487,6 @@ fn app_tile(
     .class("launcher-tile")
     .width_request(TILE_PX - TILE_CHROME_PX)
     .height_request(TILE_HEIGHT_PX - TILE_CHROME_PX);
-    if top == Some(entry.id.as_str()) {
-        tile = tile.class("suggested-action");
-    }
     if m.is_selected(section, ProviderKind::App, &entry.id, results) {
         tile = tile.class("active");
     }
@@ -2501,11 +2495,11 @@ fn app_tile(
 
 /// Every app as a tile grid, for want of a pinned one. The tiles are still the
 /// All pane's to the keyboard and to a menu.
-fn all_tiles(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> View<LauncherMsg> {
+fn all_tiles(m: &LauncherModel, results: &[SearchResult]) -> View<LauncherMsg> {
     let tiles = results
         .iter()
         .filter_map(|result| m.index.find(&result.id))
-        .map(|entry| app_tile(m, Section::All, entry, results, top))
+        .map(|entry| app_tile(m, Section::All, entry, results))
         .collect();
     pack_tiles(
         "launcher_all".to_string(),
@@ -2516,16 +2510,12 @@ fn all_tiles(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> 
 }
 
 /// The pinned apps as a tile grid (spec §3), in result order.
-fn pinned_tiles(
-    m: &LauncherModel,
-    results: &[SearchResult],
-    top: Option<&str>,
-) -> View<LauncherMsg> {
+fn pinned_tiles(m: &LauncherModel, results: &[SearchResult]) -> View<LauncherMsg> {
     let tiles: Vec<View<LauncherMsg>> = results
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
         .filter_map(|result| m.index.find(&result.id))
-        .map(|entry| app_tile(m, Section::Pinned, entry, results, top))
+        .map(|entry| app_tile(m, Section::Pinned, entry, results))
         .collect();
     pack_tiles(
         "launcher_pinned_rows".to_string(),
@@ -3476,6 +3466,7 @@ fn run_surface(
     let mut app = icedtea_ui::view::App::new(model, update, view)
         .with_inbox(inbox)
         .with_autofocus_id(AUTOFOCUS_ID)
+        .with_tab_from(tab_from)
         .with_popups_dismissed_by_press(true)
         // The menu popup's lifecycle: `Opened` records the key Escape and a
         // menu action close, `Dismissed` folds the outside-click that already
@@ -3955,8 +3946,11 @@ mod tests {
     fn arrow_down_then_up_moves_the_active_selection() {
         let (mut m, _) = seeded();
         assert_eq!(m.selected, None);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        assert_eq!(m.selected, Some(0));
+        // Pinned, a tile and in the list.
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+            assert_eq!(m.selected, Some(0));
+        }
         let _ = update(&mut m, LauncherMsg::MoveDown);
         assert_eq!(m.selected, Some(1));
         let v = view(&m);
@@ -4064,8 +4058,9 @@ mod tests {
         // it owns a row in each pane: the visual rows are
         // [(Pinned,0), (Tiled,0), (All,0..3)] with section starts {0, 1, 2}.
         let (mut m, _) = seeded();
-        let _ = update(&mut m, LauncherMsg::MoveDown);
-        let _ = update(&mut m, LauncherMsg::MoveDown);
+        for _ in 0..4 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+        }
         assert_eq!(m.selected, Some(1));
         let _ = update(&mut m, LauncherMsg::MoveLeft);
         assert_eq!(m.selected, Some(0), "Left steps back to the tile groups");
@@ -6995,7 +6990,9 @@ mod tests {
     fn the_selection_knows_which_pane_it_is_in() {
         let (mut m, _) = seeded();
         let at = |m: &LauncherModel| selected_node_id(m, &m.results()).expect("a selection");
-        let _ = update(&mut m, LauncherMsg::MoveDown);
+        for _ in 0..3 {
+            let _ = update(&mut m, LauncherMsg::MoveDown);
+        }
         assert_eq!(at(&m), "app_firefox");
         let _ = update(&mut m, LauncherMsg::MoveLeft);
         assert_eq!(at(&m), "tile_firefox");
@@ -7303,7 +7300,8 @@ mod tests {
                 (D, "app_a1"),
                 (R, "app_a1"),
                 (U, "app_a0"),
-                (U, "app_a0"),
+                (U, "tile_a7"),
+                (D, "app_a0"),
                 (L, "tile_a5"),
             ],
         );
@@ -7313,11 +7311,10 @@ mod tests {
     /// comes to is what the arrow keys go on from. A search is typed on while they go through
     /// its results.
     // Mutation checks: leave the focus where it is; do not select what has it; have the panel
-    // drop that; take the focus from a search; send Tab on from the search box.
+    // drop that; take the focus from a search; have Tab go on from the search box.
     #[test]
     fn tab_and_the_arrow_keys_share_one_position() {
         use icedtea_ui::view::EventKind;
-        use icedtea_ui::window::keyboard::Mods;
         let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
         let ids: Vec<String> = (0..10).map(|n| format!("a{n}")).collect();
         m.index = DesktopIndex::from_entries(ids.iter().map(|id| entry(id, id)).collect());
@@ -7360,35 +7357,9 @@ mod tests {
             assert_eq!(focused(update(&mut m, LauncherMsg::MoveDown)), None);
         }
         let selected = at(&m).expect("a selection");
-        let v = view(&m);
-        let panel = by_id(&v, "launcher").expect("the panel");
-        let tab = KeyEvent {
-            keysym: xkb::Keysym::Tab,
-            base: xkb::Keysym::Tab,
-            keycode: 0,
-            utf8: None,
-            mods: Mods::empty(),
-            consumed: Mods::empty(),
-            pressed: true,
-            repeat: false,
-            serial: 0,
-            time_ms: 0,
-        };
-        let msg = panel
-            .handlers
-            .fire_key(EventKind::KeyPressed, &tab)
-            .expect("Tab is ours");
-        assert_eq!(focused(update(&mut m, msg)), Some(selected.clone()));
+        assert_eq!(tab_from(&m), Some(selected.clone()));
         come_to(&mut m, &selected);
-        let v = view(&m);
-        let panel = by_id(&v, "launcher").expect("the panel");
-        assert!(
-            panel
-                .handlers
-                .fire_key(EventKind::KeyPressed, &tab)
-                .is_none(),
-            "and on from there"
-        );
+        assert_eq!(tab_from(&m), None, "and on from there");
     }
 
     /// The menu says when an app cannot start for want of a terminal.

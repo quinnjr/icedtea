@@ -253,13 +253,27 @@ fn name_score(name: &str, query: &str) -> u32 {
     field_score(name, query, [EXACT, 400, 300, 100])
 }
 
+/// The score of a file's name. Unless the query is all of it, an app that has it for a keyword or
+/// generic name is what is meant.
+fn file_score(name: &str, query: &str) -> u32 {
+    field_score(name, query, [EXACT, 240, 220, 100])
+}
+
 /// All of a name, or of an app's command.
 const EXACT: u32 = 600;
 
-/// The score of an app's keyword or generic name.
+/// The score of an app's keyword or generic name, where a whole word is worth more than the
+/// start of a file's name.
 fn keyword_score(keyword: &str, query: &str) -> u32 {
-    field_score(keyword, query, [250, 200, 200, 50])
+    let is_whole = keyword.match_indices(query).any(|(at, _)| {
+        let (before, after) = (&keyword[..at], &keyword[at + query.len()..]);
+        !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+    });
+    let score = field_score(keyword, query, KEYWORD);
+    if is_whole { score.max(245) } else { score }
 }
+
+const KEYWORD: [u32; 4] = [250, 200, 200, 50];
 
 /// The score of an app's command: that of a keyword, unless the query is all of it. An
 /// argument makes it another command, like that of `thunar --bulk-rename`, and the version
@@ -272,7 +286,7 @@ fn command_score(entry: &DesktopEntry, query: &str) -> u32 {
     if is_all && entry.display_exec().split_whitespace().nth(1).is_none() {
         return EXACT;
     }
-    keyword_score(&program, query)
+    field_score(&program, query, KEYWORD)
 }
 
 /// Best field score for one entry against a lowercased, non-empty query:

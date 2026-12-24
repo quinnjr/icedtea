@@ -642,6 +642,8 @@ pub struct App<M, Msg> {
     frame_hook: Option<Box<dyn FnMut(&crate::window::Window)>>,
     /// Whether the compositor's shortcuts are for the app, as the model is.
     shortcuts_hook: Option<fn(&M) -> bool>,
+    /// Where Tab goes on from, if not from the focus. See [`App::with_tab_from`].
+    tab_hook: Option<fn(&M) -> Option<String>>,
     /// The compositor-seat seam (M6 §7): when set, a drag that crosses the
     /// threshold is offered to it and, on [`crate::dnd::SeatDragResult::Accepted`],
     /// the compositor owns the rest of the drag. `None` (the default, and
@@ -737,6 +739,8 @@ struct Runtime<Msg> {
     autofocus_first: bool,
     /// The node autofocus prefers, from [`App::with_autofocus_id`].
     autofocus_id: Option<Rc<str>>,
+    /// The node that Tab goes on from, as [`App::with_tab_from`] has it now.
+    tab_from: Option<String>,
     /// Opt-in, see [`App::with_popups_dismissed_by_press`].
     press_dismisses_popups: bool,
 }
@@ -899,6 +903,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             probe_report: std::env::var_os("ICEDTEA_PROBE_REPORT").map(std::path::PathBuf::from),
             frame_hook: None,
             shortcuts_hook: None,
+            tab_hook: None,
             autofocus_first: false,
             autofocus_id: None,
             root_width_capped: false,
@@ -992,6 +997,15 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
     #[must_use]
     pub fn with_shortcuts_while(mut self, wanted: fn(&M) -> bool) -> Self {
         self.shortcuts_hook = Some(wanted);
+        self
+    }
+
+    /// Have Tab go on, or back, from the node of the id that `from` tells rather than from the
+    /// one with the focus: for a search box that keeps the focus while the arrow keys go through
+    /// what is found. If that leads to the one with the focus, it hears again that it has it.
+    #[must_use]
+    pub fn with_tab_from(mut self, from: fn(&M) -> Option<String>) -> Self {
+        self.tab_hook = Some(from);
         self
     }
 
@@ -1311,6 +1325,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
             autofocus_id: self.autofocus_id.clone(),
+            tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -2773,10 +2788,20 @@ fn route_surface<Msg: Clone + 'static>(
             if let Some(dir) = tab {
                 // Wrapping at the end of the ring, as `window-probe` does:
                 // the second `navigate` starts over from no focus at all.
-                let next = navigate(&rt.root, &rt.layout, rt.focus.focus().as_ref(), dir)
+                let told = rt.tab_from.as_deref().and_then(|id| {
+                    let mut nodes = rt.root.descendants();
+                    nodes.find(|node| node.id().is_some_and(|have| have.as_str() == id))
+                });
+                let is_told = told.is_some();
+                let from = told.or_else(|| rt.focus.focus());
+                let next = navigate(&rt.root, &rt.layout, from.as_ref(), dir)
                     .or_else(|| navigate(&rt.root, &rt.layout, None, dir));
-                if next.is_some() {
-                    rt.focus.set_focus(next.as_ref(), FocusCause::Keyboard);
+                if let Some(next) = &next {
+                    // It comes back to the one with the focus from where the app told.
+                    if is_told && rt.focused.as_ref().is_some_and(|had| had.ptr_eq(next)) {
+                        rt.focused = None;
+                    }
+                    rt.focus.set_focus(Some(next), FocusCause::Keyboard);
                 }
             } else if let Some(node) = rt.focus.focus().filter(|_| !unfocused_popup) {
                 // One that was disabled while it had the focus is not to act on
@@ -3015,6 +3040,7 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         }
     }
     if folded {
+        rt.tab_from = app.tab_hook.and_then(|from| from(&app.model));
         rebuild(app, rt, sheet, fonts, icons, clock);
         rebuild_popups(rt, sheet, fonts, icons, clock);
         cancel_disabled_press(rt, fonts, icons, clipboard, clock);
@@ -3331,6 +3357,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             next_popup_key: 0,
             autofocus_first: self.autofocus_first,
             autofocus_id: self.autofocus_id.clone(),
+            tab_from: None,
             press_dismisses_popups: self.press_dismisses_popups,
         };
 
@@ -4239,6 +4266,7 @@ mod tests {
             next_popup_key: 0,
             autofocus_first: false,
             autofocus_id: None,
+            tab_from: None,
             press_dismisses_popups: false,
         }
     }
@@ -4692,6 +4720,74 @@ mod tests {
         };
         assert_eq!(focused("second"), ["second"]);
         assert_eq!(focused("absent"), ["first"]);
+    }
+
+    /// Tab and Shift+Tab go on from the node that the app tells, and from the focus while it tells
+    /// none, or one that is not there.
+    // Mutation check: go on from the focus always, or never; do not tell the one that has it.
+    #[test]
+    fn tab_goes_on_from_the_node_that_the_app_tells() {
+        use crate::view::builders::{box_, button};
+        use crate::widgets::Orientation;
+        use crate::window::keyboard::{KeyEvent, Mods};
+        use xkbcommon::xkb::Keysym;
+        type Model = (Option<String>, Vec<&'static str>);
+        let all = |told: Option<&str>, keysym: Keysym| {
+            let log: Rc<std::cell::RefCell<Vec<&'static str>>> = Rc::default();
+            let sink = Rc::clone(&log);
+            let key = KeyEvent {
+                keysym,
+                base: keysym,
+                keycode: 0,
+                utf8: None,
+                mods: Mods::empty(),
+                consumed: Mods::empty(),
+                pressed: true,
+                repeat: false,
+                serial: 0,
+                time_ms: 0,
+            };
+            App::new(
+                (told.map(str::to_string), Vec::new()),
+                move |_: &mut Model, msg: &'static str| {
+                    sink.borrow_mut().push(msg);
+                    Cmd::None
+                },
+                |_: &Model| {
+                    let of = |id: &'static str| button(id).id(id).on_focus_in(id);
+                    box_(Orientation::Vertical, ["a", "b", "c", "d"].map(of))
+                },
+            )
+            .with_autofocus_id("b")
+            .with_tab_from(|model| model.0.clone())
+            .with_fonts(crate::text::FontDatabase::probe_only())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 240),
+                Rc::new(crate::anim::ManualClock::new()),
+                vec![
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::keyboard_enter(1)),
+                    ScriptStep::Capture,
+                    ScriptStep::Event(crate::window::InputEvent::Key(key)),
+                    ScriptStep::Capture,
+                ],
+            )
+            .expect("the offscreen loop runs");
+            log.take()
+        };
+        let next = |told: Option<&str>, keysym: Keysym| {
+            all(told, keysym).pop().expect("something has the focus")
+        };
+        assert_eq!(next(Some("c"), Keysym::Tab), "d");
+        assert_eq!(next(Some("d"), Keysym::ISO_Left_Tab), "c");
+        assert_eq!(next(None, Keysym::Tab), "c");
+        assert_eq!(next(Some("gone"), Keysym::Tab), "c");
+        // "b" had it already.
+        assert_eq!(all(Some("c"), Keysym::ISO_Left_Tab), ["b", "b"]);
     }
 
     /// B1 launcher open-time focus, pinned at the framework level behind
