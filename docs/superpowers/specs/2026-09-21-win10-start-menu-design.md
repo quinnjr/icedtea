@@ -112,7 +112,8 @@ is inside `view()`.
      (set to `$HOME/`) and exist, under the names that they have on the disk.
      Without that file it is those with the usual English names. They open like
      Files, and a search finds them. They are read anew each time the menu opens,
-     on threads of their own: the menu opens with those of the last time, and one
+     on threads of their own, as are the files to search: the menu opens with both
+     as they were the last time, and a folder
      that does not answer within a second (a network disk) is left out until it
      does. With all of them the rail takes some 420 px of 600. A screen that is too
      low for the menu cuts off its top (with the bar at the bottom), and then

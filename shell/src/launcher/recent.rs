@@ -12,6 +12,7 @@ use std::path::PathBuf;
 /// malformed escapes and duplicates are dropped.
 pub fn parse_recent(xbel: &str, limit: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in xbel.lines() {
         if out.len() >= limit {
             break;
@@ -26,7 +27,7 @@ pub fn parse_recent(xbel: &str, limit: usize) -> Vec<PathBuf> {
         let Some(path) = decode_file_uri(&rest[..end]) else {
             continue;
         };
-        if !out.contains(&path) {
+        if seen.insert(path.clone()) {
             out.push(path);
         }
     }

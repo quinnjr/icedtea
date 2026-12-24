@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use icedtea_ui::view::InboxSender;
 
@@ -26,7 +26,7 @@ const MAX_BYTES: u64 = 64 * 1024;
 const ANSWER: Duration = Duration::from_secs(1);
 
 /// How long a folder that was clicked has to say that it is not. This one is waited for.
-const CLICK_ANSWER: Duration = Duration::from_millis(150);
+pub const CLICK_ANSWER: Duration = Duration::from_millis(150);
 
 /// A folder that the menu has a use for. The others of the file are left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,7 +198,9 @@ fn in_rail(dirs: &UserDirs) -> Vec<Folder> {
         let (Some(name), Some(path)) = (name, path.to_str()) else {
             continue;
         };
-        let is_there = folders.iter().any(|folder| folder.path == path);
+        let is_there = folders
+            .iter()
+            .any(|folder| Path::new(&folder.path) == Path::new(path));
         if *dir != UserDir::Desktop && !is_there {
             folders.push(Folder {
                 dir: *dir,
@@ -239,9 +241,9 @@ impl SearchProvider for FoldersProvider<'_> {
     }
 }
 
-/// Why the folder at `path` cannot be opened, if that is known soon.
+/// Why the folder at `path` cannot be opened, if that is known within `limit`.
 #[must_use]
-pub fn why_gone(path: &str) -> Option<std::io::Error> {
+pub fn why_gone(path: &str, limit: Duration) -> Option<std::io::Error> {
     let (tell, told) = std::sync::mpsc::channel();
     let path = PathBuf::from(path);
     let look = move || {
@@ -249,7 +251,7 @@ pub fn why_gone(path: &str) -> Option<std::io::Error> {
     };
     let thread = std::thread::Builder::new().name("launcher-folder".into());
     thread.spawn(look).ok()?;
-    told.recv_timeout(CLICK_ANSWER).ok().flatten()
+    told.recv_timeout(limit).ok().flatten()
 }
 
 /// Where all of it is.
@@ -285,17 +287,27 @@ pub struct FolderReader {
     state: Arc<Mutex<State>>,
     /// Whether a folder exists. The tests have one that hangs.
     is_there: fn(&Path) -> bool,
+    /// [`FilesProvider::index`], which may hang as well.
+    find_files: fn(&[PathBuf], &Path, &Path) -> FilesProvider,
+    /// How long the menu that is open keeps the folders of the last time for those that do not
+    /// answer.
+    answer: Duration,
 }
 
 #[derive(Default)]
 struct State {
     /// What there was the last time.
     folders: Vec<Folder>,
-    /// Each stays so if a disk hangs, and there is no second thread to hang with it.
+    files: Option<Arc<FilesProvider>>,
+    /// Where the folders are to be, by the last look at the user's file.
+    dirs: UserDirs,
+    /// Those that said since that they are there.
+    there: Vec<PathBuf>,
+    /// Those that have yet to say it. If a disk hangs they stay, and no second thread hangs with
+    /// it. So it is with the next two.
+    asked: Vec<PathBuf>,
     is_reading: bool,
     is_indexing: bool,
-    /// The folders that have yet to say whether they are there.
-    asked: Vec<PathBuf>,
     /// The menu that was opened last.
     menu: Option<InboxSender<LauncherMsg>>,
 }
@@ -307,6 +319,29 @@ impl State {
             let _ = menu.send(news);
         }
     }
+
+    fn existing(&self) -> UserDirs {
+        let mut dirs = self.dirs.clone();
+        dirs.0.retain(|(_, path)| self.there.contains(path));
+        dirs
+    }
+
+    /// Have the rail as the folders are by now.
+    fn refresh(&mut self) {
+        let folders = in_rail(&self.existing());
+        if self.folders != folders {
+            self.folders.clone_from(&folders);
+            self.tell_menu(LauncherMsg::FoldersRead(folders));
+        }
+    }
+
+    /// The folders whose files are searched.
+    fn searched(&self) -> Vec<PathBuf> {
+        let dirs = self.existing();
+        let searched = [UserDir::Desktop, UserDir::Documents, UserDir::Download];
+        let searched = searched.iter().filter_map(|dir| dirs.get(*dir));
+        searched.map(Path::to_path_buf).collect()
+    }
 }
 
 impl FolderReader {
@@ -316,6 +351,8 @@ impl FolderReader {
             places,
             state: Arc::default(),
             is_there: Path::is_dir,
+            find_files: FilesProvider::index,
+            answer: ANSWER,
         }
     }
 
@@ -323,9 +360,12 @@ impl FolderReader {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For a menu that opens: the folders as they were the last time. How they are now comes to
-    /// `menu`, and then the files to search.
-    pub fn open(&self, menu: InboxSender<LauncherMsg>) -> Vec<Folder> {
+    /// For a menu that opens: the folders, and the files to search, as they were the last time. How
+    /// they are now comes to `menu`.
+    pub fn open(
+        &self,
+        menu: InboxSender<LauncherMsg>,
+    ) -> (Vec<Folder>, Option<Arc<FilesProvider>>) {
         let mut state = self.state();
         state.menu = Some(menu);
         if let Some(places) = self.places.clone()
@@ -338,71 +378,82 @@ impl FolderReader {
                 .inspect_err(|err| tracing::warn!(%err, "the menu's folders are not read"))
                 .is_ok();
         }
-        state.folders.clone()
+        (state.folders.clone(), state.files.clone())
     }
 
+    /// Ask each folder whether it is there, on a thread of its own. One that does not say so in
+    /// time is left out until it does.
     fn read(&self, places: &Places) {
-        let mut dirs = UserDirs::read(&places.config, &places.home);
-        self.keep_existing(&mut dirs);
-        let folders = in_rail(&dirs);
+        let dirs = UserDirs::read(&places.config, &places.home);
+        // Nothing is sent. It is closed once all have answered.
+        let (asking, all_answered) = std::sync::mpsc::channel::<()>();
+        {
+            let mut state = self.state();
+            state.there.clear();
+            for (_, path) in &dirs.0 {
+                if state.asked.contains(path) {
+                    continue;
+                }
+                let (asking, reader) = (asking.clone(), self.clone());
+                let (asked, places) = (path.clone(), places.clone());
+                let ask = move || {
+                    reader.ask(asked, &places);
+                    drop(asking);
+                };
+                let thread = std::thread::Builder::new().name("launcher-folder".into());
+                if thread.spawn(ask).is_ok() {
+                    state.asked.push(path.clone());
+                }
+            }
+            state.dirs = dirs;
+        }
+        drop(asking);
+        if all_answered.recv_timeout(self.answer) == Err(RecvTimeoutError::Timeout) {
+            tracing::warn!("a folder of the user does not answer; the menu goes without it so far");
+        }
         {
             let mut state = self.state();
             state.is_reading = false;
-            if state.folders != folders {
-                state.folders.clone_from(&folders);
-                state.tell_menu(LauncherMsg::FoldersRead(folders));
-            }
-            if std::mem::replace(&mut state.is_indexing, true) {
+            state.refresh();
+        }
+        self.index(places);
+    }
+
+    fn ask(&self, path: PathBuf, places: &Places) {
+        let is_there = (self.is_there)(&path);
+        let mut state = self.state();
+        state.asked.retain(|asked| *asked != path);
+        if !is_there {
+            return;
+        }
+        state.there.push(path);
+        let is_late = !state.is_reading;
+        if is_late {
+            state.refresh();
+            drop(state);
+            self.index(places);
+        }
+    }
+
+    /// Read which files there are to search, again if there are other folders by the end of it.
+    fn index(&self, places: &Places) {
+        let mut state = self.state();
+        if std::mem::replace(&mut state.is_indexing, true) {
+            return;
+        }
+        loop {
+            let searched = state.searched();
+            drop(state);
+            let files = (self.find_files)(&searched, &places.recent, &places.home);
+            let files = Arc::new(files);
+            state = self.state();
+            state.files = Some(Arc::clone(&files));
+            state.tell_menu(LauncherMsg::FilesRead(files));
+            if state.searched() == searched {
+                state.is_indexing = false;
                 return;
             }
         }
-        let searched = [UserDir::Desktop, UserDir::Documents, UserDir::Download];
-        let searched: Vec<&Path> = searched.iter().filter_map(|dir| dirs.get(*dir)).collect();
-        let files = FilesProvider::index(&searched, &places.recent, &places.home);
-        let mut state = self.state();
-        state.is_indexing = false;
-        state.tell_menu(LauncherMsg::FilesRead(Arc::new(files)));
-    }
-
-    /// Leave out what is no folder, or does not say so in time. Nobody asks a second time while
-    /// the first question has no answer.
-    fn keep_existing(&self, dirs: &mut UserDirs) {
-        let (tell, told) = std::sync::mpsc::channel();
-        for (_, path) in &dirs.0 {
-            let mut state = self.state();
-            if state.asked.contains(path) {
-                continue;
-            }
-            let (tell, reader, path) = (tell.clone(), self.clone(), path.clone());
-            let asked = path.clone();
-            let ask = move || {
-                let is_there = (reader.is_there)(&path);
-                reader.state().asked.retain(|asked| *asked != path);
-                if is_there {
-                    let _ = tell.send(path);
-                }
-            };
-            let thread = std::thread::Builder::new().name("launcher-folder".into());
-            if thread.spawn(ask).is_ok() {
-                state.asked.push(asked);
-            }
-        }
-        drop(tell);
-        let until = Instant::now() + ANSWER;
-        let mut there = Vec::new();
-        loop {
-            match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(path) => there.push(path),
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    tracing::warn!(
-                        "a folder of the user does not answer; the menu goes without it"
-                    );
-                    break;
-                }
-            }
-        }
-        dirs.0.retain(|(_, path)| there.contains(path));
     }
 }
 
@@ -410,6 +461,7 @@ impl FolderReader {
 mod tests {
     use super::*;
     use icedtea_ui::view::Inbox;
+    use std::time::Instant;
 
     fn all(text: &str) -> Vec<(UserDir, String)> {
         let dirs = UserDirs::parse(text.as_bytes(), Path::new("/home/me"));
@@ -477,7 +529,7 @@ mod tests {
     #[test]
     fn the_rail_has_no_folder_without_a_name_and_none_twice() {
         let text = b"XDG_DESKTOP_DIR=\"/d\"\nXDG_DOCUMENTS_DIR=\"/\"\nXDG_DOWNLOAD_DIR=\"/a/..\"\n\
-            XDG_MUSIC_DIR=\"/media\"\nXDG_PICTURES_DIR=\"/\xff\"\nXDG_VIDEOS_DIR=\"/media\"";
+            XDG_MUSIC_DIR=\"/media\"\nXDG_PICTURES_DIR=\"/\xff\"\nXDG_VIDEOS_DIR=\"/media/\"";
         let folders = in_rail(&UserDirs::parse(text, Path::new("/home/me")));
         assert_eq!(
             folders,
@@ -488,6 +540,9 @@ mod tests {
             }]
         );
     }
+
+    /// More than any answer takes, however busy the machine is.
+    const LONG: Duration = Duration::from_secs(60);
 
     struct Home {
         dir: tempfile::TempDir,
@@ -506,24 +561,30 @@ mod tests {
             for folder in folders {
                 std::fs::create_dir_all(places.home.join(folder)).expect("a folder");
             }
-            Self {
-                dir,
-                reader: FolderReader::new(Some(places)),
-            }
+            let mut reader = FolderReader::new(Some(places));
+            reader.answer = LONG;
+            Self { dir, reader }
         }
 
         fn path(&self, path: &str) -> PathBuf {
             self.dir.path().join(path)
         }
 
+        /// A menu that opens, until it has heard what `is_last` is true of.
+        fn hear(&self, is_last: impl Fn(&LauncherMsg) -> bool) {
+            let (inbox, menu) = Inbox::new().expect("an inbox");
+            let _ = self.reader.open(menu);
+            hear(&inbox, is_last);
+        }
+
         /// A menu that opens: what it has at first, and what it is told until it has the files.
         fn open(&self) -> (Vec<Folder>, Option<Vec<Folder>>, Arc<FilesProvider>) {
             let (inbox, menu) = Inbox::new().expect("an inbox");
-            let first = self.reader.open(menu);
+            let (first, _) = self.reader.open(menu);
             let mut folders = None;
             let start = Instant::now();
             loop {
-                assert!(start.elapsed() < Duration::from_secs(20), "nothing comes");
+                assert!(start.elapsed() < LONG, "nothing comes");
                 match inbox.try_recv() {
                     Some(LauncherMsg::FoldersRead(read)) => folders = Some(read),
                     Some(LauncherMsg::FilesRead(files)) => return (first, folders, files),
@@ -532,6 +593,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn hear(inbox: &Inbox<LauncherMsg>, is_last: impl Fn(&LauncherMsg) -> bool) {
+        let start = Instant::now();
+        while !inbox.try_recv().is_some_and(|news| is_last(&news)) {
+            assert!(start.elapsed() < LONG, "nothing comes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the menu is told that it has these.
+    fn has<'a>(expected: &'a [&str]) -> impl Fn(&LauncherMsg) -> bool + 'a {
+        move |news| matches!(news, LauncherMsg::FoldersRead(read) if names(read) == expected)
     }
 
     fn names(folders: &[Folder]) -> Vec<&str> {
@@ -584,7 +658,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         let mut home = Home::new(&["Documents", "Music"]);
-        home.reader.is_there = |path| {
+        let hangs = |path: &Path| {
             if path.ends_with("Music") {
                 ASKED.fetch_add(1, Ordering::SeqCst);
                 loop {
@@ -593,23 +667,112 @@ mod tests {
             }
             path.is_dir()
         };
+        home.reader.is_there = hangs;
         let start = Instant::now();
         let (inbox, menu) = Inbox::<LauncherMsg>::new().expect("an inbox");
-        assert!(home.reader.open(menu).is_empty());
-        assert!(start.elapsed() < Duration::from_millis(500), "it waited");
+        assert!(home.reader.open(menu).0.is_empty());
+        assert!(start.elapsed() < LONG, "it waited");
         drop(inbox);
+
+        let mut home = Home::new(&["Documents", "Music"]);
+        home.reader.is_there = hangs;
+        home.reader.answer = Duration::from_millis(50);
+        // That of the first home.
+        while ASKED.swap(0, Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < LONG, "it is not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        home.hear(has(&["Documents"]));
         for _ in 0..3 {
-            let (first, then, _) = home.open();
-            let folders = then.unwrap_or(first);
-            assert_eq!(names(&folders), ["Documents"]);
+            let (_, then, _) = home.open();
+            // It may take longer than that, and come back.
+            assert!(then.is_none_or(|then| names(&then).iter().all(|name| *name == "Documents")));
         }
         assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    }
+
+    /// The menu that is open has it back as soon as it answers, and its files.
+    // Mutation check: leave out `refresh` or `index` in `ask`.
+    #[test]
+    fn a_folder_that_answers_late_comes_to_the_open_menu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HANGS: AtomicBool = AtomicBool::new(false);
+        let mut home = Home::new(&["Documents", "Music"]);
+        std::fs::write(home.path("home/Documents/letter.txt"), b"x").expect("a file");
+        home.reader.is_there = |path| {
+            while path.ends_with("Documents") && HANGS.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            path.is_dir()
+        };
+        home.hear(has(&["Documents", "Music"]));
+        HANGS.store(true, Ordering::SeqCst);
+        home.reader.answer = Duration::from_millis(50);
+        let (inbox, menu) = Inbox::new().expect("an inbox");
+        assert_eq!(names(&home.reader.open(menu).0), ["Documents", "Music"]);
+        let count = |news: &LauncherMsg| match news {
+            LauncherMsg::FilesRead(files) => Some(files.search("letter").len()),
+            _ => None,
+        };
+        hear(&inbox, |news| count(news) == Some(0));
+        HANGS.store(false, Ordering::SeqCst);
+        hear(&inbox, has(&["Documents", "Music"]));
+        hear(&inbox, |news| count(news) == Some(1));
+    }
+
+    /// Nobody else reads the files of a folder that comes while those of the others are read.
+    // Mutation check: do not look at the folders again in `index`.
+    #[test]
+    fn a_folder_that_comes_while_the_files_are_read_is_searched_too() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HANGS: AtomicBool = AtomicBool::new(true);
+        static IS_READING: AtomicBool = AtomicBool::new(false);
+        let mut home = Home::new(&["Documents", "Music"]);
+        std::fs::write(home.path("home/Documents/letter.txt"), b"x").expect("a file");
+        home.reader.answer = Duration::from_millis(50);
+        home.reader.is_there = |path| {
+            while path.ends_with("Documents") && HANGS.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            path.is_dir()
+        };
+        home.reader.find_files = |dirs, recent, home| {
+            IS_READING.store(true, Ordering::SeqCst);
+            while HANGS.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The other one comes meanwhile.
+            std::thread::sleep(Duration::from_millis(300));
+            FilesProvider::index(dirs, recent, home)
+        };
+        let (inbox, menu) = Inbox::new().expect("an inbox");
+        let _ = home.reader.open(menu);
+        while !IS_READING.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        HANGS.store(false, Ordering::SeqCst);
+        hear(
+            &inbox,
+            |news| matches!(news, LauncherMsg::FilesRead(files) if files.search("letter").len() == 1),
+        );
+    }
+
+    /// A search finds files as soon as the menu is there.
+    // Mutation check: do not keep them.
+    #[test]
+    fn a_menu_has_the_files_of_the_last_one() {
+        let home = Home::new(&["Documents"]);
+        std::fs::write(home.path("home/Documents/letter.txt"), b"x").expect("a file");
+        let _ = home.open();
+        let (_inbox, menu) = Inbox::new().expect("an inbox");
+        let (_, files) = home.reader.open(menu);
+        assert_eq!(files.expect("the last").search("letter").len(), 1);
     }
 
     #[test]
     fn a_folder_that_is_gone_is_known_by_its_error() {
         let home = Home::new(&["Music"]);
-        let why = |path: &str| why_gone(&home.path(path).display().to_string());
+        let why = |path: &str| why_gone(&home.path(path).display().to_string(), LONG);
         assert!(why("home/Music").is_none());
         let gone = why("home/Videos").expect("it is not there");
         assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);

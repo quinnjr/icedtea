@@ -436,7 +436,13 @@ fn check_step(event: Event, before: &Menu, after: &Menu) -> Result<(), String> {
         let opens = opens.or_else(|| menu.model.top_hit(&results));
         opens.map(|result| result.id.clone())
     };
-    if matches!(event, Loads(_)) && opens(before) != opens(after) {
+    // On a button Enter is that button's, whatever is the best match.
+    let is_on_button = before.focus != AUTOFOCUS_ID && before.selected().is_none();
+    if matches!(event, Loads(_)) && is_on_button {
+        if after.focus != before.focus || after.selected().is_some() {
+            return Err(format!("the focus goes to {}", after.focus));
+        }
+    } else if matches!(event, Loads(_)) && opens(before) != opens(after) {
         return Err(format!("{:?} became {:?}", opens(before), opens(after)));
     }
     Ok(())

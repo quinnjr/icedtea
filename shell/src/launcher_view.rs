@@ -45,7 +45,9 @@ use crate::app_icon::{IconClient, IconWorker, Resolved, app_image, badge};
 use crate::compositor_client::CompositorCommands;
 use crate::launcher::menu_store::{Loaded, MenuStore, Saving};
 use crate::launcher::provider::SETTINGS_PAGES;
-use crate::launcher::user_dirs::{Folder, FolderReader, FoldersProvider, Places, why_gone};
+use crate::launcher::user_dirs::{
+    CLICK_ANSWER, Folder, FolderReader, FoldersProvider, Places, why_gone,
+};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
@@ -468,6 +470,8 @@ pub struct LauncherModel {
     pub files: Option<std::sync::Arc<FilesProvider>>,
     /// The user's folders in the rail.
     pub folders: Vec<Folder>,
+    /// How long one that is clicked has to say that it is gone.
+    folder_answer: std::time::Duration,
     scanned: Option<u64>,
     wm: Rc<dyn CompositorCommands>,
     /// Fires after a close fold (successful launch, Escape): the supervisor
@@ -705,6 +709,7 @@ impl LauncherModel {
             dirs: default_dirs(),
             files: None,
             folders: Vec::new(),
+            folder_answer: CLICK_ANSWER,
             scanned: None,
             wm,
             on_close: None,
@@ -774,7 +779,8 @@ impl LauncherModel {
     }
 
     /// Do `change`, which may put the rows in another order, and leave selected what is, or
-    /// another copy of it if that one is gone.
+    /// another copy of it if that one is gone. If nothing is, and the focus is on a button, that
+    /// stays so: Enter is the button's.
     fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
         // What Enter opens, which the user has seen by now.
         let before = self.results();
@@ -786,7 +792,8 @@ impl LauncherModel {
         // The rows may be in another order now.
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
-        self.selected = now.filter(|at| !(is_top_hit && *at == 0));
+        let is_ours = |at: &usize| !is_top_hit || self.search_focused && *at != 0;
+        self.selected = now.filter(is_ours);
         self.settle();
         self.show_selected();
     }
@@ -1241,7 +1248,7 @@ impl LauncherModel {
     /// Open one of the user's folders like Files. One that is gone since the menu was opened is a
     /// status line: the opener would say so to nobody.
     fn open_folder(&mut self, path: &str) -> Cmd<LauncherMsg> {
-        if let Some(err) = why_gone(path) {
+        if let Some(err) = why_gone(path, self.folder_answer) {
             self.status = Some(format!("Could not open {path}: {err}"));
             return Cmd::None;
         }
@@ -3458,7 +3465,7 @@ fn run_surface(
         let _ = icons_tx.send(LauncherMsg::IconsResolved(found));
     }));
     // Not waited for: they may be on a disk that hangs. The files to search come the same way.
-    model.folders = folders.open(inbox.sender());
+    (model.folders, model.files) = folders.open(inbox.sender());
     model.on_close = Some(notify.clone());
     // Write-back for the next open: pins reach the launcher keys as they are made,
     // and what was launched on every close, on the thread of the store: the menu goes at once.
@@ -4626,6 +4633,7 @@ mod tests {
         for down in [0, 1, 2] {
             for favourite in ["firefox", "firetools"] {
                 let (mut m, wm) = seeded();
+                let _ = update(&mut m, LauncherMsg::SearchFocused(true));
                 let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
                 for _ in 0..down {
                     let _ = update(&mut m, LauncherMsg::MoveDown);
@@ -6937,6 +6945,7 @@ mod tests {
         std::fs::create_dir(&music).expect("a folder");
         let (mut m, _) = seeded();
         m.open = true;
+        m.folder_answer = std::time::Duration::from_secs(60);
         let opened: Rc<RefCell<Vec<String>>> = Rc::default();
         let sink = opened.clone();
         m.file_open = Rc::new(move |path| {
@@ -6993,6 +7002,7 @@ mod tests {
             m.results().into_iter().map(|result| result.title).collect()
         };
         let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
         let _ = update(&mut m, LauncherMsg::SearchChanged("musicals".into()));
         let _ = update(&mut m, LauncherMsg::FilesRead(files.into()));
         assert_eq!(titles(&m), ["musicals.txt"]);
@@ -7010,6 +7020,48 @@ mod tests {
         let icon = icon_name(&row.children[0].children[0]);
         assert_eq!(icon.as_deref(), Some("folder-music-symbolic"));
         assert_eq!(m.files.as_ref().map(|files| files.len()), Some(1));
+    }
+
+    /// The focus is on a button of the rail while a search shows. What comes by itself leaves it
+    /// there, and Enter to it.
+    // Mutation check: select in `keep_selection` what a search would open, wherever the focus is.
+    #[test]
+    fn news_take_no_focus_from_a_button() {
+        let dir = tempfile::tempdir().expect("a home");
+        let first = dir.path().join("fire");
+        std::fs::create_dir(&first).expect("a folder");
+        std::fs::write(dir.path().join("fire.txt"), b"x").expect("a file");
+        let files = FilesProvider::scan(&[dir.path().to_path_buf()], 10);
+        let used = LauncherConfig {
+            recency: [("firetools".to_string(), (9, 9))].into(),
+            ..LauncherConfig::default()
+        };
+        let loaded = Loaded {
+            launcher: used.clone(),
+            ..Loaded::default()
+        };
+        for news in [
+            LauncherMsg::FoldersRead(vec![folder(UserDir::Music, &first)]),
+            LauncherMsg::FilesRead(files.into()),
+            LauncherMsg::ConfigCame(loaded.into()),
+            LauncherMsg::StoreChanged((LauncherConfig::default(), used).into()),
+        ] {
+            let what = format!("{news:?}");
+            for is_searching in [false, true] {
+                let (mut m, _) = seeded();
+                m.reset(&LauncherConfig::default());
+                let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+                let _ = update(&mut m, LauncherMsg::SearchFocused(is_searching));
+                let opens = |m: &LauncherModel| m.results()[m.selected.unwrap_or(0)].id.clone();
+                let before = opens(&m);
+                let done = update(&mut m, news.clone());
+                assert!(matches!(done, Cmd::None), "{what}");
+                match is_searching {
+                    true => assert_eq!(opens(&m), before, "{what}"),
+                    false => assert_eq!(m.selected, None, "{what}"),
+                }
+            }
+        }
     }
 
     /// The unset/empty `$HOME` guard is where the "no home" judgement is
