@@ -196,8 +196,8 @@ impl Notifications {
             0 => title,
             _ => format!("instead: {title}"),
         });
-        drop(shown);
         *self.1.lock().expect("not poisoned") = text;
+        drop(shown);
         std::thread::sleep(self.2);
         NOTIFICATION
     }
@@ -308,6 +308,13 @@ impl Desktop {
     /// What was shown since the last time.
     fn shown(&self) -> Vec<String> {
         std::mem::take(&mut *self.shown.lock().expect("not poisoned"))
+    }
+
+    /// The same once there are `count`: who asked does not wait until they are shown.
+    fn told(&self, count: usize) -> Vec<String> {
+        let shown = || self.shown.lock().expect("not poisoned").len();
+        wait_for("the user is not told", || shown() >= count);
+        self.shown()
     }
 }
 
@@ -590,7 +597,7 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
         assert_eq!(status.code(), Some(i32::from(SESSION_CLI_GAVE_UP)));
     }
     assert!(start.elapsed() < Duration::from_secs(45));
-    let mut shown = desktop.shown();
+    let mut shown = desktop.told(5);
     shown.sort();
     let said = ["Hibernate", "Log out", "Restart", "Shut down", "Suspend"];
     assert_eq!(shown, said.map(|what| format!("{what} was given up")));
@@ -615,7 +622,7 @@ fn what_may_still_happen_is_not_given_up() {
         let _daemon = desktop.serve(TooLate(is_over));
         let status = desktop.ask("suspend").status().expect("run it");
         assert_eq!(status.code(), Some(i32::from(code)));
-        assert_eq!(desktop.shown(), says);
+        assert_eq!(desktop.told(1), says);
     }
 }
 
@@ -651,7 +658,7 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     daemon.close().expect("it ends");
     let code = Some(i32::from(SESSION_CLI_NO_ANSWER));
     assert_eq!(ask.wait().expect("it ends").code(), code);
-    assert_eq!(desktop.shown(), ["No answer to Suspend"]);
+    assert_eq!(desktop.told(1), ["No answer to Suspend"]);
 
     let name = COMPOSITOR_BUS_NAME;
     desktop.served.release_name(name).expect("it goes");
@@ -689,7 +696,7 @@ fn the_user_is_told_why_nothing_happens() {
     let says = |why: &str| {
         let status = desktop.ask("poweroff").status().expect("run it");
         assert_eq!(status.code(), Some(1), "{why}");
-        assert_eq!(desktop.shown(), ["Could not Shut down"], "{why}");
+        assert_eq!(desktop.told(1), ["Could not Shut down"], "{why}");
         assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
     };
     says("Nobody is there to do it.");
@@ -698,6 +705,22 @@ fn the_user_is_told_why_nothing_happens() {
         says(fails.unwrap_or("who are you"));
         daemon.close().expect("it ends");
     }
+}
+
+/// The menu waits for the end of the process, and takes no other request until then.
+// Mutation check: wait for the notification daemon.
+#[test]
+fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
+    let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(4)) else {
+        return;
+    };
+    for _ in 0..2 {
+        let start = Instant::now();
+        let status = desktop.ask("poweroff").status().expect("run it");
+        assert_eq!(status.code(), Some(1));
+        assert!(start.elapsed() < Duration::from_secs(2), "it was held up");
+    }
+    assert_eq!(desktop.told(2), ["Could not Shut down"; 2]);
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.
