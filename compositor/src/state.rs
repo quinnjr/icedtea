@@ -5698,7 +5698,12 @@ impl State {
                 self.spawn_config_reload();
                 return Some(());
             }
-            DbCommand::Quit => self.quitting = true,
+            DbCommand::Quit(asked) if asked.elapsed() < icedtea_contract::POWER_REQUEST_LASTS => {
+                self.quitting = true;
+            }
+            DbCommand::Quit(_) => {
+                tracing::warn!("not logging out, as that was asked for long ago");
+            }
             DbCommand::SpawnApp { app_id, reply } => {
                 // SECURITY (hardening rationale, see `apply_action`'s doc):
                 // the raw `"spawn"` action execs a caller-supplied command
@@ -13861,7 +13866,13 @@ mod tests {
     fn handle_command_quit_sets_the_quitting_flag() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
-        assert_eq!(state.handle_command(crate::dbus::DbCommand::Quit), Some(()));
+        // Mutation check: go by every one.
+        let quit = crate::dbus::DbCommand::Quit;
+        let now = std::time::Instant::now();
+        let long_ago = now.checked_sub(icedtea_contract::POWER_REQUEST_LASTS);
+        let _ = state.handle_command(quit(long_ago.expect("the machine runs for longer")));
+        assert!(!state.quitting, "nobody expects that any more");
+        assert_eq!(state.handle_command(quit(now)), Some(()));
         assert!(state.quitting);
     }
 

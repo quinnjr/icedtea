@@ -58,9 +58,8 @@
 //!   `recv_timeout` tick ever wakes up -- the flag would be set on a thread
 //!   that's already gone. So `spawn_service` returns
 //!   `(Connection, JoinHandle<()>)`, not just the brief's bare
-//!   `Connection`, and `main.rs` joins that handle immediately after
-//!   setting the flag; the join is bounded by the `recv_timeout` tick
-//!   (200ms) it's waiting on, not by traffic on `events_rx`.
+//!   `Connection`, and `lib.rs` waits for that handle immediately after
+//!   setting the flag, but no longer than [`wait_for_emitter`] does.
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
@@ -99,7 +98,8 @@ pub enum DbCommand {
     SetWorkspace(u32),
     MoveToWorkspace(WindowId, u32),
     ReloadConfig,
-    Quit,
+    /// Asked for at this time. The loop may have hung since.
+    Quit(Instant),
     GetState(Sender<Snapshot>),
     /// Launch one allowlisted app by `.desktop` id (the B1 launcher path).
     /// The compositor resolves `app_id` against its own index copy and
@@ -748,7 +748,7 @@ impl CompositorInterface {
         if !caller_is_self(&header) {
             return;
         }
-        self.send(DbCommand::Quit);
+        self.send(DbCommand::Quit(Instant::now()));
     }
     /// Launch one allowlisted app by id. Synchronous round-trip like
     /// `get_state`: the main loop answers the moment it drains the
@@ -894,6 +894,15 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
     result
 }
 
+/// Give the emitter thread the time to see that we quit, for which it looks every 200 ms. It may
+/// be opening the bus again, or wait for one that hangs: then it ends with the process.
+pub(crate) fn wait_for_emitter(emitter: &std::thread::JoinHandle<()>) {
+    let quitting = Instant::now();
+    while !emitter.is_finished() && quitting.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Spawn the D-Bus service: connects to the session bus, registers
 /// [`CompositorInterface`] at [`COMPOSITOR_PATH`], claims [`COMPOSITOR_BUS_NAME`], and starts a
 /// dedicated emitter thread that turns every `contract::Event` received on
@@ -994,6 +1003,20 @@ pub(crate) fn open_locker_socket(conn: &Connection) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Quitting waits for the emitter, but not for a bus.
+    // Mutation checks: join it; do not wait.
+    #[test]
+    fn quitting_waits_for_the_emitter_but_not_for_a_bus() {
+        let start = Instant::now();
+        wait_for_emitter(&std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+        }));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let emitter = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200)));
+        wait_for_emitter(&emitter);
+        assert!(emitter.is_finished());
+    }
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
 

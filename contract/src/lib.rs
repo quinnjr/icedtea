@@ -12,6 +12,9 @@ pub const SESSION_CLI_NO_ANSWER: u8 = 75;
 /// lock, is withdrawn: it is not done any more.
 pub const SESSION_CLI_GAVE_UP: u8 = 76;
 
+/// How long a request to end or suspend the session is good for. Nobody expects it after that.
+pub const POWER_REQUEST_LASTS: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's

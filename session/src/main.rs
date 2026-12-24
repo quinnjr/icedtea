@@ -202,7 +202,7 @@ const ANSWER: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_secs(1);
 
 /// How long any request but one for a lock is good for.
-const GIVE_UP: Duration = Duration::from_secs(25);
+const GIVE_UP: Duration = icedtea_contract::POWER_REQUEST_LASTS;
 
 /// The file by which a request knows that it is the only one of its kind that waits. The kernel
 /// lets go of it when we end, however that comes.

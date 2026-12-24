@@ -160,7 +160,7 @@ impl Compositor {
 }
 
 /// What it was told to do: a title to show, or one to take away.
-struct Notifications(Arc<Mutex<Vec<String>>>);
+struct Notifications(Arc<Mutex<Vec<String>>>, Duration);
 
 const GONE: &str = "it is taken away";
 const NOTIFICATION: u32 = 7;
@@ -185,6 +185,8 @@ impl Notifications {
             0 => title,
             _ => format!("instead: {title}"),
         });
+        drop(shown);
+        std::thread::sleep(self.1);
         NOTIFICATION
     }
 
@@ -205,6 +207,10 @@ struct Desktop {
 
 impl Desktop {
     fn new() -> Option<Self> {
+        Self::with_slow_notifications(Duration::ZERO)
+    }
+
+    fn with_slow_notifications(delay: Duration) -> Option<Self> {
         let Some(bus) = support::spawn() else {
             eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
             return None;
@@ -214,7 +220,7 @@ impl Desktop {
         let served = zbus::blocking::connection::Builder::address(bus.address.as_str())
             .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
             .and_then(|b| {
-                let shown = Notifications(Arc::clone(&shown));
+                let shown = Notifications(Arc::clone(&shown), delay);
                 b.serve_at("/org/freedesktop/Notifications", shown)
             })
             .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
@@ -241,6 +247,33 @@ impl Desktop {
             .and_then(|b| b.name(SESSION_BUS_NAME))
             .and_then(|b| b.build())
             .expect("a daemon")
+    }
+
+    /// The real daemon, which hangs until it is told otherwise, and what it asks of logind.
+    fn real_daemon_that_hangs(
+        &self,
+    ) -> (
+        Arc<RecordingLogind>,
+        Arc<AtomicBool>,
+        zbus::blocking::Connection,
+    ) {
+        let logind = Arc::new(RecordingLogind::new("/session"));
+        let hangs = Arc::new(AtomicBool::new(true));
+        let screen = Screen {
+            hangs: Arc::clone(&hangs),
+            is_locked: Arc::clone(&self.is_locked),
+            logind: Arc::clone(&logind),
+            locks: AtomicU32::new(0),
+        };
+        let address = self.bus.address.as_str();
+        let daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), address);
+        let client = zbus::blocking::connection::Builder::address(address)
+            .and_then(|b| b.method_timeout(Duration::from_millis(200)).build())
+            .expect("a client");
+        let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
+        let held = client.call_method(name, SESSION_PATH, iface, "IsLocked", &());
+        held.expect_err("it hangs");
+        (logind, hangs, daemon.expect("a daemon"))
     }
 
     /// `icedtea-session <what>` in this session.
@@ -309,22 +342,7 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     let Some(desktop) = Desktop::new() else {
         return;
     };
-    let logind = Arc::new(RecordingLogind::new("/session"));
-    let hangs = Arc::new(AtomicBool::new(true));
-    let screen = Screen {
-        hangs: Arc::clone(&hangs),
-        is_locked: Arc::clone(&desktop.is_locked),
-        logind: Arc::clone(&logind),
-        locks: AtomicU32::new(0),
-    };
-    let address = desktop.bus.address.as_str();
-    let _daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), address);
-    let client = zbus::blocking::connection::Builder::address(address)
-        .and_then(|b| b.method_timeout(Duration::from_millis(200)).build())
-        .expect("a client");
-    let iface = Some(SESSION_IFACE);
-    let held = client.call_method(Some(SESSION_BUS_NAME), SESSION_PATH, iface, "IsLocked", &());
-    held.expect_err("it hangs");
+    let (logind, hangs, _daemon) = desktop.real_daemon_that_hangs();
 
     let mut lock = desktop.ask("lock");
     lock.stdout(std::process::Stdio::piped());
@@ -435,22 +453,7 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     let Some(desktop) = Desktop::new() else {
         return;
     };
-    let logind = Arc::new(RecordingLogind::new("/session"));
-    let hangs = Arc::new(AtomicBool::new(true));
-    let screen = Screen {
-        hangs: Arc::clone(&hangs),
-        is_locked: Arc::clone(&desktop.is_locked),
-        logind: Arc::clone(&logind),
-        locks: AtomicU32::new(0),
-    };
-    let address = desktop.bus.address.as_str();
-    let _daemon = service::spawn_on_bus(logind.clone(), Arc::new(screen), address);
-    let client = zbus::blocking::connection::Builder::address(address)
-        .and_then(|b| b.method_timeout(Duration::from_millis(200)).build())
-        .expect("a client");
-    let iface = Some(SESSION_IFACE);
-    let held = client.call_method(Some(SESSION_BUS_NAME), SESSION_PATH, iface, "IsLocked", &());
-    held.expect_err("it hangs");
+    let (logind, hangs, _daemon) = desktop.real_daemon_that_hangs();
 
     let start = Instant::now();
     let asks = ["suspend", "poweroff", "reboot", "hibernate", "logout"];
@@ -467,6 +470,26 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
 
     hangs.store(false, Ordering::SeqCst);
     // It is done after those before it.
+    assert!(desktop.ask("suspend").status().expect("run it").success());
+    assert_eq!(logind.calls(), [LogindCall::Suspend]);
+}
+
+/// The daemon goes on at the moment when the user is told that the request was given up.
+// Mutation check: withdraw it by ending, after the user was told.
+#[test]
+fn what_the_user_is_told_was_given_up_is_not_done_any_more() {
+    let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(2)) else {
+        return;
+    };
+    let (logind, hangs, _daemon) = desktop.real_daemon_that_hangs();
+    let mut ask = desktop.ask("poweroff").spawn().expect("run it");
+    let start = Instant::now();
+    while desktop.shown().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(60), "nothing is said");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hangs.store(false, Ordering::SeqCst);
+    assert!(!ask.wait().expect("it ends").success());
     assert!(desktop.ask("suspend").status().expect("run it").success());
     assert_eq!(logind.calls(), [LogindCall::Suspend]);
 }
@@ -496,7 +519,7 @@ fn there_is_one_notice_for_all_requests() {
     desktop.served.release_name(name).expect("it ends");
     let other = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
         .and_then(|b| {
-            let shown = Notifications(Arc::clone(&desktop.shown));
+            let shown = Notifications(Arc::clone(&desktop.shown), Duration::ZERO);
             b.serve_at("/org/freedesktop/Notifications", shown)
         })
         .and_then(|b| b.name(name))
