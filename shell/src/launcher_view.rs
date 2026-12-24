@@ -47,8 +47,8 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_error_message, power_timeout_message, power_waiting_message, rank_results,
-    run_power_command as core_run_power_command,
+    power_argv, power_earlier_message, power_error_message, power_timeout_message,
+    power_waiting_message, rank_results, run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
 
@@ -453,7 +453,7 @@ pub struct LauncherModel {
     power_run: fn(&str, &[&str]) -> std::io::Result<()>,
     /// Where that thread answers, with [`LauncherMsg::PowerAnswered`].
     pub answers: Option<InboxSender<LauncherMsg>>,
-    /// The one that is under way, whichever menu it was asked for in.
+    /// The one that is under way, whichever menu it was asked for in, unless it is a lock.
     power: PowerLine,
     /// It was in this one.
     asked_power: bool,
@@ -502,8 +502,7 @@ pub fn persist_launcher_config(
 /// refusing) are failures, so a refusal surfaces as a launcher status line,
 /// never silently.
 ///
-/// A thin adapter over the core's bounded runner (internal ~30s bound, so
-/// a hung helper can never wedge the fold); kept under this name so the
+/// A thin adapter over the core's runner; kept under this name so the
 /// `power_run` call sites and tests never exec through another path.
 // The power row routes through the `icedtea-session` CLI to
 // `org.icedtea.Session`; this adapter maps its exit status to a launcher
@@ -512,8 +511,10 @@ fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
     let status = core_run_power_command(program, args)?;
     if status.success() {
         Ok(())
-    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
+    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_GAVE_UP)) {
         Err(std::io::ErrorKind::TimedOut.into())
+    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
+        Err(std::io::ErrorKind::WouldBlock.into())
     } else {
         Err(std::io::Error::other(format!(
             "{program} exited with {status}"
@@ -1514,8 +1515,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
 /// What to say of `err`, which asking for `action` ended with.
 fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
     match err.kind() {
-        // It was asked for all the same.
         std::io::ErrorKind::TimedOut => power_timeout_message(action),
+        std::io::ErrorKind::WouldBlock => power_earlier_message(action),
         _ => power_error_message(action, &err.to_string()),
     }
 }
@@ -1528,7 +1529,10 @@ fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
 /// logout-failed status, never a silent dismissal. A failure closes the
 /// flyout, which would cover the status with the bar at the top.
 fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> {
-    if let Some(waits_for) = m.power_waits_for() {
+    // A lock does no harm along with any other, or late. It waits for as long as it takes, and
+    // must not keep the user from logging out.
+    let is_lock = action == PowerAction::Lock;
+    if let Some(waits_for) = m.power_waits_for().filter(|_| !is_lock) {
         // That may still be done, and this one with it.
         m.status = Some(power_waiting_message(waits_for));
         return m.close_menu();
@@ -1545,7 +1549,9 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
                     tracing::warn!(%text, "a power action failed");
                 }
                 let mut power = power.lock().unwrap_or_else(|e| e.into_inner());
-                power.waits_for = None;
+                if !is_lock {
+                    power.waits_for = None;
+                }
                 // The menu may be gone by now.
                 if let Some(answers) = &power.answers {
                     let _ = answers.send(LauncherMsg::PowerAnswered(action, answer));
@@ -1556,7 +1562,9 @@ fn handle_power(m: &mut LauncherModel, action: PowerAction) -> Cmd<LauncherMsg> 
             let mut power = m.power.lock().unwrap_or_else(|e| e.into_inner());
             match thread.spawn(ask) {
                 Ok(_) => {
-                    power.waits_for = Some(action);
+                    if !is_lock {
+                        power.waits_for = Some(action);
+                    }
                     m.asked_power = true;
                     m.status = Some(power_waiting_message(action));
                 }
@@ -4161,7 +4169,7 @@ mod tests {
     }
 
     /// The session daemon is asked on a thread of its own. The menu can be used meanwhile, but
-    /// for another power action, and says that a late one may still happen.
+    /// for another power action, and says that it was given up.
     // Mutation check: run it in `update`; do not look at what is under way; say "Could not" of a
     // timeout.
     #[test]
@@ -4195,7 +4203,7 @@ mod tests {
         assert!(m.open);
         let status = m.status.clone().expect("a status line");
         assert!(status.contains("Suspend"), "{status}");
-        assert!(status.contains("may still happen"), "{status}");
+        assert!(status.contains("given up"), "{status}");
         assert!(!status.contains("Could not"), "{status}");
         assert_eq!(RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -4457,6 +4465,38 @@ mod tests {
         assert_eq!(fourth.status, None, "it is over");
     }
 
+    /// A lock may wait for as long as the session daemon hangs. It is no reason not to log out,
+    /// and whatever else is waited for is none not to lock.
+    // Mutation checks: have a lock take the line; have it wait for the line.
+    #[test]
+    fn a_lock_that_waits_holds_up_nothing_and_waits_for_nothing() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOCKS: AtomicU32 = AtomicU32::new(0);
+        fn hangs(_: &str, args: &[&str]) -> std::io::Result<()> {
+            if args == ["lock"] {
+                LOCKS.fetch_add(1, Ordering::SeqCst);
+            }
+            loop {
+                std::thread::park();
+            }
+        }
+        let (mut m, wm) = seeded();
+        m.open = true;
+        m.power_run = hangs;
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Lock));
+        assert_eq!(m.power_waits_for(), None);
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Suspend));
+        assert_eq!(m.power_waits_for(), Some(PowerAction::Suspend));
+        let _ = update(&mut m, LauncherMsg::Power(PowerAction::Lock));
+        assert_eq!(m.power_waits_for(), Some(PowerAction::Suspend));
+        let start = std::time::Instant::now();
+        while LOCKS.load(Ordering::SeqCst) < 2 {
+            assert!(start.elapsed().as_secs() < 20, "it was not asked for");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(wm.quits.get(), 0);
+    }
+
     #[test]
     fn power_cli_success_closes_the_menu() {
         let (mut m, wm) = seeded();
@@ -4530,23 +4570,21 @@ mod tests {
         let err = run_power_command(&late, &[]).expect_err("no answer");
         assert_eq!(
             power_failure(PowerAction::Lock, &err),
-            power_timeout_message(PowerAction::Lock)
+            power_earlier_message(PowerAction::Lock)
         );
-        // One that takes longer than the menu waits is left to it: it is refused once it is gone.
+        let given_up = stub(&dir, "given-up.sh", icedtea_contract::SESSION_CLI_GAVE_UP);
+        let err = run_power_command(&given_up, &[]).expect_err("no answer");
+        assert_eq!(
+            power_failure(PowerAction::Suspend, &err),
+            power_timeout_message(PowerAction::Suspend)
+        );
+        // It has a limit of its own, and the line is not free before it has ended.
         let slow = stub(&dir, "slow.sh", 0);
         let done = dir.join("done");
         let script = format!("#!/bin/sh\nsleep 2\n: > {}\n", done.display());
         std::fs::write(&slow, script).expect("stub script");
-        let err = run_power_command(&slow, &[]).expect_err("no answer");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(!done.exists(), "control");
-        for _ in 0..1000 {
-            if done.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(done.exists(), "it was ended");
+        run_power_command(&slow, &[]).expect("it ends well");
+        assert!(done.exists(), "it was not waited for");
         assert!(
             run_power_command(&dir.join("no-such-binary").to_string_lossy(), &[]).is_err(),
             "a missing binary is an io failure, never a panic"

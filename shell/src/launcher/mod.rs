@@ -549,9 +549,16 @@ fn power_name(action: PowerAction) -> &'static str {
     }
 }
 
-/// What to say if there was no answer in time: the session daemon has the request.
+/// What to say if there was no answer in time: the request is withdrawn.
 #[must_use]
 pub fn power_timeout_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("No answer to {name}. It was given up")
+}
+
+/// What to say if an earlier one of the same kind still waits, as somebody else's.
+#[must_use]
+pub fn power_earlier_message(action: PowerAction) -> String {
     let name = power_name(action);
     format!("No answer to {name} yet. It may still happen")
 }
@@ -563,40 +570,16 @@ pub fn power_waiting_message(action: PowerAction) -> String {
     format!("{name}: waiting for the session\u{2026}")
 }
 
-/// Run one [`power_argv`] command with an internal ~30s bound, so a slow
-/// or hung helper can never wedge the caller: the child is polled to exit,
-/// and on timeout a timed-out [`std::io::Error`] is returned. The helper is
-/// left to wait on, as its request is refused once it is gone: there is no
-/// more than one of each kind.
+/// Run one [`power_argv`] command to its end. It has a limit of its own, but for a lock.
 ///
 /// The sibling view calls this instead of spawning directly, so the
-/// argv contract ([`power_argv`]) and the execution bound live together in
+/// argv contract ([`power_argv`]) and the execution live together in
 /// the unit-testable core.
 pub(crate) fn run_power_command(
     program: &str,
     args: &[&str],
 ) -> std::io::Result<std::process::ExitStatus> {
-    use std::time::{Duration, Instant};
-    const BOUND: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
-    const POLL: Duration = Duration::from_millis(50);
-    let mut child = std::process::Command::new(program).args(args).spawn()?;
-    let deadline = Instant::now() + BOUND;
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(status),
-            None if Instant::now() >= deadline => {
-                let reaper = std::thread::Builder::new().name("launcher-power-reaper".into());
-                if let Err(err) = reaper.spawn(move || child.wait()) {
-                    tracing::warn!(%err, program, "nobody waits for its end");
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("{program} did not exit within {}s", BOUND.as_secs()),
-                ));
-            }
-            None => std::thread::sleep(POLL),
-        }
-    }
+    std::process::Command::new(program).args(args).status()
 }
 
 #[cfg(test)]
