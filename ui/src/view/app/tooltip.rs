@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::layout::{Align, Rect};
+use crate::text::WrapMode;
 use crate::view::PropName;
 use crate::view::builders::label;
 use crate::widgets::label::LabelExt;
@@ -166,6 +167,8 @@ fn build<Msg: Clone + 'static>(
     let view: Rc<dyn Fn() -> View<Msg>> = Rc::new(move || {
         label(&text)
             .wrap(true)
+            // A path or an address is one word.
+            .wrap_mode(WrapMode::WordChar)
             .max_width_chars(WRAP_CHARS)
             .halign(Align::Start)
             .valign(Align::Start)

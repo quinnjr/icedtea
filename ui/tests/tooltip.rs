@@ -196,12 +196,18 @@ fn a_tooltip_follows_its_text() {
         say(&"word ".repeat(40)),
         wait(600),
         ScriptStep::Capture,
+        // Mutation check: wrap between words alone.
+        say(&"/word".repeat(40)),
+        wait(600),
+        ScriptStep::Capture,
     ]);
     let width = |n| tip(&frames, n).map(|(l, _, r, _)| r - l);
     assert!(width(1) > width(0), "{:?} {:?}", width(0), width(1));
     assert_eq!(width(2), None);
     let (left, top, right, bottom) = tip(&frames, 3).expect("the long one");
     assert!(right - left > 250 && bottom - top > 40, "wrapped");
+    let (_, top, _, bottom) = tip(&frames, 4).expect("the one without a space");
+    assert!(bottom - top > 40, "wrapped in the word");
 }
 
 /// A text of one line is one line in its tooltip, whatever fraction of a px it is as wide as.
