@@ -2119,7 +2119,7 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
 /// The pinned view: a header (`Pinned` + the `All apps ›` toggle), then the
 /// pinned apps and the tile groups as tile grids (`#launcher_content`), then
 /// the empty-query sections (only when the query is empty and recency
-/// exists), then the All list. With nothing pinned the apps are the tiles
+/// exists), then the All list under a title of its own. With nothing pinned the apps are the tiles
 /// ([`all_tiles`]), and there is no list. In `Results` the same shape holds the
 /// matches.
 fn pinned_content(
@@ -2170,14 +2170,15 @@ fn pinned_content(
         .halign(Align::Fill)
         .spacing(TILE_GAP_PX),
     ];
+    let section_title = |title: &str| {
+        label(title)
+            .id(&format!("launcher_section_{title}"))
+            .class("section-title")
+            .halign(Align::Start)
+    };
     if m.query.trim().is_empty() {
         for section in m.sections() {
-            rows.push(
-                label(section.title)
-                    .id(&format!("launcher_section_{}", section.title))
-                    .class("section-title")
-                    .halign(Align::Start),
-            );
+            rows.push(section_title(section.title));
             // A per-section id prefix: the same app can list in both sections,
             // so a shared `"section"` prefix would still emit a duplicate id.
             let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
@@ -2191,6 +2192,10 @@ fn pinned_content(
         }
     }
     if !tiled {
+        // In `Results` the header is the title of this list.
+        if m.query.trim().is_empty() {
+            rows.push(section_title("All apps"));
+        }
         let all_rows: Vec<View<LauncherMsg>> = results
             .iter()
             .map(|result| result_row(m, result, RowKind::All, results, top))

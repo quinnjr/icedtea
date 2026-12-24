@@ -368,6 +368,32 @@ fn with_nothing_pinned_the_apps_are_a_tile_grid() {
     assert!(!has_id(&searched, "launcher_all_row_0"));
 }
 
+/// The list of all apps has a title of its own, or it reads as more of "Most used".
+// Mutation checks: leave the title out; put it below the list; show it over a search too.
+#[test]
+fn the_list_of_all_apps_has_its_own_title() {
+    let dir = app_dir();
+    let (mut model, _wm) = seeded_model(&dir);
+    let _ = launcher_view::update(
+        &mut model,
+        LauncherMsg::ActivateResult {
+            kind: ProviderKind::App,
+            id: "music".into(),
+        },
+    );
+    model.open();
+    let title = "launcher_section_All apps";
+    let all = probe(Theme::Dark, model);
+    let at = border_box_of(&all, title);
+    assert!(border_box_of(&all, "section_most_used_music").bottom() <= at.y);
+    assert!(at.bottom() <= border_box_of(&all, "launcher_all").y);
+
+    let (mut searching, _wm) = seeded_model(&dir);
+    let _ = launcher_view::update(&mut searching, LauncherMsg::SearchChanged("m".into()));
+    let searched = probe(Theme::Dark, searching);
+    assert!(has_id(&searched, "launcher_all") && !has_id(&searched, title));
+}
+
 /// Pinning the first app turns the tiles back into a list, in the open menu. It
 /// looks as it does when the menu opens with that app pinned.
 #[test]
