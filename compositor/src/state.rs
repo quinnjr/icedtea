@@ -3654,7 +3654,7 @@ impl State {
     ///
     /// Close is the palette's accent -- it is the destructive one and the
     /// one a user aims at without looking. The other two are the foreground
-    /// color at 40% alpha, which reads as a subdued chip against the band
+    /// color at 20% alpha, which reads as a subdued chip against the band
     /// whatever the palette is, without inventing two more color names the
     /// config has no field for.
     ///
@@ -3665,7 +3665,7 @@ impl State {
     fn button_colors(&self) -> [[f32; 4]; 3] {
         let fg = crate::render::hex_to_rgba(&self.config.appearance.palette.foreground);
         let accent = crate::render::hex_to_rgba(&self.config.appearance.palette.accent);
-        let chip = premultiply(fg, 0.4);
+        let chip = premultiply(fg, 0.2);
         [chip, chip, accent]
     }
 
