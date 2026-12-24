@@ -45,9 +45,6 @@ impl Saving {
     }
 }
 
-type Told = Box<dyn FnOnce(&[String]) + Send>;
-type Bar = Box<dyn Fn(&[String]) + Send>;
-
 #[derive(Default)]
 struct State {
     /// What the registry has, once that is known.
@@ -59,10 +56,6 @@ struct State {
     saving: Saving,
     /// It is to be read: at first, and whenever it was changed.
     is_old: bool,
-    /// Who takes the pins of the bar, once there are those that are stored.
-    bars: Vec<Told>,
-    /// Who takes them each time that a change of them was dropped.
-    bar: Option<Bar>,
     /// The menu that was opened last.
     menu: Option<InboxSender<LauncherMsg>>,
 }
@@ -111,18 +104,23 @@ impl State {
 pub struct MenuStore(Arc<(Mutex<State>, Condvar)>);
 
 impl MenuStore {
-    /// `connect` opens the registry, which is read at once.
+    /// `connect` opens the registry, which is read at once. `bar` is given the pins of the bar
+    /// whenever they are others than before, whether or not they can be saved.
     pub fn new(
         connect: impl Fn() -> Result<Registry, RegistryError> + Send + 'static,
+        bar: impl Fn(&[String]) + Send + 'static,
     ) -> MenuStore {
         let store = MenuStore::default();
         store.state().is_old = true;
-        let served = store.clone();
-        let spawned = std::thread::Builder::new()
-            .name("launcher-store".into())
-            .spawn(move || served.serve(connect));
+        let (served, told) = (store.clone(), store.clone());
+        let thread = |name: &str| std::thread::Builder::new().name(name.into());
+        let spawned = thread("launcher-store").spawn(move || served.serve(connect));
         if let Err(err) = spawned {
             tracing::error!(%err, "the menu has no pins, and saves none");
+        }
+        // Not by the one that serves, which the registry may hold up.
+        if let Err(err) = thread("launcher-bar").spawn(move || told.tell(bar)) {
+            tracing::error!(%err, "the bar has new pins only after the next login");
         }
         store
     }
@@ -151,33 +149,36 @@ impl MenuStore {
         Some(loaded)
     }
 
-    /// Have `bar` take the pins of the bar whenever a change of them is dropped.
-    pub fn set_bar(&self, bar: impl Fn(&[String]) + Send + 'static) {
-        self.state().bar = Some(Box::new(bar));
-    }
-
     /// Have what `now` has that `before` had not, for the next menu and in the registry.
     pub fn save(&self, before: &LauncherConfig, now: &LauncherConfig) {
         self.state().wanted.take_changes(before, now);
         self.has_changed();
     }
 
-    /// Add what a menu has that never had what is stored, and give `bar` the pins of the bar
-    /// that there are then.
-    pub fn join(&self, early: &LauncherConfig, bar: impl FnOnce(&[String]) + Send + 'static) {
-        if *early == LauncherConfig::default() {
-            return;
-        }
-        let mut state = self.state();
-        state.wanted.join(early);
-        if state.stored.is_none() {
-            state.bars.push(Box::new(bar));
-            return;
-        }
-        let pins = state.wanted.taskbar_pinned.clone();
-        drop(state);
+    /// Add what a menu has that never had what is stored.
+    pub fn join(&self, early: &LauncherConfig) {
+        self.state().wanted.join(early);
         self.has_changed();
-        bar(&pins);
+    }
+
+    /// Keep `bar` up to date, for ever. Whatever it does, no menu waits for it.
+    fn tell(&self, bar: impl Fn(&[String])) {
+        let mut told = None;
+        let mut state = self.state();
+        loop {
+            let now = &state.wanted.taskbar_pinned;
+            // Not before it is known what is stored: these replace what the bar has.
+            if state.stored.is_none() || told.as_ref() == Some(now) {
+                let woken = self.0.1.wait(state);
+                state = woken.unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let now = now.clone();
+            drop(state);
+            bar(&now);
+            told = Some(now);
+            state = self.state();
+        }
     }
 
     /// Keep what is known and what is stored the same, for ever.
@@ -241,6 +242,7 @@ impl MenuStore {
             state.terminal = Some(behavior.terminal);
         }
         let before = state.stored.replace(stored.clone());
+        self.has_changed();
         let ours = std::mem::replace(&mut state.wanted, stored);
         if let Some(before) = before {
             state.wanted.take_changes(&before, &ours);
@@ -248,12 +250,6 @@ impl MenuStore {
         }
         state.wanted.join(&ours);
         state.tell_menu(LauncherMsg::ConfigCame(Arc::new(state.loaded())));
-        let pins = state.wanted.taskbar_pinned.clone();
-        let bars = std::mem::take(&mut state.bars);
-        drop(state);
-        for bar in bars {
-            bar(&pins);
-        }
         Ok(())
     }
 
@@ -297,11 +293,7 @@ impl MenuStore {
                 take(&mut state.wanted, &stored);
                 let mut now = wanted.clone();
                 take(&mut now, &stored);
-                if now.taskbar_pinned != wanted.taskbar_pinned
-                    && let Some(bar) = &state.bar
-                {
-                    bar(&now.taskbar_pinned);
-                }
+                self.has_changed();
                 state.tell_menu(LauncherMsg::Dropped(Arc::new((wanted, now))));
             }
         }
@@ -358,7 +350,7 @@ mod tests {
 
     fn store(registry: &Registry) -> MenuStore {
         let registry = registry.clone();
-        MenuStore::new(move || Ok(registry.clone()))
+        MenuStore::new(move || Ok(registry.clone()), |_| {})
     }
 
     const LONG: Duration = Duration::from_secs(20);
@@ -549,32 +541,67 @@ mod tests {
     fn what_menus_did_without_the_stored_settings_is_added_to_them() {
         let (registry, state) = fake();
         state.store(HANGS, Ordering::SeqCst);
-        let store = store(&registry);
         let (told, bar) = mpsc::channel();
+        let direct = registry.clone();
+        let store = MenuStore::new(
+            move || Ok(direct.clone()),
+            move |pins| drop(told.send(pins.to_vec())),
+        );
         for id in ["one", "two"] {
-            let told = told.clone();
             let early = LauncherConfig {
                 taskbar_pinned: vec![id.to_string()],
                 recency: [("app".to_string(), (1, 1))].into(),
                 ..config(&[id])
             };
-            store.join(&early, move |pins| {
-                let _ = told.send(pins.to_vec());
-            });
+            store.join(&early);
         }
+        std::thread::sleep(Duration::from_millis(100));
         assert!(bar.try_recv().is_err(), "this would replace its pins");
         state.store(ANSWERS, Ordering::SeqCst);
         let (next, _) = open(&store);
         assert_eq!(next.pinned, ["stored", "one", "two"]);
         assert_eq!(next.recency["app"], (2, 2));
-        for _ in 0..2 {
-            let pins = bar.recv_timeout(LONG).expect("told");
-            assert_eq!(pins, ["one", "two"]);
-        }
-        store.join(&config(&["three"]), |_| {});
+        assert_eq!(bar.recv_timeout(LONG).expect("told"), ["one", "two"]);
+        store.join(&config(&["three"]));
         wait_for("it is never stored", || {
             let stored = LauncherConfig::load(&registry).expect("load");
             (stored.pinned == ["stored", "one", "two", "three"]).then_some(stored)
         });
+    }
+
+    /// The bar takes its time, as with a home directory that hangs, and the registry refuses a
+    /// pin meanwhile. No menu waits for the bar, and what it has in the end is what there is.
+    // Mutation checks: tell it with the state held; tell it from the menu as well.
+    #[test]
+    fn a_slow_bar_holds_up_no_menu_and_has_what_there_is_in_the_end() {
+        let (registry, _) = fake();
+        let (told, bar) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel::<()>();
+        let direct = registry.clone();
+        let store = MenuStore::new(
+            move || Ok(direct.clone()),
+            move |pins| {
+                let _ = told.send(pins.to_vec());
+                let _ = goes_on.recv();
+            },
+        );
+        assert_eq!(bar.recv_timeout(LONG).expect("told"), [""; 0]);
+        let start = Instant::now();
+        let (opened, inbox) = open(&store);
+        let with = |pins: Vec<String>| LauncherConfig {
+            taskbar_pinned: pins,
+            ..opened.clone()
+        };
+        let one = with(vec!["one".to_string()]);
+        store.save(&opened, &one);
+        let many = icedtea_registry::limits::MAX_LIST_LEN + 1;
+        store.save(&one, &with(vec!["app".to_string(); many]));
+        while !matches!(news(&inbox), Saving::Refused(_)) {}
+        assert_eq!(open(&store).0.taskbar_pinned.len(), 1);
+        assert!(start.elapsed() < Duration::from_secs(5), "it waited");
+        drop(go_on);
+        assert_eq!(bar.recv_timeout(LONG).expect("told"), ["one"]);
+        let more = bar.recv_timeout(Duration::from_millis(300));
+        assert!(more.is_err(), "{more:?}");
     }
 }

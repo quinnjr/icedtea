@@ -144,8 +144,9 @@ const CONFIG_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 /// does that again: a registry that is slow each time would have it do so for ever.
 const REPLACES: &str = "ICEDTEA_SHELL_REPLACES";
 
-/// Go by the settings that came late, in a bar that is at the edge `shown`.
-fn config_came_late(config: &Config, shown: panel::BarPosition, tx: &InboxSender<Msg>) {
+/// Go by the settings that came late, in a bar that is at the edge `shown`. Its pins come from
+/// the menu's store.
+fn config_came_late(config: &Config, shown: panel::BarPosition) {
     let wanted = panel::BarPosition::from(config.appearance.bar_position.as_str());
     if wanted != shown && std::env::var_os(REPLACES).is_none() {
         // The edge is that of the surface, and of all that opens from it.
@@ -160,7 +161,6 @@ fn config_came_late(config: &Config, shown: panel::BarPosition, tx: &InboxSender
             tracing::error!(%err, "cannot start again; the bar stays where it is");
         }
     }
-    let _ = tx.send(Msg::TaskbarPinsChanged(taskbar_pins(config)));
 }
 
 fn taskbar_pins(config: &Config) -> Vec<icedtea_shell::launcher::TaskbarPin> {
@@ -198,10 +198,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (inbox, tx) = Inbox::<Msg>::new()?;
     let width_tx = tx.clone();
     if let Some(late) = late {
-        let tx = tx.clone();
         std::thread::spawn(move || {
             if let Ok(config) = late.recv() {
-                config_came_late(&config, position, &tx);
+                config_came_late(&config, position);
             }
         });
     }
@@ -415,8 +414,6 @@ mod config_tests {
     use std::time::Duration;
 
     use icedtea_registry_schema::{Config, default_config};
-    use icedtea_shell::panel::{BarPosition, Msg};
-    use icedtea_ui::view::Inbox;
 
     fn stored() -> Config {
         let mut config = default_config();
@@ -426,7 +423,7 @@ mod config_tests {
 
     /// The bar comes up on the defaults, and has the settings of a registry that was silent or
     /// being started again when they come.
-    // Mutation check: do not keep the receiver; send no pins; read without a limit.
+    // Mutation check: do not keep the receiver; read without a limit.
     #[test]
     fn settings_that_come_late_are_gone_by_all_the_same() {
         let (at_once, none) = super::load_config(|| Ok(stored()), Duration::from_secs(20));
@@ -440,9 +437,6 @@ mod config_tests {
         answer.send(Ok(stored())).unwrap();
         let late = late.expect("it is waited for");
         let config = late.recv_timeout(Duration::from_secs(20)).expect("it came");
-        let (inbox, tx) = Inbox::<Msg>::new().expect("inbox");
-        super::config_came_late(&config, BarPosition::Bottom, &tx);
-        // Which has none, as there is no such app.
-        assert!(matches!(inbox.try_recv(), Some(Msg::TaskbarPinsChanged(_))));
+        assert_eq!(config, stored());
     }
 }
