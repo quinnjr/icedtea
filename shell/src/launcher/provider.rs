@@ -675,7 +675,12 @@ mod tests {
     /// The entries of the programs themselves, as of 2026: what they say differs from what one
     /// would think. (foot has no word on terminals but in its `GenericName`, both of Thunar's
     /// first two run `thunar`, and GIMP runs `gimp-3.0`.)
-    const ENTRIES: [(&str, &str); 6] = [
+    const ENTRIES: [(&str, &str); 7] = [
+        (
+            "firefox",
+            "Name=Firefox\nGenericName=Web Browser\nExec=firefox %u\n\
+             Keywords=Internet;WWW;Web;Explorer;",
+        ),
         (
             "foot",
             "Name=Foot\nGenericName=Terminal\nExec=foot\n\
@@ -711,7 +716,7 @@ mod tests {
 
     /// All of a name or of an app's command, the start of a name, the start of a word in it,
     /// all of a keyword, some of one, the middle of a word. Apps come before files, and those with
-    /// the keyword before a file whose name is not all of it.
+    /// the keyword, or it as a word in one, before a file whose name is not all of it.
     // Mutation checks: swap any two of the scores that follow each other; do not put files
     // last; leave out the generic name; count a command with an argument, or not one with a
     // version.
@@ -731,6 +736,9 @@ mod tests {
             "gimpel.txt",
             "thunar-list.txt",
             "file-list.txt",
+            "browser-notes.txt",
+            "web browser.txt",
+            "browser",
             "Terminal",
             "terminal.txt",
             "folders.txt",
@@ -760,14 +768,25 @@ mod tests {
             let ranked = rank_results(all.concat()).into_iter();
             ranked.take(5).map(|result| result.title).collect()
         };
-        let table: [(&str, &[&str]); 10] = [
+        let table: [(&str, &[&str]); 12] = [
+            (
+                "browser",
+                &[
+                    "browser",
+                    "Thunar File Manager",
+                    "Firefox",
+                    "browser-notes.txt",
+                    "web browser.txt",
+                ],
+            ),
+            ("web", &["Firefox", "web browser.txt"]),
             (
                 "file",
                 &[
                     "Thunar File Manager",
+                    "Thunar Preferences",
                     "file-list.txt",
                     "Bulk Rename",
-                    "Thunar Preferences",
                     "profile.txt",
                 ],
             ),
