@@ -10,4 +10,5 @@ Type=oneshot
 RemainAfterExit=yes
 RuntimeDirectory=icedtea-theming
 ExecStart=/usr/lib/icedtea/session-env start
-ExecStop=/usr/lib/icedtea/session-env stop
+# Also after a start that failed half way.
+ExecStopPost=/usr/lib/icedtea/session-env stop

@@ -20,6 +20,11 @@ offer() {
   fi
 }
 
+# What the manager has for it now, if anything.
+config_dirs() {
+  systemctl --user show-environment | grep '^XDG_CONFIG_DIRS=' || :
+}
+
 case "${1:-}" in
   start)
     : >"$undo"
@@ -32,12 +37,23 @@ case "${1:-}" in
     case ":${XDG_CONFIG_DIRS:-}:" in
       *":$ours:"*) ;;
       *)
-        echo "XDG_CONFIG_DIRS${XDG_CONFIG_DIRS:+=$XDG_CONFIG_DIRS}" >>"$undo"
+        # A value from environment.d shows again once ours is gone, with what the
+        # user has changed there since. Only one that was set in the manager
+        # itself, which taking it away shows, has to be put back.
+        before=$(config_dirs)
+        systemctl --user unset-environment XDG_CONFIG_DIRS
+        if [ "$(config_dirs)" = "$before" ]; then
+          echo XDG_CONFIG_DIRS >>"$undo"
+        else
+          echo "XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-}" >>"$undo"
+        fi
         systemctl --user set-environment "XDG_CONFIG_DIRS=$ours:${XDG_CONFIG_DIRS:-/etc/xdg}"
         ;;
     esac
     ;;
   stop)
+    # Nothing was set if the start did not get this far.
+    [ -e "$undo" ] || exit 0
     while IFS= read -r was; do
       case "$was" in
         *=*) systemctl --user set-environment "$was" ;;
