@@ -459,6 +459,8 @@ pub struct LauncherModel {
     power: PowerLine,
     /// What was asked for in this one, and is not answered yet, a lock as well.
     asked: Vec<PowerAction>,
+    /// What was asked for in this one, too, and is left to an earlier request.
+    left: Option<PowerAction>,
     /// Whether what the menus change can be saved.
     saving: Saving,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
@@ -666,6 +668,7 @@ impl LauncherModel {
             answers: None,
             power: PowerLine::default(),
             asked: Vec::new(),
+            left: None,
             saving: Saving::default(),
             file_open: Rc::new(xdg_open),
             on_persist: None,
@@ -1541,9 +1544,21 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             match answer {
                 // Unless another menu has asked, and this one was opened for something else, or
                 // it still waits for something.
-                Ok(()) if asked.is_some() && m.asked.is_empty() => return m.close(),
-                Ok(()) => {}
-                Err(text) => m.status = Some(text),
+                Ok(()) => {
+                    let was_left = m.left.take_if(|left| *left == action).is_some();
+                    if m.status == Some(power_earlier_message(action)) {
+                        m.status = None;
+                    }
+                    if (asked.is_some() || was_left) && m.asked.is_empty() {
+                        return m.close();
+                    }
+                }
+                Err(text) => {
+                    if asked.is_some() && text == power_earlier_message(action) {
+                        m.left = Some(action);
+                    }
+                    m.status = Some(text);
+                }
             }
             Cmd::None
         }
@@ -4518,6 +4533,34 @@ mod tests {
         while LOCKS.load(Ordering::SeqCst) < 2 {
             assert!(start.elapsed().as_secs() < 20, "it was not asked for");
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// An earlier request for the lock goes on, so the one of this menu has ended. Once the lock
+    /// comes, there is nothing left to say of it, nor to wait for.
+    // Mutation checks: leave the line; leave the menu; close also one that has not asked, or that
+    // waits for something else.
+    #[test]
+    fn a_lock_that_was_left_to_an_earlier_request_ends_the_wait_as_well() {
+        use PowerAction::{Lock, Suspend};
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            loop {
+                std::thread::park();
+            }
+        }
+        for (asks, closes) in [(&[Lock][..], true), (&[], false), (&[Lock, Suspend], false)] {
+            let (mut m, _) = seeded();
+            m.open = true;
+            m.power_run = hangs;
+            for ask in asks {
+                let _ = update(&mut m, LauncherMsg::Power(*ask));
+            }
+            let earlier = Err(power_earlier_message(Lock));
+            let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
+            assert_eq!(m.status, Some(power_earlier_message(Lock)));
+            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
+            assert_eq!(quits(&cmd), closes, "{asks:?}");
+            assert_eq!(m.status, None, "{asks:?}");
         }
     }
 
