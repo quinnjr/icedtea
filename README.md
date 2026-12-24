@@ -3,7 +3,7 @@
 A **Wayland desktop environment** for Linux, written in Rust.
 
 icedtea is a wlroots-based compositor together with the system services a
-desktop needs — clipboard, notifications, and a GTK4 settings & multi-monitor
+desktop needs — clipboard, notifications, and a settings & multi-monitor
 display app — built on [`wlr`](https://crates.io/crates/wlr), a safe Rust
 wrapper over wlroots 0.20.
 
@@ -15,7 +15,7 @@ wrapper over wlroots 0.20.
 | `icedtea-clipboard` | Headless clipboard-history daemon (`org.icedtea.Clipboard`). |
 | `icedtea-notifications` | Notification daemon serving `org.freedesktop.Notifications` + an `org.icedtea.Notifications` query/DND surface. |
 | `icedtea-session` | logind/seat daemon serving `org.icedtea.Session`: lock/suspend/hibernate/poweroff/reboot, idle→lock, and sleep + power-key inhibitors. |
-| `icedtea-settings` | GTK4 settings & multi-monitor display-manager app. |
+| `icedtea-settings` | Settings & multi-monitor display-manager app. |
 | `icedtea-shell` | Shell surfaces (taskbar) driving the compositor over D-Bus. |
 | `icedtea-ui` | Pure-Rust, GTK4-theme-compatible widget toolkit shared by settings and shell: CSS engine, layout, widgets, reactive view layer (no GTK). |
 | `icedtea-contract` | Shared IPC vocabulary (D-Bus names, wire types) every component depends on. |
@@ -40,7 +40,7 @@ cargo test -p icedtea-compositor
 ```
 
 The compositor requires system wlroots 0.20 (with XWayland headers for X11
-support); the settings and shell apps require GTK4.
+support). GTK is not needed: the settings and shell apps draw with `icedtea-ui`.
 
 ### Running in a window
 
