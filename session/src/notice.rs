@@ -13,6 +13,7 @@ use std::time::Duration;
 use icedtea_registry_schema::Power;
 use zbus::blocking::Connection;
 use zbus::connection::Builder;
+use zbus::message::{Flags, Message};
 use zbus::zvariant::Value;
 
 /// When the session is locked without anyone asking for it, by the settings that are in
@@ -369,9 +370,12 @@ pub enum Undone {
 
 /// Tell the user what became of the request for `member`, which is not for a lock.
 ///
+/// Whoever asked waits for this process to end, and a notification daemon may hang: it gets
+/// this one time what to show, and is not waited for.
+///
 /// # Errors
 ///
-/// When there is no notification daemon, or it does not answer.
+/// When there is no bus to send it on.
 pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     let name = match member {
         "PowerOff" => "Shut down",
@@ -397,7 +401,13 @@ pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
         text,
         stays: false,
     };
-    show(&open()?, Some(note), 0).map(|_| ())
+    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
+    let call = Message::method_call(PATH, "Notify")?
+        .destination(NAME)?
+        .interface(NAME)?
+        .with_flags(Flags::NoReplyExpected)?
+        .build(&content(note, 0))?;
+    bus.send(&call)
 }
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told
@@ -471,29 +481,37 @@ fn open() -> zbus::Result<Connection> {
 
 /// Replaces the one before, which is taken away for `None`. Returns the one that is shown then.
 fn show(bus: &Connection, note: Option<Note>, replaces: u32) -> zbus::Result<u32> {
-    let Some(Note { title, text, stays }) = note else {
+    let Some(note) = note else {
         return match bus.call_method(Some(NAME), PATH, Some(NAME), "CloseNotification", &replaces) {
             // It was dismissed.
             Ok(_) | Err(zbus::Error::MethodError(..)) => Ok(0),
             Err(err) => Err(err),
         };
     };
-    let (urgency, timeout) = if stays { (2, 0_i32) } else { (1, -1) };
-    let hints = HashMap::from([("urgency", Value::U8(urgency))]);
-    let actions: [&str; 0] = [];
-    let content = (
-        "icedtea",
-        replaces,
-        "dialog-warning",
-        title,
-        text,
-        &actions[..],
-        hints,
-        timeout,
-    );
+    let content = content(note, replaces);
     bus.call_method(Some(NAME), PATH, Some(NAME), "Notify", &content)?
         .body()
         .deserialize()
+}
+
+type Hints = HashMap<&'static str, Value<'static>>;
+type Content = (
+    &'static str,
+    u32,
+    &'static str,
+    String,
+    String,
+    Vec<&'static str>,
+    Hints,
+    i32,
+);
+
+/// What `Notify` takes.
+fn content(Note { title, text, stays }: Note, replaces: u32) -> Content {
+    let (urgency, timeout) = if stays { (2, 0) } else { (1, -1) };
+    let hints = HashMap::from([("urgency", Value::U8(urgency))]);
+    let (app, icon, actions) = ("icedtea", "dialog-warning", Vec::new());
+    (app, replaces, icon, title, text, actions, hints, timeout)
 }
 
 #[cfg(test)]

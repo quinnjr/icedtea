@@ -124,10 +124,6 @@ pub fn maximized_geometry(output: Rectangle, gap: i32) -> Rectangle {
     }
 }
 
-pub fn restored_geometry(original: Rectangle, _snapped: Rectangle) -> Rectangle {
-    original
-}
-
 /// Currently-unused public API: no production call site exists yet (the
 /// drag/snap-preview path in `state.rs` calls `snap_zone_for_point`
 /// directly rather than through this boolean wrapper). Retained for the
@@ -297,20 +293,6 @@ mod tests {
         assert!(
             y >= OUTPUT.y && y + 400 <= OUTPUT.y + OUTPUT.height,
             "y = {y}"
-        );
-    }
-
-    #[test]
-    fn restore_returns_original() {
-        let orig = Rectangle {
-            x: 10,
-            y: 10,
-            width: 200,
-            height: 100,
-        };
-        assert_eq!(
-            restored_geometry(orig, snapped_geometry(OUTPUT, SnapZone::Left, 8)),
-            orig
         );
     }
 

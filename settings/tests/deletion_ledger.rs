@@ -136,7 +136,7 @@ const DELETED_IDENTIFIERS: &[(&str, &str)] = &[
 /// `appearance.rs` 2 -> 15) and `displays/state.rs` grew by one (12 -> 13)
 /// when it was split further into `canvas.rs`/`controls.rs`.
 const MOVED_SUITES: &[(&str, usize)] = &[
-    ("src/pages/displays_canvas.rs", 9),
+    ("src/pages/displays_canvas.rs", 10),
     ("src/pages/displays/state.rs", 13),
     ("src/pages/workspaces.rs", 18),
     ("src/pages/keybindings.rs", 32),

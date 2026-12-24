@@ -215,26 +215,30 @@ pub fn set_enabled(st: &mut DisplaysState, on: bool) {
             st.edits[idx].mode = default_mode;
         }
     }
-    st.dirty = true;
+    st.dirty = state::is_edited(st);
     repopulate(st);
 }
 
 /// Make a `change` to the size of the head `idx`, and have the others keep to its edges.
 fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)) {
-    let (heads, before) = state::enabled_rects(st);
+    let before = state::enabled_rects(st);
+    let placed = st.placed.take().filter(|placed| placed.0 == before.0);
+    let placed = placed.unwrap_or(before);
     change(&mut st.edits[idx]);
-    st.dirty = true;
-    // Neither if it is off, nor if it had no size.
-    let Some(at) = heads.iter().position(|head| *head == idx) else {
+    let (heads, now) = state::enabled_rects(st);
+    // It had no size before.
+    if heads != placed.0 {
+        st.dirty = state::is_edited(st);
         return;
-    };
-    let (_, now) = state::enabled_rects(st);
-    let now = displays_canvas::resized(&before, at, now[at].w, now[at].h);
-    for ((head, before), now) in heads.into_iter().zip(before).zip(now) {
-        if (before.x, before.y) != (now.x, now.y) {
-            st.edits[head].position = Some((now.x.round() as i32, now.y.round() as i32));
+    }
+    let places = displays_canvas::arranged(&placed.1, &now);
+    for ((head, now), place) in heads.into_iter().zip(now).zip(places) {
+        if (now.x, now.y) != (place.x, place.y) {
+            st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
         }
     }
+    st.placed = Some(placed);
+    st.dirty = state::is_edited(st);
 }
 
 /// Pick `index` from the resolution list.
@@ -275,14 +279,14 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
     };
     if let Some(mode) = st.edits[idx].mode.as_mut() {
         mode.refresh_mhz = r;
-        st.dirty = true;
+        st.dirty = state::is_edited(st);
     } else if let Some(&(w, h)) = st.res_options.first() {
         st.edits[idx].mode = Some(ModeRequest {
             width: w,
             height: h,
             refresh_mhz: r,
         });
-        st.dirty = true;
+        st.dirty = state::is_edited(st);
     }
     repopulate(st);
 }
@@ -565,7 +569,7 @@ mod tests {
                 refresh_mhz: 60_000,
             })
         );
-        assert!(st.dirty);
+        assert!(!st.dirty, "it is off yet, and there is nothing to apply");
         assert_eq!(
             st.res_options,
             vec![(1920, 1080), (1280, 720)],
@@ -639,15 +643,15 @@ mod tests {
                 let expected = match off {
                     None => [(0, 0), (edge, 0), (edge + 1920, 0)],
                     Some(0) => [(0, 0), (1920, 0), (3840, 0)],
-                    // The last one was next to none before.
-                    _ => [(0, 0), (1920, 0), (edge + 1920, 0)],
+                    // The last one is next to none.
+                    _ => [(0, 0), (1920, 0), (3840, 0)],
                 };
                 assert_eq!(places, expected, "{off:?}");
             }
         }
     }
 
-    /// Mutation check: drop the `dirty = true` from `resize`; this fails.
+    /// Mutation check: drop the last `dirty = ` from `resize`; this fails.
     /// Restore.
     #[test]
     fn setting_a_scale_writes_it_and_dirties_the_page() {

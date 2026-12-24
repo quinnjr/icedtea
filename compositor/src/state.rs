@@ -77,6 +77,17 @@ pub struct OutputSurface {
     /// Defaults to `1.0` for the unit-test outputs built through [`Self::new`];
     /// `new_output` records the real applied scale on a live output.
     pub scale: f64,
+    /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
+    /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
+    pub settled: Option<(Rectangle, Rectangle, i32)>,
+}
+
+/// What a window that is maximized or snapped goes back to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Floating {
+    pub geometry: Rectangle,
+    /// Where it is snapped to, unless it is maximized.
+    pub snapped: Option<SnapZone>,
 }
 
 impl OutputSurface {
@@ -90,6 +101,7 @@ impl OutputSurface {
             usable: geometry,
             name: String::new(),
             scale: 1.0,
+            settled: None,
         }
     }
 }
@@ -767,8 +779,7 @@ struct Held {
 #[derive(Clone, Copy)]
 struct Loosened {
     was: Held,
-    maximized_from: Option<Rectangle>,
-    snapped_from: Option<Rectangle>,
+    floating: Option<Floating>,
 }
 
 /// How far the pointer has to go until a maximized or snapped window follows it.
@@ -819,27 +830,21 @@ pub struct State {
     /// results in at least one `frame` callback, not just that it compiles
     /// and doesn't panic.
     pub frames: u64,
-    /// Saved window geometries before fullscreen toggle, keyed by window ID.
-    /// Used to restore non-fullscreen geometry when exiting fullscreen.
-    ///
-    /// Kept separate from `snap_saved_geometry` (Task 11 review #2): both
-    /// `toggle_fullscreen` and `snap` used to share one `saved_geometry` map
-    /// keyed only by `WindowId`, so snapping a window and then
-    /// fullscreening it clobbered the pre-snap geometry with the snapped
-    /// one, and `snap_restore` after unfullscreening silently restored
-    /// nothing (it returns `Some(())` on a missing entry). Two independent
-    /// save slots per window means each feature's restore point survives
-    /// the other feature running in between.
+    /// Where a fullscreen window is once it no longer is, keyed by window ID. It
+    /// may be maximized or snapped there, and what changes that meanwhile
+    /// changes this; see [`Self::place`].
     pub fullscreen_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
-    /// Saved window geometry before a `snap`, keyed by window ID. Used by
-    /// `snap_restore`. See `fullscreen_saved_geometry`'s doc for why this is
-    /// a separate map.
-    pub snap_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
-    /// Saved window geometry before a maximize, keyed by window ID. Its own
-    /// slot for the same reason `fullscreen_saved_geometry` and
-    /// `snap_saved_geometry` are separate: maximizing a snapped window must
-    /// not clobber snap's restore point (review finding I5).
-    pub maximized_saved_geometry: HashMap<WindowId, icedtea_contract::Rectangle>,
+    /// Where a window was when it last floated, for as long as it is maximized
+    /// or snapped, in whatever order it became so. One that is neither has no
+    /// entry, and one that has an entry and is not maximized is snapped. It is
+    /// what every way back goes to: unmaximize, `snap:restore`, and a drag off
+    /// its place, which keeps the size of it.
+    pub floating: HashMap<WindowId, Floating>,
+    /// The boxes of the outputs that are gone, until their windows are on others.
+    gone_outputs: Vec<Rectangle>,
+    /// The output that each window was on as they were last placed. Outputs that change one after
+    /// the other lie over each other in between, and their boxes do not tell it then.
+    window_outputs: HashMap<WindowId, u32>,
     /// Alt-tab cycling state, driven by `apply_action("cycle:alt_tab")` and
     /// ended by `end_alt_tab` (see its doc for the chosen end condition --
     /// driving this from a real keyboard filter is task 5's job).
@@ -1639,8 +1644,9 @@ impl State {
             turns: 0,
             frames: 0,
             fullscreen_saved_geometry: HashMap::new(),
-            snap_saved_geometry: HashMap::new(),
-            maximized_saved_geometry: HashMap::new(),
+            floating: HashMap::new(),
+            gone_outputs: Vec::new(),
+            window_outputs: HashMap::new(),
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
@@ -2076,7 +2082,7 @@ impl State {
     /// moment a panel on output 1 committed while the pointer merely
     /// happened to be sitting over output 0. A window's own frame center
     /// is what actually names its output; mirrors
-    /// `migrate_windows_from`'s identical containment test.
+    /// `followed`'s identical containment test.
     fn output_for_window(&self, geometry: Rectangle) -> Option<u32> {
         let cx = geometry.x + geometry.width / 2;
         let cy = geometry.y + geometry.height / 2;
@@ -2105,9 +2111,9 @@ impl State {
     }
 
     /// Recompute every output's `usable` rect from its layer surfaces'
-    /// exclusive zones, then re-sync every maximized window whose target
-    /// rect actually changed so maximize immediately tracks the new
-    /// usable area.
+    /// exclusive zones, then have the windows follow what changed of any
+    /// output: see [`Self::settle_windows`]. A panel that redraws its clock
+    /// changes nothing, and costs no window a `configure` (review finding M4).
     ///
     /// Reset-then-fold: every output's `usable` starts back at `geometry`
     /// (a panel that shrank its zone, moved output, unmapped, or was
@@ -2118,33 +2124,6 @@ impl State {
     /// `fold_exclusive_zone` -- `exclusive <= 0` reserves nothing, per
     /// wlr-layer-shell's own definition (see [`LayerEntry::exclusive`]'s
     /// doc).
-    ///
-    /// Fullscreen windows are deliberately never touched here at all --
-    /// not filtered out after the fact, never in the affected set to
-    /// begin with -- because fullscreen geometry is defined to keep
-    /// `geometry`, never `usable` (`set_fullscreen_target`'s own doc), so
-    /// no exclusive-zone change this method makes could ever be relevant
-    /// to one; re-syncing them on every panel commit was pure waste
-    /// (review finding M4).
-    ///
-    /// A maximized window's target is only applied -- `set_geometry` +
-    /// `sync_window_to_scene` -- when it actually differs from the
-    /// window's current geometry (review finding M4): `set_geometry`
-    /// emits `WindowUpdated` unconditionally, so without this guard a
-    /// panel redrawing its clock once a second produced one D-Bus signal
-    /// and one client `configure` per maximized window, per panel frame,
-    /// with byte-identical geometry.
-    ///
-    /// Each maximized window's output is its own frame center's, not a
-    /// single pointer-derived one (review finding J1) -- see
-    /// `output_for_window`'s own doc for the multi-output regression this
-    /// closes.
-    ///
-    /// Windows are collected into a `Vec` before any is synced (review
-    /// pattern this crate already follows elsewhere, e.g.
-    /// `migrate_windows_from`): `sync_window_to_scene` reads `self`
-    /// broadly, so mutating `window_manager` while still mid-iteration
-    /// over it would not borrow-check.
     pub fn arrange_layers(&mut self) {
         self.fit_background();
         self.place_lock_notice();
@@ -2184,41 +2163,7 @@ impl State {
             self.configure_layer(id);
         }
 
-        let gap = self.config.appearance.snap_gap;
-        // N11: a maximized window that is minimized, or sitting on a
-        // workspace that is not the active one, is not on screen -- this
-        // sweep re-syncing it anyway did no visible harm by itself (nothing
-        // draws it), but it still emitted a `WindowUpdated` and warped its
-        // stored geometry to whatever `usable` happens to be *right now* on
-        // an output the user cannot see, which is wrong the moment the
-        // window is later shown again (unminimized, or its workspace
-        // switched to) with a panel layout that has since changed underfoot
-        // with no configure of its own. `continue` for both up front, same
-        // "not actually visible" test `windows_in_workspace` already uses.
-        let active_workspace = self.window_manager.active_workspace();
-        let affected: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| w.maximized && !w.minimized && w.workspace == active_workspace)
-            .map(|w| w.id)
-            .collect();
-        for id in affected {
-            let Some(w) = self.window_manager.get(id) else {
-                continue;
-            };
-            let Some(output_idx) = self.output_for_window(w.geometry) else {
-                continue;
-            };
-            let Some(output_geo) = self.outputs.get(&output_idx).map(|o| o.usable) else {
-                continue;
-            };
-            let target = layout::maximized_geometry(output_geo, gap);
-            if target == w.geometry {
-                continue;
-            }
-            let _ = self.window_manager.set_geometry(id, target);
-            self.sync_window_to_scene(id);
-        }
+        self.settle_windows();
         self.emit_pending();
 
         // Every output's `usable` rect was just recomputed, and that rect *is*
@@ -3053,7 +2998,7 @@ impl State {
     /// Re-home every [`LayerEntry`] whose `output` no longer names a live
     /// output (the [`NO_OUTPUT`] sentinel, or an index a since-removed
     /// output left behind) onto a surviving one -- the layer analogue of
-    /// [`Self::migrate_windows_from`], but pull rather than push: this
+    /// [`Self::settle_windows`] -- this
     /// scans every entry rather than only the ones a specific removed
     /// output owned, so the same sweep also recovers a surface that had
     /// no output *at all* when it was announced (review finding M5) the
@@ -3101,13 +3046,13 @@ impl State {
         for id in &orphaned {
             // Each entry re-homes to the output its own last-known
             // placement's frame center actually sits over (mirrors
-            // `migrate_windows_from`'s per-window containment test) --
+            // `followed`'s per-window containment test) --
             // *not* a single pointer-derived survivor for the whole batch
             // (M2: an unrelated panel commit elsewhere no longer decides
             // where a status bar on a hot-removed display ends up). A
             // surface with no placement yet (`last_configured: None`,
             // never configured) falls back to the lowest surviving index,
-            // same as `migrate_windows_from`'s own fallback.
+            // same as `followed`'s own fallback.
             let geometry =
                 self.layers
                     .get(id)
@@ -3233,78 +3178,125 @@ impl State {
         }
     }
 
-    /// Hot-remove semantics: every window whose frame center sat inside the
-    /// dead output's box (`dead`, captured by the caller before the entry
-    /// left `self.outputs`) is moved onto the surviving output with the
-    /// lowest index (clamped into its box, or centered if it does not fit
-    /// -- see the centering branch's own comment for F, task 8) and
-    /// re-synced. Called from `OutputHandler::destroyed`.
+    /// Have the windows of `output`, which is no more, go to another one as soon as the layout
+    /// is settled and there is one.
+    pub fn output_is_gone(&mut self, output: &OutputSurface) {
+        let settled = output.settled.map(|(geometry, ..)| geometry);
+        self.gone_outputs.push(settled.unwrap_or(output.geometry));
+    }
+
+    /// Have the windows follow their outputs, once any of those is another one than when this
+    /// was last done.
     ///
-    /// With no surviving output, this is a deliberate no-op: there is
-    /// nowhere to move a window to, and leaving geometry alone (rather than
-    /// clamping into an empty rect, which would collapse every affected
-    /// window to a single point) is the only choice that doesn't invent a
-    /// placement nothing asked for.
-    pub fn migrate_windows_from(&mut self, dead: Rectangle) {
-        let Some(survivor_idx) = self.outputs.keys().min().copied() else {
+    /// A window belongs to the output that its center is on, and keeps its place on it wherever
+    /// that goes, or on the first one if it is gone. If that is smaller, or the title bar would be
+    /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
+    /// anew, and what it goes back to follows like any other window.
+    fn settle_windows(&mut self) {
+        let gap = self.config.appearance.snap_gap;
+        let is_settled = |o: &OutputSurface| o.settled == Some((o.geometry, o.usable, gap));
+        let all_settled = self.gone_outputs.is_empty() && self.outputs.values().all(is_settled);
+        if self.outputs.is_empty() || all_settled {
             return;
-        };
-        let Some(survivor) = self.outputs.get(&survivor_idx).map(|o| o.geometry) else {
-            return;
-        };
-
-        let affected: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| {
-                let cx = w.geometry.x + w.geometry.width / 2;
-                let cy = w.geometry.y + w.geometry.height / 2;
-                dead.contains(cx, cy)
-            })
-            .map(|w| w.id)
-            .collect();
-
-        for id in affected {
-            let Some(w) = self.window_manager.get(id) else {
+        }
+        self.cancel_grab();
+        let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
+        let mut window_outputs = HashMap::new();
+        for id in ids {
+            let (Some(w), Some(below)) = (self.window_manager.get(id), self.placement(id)) else {
                 continue;
             };
-            let geometry = w.geometry;
-
-            // Preserve the window's offset from the dead output's origin,
-            // clamped so the frame fits inside the survivor's box. A frame
-            // wider/taller than the survivor itself is centered instead
-            // (task 8, F: a `max` bound below its `min` bound would panic
-            // `clamp`, and pinning it to the survivor's own origin drew it
-            // hard against one corner with all the overflow bleeding off a
-            // single edge -- centering spreads the unavoidable overflow
-            // symmetrically, which is what every other oversized-window
-            // placement in this crate already does). The subtraction below
-            // is total, not `clamp`ed -- an oversized frame legitimately
-            // produces a negative offset, and there is no bound to violate.
-            let new_x = if geometry.width >= survivor.width {
-                survivor.x + (survivor.width - geometry.width) / 2
-            } else {
-                (survivor.x + (geometry.x - dead.x))
-                    .clamp(survivor.x, survivor.x + survivor.width - geometry.width)
+            let (shown, is_maximized, is_fullscreen) = (w.geometry, w.maximized, w.fullscreen);
+            let floating = self.floating.get(&id).copied();
+            let was_on = self.window_outputs.get(&id).copied();
+            let Some((on, moved)) = self.followed(below, was_on) else {
+                continue;
             };
-            let new_y = if geometry.height >= survivor.height {
-                survivor.y + (survivor.height - geometry.height) / 2
-            } else {
-                (survivor.y + (geometry.y - dead.y))
-                    .clamp(survivor.y, survivor.y + survivor.height - geometry.height)
+            window_outputs.insert(id, on);
+            let output = &self.outputs[&on];
+            let place = match floating.map(|floating| floating.snapped) {
+                None if !is_maximized => moved,
+                // Its client may draw it smaller than its zone. That is no reason to ask again.
+                _ if is_settled(output) && moved == below => below,
+                Some(Some(zone)) => layout::snapped_geometry(output.usable, zone, gap),
+                _ => layout::maximized_geometry(output.usable, gap),
             };
-
-            self.window_manager.set_geometry(
-                id,
-                Rectangle {
-                    x: new_x,
-                    y: new_y,
-                    ..geometry
-                },
-            );
-            self.sync_window_to_scene(id);
+            if place != below {
+                self.place(id, place);
+            }
+            if is_fullscreen && let Some((on, _)) = self.followed(shown, was_on) {
+                let output = self.outputs[&on].geometry;
+                if output != shown {
+                    self.window_manager.set_geometry(id, output);
+                }
+            }
+            if let Some(floating) = floating
+                && let Some((_, geometry)) = self.followed(floating.geometry, was_on)
+            {
+                self.floating.insert(
+                    id,
+                    Floating {
+                        geometry,
+                        ..floating
+                    },
+                );
+            }
+            if self.window_manager.get(id).map(|w| w.geometry) != Some(shown) {
+                self.sync_window_to_scene(id);
+            }
+        }
+        self.window_outputs = window_outputs;
+        self.gone_outputs.clear();
+        for output in self.outputs.values_mut() {
+            output.settled = Some((output.geometry, output.usable, gap));
         }
         self.emit_pending();
+    }
+
+    /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,
+    /// and where it is on it now.
+    fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
+        let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
+        let has = |place: &Rectangle| place.contains(center.0, center.1);
+        let on = |place: fn(&OutputSurface) -> Option<Rectangle>| {
+            let outputs = self.outputs.iter();
+            let outputs = outputs.filter_map(|(on, o)| Some((*on, place(o).filter(has)?)));
+            outputs.min_by_key(|(on, _)| (Some(*on) != was_on, *on))
+        };
+        let settled = on(|o| o.settled.map(|(geometry, ..)| geometry));
+        let gone = self.gone_outputs.iter().copied().find(has);
+        let (on, was) = match (settled, gone) {
+            (Some((on, was)), _) => (on, was),
+            (None, Some(was)) => (*self.outputs.keys().min()?, was),
+            (None, None) => {
+                let first = *self.outputs.keys().min()?;
+                let on = on(|o| Some(o.geometry)).map_or(first, |(on, _)| on);
+                (on, self.outputs[&on].geometry)
+            }
+        };
+        let OutputSurface {
+            geometry: is,
+            usable,
+            ..
+        } = self.outputs[&on];
+        let (x, y) = (frame.x + is.x - was.x, frame.y + is.y - was.y);
+        let place = Rectangle { x, y, ..frame };
+        let is_smaller = is.width < was.width || is.height < was.height;
+        if !is_smaller && self.is_in_reach(place) {
+            return Some((on, place));
+        }
+        let (x, y) = Self::clamp_top_left(x, y, frame.width, frame.height, usable);
+        Some((on, Rectangle { x, y, ..frame }))
+    }
+
+    /// Whether enough of the title bar of a window at `frame` is where the pointer gets to it.
+    fn is_in_reach(&self, frame: Rectangle) -> bool {
+        let bar = crate::decoration::title_bar_rect(frame);
+        self.outputs.values().map(|o| o.usable).any(|on| {
+            let shows = (bar.x + bar.width).min(on.x + on.width) - bar.x.max(on.x);
+            let is_beside = shows < bar.width.min(2 * bar.height);
+            !is_beside && bar.y >= on.y && bar.y + bar.height <= on.y + on.height
+        })
     }
 
     /// Drain `window_manager.pending_events` onto `dbus_tx`. Must be called
@@ -4110,8 +4102,7 @@ impl State {
         self.wayland.forget(id);
         self.window_manager.remove_window(id);
         self.fullscreen_saved_geometry.remove(&id);
-        self.snap_saved_geometry.remove(&id);
-        self.maximized_saved_geometry.remove(&id);
+        self.floating.remove(&id);
         self.end_stale_grab();
         // The scene nodes went with `wayland.forget` above; this is their
         // CPU-side memo, and a window's title pixels must not outlive it
@@ -4471,6 +4462,8 @@ impl State {
         if w.fullscreen == target {
             return Some(());
         }
+        self.let_go_of(id);
+        let w = self.window_manager.get(id)?;
         // H1: resolved via the window's own frame center
         // (`output_for_window`), not the pointer -- this is reached from
         // client requests and `DbCommand::Fullscreen`, neither of which
@@ -4507,21 +4500,25 @@ impl State {
         self.set_maximized_target(id, target)
     }
 
-    /// Set maximized to an explicit `target`, computing and applying real
-    /// geometry (the output rect inset by `snap_gap`) with its own restore
-    /// slot, mirroring `set_fullscreen_target`.
+    /// Set maximized to an explicit `target`: the output rect inset by
+    /// `snap_gap`, or where the window last floated.
     ///
     /// Review finding I5: `toggle_maximized` used to flip a flag and emit,
     /// with no geometry and no configure -- the maximize button, the
     /// `MaximizeWindow` D-Bus method, and the client's own
     /// `xdg_toplevel.set_maximized` were all visual no-ops.
     pub fn set_maximized_target(&mut self, id: WindowId, target: bool) -> Option<()> {
+        if self.window_manager.get(id)?.maximized == target {
+            return Some(());
+        }
+        // It may be maximized again by this.
+        self.let_go_of(id);
         let w = self.window_manager.get(id)?;
         if w.maximized == target {
             return Some(());
         }
         // Maximize honors the usable area (panels' exclusive zones carve
-        // into it); fullscreen, just below, deliberately keeps the full
+        // into it); fullscreen, just above, deliberately keeps the full
         // `geometry` instead.
         //
         // H1: resolved via the window's own frame center
@@ -4532,19 +4529,52 @@ impl State {
             .output_for_window(geometry)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.usable)?;
-        self.window_manager.set_maximized(id, target)?;
         if target {
-            let current = self.window_manager.get(id)?.geometry;
-            self.maximized_saved_geometry.insert(id, current);
+            self.unfloat(id, None);
+            self.window_manager.set_maximized(id, true)?;
             let gap = self.config.appearance.snap_gap;
-            self.window_manager
-                .set_geometry(id, layout::maximized_geometry(output_geo, gap))?;
-        } else if let Some(saved) = self.maximized_saved_geometry.remove(&id) {
-            self.window_manager.set_geometry(id, saved)?;
+            self.place(id, layout::maximized_geometry(output_geo, gap));
+        } else {
+            self.float(id);
         }
         self.sync_window_to_scene(id);
         self.emit_pending();
         Some(())
+    }
+
+    /// Where window `id` is, or will be once it is no longer fullscreen.
+    fn placement(&self, id: WindowId) -> Option<Rectangle> {
+        let w = self.window_manager.get(id)?;
+        let below = self.fullscreen_saved_geometry.get(&id);
+        Some(below.copied().unwrap_or(w.geometry))
+    }
+
+    /// Have [`Self::placement`] be `geometry`.
+    fn place(&mut self, id: WindowId, geometry: Rectangle) {
+        match self.fullscreen_saved_geometry.get_mut(&id) {
+            Some(below) => *below = geometry,
+            None => {
+                self.window_manager.set_geometry(id, geometry);
+            }
+        }
+    }
+
+    /// Remember where window `id` floats, if it does, as it is about not to.
+    fn unfloat(&mut self, id: WindowId, snapped: Option<SnapZone>) {
+        if let Some(geometry) = self.placement(id) {
+            let floating = Floating { geometry, snapped };
+            self.floating.entry(id).or_insert(floating).snapped = snapped;
+        }
+    }
+
+    /// Have window `id` neither maximized nor snapped, where it last floated.
+    fn float(&mut self, id: WindowId) {
+        if self.window_manager.get(id).is_some_and(|w| w.maximized) {
+            self.window_manager.set_maximized(id, false);
+        }
+        if let Some(floating) = self.floating.remove(&id) {
+            self.place(id, floating.geometry);
+        }
     }
 
     /// Apply a client-requested maximize/unmaximize for `toplevel`, reporting
@@ -4554,6 +4584,9 @@ impl State {
     /// failed precondition such as no known output) tells the caller to
     /// answer with a bare configure instead, so the request is never left
     /// unanswered.
+    ///
+    /// Refused behind the lock, where nobody sees who covers the desktop. The
+    /// way back is not.
     ///
     /// Wired to `ToplevelHandler::request_maximize`.
     pub fn reconcile_maximized(
@@ -4568,6 +4601,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.maximized != target);
+        let changes = changes && !(target && self.session_locked);
         changes && self.set_maximized_target(id, target).is_some()
     }
 
@@ -4586,6 +4620,7 @@ impl State {
             .window_manager
             .get(id)
             .is_some_and(|w| w.fullscreen != target);
+        let changes = changes && !(target && self.session_locked);
         changes && self.set_fullscreen_target(id, target).is_some()
     }
 
@@ -4986,12 +5021,12 @@ impl State {
 
     /// Have everything on the desktop fit the outputs there are now.
     fn settle_outputs(&mut self, runtime: &wlr::Runtime) {
-        self.reclaim_offscreen_windows();
+        // A panel that comes here takes its space before the windows do.
+        self.resolve_orphaned_layers();
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
         self.emit_pending();
-        self.resolve_orphaned_layers();
         runtime.update_output_manager_state();
     }
 
@@ -5062,7 +5097,7 @@ impl State {
         self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
         if let Some(dead) = dead {
-            self.migrate_windows_from(dead.geometry);
+            self.output_is_gone(&dead);
         }
     }
 
@@ -5377,62 +5412,6 @@ impl State {
                 self.config.displays.push(entry);
             }
         }
-    }
-
-    /// Re-home any window whose frame center now sits outside every output's
-    /// box -- the aftermath of an output shrinking under an applied
-    /// output-management config. Each stranded window is clamped into the
-    /// lowest-index (survivor) output, mirroring
-    /// [`Self::migrate_windows_from`]'s placement. A no-op with no outputs.
-    fn reclaim_offscreen_windows(&mut self) {
-        let Some(survivor_idx) = self.outputs.keys().min().copied() else {
-            return;
-        };
-        let Some(survivor) = self.outputs.get(&survivor_idx).map(|o| o.geometry) else {
-            return;
-        };
-
-        let stranded: Vec<WindowId> = self
-            .window_manager
-            .windows()
-            .filter(|w| {
-                let cx = w.geometry.x + w.geometry.width / 2;
-                let cy = w.geometry.y + w.geometry.height / 2;
-                !self.outputs.values().any(|o| o.geometry.contains(cx, cy))
-            })
-            .map(|w| w.id)
-            .collect();
-
-        for id in stranded {
-            let Some(w) = self.window_manager.get(id) else {
-                continue;
-            };
-            let geometry = w.geometry;
-            let new_x = if geometry.width >= survivor.width {
-                survivor.x + (survivor.width - geometry.width) / 2
-            } else {
-                geometry
-                    .x
-                    .clamp(survivor.x, survivor.x + survivor.width - geometry.width)
-            };
-            let new_y = if geometry.height >= survivor.height {
-                survivor.y + (survivor.height - geometry.height) / 2
-            } else {
-                geometry
-                    .y
-                    .clamp(survivor.y, survivor.y + survivor.height - geometry.height)
-            };
-            self.window_manager.set_geometry(
-                id,
-                Rectangle {
-                    x: new_x,
-                    y: new_y,
-                    ..geometry
-                },
-            );
-            self.sync_window_to_scene(id);
-        }
-        self.emit_pending();
     }
 
     /// Spawn the wallpaper decode worker and wire up the receiving end of
@@ -6581,10 +6560,8 @@ impl State {
         (!name.is_empty()).then(|| name.to_string())
     }
 
-    /// Snap `id` to `zone` on the (first) output, saving its pre-snap
-    /// geometry so `snap_restore` can undo it.
-    /// Snap `id` to `zone` on the (first) output, saving its pre-snap
-    /// geometry so `snap_restore` can undo it. A no-op returning `None` when
+    /// Snap `id` to `zone` on the (first) output. It is no longer maximized
+    /// then. A no-op returning `None` when
     /// `behavior.snap_enabled` is off (review finding I3: the flag had no
     /// consumers, so a user who disabled snapping still got snapping from
     /// both the `snap:*` actions and the drag machine).
@@ -6594,24 +6571,23 @@ impl State {
         }
         let output_geo = self.usable_geo_for_pointer()?;
         let gap = self.config.appearance.snap_gap;
-        let current = self.window_manager.get(id)?.geometry;
-        self.snap_saved_geometry.entry(id).or_insert(current);
-        self.window_manager
-            .set_geometry(id, layout::snapped_geometry(output_geo, zone, gap))?;
+        self.let_go_of(id);
+        self.unfloat(id, Some(zone));
+        if self.window_manager.get(id)?.maximized {
+            self.window_manager.set_maximized(id, false);
+        }
+        self.place(id, layout::snapped_geometry(output_geo, zone, gap));
         self.sync_window_to_scene(id);
         Some(())
     }
 
-    /// Restore `id`'s geometry as it was before its most recent `snap`, if
-    /// any was saved. Deliberately *not* gated on `snap_enabled`: a window
+    /// Have `id` float where it last did, if it is snapped or maximized.
+    /// Deliberately *not* gated on `snap_enabled`: a window
     /// snapped before the flag was turned off must still be restorable.
     pub fn snap_restore(&mut self, id: WindowId) -> Option<()> {
-        if let Some(orig) = self.snap_saved_geometry.remove(&id) {
-            let snapped = self.window_manager.get(id)?.geometry;
-            let restored = layout::restored_geometry(orig, snapped);
-            self.window_manager.set_geometry(id, restored)?;
-            self.sync_window_to_scene(id);
-        }
+        self.let_go_of(id);
+        self.float(id);
+        self.sync_window_to_scene(id);
         Some(())
     }
 
@@ -6649,11 +6625,10 @@ impl State {
         let mut events: Vec<Event> = Vec::new();
 
         let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
-        if snapping(&cfg) != snapping(&self.config) {
-            // The window is back at its old place once the scene is synced, as it is next.
-            self.drag = input::DragMachine::new();
-            self.snap_preview = None;
-            self.sync_snap_preview();
+        if snapping(&cfg) != snapping(&self.config)
+            && let Some(id) = self.drag.window_id()
+        {
+            self.let_go_of(id);
         }
         let has_other_keys = cfg.keybindings != self.config.keybindings;
         let has_other_workspaces = cfg.workspace_names != self.config.workspace_names;
@@ -6871,12 +6846,9 @@ impl State {
         }
         let loosened = Loosened {
             was,
-            maximized_from: self.maximized_saved_geometry.remove(&id),
-            snapped_from: self.snap_saved_geometry.remove(&id),
+            floating: self.floating.remove(&id),
         };
-        // One that was snapped first and maximized then has not been free since before both.
-        let before = loosened.snapped_from.or(loosened.maximized_from);
-        let Rectangle { width, height, .. } = before.unwrap_or(frame);
+        let Rectangle { width, height, .. } = loosened.floating.map_or(frame, |to| to.geometry);
         let grab_offset = (x * width / frame.width.max(1), y.min(height - 1));
         self.drag.begin(id, grab_offset);
         let (x, y) = self.drag.move_to(pointer);
@@ -6906,12 +6878,13 @@ impl State {
             is_visible: self.window_manager.is_visible(w),
             is_fullscreen: w.fullscreen,
             is_maximized: w.maximized,
-            is_snapped: self.snap_saved_geometry.contains_key(&id),
+            is_snapped: self.floating.get(&id).is_some_and(|f| f.snapped.is_some()),
         })
     }
 
     /// A drag or a resize is over once something else decides where its window is, or whether
-    /// it is there at all: a key, its client, a command. What that says of it counts.
+    /// it is there at all: a key, its client, a command. What that says of it counts, and all
+    /// else of it is as before the grab.
     ///
     /// Whatever changes a window has it synced, and so this is asked there, but for one that
     /// is gone.
@@ -6920,10 +6893,27 @@ impl State {
         let Some(held) = self.held.filter(|held| grabbed == Some(held.id)) else {
             return;
         };
-        if self.held_as_it_is(held.id) == Some(held) {
+        let is = self.held_as_it_is(held.id);
+        if is == Some(held) {
             return;
         }
-        self.end_grab();
+        let place = |held: Held| {
+            let is_free = !(held.is_fullscreen || held.is_maximized || held.is_snapped);
+            (held.geometry, is_free)
+        };
+        if is.map(place) == Some(place(held)) {
+            // It is only out of sight.
+            self.cancel_grab();
+        } else {
+            self.end_grab();
+        }
+    }
+
+    /// End a drag or a resize of window `id`, as something else is about to place it.
+    fn let_go_of(&mut self, id: WindowId) {
+        if self.drag.window_id().or(self.resize.window_id()) == Some(id) {
+            self.cancel_grab();
+        }
     }
 
     fn end_grab(&mut self) {
@@ -6945,10 +6935,8 @@ impl State {
             before = Some(loosened.was.geometry);
             self.window_manager
                 .set_maximized(id, loosened.was.is_maximized);
-            let maximized = loosened.maximized_from.map(|from| (id, from));
-            self.maximized_saved_geometry.extend(maximized);
-            let snapped = loosened.snapped_from.map(|from| (id, from));
-            self.snap_saved_geometry.extend(snapped);
+            let floating = loosened.floating.map(|floating| (id, floating));
+            self.floating.extend(floating);
         }
         if let Some(geometry) = before {
             self.window_manager.set_geometry(id, geometry);
@@ -7021,6 +7009,13 @@ impl State {
     /// `arrange_layers_leaves_layer_focus_alone_and_unmap_clears_it`
     /// documents for a live keyboard device.
     fn begin_client_move(&mut self, id: WindowId) {
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client move request while the session is locked"
+            );
+            return;
+        }
         if !self.pointer_pressed {
             return;
         }
@@ -7104,6 +7099,13 @@ impl State {
     /// exactly the part of this method that stays testable without a live
     /// pointer.
     fn begin_client_resize(&mut self, id: WindowId, edges: wlr::Edges) {
+        if !self.client_grab_requests_allowed() {
+            tracing::debug!(
+                ?id,
+                "refusing a client resize request while the session is locked"
+            );
+            return;
+        }
         if !self.pointer_pressed {
             return;
         }
@@ -7197,9 +7199,14 @@ impl State {
     fn handle_pointer_release(&mut self, pointer: (i32, i32)) -> Option<()> {
         if self.resize.window_id().is_some() {
             let final_geometry = self.resize.geometry_for(pointer);
+            let (_, before) = self.resize.start()?;
             let id = self.resize.end()?;
             if let Some(geometry) = final_geometry {
                 self.window_manager.set_geometry(id, geometry)?;
+                if geometry != before {
+                    // Its size is the user's choice now, snapped or not.
+                    self.floating.remove(&id);
+                }
             }
             self.sync_window_to_scene(id);
             self.emit_pending();
@@ -7215,6 +7222,9 @@ impl State {
         self.sync_snap_preview();
         match self.drag.end() {
             input::DragResult::Snapped(zone) => {
+                // It did not float in between.
+                let floating = self.loosened.take().and_then(|loosened| loosened.floating);
+                self.floating.extend(floating.map(|to| (id, to)));
                 self.snap(id, zone)?;
             }
             input::DragResult::Moved => {
@@ -7539,9 +7549,9 @@ impl State {
     /// session unlocks -- the same hole finding F1 closed for
     /// `request_activate` and click-to-focus.
     ///
-    /// Split out of the two handlers, rather than inlined, so the policy has
-    /// one name and one definition. It is deliberately *not* unit tested:
-    /// with no `wlr::Runtime` attached both handlers bottom out in
+    /// Asked in `begin_client_move`/`begin_client_resize` themselves, so that it
+    /// holds for xdg and X11 clients alike. It is deliberately *not* unit tested:
+    /// with no `wlr::Runtime` attached both bottom out in
     /// `begin_client_move`'s own `pointer_position` guard (see its doc's
     /// "finding 6, testing" note), so a unit test can only ever re-state
     /// this one-line predicate back to itself -- it stays green with both
@@ -7800,31 +7810,10 @@ impl wlr::OutputHandler for State {
             height,
         };
         self.adopt_output(&runtime, output.id(), name, scale, fallback);
-        // A new output needs its own wallpaper node (if a decode has
-        // already landed) at this output's own size -- nothing else calls
-        // `sync_wallpaper_nodes` when the output set grows.
-        self.sync_wallpaper_nodes();
-
-        self.fit_background();
-        self.place_lock_notice();
-
-        // Existing windows (there are none at boot, but a hotplugged output
-        // is the same code path) need their geometry pushed at the new size.
-        self.sync_scene();
-        self.emit_pending();
-
-        // Review finding M5b: a layer surface announced before any output
-        // existed (parked under the `NO_OUTPUT` sentinel), or left behind
-        // by an output `destroyed` with no survivor at the time, gets its
-        // first (or next) real home and configure the moment any output
-        // -- this one -- exists.
-        self.resolve_orphaned_layers();
-
-        // Re-advertise the manager state so every bound
-        // `zwlr_output_manager_v1` client sees the new head (and any layout
-        // shift the connect caused) with a bumped serial. A no-op when no
-        // manager was created (`lib.rs::run` degrades gracefully).
-        runtime.update_output_manager_state();
+        // It needs its own wallpaper node, the windows and panels that had no
+        // output (review finding M5b) come to it, and every client of the
+        // output manager is to see it.
+        self.settle_outputs(&runtime);
 
         // M7: refresh the input mirrors against the new output set. The
         // cursor<->layout attachment itself is crate-owned (`create_seat`
@@ -7990,10 +7979,7 @@ impl wlr::OutputHandler for State {
         // a panic here aborts.
         if let Some(index) = self.output_ids.remove(&id) {
             if let Some(dead) = self.outputs.remove(&index) {
-                // Every window whose frame center sat on the dead output
-                // moves onto the survivor before anything else notices the
-                // output is gone.
-                self.migrate_windows_from(dead.geometry);
+                self.output_is_gone(&dead);
             }
             // The gone output's wallpaper node (if any) must go with it --
             // nothing else calls `sync_wallpaper_nodes` when the output set
@@ -8009,7 +7995,8 @@ impl wlr::OutputHandler for State {
             // undocked external display keeps being configured instead of
             // going silent forever.
             self.resolve_orphaned_layers();
-            self.place_lock_notice();
+            // Its windows follow.
+            self.arrange_layers();
         }
         // Re-advertise even when the id was unknown-to-us: the output is gone
         // from wlroots' layout regardless, and a bound manager client must
@@ -8139,11 +8126,8 @@ impl wlr::OutputHandler for State {
                     // `create_output` does.
                     surface.usable = geometry;
                 }
-                // A shrunken output can strand windows -- but `reclaim` judges
-                // containment against `self.outputs`, whose LATER heads still
-                // hold their pre-apply geometry until this loop reaches them
-                // (review finding #10). So it runs exactly once, after the
-                // whole batch has been re-derived, not per enabled head here.
+                // The windows follow once the whole batch has been re-derived
+                // (review finding #10), not per enabled head here.
             } else {
                 // Disabled. Guard (review finding #5): never let a config
                 // empty the active set. Refuse this disable when it would drop
@@ -8183,19 +8167,13 @@ impl wlr::OutputHandler for State {
             }
         }
 
-        // Now that EVERY head has been re-derived (review finding #10), re-home
-        // windows stranded off every output's box exactly once, judging
-        // containment against the fully-updated `self.outputs` rather than a
-        // half-updated one. Running it per enabled head inside the loop judged
-        // against later heads' stale pre-apply geometry.
-        self.reclaim_offscreen_windows();
-
-        // Recompute panel exclusive zones and maximized-window rects against
-        // the re-derived geometry. `resolve_orphaned_layers` below early-returns
-        // when nothing was orphaned, so a pure reposition/resize (which orphans
+        // Recompute panel exclusive zones and have the windows follow, now that
+        // EVERY head has been re-derived (review finding #10).
+        // `resolve_orphaned_layers` early-returns when nothing was orphaned, so a pure reposition/resize (which orphans
         // no layer) would otherwise leave `usable` stuck at the full box and
         // exclusive zones / maximized windows stale. Mirrors the
         // create_output -> arrange_layers -> sync sequence `new_output` runs.
+        self.resolve_orphaned_layers();
         self.arrange_layers();
 
         // Re-run the scene sequence a hotplug runs, so windows and layers
@@ -8203,7 +8181,6 @@ impl wlr::OutputHandler for State {
         self.sync_wallpaper_nodes();
         self.sync_scene();
         self.emit_pending();
-        self.resolve_orphaned_layers();
 
         // Persist: upsert these heads into `config.displays`, then write off-loop.
         let heads_to_persist: Vec<wlr::AppliedHead> = heads
@@ -8687,8 +8664,8 @@ impl wlr::ToplevelHandler for State {
         self.restage_opening(key, toplevel);
     }
 
-    /// Re-review: gated on the lock, like `request_activate` and the F1
-    /// click-to-focus path. `begin_client_move` runs both
+    /// Re-review: gated on the lock in `begin_client_move`, like
+    /// `request_activate` and the F1 click-to-focus path. That one runs both
     /// `WindowManager::focus` and `sync_focus_change`, so an
     /// `xdg_toplevel.move` arriving from a background client behind the lock
     /// screen would re-pick who owns the keyboard the instant the session
@@ -8699,19 +8676,12 @@ impl wlr::ToplevelHandler for State {
     /// `a_locked_session_refuses_a_client_move_request` (in
     /// `compositor/tests/compat_protocols.rs`), which drives this handler
     /// from a real client holding a real implicit pointer grab. Deleting the
-    /// gate below turns it red. The
+    /// gate there turns it red. The
     /// `client_grab_requests_allowed`-only unit test could not: with no
     /// runtime attached, `begin_client_move` returns at its
     /// `pointer_pressed`/`runtime()`/`window_at_point` guards long before
     /// `focus`, so a unit test cannot tell a refusal from those.
     fn request_move(&mut self, id: wlr::ToplevelId) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                "refusing a client move request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -8761,14 +8731,6 @@ impl wlr::ToplevelHandler for State {
     /// `a_locked_session_refuses_a_client_resize_request` asserts exactly
     /// that geometry, since focus would say nothing here.
     fn request_resize(&mut self, id: wlr::ToplevelId, edges: wlr::Edges) {
-        if !self.client_grab_requests_allowed() {
-            tracing::debug!(
-                ?id,
-                ?edges,
-                "refusing a client resize request while the session is locked"
-            );
-            return;
-        }
         let key = crate::wayland::ToplevelKey::new(id);
         let Some(window_id) = self.wayland.window_for(key) else {
             return;
@@ -9390,9 +9352,13 @@ impl wlr::ToplevelHandler for State {
         // restore slot and the reflect-back configure all come from
         // `set_maximized_target` -> `sync_window_to_scene`, whose seam pushes
         // `set_xwayland_surface_maximized` back to the client.
+        // Behind the lock as in `reconcile_maximized`.
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        if maximized && self.session_locked {
+            return;
+        }
         self.set_maximized_target(window_id, maximized);
     }
 
@@ -9400,6 +9366,9 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        if fullscreen && self.session_locked {
+            return;
+        }
         self.set_fullscreen_target(window_id, fullscreen);
     }
 
@@ -9407,6 +9376,10 @@ impl wlr::ToplevelHandler for State {
         let Some(&window_id) = self.xwayland_windows.get(&id) else {
             return;
         };
+        // It hands the focus to another window.
+        if self.session_locked {
+            return;
+        }
         self.set_minimized_and_reconcile(window_id, minimized);
     }
 
@@ -11385,8 +11358,8 @@ mod tests {
 
     /// Whatever else decides where a window is, or whether it is there, ends the drag or the
     /// resize of it, and has the last word. All else leaves them be.
-    // Mutation checks: ask it only when a window is synced, or only when one is closed; leave out
-    // any of what is held; hold the window as it was before a step of the resize or before its
+    // Mutation checks: ask it only when a window is synced, or only when one is closed; put the
+    // window back where it was before; leave out any of what is held; hold the window as it was before a step of the resize or before its
     // client drew it; leave the preview.
     #[test]
     fn a_grab_ends_when_something_else_places_its_window() {
@@ -11410,7 +11383,8 @@ mod tests {
             }),
             ("snapped in place", |state, id, _| {
                 let geometry = state.window_manager.get(id).unwrap().geometry;
-                state.snap_saved_geometry.insert(id, geometry);
+                let snapped = Some(SnapZone::Left);
+                state.floating.insert(id, Floating { geometry, snapped });
                 state.sync_window_to_scene(id);
             }),
             ("snapped", |state, id, _| {
@@ -11499,7 +11473,13 @@ mod tests {
                 }
                 assert_eq!(state.snap_preview.is_some(), !resizes, "{case}: control");
 
+                let before = state.window_manager.get(id).unwrap().geometry;
                 change(&mut state, id, other);
+                if *name == "placed" {
+                    let x = before.x + 1;
+                    let geometry = state.window_manager.get(id).unwrap().geometry;
+                    assert_eq!(geometry, Rectangle { x, ..before }, "{case}");
+                }
                 assert_eq!(state.snap_preview.is_none(), is_over || resizes, "{case}");
                 let grabbed = state.drag.window_id().or(state.resize.window_id());
                 assert_eq!(grabbed, (!is_over).then_some(id), "{case}");
@@ -11598,8 +11578,7 @@ mod tests {
             state.window_manager.set_geometry(id, floating).unwrap();
             place(&mut state, id);
             let is = |state: &State| {
-                let from = [&state.maximized_saved_geometry, &state.snap_saved_geometry];
-                let from = from.map(|from| from.get(&id).copied());
+                let from = state.floating.get(&id).copied();
                 (state.held_as_it_is(id).unwrap(), from)
             };
             let placed = is(&state);
@@ -11641,7 +11620,7 @@ mod tests {
                 };
                 assert_eq!(now.0.geometry, geometry, "{name}");
                 assert!(!now.0.is_maximized && !now.0.is_snapped, "{name}");
-                assert_eq!(now.1, [None, None], "{name}");
+                assert_eq!(now.1, None, "{name}");
                 // The next one had no place to be taken off.
                 let press = (geometry.x + 20, geometry.y + 5);
                 state.handle_pointer(PointerEvent::Press { id, pointer: press });
@@ -11650,6 +11629,232 @@ mod tests {
                 });
                 assert!(state.cancel_grab());
                 assert_eq!(is(&state), now, "{name}: cancelled later");
+            }
+        }
+    }
+
+    /// Where a window is, and where it floats, after any few of the things that place it. This
+    /// is the rule, and not how the code goes about it: a window floats, or is maximized or
+    /// snapped; it comes back to where it last floated; and it is fullscreen over any of that. A
+    /// drag or resize that does not end by the release never was.
+    // Mutation checks: remember anew at each of them, or at the snap of a drag that took it off
+    // its place; stay maximized when snapped; place a fullscreen window at once; keep a resized
+    // one snapped; leave the grab as it is for a key, for another setting, or when hidden.
+    #[test]
+    fn a_window_comes_back_to_where_it_last_floated() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Place {
+            Floats,
+            Maximized(Rectangle),
+            Snapped(Rectangle),
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Release,
+            Escape,
+            Setting,
+            Hide,
+            Maximize,
+            Snap,
+            Fullscreen,
+            Restore,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Maximize,
+            Snap,
+            Restore,
+            Fullscreen,
+            DragToEdge,
+            Drag(Then),
+            Resize(Then),
+        }
+        const ACTS: [Act; 21] = [
+            Act::Maximize,
+            Act::Snap,
+            Act::Restore,
+            Act::Fullscreen,
+            Act::DragToEdge,
+            Act::Drag(Then::Release),
+            Act::Drag(Then::Escape),
+            Act::Drag(Then::Setting),
+            Act::Drag(Then::Hide),
+            Act::Drag(Then::Maximize),
+            Act::Drag(Then::Snap),
+            Act::Drag(Then::Fullscreen),
+            Act::Drag(Then::Restore),
+            Act::Resize(Then::Release),
+            Act::Resize(Then::Escape),
+            Act::Resize(Then::Hide),
+            Act::Resize(Then::Maximize),
+            Act::Resize(Then::Snap),
+            Act::Resize(Then::Fullscreen),
+            Act::Resize(Then::Restore),
+            // Goes on until the release.
+            Act::Resize(Then::Setting),
+        ];
+        const OUTPUT: Rectangle = Rectangle {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        const TO: (i32, i32) = (500, 400);
+        let start = Rectangle {
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+
+        for run in 0..ACTS.len().pow(3) {
+            let acts = [0, 1, 2].map(|i| ACTS[run / ACTS.len().pow(i) % ACTS.len()]);
+            let (mut state, _rx) = state_with_output(OUTPUT.width, OUTPUT.height);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            state.window_manager.set_geometry(id, start).unwrap();
+            let (mut place, mut floating, mut is_fullscreen) = (Place::Floats, start, false);
+
+            for (step, act) in acts.into_iter().enumerate() {
+                let case = format!("{:?}", &acts[..=step]);
+                let maximized = |state: &State| {
+                    let gap = state.config.appearance.snap_gap;
+                    Place::Maximized(layout::maximized_geometry(OUTPUT, gap))
+                };
+                let snapped = |state: &State, zone| {
+                    let gap = state.config.appearance.snap_gap;
+                    Place::Snapped(layout::snapped_geometry(OUTPUT, zone, gap))
+                };
+                let frame = match place {
+                    Place::Floats => floating,
+                    Place::Maximized(frame) | Place::Snapped(frame) => frame,
+                };
+                let press = (frame.x + frame.width / 2, frame.y + 10);
+                let is_maximized = matches!(place, Place::Maximized(_));
+                let then = match act {
+                    Act::Maximize => {
+                        state.toggle_maximized(id).unwrap();
+                        place = match place {
+                            Place::Maximized(_) => Place::Floats,
+                            _ => maximized(&state),
+                        };
+                        None
+                    }
+                    Act::Snap => {
+                        state.snap(id, SnapZone::Right).unwrap();
+                        place = snapped(&state, SnapZone::Right);
+                        None
+                    }
+                    Act::Restore => {
+                        state.snap_restore(id).unwrap();
+                        place = Place::Floats;
+                        None
+                    }
+                    Act::Fullscreen => {
+                        state.toggle_fullscreen(id).unwrap();
+                        is_fullscreen = !is_fullscreen;
+                        None
+                    }
+                    // There is no title bar, and a client may do neither.
+                    Act::DragToEdge | Act::Drag(_) | Act::Resize(_) if is_fullscreen => None,
+                    Act::Resize(_) if is_maximized => None,
+                    Act::DragToEdge => {
+                        let edge = (2, 400);
+                        state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                        state.handle_pointer(PointerEvent::Motion { pointer: TO });
+                        state.handle_pointer(PointerEvent::Motion { pointer: edge });
+                        state.handle_pointer(PointerEvent::Release { pointer: edge });
+                        place = snapped(&state, SnapZone::Left);
+                        None
+                    }
+                    Act::Drag(then) => {
+                        state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                        for pointer in [(480, 390), TO] {
+                            state.handle_pointer(PointerEvent::Motion { pointer });
+                        }
+                        assert_eq!(state.drag.window_id(), Some(id), "{case}");
+                        Some((then, TO))
+                    }
+                    Act::Resize(then) => {
+                        let edges = input::ResizeEdges {
+                            right: true,
+                            ..Default::default()
+                        };
+                        let pointer = (press.0 + 40, press.1);
+                        state.resize.begin(id, edges, frame, press);
+                        state.held = state.held_as_it_is(id);
+                        state.handle_pointer(PointerEvent::Motion { pointer });
+                        assert_ne!(state.window_manager.get(id).unwrap().geometry, frame);
+                        Some((then, pointer))
+                    }
+                };
+                if let Some((then, pointer)) = then {
+                    let resizes = matches!(act, Act::Resize(_));
+                    let mut is_let_go = false;
+                    match then {
+                        Then::Release => is_let_go = true,
+                        Then::Escape => assert!(state.cancel_grab(), "{case}"),
+                        Then::Setting => {
+                            let mut config = state.config.clone();
+                            config.appearance.snap_gap += 1;
+                            state.apply_config(config);
+                            is_let_go = resizes;
+                        }
+                        Then::Hide => {
+                            state.set_minimized_and_reconcile(id, true).unwrap();
+                            state.set_minimized_and_reconcile(id, false).unwrap();
+                        }
+                        Then::Maximize => {
+                            state.set_maximized_target(id, true).unwrap();
+                            if !is_maximized {
+                                place = maximized(&state);
+                            }
+                        }
+                        Then::Snap => {
+                            state.snap(id, SnapZone::Right).unwrap();
+                            place = snapped(&state, SnapZone::Right);
+                        }
+                        Then::Fullscreen => {
+                            state.toggle_fullscreen(id).unwrap();
+                            is_fullscreen = true;
+                        }
+                        Then::Restore => {
+                            state.snap_restore(id).unwrap();
+                            place = Place::Floats;
+                        }
+                    }
+                    let grabbed = state.drag.window_id().or(state.resize.window_id());
+                    assert_eq!(grabbed.is_some(), is_let_go, "{case}");
+                    state.handle_pointer(PointerEvent::Release { pointer });
+                    if is_let_go {
+                        place = Place::Floats;
+                        floating = if resizes {
+                            let width = frame.width + 40;
+                            Rectangle { width, ..frame }
+                        } else {
+                            let left = frame.width / 2 * floating.width / frame.width;
+                            Rectangle {
+                                x: TO.0 - left,
+                                y: TO.1 - 10,
+                                ..floating
+                            }
+                        };
+                    }
+                }
+
+                let w = state.window_manager.get(id).unwrap();
+                let (is, shown) = match place {
+                    Place::Floats => ((false, false), floating),
+                    Place::Maximized(frame) => ((true, false), frame),
+                    Place::Snapped(frame) => ((false, true), frame),
+                };
+                let shown = if is_fullscreen { OUTPUT } else { shown };
+                assert_eq!(state.shown_geometry(w), shown, "{case}");
+                assert_eq!(w.geometry, shown, "{case}");
+                assert_eq!(w.fullscreen, is_fullscreen, "{case}");
+                let held = state.held_as_it_is(id).unwrap();
+                assert_eq!((held.is_maximized, held.is_snapped), is, "{case}");
             }
         }
     }
@@ -11945,7 +12150,10 @@ mod tests {
                 false,
             ),
         ];
-        for (name, change, drags, cycles) in cases {
+        for ((name, change, drags, cycles), resizes) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let (tx, _rx) = crossbeam_channel::unbounded();
             let mut state = State::new(default_config(), tx);
             state.outputs.insert(
@@ -11960,29 +12168,32 @@ mod tests {
             let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
             let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
 
-            state.drag.begin(a, (5, 5));
-            let right = input::ResizeEdges {
-                right: true,
-                ..Default::default()
-            };
-            state.resize.begin(a, right, DEFAULT_GEO, (5, 5));
+            if resizes {
+                let right = input::ResizeEdges {
+                    right: true,
+                    ..Default::default()
+                };
+                state.resize.begin(a, right, DEFAULT_GEO, (5, 5));
+            } else {
+                state.drag.begin(a, (5, 5));
+                state.snap_preview = Some(Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 500,
+                    height: 800,
+                });
+            }
             state.alt_tab.start(vec![a, b]);
-            state.snap_preview = Some(Rectangle {
-                x: 0,
-                y: 0,
-                width: 500,
-                height: 800,
-            });
-            assert!(state.resize.window_id().is_some());
 
             let mut cfg = state.config.clone();
             change(&mut cfg);
             let events = state.apply_reloaded_config(cfg.clone());
 
             assert_eq!(state.config, cfg, "{name}");
+            let drags = drags && !resizes;
             assert_eq!(state.drag.window_id().is_some(), drags, "{name}");
             assert_eq!(state.snap_preview.is_some(), drags, "{name}");
-            assert!(state.resize.window_id().is_some(), "{name}");
+            assert_eq!(state.resize.window_id().is_some(), resizes, "{name}");
             assert_eq!(state.alt_tab.is_active(), cycles, "{name}");
             let ended = |event: &Event| {
                 matches!(event, Event::AltTabState(AltTabState { active: false, .. }))
@@ -12356,32 +12567,23 @@ mod tests {
         assert_eq!(w.geometry, original);
     }
 
-    /// I5: maximize's restore slot is independent of snap's, exactly like
-    /// fullscreen's -- snapping between maximize and unmaximize must not
-    /// clobber either restore point.
+    /// A window that is maximized below its being fullscreen fits the space there is for it
+    /// once it is not fullscreen any more, and covers the output until then.
+    // Mutation check: give it that place at once.
     #[test]
-    fn maximize_and_snap_keep_independent_restore_points() {
+    fn a_fullscreen_window_stays_so_as_the_space_below_it_changes() {
         let (mut state, _rx) = state_with_output(1000, 800);
-        let original = Rectangle {
-            x: 40,
-            y: 50,
-            width: 300,
-            height: 200,
-        };
-        let id = state.window_manager.add_window("app", "t", 1, original);
-        state.window_manager.focus(id).unwrap();
-
-        state.snap(id, SnapZone::Left).unwrap();
-        let snapped = state.window_manager.get(id).unwrap().geometry;
+        let output = state.outputs[&0].geometry;
+        let id = state.window_manager.add_window("app", "t", 1, DEFAULT_GEO);
         state.set_maximized_target(id, true).unwrap();
-        state.set_maximized_target(id, false).unwrap();
-        assert_eq!(
-            state.window_manager.get(id).unwrap().geometry,
-            snapped,
-            "unmaximize returns to the snapped geometry"
-        );
-        state.snap_restore(id).unwrap();
-        assert_eq!(state.window_manager.get(id).unwrap().geometry, original);
+        state.set_fullscreen_target(id, true).unwrap();
+        state.config.appearance.snap_gap += 5;
+        state.arrange_layers();
+        assert_eq!(state.window_manager.get(id).unwrap().geometry, output);
+        state.set_fullscreen_target(id, false).unwrap();
+        let gap = state.config.appearance.snap_gap;
+        let expected = layout::maximized_geometry(output, gap);
+        assert_eq!(state.window_manager.get(id).unwrap().geometry, expected);
     }
 
     /// I5: `MaximizeWindow` over D-Bus is not a visual no-op any more, and
@@ -13026,10 +13228,9 @@ mod tests {
         state.snap(id, SnapZone::Left).unwrap();
         state.set_maximized_target(id, true).unwrap();
         state.set_fullscreen_target(id, true).unwrap();
-        assert!(state.snap_saved_geometry.contains_key(&id));
+        assert!(state.floating.contains_key(&id));
         state.request_close(id);
-        assert!(!state.snap_saved_geometry.contains_key(&id));
-        assert!(!state.maximized_saved_geometry.contains_key(&id));
+        assert!(!state.floating.contains_key(&id));
         assert!(!state.fullscreen_saved_geometry.contains_key(&id));
     }
 
@@ -14613,8 +14814,9 @@ mod tests {
                 height: 200,
             },
         );
-        let dead = state.outputs.remove(&1).expect("output 1").geometry;
-        state.migrate_windows_from(dead);
+        let dead = state.outputs.remove(&1).expect("output 1");
+        state.output_is_gone(&dead);
+        state.arrange_layers();
         let w = state.window_manager.get(id).expect("window survives");
         let survivor = state.outputs[&0].geometry;
         assert!(
@@ -14625,49 +14827,264 @@ mod tests {
         );
     }
 
-    /// Task 8, F: a window too wide for the survivor used to pin flush to
-    /// the survivor's origin on that axis (`new_x = survivor.x`), bleeding
-    /// all of the overflow off the right/bottom edge. Centering spreads it
-    /// symmetrically instead -- negative on both edges rather than zero on
-    /// one and everything on the other.
+    /// Outputs that move, change their size, are turned, go and come, in any order: each window
+    /// stays on its output, at its place there if that is no smaller, and within reach. One that
+    /// is maximized, snapped or fullscreen has the output's measures, and what it goes back to
+    /// follows as well. The windows of one that is gone go to the first there is, or wait for it.
+    // Mutation checks: leave any of the kinds, or what they go back to, where they are; go by
+    // where the outputs are now, or by their boxes alone; do not bring in those of a smaller output, or those
+    // whose title bar is above all; forget one that is gone while there is none.
     #[test]
-    fn an_oversized_migrated_window_is_centered_not_corner_pinned() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
-        state.create_output(
-            0,
-            Rectangle {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-            },
-        );
-        let id = state.window_manager.add_window(
-            "app",
-            "t",
-            1,
-            Rectangle {
-                x: 900,
-                y: 50,
-                width: 1000,
-                height: 800,
-            },
-        );
-        let dead = state
-            .outputs
-            .remove(&1)
-            .map(|o| o.geometry)
-            .unwrap_or(Rectangle {
-                x: 800,
-                y: 0,
-                width: 800,
-                height: 600,
-            });
-        state.migrate_windows_from(dead);
-        let w = state.window_manager.get(id).expect("window");
-        // centered: x = 0 + (800 - 1000)/2 = -100 (symmetric overflow), not pinned to 0.
-        assert_eq!(w.geometry.x, (800 - 1000) / 2);
+    fn windows_follow_their_outputs() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            // The left one gets smaller, and the right one moves up to it.
+            Scale,
+            ScaleBack,
+            Swap,
+            Below,
+            Turn,
+            // One after the other, as with a mode.
+            Grow,
+            Unplug(usize),
+            Plug(usize),
+        }
+        const CHANGES: [Change; 10] = [
+            Change::Scale,
+            Change::ScaleBack,
+            Change::Swap,
+            Change::Below,
+            Change::Turn,
+            Change::Grow,
+            Change::Unplug(0),
+            Change::Unplug(1),
+            Change::Plug(0),
+            Change::Plug(1),
+        ];
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        let start = [rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)];
+        // Where it floats, and what else it is.
+        let kinds = [
+            ("floats on the left", rect(100, 100, 400, 300), 0),
+            ("floats on the right", rect(1800, 206, 400, 300), 1),
+            ("floats across, on the left", rect(1000, 300, 500, 300), 0),
+            ("floats across, on the right", rect(1150, 300, 500, 300), 1),
+            ("floats above", rect(1500, -20, 400, 300), 1),
+            ("large", rect(1290, 5, 1260, 790), 1),
+            ("snapped", rect(1700, 100, 400, 300), 1),
+            ("maximized", rect(1750, 150, 400, 300), 1),
+            ("fullscreen", rect(1600, 200, 400, 300), 1),
+            ("fullscreen over maximized", rect(1650, 250, 400, 300), 1),
+            ("fullscreen over snapped", rect(1650, 250, 400, 300), 1),
+        ];
+        for run in 0..CHANGES.len().pow(3) {
+            let count = CHANGES.len();
+            let changes = [0, 1, 2].map(|i| CHANGES[run / count.pow(i) % count]);
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = State::new(default_config(), tx);
+            let gap = state.config.appearance.snap_gap;
+            state.create_output(0, start[0]);
+            state.create_output(1, start[1]);
+            state.arrange_layers();
+            // The number of each output while it is there, and its box.
+            let mut outputs = [(Some(0), start[0]), (Some(1), start[1])];
+            let mut next = 2;
+            let mut windows = Vec::new();
+            for (name, floating, on) in kinds {
+                let id = state.window_manager.add_window("app", name, 1, floating);
+                let snaps = name.contains("snapped");
+                if snaps {
+                    state.snap(id, SnapZone::Left).unwrap();
+                    // The pointer is on none, so it was snapped on the first.
+                    let there = layout::snapped_geometry(start[1], SnapZone::Left, gap);
+                    state.window_manager.set_geometry(id, there).unwrap();
+                }
+                if name.contains("maximized") {
+                    state.set_maximized_target(id, true).unwrap();
+                }
+                if name.contains("fullscreen") {
+                    state.set_fullscreen_target(id, true).unwrap();
+                }
+                windows.push((name, id, floating, on));
+            }
+            let in_reach = |outputs: &[(Option<u32>, Rectangle)], w: Rectangle| {
+                outputs.iter().filter(|(on, _)| on.is_some()).any(|(_, o)| {
+                    let shows = (w.x + w.width).min(o.x + o.width) - w.x.max(o.x);
+                    shows >= 50 && w.y >= o.y && w.y + 28 <= o.y + o.height
+                })
+            };
+
+            for (step, change) in changes.into_iter().enumerate() {
+                let case = format!("{:?}", &changes[..=step]);
+                let was = outputs;
+                match change {
+                    Change::Scale => {
+                        outputs[0].1 = rect(0, 0, 853, 533);
+                        outputs[1].1 = rect(853, 0, 1280, 800);
+                    }
+                    Change::ScaleBack => {
+                        outputs[0].1 = start[0];
+                        outputs[1].1 = start[1];
+                    }
+                    Change::Swap => {
+                        outputs[1].1.x = 0;
+                        outputs[1].1.y = 0;
+                        outputs[0].1.x = outputs[1].1.width;
+                        outputs[0].1.y = 0;
+                    }
+                    Change::Below => {
+                        outputs[1].1.x = 0;
+                        outputs[1].1.y = outputs[0].1.y + outputs[0].1.height;
+                    }
+                    Change::Turn => {
+                        let turned = outputs[1].1;
+                        outputs[1].1 = rect(turned.x, turned.y, turned.height, turned.width);
+                    }
+                    Change::Grow => {
+                        outputs[0].1 = rect(0, 0, 1920, 1080);
+                        let left = outputs[0].0.and_then(|on| state.outputs.get_mut(&on));
+                        if let Some(left) = left {
+                            left.geometry = outputs[0].1;
+                            state.arrange_layers();
+                        }
+                        outputs[1].1.x = 1920;
+                        outputs[1].1.y = 0;
+                    }
+                    Change::Unplug(i) => {
+                        let gone = outputs[i].0.take();
+                        if let Some(gone) = gone.and_then(|on| state.outputs.remove(&on)) {
+                            state.output_is_gone(&gone);
+                        }
+                    }
+                    Change::Plug(i) => {
+                        if outputs[i].0.is_none() {
+                            outputs[i].0 = Some(next);
+                            state.create_output(next, outputs[i].1);
+                            next += 1;
+                        }
+                    }
+                }
+                for (on, geometry) in outputs {
+                    if let Some(output) = on.and_then(|on| state.outputs.get_mut(&on)) {
+                        output.geometry = geometry;
+                    }
+                }
+                state.arrange_layers();
+                if outputs == was {
+                    continue;
+                }
+
+                let first = outputs.iter().enumerate();
+                let first = first.filter_map(|(i, (on, _))| Some((on.as_ref()?, i)));
+                let Some((_, first)) = first.min() else {
+                    continue;
+                };
+                for (name, id, floating, on) in &mut windows {
+                    let case = format!("{case}, {name}");
+                    let from = was[*on].1;
+                    if outputs[*on].0.is_none() {
+                        *on = first;
+                    }
+                    let to = outputs[*on].1;
+                    let below = state.placement(*id).unwrap();
+                    let back = state.floating.get(id).map_or(below, |f| f.geometry);
+                    assert!(in_reach(&outputs, back), "{case}: {back:?}");
+                    let shrinks = to.width < from.width || to.height < from.height;
+                    let moved = rect(
+                        floating.x + to.x - from.x,
+                        floating.y + to.y - from.y,
+                        floating.width,
+                        floating.height,
+                    );
+                    if !shrinks && in_reach(&outputs, moved) {
+                        assert_eq!(back, moved, "{case}");
+                    } else {
+                        // All of it, if there is room.
+                        assert!(back.x >= to.x && back.y >= to.y, "{case}: {back:?}");
+                        let spare = |place: i32, size: i32, from: i32, all: i32| {
+                            place == from || place + size <= from + all
+                        };
+                        assert!(spare(back.x, back.width, to.x, to.width), "{case}");
+                        assert!(spare(back.y, back.height, to.y, to.height), "{case}");
+                        assert_eq!((back.width, back.height), (moved.width, moved.height));
+                    }
+                    *floating = back;
+                    if name.contains("snapped") {
+                        let there = layout::snapped_geometry(to, SnapZone::Left, gap);
+                        assert_eq!(below, there, "{case}");
+                    } else if name.contains("maximized") {
+                        assert_eq!(below, layout::maximized_geometry(to, gap), "{case}");
+                    }
+                    let shown = state.window_manager.get(*id).unwrap().geometry;
+                    let is_fullscreen = name.contains("fullscreen");
+                    let expected = if is_fullscreen { to } else { below };
+                    assert_eq!(shown, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A change of one output ends a resize, as if it had not begun, and leaves a window on
+    /// another one be: also one that its client draws smaller than the zone it is snapped to.
+    // Mutation checks: go on with the resize; lay out all that is snapped.
+    #[test]
+    fn an_output_that_moves_takes_only_its_own_windows_along() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        let place = |x| Rectangle {
+            x,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        state.create_output(1, place(1000));
+        state.arrange_layers();
+        let snapped = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+        state.snap(snapped, SnapZone::Left).unwrap();
+        let drawn = wlr::Box2D {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 500,
+        };
+        state.adopt_drawn_size(snapped, drawn);
+        let before = state.window_manager.get(snapped).unwrap().geometry;
+        assert_eq!(before.width, 400);
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        state.new_toplevel(key, "b", "B", 1);
+        let resized = state.wayland.window_for(key).unwrap();
+        let geometry = Rectangle {
+            x: 1200,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        state.window_manager.set_geometry(resized, geometry);
+        let edges = input::ResizeEdges {
+            right: true,
+            ..Default::default()
+        };
+        state.resize.begin(resized, edges, geometry, (1500, 200));
+        state.held = state.held_as_it_is(resized);
+        let pointer = (1600, 200);
+        state.handle_pointer(PointerEvent::Motion { pointer });
+
+        state.outputs.get_mut(&1).unwrap().geometry = place(1500);
+        state.arrange_layers();
+        let geometry = |id| state.window_manager.get(id).unwrap().geometry;
+        assert_eq!(geometry(snapped), before);
+        let expected = Rectangle {
+            x: 1700,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        assert_eq!(geometry(resized), expected);
+        assert_eq!(state.resize.window_id(), None);
     }
 
     #[test]
@@ -14694,8 +15111,9 @@ mod tests {
                 height: 200,
             },
         );
-        let dead = state.outputs.remove(&0).expect("output 0").geometry;
-        state.migrate_windows_from(dead); // zero outputs left: must not panic, must not move
+        let dead = state.outputs.remove(&0).expect("output 0");
+        state.output_is_gone(&dead);
+        state.arrange_layers(); // zero outputs left: must not panic, must not move
         assert_eq!(state.window_manager.get(id).expect("w").geometry.x, 10);
     }
 
@@ -15205,7 +15623,7 @@ mod tests {
     }
 
     /// M5a: an entry orphaned by its output being removed is re-homed onto
-    /// a surviving output -- the layer analogue of `migrate_windows_from`.
+    /// a surviving output -- the layer analogue of `settle_windows`.
     #[test]
     fn resolve_orphaned_layers_rehomes_onto_a_surviving_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -16293,6 +16711,76 @@ mod tests {
         );
     }
 
+    /// Behind the lock no client covers the desktop, or hands the focus on. It may still leave
+    /// what it is in, and all of it goes again once the session is unlocked.
+    // Mutation checks: leave any of the checks out; refuse the way back.
+    #[test]
+    fn a_client_does_not_change_the_desktop_behind_the_lock() {
+        use wlr::{SeatHandler as _, ToplevelHandler as _};
+        type Ask = fn(&mut State, wlr::XwaylandSurfaceId, bool);
+        type Is = fn(&crate::window::Window) -> bool;
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        let asks: [(&str, Ask, Is, bool); 5] = [
+            (
+                "maximize, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_maximized(key, on);
+                },
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, xdg",
+                |state, _, on| {
+                    let key = crate::wayland::ToplevelKey::for_test(1);
+                    state.reconcile_fullscreen(key, on);
+                },
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "maximize, X11",
+                |state, sid, on| state.xwayland_request_maximize(sid, on),
+                |w| w.maximized,
+                true,
+            ),
+            (
+                "fullscreen, X11",
+                |state, sid, on| state.xwayland_request_fullscreen(sid, on),
+                |w| w.fullscreen,
+                true,
+            ),
+            (
+                "minimize, X11",
+                |state, sid, on| state.xwayland_request_minimize(sid, on),
+                |w| w.minimized,
+                false,
+            ),
+        ];
+        for (name, ask, is, leaves) in asks {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.window_manager.add_window("b", "B", 2, DEFAULT_GEO);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let sid = wlr::XwaylandSurfaceId::dangling_for_test();
+            state.xwayland_windows.insert(sid, id);
+            state.window_manager.focus(id).unwrap();
+            let is_so = |state: &State| is(state.window_manager.get(id).unwrap());
+
+            state.session_lock_changed(true);
+            ask(&mut state, sid, true);
+            assert!(!is_so(&state), "{name}");
+            assert_eq!(state.focused_id(), Some(id), "{name}");
+            state.session_lock_changed(false);
+            ask(&mut state, sid, true);
+            assert!(is_so(&state), "{name}, unlocked");
+            state.session_lock_changed(true);
+            ask(&mut state, sid, false);
+            assert_eq!(is_so(&state), !leaves, "{name}, back");
+        }
+    }
+
     /// Finding F1, the Xwayland half: `_NET_ACTIVE_WINDOW` is gated on the
     /// lock for exactly the same reason, and by the same early return.
     ///
@@ -17330,15 +17818,10 @@ mod tests {
         }
     }
 
-    /// N11: `arrange_layers`' maximized re-sync loop must skip a maximized
-    /// window that is minimized, or sitting on a workspace that is not the
-    /// active one -- neither is actually on screen, so warping its stored
-    /// geometry to whatever `usable` happens to be right now (on an output
-    /// the user cannot see) is wrong the moment it is shown again with a
-    /// panel layout that has since changed underfoot with no configure of
-    /// its own.
+    /// A maximized window that is minimized, or on another workspace, follows as well: nothing
+    /// lays it out when it is shown again.
     #[test]
-    fn arrange_layers_skips_hidden_maximized_windows_in_the_resync() {
+    fn a_hidden_maximized_window_follows_its_output() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(icedtea_registry_schema::default_config(), tx);
         state.config.appearance.snap_gap = 0;
@@ -17372,7 +17855,6 @@ mod tests {
             .window_manager
             .set_minimized(minimized_id, true)
             .unwrap();
-        let geo_before_min = state.window_manager.get(minimized_id).unwrap().geometry;
 
         // A maximized window on workspace 1, while workspace 0 stays active.
         let other_ws_id = state.window_manager.add_window(
@@ -17391,24 +17873,17 @@ mod tests {
             .window_manager
             .set_maximized(other_ws_id, true)
             .unwrap();
-        let geo_before_ws = state.window_manager.get(other_ws_id).unwrap().geometry;
 
-        // A panel maps, changing `usable` -- the trigger that would have
-        // re-synced every maximized window before N11.
+        // A panel maps, changing `usable`.
         let panel_id = wlr::LayerSurfaceId::dangling_for_test();
         state.layers.insert(panel_id, top_panel_entry(30, true));
         state.arrange_layers();
 
-        assert_eq!(
-            state.window_manager.get(minimized_id).unwrap().geometry,
-            geo_before_min,
-            "a minimized maximized window must not be re-synced while hidden"
-        );
-        assert_eq!(
-            state.window_manager.get(other_ws_id).unwrap().geometry,
-            geo_before_ws,
-            "a maximized window on an inactive workspace must not be re-synced while hidden"
-        );
+        for id in [minimized_id, other_ws_id] {
+            let geometry = state.window_manager.get(id).unwrap().geometry;
+            assert_eq!(geometry, state.outputs[&0].usable);
+            assert_eq!(geometry.height, 570);
+        }
     }
 
     /// I3, second half: a surface anchored to all four edges with a `0x0`
@@ -18671,7 +19146,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_offscreen_windows_clamps_stranded_window_onto_survivor() {
+    fn a_window_off_all_outputs_is_brought_in() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         // Single 800x600 output at origin: a window centered at (1400,300)
@@ -18698,7 +19173,7 @@ mod tests {
             },
         );
 
-        state.reclaim_offscreen_windows();
+        state.arrange_layers();
 
         let geo = state.window_manager.get(id).expect("window").geometry;
         assert!(
@@ -18708,7 +19183,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_offscreen_windows_leaves_onscreen_window_untouched() {
+    fn a_window_within_reach_is_left_alone() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = State::new(default_config(), tx);
         state.create_output(
@@ -18728,7 +19203,7 @@ mod tests {
         };
         let id = state.window_manager.add_window("a", "A", 1, onscreen);
 
-        state.reclaim_offscreen_windows();
+        state.arrange_layers();
 
         assert_eq!(
             state.window_manager.get(id).expect("window").geometry,

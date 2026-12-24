@@ -578,6 +578,7 @@ pub fn power_waiting_message(action: PowerAction) -> String {
 }
 
 /// Run one [`power_argv`] command to its end. It has a limit of its own, but for a lock.
+/// What it says on stderr comes with it.
 ///
 /// The sibling view calls this instead of spawning directly, so the
 /// argv contract ([`power_argv`]) and the execution live together in
@@ -585,8 +586,11 @@ pub fn power_waiting_message(action: PowerAction) -> String {
 pub(crate) fn run_power_command(
     program: &str,
     args: &[&str],
-) -> std::io::Result<std::process::ExitStatus> {
-    std::process::Command::new(program).args(args).status()
+) -> std::io::Result<std::process::Output> {
+    // Its log goes where that of the shell goes.
+    let mut command = std::process::Command::new(program);
+    let command = command.args(args).stdout(std::process::Stdio::inherit());
+    command.output()
 }
 
 #[cfg(test)]

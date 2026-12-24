@@ -6,6 +6,8 @@
 //! [`Rect`]s so the fit/hit-test/snap logic is unit-testable without a display.
 //! [`super::displays`] wraps `cairo`/`GtkGestureDrag` around it.
 
+use std::cmp::Ordering;
+
 /// An axis-aligned rectangle in an unspecified 2-D space (layout pixels for the
 /// model side, canvas pixels once mapped through a [`View`]). `f64` throughout
 /// so scaling never rounds mid-computation.
@@ -170,50 +172,104 @@ fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
     (x_candidates, y_candidates)
 }
 
-/// The outputs `all` once the one `at` has another size: those beyond its right edge or its
-/// lower one go along with that edge, and all others stay. One that this puts over another, or
-/// next to none, goes where [`snap`] would have it, as near as there is room.
+/// Where the outputs that the user `placed` go as they have the sizes of `now`, in the same order.
 ///
-/// An output has whole pixels, and so have these.
-pub fn resized(all: &[Rect], at: usize, width: f64, height: f64) -> Vec<Rect> {
+/// Those next to each other stay so, at the same edges and as far along them as before. One for
+/// which there is no room there, or that would be next to none, goes where [`snap`] would have
+/// it, as near as there is room. One that was next to none stays where it is, if there is room.
+/// The upper left corner of them all stays as well.
+///
+/// It goes by nothing else, so that going back to a size goes back to its places. An output has
+/// whole pixels, and so have these.
+pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
     let whole = |r: &Rect| Rect::new(r.x, r.y, r.w.floor(), r.h.floor());
-    let before: Vec<Rect> = all.iter().map(whole).collect();
-    let mut now = before.clone();
-    let was = before[at];
-    (now[at].w, now[at].h) = (width.floor(), height.floor());
-    let (wider, higher) = (now[at].w - was.w, now[at].h - was.h);
-    for rect in &mut now {
-        if rect.x >= was.x + was.w {
-            rect.x += wider;
+    let before: Vec<Rect> = placed.iter().map(whole).collect();
+    let sized = |i: usize, x, y| Rect::new(x, y, now[i].w.floor(), now[i].h.floor());
+    // As one reads them, so that it does not matter who comes first in the list.
+    let mut left: Vec<usize> = (0..before.len()).collect();
+    left.sort_by(|a, b| {
+        let key = |i: &usize| [before[*i].y, before[*i].x, before[*i].h, before[*i].w];
+        key(a).partial_cmp(&key(b)).unwrap_or(Ordering::Equal)
+    });
+    let mut there: Vec<(usize, Rect)> = Vec::new();
+    while !left.is_empty() {
+        let is_near = |i: &usize, (o, _): &(usize, Rect)| before[*i].meets(&before[*o]).is_some();
+        let next = left
+            .iter()
+            .position(|i| there.iter().any(|o| is_near(i, o)));
+        let i = left.remove(next.unwrap_or(0));
+        let was = before[i];
+        let mut places: Vec<Rect> = there
+            .iter()
+            .filter(|o| is_near(&i, o))
+            .map(|(o, to)| {
+                let from = before[*o];
+                let size = sized(i, 0.0, 0.0);
+                let along = |was: f64, from: f64, to: f64| to + was - from;
+                let (mut x, mut y) = (along(was.x, from.x, to.x), along(was.y, from.y, to.y));
+                if was.x == from.x + from.w {
+                    x = to.x + to.w;
+                } else if was.x + was.w == from.x {
+                    x = to.x - size.w;
+                } else if was.y == from.y + from.h {
+                    y = to.y + to.h;
+                } else if was.y + was.h == from.y {
+                    y = to.y - size.h;
+                }
+                sized(i, x, y)
+            })
+            .collect();
+        let is_alone = places.is_empty();
+        if is_alone {
+            places.push(sized(i, was.x, was.y));
         }
-        if rect.y >= was.y + was.h {
-            rect.y += higher;
+        // The user may have some lie over each other.
+        let is_over = |o: usize| before[o].meets(&was) == Some(Meets::Over);
+        let fits = |place: &Rect| {
+            let meets = |(o, to): &(usize, Rect)| place.meets(to).map(|how| (*o, how));
+            let meets: Vec<(usize, Meets)> = there.iter().filter_map(meets).collect();
+            (is_alone || !meets.is_empty())
+                && meets
+                    .iter()
+                    .all(|(o, how)| *how == Meets::Beside || is_over(*o))
+        };
+        let place = places.iter().copied().find(|place| fits(place));
+        let others: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
+        let place = place.or_else(|| nearest_fit(places[0], &others));
+        there.push((i, place.unwrap_or(places[0])));
+    }
+    there.sort_by_key(|(i, _)| *i);
+    let mut all: Vec<Rect> = there.into_iter().map(|(_, to)| to).collect();
+    if let (Some(from), Some(to)) = (content_bounds(&before), content_bounds(&all)) {
+        for rect in &mut all {
+            rect.x += from.0 - to.0;
+            rect.y += from.1 - to.1;
         }
     }
-    // The one that the user looks at is the last to move.
-    for i in (0..all.len()).filter(|i| *i != at).chain([at]) {
-        let others = |all: &[Rect]| [&all[..i], &all[i + 1..]].concat();
-        if fits(&before[i], &others(&before)) && !fits(&now[i], &others(&now)) {
-            now[i] = nearest_fit(now[i], &others(&now)).unwrap_or(now[i]);
+    all
+}
+
+/// How two outputs meet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meets {
+    Over,
+    /// They share a part of an edge, and not only a corner.
+    Beside,
+}
+
+impl Rect {
+    fn meets(&self, o: &Rect) -> Option<Meets> {
+        // How far the two reach into each other; less than 0 is a gap.
+        let x = (self.x + self.w).min(o.x + o.w) - self.x.max(o.x);
+        let y = (self.y + self.h).min(o.y + o.h) - self.y.max(o.y);
+        if x > 0.0 && y > 0.0 {
+            return Some(Meets::Over);
         }
+        ((x == 0.0 && y > 0.0) || (y == 0.0 && x > 0.0)).then_some(Meets::Beside)
     }
-    now
 }
 
-/// Whether `rect` lies over none of `others`, and next to one of them, if there are any.
-fn fits(rect: &Rect, others: &[Rect]) -> bool {
-    // How far the two reach into each other; less than 0 is a gap.
-    let shares = |o: &Rect| {
-        (
-            (rect.x + rect.w).min(o.x + o.w) - rect.x.max(o.x),
-            (rect.y + rect.h).min(o.y + o.h) - rect.y.max(o.y),
-        )
-    };
-    let is_over = |o| matches!(shares(o), (x, y) if x > 0.0 && y > 0.0);
-    let is_next = |o| matches!(shares(o), (x, y) if (x == 0.0 && y > 0.0) || (y == 0.0 && x > 0.0));
-    !others.iter().any(is_over) && (others.is_empty() || others.iter().any(is_next))
-}
-
+/// The place nearest `rect` that is next to one of `others`, and over none of them.
 fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
     let (xs, ys) = candidates(rect, others);
     let ys = &ys;
@@ -225,8 +281,11 @@ fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
         })
     });
     let distance = |to: &Rect| (to.x - rect.x).hypot(to.y - rect.y);
-    all.filter(|to| fits(to, others))
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    all.filter(|to| {
+        let mut meets = others.iter().filter_map(|o| to.meets(o)).peekable();
+        meets.peek().is_some() && meets.all(|how| how == Meets::Beside)
+    })
+    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 /// The candidate nearest `value` whose distance is `<= threshold`, or `None`.
@@ -351,9 +410,8 @@ mod tests {
     }
 
     /// The outputs before, which of them gets which size, and the places then.
-    // Mutation checks: leave out either axis, or have all move; take one that begins before the
-    // edge along; leave one that lies over another, or next to none; move one that did so
-    // before; count parts of a pixel.
+    // Mutation checks: leave out any of the four sides; leave one that lies over another, or next
+    // to none; move one that did so before; count parts of a pixel; go by the order in the list.
     #[test]
     fn the_neighbours_go_along_with_the_edge_of_an_output() {
         type Size = (f64, f64);
@@ -363,7 +421,7 @@ mod tests {
         const HALF: Size = (960.0, 540.0);
         const UPRIGHT: Size = (1080.0, 1920.0);
         // It is the first one of them that gets the size.
-        let cases: [Case; 17] = [
+        let cases: [Case; 22] = [
             ("alone", &[((0, 0), HD)], HALF, &[(0, 0)]),
             (
                 "the same",
@@ -407,14 +465,14 @@ mod tests {
                 HALF,
                 &[(0, 0), (960, 0), (0, 540)],
             ),
-            // Its right edge moves, and not the one that they share.
+            // Its left edge goes along with the right one of the other.
             (
                 "on the left",
                 &[((1920, 0), HD), ((0, 0), HD)],
                 HALF,
                 &[(1920, 0), (0, 0)],
             ),
-            // The right one reaches further down than the first now, to where the lower one goes.
+            // There is no room for the lower one next to the right one.
             (
                 "over another",
                 &[((0, 0), HD), ((0, 1080), HD), ((1920, 0), HD)],
@@ -436,16 +494,30 @@ mod tests {
                 &[(0, 0), (0, 0)],
             ),
             (
+                "mirrored in part",
+                &[((0, 0), HD), ((100, 0), HD)],
+                HALF,
+                &[(0, 0), (100, 0)],
+            ),
+            // It is next to no edge that moves.
+            (
                 "apart",
                 &[((0, 0), HD), ((2000, 0), HD)],
                 HALF,
-                &[(0, 0), (1040, 0)],
+                &[(0, 0), (2000, 0)],
             ),
             (
-                "apart below",
-                &[((0, 0), HD), ((0, 1200), HD)],
+                "in its way",
+                &[((0, 0), HALF), ((1000, 0), HD)],
+                HD,
+                &[(0, 0), (1920, 0)],
+            ),
+            // The right one is next to the lower one, and goes along with that.
+            (
+                "round a corner",
+                &[((0, 0), HD), ((0, 1080), HD), ((1920, 1080), HD)],
                 HALF,
-                &[(0, 0), (0, 660)],
+                &[(0, 0), (0, 540), (1920, 540)],
             ),
             (
                 "aside",
@@ -453,12 +525,31 @@ mod tests {
                 HALF,
                 &[(0, 0), (100, 540)],
             ),
-            // The others are next to each other yet.
+            (
+                "aside, on the right",
+                &[((0, 0), HD), ((1920, 500), HD)],
+                (1280.0, 720.0),
+                &[(0, 0), (1280, 500)],
+            ),
+            // The corner of them all is where it was.
+            (
+                "aside, on the left",
+                &[((0, 500), HD), ((1920, 0), HD)],
+                HALF,
+                &[(0, 500), (960, 0)],
+            ),
+            (
+                "aside, above",
+                &[((1380, 260), HALF), ((0, 0), UPRIGHT), ((1080, 800), HD)],
+                (640.0, 360.0),
+                &[(1380, 440), (0, 0), (1080, 800)],
+            ),
+            // It takes the one along that is next to it.
             (
                 "left alone",
                 &[((0, 0), HD), ((1920, 1000), HD), ((3840, 1000), HD)],
                 HALF,
-                &[(0, 1000), (960, 1000), (2880, 1000)],
+                &[(0, 0), (960, 0), (2880, 0)],
             ),
             // 1920 / 1.75 and 1080 / 1.75.
             (
@@ -474,15 +565,89 @@ mod tests {
                 Rect::new(x, y, *w, *h)
             });
             let mut rects: Vec<Rect> = rects.collect();
-            for turned in 0..rects.len().min(2) {
-                let at = (rects.len() - turned) % rects.len();
-                let mut now = resized(&rects, at, width, height);
+            for at in (0..rects.len()).rev() {
+                rects.rotate_left(1);
+                let mut sizes = rects.clone();
+                (sizes[at].w, sizes[at].h) = (width, height);
+                let mut now = arranged(&rects, &sizes);
                 now.rotate_left(at);
                 let place = |r: &Rect| (r.x.round() as i32, r.y.round() as i32);
                 let now: Vec<At> = now.iter().map(place).collect();
                 assert_eq!(now, places, "{name}, the changed one at {at}");
-                rects.rotate_left(1);
             }
+        }
+    }
+
+    /// Two rows of two, and any others: whatever sizes they get, none lies over another, those
+    /// that were connected are yet, the order in the list does not matter, and with the sizes
+    /// from before they are where they were.
+    // Mutation checks: those of the test above; keep the first place that was next to another
+    // without a look whether it is over a third.
+    #[test]
+    fn no_size_breaks_an_arrangement() {
+        // xorshift: the same ones each time.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize % below
+        };
+        const SIZES: [(f64, f64); 6] = [
+            (1920.0, 1080.0),
+            (960.0, 540.0),
+            (1080.0, 1920.0),
+            (1536.0, 864.0),
+            (3840.0, 2160.0),
+            (1097.0, 617.0),
+        ];
+        // Which of them can be reached from the first.
+        let group = |all: &[Rect]| {
+            let mut reached = vec![0];
+            for next in 0.. {
+                let Some(from) = reached.get(next).copied() else {
+                    break;
+                };
+                let more = (0..all.len()).filter(|i| all[from].meets(&all[*i]).is_some());
+                let more: Vec<usize> = more.filter(|i| !reached.contains(i)).collect();
+                reached.extend(more);
+            }
+            reached.len()
+        };
+        for run in 0..3000 {
+            let hd = |x, y| Rect::new(x, y, 1920.0, 1080.0);
+            let mut placed = vec![hd(0.0, 0.0)];
+            if run < 1000 {
+                placed.extend([hd(1920.0, 0.0), hd(0.0, 1080.0), hd(1920.0, 1080.0)]);
+            } else {
+                for _ in 0..1 + random(5) {
+                    let (w, h) = SIZES[random(SIZES.len())];
+                    let at = |i: usize| (i * 50) as f64;
+                    let near = Rect::new(at(random(120)), at(random(80)), w, h);
+                    placed.push(nearest_fit(near, &placed).unwrap());
+                }
+            }
+            let mut now = placed.clone();
+            for rect in &mut now {
+                if random(2) == 0 {
+                    (rect.w, rect.h) = SIZES[random(SIZES.len())];
+                }
+            }
+            let case = format!("{placed:?} to {now:?}");
+            let places = arranged(&placed, &now);
+            for (i, a) in places.iter().enumerate() {
+                assert_eq!((a.w, a.h), (now[i].w, now[i].h), "{case}");
+                let is_over = |b: &Rect| a.meets(b) == Some(Meets::Over);
+                assert!(!places[i + 1..].iter().any(is_over), "{case}: {places:?}");
+            }
+            assert_eq!(group(&places), places.len(), "{case}: {places:?}");
+            assert_eq!(arranged(&placed, &placed), placed, "{case}");
+            let turn = random(placed.len());
+            placed.rotate_left(turn);
+            now.rotate_left(turn);
+            let mut turned = arranged(&placed, &now);
+            turned.rotate_right(turn);
+            assert_eq!(turned, places, "{case}");
         }
     }
 

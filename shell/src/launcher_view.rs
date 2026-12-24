@@ -517,7 +517,8 @@ pub fn persist_launcher_config(
 // `org.icedtea.Session`; this adapter maps its exit status to a launcher
 // result.
 fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
-    let status = core_run_power_command(program, args)?;
+    let output = core_run_power_command(program, args)?;
+    let status = output.status;
     if status.success() {
         Ok(())
     } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_GAVE_UP)) {
@@ -527,8 +528,12 @@ fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
     } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_EARLIER)) {
         Err(std::io::ErrorKind::ResourceBusy.into())
     } else {
-        Err(std::io::Error::other(format!(
-            "{program} exited with {status}"
+        // What the notice says as well.
+        let said = String::from_utf8_lossy(&output.stderr);
+        let why = said.lines().map(str::trim).rfind(|line| !line.is_empty());
+        Err(std::io::Error::other(why.map_or_else(
+            || format!("{program} exited with {status}"),
+            str::to_string,
         )))
     }
 }
@@ -4698,6 +4703,20 @@ mod tests {
             let err = run_power_command(&late, &[]).expect_err("no answer");
             let action = PowerAction::Suspend;
             assert_eq!(power_failure(action, &err), says(action));
+        }
+        let fails = stub(&dir, "fails.sh", 1);
+        for (says, line) in [
+            (
+                "It may still lock.\nNobody is there to do it.\n",
+                "Nobody is there to do it.",
+            ),
+            ("", &*format!("{fails} exited with exit status: 1")),
+        ] {
+            let script = format!("#!/bin/sh\nprintf '%s' '{says}' >&2\nexit 1\n");
+            std::fs::write(&fails, script).expect("stub script");
+            let err = run_power_command(&fails, &[]).expect_err("it fails");
+            let shown = power_failure(PowerAction::PowerOff, &err);
+            assert_eq!(shown, format!("Could not Shut down: {line}"));
         }
         // It has a limit of its own, and the line is not free before it has ended.
         let slow = stub(&dir, "slow.sh", 0);
