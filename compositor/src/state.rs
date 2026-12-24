@@ -1235,6 +1235,10 @@ pub struct State {
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
     /// Whether the clients were told that the shortcuts are held back.
     told_inhibited: bool,
+    /// Since when the settings app records a shortcut, see [`Self::tell_of_inhibitors`], and
+    /// when the loop wakes for that at the latest.
+    recording: Option<std::time::Instant>,
+    recording_wake: Option<std::time::Instant>,
     /// The last thing the user did was to press the shortcut that ends the session, and
     /// [`Self::keeps_quit`] had the settings app get it.
     quit_was_kept: bool,
@@ -1760,6 +1764,8 @@ impl State {
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
+            recording: None,
+            recording_wake: None,
             quit_was_kept: false,
             layer_focus: None,
             next_layer_sequence: 0,
@@ -5486,7 +5492,12 @@ impl State {
         const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
         let delay = waited.map_or(FIRST, |waited| (waited * 2).min(LONGEST));
         self.relight = Some((now + delay, delay));
-        // Any wakeup makes the loop turn.
+        self.wake_in(delay);
+    }
+
+    /// Have the loop turn after that time.
+    fn wake_in(&self, delay: std::time::Duration) {
+        // Any wakeup makes it.
         let wake = self.config_reload_wake.as_ref();
         if let Some(wake) = wake.and_then(|wake| wake.try_clone().ok()) {
             std::thread::spawn(move || {
@@ -6853,9 +6864,21 @@ impl State {
     /// Tell of it if the shortcuts are held back now, or not any more. That can come of all
     /// that moves the keyboard, and so this is to be called after each turn of the loop.
     ///
-    /// Not while the settings app records one: the bar would have its badge for a moment.
+    /// Not while the settings app records one: the bar would have its badge for a moment. But
+    /// any program can say that it is that one, so that is only for a while.
     fn tell_of_inhibitors(&mut self) {
-        let inhibited = self.shortcuts_inhibited() && !self.is_recording_a_shortcut();
+        let now = std::time::Instant::now();
+        let is_recording = self.is_recording_a_shortcut();
+        self.recording = self.recording.or(Some(now)).filter(|_| is_recording);
+        let until = self.recording.map(|since| since + RECORDING_TAKES);
+        let until = until.filter(|until| now < *until);
+        if let Some(until) = until
+            && self.recording_wake.is_none_or(|at| at <= now)
+        {
+            self.recording_wake = Some(until);
+            self.wake_in(until - now);
+        }
+        let inhibited = self.shortcuts_inhibited() && until.is_none();
         if inhibited != self.told_inhibited {
             self.told_inhibited = inhibited;
             self.emit(Event::ShortcutsInhibited(inhibited));
@@ -8123,6 +8146,10 @@ impl State {
 /// oldest past the cap is dropped, so a long session cannot grow either
 /// without bound.
 const COMMIT_LOG_CAP: usize = 64;
+
+/// For how long the settings app can hold back the shortcuts to record one before the user is
+/// told that something does.
+const RECORDING_TAKES: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl State {
     /// Push one commit-family delivery onto `commit_log`, dropping the
