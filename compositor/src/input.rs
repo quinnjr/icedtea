@@ -423,6 +423,11 @@ impl ResizeMachine {
         self.window_id
     }
 
+    /// The window that is resized, and what it had before.
+    pub fn start(&self) -> Option<(WindowId, Rectangle)> {
+        Some((self.window_id?, self.start_geometry))
+    }
+
     /// The geometry the window should have with the pointer at `pointer`,
     /// clamped to [`MIN_WINDOW_SIZE`]. `None` when no resize is in progress.
     pub fn geometry_for(&self, pointer: (i32, i32)) -> Option<Rectangle> {

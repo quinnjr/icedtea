@@ -6862,10 +6862,29 @@ impl State {
         if self.held_as_it_is(held.id) == Some(held) {
             return;
         }
+        self.end_grab();
+    }
+
+    fn end_grab(&mut self) {
         self.drag.cancel();
         self.resize.end();
         self.snap_preview = None;
         self.sync_snap_preview();
+    }
+
+    /// Have the window that is dragged or resized as it was before. Returns whether there is one.
+    fn cancel_grab(&mut self) -> bool {
+        let resized = self.resize.start();
+        let Some(id) = self.drag.window_id().or(resized.map(|(id, _)| id)) else {
+            return false;
+        };
+        self.end_grab();
+        if let Some((id, geometry)) = resized {
+            self.window_manager.set_geometry(id, geometry);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        true
     }
 
     /// The frame of `w` as it is on the screen.
@@ -9800,6 +9819,11 @@ impl wlr::SeatHandler for State {
             };
         }
 
+        // Not a binding, and so not for an inhibitor to have: the pointer is ours meanwhile.
+        if event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape && self.cancel_grab() {
+            return true;
+        }
+
         // M8: while a shortcuts inhibitor is active the compositor's own
         // bindings are skipped entirely -- every key goes to the focused
         // client, which is what inhibition promises. Polled, not event-gated
@@ -11415,6 +11439,48 @@ mod tests {
                 assert_eq!(has_moved, !is_over, "{case}");
                 assert_eq!(state.snap_preview, None, "{case}");
             }
+        }
+    }
+
+    /// A drag or a resize that is cancelled leaves the window as it was, and the release of the
+    /// button does nothing.
+    // Mutation checks: leave the size, or the place on the screen, or the preview; go on with
+    // the grab; say that there was one each time.
+    #[test]
+    fn a_cancelled_grab_leaves_the_window_as_it_was() {
+        for resizes in [false, true] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let before = state.window_manager.get(id).unwrap().geometry;
+            let pointer = (before.x + 20, before.y + 5);
+            assert!(!state.cancel_grab());
+            if resizes {
+                let edges = input::ResizeEdges {
+                    left: true,
+                    ..Default::default()
+                };
+                state.resize.begin(id, edges, before, pointer);
+            } else {
+                state.handle_pointer(PointerEvent::Press { id, pointer });
+            }
+            for pointer in [(400, 300), (2, 400)] {
+                state.handle_pointer(PointerEvent::Motion { pointer });
+            }
+            let shown = |state: &State| {
+                let w = state.window_manager.get(id).unwrap();
+                (state.shown_geometry(w), w.geometry)
+            };
+            assert_ne!(shown(&state).0, before, "control");
+            assert_eq!(state.snap_preview.is_some(), !resizes, "control");
+            assert!(state.cancel_grab());
+            assert_eq!(shown(&state), (before, before));
+            assert_eq!(state.snap_preview, None);
+            let pointer = (2, 400);
+            state.handle_pointer(PointerEvent::Release { pointer });
+            assert_eq!(shown(&state), (before, before));
+            assert!(!state.cancel_grab());
         }
     }
 

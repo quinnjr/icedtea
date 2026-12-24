@@ -1319,6 +1319,53 @@ fn a_new_accent_color_reaches_the_snap_preview() {
     client.detach();
 }
 
+/// Escape during a drag has the window back at its place. Its client does not hear of the key,
+/// but for one that it is pressed for later.
+// Mutation checks: pass it on; take each one; do not look for it.
+#[test]
+fn escape_takes_a_drag_back() {
+    const KEY_ESC: u32 = 1;
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", "decorated");
+    let mut keyboard = icedtea_harness::VirtualKeyboardClient::spawn(&comp.socket);
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let mut point = |x: i32, y: i32, is_down| {
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        if let Some(is_down) = is_down {
+            vp.button(GRAB_BTN_LEFT, is_down);
+            vp.frame();
+        }
+        comp.settle();
+    };
+    let before = stands(&comp).0;
+    let content = shown_at(&mut screen);
+    point(before.x + 30, before.y + 10, Some(true));
+    point(before.x + 130, before.y + 110, None);
+    assert_ne!(shown_at(&mut screen), content, "control");
+    let mut presses = || {
+        client.pump();
+        let before = client.key_events();
+        keyboard.key_down(KEY_ESC);
+        comp.settle();
+        client.pump();
+        let events = client.key_events() - before;
+        keyboard.key_up(KEY_ESC);
+        comp.settle();
+        events
+    };
+    assert_eq!(presses(), 0);
+    assert_eq!(shown_at(&mut screen), content);
+    point(before.x + 230, before.y + 210, Some(false));
+    assert_eq!(shown_at(&mut screen), content);
+    assert_eq!(stands(&comp).0, before);
+    assert_eq!(presses(), 1);
+    client.detach();
+}
+
 /// The preview of a snap is right below the window that is dragged, whether or not that is the
 /// topmost one, and stays there when the windows are put in order again.
 // Mutation checks: put it above all; raise the dragged one alone, or none; leave it after a
