@@ -293,6 +293,7 @@ fn what_the_compositor_says_decides_whether_a_locker_unlocked() {
     let session = Session::new(LockScreen::Unlocked, "sleep 0.5");
     session.flow.on_lock();
     session.wm.set(SHOWN);
+    session.flow.on_session_lock_changed(true);
     session.wait_for_lockers(1);
     session.wm.set(LockScreen::Unlocked);
     session.no_more_lockers_than(1);
