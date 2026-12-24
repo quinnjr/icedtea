@@ -288,6 +288,7 @@ package_icedtea-desktop-git() {
   ln -s ../icedtea-polkit-agent.service -t "$units/icedtea-session.target.wants"
   install -Dm644 desktop/session/target.conf "$units/icedtea-session.target.d/20-desktop.conf"
   install -Dm644 desktop/session/wayland-env.conf "$units/icedtea-wayland-env.service.d/20-desktop.conf"
+  install -Dm644 desktop/session/compositor.conf "$units/icedtea-compositor.service.d/20-desktop.conf"
 
   install -Dm644 ../LICENSE-MIT -t "$pkgdir/usr/share/licenses/$pkgname"
 }
