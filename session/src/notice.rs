@@ -241,12 +241,13 @@ impl Notice {
         });
     }
 
-    /// Why there is nothing to lock with, if the user is told.
-    pub(crate) fn why_no_locker(&self) -> Option<String> {
+    /// Why there is nothing to lock with, if the user is told, and whether that is so for as long
+    /// as nobody changes the settings. While they cannot be read, they may come at any time.
+    pub(crate) fn why_no_locker(&self) -> Option<(String, bool)> {
         let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
         let worst = now.worst().filter(|_| self.tell.get().is_some())?;
         let is_that = worst.trouble.is_with_policy() && worst.trouble.title() == NOT_LOCKED;
-        is_that.then_some(worst.text)
+        is_that.then_some((worst.text, worst.trouble != Trouble::NoPolicy))
     }
 
     /// `change` also returns whether to tell the user of what they were told of before.
@@ -562,6 +563,25 @@ mod tests {
         });
         troubles.send(Some(Trouble::NoPolicy)).expect("send");
         let next = || show.recv_timeout(Duration::from_secs(5)).expect("shown");
+    /// Whoever asks for a lock learns why there is none, and need not wait, unless the settings
+    /// may yet come.
+    // Mutation checks: wait for any of them, or for none.
+    #[test]
+    fn why_there_is_no_locker_ends_the_wait_unless_it_may_yet_come() {
+        for trouble in Trouble::ALL {
+            let notice = Notice::default();
+            notice.tell_with(Box::new(|_| {}));
+            notice.begin(trouble, true);
+            let why = notice.why_no_locker().map(|(_, is_final)| is_final);
+            let expected = match trouble {
+                Trouble::NoLocker | Trouble::LockerDamaged => Some(true),
+                Trouble::NoPolicy => Some(false),
+                _ => None,
+            };
+            assert_eq!(why, expected, "{trouble:?}");
+        }
+    }
+
         for call in 1..=4 {
             assert_eq!(next(), (call, Some(Trouble::NoPolicy), 0));
         }
