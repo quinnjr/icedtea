@@ -122,8 +122,9 @@ pub enum PortalOutcome {
 /// Turn one `org.freedesktop.portal.Request.Response` body into an outcome.
 ///
 /// `response` is `0` for success, `1` for "the user cancelled" and `2` for
-/// "ended some other way" (which is also what our own `Request.Close` on a
-/// timeout produces — a wedged portal, so a failure).
+/// "ended some other way". The latter is what the GTK portal answers when its
+/// dialog is dismissed with Escape or closed. Either way the portal answered, so
+/// nothing is wrong with it.
 #[must_use]
 pub fn response_to_outcome(
     response: u32,
@@ -131,12 +132,7 @@ pub fn response_to_outcome(
 ) -> PortalOutcome {
     match response {
         0 => {}
-        1 => return PortalOutcome::Cancelled,
-        other => {
-            return PortalOutcome::Failed(format!(
-                "The file portal ended the request (code {other})"
-            ));
-        }
+        _ => return PortalOutcome::Cancelled,
     }
     let uris = results
         .get("uris")
@@ -461,17 +457,17 @@ mod tests {
 
     /// A cancel is its own outcome, not a failure.
     ///
-    /// Mutation check: map `1` to `PortalOutcome::Failed` (what this code did
-    /// before amendment P2-D16) and the first assertion fails. Restore.
+    /// Mutation check: map `1` or `2` to `PortalOutcome::Failed` and an
+    /// assertion fails. Restore.
     #[test]
-    fn a_cancelled_response_is_its_own_outcome_and_a_closed_request_is_a_failure() {
-        assert_eq!(
-            response_to_outcome(1, &results(vec![])),
-            PortalOutcome::Cancelled,
-            "pressing Escape in a working chooser must not latch Browse off"
-        );
-        let err = failure(response_to_outcome(2, &results(vec![])));
-        assert!(!err.is_empty());
+    fn a_cancelled_or_closed_request_is_its_own_outcome() {
+        for response in [1, 2] {
+            assert_eq!(
+                response_to_outcome(response, &results(vec![])),
+                PortalOutcome::Cancelled,
+                "pressing Escape in a working chooser must not latch Browse off"
+            );
+        }
     }
 
     #[test]
