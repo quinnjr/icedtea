@@ -1009,9 +1009,20 @@ fn clock_label(m: &PanelModel) -> Option<View<Msg>> {
 #[must_use]
 pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
     let needle = query.to_lowercase();
-    let rows: Vec<View<Msg>> = entries
-        .iter()
-        .filter(|entry| needle.is_empty() || entry.preview.to_lowercase().contains(&needle))
+    let found = || {
+        let entries = entries.iter();
+        entries.filter(|entry| needle.is_empty() || entry.preview.to_lowercase().contains(&needle))
+    };
+    let search = search_entry(query)
+        .id(CLIP_SEARCH)
+        .placeholder("Search clipboard")
+        .on_change(|text: &str| Msg::ClipSearch(text.to_owned()));
+    // Enter is for the first one.
+    let search = match found().next() {
+        Some(first) => search.on_activate(Msg::ClipActivated(first.id)),
+        None => search,
+    };
+    let rows: Vec<View<Msg>> = found()
         .map(|entry| {
             let id = entry.id;
             let pinned = entry.pinned;
@@ -1049,10 +1060,7 @@ pub fn popover_rows(entries: &[ClipEntry], query: &str) -> View<Msg> {
     box_(
         Orientation::Vertical,
         [
-            search_entry(query)
-                .id(CLIP_SEARCH)
-                .placeholder("Search clipboard")
-                .on_change(|text: &str| Msg::ClipSearch(text.to_owned())),
+            search,
             scrolled_window(
                 box_(Orientation::Vertical, rows)
                     .id("history")
@@ -2334,6 +2342,20 @@ mod tests {
             by_id(&body, "history_10").is_none(),
             "a non-matching row filters out"
         );
+        // Enter is for the first that is there.
+        // Mutation check: take the first of all of them.
+        let mut enter = |query: &str| {
+            let _ = update(&mut m, Msg::ClipSearch(query.to_owned()));
+            let body = popover_body(&m);
+            let search = by_id(&body, "clip_search").expect("search field");
+            match search.handlers.fire_unit(EventKind::Activate) {
+                Some(Msg::ClipActivated(id)) => Some(id),
+                _ => None,
+            }
+        };
+        assert_eq!(enter("second"), Some(11));
+        assert_eq!(enter(""), Some(10));
+        assert_eq!(enter("nothing like that"), None);
     }
 
     #[test]
