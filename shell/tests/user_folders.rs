@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use icedtea_harness::{Compositor, ScreencopyClient, VirtualPointerClient};
 
 mod support;
-use support::{TempDir, write_ppm};
+use support::{TempDir, middle, nodes, write_ppm};
 
 /// It ends with the test.
 struct Killed(Child);
@@ -29,25 +29,6 @@ fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The nodes of the last frame in a report, each with its middle.
-fn nodes(report: &Path) -> Vec<(String, (f64, f64))> {
-    let report = std::fs::read_to_string(report).unwrap_or_default();
-    let last = report.rfind("frame ").map_or("", |start| &report[start..]);
-    let node = |line: &str| {
-        let mut words = line.strip_prefix("alloc ")?.split_whitespace();
-        let id = words.next()?.to_string();
-        let mut next = || words.next()?.parse::<f64>().ok();
-        let (x, y, width, height) = (next()?, next()?, next()?, next()?);
-        Some((id, (x + width / 2.0, y + height / 2.0)))
-    };
-    last.lines().filter_map(node).collect()
-}
-
-fn middle(report: &Path, id: &str) -> Option<(f64, f64)> {
-    let mut nodes = nodes(report).into_iter();
-    nodes.find(|(other, _)| other == id).map(|(_, at)| at)
 }
 
 /// The rail has what the user's file has and there is, in its order, and a click opens the folder.
@@ -113,14 +94,19 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         }
         pointer.pump();
     };
-    let start = wait_for("the bar", || middle(&report, "start"));
-    let start = (start.0, f64::from(height) - 40.0 + start.1);
     let menu = report.with_extension("launchers");
-    let in_rail = || -> Vec<String> {
-        let nodes = nodes(&menu).into_iter();
-        let ids = nodes.filter_map(|(id, _)| Some(id.strip_prefix("launcher_rail_")?.to_string()));
-        ids.filter(|id| all.iter().any(|(.., other)| other == id))
-            .collect()
+    // The rail's buttons but for Power, which is the last: with it they are all there.
+    let in_rail = || {
+        let mut nodes = nodes(&menu);
+        nodes.iter().find(|(id, _)| id == "launcher_power")?;
+        nodes.retain_mut(|(id, _)| match id.strip_prefix("launcher_rail_") {
+            Some(button) if button != "actions" && button != "spacer" => {
+                *id = button.to_string();
+                true
+            }
+            _ => false,
+        });
+        Some(nodes)
     };
 
     // All of them, some, and none.
@@ -133,9 +119,12 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
             }
         }
         let _ = std::fs::remove_file(&menu);
-        let expected: Vec<_> = there.iter().map(|at| all[*at].2).collect();
-        wait_for("the menu", || {
-            click(start.0, start.1);
+        let expected = there.iter().map(|at| all[*at].2);
+        let expected: Vec<_> = expected.chain(["files", "settings"]).collect();
+        wait_for(&format!("the menu with {step}"), || {
+            // It is elsewhere in the bar's first frame.
+            let (x, y) = middle(&report, "start")?;
+            click(x, f64::from(height) - 40.0 + y);
             // A second click would close it.
             (0..3000)
                 .any(|_| {
@@ -144,7 +133,11 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
                 })
                 .then_some(())
         });
-        wait_for(step, || (in_rail() == expected).then_some(()));
+        let places = wait_for(step, || {
+            let rail = in_rail()?;
+            let ids = rail.iter().map(|(id, _)| id);
+            ids.eq(expected.iter()).then_some(rail)
+        });
         if let Some(dir) = std::env::var_os("ICEDTEA_PICTURES") {
             std::thread::sleep(Duration::from_secs(2));
             write_ppm(
@@ -154,8 +147,8 @@ fn the_menu_has_the_folders_of_the_user_and_opens_them() {
         }
         // The menu is at the left, above the bar, with its shadow's room at the top.
         let surface = f64::from(icedtea_shell::launcher_view::SURFACE_SIZE.1);
-        let button = expected.last().copied().unwrap_or("files");
-        let (x, y) = middle(&menu, &format!("launcher_rail_{button}")).expect("a button");
+        // The last folder, or Files.
+        let (_, (x, y)) = places[there.len().saturating_sub(1)];
         let bar = f64::from(height) - surface - 28.0;
         let wanted = match there.last() {
             Some(at) => path(all[*at].1),
