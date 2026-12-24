@@ -229,3 +229,47 @@ pub fn intern(conn: &impl Connection, name: &[u8]) -> Atom {
         .expect("intern_atom reply")
         .atom
 }
+
+/// Create and map one override-redirect X11 window of `w`x`h` at root
+/// coordinates `(x, y)` — an unmanaged pop-up (menu/tooltip/combo). The
+/// `override_redirect` attribute is what tells the xwm to leave it unmanaged.
+pub fn map_override_redirect_x11(
+    conn: &impl Connection,
+    screen: &x11rb::protocol::xproto::Screen,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+    of: Option<u32>,
+) -> u32 {
+    let win = conn.generate_id().expect("generate OR window id");
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        win,
+        screen.root,
+        x,
+        y,
+        w,
+        h,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(screen.white_pixel)
+            .override_redirect(1),
+    )
+    .expect("create OR window");
+    if let Some(of) = of {
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[of],
+        )
+        .expect("say whose it is");
+    }
+    conn.map_window(win).expect("map OR window");
+    conn.flush().expect("flush OR map");
+    win
+}

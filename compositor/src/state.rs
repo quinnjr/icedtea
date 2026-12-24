@@ -3299,6 +3299,10 @@ impl State {
         }
         self.cancel_grab();
         let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
+        let before = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.window_manager.get(*id)?.geometry)));
+        let before: HashMap<WindowId, Rectangle> = before.collect();
         let mut window_outputs = HashMap::new();
         for id in ids {
             let (Some(w), Some(below)) = (self.window_manager.get(id), self.placement(id)) else {
@@ -3344,11 +3348,62 @@ impl State {
             }
         }
         self.window_outputs = window_outputs;
+        self.move_x11_popups(&before);
         self.gone_outputs.clear();
         for output in self.outputs.values_mut() {
             output.settled = Some((output.geometry, output.usable, gap));
         }
         self.emit_pending();
+    }
+
+    /// Have the menus of X11 windows go along with these, which were where they are in `before`.
+    /// One that does not say whose it is goes along with its output.
+    fn move_x11_popups(&mut self, before: &HashMap<WindowId, Rectangle>) {
+        let Some(runtime) = self.wayland.runtime().cloned() else {
+            return;
+        };
+        let window_of = |popup: wlr::XwaylandSurfaceId| {
+            // A menu of a menu is the window's as well.
+            let above = |sid: &_| runtime.xwayland_surface_parent(*sid);
+            std::iter::successors(above(&popup), above)
+                .take(1 + self.override_redirect.len())
+                .find_map(|sid| self.xwayland_windows.get(&sid))
+        };
+        let place = |popup: wlr::XwaylandSurfaceId, was: Rectangle| {
+            let window = window_of(popup).and_then(|id| {
+                let is = self.window_manager.get(*id)?.geometry;
+                Some((is, before.get(id)?))
+            });
+            match window {
+                Some((is, before)) => Some(Rectangle {
+                    x: was.x + is.x - before.x,
+                    y: was.y + is.y - before.y,
+                    ..was
+                }),
+                None => self.followed(was, None).map(|(_, is)| is),
+            }
+        };
+        let popups = self.override_redirect.iter();
+        let places = popups.filter_map(|(sid, popup)| Some((*sid, place(*sid, popup.geometry)?)));
+        let places: Vec<_> = places.collect();
+        for (sid, is) in places {
+            let popup = self.override_redirect.get_mut(&sid);
+            let Some(popup) = popup.filter(|popup| popup.geometry != is) else {
+                continue;
+            };
+            popup.geometry = is;
+            runtime.set_xwayland_surface_position(sid, is.x, is.y);
+            let (x, y, width, height) = (is.x, is.y, is.width, is.height);
+            runtime.configure_xwayland_surface(
+                sid,
+                wlr::Box2D {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            );
+        }
     }
 
     /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,

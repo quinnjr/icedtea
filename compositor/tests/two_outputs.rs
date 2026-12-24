@@ -9,7 +9,9 @@ use icedtea_harness::{
 };
 use x11::*;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+use x11rb::protocol::xproto::{
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, EventMask,
+};
 
 fn spawn() -> Compositor {
     icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
@@ -104,6 +106,105 @@ fn windows_follow_their_output_that_is_moved() {
     apply(&home.name, OutputChange::Move(0, 300));
     is_told();
     wayland.detach();
+}
+
+/// A menu of an X11 window goes along with it, and so does the menu of that one, to where the
+/// window is brought if its output is smaller now. One that does not say whose it is goes along
+/// with the output it is on.
+// Mutation checks: do not have them follow; go by the output for all; take the first window up
+// only; do not tell the client.
+#[test]
+fn x11_menus_follow_their_window_when_its_output_is_moved() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 400, 300);
+    let x11 = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    comp.settle();
+    let window = || {
+        let windows = comp.snapshot().windows;
+        windows.iter().find(|w| w.id == x11).expect("gone").geometry
+    };
+    // Not where it will be brought in to anyhow.
+    let first = window();
+    let to = ConfigureWindowAux::new().x(first.x + 500).y(first.y + 300);
+    conn.configure_window(win, &to).expect("ask to move");
+    conn.flush().expect("flush");
+    let is_there = |is: &x11rb::protocol::xproto::GetGeometryReply| {
+        i32::from(is.x) == first.x + 500 && i32::from(is.y) == first.y + 300
+    };
+    assert!(poll_x_geometry(&conn, win, map_timeout(), is_there));
+    comp.settle();
+    let started = window();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let (home, others): (Vec<_>, Vec<_>) = outputs.into_iter().partition(|output| {
+        let (left, top) = output.position;
+        (left..left + 1280).contains(&started.x) && (top..top + 720).contains(&started.y)
+    });
+    let (left, top) = home[0].position;
+    let menu = |x: i32, y: i32, of: Option<u32>| {
+        let place = (i16::try_from(x).unwrap(), i16::try_from(y).unwrap());
+        let menu = map_override_redirect_x11(&conn, &screen, place.0, place.1, 60, 40, of);
+        let count = comp.xwayland_override_redirect().len();
+        for _ in 0..200 {
+            if comp.xwayland_override_redirect().len() > count {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        menu
+    };
+    let (x, y) = (started.x + 30, started.y + 60);
+    let first = menu(x, y, Some(win));
+    let second = menu(x + 60, y, Some(first));
+    let tip = menu(left + 5, top + 5, None);
+    let are_at = |expected: [(i32, i32); 3]| {
+        for (menu, expected) in [first, second, tip].into_iter().zip(expected) {
+            let is = |at: &x11rb::protocol::xproto::GetGeometryReply| {
+                (i32::from(at.x), i32::from(at.y)) == expected && (at.width, at.height) == (60, 40)
+            };
+            assert!(
+                poll_x_geometry(&conn, menu, map_timeout(), is),
+                "{expected:?}"
+            );
+        }
+        let mut shown = comp.xwayland_override_redirect();
+        shown.sort_by_key(|popup| popup.position);
+        let mut expected = expected;
+        expected.sort_unstable();
+        let shown: Vec<_> = shown.iter().map(|popup| popup.position).collect();
+        assert_eq!(shown, expected, "drawn");
+    };
+    are_at([(x, y), (x + 60, y), (left + 5, top + 5)]);
+    let apply = |name: &str, change| {
+        OutputManagerClient::apply(&comp.socket, name, change);
+        comp.settle();
+    };
+    let beside_window = || {
+        let (dx, dy) = (window().x - started.x, window().y - started.y);
+        (x + dx, y + dy)
+    };
+    apply(&others[0].name, OutputChange::Move(left - 1280, top - 300));
+    let (x, y) = beside_window();
+    assert_eq!(
+        (window().x, window().y),
+        (started.x - left + 1280, started.y - top + 300)
+    );
+    are_at([(x, y), (x + 60, y), (1285, 305)]);
+    let moved = window();
+    apply(&home[0].name, OutputChange::Resize(420, 340));
+    assert_ne!(window(), moved, "it is brought in");
+    let (x, y) = beside_window();
+    are_at([(x, y), (x + 60, y), (1285, 305)]);
 }
 
 /// A tool that has its own layout may ask for it whenever it is told of another one, which is
