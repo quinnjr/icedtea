@@ -4,6 +4,7 @@
 //! and `handle_command` directly without going through a real event loop,
 //! DRM session, or D-Bus connection.
 
+mod arrangement;
 pub mod backend;
 pub mod config_combo;
 pub mod dbus;

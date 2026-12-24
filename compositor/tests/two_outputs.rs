@@ -105,9 +105,9 @@ fn windows_follow_their_output_that_is_moved() {
 }
 
 /// A tool that has its own layout may ask for it whenever it is told of another one, which is
-/// always so for one that starts above 0,0.
+/// always so for one that starts above 0,0, or has a gap.
 ///
-/// Mutation check: have `output_configuration_applied` not go through `place_outputs`.
+/// Mutation check: store and tell a move of all.
 #[test]
 fn a_client_that_wants_negative_places_is_not_told_again_and_again() {
     let comp = spawn();
@@ -117,6 +117,6 @@ fn a_client_that_wants_negative_places_is_not_told_again_and_again() {
     let outputs = OutputManagerClient::outputs(&comp.socket);
     let mut outputs: Vec<_> = outputs.into_iter().map(|o| (o.name, o.position)).collect();
     outputs.sort();
-    let expected = [("HEADLESS-1", (0, 768)), ("HEADLESS-2", (200, 0))];
+    let expected = [("HEADLESS-1", (0, 720)), ("HEADLESS-2", (200, 0))];
     assert_eq!(outputs, expected.map(|(name, at)| (name.to_owned(), at)));
 }

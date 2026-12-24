@@ -1004,7 +1004,14 @@ fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
         OutputManagerClient::apply(&socket, "HEADLESS-2", change);
     }
     power.set(true);
-    assert_eq!(first(), before, "it was not meant");
+    let after = first();
+    assert_eq!(
+        (after.enabled, after.scale),
+        (true, before.scale),
+        "it was not meant"
+    );
+    // On the right of the other one still, which is smaller now.
+    assert_eq!((before.position, after.position.0), ((1280, 500), 500));
 
     power.set(false);
     OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Disable);
@@ -1024,7 +1031,7 @@ fn an_output_that_is_disabled_while_it_is_powered_off_stays_off() {
     let saved = saved.into_iter().find(|d| d.name == "HEADLESS-1");
     let saved = saved.expect("it is saved");
     assert_eq!((saved.enabled, saved.scale), (false, 1.5));
-    assert_eq!((saved.x, saved.y), (3000, 500));
+    assert_eq!((saved.x, saved.y), after.position);
     assert!(saved.width > 0, "its mode is kept");
     let (_compositor, socket) = login_with_disabled(&session, 2, []);
     assert_eq!(enabled(&socket), ["HEADLESS-2"], "after the next login");
@@ -1151,11 +1158,15 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
     });
     assert_eq!(find("HEADLESS-1").scale, 3.0, "the user changed that");
     assert_eq!(find("HEADLESS-7").scale, 1.0, "and that");
+    // In the order in which they are saved, without the gaps.
     let third = find("HEADLESS-3");
-    assert_eq!((third.scale, third.position), (1.25, (5000, 0)));
+    assert_eq!((third.scale, third.position), (1.25, (426, 0)));
+    let seventh = find("HEADLESS-7").position;
+    assert_eq!(seventh, (426 + 800, 0));
     power.set(true);
     let fourth = find("HEADLESS-4");
-    assert_eq!((fourth.scale, fourth.position), (1.5, (7000, 0)));
+    assert_eq!((fourth.scale, fourth.position), (1.5, seventh));
+    assert!(find("HEADLESS-7").position.0 > seventh.0);
 
     // And what was changed is saved, without what is not connected going.
     let now = wait_for("the change to be saved", || {
@@ -1164,7 +1175,8 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
             .any(|d| d.name == "HEADLESS-1" && d.scale == 3.0)
             .then_some(now)
     });
-    assert_eq!(now.len(), saved.len(), "{now:?}");
+    // HEADLESS-5 was not saved. But how they are to each other is saved of all.
+    assert_eq!(now.len(), saved.len() + 1, "{now:?}");
     let turned = now.iter().find(|d| d.name == "HEADLESS-7");
     assert_eq!(turned.expect("it is saved").transform, 2);
     for display in &saved[1..] {
@@ -1180,9 +1192,21 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
     OutputManagerClient::apply(&socket, "HEADLESS-5", OutputChange::Scale(1.75));
     let now = wait_for("the next change to be saved", || {
         let now = read();
-        now.iter().any(|d| d.name == "HEADLESS-5").then_some(now)
+        now.iter()
+            .any(|d| d.name == "HEADLESS-5" && d.scale == 1.75)
+            .then_some(now)
     });
-    assert!(now.contains(&undocked), "{now:?}");
+    // It is somewhere else to the others at most, as it was saved to be over one.
+    let is_it = |saved: &DisplayConfig| {
+        let (x, y) = (undocked.x, undocked.y);
+        undocked
+            == DisplayConfig {
+                x,
+                y,
+                ..saved.clone()
+            }
+    };
+    assert!(now.iter().any(is_it), "{now:?}");
 }
 
 /// Whoever changes a setting, the compositor goes by it, and by the last of many. It needs no
