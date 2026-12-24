@@ -1239,9 +1239,9 @@ pub struct State {
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
     /// Whether the clients were told that the shortcuts are held back.
     told_inhibited: bool,
-    /// Since when the settings app records a shortcut, and when it ended if it does not now, see
-    /// [`Self::tell_of_inhibitors`]; and when the loop wakes for that at the latest.
-    recording: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    /// How the settings app records a shortcut, or did, see [`Self::tell_of_inhibitors`]; and
+    /// when the loop wakes for that at the latest.
+    recording: Option<Recording>,
     recording_wake: Option<std::time::Instant>,
     /// The last thing the user did was to press the shortcut that ends the session, and
     /// [`Self::keeps_quit`] had the settings app get it.
@@ -6928,17 +6928,30 @@ impl State {
     fn tell_of_inhibitors(&mut self) {
         let now = std::time::Instant::now();
         let is_recording = self.is_recording_a_shortcut();
-        self.recording = match self.recording {
-            Some((since, None)) if !is_recording => Some((since, Some(now))),
-            Some((since, Some(end))) if is_recording && now < end + RECORDING_PAUSES => {
-                Some((since, None))
-            }
-            Some((since, None)) => Some((since, None)),
-            _ if is_recording => Some((now, None)),
-            ended => ended,
+        self.recording = match self.recording.take() {
+            Some(it) if it.is_on == is_recording => Some(it),
+            // It has what it was for. The next one is another.
+            Some(it) if it.is_on && it.has_shortcut => None,
+            Some(it) if it.is_on => Some(Recording {
+                before: it.before + (now - it.since),
+                since: now,
+                is_on: false,
+                ..it
+            }),
+            Some(it) if now < it.since + RECORDING_PAUSES => Some(Recording {
+                since: now,
+                is_on: true,
+                ..it
+            }),
+            _ => is_recording.then_some(Recording {
+                before: std::time::Duration::ZERO,
+                since: now,
+                is_on: true,
+                has_shortcut: false,
+            }),
         };
-        let since = self.recording.filter(|(_, end)| end.is_none());
-        let until = since.map(|(since, _)| since + RECORDING_TAKES);
+        let recording = self.recording.as_ref().filter(|it| it.is_on);
+        let until = recording.map(|it| it.since + RECORDING_TAKES.saturating_sub(it.before));
         let until = until.filter(|until| now < *until);
         if let Some(until) = until
             && self.recording_wake.is_none_or(|at| at <= now)
@@ -8219,7 +8232,18 @@ const COMMIT_LOG_CAP: usize = 64;
 /// told that something does.
 const RECORDING_TAKES: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A pause that is shorter than this does not end that, or a program could make one in time.
+/// The settings app records a shortcut, or has stopped a moment ago.
+struct Recording {
+    /// How long it did, but for the last time.
+    before: std::time::Duration,
+    /// Since when it does, or does not.
+    since: std::time::Instant,
+    is_on: bool,
+    /// Whether a key was pressed with a modifier. Without one it may be mere typing.
+    has_shortcut: bool,
+}
+
+/// A pause that is shorter than this does not end a recording, or a program could make one in time.
 const RECORDING_PAUSES: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl State {
@@ -10407,6 +10431,11 @@ impl wlr::SeatHandler for State {
             self.quit_was_kept = false;
         }
         if self.shortcuts_inhibited() && (!is_quit || self.keeps_quit()) {
+            if let Some(recording) = self.recording.as_mut().filter(|it| it.is_on) {
+                let is_shortcut = !input::is_a_modifier(event.keysym())
+                    && !mods.difference(input::Modifiers::SHIFT).is_empty();
+                recording.has_shortcut |= is_shortcut;
+            }
             return false;
         }
 

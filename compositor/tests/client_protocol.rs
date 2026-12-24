@@ -4250,6 +4250,45 @@ fn a_recording_that_does_not_end_is_told() {
     assert!(!comp.snapshot().shortcuts_inhibited, "that is another one");
 }
 
+/// Only the time that it records counts, and each shortcut that it got is the end of that.
+// Mutation checks: count the pauses; count on after a shortcut; take a letter for one.
+#[test]
+fn recording_one_shortcut_after_another_is_not_told() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_A: u32 = 30;
+    let wait = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    let mut record = |millis, pause, has_modifier| {
+        settings.inhibit();
+        wait(millis);
+        if has_modifier {
+            vk.key_down(KEY_LEFTMETA);
+        }
+        vk.key_press(KEY_A);
+        if has_modifier {
+            vk.key_up(KEY_LEFTMETA);
+        }
+        comp.settle();
+        let is_told = comp.snapshot().shortcuts_inhibited;
+        settings.destroy();
+        wait(pause);
+        is_told
+    };
+    for i in 0..6 {
+        assert!(!record(2000, 300, true), "{i}");
+    }
+    // Seven seconds of twelve.
+    for i in 0..5 {
+        assert!(!record(1000, 1200, false), "{i}");
+    }
+    assert!(!record(2000, 300, false));
+    assert!(record(4000, 0, false), "with only letters it goes on");
+}
+
 /// The settings app gets the shortcut that ends the session as well, to record it. Who says it is
 /// that app keeps no user in with it: pressed again, it ends the session.
 // Mutation checks: let it through at once; keep it each time; keep it no more once it was,
