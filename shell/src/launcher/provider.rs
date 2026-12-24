@@ -624,7 +624,10 @@ mod tests {
         assert!(root.join(&icon).is_file(), "{icon}");
         let script = read("vagrant/provision-build.sh");
         let links = script.lines().find(|line| line.starts_with("for bin in "));
-        assert!(links.expect("the links").contains(&value("Exec=")));
+        let links = links.expect("the links");
+        assert!(links.contains(&value("Exec=")));
+        // The notices of the session say to run it.
+        assert!(links.contains(" registry;"), "{links}");
         for path in [
             "settings/data/icons/hicolor",
             "settings/data/org.icedtea.Settings.desktop",

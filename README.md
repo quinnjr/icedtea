@@ -22,7 +22,7 @@ wrapper over wlroots 0.20.
 | `icedtea-registry` | The hierarchical, typed, live-notifying registry: value model, redb store, `org.icedtea.Registry` client and daemon interface. |
 | `icedtea-registry-schema` | The first-party schema union, typed domain structs, and the one-shot `config.redb` importer. |
 | `icedtea-registryd` | The registry broker daemon — sole opener of `registry.redb`. |
-| `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). |
+| `icedtea-registry-cli` | The generic `registry` CLI (`get/set/list/watch/dump/load/spec`). Belongs on `PATH`: notices tell the user which `registry` command to run. |
 | `icedtea-harness` | Test harness that boots a headless compositor and drives it as a real Wayland/D-Bus client. |
 
 ## Status

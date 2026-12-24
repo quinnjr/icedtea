@@ -124,7 +124,7 @@ impl Trouble {
     pub fn text(self, locks: Locks) -> String {
         let text = match self {
             Self::NoLocker => {
-                "Run “registry set /org/icedtea/power/locker_command swaylock”, or name another lock program. There is none."
+                "Run “registry set /org/icedtea/power/locker_command swaylock”, or name another lock program. None is set yet."
             }
             Self::NoPolicy => {
                 "The settings cannot be read, so it is not known how to lock it. A lock that was asked for is tried once they can be."
