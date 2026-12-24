@@ -1,0 +1,52 @@
+#!/bin/sh
+# session-env start|stop: what programs without GTK need for the common look, in
+# the environment of the user manager for as long as the session runs. Every
+# program of the session gets it from there, and nothing of it is left to
+# another desktop.
+#
+# This is a service of the manager, so it starts out with the environment that
+# is there already, with the user's environment.d.
+set -eu
+
+ours=/usr/share/icedtea/xdg
+# What to do at the end: a name that was not set, or a name, "=" and what it was.
+undo=${RUNTIME_DIRECTORY:?}/undo
+
+# Only if the user has not set it, be it to nothing.
+offer() {
+  if ! printenv "$1" >/dev/null; then
+    echo "$1" >>"$undo"
+    systemctl --user set-environment "$1=$2"
+  fi
+}
+
+case "${1:-}" in
+  start)
+    : >"$undo"
+    # Qt 5 and 6 take colours, fonts, icons and file dialogs from GTK 3. Qt 6
+    # also follows light and dark while a program runs.
+    offer QT_QPA_PLATFORMTHEME gtk3
+    offer XCURSOR_THEME Adwaita
+    # Defaults of ours before those of the system. The user's ~/.config comes
+    # before both.
+    case ":${XDG_CONFIG_DIRS:-}:" in
+      *":$ours:"*) ;;
+      *)
+        echo "XDG_CONFIG_DIRS${XDG_CONFIG_DIRS:+=$XDG_CONFIG_DIRS}" >>"$undo"
+        systemctl --user set-environment "XDG_CONFIG_DIRS=$ours:${XDG_CONFIG_DIRS:-/etc/xdg}"
+        ;;
+    esac
+    ;;
+  stop)
+    while IFS= read -r was; do
+      case "$was" in
+        *=*) systemctl --user set-environment "$was" ;;
+        *) systemctl --user unset-environment "$was" ;;
+      esac
+    done <"$undo"
+    ;;
+  *)
+    echo "usage: session-env start|stop" >&2
+    exit 2
+    ;;
+esac

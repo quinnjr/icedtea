@@ -1,0 +1,13 @@
+[Unit]
+Description=icedtea session: the common look for programs without GTK
+Documentation=https://github.com/quinnjr/icedtea
+# Everything else of the session comes after the compositor.
+Before=icedtea-compositor.service
+PartOf=icedtea-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=icedtea-theming
+ExecStart=/usr/lib/icedtea/session-env start
+ExecStop=/usr/lib/icedtea/session-env stop
