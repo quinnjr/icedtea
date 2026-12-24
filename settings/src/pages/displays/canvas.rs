@@ -19,7 +19,7 @@ use icedtea_ui::paint::{PaintCx, fill_paint};
 use icedtea_ui::text::{Ellipsize, TextLayout, TextStyle, WrapMode};
 use icedtea_ui::view::View as UiView;
 use icedtea_ui::view::builders::{DrawingAreaExt, drawing_area, frame};
-use skia_rs_safe::canvas::Canvas;
+use skia_rs_safe::canvas::{Canvas, ClipOp};
 use skia_rs_safe::paint::Style;
 
 use crate::app::{Msg, SettingsModel};
@@ -225,13 +225,15 @@ pub fn draw(
     snap: DisplaysSnapshot,
 ) -> impl Fn(&mut Canvas<'_>, UiRect, &mut PaintCx<'_>) + 'static {
     move |canvas, rect, cx| {
+        // One that is dragged may reach out of the canvas.
+        let save = canvas.save();
+        canvas.clip_rect(&rect.to_skia(), ClipOp::Intersect, true);
         // Neutral background across the whole content box.
         canvas.draw_rect(&rect.to_skia().clone(), &fill_paint(CANVAS_BG));
 
         let sc = scene(&snap, f64::from(rect.width), f64::from(rect.height));
-        // The selected one, which may be dragged, is over the others.
-        let (last, first): (Vec<_>, Vec<_>) = sc.tiles.iter().partition(|tile| tile.selected);
-        for tile in first.into_iter().chain(last) {
+        for i in displays_canvas::stacked(&snap.enabled, snap.selected) {
+            let tile = &sc.tiles[i];
             let r = UiRect::new(
                 rect.x + tile.rect.x as f32,
                 rect.y + tile.rect.y as f32,
@@ -273,6 +275,7 @@ pub fn draw(
                 ink,
             );
         }
+        canvas.restore_to_count(save);
     }
 }
 
@@ -308,7 +311,8 @@ pub fn drag_began(st: &mut DisplaysState, x: f64, y: f64) {
     let (rects, enabled) = state::all_rects(st);
     st.view = displays_canvas::compute_view(&rects, CANVAS_W, CANVAS_H, state::CANVAS_MARGIN);
     st.drag = None;
-    let Some(head) = displays_canvas::hit_test(&rects, &st.view, x, y) else {
+    let stacked = displays_canvas::stacked(&enabled, st.selected);
+    let Some(head) = displays_canvas::hit_test(&rects, &stacked, &st.view, x, y) else {
         return;
     };
     st.selected = Some(head);
@@ -567,6 +571,68 @@ mod tests {
         let sc = scene(&DisplaysSnapshot::of(st), CANVAS_W, CANVAS_H);
         let r = sc.tiles[slot].rect;
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    /// What `st` paints on a canvas of `CANVAS_W` x `CANVAS_H` at (20, 20), with 20 px around it.
+    fn painted(st: &DisplaysState) -> skia_rs_safe::canvas::Surface {
+        use icedtea_ui::css::computed::ResolveEnv;
+        let sheet = icedtea_ui::css::cascade::CompiledSheet::compile("");
+        let env = ResolveEnv::default();
+        let mut fonts = icedtea_ui::text::FontDatabase::probe_only();
+        let mut images = icedtea_ui::paint::ImageCache::new();
+        let mut icons = icedtea_ui::icons::IconTheme::with_name_and_roots("hicolor", Vec::new());
+        let mut cx = PaintCx {
+            env: &env,
+            colors: &sheet.colors,
+            fonts: &mut fonts,
+            images: &mut images,
+            icons: &mut icons,
+            text: None,
+        };
+        let size = (CANVAS_W as i32 + 40, CANVAS_H as i32 + 40);
+        let mut surface = skia_rs_safe::canvas::Surface::new_raster_n32_premul(size.0, size.1)
+            .expect("a surface");
+        let area = UiRect::new(20.0, 20.0, CANVAS_W as f32, CANVAS_H as f32);
+        draw(DisplaysSnapshot::of(st))(&mut surface.canvas(), area, &mut cx);
+        surface
+    }
+
+    /// Whoever is seen where two are on each other is hit there: the selected one, else one that
+    /// is on. One that is dragged out of the canvas is painted no further than that.
+    // Mutation checks: hit by the order of the list; have one that is off above one that is on;
+    // do not clip.
+    #[test]
+    fn what_is_painted_on_top_is_hit_and_nothing_is_painted_outside() {
+        let on = |name, enabled| head(name, 1920, 1080, 0, 0, enabled);
+        let heads = vec![on("DP-1", true), on("DP-2", true)];
+        for selected in 0..2 {
+            let mut st = state_of(heads.clone(), Some(selected));
+            let (x, y) = tile_centre(&st, 0);
+            drag_began(&mut st, x, y);
+            assert_eq!(st.selected, Some(selected));
+        }
+        let snap = [true, false];
+        assert_eq!(displays_canvas::stacked(&snap, None), [1, 0]);
+        assert_eq!(displays_canvas::stacked(&snap, Some(1)), [0, 1]);
+
+        let mut st = state_of(
+            vec![on("DP-1", true), head("DP-2", 1920, 1080, 1920, 0, true)],
+            None,
+        );
+        let (x, y) = tile_centre(&st, 1);
+        drag_began(&mut st, x, y);
+        dragged(&mut st, CANVAS_W + 50.0, CANVAS_H + 50.0);
+        let surface = painted(&st);
+        let is_clear = |x: i32, y: i32| {
+            let pixel = surface.pixel_buffer().get_pixel(x, y);
+            pixel.is_some_and(|color| color.alpha() == 0)
+        };
+        let right = CANVAS_W as i32 + 19;
+        let bottom = CANVAS_H as i32 + 19;
+        assert!(!is_clear(right, bottom));
+        assert!(
+            (0..20).all(|by| is_clear(right + 1 + by, bottom) && is_clear(right, bottom + 1 + by))
+        );
     }
 
     /// Contract §2.8: "on a miss clear `drag` (selection is left alone)".

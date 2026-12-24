@@ -131,16 +131,20 @@ pub fn compute_view(rects: &[Rect], view_w: f64, view_h: f64, margin: f64) -> Vi
     }
 }
 
+/// The outputs from the lowest to the topmost one, as they are painted and hit: those that are
+/// off, those that are on, and the selected one, which may be dragged over the others.
+pub fn stacked(enabled: &[bool], selected: Option<usize>) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..enabled.len()).collect();
+    all.sort_by_key(|i| (selected == Some(*i), enabled[*i]));
+    all
+}
+
 /// Hit-test a canvas-space point against layout-space `rects` mapped through
-/// `view`. Returns the index of the topmost (last, i.e. drawn-on-top) rect that
-/// contains the point, or `None`.
-pub fn hit_test(rects: &[Rect], view: &View, px: f64, py: f64) -> Option<usize> {
-    for (i, r) in rects.iter().enumerate().rev() {
-        if view.to_canvas(r).contains(px, py) {
-            return Some(i);
-        }
-    }
-    None
+/// `view`. Returns the index of the topmost rect that contains the point, by
+/// their order in `stacked`, or `None`.
+pub fn hit_test(rects: &[Rect], stacked: &[usize], view: &View, px: f64, py: f64) -> Option<usize> {
+    let is_hit = |i: &usize| view.to_canvas(&rects[*i]).contains(px, py);
+    stacked.iter().copied().rev().find(is_hit)
 }
 
 /// Edge-snap a dragged rect (in layout space) against `others` and the `0,0`
@@ -474,18 +478,21 @@ mod tests {
         let view = compute_view(&rects, 400.0, 300.0, 10.0);
         // A point inside the second head's canvas rect resolves to index 1.
         let c1 = view.to_canvas(&rects[1]);
-        let hit = hit_test(&rects, &view, c1.x + c1.w / 2.0, c1.y + c1.h / 2.0);
+        let hit = hit_test(&rects, &[0, 1], &view, c1.x + c1.w / 2.0, c1.y + c1.h / 2.0);
         assert_eq!(hit, Some(1));
         // A point inside the first head resolves to index 0.
         let c0 = view.to_canvas(&rects[0]);
-        assert_eq!(hit_test(&rects, &view, c0.x + 1.0, c0.y + 1.0), Some(0));
+        assert_eq!(
+            hit_test(&rects, &[0, 1], &view, c0.x + 1.0, c0.y + 1.0),
+            Some(0)
+        );
         // Well outside everything → None.
-        assert_eq!(hit_test(&rects, &view, 5.0, 5.0), None);
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 5.0, 5.0), None);
     }
 
     #[test]
     fn hit_test_topmost_wins_when_rects_overlap() {
-        // Two rects sharing space; the later one is "on top".
+        // Two rects sharing space.
         let rects = [
             Rect::new(0.0, 0.0, 100.0, 100.0),
             Rect::new(50.0, 50.0, 100.0, 100.0),
@@ -495,10 +502,11 @@ mod tests {
             off_x: 0.0,
             off_y: 0.0,
         };
-        // (60,60) is inside both; index 1 (drawn last) must win.
-        assert_eq!(hit_test(&rects, &view, 60.0, 60.0), Some(1));
+        // (60,60) is inside both; the one stacked last must win.
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 60.0, 60.0), Some(1));
+        assert_eq!(hit_test(&rects, &[1, 0], &view, 60.0, 60.0), Some(0));
         // (10,10) is only inside index 0.
-        assert_eq!(hit_test(&rects, &view, 10.0, 10.0), Some(0));
+        assert_eq!(hit_test(&rects, &[0, 1], &view, 10.0, 10.0), Some(0));
     }
 
     #[test]
