@@ -1357,6 +1357,56 @@ fn a_locked_session_refuses_a_client_resize_request() {
     fx.b.detach();
 }
 
+/// A client cannot have its window moved or resized off its place by the pointer while it fills
+/// the screen, but for a move of one that is maximized, which floats again by that.
+// Mutation checks: begin either while it is fullscreen; begin a resize while it is maximized;
+// refuse the move of one that is maximized.
+#[test]
+fn a_window_that_fills_the_screen_is_only_dragged_off_if_it_is_maximized() {
+    for (is_fullscreen, is_move) in [(true, true), (true, false), (false, true), (false, false)] {
+        let comp = Compositor::spawn();
+        let mut vp = icedtea_harness::VirtualPointerClient::spawn(&comp.socket);
+        let mut fx = grab_fixture(&comp, &mut vp);
+        let floating = window_info(&comp, fx.b_id).geometry;
+        if is_fullscreen {
+            fx.b.request_fullscreen(true);
+        } else {
+            fx.b.request_maximize(true);
+        }
+        comp.send(icedtea_compositor::dbus::DbCommand::Focus(fx.b_id));
+        comp.settle();
+        let before = window_info(&comp, fx.b_id);
+        assert_eq!(before.fullscreen, is_fullscreen);
+        assert_eq!(before.maximized, !is_fullscreen);
+
+        if is_move {
+            fx.b.request_move(fx.serial);
+        } else {
+            let edge = icedtea_harness::ResizeEdge::BottomRight;
+            fx.b.request_resize(fx.serial, edge);
+        }
+        comp.settle();
+        let (ow, oh) = comp.output_size();
+        let (x, y) = (fx.pointer.0 - 60, fx.pointer.1 + 140);
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        vp.button(BTN_LEFT, false);
+        vp.frame();
+        comp.settle();
+        let now = window_info(&comp, fx.b_id);
+        if is_move && !is_fullscreen {
+            assert!(!now.maximized);
+            let size = (now.geometry.width, now.geometry.height);
+            assert_eq!(size, (floating.width, floating.height));
+            assert!(now.geometry.contains(x, y), "{:?}", now.geometry);
+        } else {
+            assert_eq!(now.geometry, before.geometry, "{is_fullscreen} {is_move}");
+        }
+        fx.a.detach();
+        fx.b.detach();
+    }
+}
+
 /// A2 batch-2 follow-up (load-bearing): the compositor's own SSD title bar
 /// takes pointer focus away from every client, so a `cursor-shape-v1`
 /// request made while the pointer sits on the band is dropped by the `wlr`

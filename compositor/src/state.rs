@@ -11385,9 +11385,9 @@ mod tests {
 
     /// Whatever else decides where a window is, or whether it is there, ends the drag or the
     /// resize of it, and has the last word. All else leaves them be.
-    // Mutation checks: ask it only when a window is synced, or only when one is closed; leave out any of what is
-    // held; hold the window as it was before a step of the resize or before its client drew it;
-    // leave the preview.
+    // Mutation checks: ask it only when a window is synced, or only when one is closed; leave out
+    // any of what is held; hold the window as it was before a step of the resize or before its
+    // client drew it; leave the preview.
     #[test]
     fn a_grab_ends_when_something_else_places_its_window() {
         use wlr::ToplevelHandler as _;
