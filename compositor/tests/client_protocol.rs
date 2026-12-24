@@ -1533,6 +1533,35 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
     second.detach();
 }
 
+/// The windows of a workspace that is left are not focused any more for the bar.
+// Mutation check: tell of the focused window of each workspace.
+#[test]
+fn only_the_workspace_shown_has_a_focused_window() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_1: u32 = 2;
+    const KEY_2: u32 = 3;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let focused = |vk: &mut VirtualKeyboardClient, digit: u32| {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_press(digit);
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        assert_eq!(snapshot.active_workspace, digit - KEY_1);
+        let focused = snapshot.windows.into_iter().filter(|w| w.focused);
+        focused.map(|w| w.title).collect::<Vec<String>>()
+    };
+    let one = TestClient::map_toplevel(&comp.socket, "one", "one");
+    assert_eq!(focused(&mut vk, KEY_2), Vec::<String>::new());
+    let two = TestClient::map_toplevel(&comp.socket, "two", "two");
+    assert_eq!(focused(&mut vk, KEY_2), ["two"]);
+    assert_eq!(focused(&mut vk, KEY_1), ["one"]);
+    one.detach();
+    two.detach();
+}
+
 /// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
 /// Those that it passes on the way further were not used.
 // Mutation checks: begin with the first entry; order them by age; leave the passed ones
