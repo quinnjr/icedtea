@@ -418,6 +418,8 @@ pub struct DesktopEntry {
     /// Display name (exact `$LANG`/`$LANGUAGE` `Name[xx]` match wins, else
     /// plain `Name`, else the first variant).
     pub name: String,
+    /// `GenericName`: what kind of application it is, if the file says.
+    pub generic_name: Option<String>,
     /// Raw `Exec` value, field codes included. Kept verbatim for launch;
     /// use [`DesktopEntry::display_exec`] for a human-readable form.
     pub exec: String,
@@ -688,6 +690,10 @@ fn parse_any(id: &str, text: &str, locale: Option<&Locale>) -> Option<DesktopEnt
     Some(DesktopEntry {
         id: id.to_string(),
         name,
+        generic_name: values
+            .get("GenericName")
+            .filter(|name| !name.is_empty())
+            .cloned(),
         exec,
         icon,
         categories,

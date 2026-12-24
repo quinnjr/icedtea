@@ -52,6 +52,8 @@ pub enum Event {
     /// directly rather than consuming this `Event`). A signal, not a widget:
     /// it has no presentational consumer — the shell currently drops it.
     SessionLockChanged(bool),
+    /// [`crate::Snapshot::shortcuts_inhibited`] is this now.
+    ShortcutsInhibited(bool),
 }
 
 /// An [`Event`] tagged with the `seq` its producing mutation advanced the

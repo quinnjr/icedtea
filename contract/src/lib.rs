@@ -24,6 +24,8 @@ pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
+/// The app id of the settings app, by which its windows are known.
+pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's
 /// proxy, the session daemon's `WmClient`, and the settings reload path so the
 /// literal lives in exactly one place.
@@ -69,6 +71,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 ///   desktop any more; `LockScreen` tells of the lock from its request on.
 /// * `9` -- `Quit(t)`: until when it holds (an [`Expiry`]). A client from before is refused, as
 ///   the session could end long after it asked. It answers when the session is about to end.
+/// * `10` -- the `ShortcutsInhibited(bool)` signal, as `Snapshot.shortcuts_inhibited` changes.
 ///
 /// Additive changes are recorded here too, not only signature rewrites: a
 /// client compiled against an older revision needs to know whether a method
@@ -76,7 +79,7 @@ pub const COMPOSITOR_IFACE: &str = "org.icedtea.Compositor";
 /// peer, and this property is the only revision the compositor advertises.
 /// The count still names the `F7` *signature* mismatch above; it is never
 /// needed to decode an old reply, only to discover the peer's surface.
-pub const COMPOSITOR_CONTRACT_VERSION: u32 = 9;
+pub const COMPOSITOR_CONTRACT_VERSION: u32 = 10;
 
 /// What the lock screen of a locked session is doing, as `LockScreen` tells it.
 /// `docs/superpowers/specs/2026-09-19-de-session-vm-design.md` has who decides

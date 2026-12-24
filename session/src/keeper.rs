@@ -27,7 +27,7 @@ pub const RECONNECT_POLL: Duration = Duration::from_secs(1);
 /// that put itself in the background, may end, and any may stop to show.
 const SHOWN_POLL: Duration = Duration::from_secs(5);
 /// A lock screen that lasted this long did start.
-const STARTED: Duration = Duration::from_secs(10);
+pub(crate) const STARTED: Duration = Duration::from_secs(10);
 /// A locker that ended sooner has failed. Later the user may have ended it, who came
 /// back while it dimmed the screen.
 const AT_ONCE: Duration = Duration::from_secs(1);
@@ -250,6 +250,14 @@ impl Bell {
         unlocked: bool,
     ) {
         self.ring(|news| {
+            let last = news.exited.as_ref();
+            // One that was replaced may end after the one that took its place.
+            if last.is_some_and(|last| last.generation > generation) {
+                if unlocked {
+                    news.unlocked = news.unlocked.max(Some(generation));
+                }
+                return;
+            }
             news.exited = Some(Exit {
                 generation,
                 command,
@@ -339,6 +347,8 @@ pub struct Keeper {
     foreign: bool,
     /// Whether one of ours ended since the last look.
     exited: bool,
+    /// The last one that ended. It may have done so before it is heard that it was requested.
+    last_exit: Option<Exit>,
     /// Whether what is broken was ended.
     ended: bool,
     spawned: Option<Instant>,
@@ -364,6 +374,7 @@ impl Default for Keeper {
             since: None,
             foreign: false,
             exited: false,
+            last_exit: None,
             ended: false,
             spawned: None,
             failures: 0,
@@ -385,6 +396,11 @@ impl Keeper {
         if news.tried.is_some() {
             self.go_by(news.tried.as_deref());
         }
+        // Before what has failed: that is waited for, whichever was first.
+        if news.retry_now {
+            self.foreign = false;
+            self.retry();
+        }
         if let Some(locker) = news.lock_requested {
             let is_over = locker.is_some() && locker == self.unlocked;
             // It does not take the place of a lock that is still insisted on.
@@ -392,6 +408,10 @@ impl Keeper {
             self.has_failed = false;
             // The one that runs is no attempt of the locker that is set since.
             let is_new = locker.is_some() && !news.is_running;
+            if is_new {
+                // It has yet to be seen. That goes also if the last one was called off.
+                self.since = None;
+            }
             let is_no_attempt = !is_new && news.tried.is_none() && self.is_other;
             self.attempts = match is_over {
                 true => 0,
@@ -400,6 +420,13 @@ impl Keeper {
             self.requested = locker;
             self.request = news.request;
             self.retry();
+            // Its end, or that of one since, may have been heard of before. It was an attempt
+            // at this lock all the same.
+            let last = self.last_exit.clone();
+            let last = last.filter(|last| locker.is_some_and(|locker| locker <= last.generation));
+            if let Some(exit) = last {
+                self.count(&exit, now);
+            }
         }
         let exited = news.exited.as_ref();
         let has_unlocked = exited.filter(|exit| exit.unlocked);
@@ -414,14 +441,11 @@ impl Keeper {
         if let Some(exit) = exited {
             self.foreign = false;
             self.exited = true;
-            if exit.unlocked {
-                // There is no more to it.
-            } else if exit.lived >= STARTED && !(self.is_idle && self.attempts > 0) {
-                self.retry();
-            } else if exit.command == self.locker {
-                // It may be heard only in a moment that the user is back.
-                self.failed(now);
-                self.has_failed = exit.lived < AT_ONCE;
+            let last = self.last_exit.as_ref();
+            // One that was replaced says nothing about the one that took its place.
+            if last.is_none_or(|last| last.generation <= exit.generation) {
+                self.count(exit, now);
+                self.last_exit = Some(exit.clone());
             }
         }
         // What was heard counts, also if the compositor does not answer just now.
@@ -429,9 +453,18 @@ impl Keeper {
         if news.locked || news.called_off {
             self.attempts = 0;
         }
-        if news.retry_now {
-            self.foreign = false;
+    }
+
+    /// See when to start the next locker after this one.
+    fn count(&mut self, exit: &Exit, now: Instant) {
+        if exit.unlocked {
+            // There is no more to it.
+        } else if exit.lived >= STARTED && !(self.is_idle && self.attempts > 0) {
             self.retry();
+        } else if exit.command == self.locker {
+            // It may be heard only in a moment that the user is back.
+            self.failed(now);
+            self.has_failed = exit.lived < AT_ONCE;
         }
     }
 
@@ -712,6 +745,122 @@ mod tests {
             ..News::default()
         };
         keeper.hear(&news, now);
+    }
+
+    /// Whoever asks for a lock tells of it only once the locker runs, and that may have failed
+    /// by then.
+    // Mutation checks: forget it as the lock is asked for; count any other locker as well, or
+    // only that one and none since.
+    #[test]
+    fn a_locker_that_ends_before_its_lock_is_heard_of_was_an_attempt() {
+        let now = Instant::now();
+        for (ended, asked_for, is_attempt) in [
+            (1, Some(1), true),
+            (2, Some(1), true),
+            (1, Some(2), false),
+            (1, None, false),
+        ] {
+            let what = format!("{ended} ended, {asked_for:?}");
+            let mut keeper = Keeper::default();
+            exited(&mut keeper, Duration::ZERO, now);
+            let last = keeper.last_exit.as_mut().expect("one ended");
+            last.generation = ended;
+            let news = News {
+                insisted: false,
+                user_back: Some(false),
+                ..request(asked_for)
+            };
+            keeper.hear(&news, now);
+            let next = keeper.next(LockScreen::Unlocked, false, now);
+            let expected = match is_attempt {
+                true => Next::Wait(Some(BACKOFF_MIN)),
+                false => Next::Spawn,
+            };
+            assert_eq!(next, expected, "{what}");
+            keeper.hear(&user_back(), now);
+            let next = keeper.next(LockScreen::Unlocked, false, now);
+            let expected = match is_attempt {
+                true => Next::GiveUp,
+                false => Next::Wait(None),
+            };
+            assert_eq!(next, expected, "{what}, and the user is back");
+        }
+    }
+
+    /// A lock is called off before the locker has locked, and much later there is another one.
+    // Mutation checks: go on with the time of the last one; begin anew with each request.
+    #[test]
+    fn a_new_locker_has_all_the_time_that_the_last_one_had() {
+        let start = Instant::now();
+        let mut keeper = Keeper::default();
+        keeper.hear(&request(Some(1)), start);
+        let all = keeper.next(LockScreen::Unlocked, true, start);
+        assert_eq!(all, Next::Wait(Some(STARTING)));
+        let called_off = News {
+            called_off: true,
+            ..News::default()
+        };
+        keeper.hear(&called_off, start);
+        let next = keeper.next(LockScreen::Unlocked, false, start);
+        assert_eq!(next, Next::Wait(None));
+
+        let later = start + 10 * STARTING;
+        keeper.hear(&request(Some(2)), later);
+        assert_eq!(keeper.next(LockScreen::Unlocked, true, later), all);
+        // One more for the same.
+        let again = News {
+            is_running: true,
+            ..request(Some(2))
+        };
+        keeper.hear(&again, later + STARTING);
+        let next = keeper.next(LockScreen::Unlocked, true, later + STARTING);
+        assert_eq!(next, Next::End);
+    }
+
+    /// Somebody is back in front of the screen, and a locker fails, in whichever order.
+    // Mutation check: forget the failure.
+    #[test]
+    fn a_locker_that_fails_as_it_is_to_be_tried_again_is_waited_for() {
+        let now = Instant::now();
+        let bell = Bell::default();
+        let mut keeper = Keeper::asked();
+        bell.locker_exited(1, None, Duration::ZERO, false);
+        bell.retry_now();
+        keeper.wait(&bell, Some(Duration::ZERO));
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert!(matches!(next, Next::Wait(Some(_))), "{next:?}");
+        bell.retry_now();
+        keeper.wait(&bell, Some(Duration::ZERO));
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(next, Next::Spawn);
+    }
+
+    /// The one that was replaced may take longer to end.
+    // Mutation checks: let the last word count in the bell, or in the keeper; drop that the
+    // older one had unlocked.
+    #[test]
+    fn a_locker_that_was_replaced_says_nothing_about_the_next() {
+        let now = Instant::now();
+        for is_heard_between in [false, true] {
+            let bell = Bell::default();
+            let mut keeper = Keeper::default();
+            bell.lock_requested(Some(2), false);
+            bell.locker_exited(2, None, Duration::ZERO, false);
+            if is_heard_between {
+                keeper.wait(&bell, Some(Duration::ZERO));
+            }
+            bell.locker_exited(1, None, STARTED, false);
+            keeper.wait(&bell, Some(Duration::ZERO));
+            let next = keeper.next(LockScreen::Unlocked, false, now);
+            assert!(matches!(next, Next::Wait(Some(_))), "{is_heard_between}");
+        }
+        let bell = Bell::default();
+        let mut keeper = Keeper::default();
+        bell.lock_requested(Some(1), false);
+        bell.locker_exited(2, None, Duration::ZERO, false);
+        bell.locker_exited(1, None, STARTED, true);
+        keeper.wait(&bell, Some(Duration::ZERO));
+        assert_eq!(keeper.attempts, 0, "that lock was there");
     }
 
     #[test]

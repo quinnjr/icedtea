@@ -1,0 +1,458 @@
+//! Every state that the menu's selection and the keyboard focus can be in, by the rules in
+//! `docs/superpowers/specs/2026-09-21-win10-start-menu-design.md`: the real [`update`] and
+//! [`view`], with as much of the toolkit as moves the focus. (A widget that takes the focus
+//! otherwise than by the pointer is scrolled to by its scroller; the menu asks for the rest.)
+
+use std::collections::{HashSet, VecDeque};
+
+use icedtea_registry_schema::TileGroup;
+use icedtea_ui::view::{EventKind, Kind, Prop, PropName};
+
+use super::*;
+
+struct Wm;
+
+impl CompositorCommands for Wm {
+    fn focus_window(&self, _: u32) {}
+    fn close_window(&self, _: u32) {}
+    fn set_workspace(&self, _: u32) {}
+    fn spawn_app(&self, _: &str) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    /// `m` begins a name, and `x` none.
+    Letter(char),
+    /// The search box is cleared.
+    Clear,
+    /// The pointer presses the row in this place, or a button that is no row.
+    Press(usize),
+    PressesAButton,
+    AllApps,
+    Back,
+    /// The registry has this now, for all of the menu.
+    Loads(usize),
+    /// By the menu of a row, wherever the focus is.
+    Pins(bool),
+    /// It removes a tile, likewise.
+    Untiles,
+}
+use Event::*;
+
+const EVENTS: [Event; 21] = [
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    Letter('m'),
+    Letter('x'),
+    Clear,
+    Press(0),
+    Press(1),
+    Press(3),
+    Press(6),
+    PressesAButton,
+    AllApps,
+    Back,
+    Loads(0),
+    Loads(1),
+    Loads(2),
+    Pins(true),
+    Pins(false),
+    Untiles,
+];
+
+/// Nothing pinned or used; all of it, with one app in each section, one that is only pinned
+/// and one that is only a tile; and some.
+fn stored(which: usize) -> LauncherConfig {
+    let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_string()).collect() };
+    let group = |name: &str, members: &[&str]| TileGroup {
+        name: name.to_string(),
+        ids: ids(members),
+        size: 1,
+    };
+    let used = |all: &[(&str, (u64, u64))]| {
+        let all = all.iter();
+        all.map(|(id, used)| ((*id).to_string(), *used)).collect()
+    };
+    match which {
+        0 => LauncherConfig::default(),
+        1 => LauncherConfig {
+            pinned: ids(&["music", "mail"]),
+            tile_groups: vec![group("G", &["mail", "files"])],
+            recency: used(&[("mail", (1, 3))]),
+            ..Default::default()
+        },
+        _ => LauncherConfig {
+            tile_groups: vec![group("G", &["music"]), group("H", &["music", "files"])],
+            recency: used(&[("files", (2, 1))]),
+            ..Default::default()
+        },
+    }
+}
+
+/// What has the focus: the node of this id.
+struct Menu {
+    model: LauncherModel,
+    focus: String,
+    view: View<LauncherMsg>,
+}
+
+fn id(view: &View<LauncherMsg>) -> Option<&str> {
+    view.props.str(PropName::Id)
+}
+
+/// Everything that takes the focus, in the order shown.
+fn stops<'a>(view: &'a View<LauncherMsg>, found: &mut Vec<&'a View<LauncherMsg>>) {
+    if matches!(view.kind, Kind::Button | Kind::SearchEntry) {
+        found.push(view);
+        return;
+    }
+    for child in &view.children {
+        stops(child, found);
+    }
+}
+
+fn find<'a>(view: &'a View<LauncherMsg>, wanted: &str) -> Option<&'a View<LauncherMsg>> {
+    if id(view) == Some(wanted) {
+        return Some(view);
+    }
+    view.children.iter().find_map(|child| find(child, wanted))
+}
+
+/// The ids of all that `wanted` is in. A widget is made anew elsewhere.
+fn place_of(view: &View<LauncherMsg>, wanted: &str) -> Option<Vec<String>> {
+    if id(view) == Some(wanted) {
+        return Some(Vec::new());
+    }
+    let mut place = view
+        .children
+        .iter()
+        .find_map(|child| place_of(child, wanted))?;
+    place.extend(id(view).map(str::to_string));
+    Some(place)
+}
+
+fn is_marked(view: &View<LauncherMsg>) -> bool {
+    let classes = view.props.get(PropName::Classes);
+    matches!(classes, Some(Prop::Classes(all)) if all.iter().any(|class| &**class == "active"))
+}
+
+/// The row, if it is one, as it says itself when it gets the focus.
+fn row(view: &View<LauncherMsg>) -> Option<LauncherMsg> {
+    let says = view.handlers.fire_unit(EventKind::FocusIn);
+    says.filter(|msg| matches!(msg, LauncherMsg::RowFocused(..)))
+}
+
+impl Menu {
+    fn new() -> Self {
+        let mut model = LauncherModel::new(Rc::new(Wm));
+        let entry = |(id, name): (&str, &str)| {
+            let text = format!("[Desktop Entry]\nName={name}\nExec={id}\n");
+            icedtea_ui::icons::entry::parse_entry_with_id(id, &text).expect("an app")
+        };
+        // In another order by name than by id.
+        let apps = [("music", "Alpha"), ("files", "Mu"), ("mail", "Mail")];
+        model.index = DesktopIndex::from_entries(apps.map(entry).to_vec());
+        model.search_focused = true;
+        let view = view(&model);
+        Self {
+            model,
+            focus: AUTOFOCUS_ID.to_string(),
+            view,
+        }
+    }
+
+    /// All that a further event goes by.
+    fn state(&self) -> String {
+        let m = &self.model;
+        let selected = m.selected.map(|at| (at, m.selected_pane));
+        let now = (m.mode, &m.query, selected, m.search_focused, m.row_focused);
+        let used = m.recency.snapshot();
+        let used: std::collections::BTreeMap<_, _> = used.iter().collect();
+        format!("{now:?} {} {used:?} {:?}", self.focus, m.snapshot().pinned)
+            + &format!("{:?}", m.snapshot().tile_groups)
+    }
+
+    fn rows(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        stops(&self.view, &mut found);
+        let rows = found.into_iter().filter(|stop| row(stop).is_some());
+        rows.map(|row| id(row).expect("an id").to_string())
+            .collect()
+    }
+
+    fn fold(&mut self, msg: LauncherMsg) {
+        let done = update(&mut self.model, msg);
+        let before = place_of(&self.view, &self.focus);
+        self.view = view(&self.model);
+        // What has the focus may be gone.
+        let now = place_of(&self.view, &self.focus);
+        if now.is_none() || now != before {
+            self.focus_on(AUTOFOCUS_ID.to_string());
+        }
+        self.run(done);
+    }
+
+    fn run(&mut self, command: Cmd<LauncherMsg>) {
+        match command {
+            Cmd::FocusId(id) => {
+                assert!(find(&self.view, &id).is_some(), "{id} is not there");
+                self.focus_on(id);
+            }
+            Cmd::Batch(all) => all.into_iter().for_each(|one| self.run(one)),
+            _ => {}
+        }
+    }
+
+    fn focus_on(&mut self, to: String) {
+        if self.focus == to {
+            return;
+        }
+        let from = std::mem::replace(&mut self.focus, to);
+        let left =
+            find(&self.view, &from).and_then(|it| it.handlers.fire_unit(EventKind::FocusOut));
+        let came = find(&self.view, &self.focus).expect("it is there");
+        let came = came.handlers.fire_unit(EventKind::FocusIn);
+        let panel = find(&self.view, "launcher").expect("the panel");
+        let panel = panel.handlers.fire_unit(EventKind::FocusIn);
+        for msg in left.into_iter().chain(came).chain(panel) {
+            self.fold(msg);
+        }
+    }
+
+    /// The panel sees it first, then what has the focus.
+    fn key(&mut self, keysym: xkb::Keysym, text: Option<char>) {
+        let key = KeyEvent {
+            keysym,
+            base: keysym,
+            keycode: 0,
+            utf8: text.map(String::from),
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let panel = find(&self.view, "launcher").expect("the panel");
+        if let Some(msg) = panel.handlers.fire_key(EventKind::KeyPressed, &key) {
+            return self.fold(msg);
+        }
+        if keysym == xkb::Keysym::Tab {
+            let mut found = Vec::new();
+            stops(&self.view, &mut found);
+            let ids: Vec<_> = found.into_iter().filter_map(id).collect();
+            let at = ids.iter().position(|id| *id == self.focus);
+            let next = at.map_or(0, |at| (at + 1) % ids.len());
+            self.focus_on(ids[next].to_string());
+        } else if let Some(text) = text.filter(|_| self.focus == AUTOFOCUS_ID) {
+            let query = format!("{}{text}", self.model.query);
+            self.fold(LauncherMsg::SearchChanged(query));
+        }
+    }
+
+    /// `false` if that cannot happen now.
+    fn happens(&mut self, event: Event) -> bool {
+        match event {
+            Up => self.key(xkb::Keysym::Up, None),
+            Down => self.key(xkb::Keysym::Down, None),
+            Left => self.key(xkb::Keysym::Left, None),
+            Right => self.key(xkb::Keysym::Right, None),
+            Tab => self.key(xkb::Keysym::Tab, None),
+            // Two are enough to tell all apart.
+            Letter(_) if self.model.query.len() > 1 => return false,
+            Letter(c) => self.key(xkb::Keysym::from_char(c), Some(c)),
+            Clear if self.focus == AUTOFOCUS_ID => {
+                self.fold(LauncherMsg::SearchChanged(String::new()));
+            }
+            Clear => return false,
+            Press(at) => match self.rows().get(at) {
+                Some(row) => self.focus_on(row.clone()),
+                None => return false,
+            },
+            PressesAButton => self.focus_on("launcher_rail_files".to_string()),
+            AllApps | Back => {
+                let (button, msg) = match event {
+                    AllApps => ("launcher_all_toggle", LauncherMsg::AllAppsToggled),
+                    _ => ("launcher_back", LauncherMsg::BackToPinned),
+                };
+                if find(&self.view, button).is_none() {
+                    return false;
+                }
+                self.focus_on(button.to_string());
+                // The one becomes the other, with the focus.
+                self.focus = match event {
+                    AllApps => "launcher_back".to_string(),
+                    _ => "launcher_all_toggle".to_string(),
+                };
+                self.fold(msg);
+            }
+            Loads(which) => {
+                let change = (self.model.snapshot(), stored(which));
+                self.fold(LauncherMsg::StoreChanged(change.into()));
+            }
+            Untiles => self.fold(LauncherMsg::UnpinFromStart("files".into())),
+            Pins(is_pinned) => self.fold(LauncherMsg::SetPinned("music".into(), is_pinned)),
+        }
+        true
+    }
+
+    fn selected(&self) -> Option<String> {
+        selected_node_id(&self.model, &self.model.results())
+    }
+
+    /// What is so whatever happened.
+    fn check(&self) -> Result<(), String> {
+        let rows = self.rows();
+        let selected = self.selected();
+        let marked = rows
+            .iter()
+            .filter(|row| find(&self.view, row).is_some_and(is_marked));
+        let marked: Vec<String> = marked.cloned().collect();
+        if marked != Vec::from_iter(selected.clone()) {
+            return Err(format!("{selected:?} is selected, and marked {marked:?}"));
+        }
+        let results = self.model.results();
+        let node = |pane: Section, at: usize| match results[at].kind {
+            ProviderKind::App => format!("{}_{}", pane.prefix(), results[at].id),
+            kind => result_node_id(kind, &results[at].id),
+        };
+        let lines = self.model.lines(&results);
+        let cells = lines.iter().flat_map(|line| {
+            let pane = line.pane;
+            line.cells.iter().map(move |&(_, at)| (pane, at))
+        });
+        let of_keys: Vec<_> = cells.map(|(pane, at)| node(pane, at)).collect();
+        if of_keys != rows {
+            return Err(format!(
+                "the keys go through {of_keys:?}, and shown is {rows:?}"
+            ));
+        }
+        let is_searching = self.focus == AUTOFOCUS_ID;
+        if self.model.search_focused != is_searching {
+            return Err("the search box is not where the focus is".to_string());
+        }
+        if !is_searching && selected.as_ref() != rows.iter().find(|row| **row == self.focus) {
+            return Err(format!("{selected:?} is selected, not {}", self.focus));
+        }
+        if is_searching && selected.is_some() && self.model.query.is_empty() {
+            return Err("the focus is not on the selection".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// What this one has done, by what was before.
+fn check_step(event: Event, before: &Menu, after: &Menu) -> Result<(), String> {
+    let has_scrolled = before.model.selections != after.model.selections
+        || after.model.shown.is_some() && before.model.shown != after.model.shown;
+    let selected = after.selected();
+    let is_ours = match event {
+        Up | Down | Left | Right | Loads(_) => true,
+        Letter(_) => before.model.mode == Mode::AllApps,
+        _ => false,
+    };
+    if has_scrolled && !is_ours {
+        return Err("that scrolls".to_string());
+    }
+    if is_ours && selected.is_some() && after.model.shown != selected {
+        let is_unheard = event == Letter('x') && before.selected() == selected;
+        if !is_unheard {
+            return Err(format!(
+                "{:?} is shown, not {selected:?}",
+                after.model.shown
+            ));
+        }
+    }
+    let is_all_apps = before.model.mode == Mode::AllApps && before.focus != AUTOFOCUS_ID;
+    if event == Letter('x') && is_all_apps {
+        let is_same = before.selected() == selected && before.focus == after.focus;
+        if !is_same || has_scrolled {
+            return Err("a letter of no app does something".to_string());
+        }
+    }
+    if let Press(at) = event
+        && selected.as_ref() != before.rows().get(at)
+    {
+        return Err(format!("{selected:?} is selected by the pointer"));
+    }
+    // Past the last row of tiles come the lists.
+    let line = |menu: &Menu| {
+        let lines = menu.model.lines(&menu.model.results());
+        let (line, _) = place(&menu.model, &lines)?;
+        Some((line, lines[line].grid, lines.len()))
+    };
+    if event == Down
+        && let Some((from, true, count)) = line(before)
+        && line(after).map(|(to, ..)| to) != Some((from + 1).min(count - 1))
+    {
+        return Err("Down does not go on from the tiles".to_string());
+    }
+    // The list may have another order; what Enter opens is the same.
+    let opens = |menu: &Menu| {
+        let results = menu.model.results();
+        let opens = menu.model.selected.and_then(|at| results.get(at));
+        let opens = opens.or_else(|| menu.model.top_hit(&results));
+        opens.map(|result| result.id.clone())
+    };
+    if matches!(event, Loads(_)) && opens(before) != opens(after) {
+        return Err(format!("{:?} became {:?}", opens(before), opens(after)));
+    }
+    Ok(())
+}
+
+fn run(events: &[Event]) -> Option<Menu> {
+    let mut menu = Menu::new();
+    events
+        .iter()
+        .all(|event| menu.happens(*event))
+        .then_some(menu)
+}
+
+/// From each state that there is, all that can happen.
+// Mutation checks: have a row of a section say it is of another, or of all apps; scroll as a
+// row gets the focus; mark each copy of the selected app; leave the sections out of the
+// arrows' way, or put them after all apps; let a letter without an app drop the selection;
+// leave the focus where it is after a list came; keep a selection whose row is gone;
+// have an app be a tile in two groups.
+#[test]
+fn the_focus_and_the_selection_are_one_wherever_the_user_goes() {
+    let mut seen = HashSet::from([Menu::new().state()]);
+    let mut to_do = VecDeque::from([Vec::new()]);
+    let mut wrong = Vec::new();
+    while let Some(events) = to_do.pop_front() {
+        for event in EVENTS {
+            let before = run(&events).expect("it went well");
+            let events = [&events[..], &[event]].concat();
+            let Some(after) = run(&events) else {
+                continue;
+            };
+            let is_well = after
+                .check()
+                .and_then(|()| check_step(event, &before, &after));
+            if let Err(what) = is_well {
+                wrong.push(format!("{events:?}: {what}"));
+            } else if seen.insert(after.state()) {
+                to_do.push_back(events);
+            }
+        }
+    }
+    println!("{} states", seen.len());
+    let first = wrong
+        .iter()
+        .take(20)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(wrong.is_empty(), "{} wrong:\n{first}", wrong.len());
+    assert!(seen.len() > 300, "{}", seen.len());
+}

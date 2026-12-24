@@ -778,6 +778,16 @@ impl Compositor {
             .expect("compositor never answered PopupsDismissed")
     }
 
+    /// Whether the shortcuts are held back, by the settings app as well. Blocks on the reply --
+    /// see [`Self::inject_touch_down`]'s doc.
+    pub fn holds_shortcuts_back(&self) -> bool {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::HoldsShortcutsBack { reply: reply_tx });
+        reply_rx
+            .recv_timeout(timeout())
+            .expect("compositor never answered HoldsShortcutsBack")
+    }
+
     /// Whether the session is locked, though the desktop may still be on a
     /// screen for a frame. Blocks on the reply -- see
     /// [`Self::inject_touch_down`]'s doc.
@@ -5967,6 +5977,34 @@ impl OutputManagerClient {
         state.heads.into_iter().map(|head| head.info).collect()
     }
 
+    /// Be a client that has its own layout, and asks for `places` whenever it is told of the
+    /// outputs. Returns how often that was. It gives up after some times.
+    pub fn insist(socket: &str, places: &[(&str, (i32, i32))]) -> usize {
+        let (mut queue, mut state) = Self::connect(socket);
+        let qh = queue.handle();
+        let manager = state.manager.clone().expect("no zwlr_output_manager_v1");
+        let mut times = 0;
+        while let Some(serial) = state.serial.take().filter(|_| times < 20) {
+            times += 1;
+            let config = manager.create_configuration(serial, &qh, ());
+            for (name, (x, y)) in places {
+                let head = state.heads.iter().find(|head| head.info.name == *name);
+                let head = config.enable_head(&head.expect("no such output").head, &qh, ());
+                head.set_position(*x, *y);
+            }
+            state.result = None;
+            config.apply();
+            while state.result.is_none() {
+                queue.blocking_dispatch(&mut state).expect("dispatch");
+            }
+            // What comes of it is told by then.
+            for _ in 0..3 {
+                queue.roundtrip(&mut state).expect("roundtrip");
+            }
+        }
+        times
+    }
+
     /// Change the output of that name, and leave the others as they are. Panics
     /// if the compositor refuses.
     pub fn apply(socket: &str, name: &str, change: OutputChange) {
@@ -6335,11 +6373,12 @@ impl ShortcutsInhibitClient {
     /// Connect and map a toplevel. Panics if the compositor did not advertise
     /// `zwp_keyboard_shortcuts_inhibit_manager_v1` or a seat.
     pub fn spawn(socket: &str) -> ShortcutsInhibitClient {
-        let client = TestClient::map_toplevel(
-            socket,
-            "icedtea-harness-shortcuts-inhibit",
-            "shortcuts-inhibit",
-        );
+        Self::spawn_as(socket, "icedtea-harness-shortcuts-inhibit")
+    }
+
+    /// As [`Self::spawn`], with this app id.
+    pub fn spawn_as(socket: &str, app_id: &str) -> ShortcutsInhibitClient {
+        let client = TestClient::map_toplevel(socket, app_id, "shortcuts-inhibit");
         let manager = client
             .state
             .shortcuts_inhibit_manager
@@ -6351,6 +6390,11 @@ impl ShortcutsInhibitClient {
             inhibitor: None,
             transitions: Vec::new(),
         }
+    }
+
+    /// The window that it inhibits them for.
+    pub fn window(&mut self) -> &mut TestClient {
+        &mut self.client
     }
 
     /// Inhibit the compositor's keybindings on this client's (focused)

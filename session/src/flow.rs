@@ -957,6 +957,8 @@ impl LockFlow {
         match self.request_lock(LockReason::Idle) {
             LockAttempt::Spawned(generation) => {
                 tracing::debug!("lock funnel spawned a locker");
+                // It may have ended by now, and the keeper have heard of that.
+                world::is_between();
                 self.bell.lock_requested(Some(generation), is_idle);
             }
             LockAttempt::AlreadyRunning => {

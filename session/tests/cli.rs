@@ -627,7 +627,7 @@ fn what_may_still_happen_is_not_given_up() {
     };
     for (is_over, code, says) in [
         (true, SESSION_CLI_GAVE_UP, vec!["Suspend was given up"]),
-        (false, SESSION_CLI_NO_ANSWER, vec!["No answer to Suspend"]),
+        (false, SESSION_CLI_NO_ANSWER, vec!["No answer to suspend"]),
     ] {
         let _daemon = desktop.serve(TooLate(is_over));
         let status = desktop.ask("suspend").status().expect("run it");
@@ -656,7 +656,7 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     daemon.close().expect("it ends");
     let code = Some(i32::from(SESSION_CLI_NO_ANSWER));
     assert_eq!(ask.wait().expect("it ends").code(), code);
-    assert_eq!(desktop.told(1), ["No answer to Suspend"]);
+    assert_eq!(desktop.told(1), ["No answer to suspend"]);
 
     let name = COMPOSITOR_BUS_NAME;
     desktop.served.release_name(name).expect("it goes");

@@ -18,6 +18,7 @@ pub(crate) trait World {
     fn children(&self) -> Vec<Pid>;
     fn end_child(&self, child: Pid);
     fn is_child_gone(&self, child: Pid) -> bool;
+    fn is_between(&self);
 }
 
 #[cfg(test)]
@@ -59,6 +60,14 @@ pub(crate) fn start(
         return Ok(());
     }
     thread.spawn(work).map(drop)
+}
+
+/// This thread is between two things that others may come in between of.
+pub(crate) fn is_between() {
+    #[cfg(test)]
+    if let Some(other) = other() {
+        other.is_between();
+    }
 }
 
 pub(crate) fn spawn_locker(command: &mut Command) -> io::Result<Box<dyn LockerChild + Send>> {

@@ -62,8 +62,8 @@ pub struct Snapshot {
     /// fail loudly via `SignatureMismatch`).
     #[serde(default)]
     pub keyboard_layout: Option<String>,
-    /// Whether any keyboard-shortcuts inhibitor is currently active (M8
-    /// remainder). `false` by default, same additive-optional discipline as
+    /// Whether what has the keyboard holds back the shortcuts (M8 remainder), but for the
+    /// settings app, which does it for the moment that it records one. `false` by default, same additive-optional discipline as
     /// `keyboard_layout` above.
     #[serde(default)]
     pub shortcuts_inhibited: bool,

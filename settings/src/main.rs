@@ -20,7 +20,7 @@ use icedtea_ui::text::FontDatabase;
 use icedtea_ui::view::{App, Inbox};
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
 
-const APP_ID: &str = "org.icedtea.Settings";
+const APP_ID: &str = icedtea_contract::SETTINGS_APP_ID;
 const TITLE: &str = "icedtea Settings";
 /// Wide enough for the tabs, side by side.
 const SIZE: (u32, u32) = (720, 540);

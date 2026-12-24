@@ -770,9 +770,7 @@ impl State {
     /// thought to be doing, the user gets to the notice, and from there out.
     pub(crate) fn lock_key(&mut self, mods: crate::input::Modifiers, keysym: u32) -> LockKey {
         use crate::input::{Modifiers, key_name_to_keysym};
-        use xkbcommon::xkb::keysyms::{
-            KEY_Hyper_R, KEY_ISO_Level3_Shift, KEY_Shift_L, KEY_Terminate_Server,
-        };
+        use xkbcommon::xkb::keysyms::KEY_Terminate_Server;
         let is_chord = mods.contains(Modifiers::CTRL | Modifiers::ALT);
         let asked = self.lock_screen.notice == Notice::Asked;
         if is_chord && keysym == key_name_to_keysym("KEY_Delete") {
@@ -793,9 +791,7 @@ impl State {
             tracing::info!("logging out of a locked session");
             return LockKey::LogOut;
         }
-        let is_modifier =
-            (KEY_Shift_L..=KEY_Hyper_R).contains(&keysym) || keysym == KEY_ISO_Level3_Shift;
-        if !is_modifier {
+        if !crate::input::is_a_modifier(keysym) {
             self.dismiss_notice();
         }
         LockKey::Pass

@@ -356,9 +356,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for PasswordEntryC {
             let shown = crate::css::value::image::IconRef::Theme { name };
             crate::paint::icon::paint_icon(canvas, &shown, icon, style, cx);
         }
-        let caret = self.edit.layout.caret_rect(self.edit.cursor);
-        let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        self.edit.paint_caret(canvas, &content, style);
         true
     }
 }

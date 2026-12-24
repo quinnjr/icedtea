@@ -60,11 +60,13 @@ never its own setting. One knob, two surfaces follow.
   mirroring the display rule with `%%` unescaped),
   `Icon`, `Categories`. Rescanned on open with a cache (by `icedtea_desktop_entry::fingerprint`) so
   steady-state opens do no I/O.
-- **Matcher:** fuzzy match over name + keywords + exec basename;
-  Lucene-style scoring is overkill. In this order: all of the name, all
-  of a keyword or the command, the start of the name, the start of a word
-  in it, some of a keyword or the command, the middle of a word; ranked
-  with recent/frequent as tiebreak signal.
+- **Matcher:** fuzzy match over name + generic name + keywords + exec
+  basename; Lucene-style scoring is overkill. In this order: all of the
+  name or of the command (without arguments; its version does not count),
+  the start of the name, the start of a word in it, all of a keyword or
+  the generic name, some of one or of the command, the middle of a word;
+  ranked with recent/frequent as tiebreak signal. Files go by their name
+  in the same way, and come after the apps of the same rank.
 - **Stores** (config schema additions beside `bar_position`):
   pinned app-id list (ordered), tile groups (ordered ids + sizes),
   recency/frequency counts (capped, pruned).

@@ -467,9 +467,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
         self.edit.paint_placeholder(canvas, &content, style, cx);
         self.edit.paint_preedit(canvas, &content, style, cx);
         // The caret.
-        let caret = self.edit.layout.caret_rect(self.edit.cursor);
-        let placed = Rect::new(content.x + caret.x, content.y + caret.y, 1.0, caret.height);
-        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
+        self.edit.paint_caret(canvas, &content, style);
         let _ = &self.menu;
         true
     }

@@ -28,6 +28,7 @@ mod color;
 pub mod decode;
 pub mod desktop;
 mod drawn;
+pub mod heap;
 pub mod helper;
 pub mod lookup;
 mod picture;

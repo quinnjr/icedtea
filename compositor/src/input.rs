@@ -126,7 +126,7 @@ pub fn match_action(
             // another, which gives way.
             let is_default = defaults()
                 .get(action)
-                .is_some_and(|default| default == combo);
+                .is_some_and(|default| default.is_same_as(combo));
             let candidate = (is_default, action);
             found = Some(found.map_or(candidate, |best| best.min(candidate)));
         }
@@ -162,6 +162,12 @@ pub fn modifiers_for_tokens(tokens: &[String]) -> Modifiers {
             _ => Modifiers::empty(),
         }
     })
+}
+
+/// Whether `keysym` is that of a modifier key, which is on the way to a shortcut.
+pub fn is_a_modifier(keysym: u32) -> bool {
+    use xkb::keysyms::{KEY_Hyper_R, KEY_ISO_Level3_Shift, KEY_Shift_L};
+    (KEY_Shift_L..=KEY_Hyper_R).contains(&keysym) || keysym == KEY_ISO_Level3_Shift
 }
 
 /// Whether releasing `keysym` releases one of the physical modifier keys
@@ -554,7 +560,7 @@ mod tests {
         );
     }
 
-    /// Mutation check: take the first that matches.
+    // Mutation checks: take the first that matches; know a default only as it is spelled.
     #[test]
     fn a_chosen_chord_beats_the_default_that_has_it_too() {
         let mut bindings: HashMap<String, KeyCombo> =
@@ -572,6 +578,19 @@ mod tests {
             }
             bindings.remove(mine);
         }
+        // A default as the settings app writes it when it is recorded.
+        let lock = "spawn:icedtea-session lock";
+        let keysym = xkb::keysyms::KEY_XF86PowerOff;
+        let key = icedtea_registry_schema::keysym_to_key_name(keysym);
+        let chord = KeyCombo {
+            modifiers: vec![],
+            key,
+        };
+        assert_ne!(bindings[lock], chord);
+        bindings.insert(lock.into(), chord.clone());
+        bindings.insert("z:mine".into(), chord);
+        let action = match_action(&bindings, Modifiers::empty(), keysym);
+        assert_eq!(action.as_deref(), Some("z:mine"));
     }
 
     /// I4: problems are reported once, by an explicit validation pass, not

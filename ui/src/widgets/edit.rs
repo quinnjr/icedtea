@@ -209,6 +209,8 @@ pub struct TextEditState {
     pub preedit: Option<Preedit>,
     /// The `selection` subnode, present only while a selection exists.
     pub selection_node: Option<Node>,
+    /// Whether what is typed goes here.
+    has_focus: bool,
 }
 
 impl TextEditState {
@@ -248,6 +250,7 @@ impl TextEditState {
             placeholder: String::new(),
             preedit: None,
             selection_node: None,
+            has_focus: false,
         };
         this.reshape(cx);
         this
@@ -480,6 +483,11 @@ impl TextEditState {
         purpose: ContentPurpose,
     ) -> Option<Vec<Msg>> {
         match ev {
+            Event::FocusIn { .. } => self.has_focus = true,
+            Event::FocusOut => self.has_focus = false,
+            _ => {}
+        }
+        match ev {
             Event::FocusIn { .. } | Event::TextInputEnter => {
                 let tree = cx.tree;
                 let node = cx.node;
@@ -581,6 +589,22 @@ impl TextEditState {
             &text,
             cx,
         );
+    }
+
+    /// Paint the caret, if this has the focus.
+    pub fn paint_caret(
+        &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: &crate::layout::Rect,
+        style: &ComputedStyle,
+    ) {
+        if !self.has_focus {
+            return;
+        }
+        let caret = self.layout.caret_rect(self.cursor);
+        let x = content.x - self.scroll_offset + caret.x;
+        let placed = crate::layout::Rect::new(x, content.y + caret.y, 1.0, caret.height);
+        canvas.draw_rect(&placed.to_skia(), &crate::paint::fill_paint(style.color()));
     }
 
     /// Paint the placeholder at the content origin, at the half strength
@@ -938,6 +962,102 @@ mod tests {
         for (i, kind) in kinds.into_iter().enumerate() {
             assert_ne!(ink(kind, "", "Hint"), ink(kind, "", ""), "kind {i}: shown");
             assert_eq!(ink(kind, "a", "Hint"), ink(kind, "a", ""), "kind {i}: gone");
+        }
+    }
+
+    /// The caret says where what is typed goes, so it is in no other field.
+    // Mutation checks, for each kind: always paint it; never do; leave it as the focus goes.
+    #[test]
+    fn only_the_field_with_the_focus_has_a_caret() {
+        use crate::view::builders::box_;
+        use crate::view::{App, Cmd, ScriptStep, View};
+        use crate::widgets::types::Orientation;
+        use crate::widgets::{
+            entry::entry, password_entry::password_entry, search_entry::search_entry,
+        };
+        use crate::window::layer::BTN_LEFT;
+        use crate::window::{InputEvent, SurfaceTarget};
+        const HEIGHT: u32 = 50;
+        let kinds: [fn() -> View<()>; 3] =
+            [|| entry(""), || search_entry(""), || password_entry("")];
+        for (kind, field) in kinds.into_iter().enumerate() {
+            let click = |y: f64| {
+                let button = |pressed| {
+                    ScriptStep::Event(InputEvent::PointerButton {
+                        button: BTN_LEFT,
+                        pressed,
+                        serial: 1,
+                        time_ms: 0,
+                    })
+                };
+                let to = InputEvent::PointerMotion {
+                    x: 100.0,
+                    y,
+                    time_ms: 0,
+                };
+                let settled = ScriptStep::Advance(Duration::from_secs(2));
+                [ScriptStep::Event(to), button(true), button(false), settled]
+            };
+            let enter = ScriptStep::Event(InputEvent::PointerEnter {
+                x: 100.0,
+                y: 25.0,
+                serial: 1,
+                target: SurfaceTarget::Window,
+            });
+            let mut script = vec![enter, ScriptStep::Capture];
+            for y in [25.0, 75.0] {
+                script.extend(click(y));
+                script.push(ScriptStep::Capture);
+            }
+            let frames = App::new(
+                (),
+                |(): &mut (), ()| Cmd::None,
+                move |(): &()| {
+                    let fields = [field(), field()];
+                    let fields =
+                        fields.map(|it| it.width_request(200).height_request(HEIGHT as i32));
+                    box_(Orientation::Vertical, fields)
+                },
+            )
+            .with_fonts(crate::text::FontDatabase::new())
+            .with_icons(crate::icons::IconTheme::with_name_and_roots(
+                "hicolor",
+                vec![],
+            ))
+            .run_offscreen(
+                (200, 2 * HEIGHT),
+                std::rc::Rc::new(crate::anim::ManualClock::new()),
+                script,
+            )
+            .expect("the offscreen loop runs");
+            // A line of one pixel, apart from the edges, that is not there without the focus.
+            let has_caret = |frame: usize, field: u32| {
+                let at = |frame, x, y| frames.pixel(frame, x, field * HEIGHT + y);
+                (6..194).any(|x| {
+                    let is_new = |x: u32| (20..30).all(|y| at(frame, x, y) != at(0, x, y));
+                    is_new(x) && !is_new(x - 1) && !is_new(x + 1)
+                })
+            };
+            let carets = |frame| [has_caret(frame, 0), has_caret(frame, 1)];
+            assert_eq!(
+                carets(1),
+                [true, false],
+                "kind {kind}: the first is clicked"
+            );
+            assert_eq!(carets(2), [false, true], "kind {kind}: then the second");
+            // And neither had one at first, which is what the others are compared to.
+            let line = |x: u32| (20..30).map(move |y| (x, y));
+            let is_plain = (100..190)
+                .all(|x| line(x).all(|(x, y)| frames.pixel(0, x, y) == frames.pixel(0, 100, 25)));
+            let left = |field: u32| {
+                (6..99)
+                    .filter(|x| {
+                        let at = |x, y| frames.pixel(0, x, field * HEIGHT + y);
+                        (20..30).all(|y| at(*x, y) != at(x - 1, y) && at(*x, y) != at(x + 1, y))
+                    })
+                    .count()
+            };
+            assert!(is_plain && left(0) + left(1) == 0, "kind {kind}: at rest");
         }
     }
 

@@ -22,7 +22,7 @@ use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition, TableErr
 use icedtea_registry::store::{catch_unwind_silently, panic_message};
 use icedtea_registry::{RegistryError, Value};
 
-use crate::{appearance, behavior, displays, keybindings, keys, launcher, power, workspaces};
+use crate::{appearance, behavior, displays, keybindings, launcher, power, workspaces};
 
 const T_META: TableDefinition<&'static str, &'static [u8]> = TableDefinition::new("meta");
 const T_APPEARANCE: TableDefinition<&'static str, &'static [u8]> =
@@ -211,29 +211,15 @@ fn backfill_power_keys(
             modifiers: Vec::new(),
             key: key.to_string(),
         };
-        let chord_taken = bindings.iter().any(|(_, combo)| {
-            same_key(&combo.key, &candidate.key) && normalized(combo) == normalized(&candidate)
-        });
-        if chord_taken {
+        if bindings
+            .iter()
+            .any(|(_, combo)| combo.is_same_as(&candidate))
+        {
             continue;
         }
         bindings.push((action.to_string(), candidate));
     }
     Ok(())
-}
-
-fn same_key(a: &str, b: &str) -> bool {
-    match (keys::key_name_to_keysym(a), keys::key_name_to_keysym(b)) {
-        (0, 0) => a == b,
-        (a, b) => a == b,
-    }
-}
-
-fn normalized(combo: &keybindings::KeyCombo) -> Vec<String> {
-    let mut mods: Vec<String> = combo.modifiers.iter().map(|m| m.to_uppercase()).collect();
-    mods.sort();
-    mods.dedup();
-    mods
 }
 
 fn damaged() -> Value {

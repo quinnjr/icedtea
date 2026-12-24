@@ -183,6 +183,57 @@ pub fn edits(st: &DisplaysState) -> Vec<HeadEdit> {
     edits_of(&st.heads, &st.wishes)
 }
 
+/// What an Apply asks for: the [`edits`], but all of them shifted so that they start at 0,0. The
+/// compositor does the same with what it is asked for.
+pub fn request(st: &DisplaysState) -> Vec<HeadEdit> {
+    from_origin(edits(st)).0
+}
+
+/// The edits shifted so that those that are on start at 0,0, and by how much that is.
+fn from_origin(mut edits: Vec<HeadEdit>) -> (Vec<HeadEdit>, (i32, i32)) {
+    let on = || edits.iter().filter(|edit| edit.enabled);
+    let places = || on().filter_map(|edit| edit.position);
+    let left = places().map(|(x, _)| x).min().unwrap_or_default();
+    let top = places().map(|(_, y)| y).min().unwrap_or_default();
+    let by = (-left, -top);
+    for edit in edits.iter_mut().filter(|edit| edit.enabled) {
+        edit.position = edit.position.map(|place| shifted(place, by));
+    }
+    (edits, by)
+}
+
+fn shifted((x, y): (i32, i32), (right, down): (i32, i32)) -> (i32, i32) {
+    (x.saturating_add(right), y.saturating_add(down))
+}
+
+/// By how much all heads have moved that were on in `was`, and are in `is`. If that is not the
+/// same for all it is no shift.
+fn shift(was: &[Head], is: &[Head]) -> (i32, i32) {
+    let on = is.iter().filter(|head| head.enabled);
+    let mut moves = on.filter_map(|head| {
+        let mut was = was.iter().filter(|was| was.enabled);
+        let was = was.find(|was| was.name == head.name)?;
+        Some((head.x.saturating_sub(was.x), head.y.saturating_sub(was.y)))
+    });
+    let first = moves.next().unwrap_or_default();
+    match moves.all(|by| by == first) {
+        true => first,
+        false => (0, 0),
+    }
+}
+
+/// All is told from another place on: what was dragged goes along.
+fn shift_wishes(wishes: &mut Wishes, by: (i32, i32)) {
+    for wish in wishes.heads.values_mut() {
+        wish.place = wish.place.map(|place| shifted(place, by));
+    }
+    let seen = wishes.seen.iter_mut().flat_map(BTreeMap::values_mut);
+    for rect in wishes.placed.values_mut().chain(seen) {
+        rect.x += f64::from(by.0);
+        rect.y += f64::from(by.1);
+    }
+}
+
 /// What the edits are changes of: the Apply that is under way, or else what is on.
 pub fn applied_edits(st: &DisplaysState) -> Vec<HeadEdit> {
     edits_of(
@@ -378,13 +429,17 @@ pub fn settle(heads: &[Head], wishes: &mut Wishes) {
 /// An Apply of the wishes that were `submitted` is done. The heads are told next. Until then they
 /// are known to be like this.
 pub fn accept(st: &mut DisplaysState, submitted: &Wishes) {
-    let edits = edits_of(&st.heads, submitted);
+    let (edits, by) = from_origin(edits_of(&st.heads, submitted));
     for (head, edit) in st.heads.iter_mut().zip(&edits) {
         *head = applied_to(head, edit);
+        if !head.enabled {
+            (head.x, head.y) = shifted((head.x, head.y), by);
+        }
     }
+    forget(&mut st.wishes, submitted);
+    shift_wishes(&mut st.wishes, by);
     // What was dragged since was so among all of this.
     st.wishes.seen = Some(places_on(&st.heads));
-    forget(&mut st.wishes, submitted);
 }
 
 /// It was refused.
@@ -402,9 +457,18 @@ pub fn follow(st: &mut DisplaysState, heads: &[Head]) -> bool {
     st.submitted = None;
     let is_same = same_connector_set(&st.heads, heads);
     let is_dropped = !is_same && is_edited(st);
+    // Where one is that is off is not told, so it goes by where it was last among the others.
+    let by = shift(&st.heads, heads);
+    let mut heads = heads.to_vec();
+    for head in heads.iter_mut().filter(|head| !head.enabled) {
+        if let Some(was) = st.heads.iter().find(|was| was.name == head.name) {
+            (head.x, head.y) = shifted((was.x, was.y), by);
+        }
+    }
     if is_same {
         settle(&st.heads, &mut st.wishes);
-        settle(heads, &mut st.wishes);
+        shift_wishes(&mut st.wishes, by);
+        settle(&heads, &mut st.wishes);
     } else {
         st.wishes = Wishes::default();
     }
@@ -412,7 +476,7 @@ pub fn follow(st: &mut DisplaysState, heads: &[Head]) -> bool {
     let name = st.selected.and_then(|i| st.heads.get(i)).map(|h| &h.name);
     let selected = heads.iter().position(|h| Some(&h.name) == name);
     st.selected = selected.or((!heads.is_empty()).then_some(0));
-    st.heads = heads.to_vec();
+    st.heads = heads;
     // Any in-flight drag was indexed against the *old* head list, which
     // the new one may reorder or shorten (finding #2).
     st.drag = None;

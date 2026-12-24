@@ -154,6 +154,10 @@ fn only_the_compositor_says_what_windows_there_are() {
     forge();
     emit(&first, None, "WindowClosed", &(7u64, 2u32));
     assert!(matches!(next(), CompositorUpdate::Closed(2)));
+    // One from before the state is in it.
+    emit(&first, None, "ShortcutsInhibited", &(5u64, false));
+    emit(&first, None, "ShortcutsInhibited", &(8u64, true));
+    assert!(matches!(next(), CompositorUpdate::ShortcutsInhibited(true)));
 
     first.close().expect("it ends");
     let second = compositor(1, 3);
