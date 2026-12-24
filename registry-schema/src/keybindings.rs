@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use icedtea_registry::{KeySpec, Registry, RegistryError, Value};
 
-use crate::{as_str, as_str_list};
+use crate::{as_str, as_str_list, keys};
 
 pub const ROOT: &str = "/org/icedtea/keybindings";
 
@@ -46,6 +46,23 @@ impl KeyCombo {
             modifiers: Vec::new(),
             key: String::new(),
         }
+    }
+
+    /// Whether both are the same keys to press, however they are written: `XF86_PowerOff` is
+    /// `KEY_XF86PowerOff`, and the modifiers are a set.
+    #[must_use]
+    pub fn is_same_as(&self, other: &KeyCombo) -> bool {
+        let has_all = |one: &KeyCombo, other: &KeyCombo| {
+            let mut all = one.modifiers.iter();
+            all.all(|modifier| other.modifiers.contains(modifier))
+        };
+        let keysym = keys::key_name_to_keysym;
+        // Names that no key has are all 0.
+        let is_same_key = match (keysym(&self.key), keysym(&other.key)) {
+            (0, 0) => self.key == other.key,
+            (one, other) => one == other,
+        };
+        is_same_key && has_all(self, other) && has_all(other, self)
     }
 
     fn is_unbound(&self) -> bool {
@@ -222,6 +239,32 @@ pub fn specs() -> Vec<KeySpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Mutation checks: go by the spelling of the key, or the order or count of the modifiers; do
+    // not look at one side's modifiers; have all names that no key has be the same.
+    #[test]
+    fn a_combo_is_the_same_however_it_is_written() {
+        let combo = |modifiers: &[&str], key: &str| KeyCombo {
+            modifiers: modifiers.iter().map(ToString::to_string).collect(),
+            key: key.to_string(),
+        };
+        let cases = [
+            (combo(&[], "XF86_PowerOff"), "KEY_XF86PowerOff", true),
+            (combo(&[], "XF86_PowerOff"), "KEY_XF86Sleep", false),
+            (combo(&[], "KEY_RETURN"), "KEY_Return", true),
+            (combo(&["SUPER"], "KEY_q"), "KEY_q", false),
+            (combo(&[], "KEY_nokey"), "KEY_nokey", true),
+            (combo(&[], "KEY_nokey"), "KEY_no_other", false),
+            (combo(&[], ""), "KEY_nokey", false),
+        ];
+        for (one, key, is_same) in cases {
+            let other = combo(&[], key);
+            assert_eq!(one.is_same_as(&other), is_same, "{one:?}, {other:?}");
+            assert_eq!(other.is_same_as(&one), is_same, "{other:?}, {one:?}");
+        }
+        let one = combo(&["SUPER", "SHIFT", "SUPER"], "KEY_q");
+        assert!(one.is_same_as(&combo(&["SHIFT", "SUPER"], "KEY_q")));
+    }
 
     #[test]
     fn combo_round_trips_through_a_record() {

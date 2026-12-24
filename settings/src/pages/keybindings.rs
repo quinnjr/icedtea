@@ -1041,6 +1041,20 @@ mod tests {
         assert_eq!(footer_text(&m), text);
         assert!(has_mark(&m, "close"));
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
+        // As the keys come when they are pressed, whatever the defaults call them.
+        for (keysym, what) in [
+            (xkbcommon::xkb::keysyms::KEY_XF86PowerOff, "locking"),
+            (xkbcommon::xkb::keysyms::KEY_XF86Sleep, "going to sleep"),
+            (xkbcommon::xkb::keysyms::KEY_XF86Hibernate, "hibernating"),
+        ] {
+            let (mut m, _workers) = model(&[]);
+            let mods = CaptureMods::default();
+            let _ = update(&mut m, Msg::CaptureArmed("close".to_string()));
+            let _ = update(&mut m, Msg::KeyCaptured { keysym, mods });
+            assert!(has_mark(&m, "close"), "{what}");
+            assert!(footer_text(&m).contains(&format!("is for {what}")));
+            assert!(matches!(update(&mut m, Msg::Apply), Cmd::None), "{what}");
+        }
 
         // Two that were set before their workspace went.
         let (mut m, _workers) = model(&[]);

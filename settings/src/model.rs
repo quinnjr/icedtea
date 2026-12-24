@@ -167,36 +167,17 @@ pub fn combo_from_keysym(keysym: u32, modifiers: CaptureMods) -> Option<KeyCombo
     })
 }
 
-/// The order-independent identity of a combo: its key name plus its modifier
-/// tokens as a *set* (sorted, deduplicated). The compositor's matcher folds a
-/// binding's modifier tokens into a `Modifiers` bitflag set
-/// (`compositor/src/input.rs`), so `[SUPER, SHIFT]` and `[SHIFT, SUPER]` fire
-/// the *same* binding. Grouping duplicates by this key — rather than by
-/// `KeyCombo`'s order-sensitive derived `PartialEq` — matches that semantics,
-/// so a hand-edited config with reordered modifiers is still caught as a
-/// conflict.
-fn combo_identity(combo: &KeyCombo) -> (String, Vec<String>) {
-    let mut mods = combo.modifiers.clone();
-    mods.sort();
-    mods.dedup();
-    (combo.key.clone(), mods)
-}
-
 /// Every `KeyCombo` in `cfg.keybindings` bound to more than one action,
 /// paired with the actions that share it. Two bindings count as the same
-/// combo when they name the same key and the same *set* of modifiers
-/// (order-independent), matching how the compositor's matcher compares them —
-/// see `combo_identity`.
+/// combo when the same keys are pressed for them, as the compositor's matcher
+/// has it: see [`KeyCombo::is_same_as`].
 pub fn duplicate_bindings(cfg: &Config) -> Vec<(KeyCombo, Vec<String>)> {
     let mut groups: Vec<(KeyCombo, Vec<String>)> = Vec::new();
     // In the same order each time, for the text that says which they are.
     let mut all: Vec<_> = cfg.keybindings.iter().collect();
     all.sort_by_key(|(action, _)| *action);
     for (action, combo) in all {
-        match groups
-            .iter_mut()
-            .find(|(c, _)| combo_identity(c) == combo_identity(combo))
-        {
+        match groups.iter_mut().find(|(c, _)| c.is_same_as(combo)) {
             Some((_, actions)) => actions.push(action.clone()),
             None => groups.push((combo.clone(), vec![action.clone()])),
         }
@@ -212,7 +193,7 @@ pub fn new_duplicates(cfg: &Config, saved: &Config) -> Vec<(KeyCombo, Vec<String
     let mut groups = duplicate_bindings(cfg);
     groups.retain(|(combo, actions)| {
         let mut before = saved.iter();
-        let before = before.find(|(other, _)| combo_identity(other) == combo_identity(combo));
+        let before = before.find(|(other, _)| other.is_same_as(combo));
         before.is_none_or(|(_, before)| actions.iter().any(|action| !before.contains(action)))
     });
     groups
