@@ -385,6 +385,18 @@ fn check_step(event: Event, before: &Menu, after: &Menu) -> Result<(), String> {
     {
         return Err(format!("{selected:?} is selected by the pointer"));
     }
+    // Past the last row of tiles come the lists.
+    let line = |menu: &Menu| {
+        let lines = menu.model.lines(&menu.model.results());
+        let (line, _) = place(&menu.model, &lines)?;
+        Some((line, lines[line].grid, lines.len()))
+    };
+    if event == Down
+        && let Some((from, true, count)) = line(before)
+        && line(after).map(|(to, ..)| to) != Some((from + 1).min(count - 1))
+    {
+        return Err("Down does not go on from the tiles".to_string());
+    }
     // The list may have another order; what Enter opens is the same.
     let opens = |menu: &Menu| {
         let results = menu.model.results();
