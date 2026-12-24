@@ -3218,7 +3218,14 @@ impl State {
         if self.outputs.is_empty() || all_settled {
             return;
         }
-        self.cancel_grab();
+        // Another gap moves nothing that is dragged or resized.
+        let is_there = |o: &OutputSurface| {
+            let settled = o.settled.map(|(geometry, usable, _)| (geometry, usable));
+            settled == Some((o.geometry, o.usable))
+        };
+        if !self.gone_outputs.is_empty() || !self.outputs.values().all(is_there) {
+            self.cancel_grab();
+        }
         let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
         let mut window_outputs = HashMap::new();
         for id in ids {
@@ -4716,6 +4723,7 @@ impl State {
         // boot path uses, so a clear (Some -> None) is compared and spawned as
         // the installed default, not as `None` (which would go flat).
         let old_wallpaper = self.resolved_wallpaper();
+        let old_gap = self.config.appearance.snap_gap;
 
         let events = self.apply_config(cfg);
         // Review finding I2: these used to be extended onto a separate
@@ -4744,6 +4752,9 @@ impl State {
             runtime.set_rect_color(bg, render::wallpaper_color(&self.config.appearance));
         }
         self.sync_snap_preview();
+        if self.config.appearance.snap_gap != old_gap {
+            self.arrange_layers();
+        }
         let new_wallpaper = self.resolved_wallpaper();
         if new_wallpaper != old_wallpaper {
             // Carried-forward obligation (task 7 review): clear the decoded
@@ -12144,7 +12155,7 @@ mod tests {
     /// What the user is in the middle of ends only with a change of the settings that it goes
     /// by. Anybody may save any other at any time.
     // Mutation checks: end each of them always, or never; go by the bindings or the
-    // workspaces only.
+    // workspaces only; end them when the windows are laid out with another gap.
     #[test]
     fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
         type Change = fn(&mut Config);
@@ -15148,6 +15159,43 @@ mod tests {
                 assert!(is.x >= 0 && is.x + is.width <= 600, "{frame:?}: {is:?}");
             }
         }
+    }
+
+    /// Another gap counts at once, and not when a panel says something next, which then ends no
+    /// drag.
+    // Mutation check: do not arrange with the gap.
+    #[test]
+    fn a_new_gap_is_there_at_once() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.arrange_layers();
+        let maximized = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+        state.set_maximized_target(maximized, true).unwrap();
+        let snapped = state.window_manager.add_window("b", "B", 1, DEFAULT_GEO);
+        state.snap(snapped, SnapZone::Left).unwrap();
+        let mut config = state.config.clone();
+        config.appearance.snap_gap += 20;
+        let gap = config.appearance.snap_gap;
+        state.apply_reloaded_config(config.clone());
+        let output = state.outputs[&0].usable;
+        let is = |state: &State, id| state.window_manager.get(id).unwrap().geometry;
+        let expected = layout::maximized_geometry(output, gap);
+        assert_eq!(is(&state, maximized), expected);
+        let expected = layout::snapped_geometry(output, SnapZone::Left, gap);
+        assert_eq!(is(&state, snapped), expected);
+
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        state.new_toplevel(key, "c", "C", 1);
+        let resized = state.wayland.window_for(key).unwrap();
+        let geometry = is(&state, resized);
+        let edges = input::ResizeEdges {
+            right: true,
+            ..Default::default()
+        };
+        state.resize.begin(resized, edges, geometry, (500, 200));
+        state.held = state.held_as_it_is(resized);
+        state.apply_reloaded_config(config);
+        state.arrange_layers();
+        assert_eq!(state.resize.window_id(), Some(resized));
     }
 
     #[test]
