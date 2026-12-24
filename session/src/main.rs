@@ -105,10 +105,17 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         "Quit" => (COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, COMPOSITOR_IFACE),
         _ => SESSION,
     };
+    let logout = waits.as_ref().filter(|_| member == "Quit");
+    let has_word = logout.is_some_and(|mut logout| logout.write_all(b"1").is_ok());
     let answer = match ask(whom, member, Some(until)) {
         Ok(answer) => answer.recv_timeout(POWER_REQUEST_LASTS + GRACE),
         Err(err) => Ok(Err(err.into())),
     };
+    let is_gone = matches!(&answer, Ok(Err(zbus::Error::MethodError(name, ..)))
+        if name.as_str() == "org.freedesktop.DBus.Error.NoReply");
+    if let Some(logout) = logout.filter(|_| !is_gone) {
+        let _ = logout.set_len(0);
+    }
     drop(waits);
     // Who hung until then does not do it any more when it goes on.
     let undone = match answer {
@@ -121,6 +128,10 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
                     // The compositor has ended, and the session with it. Or it has crashed.
                     "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !goes_on() => {
                         return ExitCode::SUCCESS;
+                    }
+                    // The daemon tells the user: see `look_for_logout`.
+                    "org.freedesktop.DBus.Error.NoReply" if has_word => {
+                        return answer_with(SESSION_CLI_NO_ANSWER, "", || {});
                     }
                     // The daemon has ended. It may have passed it on before.
                     service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
@@ -218,6 +229,31 @@ fn goes_on() -> bool {
     }
     true
 }
+
+/// Whether a logout was asked for that the compositor has crashed with. Who asked leaves word of it
+/// in its file, and may be gone: the menu goes with the panel, which goes with the compositor.
+///
+/// That is only for who looks once there is a compositor again. One from an earlier login did end
+/// the session.
+fn look_for_logout() -> bool {
+    // If it is still waited for, whoever does that sees to it.
+    let Ok(word) = only_one("Quit") else {
+        return false;
+    };
+    let age = word.metadata().and_then(|word| {
+        let has_word = word.len() > 0;
+        Ok(has_word.then_some(word.modified()?.elapsed()))
+    });
+    if let Err(err) = word.set_len(0) {
+        tracing::warn!(%err, "cannot take back the word of a logout");
+    }
+    // Of one whose end nobody waited for, long before the crash.
+    matches!(age, Ok(Some(Ok(age))) if age < LOGOUT_LASTS)
+}
+
+/// How long after a logout was asked for there may be another compositor: it holds for 25 s, and
+/// the crashed one may take its time to be gone.
+const LOGOUT_LASTS: Duration = Duration::from_secs(120);
 
 /// How long the session may be there without a compositor before nobody can say what becomes of
 /// it. A compositor that is stopped has 10 s for that, and is started again 1 s after.
@@ -447,9 +483,17 @@ fn run_daemon() -> ExitCode {
         settle_notice_aside(false, move || wm.is_locked());
     };
     let settle_on_change = settle.clone();
+    // Of an earlier login.
+    look_for_logout();
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
         settle();
+        if look_for_logout() {
+            let why = "The desktop crashed, and was started again. Ask again if you still want it.";
+            if let Err(err) = notice::tell_undone_later("Quit", Undone::Failed(why.to_string())) {
+                tracing::error!(%err, "cannot tell the user of the logout");
+            }
+        }
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);

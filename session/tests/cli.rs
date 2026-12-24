@@ -603,6 +603,9 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     shown.sort();
     let said = ["Hibernate", "Log out", "Restart", "Shut down", "Suspend"];
     assert_eq!(shown, said.map(|what| format!("{what} was given up")));
+    // The user knows, so the daemon has nothing to say of it after a crash.
+    let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
+    assert!(std::fs::read(word).expect("its file").is_empty());
 
     hangs.store(false, Ordering::SeqCst);
     // It is done after those before it.
@@ -734,12 +737,11 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
             "{case}"
         );
         assert!(start.elapsed() < Duration::from_secs(3), "{case}");
-        let says: &[&str] = if code == 0 {
-            &[]
-        } else {
-            &["No answer to Log out"]
-        };
-        assert_eq!(desktop.shown(), says, "{case}");
+        // The session daemon tells the user by this, once there is a screen again.
+        assert!(desktop.shown().is_empty(), "{case}");
+        let word = desktop.runtime_dir.path().join("icedtea-session-Quit.lock");
+        let word = std::fs::read(word).expect("its file");
+        assert!(code == 0 || !word.is_empty(), "{case}");
         if later.iter().any(|(.., is_back)| *is_back) {
             desktop.served.release_name(name).expect("it goes");
         }

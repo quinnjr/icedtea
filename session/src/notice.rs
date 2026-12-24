@@ -384,32 +384,28 @@ pub enum Undone {
 ///
 /// When it does not, or there is none.
 pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
-    let name = match member {
-        "PowerOff" => "Shut down",
-        "Reboot" => "Restart",
-        "Suspend" => "Suspend",
-        "Hibernate" => "Hibernate",
-        _ => "Log out",
-    };
-    // The menu says the same: see `power_failure` in the shell.
-    let (title, text) = match undone {
-        Undone::GivenUp => (
-            format!("{name} was given up"),
-            "There was no answer in time. Ask again if you still want it.".to_string(),
-        ),
-        Undone::Unknown => (
-            format!("No answer to {name}"),
-            "It may still happen. Ask again if it does not.".to_string(),
-        ),
-        Undone::Failed(why) => (format!("Could not {name}"), why),
-    };
-    let note = Note {
-        title,
-        text,
-        stays: false,
-    };
+    let note = Note::of_undone(member, undone, false);
     let bus = icedtea_registry::bus::connect(Builder::session()?, AT_ONCE)?;
     show(&bus, Some(note), 0).map(|_| ())
+}
+
+/// The same once there is somebody to show it, and until the user has dismissed it: there may be
+/// no screen yet. This does not wait for that.
+///
+/// # Errors
+///
+/// When there cannot be a thread that does.
+pub fn tell_undone_later(member: &str, undone: Undone) -> std::io::Result<()> {
+    let note = Note::of_undone(member, undone, true);
+    std::thread::Builder::new()
+        .name("icedtea-session-undone".to_string())
+        .spawn(move || {
+            while let Err(err) = open().and_then(|bus| show(&bus, Some(note.clone()), 0)) {
+                tracing::warn!(%err, title = note.title, "cannot tell the user; trying again");
+                std::thread::sleep(RETRY);
+            }
+        })?;
+    Ok(())
 }
 
 /// How long to wait for the word of a notification daemon that a notification is shown.
@@ -454,6 +450,7 @@ const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
 /// What a notification says.
+#[derive(Clone)]
 struct Note {
     title: String,
     text: String,
@@ -462,6 +459,30 @@ struct Note {
 }
 
 impl Note {
+    /// See [`tell_undone`].
+    fn of_undone(member: &str, undone: Undone, stays: bool) -> Note {
+        let name = match member {
+            "PowerOff" => "Shut down",
+            "Reboot" => "Restart",
+            "Suspend" => "Suspend",
+            "Hibernate" => "Hibernate",
+            _ => "Log out",
+        };
+        // The menu says the same: see `power_failure` in the shell.
+        let (title, text) = match undone {
+            Undone::GivenUp => (
+                format!("{name} was given up"),
+                "There was no answer in time. Ask again if you still want it.".to_string(),
+            ),
+            Undone::Unknown => (
+                format!("No answer to {name}"),
+                "It may still happen. Ask again if it does not.".to_string(),
+            ),
+            Undone::Failed(why) => (format!("Could not {name}"), why),
+        };
+        Note { title, text, stays }
+    }
+
     fn of(warning: Warning) -> Note {
         Note {
             title: warning.trouble.title().to_string(),

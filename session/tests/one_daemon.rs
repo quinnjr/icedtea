@@ -639,6 +639,80 @@ fn that_there_is_no_locker_is_told_once() {
     assert_eq!(*told.2.lock().expect("lock"), [5]);
 }
 
+/// A compositor that ends before it answers.
+struct Crashes(Mutex<std::sync::mpsc::Sender<()>>);
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl Crashes {
+    fn lock_screen(&self) -> (bool, u8) {
+        (false, icedtea_contract::LockScreenState::Absent as u8)
+    }
+
+    fn is_locked(&self) -> bool {
+        false
+    }
+
+    async fn quit(&self, _until: icedtea_contract::Expiry) {
+        let _ = self.0.lock().expect("lock").send(());
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The compositor crashes with a logout that the menu has asked for, which goes with the panel. The
+/// user hears of it once there is somebody to show it. Nothing is said of a logout that did end the
+/// session before, or of one that nobody waited for long ago.
+// Mutation checks: leave no word of it; do not look once the compositor is back; do not try again
+// to show it; tell of any word at the start, or however old.
+#[test]
+fn a_logout_that_a_crash_took_is_told_of_once_the_desktop_is_back() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let word = login.dir.path().join("icedtea-session-Quit.lock");
+    std::fs::write(&word, "1").expect("write");
+    let has_word = || !std::fs::read(&word).expect("read").is_empty();
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let compositor = || {
+        let path = icedtea_contract::COMPOSITOR_PATH;
+        let crashes = Crashes(Mutex::new(asked.clone()));
+        zbus::blocking::connection::Builder::address(login.bus.address.as_str())
+            .and_then(|builder| builder.serve_at(path, crashes))
+            .and_then(|builder| builder.name(icedtea_contract::COMPOSITOR_BUS_NAME))
+            .and_then(|builder| builder.build())
+            .expect("a compositor")
+    };
+    let first = compositor();
+    let _daemon = login.start();
+    wait_for("end of the word of an earlier login", || !has_word());
+
+    let mut logout = login.command(Stdio::null());
+    let mut logout = Daemon(logout.arg("logout").spawn().expect("run it"));
+    let answer = is_asked.recv_timeout(Duration::from_secs(20));
+    answer.expect("it asks");
+    logout.0.kill().expect("it goes with the panel");
+    logout.0.wait().expect("it ends");
+    first.close().expect("it crashes");
+    let second = compositor();
+    wait_for("look at the word", || !has_word());
+    // The first try is over.
+    std::thread::sleep(Duration::from_secs(1));
+    let told = login.notifications();
+    wait_for("notice", || !told.0.lock().expect("lock").is_empty());
+    assert_eq!(*told.0.lock().expect("lock"), ["Could not Log out"]);
+
+    second.close().expect("it crashes");
+    std::fs::write(&word, "1").expect("write");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(600);
+    let file = std::fs::File::options().write(true).open(&word);
+    let set = file.expect("open").set_modified(long_ago);
+    set.expect("set its time");
+    let _third = compositor();
+    wait_for("look at the word", || !has_word());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(told.0.lock().expect("lock").len(), 1);
+}
+
 /// Nobody can ask for a lock before the daemon hears logind, however long that takes.
 // Mutation check: do not wait for that before the name is claimed, or not for long.
 #[test]

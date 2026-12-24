@@ -280,7 +280,10 @@ that but the person in front of it. So what the user can do does not depend on i
   not matter who hangs on the way. One that names a later time is refused, and so is one that
   names none. Who asked is told that it was given up once it cannot happen any more. What is
   left is a call that logind has and does not answer: that one may still happen, and they
-  are told that. `icedtea-session logout` asks the compositor itself, not the daemon.
+  are told that. `icedtea-session logout` asks the compositor itself, not the daemon. If the
+  compositor crashes with that, whoever asked may go along with the panel. So it leaves word
+  in its lock file in `$XDG_RUNTIME_DIR`, and the daemon tells the user when there is a
+  compositor again, with a notice that stays.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon
