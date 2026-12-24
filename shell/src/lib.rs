@@ -2,6 +2,7 @@
 //! panel, drive the pure models and swap the command surface for a mock.
 
 pub mod app_icon;
+pub mod apps;
 pub mod bus_link;
 pub mod clip_client;
 pub mod clipboard;

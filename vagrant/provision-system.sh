@@ -22,6 +22,8 @@ pacman -S --noconfirm --needed \
   libinput libxkbcommon pixman libdrm mesa \
   seatd xorg-xwayland polkit \
   gtk4 gtk4-layer-shell dbus \
+  xdg-desktop-portal xdg-desktop-portal-gtk \
+  gsettings-desktop-schemas dconf gnome-themes-extra \
   foot
 
 # The display manager: wdm and its webkit greeter, from AUR (wdm's own
@@ -80,6 +82,13 @@ install -m 0644 /home/vagrant/icedtea-wm/session/launch/units/icedtea-session.ta
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-wait /usr/local/bin/icedtea-wait
 install -m 0755 /home/vagrant/icedtea-wm/session/launch/icedtea-session-start /usr/local/bin/icedtea-session-start
 install -m 0644 /home/vagrant/icedtea-wm/session/assets/default-wallpaper.png /usr/share/icedtea/default-wallpaper.png
+
+# Who answers the programs that ask the portal, and the shell as the one that
+# knows light from dark. GTK's backend is only there for its file chooser and
+# fonts, and gnome-themes-extra has GTK 3's dark theme.
+install -d -m 0755 /usr/share/xdg-desktop-portal/portals
+install -m 0644 /home/vagrant/icedtea-wm/session/launch/portal/icedtea.portal /usr/share/xdg-desktop-portal/portals/icedtea.portal
+install -m 0644 /home/vagrant/icedtea-wm/session/launch/portal/icedtea-portals.conf /usr/share/xdg-desktop-portal/icedtea-portals.conf
 
 # The DE ships one session entry, a freedesktop .desktop for any display manager
 # that starts Wayland sessions. The DE does not choose or configure one. Under an

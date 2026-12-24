@@ -302,7 +302,7 @@ if $can_click; then
   # Where the menu goes, off the corner the Start button is in: its size is
   # `shell/src/launcher_view.rs`'s `LAUNCHER_SIZE`, its colours `style.css`'s
   # `#launcher` and `#launcher_rail`.
-  menu_w=640 menu_h=600 menu_colour='#18181d' rail_w=48 rail_colour='#121216'
+  menu_w=640 menu_h=600 menu_colour='#1a1a1a' rail_w=48 rail_colour='#111111'
   if [ "$bar_y" -eq 0 ]; then menu_y=$BAR_HEIGHT; else menu_y=$(( bar_y - menu_h )); fi
   # How much of a part of a screenshot is painted in one colour.
   share_of() { # $1 = file, $2 = geometry, $3 = colour

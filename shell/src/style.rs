@@ -195,9 +195,12 @@ pub fn follow_settings() {
             )?;
             Ok::<_, icedtea_registry::RegistryError>(registry)
         });
+        let mut apps = crate::apps::Apps::default();
         loop {
             let appearance = until_it_works(|| Appearance::load(&registry));
-            set_look(Look::from(&appearance));
+            let look = Look::from(&appearance);
+            set_look(look.clone());
+            apps.tell(&look);
             if changes.recv().is_err() {
                 return;
             }
