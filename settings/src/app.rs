@@ -135,6 +135,17 @@ fn damage_text(damaged: &[String]) -> String {
     )
 }
 
+/// What there is to say once nothing can be saved any more.
+fn worker_text(m: &SettingsModel) -> String {
+    let changes = match (m.is_dirty(), m.maybe_applied.is_empty()) {
+        (false, _) => "",
+        (true, true) => "Your changes were not saved. ",
+        // Perhaps by an Apply before the last one.
+        (true, false) => "Your changes may not be saved. ",
+    };
+    format!("{changes}Restart Settings to be able to save")
+}
+
 impl SettingsModel {
     /// Show `text` until something else happens. Whatever was wrong is over.
     fn say(&mut self, text: impl Into<String>) {
@@ -176,6 +187,12 @@ impl SettingsModel {
             Failure::Left => is_damaged,
             Failure::Worker | Failure::Read | Failure::Chooser => true,
         });
+        let text = worker_text(self);
+        for (what, said) in &mut self.failures {
+            if *what == Failure::Worker {
+                said.clone_from(&text);
+            }
+        }
     }
 
     /// What is in the wallpaper's field: what the user has typed there, unless it is known to
@@ -677,14 +694,7 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 m.maybe_applied.push((*cfg).clone());
                 m.is_stale = true;
             }
-            // Perhaps by an Apply before this one.
-            let is_or_may = match m.maybe_applied.is_empty() {
-                true => "were not",
-                false => "may not be",
-            };
-            let text =
-                format!("Your changes {is_or_may} saved. Restart Settings to be able to save");
-            m.fail(Failure::Worker, text);
+            m.fail(Failure::Worker, worker_text(m));
             m.read_for_revert()
         }
         Msg::ConfigReloaded => {
@@ -1985,7 +1995,12 @@ pub(crate) mod tests {
             update(&mut m, Msg::ConfigReloaded);
             update(&mut m, Msg::WallpaperPickerCancelled);
             let line = footer_text(&m);
-            assert!(line.contains("not saved") && line.contains(says), "{line}");
+            assert!(
+                line.contains("Restart Settings") && line.contains(says),
+                "{line}"
+            );
+            // They are gone, if the answer has come.
+            assert_eq!(line.contains("not saved"), m.is_dirty(), "{line}");
             update(&mut m, Msg::BarHeightChanged(50.0));
             let line = footer_text(&m);
             assert!(line.starts_with("Unsaved changes"), "{line}");
@@ -2008,6 +2023,40 @@ pub(crate) mod tests {
         };
         update(&mut m, Msg::ConfigLoaded { number, result });
         assert_eq!(footer_text(&m), "");
+    }
+
+    /// What could not be sent may be stored or not. Once it is read again that is known, and the
+    /// line does not go on to doubt it; nor that nothing else can be saved.
+    // Mutation checks: leave the text as it was; leave out why, or that it cannot be saved.
+    #[test]
+    fn what_was_saved_after_all_is_not_said_to_be_in_doubt() {
+        for is_stored in [true, false] {
+            let (mut m, _workers) = test_model();
+            let before = m.model.saved.clone();
+            update(&mut m, Msg::BarHeightChanged(40.0));
+            update(&mut m, Msg::Apply);
+            let cfg = m.applying[0].clone();
+            let stored = if is_stored { cfg.clone() } else { before };
+            let dropped = Msg::ApplyDropped {
+                cfg: std::sync::Arc::new(cfg),
+                may_be_stored: true,
+            };
+            update(&mut m, dropped);
+            let line = footer_text(&m);
+            assert!(line.contains("Your changes may not be saved"), "{line}");
+            let read = Msg::ConfigLoaded {
+                number: m.follows.expect("it is read again"),
+                result: Ok((std::sync::Arc::new(stored), Vec::new())),
+            };
+            update(&mut m, read);
+            let line = footer_text(&m);
+            assert!(
+                line.contains("Restart Settings to be able to save"),
+                "{line}"
+            );
+            assert!(!line.contains("may not"), "{line}");
+            assert_eq!(line.contains("were not saved"), !is_stored, "{line}");
+        }
     }
 
     /// What something else saves is shown, and is not undone by the next Apply. What the user has
