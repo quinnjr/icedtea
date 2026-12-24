@@ -171,7 +171,7 @@ fn an_app_whose_icons_hang_holds_up_only_its_own() {
     let dir = TempDir::new("icons-fair");
     let before = left_behind();
     let script = format!(
-        r"case $(tr -d '\0') in *hang*) exec sleep 60;; *good*) printf '\3\1\0\0\0\0\0\0\0'; exec head -c {} /dev/zero;; *) printf '\2\0\0\0\0\0\0\0\0';; esac",
+        r"case $(tr -d '\0') in *second*) touch $0.second; exec sleep 60;; *hang*) exec sleep 60;; *good*) printf '\3\1\0\0\0\0\0\0\0'; exec head -c {} /dev/zero;; *) printf '\2\0\0\0\0\0\0\0\0';; esac",
         SIDE * SIDE * 4
     );
     let (loader, done) = loader(stand_in(dir.path(), "fair", &script));
@@ -179,7 +179,7 @@ fn an_app_whose_icons_hang_holds_up_only_its_own() {
     let began = Instant::now();
     loader.want(vec![
         hog(1),
-        job("hog", 2, &["/hang/1"]),
+        job("hog", 2, &["/second"]),
         hog(3),
         job("chat", 4, &["/bad", "/good"]),
         job("mail", 5, &["/bad"]),
@@ -197,7 +197,14 @@ fn an_app_whose_icons_hang_holds_up_only_its_own() {
     assert_eq!(width(next()), (1, Some(1), true));
     assert!(began.elapsed() < Duration::from_secs(3) + SLACK);
     // What is no longer wanted is not begun. (The one that is has a single
-    // name, and time left when that is late.)
+    // name, and time left when that is late. It begins only after the answer
+    // for the first.)
+    let second = dir.path().join("fair.second");
+    let begun = Instant::now() + Duration::from_secs(20);
+    while !second.exists() && Instant::now() < begun {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(second.exists(), "the second of the hog's begins");
     loader.want(Vec::new());
     assert_eq!(width(next()), (2, Some(1), true));
     let more = done.recv_timeout(Duration::from_millis(300));
