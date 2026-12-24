@@ -163,6 +163,7 @@ fn reason(err: &zbus::Error) -> String {
             ("org.freedesktop.DBus.Error.ServiceUnknown", _) => {
                 "Nobody is there to do it.".to_string()
             }
+            ("org.freedesktop.DBus.Error.AccessDenied", _) => "Not allowed.".to_string(),
             (_, Some(why)) => why.clone(),
             (name, None) => name.to_string(),
         },

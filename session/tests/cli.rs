@@ -798,7 +798,7 @@ fn the_user_is_told_why_nothing_happens() {
     says("Nobody is there to do it.");
     for fails in [Some("logind does not"), None] {
         let daemon = desktop.serve(Fails(fails));
-        says(fails.unwrap_or("who are you"));
+        says(fails.unwrap_or("Not allowed."));
         daemon.close().expect("it ends");
     }
 }

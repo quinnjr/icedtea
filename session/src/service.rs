@@ -430,9 +430,7 @@ impl SessionInterface {
 impl SessionInterface {
     /// The `Lock` operation body, without the sender gate.
     fn op_lock(&self) -> zbus::fdo::Result<()> {
-        self.logind
-            .lock()
-            .map_err(|err| zbus::fdo::Error::Failed(format!("lock failed: {err}")))?;
+        self.logind.lock().map_err(|err| not_done("lock", &err))?;
         match self.confirm_locked() {
             LockConfirm::Confirmed => Ok(()),
             LockConfirm::Unreachable => {
@@ -459,14 +457,33 @@ impl SessionInterface {
     fn op_power(&self, action: PowerAction, until: Expiry) -> Result<(), PowerError> {
         self.logind.power(action, until).map_err(|err| {
             let member = action.member();
-            tracing::warn!(%err, member, "org.icedtea.Session logind call failed");
-            let what = format!("{member} failed: {err}");
+            let what = || format!("{member} failed: {err}");
+            let failed = not_done(member, &err);
             match err.kind() {
-                io::ErrorKind::TimedOut => zbus::fdo::Error::TimedOut(what).into(),
-                io::ErrorKind::WouldBlock => PowerError::NoAnswer(what),
-                _ => zbus::fdo::Error::Failed(what).into(),
+                io::ErrorKind::TimedOut => zbus::fdo::Error::TimedOut(what()).into(),
+                io::ErrorKind::WouldBlock => PowerError::NoAnswer(what()),
+                _ => failed.into(),
             }
         })
+    }
+}
+
+/// What to answer when logind did not do `what`. The user gets to read it, so the name of its
+/// error is for the log alone.
+fn not_done(what: &str, err: &io::Error) -> zbus::fdo::Error {
+    tracing::warn!(%err, what, "org.icedtea.Session logind call failed");
+    let cause = err.get_ref().and_then(|err| err.downcast_ref());
+    let Some(zbus::Error::MethodError(name, why, _)) = cause else {
+        return zbus::fdo::Error::Failed(format!("{what} failed: {err}"));
+    };
+    let why = why.as_deref().unwrap_or("logind does not say why");
+    match name.as_str() {
+        // The second is for a user who may, but not without a password, and has nobody to ask.
+        "org.freedesktop.DBus.Error.AccessDenied"
+        | "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired" => {
+            zbus::fdo::Error::AccessDenied(why.to_string())
+        }
+        _ => zbus::fdo::Error::Failed(format!("{what} failed: {why}")),
     }
 }
 
@@ -749,6 +766,39 @@ mod tests {
                 }
                 other => panic!("{operation}: expected fdo::Error::Failed, got {other:?}"),
             }
+        }
+    }
+
+    /// What logind says is passed on, but not the name of its error: the user reads it.
+    // Mutation checks: pass on all of it; take a refusal for any other error.
+    #[test]
+    fn what_logind_does_not_do_is_answered_in_words() {
+        let answer = |name: &'static str, why: Option<&str>| {
+            let call = Message::method_call("/", "Suspend").expect("a call");
+            let call = call.build(&()).expect("a message");
+            let name = ErrorName::from_static_str_unchecked(name).into();
+            let err = zbus::Error::MethodError(name, why.map(str::to_string), call);
+            not_done("Suspend", &io::Error::other(err))
+        };
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired",
+        ] {
+            let refused = answer(name, Some("Permission denied"));
+            assert!(
+                matches!(&refused, zbus::fdo::Error::AccessDenied(why) if why == "Permission denied"),
+                "{refused:?}"
+            );
+        }
+        for (why, says) in [
+            (Some("It is at it"), "Suspend failed: It is at it"),
+            (None, "Suspend failed: logind does not say why"),
+        ] {
+            let failed = answer("org.freedesktop.login1.OperationInProgress", why);
+            assert!(
+                matches!(&failed, zbus::fdo::Error::Failed(why) if why == says),
+                "{failed:?}"
+            );
         }
     }
 
