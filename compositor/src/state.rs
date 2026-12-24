@@ -1050,8 +1050,9 @@ pub struct State {
     pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
     /// Where the outputs are to each other, on and off.
     arrangement: Arrangement,
-    /// What clients have asked for before the saved displays were read. That is applied to those
-    /// once they are.
+    /// What clients have asked for before the saved displays were read, if it says where any is to
+    /// be. That is applied to those once they are, in order: each is about the outputs that were
+    /// on then.
     asked_unread: Vec<Vec<Asked>>,
     /// See [`Self::settle_stand_in`]: the outputs that the user disabled and that are
     /// on all the same, as there is no other or as they could not be switched off.
@@ -4890,7 +4891,7 @@ impl State {
         if let Some(changed) = changed {
             self.apply_saved_displays(&changed);
             let mut names: Vec<String> = changed.into_iter().map(|display| display.name).collect();
-            let is_asked = !names.is_empty() || asked_unread.iter().flatten().any(Asked::is_moved);
+            let is_asked = !names.is_empty() || !asked_unread.is_empty();
             if let Some(runtime) = self.wayland.runtime().cloned().filter(|_| is_asked) {
                 // They may have got another mode just now.
                 let asked = self.asked(&runtime, &[]);
@@ -5209,6 +5210,11 @@ impl State {
         });
         let off = self.off_outputs.iter();
         let off = off.map(|(id, off)| (*id, &off.name, off.told, false));
+        let is_any_moved = self.outputs.values().any(|output| {
+            let mut heads = heads.iter().filter(|head| head.enabled);
+            let head = heads.find(|head| head.name.as_ref() == Some(&output.name));
+            head.is_some_and(|head| (head.x, head.y) != output.told)
+        });
         let asked = on.chain(off).filter_map(|(id, name, told, is_on)| {
             let mut heads = heads.iter();
             let head = heads.find(|head| head.name.as_ref() == Some(name));
@@ -5221,7 +5227,10 @@ impl State {
                 name: name.clone(),
                 size: size.or(head.map(|head| (head.width, head.height)))?,
                 told,
-                place: head.map(|head| (head.x, head.y)),
+                // No client is told where one is that is off, and some then say 0,0.
+                place: head
+                    .map(|head| (head.x, head.y))
+                    .filter(|place| is_on || is_any_moved || *place != (0, 0)),
             })
         });
         let mut asked: Vec<Asked> = asked.collect();
@@ -8708,7 +8717,14 @@ impl wlr::OutputHandler for State {
         self.upsert_displays_from_heads(&heads_to_persist);
         let mut saved: Vec<String> = stored.iter().map(|name| (*name).to_string()).collect();
         if !self.displays_loaded {
-            self.asked_unread.push(asked);
+            // A tool may insist on what it wants whenever it is told of anything else.
+            let is_again = self.asked_unread.last().is_some_and(|last| {
+                let what = |it: &Asked| (it.name.clone(), it.size, it.place);
+                last.iter().map(what).eq(asked.iter().map(what))
+            });
+            if asked.iter().any(Asked::is_moved) && !is_again {
+                self.asked_unread.push(asked);
+            }
         } else if !stored.is_empty() {
             saved.extend(self.save_the_others(&runtime, &heads));
             saved.extend(self.save_places());
@@ -19635,8 +19651,8 @@ mod tests {
     // Mutation checks: have the wallpaper not follow; take what is told of one that is off for
     // the place it is to have; store only what is new; have what is off, or unplugged, or resized
     // change the arrangement; let a shift of all be one; have clients told in the middle of a
-    // request; keep nothing but what was saved from somebody else; take no
-    // place that is saved for 0,0.
+    // request; keep nothing but what was saved from somebody else; take 0,0 of one that is off for
+    // a place, or no place that is saved for 0,0; keep each request until they are read.
     #[test]
     fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
         the_outputs_keep_their_arrangement(Start::Row);
@@ -19663,7 +19679,7 @@ mod tests {
     }
 
     fn the_outputs_keep_their_arrangement(start: Start) {
-        const COUNT: usize = 23;
+        const COUNT: usize = 25;
         for number in 0..COUNT.pow(3) {
             let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
             // The last kind is that they are read.
@@ -19921,12 +19937,14 @@ mod tests {
             OnScaled(usize),
             /// Somebody else writes that the last one is on the left of all.
             Outside,
+            /// The same, of a client that knows no place of what is off.
+            Blind(usize),
             /// Somebody else saves only a scale of the last one.
             Bare,
             /// What was saved is read only now.
             Read,
         }
-        const DOES: [Does; 23] = [
+        const DOES: [Does; 25] = [
             Does::Above,
             Does::Left,
             Does::Shift,
@@ -19948,6 +19966,8 @@ mod tests {
             Does::Row,
             Does::OnScaled(1),
             Does::Outside,
+            Does::Blind(1),
+            Does::Blind(2),
             Does::Bare,
             Does::Read,
         ];
@@ -20041,6 +20061,8 @@ mod tests {
         let mut asked: Option<Vec<Option<Place>>> = None;
         // Whether the last thing was that a client has moved some.
         let mut has_wished = false;
+        // Whether it was a request that is kept until the saved ones are read.
+        let mut has_asked = false;
         // How they were when these were on, since that was last changed.
         let mut known: Vec<Vec<Option<Rectangle>>> = vec![boxes(state, &ids)];
 
@@ -20108,13 +20130,14 @@ mod tests {
                     };
                     asks = Some(all);
                 }
-                Does::On(i) | Does::OnScaled(i) => {
+                Does::On(i) | Does::OnScaled(i) | Does::Blind(i) => {
                     // `wlr` fills in what it knows of it.
                     let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
                         return;
                     };
                     let mut all = is.clone();
                     all[i] = Some(match does {
+                        Does::Blind(_) => (0, 0),
                         _ => state.off_outputs[&id].told,
                     });
                     if matches!(does, Does::OnScaled(_)) {
@@ -20211,6 +20234,8 @@ mod tests {
                 }
             }
             let saved_before = state.config.displays.clone();
+            let unread = state.asked_unread.len();
+            let is_request = asks.is_some();
             let mut is_changed = false;
             if let Some(asks) = asks {
                 let mut heads = Vec::new();
@@ -20273,6 +20298,10 @@ mod tests {
                     if does != Does::Again || is_whole(&lit) {
                         assert_eq!(now, was, "{case}: nothing has moved");
                     }
+                    let is_again = does == Does::Again && has_asked;
+                    if does == Does::Same || is_again {
+                        assert_eq!(state.asked_unread.len(), unread, "{case}: kept for nothing");
+                    }
                     for was in &saved_before {
                         // One that was only powered off is to stay so from here on.
                         let off = icedtea_registry_schema::DisplayConfig {
@@ -20299,7 +20328,7 @@ mod tests {
                         assert!(displays.iter().any(is_as_before), "{case}: {was:?}");
                     }
                 }
-                let is_on_again = matches!(does, Does::On(_) | Does::OnScaled(_));
+                let is_on_again = matches!(does, Does::On(_) | Does::OnScaled(_) | Does::Blind(_));
                 if !is_on_again && is_whole(&lit) {
                     assert_eq!(now, from_origin(&is_asked), "{case}: as it was asked for");
                 }
@@ -20328,6 +20357,7 @@ mod tests {
                 has_wished = matches!(does, Does::Above | Does::Left | Does::Row)
                     && asks.iter().zip(&told).any(is_wish);
                 asked = is_placed.then_some(asks);
+                has_asked = state.asked_unread.len() > unread;
                 state.follow_moved_outputs();
                 assert_eq!(boxes(state, &ids), now, "{case}: and so it stays");
             } else if matches!(does, Does::Read | Does::Outside) {
@@ -20342,6 +20372,7 @@ mod tests {
             }
 
             has_wished &= matches!(does, Does::Above | Does::Left | Does::Row);
+            has_asked &= is_request;
             let now = boxes(state, &ids);
             // It has the scale now that somebody else has saved.
             is_changed |= now.iter().flatten().any(|is| is.width == 853);
