@@ -1,0 +1,79 @@
+//! The daemon as a process: its name, and what ends it.
+
+mod support;
+#[path = "../../session/tests/support/without_bus.rs"]
+mod without_bus;
+
+use std::process::{Command, Stdio};
+
+use icedtea_contract::system::SYSTEM_BUS_NAME;
+use icedtea_system::client::network::NetworkProxyBlocking;
+use support::{private_bus, wait, world};
+
+fn daemon(world: &support::World) -> Command {
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_icedtea-system"));
+    daemon
+        .env("DBUS_SESSION_BUS_ADDRESS", &world.session.address)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", world.system())
+        .env("XDG_RUNTIME_DIR", world.runtime.path())
+        .env_remove("PULSE_SERVER")
+        .stderr(Stdio::null());
+    daemon
+}
+
+// Mutation check: go on without the bus, or end as if all were well.
+#[test]
+fn without_the_session_bus_it_ends_as_a_failure() {
+    let Some(world) = world() else { return };
+    without_bus::ends_as_a_failure_without_its_bus(&mut daemon(&world), SYSTEM_BUS_NAME);
+}
+
+/// Mutation check: queue for the name.
+#[test]
+fn a_second_one_leaves_without_a_failure() {
+    let Some(mut world) = world() else { return };
+    let _client = world.start();
+    let status = daemon(&world).status().unwrap();
+    assert!(status.success(), "{status}");
+}
+
+/// Mutation check: end with the system bus, or don't look for it again.
+#[test]
+fn the_system_bus_may_come_and_go() {
+    let Some(mut world) = world() else { return };
+    let socket = world.runtime.path().join("system");
+    world.system = private_bus::spawn_at(&socket);
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    assert!(!network.get_state().unwrap().available);
+    world.system = None;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!network.get_state().unwrap().available);
+    assert!(world.daemon().try_wait().unwrap().is_none());
+    world.system = private_bus::spawn_at(&socket);
+    let nm = support::Mock::new(
+        world.system(),
+        "org.freedesktop.NetworkManager",
+        |_, _, _, _| support::Reply::Done,
+    );
+    nm.appear();
+    wait("the network", || {
+        network.get_state().unwrap().available.then_some(())
+    });
+}
+
+/// Mutation check: see to nobody while the system bus is being connected to.
+#[test]
+fn a_system_bus_that_says_nothing_holds_up_nobody() {
+    let Some(mut world) = world() else { return };
+    let socket = world.runtime.path().join("system");
+    let silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    world.system.as_mut().unwrap().address = format!("unix:path={}", socket.display());
+    let client = world.start();
+    let network = NetworkProxyBlocking::new(&client).unwrap();
+    let _taken = silent.accept().unwrap();
+    let began = std::time::Instant::now();
+    assert!(network.scan().is_err());
+    assert!(!network.get_state().unwrap().available);
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+}

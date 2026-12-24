@@ -1,0 +1,78 @@
+//! Why a command was not done, on its way to the client.
+
+use icedtea_contract::system::{SystemError, readable};
+use zbus::message::{Header, Message};
+use zbus::names::ErrorName;
+
+/// A [`SystemError`] and a sentence. The sentence can end up in a log or on the
+/// screen, so it never has a passphrase or a code in it: an upstream's own words
+/// are only in it where the call had no secret to repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fail {
+    pub error: SystemError,
+    pub text: String,
+}
+
+pub fn fail(error: SystemError, text: impl Into<String>) -> Fail {
+    Fail {
+        error,
+        text: text.into(),
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.text)
+    }
+}
+
+impl std::error::Error for Fail {}
+
+impl zbus::DBusError for Fail {
+    fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
+        Message::error(call, self.error.name())?.build(&(self.text.as_str(),))
+    }
+
+    fn name(&self) -> ErrorName<'_> {
+        ErrorName::from_static_str_unchecked(self.error.name())
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some(&self.text)
+    }
+}
+
+/// What an upstream's refusal means. `secret`: the call had one in it, so its
+/// words are left out.
+pub fn from_upstream(err: &zbus::Error, secret: bool) -> Fail {
+    let zbus::Error::MethodError(name, text, _) = err else {
+        return fail(SystemError::Failed, "the call failed");
+    };
+    let name = name.as_str();
+    let error = match name.rsplit('.').next().unwrap_or_default() {
+        "PermissionDenied"
+        | "AccessDenied"
+        | "NotAuthorized"
+        | "AuthenticationRejected"
+        | "AuthenticationCanceled"
+        | "InteractiveAuthorizationRequired"
+        | "Rejected" => SystemError::Refused,
+        "UnknownObject"
+        | "UnknownConnection"
+        | "UnknownDevice"
+        | "DoesNotExist"
+        | "ConnectionNotActive" => SystemError::NotFound,
+        "InProgress" | "AlreadyActive" | "NotAllowed" => SystemError::Busy,
+        "ServiceUnknown" | "NameHasNoOwner" | "NoReply" | "Disconnected" => {
+            SystemError::NotAvailable
+        }
+        "AuthenticationTimeout" | "Timeout" | "TimedOut" => SystemError::TimedOut,
+        "NotSupported" => SystemError::NotSupported,
+        _ => SystemError::Failed,
+    };
+    let text = match text {
+        Some(text) if !secret => format!("{}: {}", readable(name), readable(text)),
+        _ => readable(name),
+    };
+    Fail { error, text }
+}
