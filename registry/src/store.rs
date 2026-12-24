@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 
 use crate::error::RegistryError;
 use crate::limits;
@@ -68,11 +70,11 @@ impl Store {
         let owned = db_path.to_path_buf();
         // The first use of the tables can find what opening the file did not.
         let opened = catch_unwind_silently(AssertUnwindSafe(move || {
-            let db = Database::builder()
-                .create_file(own_file(&owned).map_err(storage_err)?)
-                .map_err(storage_err)?;
+            let file = own_file(&owned).map_err(storage_err)?;
+            let is_new = file.metadata().is_ok_and(|file| file.len() == 0);
+            let db = Database::builder().create_file(file).map_err(storage_err)?;
             let store = Store { db, schema };
-            store.ensure_tables()?;
+            store.ensure_tables(is_new)?;
             Ok(store)
         }));
         opened.unwrap_or_else(|payload| {
@@ -92,12 +94,19 @@ impl Store {
             .create_with_backend(backend)
             .map_err(storage_err)?;
         let store = Store { db, schema };
-        store.ensure_tables()?;
+        store.ensure_tables(true)?;
         Ok(store)
     }
 
-    fn ensure_tables(&self) -> Result<(), RegistryError> {
-        let write = self.db.begin_write().map_err(storage_err)?;
+    fn ensure_tables(&self, is_new: bool) -> Result<(), RegistryError> {
+        let mut write = self.db.begin_write().map_err(storage_err)?;
+        if is_new {
+            // The next commit has the disk keep them, and until then they can be made again. A
+            // slow disk takes its time for each, and the desktop waits for the first settings.
+            // An older file may be damaged, and only a whole commit finds that out.
+            let none = write.set_durability(Durability::None);
+            none.map_err(storage_err)?;
+        }
         {
             write.open_table(DB_KEYS).map_err(storage_err)?;
             let mut meta = write.open_table(DB_META).map_err(storage_err)?;
@@ -415,24 +424,29 @@ impl Store {
     /// Record the schema version of the settings that were imported, which ends
     /// the keeping of what is reset.
     pub fn stamp_schema_version(&self, version: u64) -> Result<(), RegistryError> {
-        let write = self.db.begin_write().map_err(storage_err)?;
-        {
-            let mut meta = write.open_table(DB_META).map_err(storage_err)?;
-            meta.insert(KEY_SCHEMA_VERSION, version.to_le_bytes().as_slice())
-                .map_err(storage_err)?;
-        }
-        write.delete_table(DB_RESET).map_err(storage_err)?;
-        write.commit().map_err(storage_err)?;
-        Ok(())
+        self.mark_done(&[], Some(version))
     }
 
-    /// Record that the settings went through `step`, whatever their version is.
-    pub fn mark_done(&self, step: &str) -> Result<(), RegistryError> {
+    /// Record that the settings went through `steps`, whatever their version is, and that they
+    /// have this `version` from now on, if any: see [`Self::stamp_schema_version`].
+    pub fn mark_done(&self, steps: &[&str], version: Option<u64>) -> Result<(), RegistryError> {
+        if steps.is_empty() && version.is_none() {
+            return Ok(());
+        }
         let write = self.db.begin_write().map_err(storage_err)?;
         {
             let mut meta = write.open_table(DB_META).map_err(storage_err)?;
-            meta.insert(done_key(step).as_str(), b"".as_slice())
-                .map_err(storage_err)?;
+            for step in steps {
+                meta.insert(done_key(step).as_str(), b"".as_slice())
+                    .map_err(storage_err)?;
+            }
+            if let Some(version) = version {
+                meta.insert(KEY_SCHEMA_VERSION, version.to_le_bytes().as_slice())
+                    .map_err(storage_err)?;
+            }
+        }
+        if version.is_some() {
+            write.delete_table(DB_RESET).map_err(storage_err)?;
         }
         write.commit().map_err(storage_err)
     }
@@ -608,6 +622,8 @@ mod tests {
     use super::*;
     use crate::spec::KeySpec;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn schema() -> Schema {
         Schema::new(vec![
@@ -665,6 +681,57 @@ mod tests {
     }
 
     /// redb asserts on a file like this one.
+    /// Memory that counts how often a disk would have to keep all that was written so far.
+    #[derive(Debug, Default)]
+    struct Counting(redb::backends::InMemoryBackend, Arc<AtomicUsize>);
+
+    impl redb::StorageBackend for Counting {
+        fn len(&self) -> std::io::Result<u64> {
+            self.0.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+            self.0.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.0.set_len(len)
+        }
+
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.0.write(offset, data)
+        }
+    }
+
+    /// The desktop waits for the first start with a new file, and a disk may take 0.2 s for each
+    /// sync.
+    // Mutation checks: have the disk keep the new tables; commit each mark.
+    #[test]
+    fn a_new_store_costs_one_commit() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let backend = Counting(Default::default(), Arc::clone(&syncs));
+        let db = Database::builder().create_with_backend(backend).unwrap();
+        let store = Store {
+            db,
+            schema: schema(),
+        };
+        let taken = || syncs.swap(0, Ordering::SeqCst);
+        taken();
+        store.ensure_tables(true).unwrap();
+        assert_eq!(taken(), 0);
+        store.mark_done(&["one", "two"], Some(1)).unwrap();
+        assert_eq!(taken(), 1);
+        store.mark_done(&[], None).unwrap();
+        assert_eq!(taken(), 0, "there was nothing to do");
+        assert!(store.is_done("one").unwrap() && store.is_done("two").unwrap());
+        assert_eq!(store.schema_version().unwrap(), Some(1));
+    }
+
     #[test]
     fn the_message_of_a_panic_is_in_the_error() {
         let dir = tempfile::tempdir().unwrap();
