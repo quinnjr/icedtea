@@ -3713,6 +3713,15 @@ impl TestClient {
         self.conn.flush().expect("flush");
     }
 
+    /// [`TestClient::remap`] with a buffer of another size.
+    pub fn remap_drawn(&mut self, (w, h): (i32, i32)) {
+        let shm = self.state.shm.clone().expect("it was bound");
+        let qh = self.queue.handle();
+        (self.shm_file, self.pool, self.buffer) = create_shm_buffer(&shm, &qh, w, h);
+        self.mapped_size = (w, h);
+        self.remap();
+    }
+
     /// Map again after [`TestClient::unmap`], with the same buffer: the
     /// initial commit, its configure, and the buffer.
     pub fn remap(&mut self) {

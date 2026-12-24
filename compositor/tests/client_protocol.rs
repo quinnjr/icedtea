@@ -1596,6 +1596,55 @@ fn a_large_window_opens_on_the_output() {
     larger.detach();
 }
 
+/// So does a window that comes back larger. One that is no larger stays where the user has put
+/// it, over the edge too.
+// Mutation checks: leave it as it is; bring in any that comes back.
+#[test]
+fn a_window_that_comes_back_larger_is_on_the_output() {
+    let comp = Compositor::spawn();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut client = TestClient::map_toplevel(&comp.socket, "again", "again");
+    let (width, height) = comp.output_size();
+    let frame = || comp.snapshot().windows[0].geometry;
+    let was = frame();
+
+    let (x, y) = (was.x + was.width / 2, was.y + was.height / 2);
+    let extent = (width as u32, height as u32);
+    pointer.motion_absolute(x.into(), y.into(), extent.0, extent.1);
+    let entered = client.wait_until(|c| c.last_pointer_serial().is_some());
+    assert!(entered, "the pointer is not on it");
+    let before = client.last_pointer_serial();
+    pointer.button(0x110, true);
+    assert!(client.wait_until(|c| c.last_pointer_serial() != before));
+    client.request_move(client.last_pointer_serial().expect("a press"));
+    pointer.motion_absolute((width - 100).into(), y.into(), extent.0, extent.1);
+    pointer.button(0x110, false);
+    comp.settle();
+    let put = frame();
+    assert!(
+        put.x + put.width > width,
+        "it is not over the edge: {put:?}"
+    );
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap();
+    comp.settle();
+    assert_eq!(frame(), put);
+
+    client.pump();
+    client.unmap();
+    comp.settle();
+    client.remap_drawn((width - 100, height - 100));
+    comp.settle();
+    let is = frame();
+    assert!(is.width >= width - 100, "{is:?}");
+    assert!(is.x >= 0 && is.x + is.width <= width, "{is:?}");
+    assert!(is.y >= 0 && is.y + is.height <= height, "{is:?}");
+    client.detach();
+}
+
 /// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
 /// Those that it passes on the way further were not used.
 // Mutation checks: begin with the first entry; order them by age; leave the passed ones

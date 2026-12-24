@@ -7123,11 +7123,10 @@ impl State {
         self.emit_pending();
     }
 
-    /// Have a window that opens larger than was made room for be all on its output, and no
-    /// larger than that.
-    fn fit_on_output(&mut self, id: WindowId) {
-        let (Some(w), Some(usable)) = (self.window_manager.get(id), self.usable_geo_for_pointer())
-        else {
+    /// Have a window that opens larger than was made room for be all on its output, which has
+    /// this much room, and no larger than that.
+    fn fit_on_output(&mut self, id: WindowId, usable: Option<Rectangle>) {
+        let (Some(w), Some(usable)) = (self.window_manager.get(id), usable) else {
             return;
         };
         if w.maximized || w.fullscreen {
@@ -8620,7 +8619,17 @@ impl wlr::ToplevelHandler for State {
             tracing::info!(?id, ?window_id, "toplevel remapped");
             self.window_manager.set_mapped(window_id, true);
             self.sync_window_to_scene(window_id);
+            let was = self.window_manager.get(window_id).map(|w| w.geometry);
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            let is = self.window_manager.get(window_id).map(|w| w.geometry);
+            // One that is no larger stays where the user has put it.
+            if let (Some(was), Some(is)) = (was, is)
+                && (is.width > was.width || is.height > was.height)
+            {
+                let on = self.output_for_window(was);
+                let usable = on.and_then(|on| self.outputs.get(&on)).map(|on| on.usable);
+                self.fit_on_output(window_id, usable);
+            }
             self.emit_pending();
             return;
         }
@@ -8649,7 +8658,7 @@ impl wlr::ToplevelHandler for State {
         // it rather than following it.
         if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
-            self.fit_on_output(window_id);
+            self.fit_on_output(window_id, self.usable_geo_for_pointer());
         }
     }
 
