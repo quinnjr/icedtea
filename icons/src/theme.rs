@@ -455,8 +455,9 @@ impl IconTheme {
 
     /// The icon to draw for `name`, in the colours of `palette` if it is
     /// symbolic. For a symbolic name that there is not it is that of a wider
-    /// meaning, as with GTK (`folder-symbolic` for `folder-music-symbolic`), and
-    /// `image-missing` if there is none. `None` if there is not that either, or if it is not known yet; then whoever wants to know
+    /// meaning, as with GTK (`folder-symbolic` for `folder-music-symbolic`),
+    /// and `image-missing` if there is none. `None` if there is not that
+    /// either, or if it is not known yet; then whoever wants to know
     /// [is told](Self::on_change).
     ///
     /// A picture of another size may come, if that is what there is: whoever
