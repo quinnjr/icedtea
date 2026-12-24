@@ -720,12 +720,22 @@ impl WindowManager {
         }
     }
 
+    /// The visible windows, the one used last first.
     pub fn alt_tab_entries(&self) -> Vec<WindowId> {
-        self.windows_in_workspace(self.active_workspace)
-            .into_iter()
-            .filter(|w| !w.minimized && w.mapped)
-            .map(|w| w.id)
-            .collect()
+        self.visible_windows().iter().map(|w| w.id).collect()
+    }
+
+    /// Of `entries`, only the one that has the focus now was used. Those that it was
+    /// cycled through on the way there go back to their order.
+    pub fn end_cycling(&mut self, entries: &[WindowId]) {
+        let focused = self.focused_window().map(|w| w.id);
+        let mut order = entries.to_vec();
+        order.retain(|id| self.windows.contains_key(id));
+        order.sort_by_key(|id| Some(*id) != focused);
+        let slots = self.focus_mru.iter_mut();
+        for (slot, id) in slots.filter(|id| entries.contains(id)).zip(order) {
+            *slot = id;
+        }
     }
 
     /// The id the next `add_window` call will assign.

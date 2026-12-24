@@ -6385,7 +6385,12 @@ impl State {
                     if entries.is_empty() {
                         return None;
                     }
+                    // The first press goes to the window before this one, not to this one.
+                    let is_on_it = entries.first().copied() == self.focused_id();
                     self.alt_tab.start(entries);
+                    if is_on_it {
+                        self.alt_tab.step(true);
+                    }
                 } else {
                     self.alt_tab.step(true);
                 }
@@ -6503,6 +6508,7 @@ impl State {
         let entries = self.alt_tab.entries().to_vec();
         let idx = self.alt_tab.index();
         self.alt_tab.end();
+        self.window_manager.end_cycling(&entries);
         self.emit(Event::AltTabState(AltTabState {
             active: false,
             entries,
@@ -6652,6 +6658,7 @@ impl State {
                 entries: self.alt_tab.entries().to_vec(),
                 index: self.alt_tab.index(),
             }));
+            self.window_manager.end_cycling(self.alt_tab.entries());
             self.alt_tab = input::AltTabMachine::new();
         }
 
@@ -11272,6 +11279,55 @@ mod tests {
         assert!(state.window_manager.get(a).unwrap().focused);
     }
 
+    /// Where nothing has the focus, the window used last is the one to go to. What is
+    /// opened while the keys are held was used after all others, and what is closed is
+    /// not brought back. A reload that ends it all does as the keys do.
+    // Mutation checks: always step at the start; put the entries at the front of the
+    // order; keep one that is gone; do not settle the order at a reload.
+    #[test]
+    fn cycling_settles_the_order_of_use() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(default_config(), tx);
+        let mut add = |app: &str| state.window_manager.add_window(app, app, 1, DEFAULT_GEO);
+        let (a, b, c, d) = (add("a"), add("b"), add("c"), add("d"));
+        let order = |state: &State| state.window_manager.alt_tab_entries();
+        let cycle = |state: &mut State| state.apply_action("cycle:alt_tab").unwrap();
+
+        cycle(&mut state);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(b));
+        state.window_manager.remove_window(c);
+        state.end_alt_tab();
+        assert_eq!(order(&state), [b, d, a]);
+
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(d));
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(a));
+        let e = state.window_manager.add_window("e", "e", 1, DEFAULT_GEO);
+        state.end_alt_tab();
+        assert_eq!(order(&state), [e, b, d, a]);
+
+        cycle(&mut state);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(d));
+        let mut cfg = default_config();
+        cfg.keybindings.clear();
+        state.apply_config(cfg);
+        assert_eq!(order(&state), [d, e, b, a]);
+
+        for id in [d, e, b, a] {
+            state.window_manager.set_minimized(id, true).unwrap();
+        }
+        state.window_manager.refocus_after_hide(0);
+        assert_eq!(state.focused_id(), None);
+        state.window_manager.set_minimized(b, false).unwrap();
+        state.window_manager.set_minimized(a, false).unwrap();
+        assert_eq!(state.focused_id(), None);
+        cycle(&mut state);
+        assert_eq!(state.focused_id(), Some(b));
+    }
+
     #[test]
     fn handle_key_dispatches_bound_action() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -11909,20 +11965,20 @@ mod tests {
         let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
         let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
         let c = state.window_manager.add_window("c", "c", 3, DEFAULT_GEO);
-        // `alt_tab_entries()` is id-ordered: [a, b, c]. First cycle starts
-        // the session and focuses entries[0] = a.
+        // `alt_tab_entries()` is in the order of use: [c, b, a]. First cycle
+        // starts the session and focuses entries[1] = b.
         state.apply_action("cycle:alt_tab").unwrap();
         assert!(state.alt_tab.is_active());
-        assert!(state.window_manager.get(a).unwrap().focused);
+        assert!(state.window_manager.get(b).unwrap().focused);
 
         // Churn mid-session: a window in the frozen entry list disappears.
-        state.window_manager.remove_window(b);
+        state.window_manager.remove_window(a);
 
         // Stepping must not panic even though the stored entries still
-        // reference the now-gone `b` (index 1); `WindowManager::focus`
+        // reference the now-gone `a` (index 2); `WindowManager::focus`
         // quietly no-ops on a missing id instead of this call failing.
-        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 1 (b, gone)
-        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 2 (c)
+        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 2 (a, gone)
+        state.apply_action("cycle:alt_tab").unwrap(); // steps to index 0 (c)
         assert!(state.alt_tab.is_active());
         assert_eq!(
             state.alt_tab.entries().len(),

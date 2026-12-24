@@ -1533,6 +1533,35 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
     second.detach();
 }
 
+/// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
+/// Those that it passes on the way further were not used.
+// Mutation checks: begin with the first entry; order them by age; leave the passed ones
+// in the order they were passed in.
+#[test]
+fn super_tab_goes_to_the_window_used_before() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let windows = ["a", "b", "c"].map(|it| TestClient::map_toplevel(&comp.socket, it, it));
+    for (tabs, expected) in [(1, "b"), (1, "c"), (2, "a"), (1, "c"), (3, "c"), (1, "a")] {
+        vk.key_down(KEY_LEFTMETA);
+        for _ in 0..tabs {
+            vk.key_press(KEY_TAB);
+        }
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        let focused = snapshot.windows.iter().filter(|w| w.focused);
+        let focused: Vec<&str> = focused.map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, [expected], "after {tabs}");
+    }
+    for window in windows {
+        window.detach();
+    }
+}
+
 /// Task 20: a real `zwlr_layer_shell_v1` panel gets configured (mandatory --
 /// an unanswered layer surface hangs its client) and its exclusive zone
 /// carves the usable area a maximized toplevel is placed against.
