@@ -2083,9 +2083,8 @@ impl State {
         self.outputs.keys().min().copied()
     }
 
-    /// The output whose box contains `geometry`'s frame center, falling
-    /// back to [`Self::output_for_pointer`] (whose own fallback is the
-    /// lowest index) when no output's box contains it.
+    /// The output that a window at `geometry` belongs to by what it shows
+    /// there: see [`remoteness`]. `None` without any output.
     ///
     /// Review finding J1: `arrange_layers` used to re-home every
     /// maximized window through `output_for_pointer` alone, which is a
@@ -2098,20 +2097,12 @@ impl State {
     /// maximized window is being re-laid-out, and using it teleported a
     /// maximized window on output 1 onto output 0's `usable` rect the
     /// moment a panel on output 1 committed while the pointer merely
-    /// happened to be sitting over output 0. A window's own frame center
-    /// is what actually names its output; mirrors
-    /// `followed`'s identical containment test.
+    /// happened to be sitting over output 0. The window's own frame
+    /// is what actually names its output, as in [`Self::followed`].
     fn output_for_window(&self, geometry: Rectangle) -> Option<u32> {
-        let cx = geometry.x + geometry.width / 2;
-        let cy = geometry.y + geometry.height / 2;
-        let hit = self
-            .outputs
-            .iter()
-            .find(|(_, out)| out.geometry.contains(cx, cy));
-        if let Some((&idx, _)) = hit {
-            return Some(idx);
-        }
-        self.output_for_pointer()
+        let outputs = self.outputs.iter();
+        let nearest = outputs.min_by_key(|(on, out)| (remoteness(geometry, out.geometry), **on));
+        nearest.map(|(on, _)| *on)
     }
 
     /// Finding 4, maintainability: the `usable` rect of whatever output
@@ -4242,8 +4233,8 @@ impl State {
 
     /// Clamp a frame's top-left so the window — its SSD title bar included —
     /// stays reachable on an output, mirroring the map-time placement clamp
-    /// (review finding #9). The output is the one the frame's own center falls
-    /// on, falling back to the pointer's output and finally a default, so a
+    /// (review finding #9). The output is the one the frame belongs to
+    /// ([`Self::output_for_window`]), or a default without any, so a
     /// self-configuring X11 client cannot drive its only drag handle off-screen.
     /// A frame already fully on its output is returned unchanged.
     fn clamp_frame_onto_output(&self, frame: Rectangle) -> Rectangle {
@@ -4252,13 +4243,11 @@ impl State {
         // window's frame — its SSD title bar included — clear of panels'
         // exclusive zones, so a self-configuring X11 client must land in the same
         // area or its only drag handle ends up under a top panel (review finding
-        // #9's own goal). Output chosen by the frame's center, falling back to the
-        // pointer's usable area and finally a default.
+        // #9's own goal).
         let clamp_geo = self
             .output_for_window(frame)
             .and_then(|idx| self.outputs.get(&idx))
             .map(|o| o.usable)
-            .or_else(|| self.usable_geo_for_pointer())
             .unwrap_or(Rectangle {
                 x: 0,
                 y: 0,
