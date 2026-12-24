@@ -13,6 +13,10 @@ use zbus::connection::Builder;
 /// something up has a limit of their own.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long to wait before a bus that is gone is tried again. That costs next to nothing, and
+/// until then there is no panel, and nothing that locks.
+pub const RECONNECT: Duration = Duration::from_secs(1);
+
 /// How long to wait before the first and, in the end, each further try.
 pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);

@@ -966,7 +966,7 @@ pub fn spawn_service(
 
     let mut emitter_conn = conn.clone();
     let handle = std::thread::spawn(move || {
-        let mut failures = 0;
+        let mut is_lost = false;
         let mut retry_at = Instant::now();
         loop {
             if quit_signal.load(Ordering::Relaxed) {
@@ -982,12 +982,13 @@ pub fn spawn_service(
                     Ok(conn) => {
                         tracing::warn!("the bus had dropped us; serving again");
                         emitter_conn = conn;
-                        failures = 0;
+                        is_lost = false;
                     }
                     Err(err) => {
-                        tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
-                        retry_at = Instant::now() + bus::backoff(failures);
-                        failures += 1;
+                        if !std::mem::replace(&mut is_lost, true) {
+                            tracing::warn!(%err, "lost the bus, and cannot serve on it again yet");
+                        }
+                        retry_at = Instant::now() + bus::RECONNECT;
                     }
                 }
             }

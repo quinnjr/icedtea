@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use icedtea_contract::{COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE};
-use icedtea_registry::bus::{BACKOFF_MAX, PATIENCE, backoff, connect};
+use icedtea_registry::bus::{PATIENCE, RECONNECT, connect};
 use icedtea_registry::signals::Signals;
 use icedtea_ui::view::InboxSender;
 
@@ -203,19 +203,12 @@ pub fn spawn_worker_on_bus(
 /// `address` selects the bus: `None` is the session bus (production), `Some`
 /// is a named address a test owns (see [`spawn_watch_on_bus`]).
 fn watch_config_reloaded(tx: &InboxSender<Msg>, address: Option<&str>) {
-    let mut failures = 0;
     loop {
-        let began = std::time::Instant::now();
         let Err(err) = watch_once(tx, address) else {
             return;
         };
-        if began.elapsed() > BACKOFF_MAX {
-            failures = 0;
-        }
-        let wait = backoff(failures);
-        failures += 1;
-        tracing::info!(%err, ?wait, "no ConfigReloaded subscription; trying again");
-        std::thread::sleep(wait);
+        tracing::debug!(%err, "no ConfigReloaded subscription; trying again");
+        std::thread::sleep(RECONNECT);
     }
 }
 

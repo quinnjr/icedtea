@@ -366,22 +366,16 @@ impl Registry {
                         on_change(&changes, seq);
                     }
                 }
-                let mut failures = 0;
+                tracing::warn!("not told of changes in the registry; subscribing again");
                 signals = loop {
-                    let wait = bus::backoff(failures);
-                    tracing::warn!(
-                        ?wait,
-                        "not told of changes in the registry; subscribing again"
-                    );
-                    std::thread::sleep(wait);
+                    std::thread::sleep(bus::RECONNECT);
                     let Some(connect) = connect.upgrade() else {
                         return;
                     };
                     match subscribe(&connect) {
                         Ok(signals) => break signals,
-                        Err(err) => tracing::warn!(%err, "cannot subscribe to the registry"),
+                        Err(err) => tracing::debug!(%err, "cannot subscribe to the registry"),
                     }
-                    failures += 1;
                 };
                 if connect.strong_count() == 0 {
                     return;
