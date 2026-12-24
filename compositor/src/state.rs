@@ -6520,16 +6520,33 @@ impl State {
         if !self.alt_tab.is_active() {
             return;
         }
+        self.settle_cycling();
         let entries = self.alt_tab.entries().to_vec();
         let idx = self.alt_tab.index();
         self.alt_tab.end();
-        self.window_manager.end_cycling(&entries);
         self.emit(Event::AltTabState(AltTabState {
             active: false,
             entries,
             index: idx,
         }));
         self.emit_pending();
+    }
+
+    /// The window that an alt-tab session came to is brought forward, and of all those on
+    /// the way there neither the order of use nor the stacking keeps anything.
+    fn settle_cycling(&mut self) {
+        let entries = self.alt_tab.entries().to_vec();
+        self.window_manager.end_cycling(&entries);
+        if self.config.behavior.raise_on_focus {
+            for id in self.stacking_order_bottom_to_top() {
+                self.raise(id);
+            }
+        }
+        // Another one may have the focus by now, by a click or as this one is gone.
+        let chosen = entries.get(self.alt_tab.index()).copied();
+        if let Some(id) = chosen.filter(|id| self.focused_id() == Some(*id)) {
+            self.bring_forward(id);
+        }
     }
 
     /// The modifier flags `SeatHandler::key` should watch for alt-tab's end
@@ -6673,7 +6690,7 @@ impl State {
                 entries: self.alt_tab.entries().to_vec(),
                 index: self.alt_tab.index(),
             }));
-            self.window_manager.end_cycling(self.alt_tab.entries());
+            self.settle_cycling();
             self.alt_tab = input::AltTabMachine::new();
         }
 
@@ -17191,6 +17208,53 @@ mod tests {
             reset(&mut state);
             state.handle_command(crate::dbus::DbCommand::Focus(first));
             assert_eq!(top(&state), first, "{raises}, by the taskbar");
+        }
+    }
+
+    /// A switch by the keys brings the window forward that it ends on, whatever the focus does,
+    /// and leaves those on the way there where they were.
+    // Mutation checks: raise nowhere; do not stack anew where the focus raises; raise the chosen
+    // one though another one has the focus; not at a reload.
+    #[test]
+    fn a_switch_raises_only_the_window_that_it_ends_on() {
+        for (raises, is_reload) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                state.raise(id);
+                id
+            });
+            let painted = |state: &State| {
+                let all = state.window_manager.painted_windows();
+                all.map(|window| window.id).collect::<Vec<_>>()
+            };
+            let cycle = |state: &mut State| state.apply_action("cycle:alt_tab").unwrap();
+            let end = |state: &mut State| {
+                if is_reload {
+                    let mut cfg = state.config.clone();
+                    cfg.workspace_names.push("another".into());
+                    state.apply_config(cfg);
+                } else {
+                    state.end_alt_tab();
+                }
+            };
+            assert_eq!(painted(&state), [d, c, b, a]);
+            cycle(&mut state);
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(b));
+            end(&mut state);
+            assert_eq!(painted(&state), [b, d, c, a], "{raises} {is_reload}");
+
+            // The keyboard went elsewhere before the keys were let go of.
+            cycle(&mut state);
+            assert_eq!(state.focused_id(), Some(d));
+            state.window_manager.focus(a).unwrap();
+            end(&mut state);
+            let top = if raises { a } else { b };
+            assert_eq!(painted(&state)[0], top, "{raises} {is_reload}");
         }
     }
 
