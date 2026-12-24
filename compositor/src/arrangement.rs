@@ -168,6 +168,12 @@ impl Arrangement {
         self.find(name).map(|area| area.at())
     }
 
+    /// How large the output was when it was placed last.
+    pub(crate) fn size(&self, name: &str) -> Option<(i32, i32)> {
+        let size = |area: Area| (area.width as i32, area.height as i32);
+        self.find(name).map(size)
+    }
+
     /// One that nobody has placed comes on the right of all others.
     pub(crate) fn add(&mut self, name: &str, size: (i32, i32)) {
         if self.find(name).is_some() {
@@ -341,7 +347,7 @@ impl Arrangement {
 }
 
 /// How large the output is in the layout with what is saved of it.
-fn saved_size(saved: &DisplayConfig) -> (i32, i32) {
+pub(crate) fn saved_size(saved: &DisplayConfig) -> (i32, i32) {
     let (width, height) = match saved.width > 0 && saved.height > 0 {
         true => (saved.width, saved.height),
         false => (1920, 1080),

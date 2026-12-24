@@ -5199,6 +5199,16 @@ impl State {
             .collect();
         let sizes: Vec<_> = on.iter().map(|(_, size)| *size).collect();
         let places = self.arrangement.places(&on);
+        let at = runtime.pointer_position();
+        let under = self.outputs.iter().find_map(|(index, output)| {
+            let (dx, dy) = (
+                at.0 - f64::from(output.told.0),
+                at.1 - f64::from(output.told.1),
+            );
+            let is_on = (0.0..f64::from(output.geometry.width)).contains(&dx)
+                && (0.0..f64::from(output.geometry.height)).contains(&dy);
+            is_on.then_some((*index, output.told, (dx, dy)))
+        });
         let mut has_changed = false;
         for ((index, id), ((x, y), (width, height))) in
             ids.iter().zip(places.into_iter().zip(sizes))
@@ -5222,6 +5232,13 @@ impl State {
                 output.told = (x, y);
             }
         }
+        // The pointer stays where it is on its output.
+        if let Some((index, was, (dx, dy))) = under
+            && let Some(output) = self.outputs.get(&index)
+            && output.told != was
+        {
+            runtime.warp_cursor(f64::from(output.told.0) + dx, f64::from(output.told.1) + dy);
+        }
         has_changed
     }
 
@@ -5238,8 +5255,14 @@ impl State {
         let mut all: Vec<(&str, (i32, i32))> = on.collect();
         for (id, off) in &mut self.off_outputs {
             off.told = (0, 0);
-            if let Some((x, y, width, height)) = runtime.output_layout_box(*id) {
-                all.push((&off.name, (width, height)));
+            let is = runtime.output_layout_box(*id);
+            let size = is.map(|(_, _, width, height)| (width, height));
+            let mut saved = self.config.displays.iter();
+            let saved = saved.find(|saved| saved.name == off.name);
+            let known = saved.map(crate::arrangement::saved_size);
+            let known = known.or_else(|| self.arrangement.size(&off.name));
+            if let Some(size) = size.or(known) {
+                all.push((&off.name, size));
                 let mut places = self.arrangement.places(&all);
                 let (to_x, to_y) = places.pop().unwrap_or_default();
                 all.pop();
@@ -5249,9 +5272,14 @@ impl State {
                 let first = is.zip(places).min();
                 let by = first.map_or((0, 0), |(is, would)| (is.0 - would.0, is.1 - would.1));
                 off.told = (to_x + by.0, to_y + by.1);
-                if off.told != (x, y) {
-                    let _ = runtime.set_output_position(*id, off.told.0, off.told.1);
-                }
+            }
+            let (x, y) = off.told;
+            // Nothing is there, and the pointer is not to get there. One that is powered off
+            // stays: a client can only have it powered on while it is told of it.
+            if off.why == OffReason::Disabled {
+                let _ = runtime.remove_from_layout(*id, x, y);
+            } else if is.is_some_and(|(is_x, is_y, ..)| (is_x, is_y) != (x, y)) {
+                let _ = runtime.set_output_position(*id, x, y);
             }
         }
         runtime.update_output_manager_state();
@@ -5403,6 +5431,7 @@ impl State {
                 }
             });
         // wlroots moves one that it was not told a place of whenever another one is placed.
+        // And one that was disabled is not in the layout, see `tell_outputs`.
         let _ = runtime.set_output_position(id, geometry.x, geometry.y);
         self.create_output(index, geometry);
         self.arrangement.learn(&self.config.displays);
@@ -19988,6 +20017,102 @@ mod tests {
                 let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
                 assert_eq!((is(1 - bare).0, is(bare).0), (0, 1280), "{bare}");
             });
+        }
+    }
+
+    /// One that is disabled is not in the layout. It is again if it has to stand in for the
+    /// last other one, which is gone.
+    // Mutation check: do not have `adopt_output` place it.
+    #[test]
+    fn a_disabled_output_that_stands_in_is_in_the_layout_again() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        with_headless_outputs(
+            2,
+            |state| state.displays_loaded = true,
+            |state, runtime| {
+                let ids: Vec<(wlr::OutputId, u32)> =
+                    state.output_ids.iter().map(|(id, i)| (*id, *i)).collect();
+                let [(gone, _), (disabled, index)] = ids[..] else {
+                    panic!("two: {ids:?}");
+                };
+                let name = state.outputs[&index].name.clone();
+                let output = runtime.output(disabled).expect("there");
+                output.disable().expect("off");
+                state.output_configuration_applied(vec![wlr::AppliedHead {
+                    width: 0,
+                    height: 0,
+                    ..head(&name, false)
+                }]);
+                state.should_stop();
+                assert_eq!(runtime.output_layout_box(disabled), None);
+
+                runtime.output(gone).expect("there").disable().expect("off");
+                state.destroyed(gone);
+                state.should_stop();
+                let is = runtime.output_layout_box(disabled);
+                assert_eq!(is, Some((0, 0, 1280, 720)), "it is on");
+                let index = state.output_ids[&disabled];
+                let known = state.outputs[&index].geometry;
+                assert_eq!((known.width, known.height), (1280, 720));
+            },
+        );
+    }
+
+    /// Clients are told the same place of one that is disabled as long as nothing changes. One
+    /// that repeats it, and moves another, would else have both at the same place.
+    // Mutation checks: do not know its size once it is not in the layout; go by the size that it
+    // was placed with, not by the one that it had.
+    #[test]
+    fn a_disabled_output_stays_where_it_is_told_to_be() {
+        use wlr::OutputHandler as _;
+        for (which, scale) in [(0, 1.0f32), (1, 1.0), (0, 2.0), (1, 2.0)] {
+            with_headless_outputs(
+                2,
+                |state| state.displays_loaded = true,
+                move |state, runtime| {
+                    let ids = state.output_ids.iter();
+                    let mut all: Vec<(i32, wlr::OutputId, String)> = ids
+                        .map(|(id, index)| {
+                            let output = &state.outputs[index];
+                            (output.geometry.x, *id, output.name.clone())
+                        })
+                        .collect();
+                    all.sort_by_key(|(x, ..)| *x);
+                    let (_, disabled, name) = all.remove(which);
+                    let (_, _, other) = all.remove(0);
+                    let applied = |state: &State, name: &str, scale: f32| {
+                        let mut on = state.outputs.values();
+                        let on = on.find(|output| output.name == name).expect("on");
+                        wlr::AppliedHead {
+                            x: on.told.0,
+                            y: on.told.1,
+                            width: 1280,
+                            height: 720,
+                            scale,
+                            ..head(name, true)
+                        }
+                    };
+                    let output = runtime.output(disabled).expect("there");
+                    output.set_scale(scale).expect("scaled");
+                    let heads = vec![applied(state, &name, scale), applied(state, &other, 1.0)];
+                    state.output_configuration_applied(heads);
+                    output.disable().expect("off");
+                    let long = (1280.0 / scale) as i32;
+                    let expected = [(-long, 0), (1280, 0)][which];
+                    for time in 0..3 {
+                        let off = wlr::AppliedHead {
+                            width: 0,
+                            height: 0,
+                            ..head(&name, false)
+                        };
+                        let heads = vec![off, applied(state, &other, 1.0)];
+                        state.output_configuration_applied(heads);
+                        let told = state.off_outputs[&disabled].told;
+                        assert_eq!(told, expected, "{which}, {scale}: {time}");
+                        assert_eq!(runtime.output_layout_box(disabled), None);
+                    }
+                },
+            );
         }
     }
 

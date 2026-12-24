@@ -5,7 +5,8 @@ mod x11;
 
 use icedtea_contract::{Rectangle, WindowId};
 use icedtea_harness::{
-    Compositor, OutputChange, OutputManagerClient, TestClient, VirtualPointerClient,
+    Compositor, OutputChange, OutputManagerClient, OutputPowerClient, ScreencopyClient, TestClient,
+    VirtualPointerClient,
 };
 use x11::*;
 use x11rb::connection::Connection as _;
@@ -248,7 +249,6 @@ fn an_output_that_is_off_for_a_while_comes_back_beside_the_other() {
 /// The pointer that gets to the same point of an X11 window in one step, right after that has
 /// moved with its output, clicks where it is.
 #[test]
-#[ignore = "needs wlr 0.20.41, which tells X11 of such a step"]
 fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
     const BTN_LEFT: u32 = 0x110;
     let _x11_guard = x11_test_guard();
@@ -318,4 +318,61 @@ fn a_click_right_after_the_outputs_moved_is_where_the_pointer_is() {
         OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, y));
         is_right();
     }
+}
+
+/// The pointer stays where it is on its output when that moves.
+// Mutation check: leave it where it is in the layout.
+#[test]
+fn the_pointer_follows_its_output() {
+    let comp = spawn();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let right = outputs.iter().find(|output| output.position == (1280, 0));
+    let right = &right.expect("they are in a row").name;
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    pointer.motion_absolute(300.0, 200.0, 2560, 720);
+    pointer.frame();
+    pointer.pump();
+    comp.settle();
+    assert_eq!(comp.cursor_position(), (300.0, 200.0));
+    // The other one goes above it, and back to its side.
+    OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(0, -720));
+    assert_eq!(comp.cursor_position(), (300.0, 920.0));
+    OutputManagerClient::apply(&comp.socket, right, OutputChange::Move(1280, 720));
+    assert_eq!(comp.cursor_position(), (300.0, 200.0));
+}
+
+/// Nothing is shown on an output that is disabled, so the pointer does not get there, and
+/// clients that take pictures do not see it. One that is only powered off can be powered on
+/// by a client that comes later, which has to be told of it for that.
+// Mutation checks: leave the disabled one in the layout; take the other one out as well.
+#[test]
+fn the_pointer_does_not_get_to_an_output_that_is_disabled() {
+    let comp = spawn();
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let right = outputs.iter().find(|output| output.position == (1280, 0));
+    let right = &right.expect("they are in a row").name;
+    let pictures = || ScreencopyClient::spawn(&comp.socket).capture_all().len();
+    let mut pointer = VirtualPointerClient::spawn(&comp.socket);
+    let mut goes_to = |x: f64| {
+        pointer.motion_absolute(x, 200.0, 2560, 720);
+        pointer.frame();
+        pointer.pump();
+        comp.settle();
+        comp.cursor_position().0
+    };
+    for _ in 0..2 {
+        assert_eq!(goes_to(1900.0), 1900.0);
+        assert_eq!(pictures(), 2);
+        OutputManagerClient::apply(&comp.socket, right, OutputChange::Disable);
+        let x = goes_to(1900.0);
+        assert!(x < 1280.0, "{x}");
+        assert_eq!(pictures(), 1);
+        OutputManagerClient::apply(&comp.socket, right, OutputChange::Enable);
+    }
+    assert_eq!(OutputManagerClient::outputs(&comp.socket), outputs);
+    OutputPowerClient::spawn(&comp.socket, right).set(false);
+    comp.settle();
+    OutputPowerClient::spawn(&comp.socket, right).set(true);
+    comp.settle();
+    assert_eq!(OutputManagerClient::outputs(&comp.socket), outputs);
 }
