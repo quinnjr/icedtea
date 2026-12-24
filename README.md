@@ -96,13 +96,12 @@ display managers do not offer it under X11.
 | `icedtea-desktop-git` | Programs and services for a full desktop. Needs the other two. |
 
 The full desktop uses [wdm](https://github.com/quinnjr/wdm) as the login manager.
-It is in the AUR, where `makepkg` does not look, so it comes first:
+It is in the AUR, where `makepkg` does not look, so it comes first, with its
+greeter from the same build:
 
 ```sh
-for package in wdm-greeter wdm-wayland; do
-    git clone "https://aur.archlinux.org/$package.git"
-    (cd "$package" && makepkg -si)
-done
+git clone https://aur.archlinux.org/wdm-wayland.git ../wdm-wayland
+(cd ../wdm-wayland && makepkg -si)
 cd packaging/arch
 makepkg -si
 ```
