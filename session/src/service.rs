@@ -11,10 +11,13 @@
 //! caller's `call_method` sees a D-Bus error reply (and the CLI exits
 //! non-zero), and the compositor seam already collapses every failure to
 //! `false`.
+//!
+//! One thread serves all calls, so none of the work is done on it ([`aside`]): a lock is
+//! taken while logind, the compositor or the bus lets another call wait.
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use icedtea_contract::Expiry;
@@ -166,7 +169,27 @@ pub type SharedLogind = Arc<dyn Logind + Send + Sync>;
 /// A shared [`WmClient`] seam.
 pub type SharedWm = Arc<dyn WmClient + Send + Sync>;
 
+/// What `work` comes to, on a thread of its own.
+async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> zbus::fdo::Result<T> {
+    let (done, answer) = async_channel::bounded(1);
+    let failed = |err: &dyn std::fmt::Display| {
+        tracing::error!(%err, "cannot do what org.icedtea.Session was asked for");
+        zbus::fdo::Error::Failed(err.to_string())
+    };
+    std::thread::Builder::new()
+        .name("icedtea-session-call".to_string())
+        .spawn(move || {
+            // Whoever asked may be gone.
+            let _ = done.send_blocking(work());
+        })
+        .map_err(|err| failed(&err))?;
+    answer.recv().await.map_err(|err| failed(&err))
+}
+
 /// The `org.icedtea.Session` interface object.
+#[derive(Clone)]
 pub struct SessionInterface {
     logind: SharedLogind,
     wm: SharedWm,
@@ -175,6 +198,8 @@ pub struct SessionInterface {
     lock_confirm_budget: Duration,
     /// Resolves the calling sender's UID for the mutation gate.
     auth: Arc<dyn CallerAuth>,
+    /// Held by the power action that is under way: there is one at a time.
+    power: Arc<Mutex<()>>,
 }
 
 impl SessionInterface {
@@ -193,6 +218,7 @@ impl SessionInterface {
             wm,
             lock_confirm_budget: LOCK_CONFIRM_BUDGET,
             auth,
+            power: Arc::default(),
         }
     }
 
@@ -200,11 +226,21 @@ impl SessionInterface {
     /// deliberately not gated: it is a read-only presence/timing oracle, and
     /// the compositor's own `SessionLockChanged` signal already broadcasts the
     /// same state to any same-user peer.
-    fn authorize(&self, header: &Header<'_>) -> zbus::fdo::Result<()> {
-        self.authorize_sender(header.sender().map(|sender| sender.as_str()))
+    async fn gated(
+        &self,
+        header: Header<'_>,
+        op: impl FnOnce(&Self) -> zbus::fdo::Result<()> + Send + 'static,
+    ) -> zbus::fdo::Result<()> {
+        let sender = header.sender().map(ToString::to_string);
+        let this = self.clone();
+        let work = move || {
+            this.authorize_sender(sender.as_deref())?;
+            op(&this)
+        };
+        aside(work).await?
     }
 
-    /// The gate body, split from [`Self::authorize`] so it is testable without
+    /// The gate itself, split from [`Self::gated`] so it is testable without
     /// constructing a message header.
     fn authorize_sender(&self, sender: Option<&str>) -> zbus::fdo::Result<()> {
         let allowed = match sender {
@@ -260,50 +296,58 @@ impl SessionInterface {
     /// [`LOCK_CONFIRM_BUDGET`]; otherwise it is an error reply (the CLI exits
     /// non-zero) with an error-level log. An unreachable compositor is reported
     /// distinctly and without waiting out the budget.
-    fn lock(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_lock()
+    async fn lock(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+        self.gated(header, Self::op_lock).await
     }
 
     /// `Manager.Suspend(false)`: `false` is logind's non-interactive flag (this
     /// call already comes from the authenticated session's own daemon; see
     /// `ZbusLogind`). This and the others hold `until` then: a caller from before that is
     /// refused.
-    fn suspend(&self, until: Expiry, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_power(PowerAction::Suspend, until)
+    async fn suspend(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.gated(header, move |it| it.op_power(PowerAction::Suspend, until))
+            .await
     }
 
     /// `Manager.Hibernate(false)`.
-    fn hibernate(
+    async fn hibernate(
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_power(PowerAction::Hibernate, until)
+        self.gated(header, move |it| it.op_power(PowerAction::Hibernate, until))
+            .await
     }
 
     /// `Manager.PowerOff(false)`.
-    fn power_off(
+    async fn power_off(
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_power(PowerAction::PowerOff, until)
+        self.gated(header, move |it| it.op_power(PowerAction::PowerOff, until))
+            .await
     }
 
     /// `Manager.Reboot(false)`.
-    fn reboot(&self, until: Expiry, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
-        self.authorize(&header)?;
-        self.op_power(PowerAction::Reboot, until)
+    async fn reboot(
+        &self,
+        until: Expiry,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.gated(header, move |it| it.op_power(PowerAction::Reboot, until))
+            .await
     }
 
     /// Mirror the compositor's `IsLocked` value. Read-only, deliberately
-    /// ungated (see [`Self::authorize`]).
-    fn is_locked(&self) -> bool {
-        self.wm.is_locked()
+    /// ungated (see [`Self::gated`]).
+    async fn is_locked(&self) -> bool {
+        let wm = Arc::clone(&self.wm);
+        aside(move || wm.is_locked()).await.unwrap_or(false)
     }
 }
 
@@ -338,6 +382,7 @@ impl SessionInterface {
     /// The body of the power operations, without the sender gate. An error says whether it may
     /// still happen: `TimedOut` is that it does not, and `NoReply` that logind has it.
     fn op_power(&self, action: PowerAction, until: Expiry) -> zbus::fdo::Result<()> {
+        let _one = self.power.lock().unwrap_or_else(PoisonError::into_inner);
         self.logind.power(action, until).map_err(|err| {
             let member = action.member();
             tracing::warn!(%err, member, "org.icedtea.Session logind call failed");
@@ -598,10 +643,10 @@ mod tests {
     #[test]
     fn is_locked_mirrors_the_wm_client() {
         let (iface, _logind, _wm) = service(true);
-        assert!(iface.is_locked());
+        assert!(zbus::block_on(iface.is_locked()));
 
         let (iface, _logind, _wm) = service(false);
-        assert!(!iface.is_locked());
+        assert!(!zbus::block_on(iface.is_locked()));
     }
 
     /// A failed logind operation must be an error reply, never a success

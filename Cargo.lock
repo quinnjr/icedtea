@@ -1547,6 +1547,7 @@ dependencies = [
 name = "icedtea-session"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "icedtea-compositor",
  "icedtea-contract",
  "icedtea-harness",
