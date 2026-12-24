@@ -331,6 +331,14 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                 m.displays_status = STATUS_REJECTED.to_string();
             }
         }
+        OutputsMsg::NotApplied(heads) => {
+            // Not the end of a request: that was the `ApplySucceeded` before it.
+            let st = &mut m.displays;
+            state::follow(st, heads);
+            controls::repopulate(st);
+            republish_view(st);
+            m.displays_status = STATUS_REJECTED.to_string();
+        }
         OutputsMsg::ApplyCancelled => {
             end_request(m);
             m.displays_status = STATUS_SUPERSEDED.to_string();
@@ -399,6 +407,43 @@ mod tests {
             !state::is_edited(&m.displays),
             "a real apply leaves nothing to apply"
         );
+    }
+
+    /// The only display that is on cannot be switched off, and the page says why. What the
+    /// compositor takes back is on again, though it was reported as applied.
+    // Mutation checks: let the last one be switched off; leave the switch on; keep what was asked.
+    #[test]
+    fn one_display_stays_on() {
+        use icedtea_ui::view::PropName;
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let heads = vec![head("DP-1", true), head("DP-2", false)];
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
+        m.displays.selected = Some(0);
+        let can_switch = |m: &crate::app::SettingsModel| {
+            fn find(view: &View<Msg>) -> Option<bool> {
+                let is_it = view.props.str(PropName::Id) == Some("displays_enabled");
+                let is_on = view.props.bool(PropName::Sensitive, true);
+                let below = || view.children.iter().find_map(find);
+                is_it.then_some(is_on).or_else(below)
+            }
+            find(&controls::view(m)).expect("the switch")
+        };
+        assert!(!can_switch(&m));
+        controls::set_enabled(&mut m.displays, false);
+        assert!(!state::is_edited(&m.displays));
+
+        m.displays.selected = Some(1);
+        controls::set_enabled(&mut m.displays, true);
+        m.displays.selected = Some(0);
+        assert!(can_switch(&m));
+        controls::set_enabled(&mut m.displays, false);
+        assert!(!edits(&m.displays)[0].enabled);
+        begin_request(&mut m, false);
+        on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
+        assert_eq!(m.displays_status, STATUS_APPLIED);
+        on_outputs(&mut m, &OutputsMsg::NotApplied(heads));
+        assert_eq!(m.displays_status, STATUS_REJECTED);
+        assert!(edits(&m.displays)[0].enabled && !state::is_edited(&m.displays));
     }
 
     /// Mutation check: make the `ApplyFailed { is_test: true }` arm reset the

@@ -102,3 +102,38 @@ fn enumerates_heads_and_applies_a_configuration() {
         None => panic!("no apply result arrived from the compositor"),
     }
 }
+
+/// The compositor keeps the last display on, after wlroots has said that it is off. The page
+/// hears of it, and only then.
+// Mutation check: do not look at what the displays are like after a success.
+#[test]
+fn the_last_display_that_stays_on_is_reported() {
+    let comp = Compositor::spawn();
+    let (tx, rx) = async_channel::unbounded::<OutputsMsg>();
+    let mut client = OutputsConnection::connect_to_path(comp.socket_path(), tx).expect("connect");
+    for enabled in [true, false] {
+        drain(&rx);
+        let head = client.heads().remove(0);
+        let edit = HeadEdit {
+            name: head.name,
+            enabled,
+            mode: None,
+            position: None,
+            scale: None,
+            transform: None,
+        };
+        client.build_and_send_configuration(&[edit]).expect("send");
+        let mut said = Vec::new();
+        for _ in 0..20 {
+            client.roundtrip().expect("roundtrip");
+            said.extend(drain(&rx));
+        }
+        let has = |is: fn(&OutputsMsg) -> bool| said.iter().any(is);
+        assert!(has(
+            |msg| *msg == OutputsMsg::ApplySucceeded { is_test: false }
+        ));
+        let is_refused =
+            |msg: &OutputsMsg| matches!(msg, OutputsMsg::NotApplied(heads) if heads[0].enabled);
+        assert_eq!(has(is_refused), !enabled, "{said:?}");
+    }
+}
