@@ -139,7 +139,7 @@ pub struct Drag {
     pub head: usize,
     pub origin: (f64, f64),
     pub start: (i32, i32),
-    /// What there is again when it ends where it began.
+    /// Where all were placed is again as it was in this when it ends where it began.
     pub before: Wishes,
 }
 

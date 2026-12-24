@@ -776,6 +776,40 @@ mod tests {
         }
     }
 
+    /// The keys go on to the controls while a head is dragged, and what they change stays.
+    // Mutation checks: restore all that was set before the drag; or nothing of it; place a head
+    // that is off by now.
+    #[test]
+    fn what_is_set_during_a_drag_stays() {
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let mut heads = vec![head("DP-1", true), head("DP-2", true)];
+        heads[1].x = 1920;
+        m.displays.heads = heads;
+        let st = &mut m.displays;
+        republish_view(st);
+        let at = st.view.to_canvas(&state::all_rects(st).0[1]);
+        let (x, y) = (at.x + 5.0, at.y + 5.0);
+        canvas::drag_began(st, x, y);
+        canvas::dragged(st, x, y + 40.0);
+        controls::set_scale(st, 2.0);
+        canvas::dragged(st, x, y + 60.0);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!(edit.scale, Some(2.0));
+        assert_ne!(edit.position, Some((1920, 0)), "it is dragged");
+        canvas::drag_ended(st, x, y);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!((edit.scale, edit.position), (Some(2.0), Some((1920, 0))));
+        assert_eq!(st.wish(1).place, None, "it goes along with what others do");
+
+        let at = st.view.to_canvas(&state::all_rects(st).0[1]);
+        let (x, y) = (at.x + 5.0, at.y + 5.0);
+        canvas::drag_began(st, x, y);
+        controls::set_enabled(st, false);
+        canvas::drag_ended(st, x, y + 60.0);
+        let edit = edits(st).swap_remove(1);
+        assert_eq!((edit.enabled, edit.position), (false, Some((1920, 0))));
+    }
+
     /// Something that the user sets of an output.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Set {

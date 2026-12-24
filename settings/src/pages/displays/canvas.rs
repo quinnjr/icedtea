@@ -343,6 +343,7 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         y: f64::from(drag.start.1) + dy,
         ..rects[drag.head]
     };
+    let is_on = enabled[drag.head];
     let others = rects.iter().zip(enabled).enumerate();
     let others: Vec<Rect> = others
         .filter(|(i, (_, enabled))| *enabled && *i != drag.head)
@@ -351,8 +352,18 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
     // A click alone places nothing, and a drag that ends where it began takes it back.
     let is_drag = (x - drag.origin.0).hypot(y - drag.origin.1) > state::DRAG_THRESHOLD;
     let at = displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD);
-    st.wishes = drag.before;
-    if is_drag && at != drag.start {
+    // Nothing else of the wishes: the keys go on to the controls during a drag.
+    let name = &st.heads[drag.head].name;
+    let before = drag.before.heads.get(name);
+    if let Some(wish) = st.wishes.heads.get_mut(name) {
+        wish.place = before.and_then(|wish| wish.place);
+        if before.is_none() && *wish == state::Wish::default() {
+            st.wishes.heads.remove(name);
+        }
+    }
+    st.wishes.placed = drag.before.placed;
+    st.wishes.seen = drag.before.seen;
+    if is_drag && is_on && at != drag.start {
         state::place(st, drag.head, at);
     }
 }
