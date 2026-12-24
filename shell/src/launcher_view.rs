@@ -1549,8 +1549,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::OpenSettings => m.open_settings(),
         // Power actions: each calls the `icedtea-session` CLI per
         // [`power_argv`]. A failed call surfaces as `m.status`, never silently;
-        // a success dismisses the menu (the session is going away, or the
-        // locker covers it).
+        // a success dismisses the menu, as the session is going away.
         LauncherMsg::Power(action) => handle_power(m, action),
         LauncherMsg::PowerAnswered(action, answer) => {
             let asked = m.asked.iter().position(|asked| *asked == action);
@@ -1558,20 +1557,10 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.asked.remove(asked);
             }
             match answer {
-                Ok(()) => {
-                    let was_left = m.status == Some(power_earlier_message(action));
-                    if was_left {
-                        m.status = None;
-                    }
-                    // Unless another menu has asked, and this one was opened for something else,
-                    // or it still waits for something, or has something else to say.
-                    let is_ours = asked.is_some() || was_left;
-                    if is_ours && m.asked.is_empty() && m.status.is_none() {
-                        return m.close();
-                    }
-                }
-                // Whoever asked for that is gone.
-                Err(text) if asked.is_none() && text == power_earlier_message(action) => {}
+                // Unless another menu has asked, and this one was opened for something else. The
+                // screen that locks closes any of them: see `panel::update`.
+                Ok(()) if asked.is_some() && action != PowerAction::Lock => return m.close(),
+                Ok(()) => {}
                 Err(text) => m.status = Some(text),
             }
             Cmd::None
@@ -4538,85 +4527,34 @@ mod tests {
         }
     }
 
-    /// An earlier request for the lock goes on, so the one of this menu has ended. Once the lock
-    /// comes, there is nothing left to say of it, nor to wait for.
-    // Mutation checks: leave the line; leave the menu; close also one that has not asked, or that
-    // waits for something else.
+    /// The screen that locks closes the menu, and not the answer to who asked. That of anything
+    /// else does so in the menu that has asked, whatever became of a lock.
+    // Mutation checks: close with a lock; wait for that before closing; close any menu.
     #[test]
-    fn a_lock_that_was_left_to_an_earlier_request_ends_the_wait_as_well() {
+    fn a_lock_is_no_reason_of_the_menu_to_close_or_to_stay() {
         use PowerAction::{Lock, Suspend};
         fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
             loop {
                 std::thread::park();
             }
         }
-        for (asks, closes) in [(&[Lock][..], true), (&[], false), (&[Lock, Suspend], false)] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            for ask in asks {
-                let _ = update(&mut m, LauncherMsg::Power(*ask));
+        for (asks, closes) in [(&[Lock, Suspend][..], true), (&[Lock], false)] {
+            for answer in [None, Some(Ok(())), Some(Err("refused".to_string()))] {
+                let (mut m, _) = seeded();
+                m.open = true;
+                m.power_run = hangs;
+                for ask in asks {
+                    let _ = update(&mut m, LauncherMsg::Power(*ask));
+                }
+                if let Some(answer) = answer {
+                    let says = answer.clone().err();
+                    let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, answer));
+                    assert!(m.open && !quits(&cmd));
+                    assert_eq!(m.status, says);
+                }
+                let cmd = update(&mut m, LauncherMsg::PowerAnswered(Suspend, Ok(())));
+                assert_eq!(quits(&cmd), closes, "{asks:?}");
             }
-            let earlier = Err(power_earlier_message(Lock));
-            let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            let says = (!asks.is_empty()).then(|| power_earlier_message(Lock));
-            assert_eq!(m.status, says);
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
-            assert_eq!(quits(&cmd), closes, "{asks:?}");
-            assert_eq!(m.status, None, "{asks:?}");
-        }
-    }
-
-    /// Something else was asked for beside a lock, and failed. The lock covers that, and it is
-    /// there to be read after it.
-    // Mutation check: close whatever there is to say.
-    #[test]
-    fn a_lock_does_not_close_the_menu_over_what_failed() {
-        use PowerAction::{Lock, Suspend};
-        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
-            loop {
-                std::thread::park();
-            }
-        }
-        for is_left in [true, false] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            let _ = update(&mut m, LauncherMsg::Power(Lock));
-            if is_left {
-                let earlier = Err(power_earlier_message(Lock));
-                let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            }
-            let _ = update(&mut m, LauncherMsg::Power(Suspend));
-            let refused = LauncherMsg::PowerAnswered(Suspend, Err("refused".into()));
-            let _ = update(&mut m, refused);
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
-            assert!(m.open && !quits(&cmd), "{is_left}");
-            assert_eq!(m.status_line().as_deref(), Some("refused"));
-        }
-    }
-
-    /// Two of them were asked for in this menu. Neither answer ends the wait for the other.
-    // Mutation checks: close with the first; say nothing more of the one that is left.
-    #[test]
-    fn an_answer_leaves_what_else_is_waited_for() {
-        use PowerAction::{Lock, Suspend};
-        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
-            loop {
-                std::thread::park();
-            }
-        }
-        for [first, second] in [[Lock, Suspend], [Suspend, Lock]] {
-            let (mut m, _) = seeded();
-            m.open = true;
-            m.power_run = hangs;
-            let _ = update(&mut m, LauncherMsg::Power(first));
-            let _ = update(&mut m, LauncherMsg::Power(second));
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(first, Ok(())));
-            assert!(m.open && !quits(&cmd), "{first:?}");
-            assert_eq!(m.status_line(), Some(power_waiting_message(second)));
-            let cmd = update(&mut m, LauncherMsg::PowerAnswered(second, Ok(())));
-            assert!(!m.open && quits(&cmd), "{second:?}");
         }
     }
 
