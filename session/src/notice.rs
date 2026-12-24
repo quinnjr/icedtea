@@ -390,23 +390,14 @@ pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     show(&bus, Some(note), 0).map(|_| ())
 }
 
-/// The same once there is somebody to show it, and until the user has dismissed it: there may be
-/// no screen yet. This does not wait for that.
+/// The same, and it stays until the user has dismissed it: they may not be there yet.
 ///
 /// # Errors
 ///
-/// When there cannot be a thread that does.
-pub fn tell_undone_later(member: &str, undone: Undone) -> std::io::Result<()> {
+/// When it does not, or there is none.
+pub fn tell_undone_until_seen(member: &str, undone: Undone) -> zbus::Result<()> {
     let note = Note::of_undone(member, undone, true);
-    std::thread::Builder::new()
-        .name("icedtea-session-undone".to_string())
-        .spawn(move || {
-            while let Err(err) = open().and_then(|bus| show(&bus, Some(note.clone()), 0)) {
-                tracing::warn!(%err, title = note.title, "cannot tell the user; trying again");
-                std::thread::sleep(RETRY);
-            }
-        })?;
-    Ok(())
+    show(&open()?, Some(note), 0).map(|_| ())
 }
 
 /// How long to wait for the word of a notification daemon that a notification is shown.
@@ -563,6 +554,15 @@ mod tests {
         });
         troubles.send(Some(Trouble::NoPolicy)).expect("send");
         let next = || show.recv_timeout(Duration::from_secs(5)).expect("shown");
+        for call in 1..=4 {
+            assert_eq!(next(), (call, Some(Trouble::NoPolicy), 0));
+        }
+        let more = show.recv_timeout(Duration::from_millis(200));
+        assert!(more.is_err(), "it was shown: {more:?}");
+        troubles.send(Some(Trouble::NotLocking)).expect("send");
+        assert_eq!(next(), (5, Some(Trouble::NotLocking), 7));
+    }
+
     /// Whoever asks for a lock learns why there is none, and need not wait, unless the settings
     /// may yet come.
     // Mutation checks: wait for any of them, or for none.
@@ -580,15 +580,6 @@ mod tests {
             };
             assert_eq!(why, expected, "{trouble:?}");
         }
-    }
-
-        for call in 1..=4 {
-            assert_eq!(next(), (call, Some(Trouble::NoPolicy), 0));
-        }
-        let more = show.recv_timeout(Duration::from_millis(200));
-        assert!(more.is_err(), "it was shown: {more:?}");
-        troubles.send(Some(Trouble::NotLocking)).expect("send");
-        assert_eq!(next(), (5, Some(Trouble::NotLocking), 7));
     }
 
     /// Every two troubles, begun in both orders and ended in both: the more serious one

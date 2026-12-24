@@ -10,7 +10,7 @@
 //! when no daemon is there, never a panic.
 
 use std::fs::{File, TryLockError};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -98,25 +98,43 @@ fn call_session(member: &'static str) -> ExitCode {
 /// looks at, so there is nothing to take back here. The session itself is the compositor's to
 /// end, which is asked without the daemon in between.
 ///
-/// By whatever way it was asked for, the user is told here if it is not done.
+/// By whatever way it was asked for, the user is told here if it is not done. A logout may be lost
+/// with the compositor that was asked, before it answers or after that, and whoever asked along
+/// with it. Then the daemon tells the user: see [`look_for_logout`].
 fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
     let until = Expiry::of_now();
     let whom = match member {
         "Quit" => (COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, COMPOSITOR_IFACE),
         _ => SESSION,
     };
-    let logout = waits.as_ref().filter(|_| member == "Quit");
-    let has_word = logout.is_some_and(|mut logout| logout.write_all(b"1").is_ok());
-    let answer = match ask(whom, member, Some(until)) {
+    let (word, waits) = match member {
+        "Quit" => (waits, None),
+        _ => (None, waits),
+    };
+    let answer = match ask(whom, member, Some(until), word.as_ref()) {
         Ok(answer) => answer.recv_timeout(POWER_REQUEST_LASTS + GRACE),
         Err(err) => Ok(Err(err.into())),
     };
+    drop(waits);
     let is_gone = matches!(&answer, Ok(Err(zbus::Error::MethodError(name, ..)))
         if name.as_str() == "org.freedesktop.DBus.Error.NoReply");
-    if let Some(logout) = logout.filter(|_| !is_gone) {
-        let _ = logout.set_len(0);
+    if member == "Quit" && (is_gone || matches!(answer, Ok(Ok(())))) {
+        let asked = word.as_ref().and_then(read_word);
+        let asked = asked.as_ref().map(|(_, compositor)| compositor.as_str());
+        // One that has answered may yet crash while it ends.
+        let has_crashed = match is_gone {
+            true => goes_on(asked).unwrap_or(true),
+            false => asked.is_some() && !has_daemon() && goes_on(asked).unwrap_or(false),
+        };
+        if !has_crashed {
+            return ExitCode::SUCCESS;
+        }
+        tracing::error!("the compositor has crashed with the logout");
+        return answer_with(SESSION_CLI_NO_ANSWER, "", || tell_of_crash(word.as_ref()));
     }
-    drop(waits);
+    if let Some(word) = &word {
+        let _ = word.set_len(0);
+    }
     // Who hung until then does not do it any more when it goes on.
     let undone = match answer {
         Ok(Ok(())) => return ExitCode::SUCCESS,
@@ -125,14 +143,6 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             match &err {
                 zbus::Error::MethodError(name, ..) => match name.as_str() {
                     "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
-                    // The compositor has ended, and the session with it. Or it has crashed.
-                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !goes_on() => {
-                        return ExitCode::SUCCESS;
-                    }
-                    // The daemon tells the user: see `look_for_logout`.
-                    "org.freedesktop.DBus.Error.NoReply" if has_word => {
-                        return answer_with(SESSION_CLI_NO_ANSWER, "", || {});
-                    }
                     // The daemon has ended. It may have passed it on before.
                     service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
                     _ => Undone::Failed(reason(&err)),
@@ -155,6 +165,53 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             tracing::error!(%err, "cannot tell the user");
         }
     })
+}
+
+/// Have the user told of a logout that a crash took: by the daemon, which goes by the `word`, or
+/// else from here, once there is somebody to show it.
+fn tell_of_crash(word: Option<&File>) {
+    let start = Instant::now();
+    while word.is_none() || !has_daemon() {
+        match notice::tell_undone_until_seen("Quit", crashed()) {
+            Ok(()) => {
+                if let Some(word) = word {
+                    let _ = word.set_len(0);
+                }
+                return;
+            }
+            Err(err) if start.elapsed() > UNDECIDED => {
+                tracing::error!(%err, "cannot tell the user");
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+fn crashed() -> Undone {
+    let why = "The desktop crashed, and was started again. Ask again if you still want it.";
+    Undone::Failed(why.to_string())
+}
+
+/// Whether there is a daemon in this session.
+fn has_daemon() -> bool {
+    let bus = zbus::connection::Builder::session();
+    let bus = bus.and_then(|bus| bus::connect(bus, Duration::from_secs(1)));
+    bus.is_ok_and(|bus| matches!(owner_of(&bus, SESSION_BUS_NAME), Ok(Some(_))))
+}
+
+/// The connection that has `name`, if there is one. No other one ever has the same.
+fn owner_of(bus: &zbus::blocking::Connection, name: &str) -> zbus::Result<Option<String>> {
+    let dbus = Some("org.freedesktop.DBus");
+    match bus.call_method(dbus, "/org/freedesktop/DBus", dbus, "GetNameOwner", &name) {
+        Ok(owner) => Ok(Some(owner.body().deserialize()?)),
+        Err(zbus::Error::MethodError(name, ..))
+            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// What a request that failed exits with.
@@ -185,18 +242,18 @@ fn reason(err: &zbus::Error) -> String {
     }
 }
 
-/// Whether the session goes on after the compositor has ended without a word: it has crashed, and
-/// is started again. systemd knows, and says so long before there is another one: that waits for
-/// what the crashed one has left behind.
+/// Whether the session goes on after the compositor that was `asked` has ended: it has crashed, and
+/// is started again. `None` if nobody can say for long. systemd knows, and says so long before
+/// there is another one: that waits for what the crashed one has left behind.
 ///
 /// At a logout the target ends as soon as the compositor has, so nobody waits for this.
-fn goes_on() -> bool {
+fn goes_on(asked: Option<&str>) -> Option<bool> {
     const SYSTEMD: &str = "org.freedesktop.systemd1";
     const TARGET: &str = "/org/freedesktop/systemd1/unit/icedtea_2dsession_2etarget";
     const COMPOSITOR: &str = "/org/freedesktop/systemd1/unit/icedtea_2dcompositor_2eservice";
     let bus = zbus::connection::Builder::session();
     let Ok(bus) = bus.and_then(|bus| bus::connect(bus, Duration::from_secs(1))) else {
-        return false;
+        return Some(false);
     };
     let get = |path: &str, iface: &str, property: &str| -> zbus::Result<String> {
         let what = (format!("{SYSTEMD}.{iface}"), property);
@@ -211,49 +268,90 @@ fn goes_on() -> bool {
         }
         // It is that of the crash until there is another one, which has the name soon.
         let has_failed = get(COMPOSITOR, "Service", "Result")? != "success";
-        let name = "org.freedesktop.DBus";
-        let (path, whose) = ("/org/freedesktop/DBus", &COMPOSITOR_BUS_NAME);
-        let is_there = bus.call_method(Some(name), path, Some(name), "NameHasOwner", whose)?;
-        Ok((has_failed || is_there.body().deserialize()?).then_some(true))
+        let now = owner_of(&bus, COMPOSITOR_BUS_NAME)?;
+        let is_another = now.is_some() && now.as_deref() != asked;
+        Ok((has_failed || is_another).then_some(true))
     };
     let start = Instant::now();
     while start.elapsed() < UNDECIDED {
         std::thread::sleep(Duration::from_millis(50));
         match look() {
-            Ok(Some(goes_on)) => return goes_on,
+            Ok(Some(goes_on)) => return Some(goes_on),
             Ok(None) => {}
             Err(err) if bus::is_timeout(&err) => {}
             // The bus has ended with the session, or nothing here starts a compositor again.
-            Err(_) => return false,
+            Err(_) => return Some(false),
         }
     }
-    true
+    None
 }
 
-/// Whether a logout was asked for that the compositor has crashed with. Who asked leaves word of it
-/// in its file, and may be gone: the menu goes with the panel, which goes with the compositor.
+/// Tell the user of a logout that the compositor has crashed with. Whoever asks for one leaves word
+/// of it, which says in which `login` that was and which compositor was asked, and may be gone: the
+/// menu goes with the panel, which goes with the compositor. The word stays until the user is told,
+/// or the login is over, or `icedtea-session-start` starts the desktop anew in it. Without a login
+/// to go by nobody can tell those apart, and nothing is said. If there is another compositor by now, the logout did not happen.
 ///
-/// That is only for who looks once there is a compositor again. One from an earlier login did end
-/// the session.
-fn look_for_logout() -> bool {
-    // If it is still waited for, whoever does that sees to it.
-    let Ok(word) = only_one("Quit") else {
-        return false;
+/// Each time that there may be one, and without waiting for that.
+fn look_for_logout(login: Option<String>) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let look = move || {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match tell_of_logout(login.as_deref()) {
+                Ok(()) => return,
+                Err(err) => tracing::warn!(%err, "cannot tell of a lost logout; trying again"),
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
     };
-    let age = word.metadata().and_then(|word| {
-        let has_word = word.len() > 0;
-        Ok(has_word.then_some(word.modified()?.elapsed()))
-    });
-    if let Err(err) = word.set_len(0) {
-        tracing::warn!(%err, "cannot take back the word of a logout");
+    let name = "icedtea-session-logout".to_string();
+    if let Err(err) = std::thread::Builder::new().name(name).spawn(look) {
+        tracing::error!(%err, "the user will not know of a lost logout");
     }
-    // Of one whose end nobody waited for, long before the crash.
-    matches!(age, Ok(Some(Ok(age))) if age < LOGOUT_LASTS)
 }
 
-/// How long after a logout was asked for there may be another compositor: it holds for 25 s, and
-/// the crashed one may take its time to be gone.
-const LOGOUT_LASTS: Duration = Duration::from_secs(120);
+fn tell_of_logout(login: Option<&str>) -> zbus::Result<()> {
+    // Whoever yet waits for its answer sees to it first. A new request must not find it taken for
+    // longer than it takes to read it.
+    let word = || -> std::io::Result<_> {
+        let file = open_word("Quit")?;
+        file.lock()?;
+        let word = read_word(&file);
+        Ok((file, word))
+    };
+    let (file, Some(was)) = word()? else {
+        return Ok(());
+    };
+    if was.0.is_empty() || Some(was.0.as_str()) != login {
+        file.set_len(0)?;
+        return Ok(());
+    }
+    drop(file);
+    let bus = zbus::connection::Builder::session()?;
+    let now = owner_of(
+        &bus::connect(bus, Duration::from_secs(1))?,
+        COMPOSITOR_BUS_NAME,
+    )?;
+    if now.is_none_or(|now| now == was.1) {
+        return Ok(());
+    }
+    notice::tell_undone_until_seen("Quit", crashed())?;
+    let (file, now) = word()?;
+    if now == Some(was) {
+        file.set_len(0)?;
+    }
+    Ok(())
+}
+
+/// The login and the compositor that a request for a logout was made in, and of.
+fn read_word(mut file: &File) -> Option<(String, String)> {
+    let mut word = String::new();
+    file.rewind().ok()?;
+    file.read_to_string(&mut word).ok()?;
+    let (login, compositor) = word.split_once(' ')?;
+    Some((login.to_string(), compositor.to_string()))
+}
 
 /// How long the session may be there without a compositor before nobody can say what becomes of
 /// it. A compositor that is stopped has 10 s for that, and is started again 1 s after.
@@ -284,7 +382,7 @@ fn lock(waits: Option<File>) -> ExitCode {
 }
 
 fn wait_for_lock(screen: &Arc<Screen>) -> zbus::Result<()> {
-    let answer = ask(SESSION, "Lock", None)?;
+    let answer = ask(SESSION, "Lock", None, None)?;
     let mut wait = ANSWER;
     loop {
         match answer.recv_timeout(wait) {
@@ -350,14 +448,17 @@ const GRACE: Duration = Duration::from_secs(2);
 /// The file by which a request knows that it is the only one of its kind that waits. The kernel
 /// lets go of it when we end, however that comes.
 fn only_one(member: &str) -> Result<File, TryLockError> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .ok_or_else(|| std::io::Error::other("no XDG_RUNTIME_DIR"))
-        .map_err(TryLockError::Error)?;
-    let path = std::path::Path::new(&dir).join(format!("icedtea-session-{member}.lock"));
-    let file = File::options().create(true).append(true).open(path);
-    let file = file.map_err(TryLockError::Error)?;
+    let file = open_word(member).map_err(TryLockError::Error)?;
     file.try_lock()?;
     Ok(file)
+}
+
+fn open_word(member: &str) -> std::io::Result<File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| std::io::Error::other("no XDG_RUNTIME_DIR"))?;
+    let path = std::path::Path::new(&dir).join(format!("icedtea-session-{member}.lock"));
+    let mut file = File::options();
+    file.create(true).read(true).append(true).open(path)
 }
 
 /// Who is asked: a name on the bus, an object there, and its interface.
@@ -366,22 +467,39 @@ type Whom = (&'static str, &'static str, &'static str);
 const SESSION: Whom = (SESSION_BUS_NAME, SESSION_PATH, SESSION_IFACE);
 
 /// Call `member`. The answer comes from the receiver, however long it takes, and also if it is
-/// the bus that hangs.
+/// the bus that hangs. Before the call, the `word` of it says who is asked: see
+/// [`look_for_logout`].
 fn ask(
     (name, path, iface): Whom,
     member: &'static str,
     until: Option<Expiry>,
+    word: Option<&File>,
 ) -> std::io::Result<Receiver<zbus::Result<()>>> {
+    let word = word.map(File::try_clone).transpose()?;
     let (answered, answer) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("icedtea-session-ask".to_string())
         .spawn(move || {
             let conn = zbus::connection::Builder::session()
                 .and_then(|bus| bus::connect(bus, Duration::MAX));
-            let (name, iface) = (Some(name), Some(iface));
-            let result = conn.and_then(|conn| match until {
-                Some(until) => conn.call_method(name, path, iface, member, &until),
-                None => conn.call_method(name, path, iface, member, &()),
+            let iface = Some(iface);
+            let result = conn.and_then(|conn| {
+                let mut name = name.to_string();
+                // Not once it is given up.
+                if let Some(mut word) = word
+                    && until.is_some_and(|until| until.left().is_some())
+                    && let Some(owner) = owner_of(&conn, &name)?
+                {
+                    let login = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+                    word.set_len(0)?;
+                    write!(word, "{login} {owner}")?;
+                    name = owner;
+                }
+                let name = Some(name.as_str());
+                match until {
+                    Some(until) => conn.call_method(name, path, iface, member, &until),
+                    None => conn.call_method(name, path, iface, member, &()),
+                }
             });
             let _ = answered.send(result.map(|_| ()));
         })?;
@@ -427,6 +545,7 @@ fn run_daemon() -> ExitCode {
     // Before anyone can ask us for a lock, which comes back as a signal. It is kept
     // until the rest is ready.
     let events: logind::SharedLogindEvents = flow.clone();
+    let login = xdg_session_id.clone();
     let resolve =
         move |bus: &_| resolve_session(bus, xdg_session_id.as_deref(), std::process::id());
     let (signal, start) = match logind::spawn_signal_loop(session_path, resolve, events) {
@@ -483,21 +602,16 @@ fn run_daemon() -> ExitCode {
         settle_notice_aside(false, move || wm.is_locked());
     };
     let settle_on_change = settle.clone();
-    // Of an earlier login.
-    look_for_logout();
+    let login_on_change = login.clone();
     let look = Box::new(move |screen| {
         look_flow.on_lock_screen(screen);
         settle();
-        if look_for_logout() {
-            let why = "The desktop crashed, and was started again. Ask again if you still want it.";
-            if let Err(err) = notice::tell_undone_later("Quit", Undone::Failed(why.to_string())) {
-                tracing::error!(%err, "cannot tell the user of the logout");
-            }
-        }
+        look_for_logout(login.clone());
     });
     let on_change = Box::new(move |locked| {
         lock_flow.on_session_lock_changed(locked);
         settle_on_change();
+        look_for_logout(login_on_change.clone());
     });
     match wm.subscribe_lock_changed(look, on_change) {
         Ok(_subscription) => tracing::debug!("compositor SessionLockChanged subscription armed"),
