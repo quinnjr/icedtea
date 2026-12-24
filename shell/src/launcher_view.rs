@@ -242,6 +242,11 @@ pub enum LauncherMsg {
     /// The keyboard focus moved, which takes over from the arrow keys'
     /// selection: Enter goes to whichever of the two was set last.
     FocusMoved,
+    /// The keyboard focus came to the row of an app or a result, which has the selection then:
+    /// Tab and the arrow keys go on from the same place.
+    RowFocused(Section, ProviderKind, String),
+    /// Tab in the search box: to the selection, that the arrow keys moved from there.
+    FocusSelected,
     /// The search box got or lost the keyboard focus.
     SearchFocused(bool),
     /// Dismiss the open context menu (Escape).
@@ -416,6 +421,8 @@ pub struct LauncherModel {
     taskbar_pins: TaskbarPins,
     /// Whether the search box has the keyboard focus, and so takes text itself.
     search_focused: bool,
+    /// The focus came to a row, which the panel is yet to hear of.
+    row_focused: bool,
     /// Whether the bar, and so the panel, is at the top of the output: the
     /// shadow's room ([`SHADOW_INSET`]) is then below the panel, not above.
     pub bar_top: bool,
@@ -631,7 +638,7 @@ fn open_exit_result(status: std::process::ExitStatus, path: &str) -> Result<(), 
 /// or the tiles pane. One index space orders them Pinned → All → Tiled,
 /// which is what the Left/Right pane jumps navigate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub enum Section {
     Pinned,
     All,
     Tiled,
@@ -654,6 +661,7 @@ impl LauncherModel {
             menu_boxes: Rc::new(RefCell::new(HashMap::new())),
             taskbar_pins: TaskbarPins::default(),
             search_focused: false,
+            row_focused: false,
             bar_top: false,
             selected: None,
             selected_pane: Section::All,
@@ -1308,6 +1316,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
     // focus and the search box's echo are not something the user did.
     let incidental = match &msg {
         LauncherMsg::FocusMoved
+        | LauncherMsg::RowFocused(..)
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::ConfigCame(_)
@@ -1443,9 +1452,20 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             Cmd::None
         }
         LauncherMsg::FocusMoved => {
-            m.selected = None;
+            if !std::mem::take(&mut m.row_focused) {
+                m.selected = None;
+            }
             Cmd::None
         }
+        LauncherMsg::RowFocused(pane, kind, id) => {
+            let results = m.results();
+            let mut results = results.iter();
+            m.selected = results.position(|result| result.kind == kind && result.id == id);
+            m.selected_pane = pane;
+            m.row_focused = true;
+            Cmd::None
+        }
+        LauncherMsg::FocusSelected => m.focus_selected(),
         LauncherMsg::ContextMenuDismissed => m.close_menu(),
         LauncherMsg::MenuAnchorReady => {
             // The hook published the pending node's box (or an empty map when
@@ -1554,7 +1574,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.selected = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
             m.selected_pane = Section::All;
             m.selections += 1;
-            Cmd::None
+            m.focus_selected()
         }
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
         // through the file seam, Settings takes the settings spawn path.
@@ -1708,7 +1728,11 @@ fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> 
     }
     m.selected = found.map(|(_, index)| index);
     m.selections += 1;
-    Cmd::None
+    // What is being typed goes on in the search box.
+    match m.search_focused && !m.query.is_empty() {
+        true => Cmd::None,
+        false => m.focus_selected(),
+    }
 }
 
 /// Left/Right (extracted from [`update`]). Among tiles they go one tile back
@@ -2014,6 +2038,7 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         Mode::Pinned | Mode::Results => typed,
     };
     let selected = m.selected.is_some();
+    let searching = m.search_focused;
     let panel = box_(Orientation::Horizontal, [left_rail(m), column(m)])
         .id("launcher")
         // The panel is its whole surface, less the shadow's room.
@@ -2021,7 +2046,13 @@ pub fn view(m: &LauncherModel) -> View<LauncherMsg> {
         .vexpand(true)
         // The panel holds every control, so it sees every key first.
         .on_focus_in(LauncherMsg::FocusMoved)
-        .on_key(move |ev: &KeyEvent| root_key(ev, menu_open, selected, text_key));
+        .on_key(move |ev: &KeyEvent| {
+            let is_tab = ev.keysym == xkb::Keysym::Tab && !ev.mods.contains(Mods::SHIFT);
+            if is_tab && ev.pressed && searching && selected {
+                return Some(LauncherMsg::FocusSelected);
+            }
+            root_key(ev, menu_open, selected, text_key)
+        });
     let surface = box_(Orientation::Vertical, [panel])
         .id("launcher_surface")
         .halign(Align::Fill)
@@ -2771,11 +2802,21 @@ fn entry_button(
         id: entry.id.clone(),
     };
     let node = format!("{prefix}_{id}");
+    let pane = match prefix {
+        "pinned" => Section::Pinned,
+        "tile" => Section::Tiled,
+        _ => Section::All,
+    };
     let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
     in_full(button_from(content), &shown, &entry.name)
         .class("launcher-entry")
         .key(key)
         .id(&node)
+        .on_focus_in(LauncherMsg::RowFocused(
+            pane,
+            ProviderKind::App,
+            entry.id.clone(),
+        ))
         .on_activate(launch.clone())
         .on_pointer_up_with_button(move |x, y, pressed| {
             if pressed == BTN_RIGHT {
@@ -2875,6 +2916,11 @@ fn result_button(
         .class("launcher-entry")
         .key(stable_key(&format!("{prefix}:{}", result.id)))
         .id(&result_node_id(result.kind, &result.id))
+        .on_focus_in(LauncherMsg::RowFocused(
+            Section::All,
+            result.kind,
+            result.id.clone(),
+        ))
         .on_click(LauncherMsg::ActivateResult {
             kind: result.kind,
             id: result.id.clone(),
@@ -3069,6 +3115,11 @@ fn letter_jump(text: &str) -> Option<LauncherMsg> {
 }
 
 impl LauncherModel {
+    /// Give the selected row the keyboard focus.
+    fn focus_selected(&self) -> Cmd<LauncherMsg> {
+        selected_node_id(self, &self.results()).map_or(Cmd::None, Cmd::FocusId)
+    }
+
     /// True when the `(kind, id)` row is the keyboard-selected one of
     /// `results`. The kind is part of the match because the merged result
     /// list mixes apps, settings pages and files, and Up/Down select across
@@ -4710,7 +4761,7 @@ mod tests {
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
         assert!(
-            status.contains("Suspend") && status.contains("permission denied"),
+            status.contains("suspend") && status.contains("permission denied"),
             "names the action and the cause: {status}"
         );
         assert!(by_id(&view(&m), "launcher_status").is_some());
@@ -4777,7 +4828,7 @@ mod tests {
             std::fs::write(&fails, script).expect("stub script");
             let err = run_power_command(&fails, &[]).expect_err("it fails");
             let shown = power_failure(PowerAction::PowerOff, &err);
-            assert_eq!(shown, format!("Could not Shut down: {line}"));
+            assert_eq!(shown, format!("Could not shut down: {line}"));
         }
         // It says so before it tells the user, which nobody waits for.
         let late = stub(&dir, "late.sh", 0);
@@ -5154,7 +5205,7 @@ mod tests {
         assert!(m.open, "a refused logout keeps the menu open");
         assert!(!quits(&cmd));
         let status = m.status.clone().expect("a status line");
-        assert!(status.contains("Log out"), "names the action: {status}");
+        assert!(status.contains("log out"), "names the action: {status}");
         assert!(by_id(&view(&m), "launcher_status").is_some());
     }
 
@@ -7245,6 +7296,86 @@ mod tests {
                 (U, "app_a0"),
                 (L, "tile_a5"),
             ],
+        );
+    }
+
+    /// Tab and the arrow keys have one position: an arrow key takes the focus along, and what Tab
+    /// comes to is what the arrow keys go on from. A search is typed on while they go through
+    /// its results.
+    // Mutation checks: leave the focus where it is; do not select what has it; have the panel
+    // drop that; take the focus from a search; send Tab on from the search box.
+    #[test]
+    fn tab_and_the_arrow_keys_share_one_position() {
+        use icedtea_ui::view::EventKind;
+        use icedtea_ui::window::keyboard::Mods;
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        let ids: Vec<String> = (0..10).map(|n| format!("a{n}")).collect();
+        m.index = DesktopIndex::from_entries(ids.iter().map(|id| entry(id, id)).collect());
+        for id in &ids[..5] {
+            m.pins.pin(id);
+        }
+        let at = |m: &LauncherModel| selected_node_id(m, &m.results());
+        let focused = |cmd: Cmd<LauncherMsg>| match cmd {
+            Cmd::FocusId(id) => Some(id),
+            _ => None,
+        };
+        // As it opens.
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
+        let cmd = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(focused(cmd).as_deref(), Some("pinned_a0"));
+        // The focus comes to a row of the view, as by Tab.
+        let come_to = |m: &mut LauncherModel, id: &str| {
+            let v = view(m);
+            let row = by_id(&v, id).expect("the row");
+            let _ = update(m, LauncherMsg::SearchFocused(false));
+            for msg in [
+                row.handlers.fire_unit(EventKind::FocusIn),
+                Some(LauncherMsg::FocusMoved),
+            ] {
+                let _ = update(m, msg.expect("it says so"));
+            }
+            assert_eq!(at(m).as_deref(), Some(id));
+        };
+        come_to(&mut m, "pinned_a2");
+        let cmd = update(&mut m, LauncherMsg::MoveRight);
+        assert_eq!(focused(cmd).as_deref(), Some("pinned_a3"));
+        let _ = update(&mut m, LauncherMsg::FocusMoved);
+        assert_eq!(at(&m), None, "to something that is no row");
+
+        let _ = update(&mut m, LauncherMsg::SearchFocused(true));
+        let _ = update(&mut m, LauncherMsg::SearchChanged("a".to_string()));
+        for _ in 0..2 {
+            assert_eq!(focused(update(&mut m, LauncherMsg::MoveDown)), None);
+        }
+        let selected = at(&m).expect("a selection");
+        let v = view(&m);
+        let panel = by_id(&v, "launcher").expect("the panel");
+        let tab = KeyEvent {
+            keysym: xkb::Keysym::Tab,
+            base: xkb::Keysym::Tab,
+            keycode: 0,
+            utf8: None,
+            mods: Mods::empty(),
+            consumed: Mods::empty(),
+            pressed: true,
+            repeat: false,
+            serial: 0,
+            time_ms: 0,
+        };
+        let msg = panel
+            .handlers
+            .fire_key(EventKind::KeyPressed, &tab)
+            .expect("Tab is ours");
+        assert_eq!(focused(update(&mut m, msg)), Some(selected.clone()));
+        come_to(&mut m, &selected);
+        let v = view(&m);
+        let panel = by_id(&v, "launcher").expect("the panel");
+        assert!(
+            panel
+                .handlers
+                .fire_key(EventKind::KeyPressed, &tab)
+                .is_none(),
+            "and on from there"
         );
     }
 
