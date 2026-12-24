@@ -2978,7 +2978,7 @@ pub(crate) mod tests {
         out
     }
 
-    fn probe_of(m: SettingsModel) -> icedtea_ui::view::app::Probe<Msg> {
+    pub(crate) fn probe_of(m: SettingsModel) -> icedtea_ui::view::app::Probe<Msg> {
         icedtea_ui::view::App::new(m, update, view)
             .probe(
                 (480, 420),

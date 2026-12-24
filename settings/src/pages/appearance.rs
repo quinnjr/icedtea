@@ -210,7 +210,9 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
                     .selected(position)
                     .id("appearance_bar_position")
                     .on_selected(Msg::BarPositionSelected),
-                w::label("Moves at the next login").id("appearance_bar_position_when"),
+                w::label("Moves at the next login")
+                    .id("appearance_bar_position_when")
+                    .valign(Align::Center),
             ],
         )
         .spacing(8)
@@ -382,6 +384,22 @@ mod tests {
             !ids.iter().any(|id| id.starts_with("appearance_swatch_")),
             "the palette panel is closed until a slot is opened"
         );
+    }
+
+    /// The word on when the bar moves is level with the choice before it.
+    // Mutation check: leave out its alignment.
+    #[test]
+    fn a_word_beside_a_control_is_level_with_it() {
+        let (m, _workers) = crate::app::tests::test_model();
+        let probe = crate::app::tests::probe_of(m);
+        let middle = |id: &str| {
+            let mut nodes = probe.root().descendants();
+            let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+            let at = probe.allocation(&node.expect(id)).expect("a place");
+            at.border_box.y + at.border_box.height / 2.0
+        };
+        let off = middle("appearance_bar_position_when") - middle("appearance_bar_position");
+        assert!(off.abs() <= 1.0, "{off}");
     }
 
     #[test]
