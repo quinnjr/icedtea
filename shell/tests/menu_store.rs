@@ -32,7 +32,7 @@ fn open(store: &MenuStore) -> (Loaded, Inbox<LauncherMsg>) {
 
 /// Too many pins are refused each time. They go, and nothing else does: not what was changed
 /// with them, nor what is changed later. The user hears of it once. What others change is there
-/// in the next menu.
+/// in the open menu and in the next.
 // Mutation checks: carry no kind of error over the bus; keep what is refused; end with the first
 // that is; tell nobody, or each menu; do not watch the registry.
 #[test]
@@ -88,9 +88,17 @@ fn a_change_that_the_registry_refuses_goes_alone() {
         });
     }
 
+    let (menu, inbox) = open(&store);
     let mut theirs = stored();
     theirs.pinned = vec!["theirs".to_string()];
     theirs.save(&registry).expect("save");
+    let heard = wait_for("the open menu does not hear of it", || {
+        match inbox.try_recv() {
+            Some(LauncherMsg::StoreChanged(heard)) => Some(heard),
+            _ => None,
+        }
+    });
+    assert_eq!(*heard, (menu.launcher, theirs.clone()));
     wait_for("the next menu does not have it", || {
         (open(&store).0.launcher.pinned == theirs.pinned).then_some(())
     });
