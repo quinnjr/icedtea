@@ -217,6 +217,8 @@ pub struct PanelModel {
     pub launcher_ctl: Option<std::sync::mpsc::Sender<LauncherCtl>>,
     /// The number of the last [`LauncherCtl::Open`].
     pub launcher_opened: u64,
+    /// What the press that is under way was on, see [`Msg::OpenerPressed`].
+    pub pressed_opener: Option<Opener>,
     /// App ids pinned to the taskbar (the launcher's write-back target),
     /// rendered before live windows when they are not running. Each renders
     /// with the app id as its label — the panel has no desktop index to resolve
@@ -259,10 +261,27 @@ impl PanelModel {
             launcher_open: false,
             launcher_ctl: None,
             launcher_opened: 0,
+            pressed_opener: None,
             taskbar_pinned: Vec::new(),
             icons: BarIcons::default(),
         }
     }
+}
+
+/// A button of the bar whose click opens something, or closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    Start,
+    Clip,
+}
+
+/// Close the clipboard popover. `Cmd::ClosePopup` sends no `Msg::PopoverDismissed` back (that
+/// comes only from a click in another client), so the key is let go of here, or the button would
+/// keep its `active` class and the next click would close it again.
+fn close_popover(m: &mut PanelModel, key: PopupKey) -> Cmd<Msg> {
+    m.open_popover = None;
+    m.open_popover_cell.set(None);
+    Cmd::ClosePopup(key)
 }
 
 /// What the panel asks of the launcher's supervisor.
@@ -332,6 +351,12 @@ pub enum Msg {
     /// The Start button was clicked (B1 Task 3): `update` toggles
     /// `launcher_open`. Task 5 opens the launcher surface itself off that bit.
     StartClicked,
+    /// A button went down on what opens something, which its click will close. Comes before
+    /// the [`Self::BarPressed`] of the same press.
+    OpenerPressed(Opener),
+    /// A button went down anywhere on the bar. What is open closes, unless this was on its own
+    /// opener. The press does what it does besides.
+    BarPressed,
     /// A pinned-but-not-running taskbar button was clicked: launch the app
     /// through the same compositor `spawn_app` path the launcher uses.
     PinnedAppClicked(String),
@@ -426,8 +451,13 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.shortcuts_inhibited = are_they;
             }
             // Once the screen locks the menu closes, whoever asked for that. It would be there
-            // when it is unlocked, and whatever failed meanwhile has a notice of its own.
-            if matches!(*u, CompositorUpdate::Locked) && m.launcher_open {
+            // when it is unlocked, and whatever failed meanwhile has a notice of its own. And so it
+            // does once anything else is pressed: see also `Msg::BarPressed`.
+            let closes = matches!(
+                *u,
+                CompositorUpdate::Locked | CompositorUpdate::PressedOutside
+            );
+            if closes && m.launcher_open {
                 toggle_launcher(m);
             }
             m.taskbar.apply(Arc::unwrap_or_clone(u));
@@ -472,6 +502,20 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             toggle_launcher(m);
             Cmd::None
         }
+        Msg::OpenerPressed(opener) => {
+            m.pressed_opener = Some(opener);
+            Cmd::None
+        }
+        Msg::BarPressed => {
+            let on = m.pressed_opener.take();
+            if m.launcher_open && on != Some(Opener::Start) {
+                toggle_launcher(m);
+            }
+            match m.open_popover.filter(|_| on != Some(Opener::Clip)) {
+                Some(key) => close_popover(m, key),
+                None => Cmd::None,
+            }
+        }
         Msg::LauncherClosed(number) => {
             // One that was open before takes its time to go, and says so when there is
             // another already.
@@ -498,16 +542,7 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
             }))
         }
         Msg::ClipButtonClicked => match m.open_popover {
-            Some(key) => {
-                // An app-initiated close: `Cmd::ClosePopup` tears the surface
-                // down but sends no `Msg::PopoverDismissed` back (that comes
-                // only from a compositor outside-click), so `update` must let
-                // go of the key itself — else the button keeps its `active`
-                // class and a reopen click reads as a second toggle-close.
-                m.open_popover = None;
-                m.open_popover_cell.set(None);
-                Cmd::ClosePopup(key)
-            }
+            Some(key) => close_popover(m, key),
             None => {
                 // `update` has no `&Window`, and `PopupAnchorPoint::Node`
                 // wants a `Node` no handler can hand it, so the anchor is the
@@ -636,6 +671,7 @@ pub fn view(m: &PanelModel) -> View<Msg> {
     // See `bar_width`'s doc comment: a pixel width request is the one
     // mechanism that reaches taffy for a plain (non-`ChildLayout`) bar.
     .width_request(m.bar_width)
+    .on_pointer_down(|_, _| Msg::BarPressed)
 }
 
 /// A layout-only spacer that leads the end group and absorbs its free space,
@@ -664,6 +700,7 @@ fn start_button(m: &PanelModel) -> View<Msg> {
         .tooltip("Start")
         .id("start")
         .class("start")
+        .on_pointer_down(|_, _| Msg::OpenerPressed(Opener::Start))
         .on_click(Msg::StartClicked);
     if m.launcher_open {
         view.class("active")
@@ -977,6 +1014,7 @@ fn clip_button(m: &PanelModel) -> View<Msg> {
     let view = view
         .tooltip("Clipboard")
         .id("clip")
+        .on_pointer_down(|_, _| Msg::OpenerPressed(Opener::Clip))
         .on_click(Msg::ClipButtonClicked);
     if m.open_popover.is_some() {
         view.class("active")
@@ -2803,6 +2841,52 @@ mod tests {
         let _ = update(&mut m, Msg::StartClicked);
         assert!(!m.launcher_open);
         assert_eq!(rx.try_recv(), Ok(LauncherCtl::Close));
+    }
+
+    /// Whatever is pressed closes what is open, but for its own opener, whose click does that. It
+    /// may not even be on screen yet.
+    // Mutation checks: go by the opener for either; keep it after the press; open the menu with
+    // a press outside.
+    #[test]
+    fn a_press_elsewhere_closes_the_menu_and_the_popover() {
+        let outside = || Msg::Compositor(Arc::new(CompositorUpdate::PressedOutside));
+        for (presses, menu_stays, popover_stays) in [
+            (vec![outside()], false, true),
+            (vec![Msg::BarPressed], false, false),
+            (
+                vec![Msg::OpenerPressed(Opener::Start), Msg::BarPressed],
+                true,
+                false,
+            ),
+            (
+                vec![Msg::OpenerPressed(Opener::Clip), Msg::BarPressed],
+                false,
+                true,
+            ),
+        ] {
+            let (mut m, _, _) = panel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            m.launcher_ctl = Some(tx);
+            let case = format!("{presses:?}");
+            let _ = update(&mut m, Msg::StartClicked);
+            let _ = update(&mut m, Msg::PopoverOpened(PopupKey::from_raw(3)));
+            assert_eq!(rx.try_recv(), Ok(LauncherCtl::Open(1)));
+            for press in presses {
+                let _ = update(&mut m, press);
+            }
+            assert_eq!(m.launcher_open, menu_stays, "{case}");
+            assert_eq!(rx.try_recv().is_err(), menu_stays, "{case}");
+            assert_eq!(m.open_popover.is_some(), popover_stays, "{case}");
+            assert_eq!(m.open_popover_cell.get(), m.open_popover, "{case}");
+            for press in [outside(), Msg::BarPressed, outside()] {
+                let _ = update(&mut m, press);
+            }
+            assert!(!m.launcher_open && m.open_popover.is_none(), "{case}");
+            assert!(
+                !rx.try_iter().any(|ctl| ctl != LauncherCtl::Close),
+                "{case}"
+            );
+        }
     }
 
     // Mutation checks: leave it open; open it with a lock.

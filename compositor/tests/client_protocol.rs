@@ -3789,6 +3789,7 @@ fn a_popup_grab_still_dismisses_on_a_click_outside_it() {
 /// cursor rectangle AND told that rectangle. Both sides of the seam: the
 /// popup's own `text_input_rectangle` event (via the IME double) and the
 /// compositor's `InputPopupPosition` oracle.
+// Mutation check: take a press on it for one outside.
 #[test]
 fn ime_popup_is_positioned_and_told_its_rectangle() {
     let comp = Compositor::spawn();
@@ -3832,6 +3833,22 @@ fn ime_popup_is_positioned_and_told_its_rectangle() {
         (100, 244),
         "popup must sit translated below the caret in output coordinates"
     );
+
+    // A press on its words is one for what is typed in, which may be a menu; one beside is not.
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (width, height) = comp.output_size();
+    for (x, expected) in [(150.0, 0), (230.0, 1)] {
+        vp.motion_absolute(x, 280.0, width as u32, height as u32);
+        vp.frame();
+        vp.button(0x110, true);
+        vp.button(0x110, false);
+        vp.frame();
+        vp.pump();
+        comp.settle();
+        let events = comp.events.try_iter();
+        let told = events.filter(|it| it.event == Event::PressedOutside);
+        assert_eq!(told.count(), expected, "at {x}");
+    }
 }
 
 /// Test 9: a keyboard grab intercepts physical keys -- non-vacuous in both

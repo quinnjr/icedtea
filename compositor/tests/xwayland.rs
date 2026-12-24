@@ -1459,6 +1459,7 @@ fn a_click_in_an_override_redirect_menu_leaves_the_window_behind_it() {
     std::thread::sleep(Duration::from_millis(500));
     click();
     assert_eq!(focused().as_deref(), Some("front.app"));
+    comp.wait_event(|event| *event == icedtea_contract::Event::PressedOutside);
 
     // An empty input shape.
     x11rb::protocol::shape::ConnectionExt::shape_rectangles(

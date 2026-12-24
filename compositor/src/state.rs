@@ -7274,6 +7274,32 @@ impl State {
         above.then_some(None)
     }
 
+    /// Whether a press at `(x, y)` is on none of the surfaces that the shell and its like have
+    /// above the windows. See [`Event::PressedOutside`].
+    fn is_outside_layers(&self, x: f64, y: f64) -> bool {
+        let Some(rt) = self.wayland.runtime().filter(|_| !self.session_locked) else {
+            return false;
+        };
+        if let Some(popup) = rt.popup_at(x, y) {
+            let entry = self.popups.get(&crate::wayland::PopupKey::new(popup));
+            return !entry.is_some_and(|entry| matches!(entry.root, PopupRoot::Layer(_)));
+        }
+        let layer = rt.layer_surface_at(x, y);
+        let layer = layer.and_then(|id| self.layers.get(&id));
+        // The words that an input method offers are for what is typed, also in a menu.
+        let is_on_words = self.input_popup_nodes.iter().any(|(popup, node)| {
+            let (Some(at), Some(size)) = (rt.node_position(*node), rt.input_popup_size(*popup))
+            else {
+                return false;
+            };
+            let is_in = |at: i32, long: i32, to: f64| {
+                (0.0..f64::from(long)).contains(&(to - f64::from(at)))
+            };
+            is_in(at.0, size.0, x) && is_in(at.1, size.1, y)
+        });
+        !is_on_words && !layer.is_some_and(|entry| layer_is_above_windows(entry.layer))
+    }
+
     /// Pointer button press at `pointer` (output logical coordinates) on
     /// window `id`: focuses the window (click-to-focus), then, if the press
     /// hits the title bar's move area, begins a drag; otherwise applies
@@ -10571,6 +10597,8 @@ impl wlr::SeatHandler for State {
         // clears it (spuriously rejecting a legit move grab), and a lone
         // right-click press wrongly sets it. "Left button held" is the only
         // reading that matches the grab semantics throughout this file.
+        // The press of another button while that one is held goes to where that was pressed.
+        let is_first = pressed && !self.pointer_pressed;
         if button == BTN_LEFT {
             self.pointer_pressed = pressed;
         }
@@ -10589,6 +10617,10 @@ impl wlr::SeatHandler for State {
         // M7 shell mirror, same as `pointer_motion`'s: a button event
         // observes the cursor too.
         self.note_cursor_at(pointer);
+        if is_first && self.is_outside_layers(x, y) {
+            self.emit(Event::PressedOutside);
+            self.emit_pending();
+        }
 
         if button != BTN_LEFT {
             return;
