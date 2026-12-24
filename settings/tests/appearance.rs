@@ -333,6 +333,26 @@ fn a_colour_pick_changes_the_swatch() {
     );
 }
 
+/// It opens wide enough for its tabs, which are as wide as they ask to be.
+// Mutation checks: ask for less than the tabs take; have the first size the compositor
+// names win in the toolkit.
+#[test]
+fn the_window_opens_as_wide_as_its_tabs() {
+    let compositor = Compositor::spawn();
+    let socket = compositor.socket_path().to_string_lossy().to_string();
+    let config = seeded_config_dir(|_| {});
+    let report = tempfile::NamedTempFile::new().expect("report file");
+    let _settings = spawn_settings(&socket, config.path(), "", "appearance", report.path());
+    let window = wait_for_window(&compositor);
+    wait_for_prefix(report.path(), "alloc nav ", Duration::from_secs(30)).expect("the tabs");
+    let tabs = latest_allocations(report.path()).remove("nav");
+    let tabs = tabs.expect("the tabs");
+    assert!(
+        tabs.x >= 0.0 && tabs.x + tabs.width <= window.width as f32,
+        "{tabs:?} in {window:?}"
+    );
+}
+
 /// Escape closes the palette, as it does any dialog, and changes nothing.
 // Mutation checks: leave the focus where it was; do not take the key.
 #[test]

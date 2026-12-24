@@ -7123,6 +7123,35 @@ impl State {
         self.emit_pending();
     }
 
+    /// Have a window that opens larger than was made room for be all on its output, and no
+    /// larger than that.
+    fn fit_on_output(&mut self, id: WindowId) {
+        let (Some(w), Some(usable)) = (self.window_manager.get(id), self.usable_geo_for_pointer())
+        else {
+            return;
+        };
+        if w.maximized || w.fullscreen {
+            return;
+        }
+        let frame = w.geometry;
+        let (width, height) = (
+            frame.width.min(usable.width),
+            frame.height.min(usable.height),
+        );
+        let (x, y) = Self::clamp_top_left(frame.x, frame.y, width, height, usable);
+        let fitting = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        if fitting != frame {
+            self.window_manager.set_geometry(id, fitting);
+            self.sync_window_to_scene(id);
+            self.emit_pending();
+        }
+    }
+
     /// Same guards as [`Self::begin_client_move`], for `xdg_toplevel.resize`:
     /// maps the client's `wlr::Edges` onto `input::ResizeEdges`
     /// ([`resize_edges_from_wlr`]) and begins the existing `ResizeMachine`
@@ -8620,6 +8649,7 @@ impl wlr::ToplevelHandler for State {
         // it rather than following it.
         if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
+            self.fit_on_output(window_id);
         }
     }
 

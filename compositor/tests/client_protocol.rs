@@ -1562,6 +1562,40 @@ fn only_the_workspace_shown_has_a_focused_window() {
     two.detach();
 }
 
+/// A window that opens larger than was made room for is all on the output, and one that is
+/// larger than that is told to be no larger. One that fits stays where it was put.
+// Mutation checks: leave the size as it is; leave the place as it is.
+#[test]
+fn a_large_window_opens_on_the_output() {
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let first = TestClient::map_toplevel(&comp.socket, "first", "first");
+    let beside = TestClient::map_toplevel_drawn(
+        &comp.socket,
+        "beside",
+        "beside",
+        (width - 640, height - 400),
+    );
+    let mut larger = TestClient::map_toplevel_drawn(&comp.socket, "larger", "larger", (2000, 9));
+    assert!(
+        larger.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w == width)),
+        "{:?}",
+        larger.last_configure()
+    );
+    let snapshot = comp.snapshot();
+    let frame = |app: &str| {
+        let window = snapshot.windows.iter().find(|w| w.app_id == app);
+        let frame = window.expect("a window").geometry;
+        (frame.x, frame.y, frame.width, frame.height)
+    };
+    assert_eq!(frame("first"), (0, 0, 640, 400));
+    assert_eq!(frame("beside"), (0, 0, width, height));
+    assert_eq!(frame("larger").0, 0);
+    first.detach();
+    beside.detach();
+    larger.detach();
+}
+
 /// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
 /// Those that it passes on the way further were not used.
 // Mutation checks: begin with the first entry; order them by age; leave the passed ones
