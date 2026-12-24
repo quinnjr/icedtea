@@ -132,15 +132,21 @@ fn fit(was: &[Area], now: &mut [Area], fixed: usize) {
     }
 }
 
-/// An output as a client asks for it.
+/// An output that is on once a request is carried out.
 #[derive(Clone, Debug)]
-pub(crate) struct Asked<'a> {
-    pub(crate) name: &'a str,
+pub(crate) struct Asked {
+    pub(crate) name: String,
     pub(crate) size: (i32, i32),
-    /// Where it was told that this one is, if it was on.
-    pub(crate) told: Option<(i32, i32)>,
-    /// Where it is to be, if the client says so.
+    /// Where clients were told that it is, or would be if it was on.
+    pub(crate) told: (i32, i32),
+    /// Where the request has it, if it says anything of it.
     pub(crate) place: Option<(i32, i32)>,
+}
+
+impl Asked {
+    pub(crate) fn is_moved(&self) -> bool {
+        self.place.is_some_and(|place| place != self.told)
+    }
 }
 
 /// Where all outputs are to each other that are known, on or off, plugged in or saved.
@@ -220,83 +226,100 @@ impl Arrangement {
         now.iter().map(Area::at).collect()
     }
 
-    /// The same with these sizes, and nothing over another or apart.
-    fn resized(mut self, on: &[Asked<'_>]) -> Self {
+    /// The same with these sizes, and nothing over another or apart. One that is off and is
+    /// over another goes elsewhere without moving any.
+    fn resized(mut self, on: &[Asked]) -> Self {
+        let is_on = |name: &str| on.iter().any(|asked| asked.name == name);
+        self.0.sort_by_key(|(name, _)| !is_on(name));
+        let count = self.0.iter().filter(|(name, _)| is_on(name)).count();
+        let mut first = std::mem::take(&mut self.0);
+        let mut over = Vec::new();
+        for (name, area) in first.split_off(count) {
+            match first.iter().any(|(_, other)| area.is_over(other)) {
+                true => over.push((name, area)),
+                false => first.push((name, area)),
+            }
+        }
+        let count = first.len();
+        self.0 = first;
+        self.0.append(&mut over);
         let was: Vec<Area> = self.0.iter().map(|(_, area)| *area).collect();
         let mut now = was.clone();
         for ((name, _), now) in self.0.iter().zip(&mut now) {
-            if let Some(asked) = on.iter().find(|asked| asked.name == name) {
+            if let Some(asked) = on.iter().find(|asked| asked.name == *name) {
                 *now = Area::new((0, 0), asked.size);
             }
         }
-        fit(&was, &mut now, 0);
+        fit(&was[..count], &mut now[..count], 0);
+        fit(&was, &mut now, count);
         for ((_, area), now) in self.0.iter_mut().zip(now) {
             *area = now;
         }
         self
     }
 
-    /// Have the outputs be as a client asks for those that are `on` from now on. Those that are
-    /// off stay where they are to them if that can be. Returns whether any has moved to the
-    /// others, for more than their size.
-    pub(crate) fn ask(&mut self, on: &[Asked<'_>]) -> bool {
+    /// Have the outputs be as a client asks for those that are `on` from now on. Returns whether
+    /// it has moved any to the others.
+    ///
+    /// A client has to say where each one is, and repeats what it was told. If that is all, it
+    /// says nothing of the places, and those that are on keep their sides. Else it means them
+    /// all, and those that it says nothing of come around them. Those that are off stay where
+    /// they are to the others if that moves none that is on, and else come around those.
+    pub(crate) fn ask(&mut self, on: &[Asked]) -> bool {
         for asked in on {
-            self.add(asked.name, asked.size);
+            self.add(&asked.name, asked.size);
         }
-        let as_it_is = self.clone().resized(on);
-        let placed = on.iter().filter_map(|asked| Some((asked, asked.place?)));
-        let placed: Vec<(&Asked<'_>, (i32, i32))> = placed.collect();
-        if placed.iter().all(|(asked, to)| asked.told == Some(*to)) {
-            *self = as_it_is;
-            return false;
-        }
-        let was: Vec<Area> = placed
-            .iter()
-            .map(|(asked, to)| Area::new(*to, asked.size))
-            .collect();
-        let mut goal = was.clone();
-        fit(&was, &mut goal, 0);
-        let sizes: Vec<_> = placed
-            .iter()
-            .map(|(asked, _)| (asked.name, asked.size))
-            .collect();
-        let is_it = |all: &Self| {
-            let places = all.places(&sizes);
-            places.into_iter().eq(goal.iter().map(Area::at))
+        let is_any_moved = on.iter().any(Asked::is_moved);
+        let mut on = on.to_vec();
+        on.sort_by_key(|asked| asked.place.is_none());
+        let sizes: Vec<_> = on.iter().map(|asked| (&*asked.name, asked.size)).collect();
+        let goal: Vec<(i32, i32)> = match is_any_moved {
+            true => {
+                let to = |asked: &Asked| Area::new(asked.place.unwrap_or(asked.told), asked.size);
+                let was: Vec<Area> = on.iter().map(to).collect();
+                let mut goal = was.clone();
+                let said = on.iter().filter(|asked| asked.place.is_some()).count();
+                fit(&was[..said], &mut goal[..said], 0);
+                fit(&was, &mut goal, said);
+                goal.iter().map(Area::at).collect()
+            }
+            false => self.places(&sizes),
         };
+
         // They are to each other as they were, and only one that is off is between them.
-        if is_it(&as_it_is) {
+        let as_it_is = self.clone().resized(&on);
+        if as_it_is.places(&sizes) == goal {
             *self = as_it_is;
             return false;
         }
         let mut moved = self.clone();
-        for (asked, to) in &placed {
-            let area = moved.0.iter_mut().find(|(name, _)| name == asked.name);
-            if let (Some((_, area)), Some(told)) = (area, asked.told) {
-                area.x += i64::from(to.0) - i64::from(told.0);
-                area.y += i64::from(to.1) - i64::from(told.1);
+        for asked in &on {
+            let area = moved.0.iter_mut().find(|(name, _)| *name == asked.name);
+            if let (Some((_, area)), Some(to)) = (area, asked.place) {
+                area.x += i64::from(to.0) - i64::from(asked.told.0);
+                area.y += i64::from(to.1) - i64::from(asked.told.1);
             }
         }
-        let moved = moved.resized(on);
-        if placed.iter().all(|(asked, _)| asked.told.is_some()) && is_it(&moved) {
+        let moved = moved.resized(&on);
+        if moved.places(&sizes) == goal {
             *self = moved;
-            return true;
+            return is_any_moved;
         }
-        // Those come first. The others go beside the one that they were beside.
-        let is_placed = |name: &str| placed.iter().position(|(asked, _)| asked.name == name);
+        // Those that are on come first, and the others beside the one that they were beside.
+        let rank = |name: &str| on.iter().position(|asked| asked.name == name);
         self.0
-            .sort_by_key(|(name, _)| is_placed(name).unwrap_or(usize::MAX));
+            .sort_by_key(|(name, _)| rank(name).unwrap_or(on.len()));
         let was: Vec<Area> = self.0.iter().map(|(_, area)| *area).collect();
         let sized = |(name, area): &(String, Area)| as_it_is.find(name).unwrap_or(*area);
         let mut now: Vec<Area> = self.0.iter().map(sized).collect();
-        for (now, goal) in now.iter_mut().zip(&goal) {
-            *now = *goal;
+        for ((now, goal), asked) in now.iter_mut().zip(goal).zip(&on) {
+            *now = Area::new(goal, asked.size);
         }
-        fit(&was, &mut now, goal.len());
+        fit(&was, &mut now, on.len());
         for ((_, area), now) in self.0.iter_mut().zip(now) {
             *area = now;
         }
-        true
+        is_any_moved
     }
 }
 
@@ -401,9 +424,9 @@ mod tests {
         ] {
             let size = (1920, 1080);
             let on = [Asked {
-                name,
+                name: name.to_string(),
                 size,
-                told: Some((0, 0)),
+                told: (0, 0),
                 place: Some(place),
             }];
             all.add(name, size);
@@ -412,6 +435,43 @@ mod tests {
         let size = (1920, 1080);
         let on = ["a", "b", "c"].map(|name| (name, size));
         assert!(all.places(&on).iter().all(|(x, y)| *x < 6000 && *y < 4000));
+    }
+
+    /// Nor do they if one is on that the request says nothing of.
+    // Mutation check: have it keep its distance to those that are off.
+    #[test]
+    fn one_that_a_request_leaves_out_does_not_make_way_for_those_that_are_off() {
+        const PLACES: [i32; 4] = [0, 3, 4, 8];
+        let size = (4, 4);
+        for number in 0..4usize.pow(8) {
+            let at = |i: u32| PLACES[number / 4usize.pow(i) % 4];
+            let mut all = Arrangement::default();
+            for (name, i) in [("a", 0), ("b", 2), ("c", 4), ("off", 6)] {
+                let area = Area::new((at(i), at(i + 1)), size);
+                all.0.push((name.to_string(), area));
+            }
+            let on = ["a", "b", "c"].map(|name| (name, size));
+            let shown = all.places(&on);
+            let mut without = all.clone();
+            without.0.pop();
+            assert_eq!(without.places(&on), shown);
+            let asked = |i: usize, place| Asked {
+                name: on[i].0.to_string(),
+                size,
+                told: shown[i],
+                place,
+            };
+            // The second one goes on the left of the first one, which can be where the third is.
+            let left = (shown[0].0 - 4, shown[0].1);
+            let request = [
+                asked(0, Some(shown[0])),
+                asked(1, Some(left)),
+                asked(2, None),
+            ];
+            all.ask(&request);
+            without.ask(&request);
+            assert_eq!(all.places(&on), without.places(&on), "{all:?}");
+        }
     }
 
     fn row(names: [&str; 3]) -> Arrangement {
@@ -428,10 +488,10 @@ mod tests {
     fn one_that_is_off_keeps_its_place_among_the_others() {
         let size = (1920, 1080);
         let ask = |all: &mut Arrangement, c: (i32, i32)| {
-            let asked = |name, told, place| Asked {
-                name,
+            let asked = |name: &str, told, place| Asked {
+                name: name.to_string(),
                 size,
-                told: Some(told),
+                told,
                 place: Some(place),
             };
             all.ask(&[asked("a", (0, 0), (0, 0)), asked("c", (1920, 0), c)])
@@ -445,5 +505,54 @@ mod tests {
         assert!(ask(&mut all, (1920, 200)));
         assert_eq!(all.places(&[on[0], on[2]]), [(0, 0), (1920, 200)]);
         assert_eq!(all.places(&on), [(0, 0), (1920, 0), (3840, 200)]);
+    }
+
+    /// Those that are unplugged can be saved wherever. They make way for those that are on,
+    /// which keep their sides when one gets another size, or as a client has them.
+    // Mutation check: take what comes of all together, whether or not those that are on keep it.
+    #[test]
+    fn those_that_are_off_move_none_that_is_on() {
+        const PLACES: [i32; 4] = [0, 4, 6, 10];
+        let mut all_pushed = 0;
+        for number in 0..4usize.pow(4) * 9 {
+            let at = |i: u32| PLACES[number / 4usize.pow(i) % 4];
+            let sizes = [(4, 4), (8, 8), (4, 8)];
+            let mut all = Arrangement::default();
+            let place = |(x, y), size| Area::new((x, y), size);
+            for (name, area) in [
+                ("off", place((at(0), at(1)), (4, 4))),
+                ("too", place((at(0), at(1)), (4, 4))),
+                ("a", place((4, 4), (4, 4))),
+                ("b", place((at(2) + 4, at(3) + 4), (4, 4))),
+            ] {
+                all.0.push((name.to_string(), area));
+            }
+            let sizes = [sizes[number / 256 % 3], sizes[number / 256 / 3]];
+            let on = [("a", sizes[0]), ("b", sizes[1])];
+            let shown = all.places(&on);
+            let asked = |i: usize, told, place| Asked {
+                name: on[i].0.to_string(),
+                size: on[i].1,
+                told,
+                place: Some(place),
+            };
+            let said = [0, 1].map(|i| asked(i, shown[i], shown[i]));
+            let mut resized = all.clone();
+            let as_one = all.clone().resized(&said);
+            all_pushed += usize::from(as_one.places(&on) != shown);
+            assert!(!resized.ask(&said));
+            assert_eq!(resized.places(&on), shown, "{all:?}");
+            let known: Vec<Area> = resized.0.iter().map(|(_, area)| *area).collect();
+            assert!(is_whole(&known), "{known:?}");
+
+            // On the left of the other one.
+            let to = [(sizes[1].0, 0), (0, 0)];
+            let mut moved = all.clone();
+            moved.ask(&[0, 1].map(|i| asked(i, shown[i], to[i])));
+            assert_eq!(moved.places(&on), to, "{all:?}");
+            let known: Vec<Area> = moved.0.iter().map(|(_, area)| *area).collect();
+            assert!(is_whole(&known), "{known:?}");
+        }
+        assert!(all_pushed > 0);
     }
 }

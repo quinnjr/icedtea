@@ -1050,8 +1050,9 @@ pub struct State {
     pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
     /// Where the outputs are to each other, on and off.
     arrangement: Arrangement,
-    /// Whether a client has moved any before the saved displays were read.
-    placed_unread: bool,
+    /// What clients have asked for before the saved displays were read. That is applied to those
+    /// once they are.
+    asked_unread: Vec<Vec<Asked>>,
     /// See [`Self::settle_stand_in`]: the outputs that the user disabled and that are
     /// on all the same, as there is no other or as they could not be switched off.
     stand_in: Vec<wlr::OutputId>,
@@ -1729,7 +1730,7 @@ impl State {
             pending_test_action: None,
             off_outputs: HashMap::new(),
             arrangement: Arrangement::default(),
-            placed_unread: false,
+            asked_unread: Vec::new(),
             stand_in: Vec::new(),
             outputs_changed: false,
             outputs_moved: false,
@@ -4787,19 +4788,26 @@ impl State {
             true => None,
             false => Some(std::mem::take(&mut self.config.displays)),
         };
+        let asked_unread = std::mem::take(&mut self.asked_unread);
         if let Some(changed) = &changed {
-            // They came in a row. If they were left there, what is saved says where they are.
-            if !self.placed_unread {
-                self.arrangement.reload(&cfg.displays);
+            self.arrangement.reload(&cfg.displays);
+            for asked in &asked_unread {
+                self.arrangement.ask(asked);
             }
             Self::keep_changed_displays(&mut cfg.displays, changed);
-            if self.placed_unread {
-                self.arrangement.reload(&cfg.displays);
-            }
         } else {
-            let mut ours = std::mem::take(&mut self.config.displays);
+            let mut ours = self.config.displays.clone();
             ours.retain(|display| self.changed_displays.contains_key(&display.name));
             Self::keep_changed_displays(&mut cfg.displays, &ours);
+        }
+        // Any other place than what is known is not from here.
+        let is_as_known = |saved: &icedtea_registry_schema::DisplayConfig| {
+            let mut known = self.config.displays.iter();
+            known.any(|known| (&known.name, known.x, known.y) == (&saved.name, saved.x, saved.y))
+        };
+        let is_moved = changed.is_none() && !cfg.displays.iter().all(is_as_known);
+        if is_moved {
+            self.arrangement.reload(&cfg.displays);
         }
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
@@ -4857,15 +4865,20 @@ impl State {
         self.sync_scene();
 
         self.emit_pending();
+        if is_moved && let Some(runtime) = self.wayland.runtime().cloned() {
+            self.settle_outputs(&runtime);
+        }
         if let Some(changed) = changed {
             self.apply_saved_displays(&changed);
             let mut names: Vec<String> = changed.into_iter().map(|display| display.name).collect();
-            if let Some(runtime) = self
-                .wayland
-                .runtime()
-                .cloned()
-                .filter(|_| !names.is_empty())
+            if let Some(runtime) =
+                self.wayland.runtime().cloned().filter(|_| {
+                    !names.is_empty() || asked_unread.iter().flatten().any(Asked::is_moved)
+                })
             {
+                // They may have got another mode just now.
+                let asked = self.asked(&runtime, &[]);
+                self.arrangement.ask(&asked);
                 names.extend(self.save_the_others(&runtime, &[]));
                 names.extend(self.save_places());
             }
@@ -4913,9 +4926,6 @@ impl State {
                 Some((name.clone(), *id, *index, *saved.get(name)?))
             })
             .collect();
-        if lit.is_empty() {
-            return;
-        }
         // The first one stands in if all are disabled, as in `settle_stand_in`.
         lit.sort_by(|a, b| b.0.cmp(&a.0));
         for (name, id, index, is_enabled) in lit {
@@ -5158,9 +5168,15 @@ impl State {
             off.told = (0, 0);
             if let Some((x, y, width, height)) = runtime.output_layout_box(*id) {
                 all.push((&off.name, (width, height)));
-                let place = self.arrangement.places(&all).pop();
+                let mut places = self.arrangement.places(&all);
+                let (to_x, to_y) = places.pop().unwrap_or_default();
                 all.pop();
-                off.told = place.unwrap_or_default();
+                // The others may go along then. Next to where they are now, so that a client
+                // that says as much of all does not mean another place.
+                let is = self.outputs.values().map(|output| output.told);
+                let first = is.zip(places).min();
+                let by = first.map_or((0, 0), |(is, would)| (is.0 - would.0, is.1 - would.1));
+                off.told = (to_x + by.0, to_y + by.1);
                 if off.told != (x, y) {
                     let _ = runtime.set_output_position(*id, off.told.0, off.told.1);
                 }
@@ -5169,36 +5185,32 @@ impl State {
         runtime.update_output_manager_state();
     }
 
-    /// The outputs that `heads` enable, and where they are to be.
-    fn asked<'a>(&self, runtime: &wlr::Runtime, heads: &'a [wlr::AppliedHead]) -> Vec<Asked<'a>> {
-        let is_any_moved = heads.iter().filter(|head| head.enabled).any(|head| {
-            let mut on = self.outputs.values();
-            let on = on.find(|output| Some(&output.name) == head.name.as_ref());
-            on.is_some_and(|output| output.told != (head.x, head.y))
+    /// The outputs that are on with `heads`, and where those have them.
+    fn asked(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> Vec<Asked> {
+        let on = self.output_ids.iter().filter_map(|(id, index)| {
+            let output = self.outputs.get(index)?;
+            Some((*id, &output.name, output.told, true))
         });
-        let asked = heads.iter().filter(|head| head.enabled).filter_map(|head| {
-            let name = head.name.as_deref()?;
-            let on = self.outputs.iter().find(|(_, output)| output.name == name);
-            let off = self.off_outputs.iter().find(|(_, off)| off.name == name);
-            let id = match on {
-                Some((index, _)) => self.output_ids.iter().find(|(_, i)| *i == index)?.0,
-                None => off?.0,
-            };
-            let size = runtime.output_layout_box(*id);
+        let off = self.off_outputs.iter();
+        let off = off.map(|(id, off)| (*id, &off.name, off.told, false));
+        let asked = on.chain(off).filter_map(|(id, name, told, is_on)| {
+            let mut heads = heads.iter();
+            let head = heads.find(|head| head.name.as_ref() == Some(name));
+            if !head.map_or(is_on, |head| head.enabled) {
+                return None;
+            }
+            let size = runtime.output_layout_box(id);
             let size = size.map(|(_, _, width, height)| (width, height));
-            let told = on.map(|(_, output)| output.told);
-            let place = (head.x, head.y);
-            // No client is told where one is that is off, and some then say 0,0.
-            let is_guess = |told| place == told || (place == (0, 0) && !is_any_moved);
-            let is_said = told.is_some() || off.is_some_and(|(_, off)| !is_guess(off.told));
             Some(Asked {
-                name,
-                size: size.unwrap_or((head.width, head.height)),
+                name: name.clone(),
+                size: size.or(head.map(|head| (head.width, head.height)))?,
                 told,
-                place: is_said.then_some(place),
+                place: head.map(|head| (head.x, head.y)),
             })
         });
-        asked.collect()
+        let mut asked: Vec<Asked> = asked.collect();
+        asked.sort_by(|a, b| a.name.cmp(&b.name));
+        asked
     }
 
     /// Have the saved displays be where the outputs are to each other. Returns those that this
@@ -5272,8 +5284,8 @@ impl State {
             };
             let modes = output.modes();
             let mode = modes.iter().find(|mode| mode.preferred).or(modes.first());
-            let is = runtime.output_layout_box(id);
-            let is = is.map(|(_, _, width, height)| (width, height, 0));
+            let (width, height) = output.size();
+            let is = (width > 0 && height > 0).then_some((width, height, 0));
             let mode = mode
                 .map(|mode| (mode.width, mode.height, mode.refresh_mhz))
                 .or(is);
@@ -5336,25 +5348,26 @@ impl State {
             return;
         };
         if self.place_outputs(&runtime) {
-            self.fit_outputs(&runtime);
+            self.fit_outputs();
         }
+        self.tell_outputs(&runtime);
     }
 
     /// Have everything on the desktop fit the outputs there are now, once those are in place.
     fn settle_outputs(&mut self, runtime: &wlr::Runtime) {
         self.place_outputs(runtime);
-        self.fit_outputs(runtime);
+        self.fit_outputs();
+        self.tell_outputs(runtime);
     }
 
     /// Have everything on the desktop fit the outputs as they are.
-    fn fit_outputs(&mut self, runtime: &wlr::Runtime) {
+    fn fit_outputs(&mut self) {
         // A panel that comes here takes its space before the windows do.
         self.resolve_orphaned_layers();
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
         self.emit_pending();
-        self.tell_outputs(runtime);
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -8478,11 +8491,9 @@ impl wlr::OutputHandler for State {
 
         let asked = self.asked(&runtime, &heads);
         let has_moved = self.arrangement.ask(&asked);
-        self.placed_unread |= has_moved && !self.displays_loaded;
-        let is_there = |asked: &Asked<'_>| asked.told.is_none() || asked.told == asked.place;
         let is_moved = |name: &str| {
             let asked = asked.iter().find(|asked| asked.name == name);
-            has_moved && asked.is_some_and(|asked| !is_there(asked))
+            has_moved && asked.is_some_and(Asked::is_moved)
         };
 
         // Review finding #5 (interactive guard): whether any head in THIS
@@ -8504,7 +8515,8 @@ impl wlr::OutputHandler for State {
             })
             .filter_map(|head| head.name.as_deref())
             .collect();
-        let keeps_all = stored.is_empty() && asked.iter().all(is_there) && self.displays_loaded;
+        let keeps_all =
+            stored.is_empty() && !asked.iter().any(Asked::is_moved) && self.displays_loaded;
         if keeps_all {
             stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
         }
@@ -8645,10 +8657,10 @@ impl wlr::OutputHandler for State {
             .collect();
         self.upsert_displays_from_heads(&heads_to_persist);
         let mut saved: Vec<String> = stored.iter().map(|name| (*name).to_string()).collect();
-        if !stored.is_empty() && self.displays_loaded {
+        if !self.displays_loaded {
+            self.asked_unread.push(asked);
+        } else if !stored.is_empty() {
             saved.extend(self.save_the_others(&runtime, &heads));
-        }
-        if !stored.is_empty() {
             saved.extend(self.save_places());
         }
         self.spawn_config_save(&saved);
@@ -8792,9 +8804,9 @@ impl wlr::OutputHandler for State {
         // windows, so reclaim against the fully-updated geometry, recompute
         // exclusive zones, and re-run the scene sequence a hotplug runs. The other outputs are
         // looked at once this turn is over: this may be a part of what a client applies, and
-        // where they are is yet to be compared to that.
+        // where they are is yet to be compared to what clients were told before.
         self.outputs_moved = true;
-        self.fit_outputs(&runtime);
+        self.fit_outputs();
     }
 
     /// An output state is about to commit: record the staged-field mask plus
@@ -19522,8 +19534,17 @@ mod tests {
         if !is_loaded {
             state.reload_config_from_disk();
         }
+        // Then they are at places with other sizes. That is for the test of the arrangement.
+        let of = |displays: &[displays::DisplayConfig]| {
+            let mut displays = displays.to_vec();
+            for display in displays.iter_mut().filter(|_| !is_loaded) {
+                (display.x, display.y) = (0, 0);
+            }
+            displays
+        };
         let start = std::time::Instant::now();
-        while displays::DisplayConfig::load_all(&registry).unwrap() != in_store {
+        let load = || displays::DisplayConfig::load_all(&registry).unwrap();
+        while of(&load()) != of(&in_store) {
             let stored = displays::DisplayConfig::load_all(&registry);
             assert!(
                 start.elapsed().as_secs() < 10,
@@ -19535,7 +19556,11 @@ mod tests {
         for _ in 0..2 {
             state.reload_config_from_disk();
             state.config.displays.sort_by(|a, b| a.name.cmp(&b.name));
-            assert_eq!(state.config.displays, in_use, "{case}: after a reload");
+            assert_eq!(
+                of(&state.config.displays),
+                of(&in_use),
+                "{case}: after a reload"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         // As when it is plugged in again.
@@ -19553,37 +19578,74 @@ mod tests {
     /// after a login, once anything is stored. Their windows and wallpapers are where they are.
     // Mutation checks: have the wallpaper not follow; take what is told of one that is off for
     // the place it is to have; store only what is new; have what is off, or unplugged, or resized
-    // change the arrangement; let a shift of all be one.
+    // change the arrangement; let a shift of all be one; have clients told in the middle of a
+    // request; keep nothing but what was saved from somebody else.
     #[test]
-    fn the_outputs_start_at_the_origin_and_keep_their_arrangement() {
-        const COUNT: usize = 18;
-        for number in 0..2 * COUNT.pow(3) {
+    fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Row);
+    }
+
+    /// The same if they are saved, with two others that are saved to be at one place.
+    #[test]
+    fn saved_outputs_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Saved);
+    }
+
+    /// The same if clients ask for something before that is read.
+    // Mutation check: do not apply that to what is read.
+    #[test]
+    fn outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Late);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Start {
+        Row,
+        Saved,
+        Late,
+    }
+
+    fn the_outputs_keep_their_arrangement(start: Start) {
+        const COUNT: usize = 22;
+        for number in 0..COUNT.pow(3) {
             let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
-            let is_saved = number / COUNT.pow(3) == 1;
+            // The last kind is that they are read.
+            let reads = steps.iter().filter(|step| **step == COUNT - 1).count();
+            if reads > usize::from(start == Start::Late) {
+                continue;
+            }
             // Each start of the backend counts on in the same process.
+            static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * number + i));
-            let saved_as = names.clone();
+            // Above, on the left, and in the middle. The others were once on the left above.
+            let places = [(0, -720), (-1280, 0), (0, 0), (-1280, -720), (-1280, -720)];
+            let gone = ["X".to_string(), "Y".to_string()];
+            let saved: Vec<_> = names
+                .iter()
+                .chain(&gone)
+                .zip(places)
+                .map(|(name, (x, y))| icedtea_registry_schema::DisplayConfig {
+                    name: name.clone(),
+                    enabled: true,
+                    width: 1280,
+                    height: 720,
+                    refresh_mhz: 0,
+                    x,
+                    y,
+                    scale: 1.0,
+                    transform: 0,
+                })
+                .collect();
+            let known = saved.clone();
             let before = move |state: &mut State| {
-                state.displays_loaded = true;
-                if is_saved {
-                    // Above, on the left, and in the middle.
-                    let places = [(0, -720), (-1280, 0), (0, 0)];
-                    let heads: Vec<_> = saved_as
-                        .iter()
-                        .zip(places)
-                        .map(|(name, (x, y))| wlr::AppliedHead {
-                            x,
-                            y,
-                            width: 1280,
-                            height: 720,
-                            ..head(name, true)
-                        })
-                        .collect();
-                    state.upsert_displays_from_heads(&heads);
+                state.displays_loaded = start != Start::Late;
+                if start == Start::Saved {
+                    state.config.displays = known;
                 }
             };
             with_headless_outputs(3, before, move |state, runtime| {
-                outputs_keep_their_arrangement(state, runtime, &names, steps, is_saved);
+                outputs_keep_their_arrangement(state, runtime, &names, steps, start, &saved);
             });
         }
     }
@@ -19633,12 +19695,92 @@ mod tests {
         );
     }
 
+    /// What a client asked for before the saved displays were read holds once they are, whichever
+    /// of the outputs that is about. How they are then is stored: where they are, and how large
+    /// without their scale, also of those that were saved without a mode.
+    // Mutation checks: do not settle if all were changed; store the size in the layout, or where
+    // they would be with the sizes that were saved.
+    #[test]
+    fn how_the_outputs_are_after_a_late_read_is_stored() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        for scaled in [vec![0], vec![1], vec![0, 1]] {
+            let before = |state: &mut State| state.displays_loaded = false;
+            with_headless_outputs(3, before, move |state, runtime| {
+                let mut ids: Vec<(String, wlr::OutputId)> = state
+                    .output_ids
+                    .iter()
+                    .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                    .collect();
+                ids.sort_by_key(|(_, id)| runtime.output_layout_box(*id));
+                let scale = |state: &mut State, id: wlr::OutputId| {
+                    let output = runtime.output(id).expect("there");
+                    output.set_scale(2.0).expect("scaled");
+                    let fields = wlr::CommittedFields::SCALE;
+                    state.output_committed(&output, fields, std::time::Duration::ZERO);
+                };
+                let told: Vec<_> = ids[..2]
+                    .iter()
+                    .map(|(_, id)| runtime.output_layout_box(*id).expect("on"))
+                    .collect();
+                for i in &scaled {
+                    scale(state, ids[*i].1);
+                }
+                let heads = scaled.iter().map(|i| wlr::AppliedHead {
+                    x: told[*i].0,
+                    y: told[*i].1,
+                    width: 1280,
+                    height: 720,
+                    scale: 2.0,
+                    ..head(&ids[*i].0, true)
+                });
+                state.output_configuration_applied(heads.collect());
+                // The last one is not saved, and is not in that request.
+                scale(state, ids[2].1);
+                let index = state.output_ids[&ids[2].1];
+                state.outputs.get_mut(&index).expect("on").scale = 2.0;
+                state.should_stop();
+
+                // The other way round.
+                let mut config = state.config.clone();
+                config.displays = [(0, 5000), (1, 0)]
+                    .map(
+                        |(i, x): (usize, i32)| icedtea_registry_schema::DisplayConfig {
+                            name: ids[i].0.clone(),
+                            enabled: true,
+                            width: 0,
+                            height: 0,
+                            refresh_mhz: 0,
+                            x,
+                            y: 0,
+                            scale: 1.0,
+                            transform: 0,
+                        },
+                    )
+                    .to_vec();
+                state.apply_reloaded_config(config);
+                state.should_stop();
+                let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
+                assert_eq!(is(1).0, 0, "{scaled:?}");
+                assert_eq!(is(0).0, is(1).2, "{scaled:?}");
+                assert_eq!(is(2).0, is(1).2 + is(0).2, "{scaled:?}");
+                for (i, (name, _)) in ids.iter().enumerate() {
+                    let mut displays = state.config.displays.iter();
+                    let stored = displays.find(|saved| saved.name == *name).expect("stored");
+                    assert_eq!((stored.x, stored.y), (is(i).0, is(i).1), "{scaled:?}: {i}");
+                    let size = (stored.width, stored.height);
+                    assert_eq!(size, (1280, 720), "{scaled:?}: {i}");
+                }
+            });
+        }
+    }
+
     fn outputs_keep_their_arrangement(
         state: &mut State,
         runtime: &wlr::Runtime,
         names: &[String; 3],
         steps: [usize; 3],
-        is_saved: bool,
+        start_as: Start,
+        saved_displays: &[icedtea_registry_schema::DisplayConfig],
     ) {
         use wlr::OutputHandler as _;
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19660,8 +19802,16 @@ mod tests {
             Power(usize),
             Reload,
             Unplug(usize),
+            /// It has all in a row, the last one first, and switches on those that are off.
+            Row,
+            /// It switches this one on, and gives the one on the left another size.
+            OnScaled(usize),
+            /// Somebody else writes that the last one is on the left of all.
+            Outside,
+            /// What was saved is read only now.
+            Read,
         }
-        const DOES: [Does; 18] = [
+        const DOES: [Does; 22] = [
             Does::Above,
             Does::Left,
             Does::Shift,
@@ -19680,6 +19830,10 @@ mod tests {
             Does::Reload,
             Does::Unplug(1),
             Does::Unplug(2),
+            Does::Row,
+            Does::OnScaled(1),
+            Does::Outside,
+            Does::Read,
         ];
         type Place = (i32, i32);
         let mut ids: Vec<Option<wlr::OutputId>> = Vec::new();
@@ -19743,7 +19897,7 @@ mod tests {
             .iter()
             .map(|is| is.map(|is| (is.x, is.y)))
             .collect();
-        if is_saved {
+        if start_as == Start::Saved {
             let saved = [(1280, 0), (0, 720), (1280, 720)];
             assert_eq!(start, saved.map(Some), "as saved");
         } else {
@@ -19769,18 +19923,25 @@ mod tests {
         }
         state.arrange_layers();
         let mut asked: Option<Vec<Option<Place>>> = None;
+        // Whether the last thing was that a client has moved some.
+        let mut has_wished = false;
         // How they were when these were on, since that was last changed.
         let mut known: Vec<Vec<Option<Rectangle>>> = vec![boxes(state, &ids)];
 
         for (step, number) in steps.iter().enumerate() {
             let does = DOES[*number];
             let case = format!(
-                "saved: {is_saved}, {:?}",
+                "{start_as:?}, {:?}",
                 steps[..=step].iter().map(|i| DOES[*i]).collect::<Vec<_>>()
             );
             let was = boxes(state, &ids);
             let is: Vec<Option<Place>> = was.iter().map(|is| is.map(|is| (is.x, is.y))).collect();
             let on: Vec<usize> = (0..3).filter(|i| is[*i].is_some()).collect();
+            let told = ids.iter().zip(&is).map(|(id, is)| {
+                let off = id.and_then(|id| state.off_outputs.get(&id));
+                is.or(off.map(|off| off.told))
+            });
+            let told: Vec<Option<Place>> = told.collect();
             let (first, last) = (on[0], on[on.len() - 1]);
             let at = |i: usize| was[i].expect("it is on");
             let mut scale = None;
@@ -19831,17 +19992,16 @@ mod tests {
                     };
                     asks = Some(all);
                 }
-                Does::On(i) => {
+                Does::On(i) | Does::OnScaled(i) => {
                     // `wlr` fills in what it knows of it.
                     let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
                         return;
                     };
                     let mut all = is.clone();
-                    // Or the client does, which was told of no place.
-                    all[i] = Some(match i {
-                        2 => (0, 0),
-                        _ => state.off_outputs[&id].told,
-                    });
+                    all[i] = Some(state.off_outputs[&id].told);
+                    if matches!(does, Does::OnScaled(_)) {
+                        scale = on.iter().copied().min_by_key(|i| at(*i).x);
+                    }
                     asks = Some(all);
                 }
                 Does::Power(i) => {
@@ -19858,6 +20018,34 @@ mod tests {
                     };
                     state.output_power_mode_requested(id, mode);
                 }
+                Does::Row => {
+                    let mut left = 0;
+                    let mut all = is.clone();
+                    for i in [2, 1, 0] {
+                        if let Some(output) = ids[i].and_then(|id| runtime.output(id)) {
+                            all[i] = Some((left, 0));
+                            left += output.effective_resolution().0;
+                        }
+                    }
+                    asks = Some(all);
+                }
+                Does::Outside => {
+                    let mut config = state.config.clone();
+                    let left = config.displays.iter().map(|saved| saved.x).min();
+                    let mut displays = config.displays.iter_mut();
+                    let saved = displays.find(|saved| saved.name == names[last]);
+                    let (Some(saved), true) = (saved, state.displays_loaded) else {
+                        return;
+                    };
+                    saved.x = left.expect("one is saved") - 1280;
+                    state.apply_reloaded_config(config);
+                }
+                Does::Read => {
+                    let mut config = state.config.clone();
+                    config.displays = saved_displays.to_vec();
+                    state.apply_reloaded_config(config);
+                }
+                Does::Reload if !state.displays_loaded => return,
                 Does::Reload => {
                     state.arrangement.reload(&state.config.displays);
                     state.apply_saved_displays(&[]);
@@ -19876,11 +20064,13 @@ mod tests {
             let saved_before = state.config.displays.clone();
             let mut is_changed = false;
             if let Some(asks) = asks {
-                let heads = ids.iter().zip(&asks).zip(names).enumerate();
-                let heads = heads.filter_map(|(i, ((id, to), name))| {
+                let mut heads = Vec::new();
+                for (i, ((id, to), name)) in ids.iter().zip(&asks).zip(names).enumerate() {
                     // As `wlr` does it.
-                    let id = (*id)?;
-                    let output = runtime.output(id)?;
+                    let Some(id) = *id else {
+                        continue;
+                    };
+                    let output = runtime.output(id).expect("it is there");
                     let is_on = is_on(state, Some(id)).is_some();
                     match to {
                         Some(_) if !is_on => output.enable_with_preferred_mode().expect("on"),
@@ -19889,21 +20079,26 @@ mod tests {
                     }
                     if scale == Some(i) {
                         output.set_scale(2.0).expect("scaled");
+                        if matches!(does, Does::OnScaled(_)) {
+                            state.output_committed(
+                                &output,
+                                wlr::CommittedFields::MODE,
+                                std::time::Duration::ZERO,
+                            );
+                        }
                     }
                     let (x, y) = to.unwrap_or_default();
                     runtime.set_output_position(id, x, y).expect("placed");
-                    let is_scaled = scale == Some(i) || was[i].is_some_and(|is| is.width == 640);
                     let is_on = to.is_some();
-                    Some(wlr::AppliedHead {
+                    heads.push(wlr::AppliedHead {
                         x,
                         y,
                         width: if is_on { 1280 } else { 0 },
                         height: if is_on { 720 } else { 0 },
-                        scale: if is_scaled { 2.0 } else { 1.0 },
+                        scale: (output.size().0 / output.effective_resolution().0.max(1)) as f32,
                         ..head(name, is_on)
-                    })
-                });
-                let heads: Vec<_> = heads.collect();
+                    });
+                }
                 let is_asked: Vec<Option<Rectangle>> = asks
                     .iter()
                     .zip(&ids)
@@ -19919,9 +20114,13 @@ mod tests {
                     })
                     .collect();
                 state.output_configuration_applied(heads);
+                let lit: Vec<Rectangle> = is_asked.iter().flatten().copied().collect();
                 let now = boxes(state, &ids);
                 if matches!(does, Does::Again | Does::Same | Does::Shift) {
-                    assert_eq!(now, was, "{case}: nothing has moved");
+                    // Unless there was one between them then that is off now: it has a gap.
+                    if does != Does::Again || is_whole(&lit) {
+                        assert_eq!(now, was, "{case}: nothing has moved");
+                    }
                     for was in &saved_before {
                         // One that was only powered off is to stay so from here on.
                         let off = icedtea_registry_schema::DisplayConfig {
@@ -19929,24 +20128,30 @@ mod tests {
                             ..was.clone()
                         };
                         let is_as_before = |now: &icedtea_registry_schema::DisplayConfig| {
+                            // Where it is starts at 0,0 from then on.
+                            let (x, y) = (now.x, now.y);
+                            let off = icedtea_registry_schema::DisplayConfig {
+                                x,
+                                y,
+                                ..off.clone()
+                            };
                             now.name == was.name && now.enabled == was.enabled || *now == off
                         };
                         let displays = &state.config.displays;
                         assert!(displays.iter().any(is_as_before), "{case}: {was:?}");
                     }
                 }
-                let lit: Vec<Rectangle> = is_asked.iter().flatten().copied().collect();
-                if !matches!(does, Does::On(_)) && is_whole(&lit) {
+                if !matches!(does, Does::On(_) | Does::OnScaled(_)) && is_whole(&lit) {
                     assert_eq!(now, from_origin(&is_asked), "{case}: as it was asked for");
                 }
                 // One that is switched off changes nothing for the others.
                 let is_off = matches!(does, Does::Switch(i, _) if was[i].is_some());
                 is_changed = match does {
-                    Does::Above | Does::Left | Does::Scale => true,
+                    Does::Above | Does::Left | Does::Scale | Does::Row | Does::OnScaled(_) => true,
                     Does::Switch(..) => !is_off,
                     _ => false,
                 };
-                if !matches!(does, Does::Shift | Does::Again) {
+                if state.displays_loaded && !matches!(does, Does::Shift | Does::Again) {
                     for (id, name) in ids.iter().zip(names) {
                         let is_there = state
                             .config
@@ -19956,23 +20161,62 @@ mod tests {
                         assert!(id.is_none() || is_there, "{case}: {name} is not stored");
                     }
                 }
-                asked = (!matches!(does, Does::On(_))).then_some(asks);
+                // Those are the last word of all that are here.
+                let is_placed = !matches!(does, Does::On(_) | Does::OnScaled(_) | Does::Scale);
+                // One that is switched on where it was told to be has no wish.
+                let is_wish =
+                    |(to, told): (&Option<Place>, &Option<Place>)| to.is_some() && to != told;
+                has_wished = matches!(does, Does::Above | Does::Left | Does::Row)
+                    && asks.iter().zip(&told).any(is_wish);
+                asked = is_placed.then_some(asks);
+                state.follow_moved_outputs();
+                assert_eq!(boxes(state, &ids), now, "{case}: and so it stays");
+            } else if matches!(does, Does::Read | Does::Outside) {
+                is_changed = true;
+                asked = None;
+                if does == Does::Read && has_wished {
+                    let now = boxes(state, &ids);
+                    assert_eq!(now, was, "{case}: that is the last word, not what is saved");
+                }
             } else {
                 assert_eq!(state.config.displays, saved_before, "{case}");
             }
 
+            has_wished &= matches!(does, Does::Above | Does::Left | Does::Row);
             let now = boxes(state, &ids);
             let lit: Vec<Rectangle> = now.iter().flatten().copied().collect();
             assert!(is_whole(&lit), "{case}: {now:?}");
             assert_eq!(now, from_origin(&now), "{case}: from 0,0 on");
-            if is_changed || matches!(does, Does::Unplug(_)) {
-                known.clear();
-            }
             let is_on_as = |a: &Vec<Option<Rectangle>>| {
                 a.iter()
                     .map(Option::is_some)
                     .eq(now.iter().map(Option::is_some))
             };
+            // Those that only get another size keep their sides.
+            if matches!(does, Does::Scale | Does::OnScaled(_))
+                && let Some(known) = known.iter().find(|known| is_on_as(known))
+            {
+                for (a, was) in known.iter().enumerate() {
+                    for (b, other) in known.iter().enumerate() {
+                        let (Some(was), Some(other)) = (was, other) else {
+                            continue;
+                        };
+                        let (a, b) = (now[a].expect("on"), now[b].expect("on"));
+                        if was.x + was.width <= other.x && was.y == other.y {
+                            assert!(a.x < b.x, "{case}: {known:?}, {now:?}");
+                        }
+                    }
+                }
+            }
+            if does == Does::Outside
+                && let Some(is) = now[last]
+            {
+                assert_eq!(is.x, 0, "{case}: it is on the left");
+            }
+            let is_other = does == Does::Again && now != was;
+            if is_changed || is_other || matches!(does, Does::Unplug(_)) {
+                known.clear();
+            }
             match known.iter().find(|known| is_on_as(known)) {
                 Some(known) => assert_eq!(now, *known, "{case}: as it was before"),
                 None => known.push(now.clone()),
@@ -19992,7 +20236,7 @@ mod tests {
                 let mut saved = state.config.displays.iter();
                 saved.any(|saved| saved.name == *name)
             };
-            if here.clone().all(|(_, name)| is_stored(name)) {
+            if state.displays_loaded && here.clone().all(|(_, name)| is_stored(name)) {
                 let mut arrangement = Arrangement::default();
                 arrangement.learn(&state.config.displays);
                 let on = now.iter().zip(names);
@@ -20001,7 +20245,8 @@ mod tests {
                 let to: Vec<Place> = lit.iter().map(|is| (is.x, is.y)).collect();
                 assert_eq!(arrangement.places(&sizes), to, "{case}: after a login");
             }
-            if state.config.displays != saved_before {
+            let is_stored = state.displays_loaded && !matches!(does, Does::Outside);
+            if is_stored && state.config.displays != saved_before {
                 let displays = &state.config.displays;
                 let left = displays.iter().map(|saved| saved.x).min();
                 let top = displays.iter().map(|saved| saved.y).min();

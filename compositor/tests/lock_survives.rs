@@ -1226,8 +1226,18 @@ fn displays_that_are_read_late_are_applied_and_not_overwritten() {
             enabled: display.enabled && display.name != "HEADLESS-6",
             ..display.clone()
         };
-        assert!(now.contains(&expected), "{expected:?} is not in {now:?}");
+        let is_it = |now: &DisplayConfig| {
+            let x = expected.x;
+            DisplayConfig { x, ..now.clone() } == expected
+        };
+        assert!(now.iter().any(is_it), "{expected:?} is not in {now:?}");
     }
+    // Where they are is saved as they are now: in the same order, without the gaps.
+    let x = |name: &str| now.iter().find(|d| d.name == name).expect("saved").x;
+    let in_order = saved.iter().filter(|d| d.name != undocked.name);
+    let in_order: Vec<i32> = in_order.map(|d| x(&d.name)).collect();
+    assert!(in_order.is_sorted_by(|a, b| a < b), "{now:?}");
+    assert_eq!(in_order[0], 0);
     OutputManagerClient::apply(&socket, "HEADLESS-5", OutputChange::Scale(1.75));
     let now = wait_for("the next change to be saved", || {
         let now = read();
