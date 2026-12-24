@@ -396,16 +396,16 @@ fn no_call_waits_for_what_another_one_waits_for() {
         let bus = bus.and_then(|bus| bus.method_timeout(Duration::from_secs(10)).build());
         bus.expect("a client")
     };
-    let waits = ["Lock", "IsLocked"].map(|member| {
+    let locks = count(&logind, &LogindCall::Lock);
+    let waits = ["IsLocked", "Lock"].map(|member| {
         let client = client();
         std::thread::spawn(move || {
             let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
             let _ = client.call_method(name, SESSION_PATH, iface, member, &());
         })
     });
-    let locks = count(&logind, &LogindCall::Lock);
     wait_for("the lock is not taken", || {
-        count(&logind, &LogindCall::Lock) > locks || start.elapsed() > Duration::from_secs(1)
+        count(&logind, &LogindCall::Lock) > locks
     });
     let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
     let until = Expiry::of_now();
