@@ -14,75 +14,20 @@
 //! `None`, and this test **skips visibly** rather than failing — so the
 //! workspace test gate stays green on machines (and CI images) without it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Serializes the real-Xwayland end-to-end tests. Each one boots a full
-/// headless compositor *and* a lazily-spawned `Xwayland` process (plus, in some
-/// cases, extra Wayland clients); running many of those concurrently under the
-/// default multi-threaded test runner starves the slower boots and a window can
-/// miss its poll deadline. These tests are inherently heavyweight and
-/// integration-shaped, so serialize them here rather than relying on the caller
-/// passing `--test-threads=1`: **every** test body takes this guard as its first
-/// act (after the cheap `Xwayland`-on-`PATH` skip check, which touches no
-/// compositor), so at most one compositor+Xwayland is ever live at a time
-/// regardless of how many test threads the harness spawns. The guard is dropped
-/// last (declared first), after each test's `Compositor` has been dropped and its
-/// thread joined, so there is no teardown overlap between consecutive tests.
-///
-/// This makes the suite reliable under the stated gate
-/// `cargo test -p icedtea-compositor --test xwayland` at any `--test-threads`.
-/// The remaining sensitivity is to *cross-binary* CPU contention (a full
-/// `cargo test -p icedtea-compositor` runs this binary alongside the others),
-/// which only slows a boot, never corrupts one; the generous [`map_timeout`]
-/// below absorbs that. Poisoning is ignored: a panicking test must not cascade
-/// into spurious failures of the rest.
-static X11_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// The deadline the heavyweight tests give a freshly-mapped X11 window to reach
-/// the compositor's model. Deliberately generous (well past the ~1s a warm boot
-/// needs): a real-Xwayland boot under cross-binary CPU contention — the other
-/// `icedtea-compositor` test binaries running alongside this one during a
-/// package-wide `cargo test` — can take several seconds, and a too-tight
-/// deadline here is exactly what turned that slowness into the flaky
-/// "the managed X11 window never entered the model" failures. Since the tests
-/// are serialized (see [`X11_TEST_LOCK`]) only one boot is ever in flight, so a
-/// long ceiling costs nothing on the happy path — a mapped window is observed in
-/// well under a second — and only ever bites a genuinely stuck one. The
-/// windows that used to miss even this deadline were stuck rather than slow:
-/// wlroots left their `MapRequest` in libxcb's queue until other X traffic came
-/// along, which the `wlr` crate now works around (its `xwm_wake` module).
-/// `ICEDTEA_HARNESS_TIMEOUT_SECS` overrides the base budget, so a saturated
-/// host (a whole-workspace `cargo test` with many binaries in flight) can be
-/// given more room without editing the suite; the floor stays the historical
-/// generous 30 s.
-fn map_timeout() -> Duration {
-    use std::sync::OnceLock;
-    static ONCE: OnceLock<Duration> = OnceLock::new();
-    *ONCE.get_or_init(|| {
-        Duration::from_secs(
-            std::env::var("ICEDTEA_HARNESS_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30)
-                .max(30),
-        )
-    })
-}
-
-fn x11_test_guard() -> MutexGuard<'static, ()> {
-    X11_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+#[path = "support/x11.rs"]
+mod x11;
 
 use icedtea_compositor::dbus::DbCommand;
-use icedtea_contract::{Rectangle, WindowId};
+use icedtea_contract::WindowId;
 use icedtea_harness::{
-    Compositor, DataControlClient, OutputChange, OutputManagerClient, SessionLockClient,
-    TestClient, VirtualPointerClient, advertised_globals,
+    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
+    advertised_globals,
 };
+use x11::*;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -103,37 +48,6 @@ const NET_WM_MOVERESIZE_MOVE: u32 = 8;
 /// configured to a content rect this much shorter than its frame, which is the
 /// non-vacuous, end-to-end proof that the X11 window really is decorated.
 const TITLE_BAR_HEIGHT: u16 = 28;
-
-/// The `WM_CLASS` "res_class" the test window sets — what the compositor maps
-/// to a Wayland `app_id`.
-const WINDOW_CLASS: &str = "IcedteaSpikeClass";
-/// The `WM_CLASS` "res_name" (instance) — the `app_id` fallback.
-const WINDOW_INSTANCE: &str = "icedtea-spike";
-/// The window title (`WM_NAME`/`_NET_WM_NAME`).
-const WINDOW_TITLE: &str = "Icedtea Spike Window";
-
-/// Whether an `Xwayland` binary is on this host at all. A belt-and-braces
-/// companion to the `DISPLAY == None` skip: if `Xwayland` is missing the
-/// compositor never advertises a display anyway, but checking `PATH` first
-/// gives a clearer skip message.
-fn xwayland_on_path() -> bool {
-    let present = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join("Xwayland").is_file()))
-        .unwrap_or(false);
-    // Review finding #10: every test in this file returns early (reported as a
-    // green PASS) when the `Xwayland` binary is absent, so on a runner without
-    // it the whole suite is a silent no-op that verifies none of the feature.
-    // Set `REQUIRE_XWAYLAND=1` (in CI, where Xwayland IS installed) to turn that
-    // silent skip into a loud failure, so a broken provisioning step can never
-    // masquerade as a passing X11 suite.
-    if !present && std::env::var_os("REQUIRE_XWAYLAND").is_some() {
-        panic!(
-            "REQUIRE_XWAYLAND is set but the `Xwayland` binary is not on PATH; \
-             the X11 end-to-end suite cannot run and must not be reported as passing"
-        );
-    }
-    present
-}
 
 #[test]
 fn one_managed_x11_window_maps_into_the_window_model() {
@@ -949,115 +863,6 @@ fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
     let windows = comp.snapshot().windows;
     let focused: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
     assert_eq!(focused, [before]);
-}
-
-/// A client of either kind has its output move, get smaller, and move back. An X11 one is told
-/// where it is each time.
-// Mutation check: do not have the windows follow.
-#[test]
-fn windows_follow_their_output_that_is_moved() {
-    let _x11_guard = x11_test_guard();
-    icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
-    if !xwayland_on_path() {
-        eprintln!("SKIP: Xwayland is not installed on this host");
-        return;
-    }
-    let comp = Compositor::spawn();
-    let Some(display) = comp.xwayland_display() else {
-        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
-        return;
-    };
-    let (conn, screen_num) = connect_with_retry(&display);
-    let screen = conn.setup().roots[screen_num].clone();
-    let win = map_managed_x11(&conn, &screen, 400, 300);
-    let x11 = poll_for_window(&comp, map_timeout()).expect("no window").id;
-    let wayland = TestClient::map_toplevel(&comp.socket, "follows.app", "Follows");
-    comp.settle();
-    let geometry = |id| {
-        let windows = comp.snapshot().windows;
-        windows.iter().find(|w| w.id == id).expect("gone").geometry
-    };
-    let windows = comp.snapshot().windows;
-    let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
-    assert_eq!(ids.len(), 2, "{windows:?}");
-    let place = || {
-        let geometry = conn.get_geometry(win).expect("ask").reply();
-        let geometry = geometry.expect("a reply");
-        (i32::from(geometry.x), i32::from(geometry.y))
-    };
-    let before: Vec<_> = ids.iter().map(|id| geometry(*id)).collect();
-    let (x11_before, place_before) = (geometry(x11), place());
-
-    let outputs = || OutputManagerClient::outputs(&comp.socket);
-    let (x, y) = (before[0].x, before[0].y);
-    let (home, others): (Vec<_>, Vec<_>) = outputs().into_iter().partition(|output| {
-        let (left, top) = output.position;
-        (left..left + 1280).contains(&x) && (top..top + 720).contains(&y)
-    });
-    let (home, other) = (&home[0], &others[0]);
-    let position = |name: &str| {
-        let outputs = outputs();
-        let output = outputs.iter().find(|output| output.name == name);
-        output.expect("it is there").position
-    };
-    let apply = |name: &str, change| {
-        OutputManagerClient::apply(&comp.socket, name, change);
-        comp.settle();
-    };
-    let is_told = || {
-        let (dx, dy) = (
-            geometry(x11).x - x11_before.x,
-            geometry(x11).y - x11_before.y,
-        );
-        let is = |place: &x11rb::protocol::xproto::GetGeometryReply| {
-            let expected = (place_before.0 + dx, place_before.1 + dy);
-            (i32::from(place.x), i32::from(place.y)) == expected
-        };
-        assert!(
-            poll_x_geometry(&conn, win, map_timeout(), is),
-            "{:?}",
-            place()
-        );
-    };
-    // X11 has no clicks for a window at a negative place, so there is none.
-    let (left, top) = home.position;
-    apply(&other.name, OutputChange::Move(left - 1280, top - 300));
-    assert_eq!(position(&other.name), (0, 0));
-    assert_eq!(position(&home.name), (1280, 300));
-    for (id, before) in ids.iter().zip(&before) {
-        let (x, y) = (before.x - left + 1280, before.y - top + 300);
-        assert_eq!(geometry(*id), Rectangle { x, y, ..*before });
-    }
-    is_told();
-    apply(&home.name, OutputChange::Resize(420, 340));
-    for id in &ids {
-        let is = geometry(*id);
-        assert!(is.x >= 1280 && is.y >= 300 && is.x < 1700, "{is:?}");
-        assert!(is.width > 420 || is.x + is.width <= 1700, "{is:?}");
-        assert!(is.height > 340 || is.y + is.height <= 640, "{is:?}");
-    }
-    is_told();
-    apply(&home.name, OutputChange::Move(0, 300));
-    is_told();
-    wayland.detach();
-}
-
-/// A tool that has its own layout may ask for it whenever it is told of another one, which is
-/// always so for one that starts above 0,0.
-///
-/// Mutation check: have `output_configuration_applied` not go through `place_outputs`.
-#[test]
-fn a_client_that_wants_negative_places_is_not_told_again_and_again() {
-    icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
-    let comp = Compositor::spawn();
-    let places = [("HEADLESS-1", (0, 0)), ("HEADLESS-2", (200, -768))];
-    assert!(OutputManagerClient::insist(&comp.socket, &places) <= 2);
-    assert_eq!(OutputManagerClient::insist(&comp.socket, &places), 1);
-    let outputs = OutputManagerClient::outputs(&comp.socket);
-    let mut outputs: Vec<_> = outputs.into_iter().map(|o| (o.name, o.position)).collect();
-    outputs.sort();
-    let expected = [("HEADLESS-1", (0, 768)), ("HEADLESS-2", (200, 0))];
-    assert_eq!(outputs, expected.map(|(name, at)| (name.to_owned(), at)));
 }
 
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
@@ -2068,29 +1873,6 @@ fn poll_named_window(
     None
 }
 
-/// Poll the X server's own record of `win`'s geometry (updated by the xwm when
-/// the compositor configures the surface) until `pred` holds or the timeout
-/// elapses. This is what makes the SSD and maximize assertions non-vacuous:
-/// the geometry the client actually ended up with, not just the model's.
-fn poll_x_geometry(
-    conn: &impl Connection,
-    win: u32,
-    timeout: Duration,
-    pred: impl Fn(&x11rb::protocol::xproto::GetGeometryReply) -> bool,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(cookie) = conn.get_geometry(win)
-            && let Ok(reply) = cookie.reply()
-            && pred(&reply)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
 /// Poll the snapshot until it holds a window with `id` for which `pred` holds,
 /// returning that window.
 fn poll_snapshot_window(
@@ -2143,60 +1925,6 @@ fn wait_for_xwayland_ready(
     pair
 }
 
-/// Connect an X11 client to `display`, retrying briefly to absorb the lazy
-/// `Xwayland` exec. Panics with a clear message if it never comes up.
-fn connect_with_retry(display: &str) -> (x11rb::rust_connection::RustConnection, usize) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut last_err = None;
-    while Instant::now() < deadline {
-        match x11rb::connect(Some(display)) {
-            Ok(pair) => return pair,
-            Err(err) => {
-                last_err = Some(format!("{err:?}"));
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-    panic!("could not connect an X11 client to {display}: {last_err:?}");
-}
-
-/// Poll the compositor snapshot until it holds a managed window, returning it.
-fn poll_for_window(comp: &Compositor, timeout: Duration) -> Option<icedtea_contract::WindowInfo> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(window) = comp.snapshot().windows.into_iter().next() {
-            return Some(window);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
-}
-
-/// Poll the snapshot until `pred` holds or the timeout elapses.
-fn poll_until(
-    comp: &Compositor,
-    timeout: Duration,
-    pred: impl Fn(&icedtea_contract::Snapshot) -> bool,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred(&comp.snapshot()) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-/// Intern an atom, panicking with a clear message on failure.
-fn intern(conn: &impl Connection, name: &[u8]) -> Atom {
-    conn.intern_atom(false, name)
-        .expect("intern_atom request")
-        .reply()
-        .expect("intern_atom reply")
-        .atom
-}
-
 /// Read the X window's current `_NET_WM_STATE` atom list (empty on any miss --
 /// the property is absent until the xwm first writes it).
 fn read_net_wm_state(conn: &impl Connection, win: u32, state_atom: Atom) -> Vec<Atom> {
@@ -2226,71 +1954,6 @@ fn poll_net_wm_state(
         std::thread::sleep(Duration::from_millis(100));
     }
     false
-}
-
-/// Create, identify (WM_CLASS/WM_NAME) and map one managed (non-override-
-/// redirect) top-level X11 window of `w`x`h`, returning its X id. The class is
-/// a non-CSD one, so `decoration::has_ssd` decorates it -- the same setup the
-/// M1/M2 tests use, factored out for the arm-specific tests below.
-fn map_managed_x11(
-    conn: &impl Connection,
-    screen: &x11rb::protocol::xproto::Screen,
-    w: u16,
-    h: u16,
-) -> u32 {
-    map_managed_x11_asking(conn, screen, w, h, &[])
-}
-
-/// [`map_managed_x11`], of a window whose `_NET_WM_STATE` is `state` from before it
-/// is mapped: that is how an X11 client asks to start out maximized, say.
-fn map_managed_x11_asking(
-    conn: &impl Connection,
-    screen: &x11rb::protocol::xproto::Screen,
-    w: u16,
-    h: u16,
-    state: &[&[u8]],
-) -> u32 {
-    let win = conn.generate_id().expect("generate X11 window id");
-    conn.create_window(
-        COPY_DEPTH_FROM_PARENT,
-        win,
-        screen.root,
-        0,
-        0,
-        w,
-        h,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new().background_pixel(screen.white_pixel),
-    )
-    .expect("create X11 window");
-    let wm_class = format!("{WINDOW_INSTANCE}\0{WINDOW_CLASS}\0");
-    conn.change_property8(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        wm_class.as_bytes(),
-    )
-    .expect("set WM_CLASS");
-    conn.change_property8(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        WINDOW_TITLE.as_bytes(),
-    )
-    .expect("set WM_NAME");
-    if !state.is_empty() {
-        let state: Vec<Atom> = state.iter().map(|name| intern(conn, name)).collect();
-        let property = intern(conn, b"_NET_WM_STATE");
-        conn.change_property32(PropMode::REPLACE, win, property, AtomEnum::ATOM, &state)
-            .expect("set _NET_WM_STATE");
-    }
-    conn.map_window(win).expect("map X11 window");
-    conn.flush().expect("flush");
-    win
 }
 
 /// Send an EWMH `_NET_WM_MOVERESIZE` client message to the root, "move" or another `direction`,
@@ -3148,4 +2811,20 @@ fn is_valid_display_name(name: &str) -> bool {
     };
     let digits = rest.split('.').next().unwrap_or("");
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Poll the snapshot until `pred` holds or the timeout elapses.
+fn poll_until(
+    comp: &Compositor,
+    timeout: Duration,
+    pred: impl Fn(&icedtea_contract::Snapshot) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred(&comp.snapshot()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
