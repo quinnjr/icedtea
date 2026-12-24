@@ -18,6 +18,9 @@ systemctl --user --quiet is-active icedtea-session.target || {
     systemctl --user import-environment XDG_SESSION_TYPE XDG_SESSION_ID || true
     # The manager may still have the one of an earlier login, which is gone.
     [ -n "${XDG_SESSION_ID:-}" ] || systemctl --user unset-environment XDG_SESSION_ID || true
+    # The word of the logout that ended the last one, which may have been in this same login. The
+    # daemon would take the new compositor for the last one, back after a crash.
+    rm -f "$XDG_RUNTIME_DIR/icedtea-session-Quit.lock" || true
 }
 
 # What the last session gave up on starts with a clean count: a compositor that

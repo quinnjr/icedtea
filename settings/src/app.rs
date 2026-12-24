@@ -1042,8 +1042,11 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
     let position = m
         .displays
         .selected
-        .and_then(|i| m.displays.edits.get(i))
-        .and_then(|e| e.position)
+        .and_then(|i| {
+            crate::pages::displays::state::edits(&m.displays)
+                .get(i)?
+                .position
+        })
         .map_or_else(|| "none".to_string(), |(x, y)| format!("{x} {y}"));
     let selected = m
         .displays
@@ -3029,7 +3032,6 @@ pub(crate) mod tests {
         );
         assert!(m.outputs_available);
         assert_eq!(m.displays.heads.len(), 1);
-        assert_eq!(m.displays.edits.len(), 1);
         assert_eq!(m.displays.selected, Some(0));
     }
 
@@ -3059,8 +3061,7 @@ pub(crate) mod tests {
         let (mut m, _dir, _workers) = model();
         let is_edited = |m: &SettingsModel| crate::pages::displays::state::is_edited(&m.displays);
         m.displays.heads = vec![head("DP-1")];
-        m.displays.edits = vec![crate::pages::displays::state::baseline_edit(&head("DP-1"))];
-        m.displays.edits[0].position = Some((640, 480));
+        crate::pages::displays::state::place(&mut m.displays, 0, (640, 480));
         m.displays_in_flight = true;
         update(
             &mut m,
@@ -3071,7 +3072,7 @@ pub(crate) mod tests {
         assert_eq!(m.displays_status, "Test succeeded");
 
         m.displays_in_flight = true;
-        m.displays.submitted = Some(m.displays.edits.clone());
+        m.displays.submitted = Some(m.displays.wishes.clone());
         update(
             &mut m,
             Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: false })),
@@ -3288,7 +3289,6 @@ pub(crate) mod tests {
     fn the_state_report_lines_carry_the_displays_model() {
         let (mut m, _workers) = test_model();
         m.displays.heads = Vec::new();
-        m.displays.edits = Vec::new();
         m.displays.selected = None;
         let none = super::state_report_lines(&m);
         assert!(none.iter().any(|l| l == "state displays.selected none"));
@@ -3310,10 +3310,9 @@ pub(crate) mod tests {
             scale: 1.0,
             transform: 0,
         };
-        m.displays.edits = vec![crate::pages::displays::state::baseline_edit(&head)];
         m.displays.heads = vec![head];
         m.displays.selected = Some(0);
-        m.displays.edits[0].position = Some((1920, -180));
+        crate::pages::displays::state::place(&mut m.displays, 0, (1920, -180));
         let lines = super::state_report_lines(&m);
         assert!(
             lines

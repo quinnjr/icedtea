@@ -18,7 +18,6 @@ use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
 };
-use crate::pages::displays_canvas::{self, Rect};
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -32,8 +31,12 @@ pub const SCALE_DIGITS: u32 = 2;
 
 /// The selected head's index, or `None` when there is no live selection.
 fn selection(st: &DisplaysState) -> Option<usize> {
-    st.selected
-        .filter(|&i| i < st.heads.len() && i < st.edits.len())
+    st.selected.filter(|&i| i < st.heads.len())
+}
+
+/// What the page shows of the selected head.
+fn shown(st: &DisplaysState) -> Option<HeadEdit> {
+    selection(st).map(|idx| state::edits(st).swap_remove(idx))
 }
 
 /// Recompute `res_options` / `refresh_options` for the current selection.
@@ -47,10 +50,10 @@ pub fn repopulate(st: &mut DisplaysState) {
         return;
     };
     let modes = st.heads[idx].modes.clone();
-    let edit = st.edits[idx].clone();
+    let mode = state::edits(st)[idx].mode;
 
     let res_options = distinct_resolutions(&modes);
-    let (cur_w, cur_h) = edit.mode.map_or((0, 0), |m| (m.width, m.height));
+    let (cur_w, cur_h) = mode.map_or((0, 0), |m| (m.width, m.height));
     let res_sel = res_options
         .iter()
         .position(|&(w, h)| w == cur_w && h == cur_h)
@@ -83,8 +86,8 @@ pub fn refresh_labels(st: &DisplaysState) -> Vec<String> {
 /// The resolution dropdown's selected index; `0` when the edit names none.
 #[must_use]
 pub fn resolution_index(st: &DisplaysState) -> usize {
-    let Some(idx) = selection(st) else { return 0 };
-    let (w, h) = st.edits[idx].mode.map_or((0, 0), |m| (m.width, m.height));
+    let Some(edit) = shown(st) else { return 0 };
+    let (w, h) = edit.mode.map_or((0, 0), |m| (m.width, m.height));
     st.res_options
         .iter()
         .position(|&(ow, oh)| ow == w && oh == h)
@@ -94,8 +97,8 @@ pub fn resolution_index(st: &DisplaysState) -> usize {
 /// The refresh dropdown's selected index; `0` when the edit names none.
 #[must_use]
 pub fn refresh_index(st: &DisplaysState) -> usize {
-    let Some(idx) = selection(st) else { return 0 };
-    let r = st.edits[idx].mode.map_or(0, |m| m.refresh_mhz);
+    let Some(edit) = shown(st) else { return 0 };
+    let r = edit.mode.map_or(0, |m| m.refresh_mhz);
     st.refresh_options.iter().position(|&o| o == r).unwrap_or(0)
 }
 
@@ -103,8 +106,8 @@ pub fn refresh_index(st: &DisplaysState) -> usize {
 /// `wl_output.transform` values (state.rs finding #8).
 #[must_use]
 pub fn transform_index(st: &DisplaysState) -> usize {
-    let Some(idx) = selection(st) else { return 0 };
-    let t = st.edits[idx].transform.unwrap_or(0);
+    let Some(edit) = shown(st) else { return 0 };
+    let t = edit.transform.unwrap_or(0);
     TRANSFORM_VALUES.iter().position(|&v| v == t).unwrap_or(0)
 }
 
@@ -115,38 +118,35 @@ pub fn reads_as(scale: f64) -> f64 {
     (scale * shown).round() / shown
 }
 
-/// The scale that is meant by `value` for the head `idx`. The protocol has it in parts of 256.
+/// The scale that is meant by `value` for `head`. The protocol has it in parts of 256.
 ///
 /// One that reads like what is on is that: the spinner does not show all of the digits.
-fn scale_of(st: &DisplaysState, idx: usize, value: f64) -> f64 {
-    let is = st.heads[idx].scale;
-    match reads_as(value) == reads_as(is) {
-        true => is,
+#[must_use]
+pub fn scale_of(head: &Head, value: f64) -> f64 {
+    match reads_as(value) == reads_as(head.scale) {
+        true => head.scale,
         false => (value * 256.0).round() / 256.0,
     }
 }
 
-/// The scale spinner's value; `1.0` when the edit names none.
+/// The scale spinner's value; `1.0` with no selection.
 ///
-/// It is what was typed for as long as that is the scale: given anything else, the spinner
+/// It is what was typed for as long as that is not applied: given anything else, the spinner
 /// writes that out over a number that is not typed to its end.
 #[must_use]
 pub fn scale_value(st: &DisplaysState) -> f64 {
     let Some(idx) = selection(st) else { return 1.0 };
-    let scale = st.edits[idx].scale.unwrap_or(1.0);
-    let typed = st.typed.filter(|(head, _)| *head == idx);
-    let typed = typed.map(|(_, value)| value);
-    typed
-        .filter(|value| scale_of(st, idx, *value) == scale)
-        .unwrap_or_else(|| reads_as(scale))
+    let head = &st.heads[idx];
+    let typed = st.wishes.heads.get(&head.name).and_then(|wish| wish.scale);
+    typed.unwrap_or_else(|| reads_as(head.scale))
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected.
 #[must_use]
 pub fn position_text(st: &DisplaysState) -> String {
-    match selection(st) {
-        Some(idx) => {
-            let (x, y) = st.edits[idx].position.unwrap_or((0, 0));
+    match shown(st) {
+        Some(edit) => {
+            let (x, y) = edit.position.unwrap_or((0, 0));
             format!("{x}, {y}")
         }
         None => "\u{2014}".to_string(),
@@ -159,7 +159,7 @@ pub fn position_text(st: &DisplaysState) -> String {
 pub fn view(m: &SettingsModel) -> View<Msg> {
     let st = &m.displays;
     let live = selection(st).is_some();
-    let enabled = selection(st).is_some_and(|i| st.edits[i].enabled);
+    let enabled = shown(st).is_some_and(|edit| edit.enabled);
 
     let res_labels = resolution_labels(st);
     let res_refs: Vec<&str> = res_labels.iter().map(String::as_str).collect();
@@ -229,133 +229,10 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
 }
 
 /// Toggle the selected head's `enabled` flag.
-///
-/// Enabling a head whose edit names no mode would leave it unplaceable on the
-/// canvas and applied at a mode the user never saw, so it adopts the head's
-/// default mode (state.rs finding #9).
 pub fn set_enabled(st: &mut DisplaysState, on: bool) {
     let Some(idx) = selection(st) else { return };
-    st.edits[idx].enabled = on;
-    if on && st.edits[idx].mode.is_none() {
-        let default_mode = st.heads.get(idx).and_then(state::default_mode_for);
-        if default_mode.is_some() {
-            st.edits[idx].mode = default_mode;
-        }
-    }
+    st.wish(idx).enabled = Some(on);
     repopulate(st);
-}
-
-/// Make a `change` to the size of the head `idx`, and have the others keep to its edges.
-fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)) {
-    let before = state::enabled_rects(st);
-    let placed = st.placed.take().filter(|placed| placed.0 == before.0);
-    let placed = placed.unwrap_or(before);
-    change(&mut st.edits[idx]);
-    let (heads, now) = state::enabled_rects(st);
-    // It had no size before.
-    if heads != placed.0 {
-        return;
-    }
-    let places = displays_canvas::arranged(&placed.1, &now);
-    for ((head, now), place) in heads.into_iter().zip(now).zip(places) {
-        if (now.x, now.y) != (place.x, place.y) {
-            st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
-        }
-    }
-    st.placed = Some(placed);
-}
-
-/// Take back all of the edits that is as in `refused`, which was applied in vain. What was
-/// changed since is not.
-///
-/// If the user has placed any head since, or switched one and then changed a size, the
-/// arrangement is as it was then, and else that of what is on. A head that is not in it goes
-/// where it is, or beside the others if one is there now.
-pub fn take_back(st: &mut DisplaysState, refused: &[HeadEdit]) {
-    let live: Vec<HeadEdit> = st.heads.iter().map(state::baseline_edit).collect();
-    let (is, was) = (state::rects_of(&live, &st.heads), state::enabled_rects(st));
-    let placed = st.placed.take().unwrap_or_else(|| was.clone());
-    let placed = match st.placed_before.take().as_ref() == Some(&placed) {
-        true => is.clone(),
-        false => placed,
-    };
-    for ((edit, live), refused) in st.edits.iter_mut().zip(live).zip(refused) {
-        state::rebase(edit, refused, live);
-    }
-    arrange(st, &placed, &is, &was);
-}
-
-/// The heads are told, which are the same ones as before. What the user has not changed of each is
-/// as it is told, and what they have stays. A place counts only if they put a head there: one
-/// that comes of the sizes does so again.
-pub fn follow(st: &mut DisplaysState, heads: &[Head], edits: Vec<HeadEdit>) {
-    let live = |heads: &[Head]| heads.iter().map(state::baseline_edit).collect::<Vec<_>>();
-    // They may be in another order now.
-    let to = |head: &usize| {
-        let name = &st.heads[*head].name;
-        heads.iter().position(|head| head.name == *name)
-    };
-    let moved = |(old, rects): Places| -> Places {
-        let now = old.iter().filter_map(to).zip(rects);
-        now.unzip()
-    };
-    let before = moved(state::rects_of(&live(&st.heads), &st.heads));
-    let was = moved(state::enabled_rects(st));
-    let placed = st.placed.take().map_or_else(|| was.clone(), moved);
-    let is = state::rects_of(&live(heads), heads);
-    st.heads = heads.to_vec();
-    st.edits = edits;
-    let mut own = Places::default();
-    for (head, rect) in placed.0.into_iter().zip(placed.1) {
-        let is_users = find(&before, head).is_none_or(|was| (was.x, was.y) != (rect.x, rect.y));
-        if !is_users {
-            st.edits[head].position = Some((heads[head].x, heads[head].y));
-        }
-        if let Some(rect) = is_users.then_some(rect).or(find(&is, head)) {
-            own.0.push(head);
-            own.1.push(rect);
-        }
-    }
-    arrange(st, &own, &is, &was);
-}
-
-/// Some of the heads, and where each is.
-type Places = (Vec<usize>, Vec<Rect>);
-
-fn find((heads, rects): &Places, head: usize) -> Option<Rect> {
-    let at = heads.iter().position(|other| *other == head)?;
-    Some(rects[at])
-}
-
-/// Have the heads as they were `placed`, with the sizes that they have now. One that was not goes
-/// where it is, or beside the others if one is there. It may lie over one if it does so in what
-/// `is` on, or did in what `was` shown.
-fn arrange(st: &mut DisplaysState, placed: &Places, is: &Places, was: &Places) {
-    let (heads, rects) = state::enabled_rects(st);
-    let now = heads.into_iter().zip(rects);
-    let (known, others): (Vec<_>, Vec<_>) =
-        now.partition(|(head, _)| find(placed, *head).is_some());
-    let before: Vec<Rect> = known.iter().filter_map(|to| find(placed, to.0)).collect();
-    let (heads, now): (Vec<usize>, Vec<Rect>) = known.into_iter().unzip();
-    let places = displays_canvas::arranged(&before, &now);
-    let mut there: Vec<(usize, Rect)> = heads.iter().copied().zip(places).collect();
-    st.placed = others.is_empty().then_some((heads, before));
-    for (head, rect) in others {
-        // The user may have some lie over each other.
-        let is_over = |all, other| match (find(all, head), find(all, other)) {
-            (Some(one), Some(other)) => one.is_over(&other),
-            _ => false,
-        };
-        let is_free = there
-            .iter()
-            .all(|(other, to)| !rect.is_over(to) || is_over(is, *other) || is_over(was, *other));
-        let all: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
-        let beside = displays_canvas::nearest_fit(rect, &all).filter(|_| !is_free);
-        there.push((head, beside.unwrap_or(rect)));
-    }
-    for (head, place) in there {
-        st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
-    }
 }
 
 /// Pick `index` from the resolution list.
@@ -367,19 +244,16 @@ pub fn pick_resolution(st: &mut DisplaysState, index: usize) {
     let Some(&(w, h)) = st.res_options.get(index) else {
         return;
     };
-    let modes = st.heads[idx].modes.clone();
-    let refreshes = refreshes_for(&modes, w, h);
-    let cur = st.edits[idx].mode.map(|m| m.refresh_mhz);
+    let refreshes = refreshes_for(&st.heads[idx].modes, w, h);
+    let cur = state::edits(st)[idx].mode.map(|m| m.refresh_mhz);
     let refresh = cur
         .filter(|r| refreshes.contains(r))
         .or_else(|| refreshes.first().copied())
         .unwrap_or(0);
-    resize(st, idx, |edit| {
-        edit.mode = Some(ModeRequest {
-            width: w,
-            height: h,
-            refresh_mhz: refresh,
-        });
+    st.wish(idx).mode = Some(ModeRequest {
+        width: w,
+        height: h,
+        refresh_mhz: refresh,
     });
     repopulate(st);
 }
@@ -394,12 +268,11 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
     let Some(&r) = st.refresh_options.get(index) else {
         return;
     };
-    if let Some(mode) = st.edits[idx].mode.as_mut() {
-        mode.refresh_mhz = r;
-    } else if let Some(&(w, h)) = st.res_options.first() {
-        st.edits[idx].mode = Some(ModeRequest {
-            width: w,
-            height: h,
+    let size = state::edits(st)[idx].mode.map(|m| (m.width, m.height));
+    if let Some((width, height)) = size.or(st.res_options.first().copied()) {
+        st.wish(idx).mode = Some(ModeRequest {
+            width,
+            height,
             refresh_mhz: r,
         });
     }
@@ -411,15 +284,13 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
 pub fn pick_transform(st: &mut DisplaysState, index: usize) {
     let Some(idx) = selection(st) else { return };
     let transform = TRANSFORM_VALUES.get(index).copied().unwrap_or(0);
-    resize(st, idx, |edit| edit.transform = Some(transform));
+    st.wish(idx).transform = Some(transform);
 }
 
 /// Set the selected head's scale: see [`scale_of`].
 pub fn set_scale(st: &mut DisplaysState, value: f64) {
     let Some(idx) = selection(st) else { return };
-    let scale = scale_of(st, idx, value);
-    st.typed = Some((idx, value));
-    resize(st, idx, |edit| edit.scale = Some(scale));
+    st.wish(idx).scale = Some(value);
 }
 
 #[cfg(test)]
@@ -427,7 +298,7 @@ mod tests {
     use super::*;
     use crate::outputs::ModeRequest;
     use crate::pages::displays::fixtures::{head_with_modes, mode};
-    use crate::pages::displays::state::{DisplaysState, baseline_edit};
+    use crate::pages::displays::state::DisplaysState;
 
     /// A head advertising 1920x1080@60/144 and 1280x720@60.
     fn multi_mode_head() -> Head {
@@ -446,7 +317,6 @@ mod tests {
 
     fn state_with(head: Head) -> DisplaysState {
         let mut st = DisplaysState::new();
-        st.edits = vec![baseline_edit(&head)];
         st.heads = vec![head];
         st.selected = Some(0);
         repopulate(&mut st);
@@ -478,12 +348,12 @@ mod tests {
         assert_eq!(refresh_index(&st), 1, "60 Hz is second, 144 Hz first");
         assert_eq!(transform_index(&st), 0);
 
-        st.edits[0].mode = Some(ModeRequest {
+        st.wish(0).mode = Some(ModeRequest {
             width: 1280,
             height: 720,
             refresh_mhz: 60_000,
         });
-        st.edits[0].transform = Some(6);
+        st.wish(0).transform = Some(6);
         repopulate(&mut st);
         assert_eq!(resolution_index(&st), 1);
         assert_eq!(refresh_index(&st), 0, "720p offers only 60 Hz");
@@ -500,7 +370,7 @@ mod tests {
     fn the_position_text_is_the_edits_position_or_an_em_dash() {
         let mut st = state_with(multi_mode_head());
         assert_eq!(position_text(&st), "0, 0");
-        st.edits[0].position = Some((1920, -180));
+        state::place(&mut st, 0, (1920, -180));
         assert_eq!(position_text(&st), "1920, -180");
         st.selected = None;
         repopulate(&mut st);
@@ -573,8 +443,8 @@ mod tests {
         }
     }
 
-    /// A head that advertises modes but whose edit names none — the state a
-    /// disabled head arrives in.
+    /// A head that advertises modes and has none — the state a disabled head
+    /// arrives in.
     fn mode_less_head() -> Head {
         let mut head = multi_mode_head();
         head.enabled = false;
@@ -584,7 +454,7 @@ mod tests {
 
     /// Contract §2.8 / state.rs finding #9.
     ///
-    /// Mutation check: delete the `default_mode_for` call from `set_enabled`;
+    /// Mutation check: delete the `default_mode_for` call from `state::sized`;
     /// the mode stays `None` and this fails. Also covers the trailing
     /// `repopulate` call: the lists are cleared beforehand, so deleting that
     /// call leaves `res_options`/`refresh_options` empty and this fails.
@@ -592,8 +462,6 @@ mod tests {
     #[test]
     fn enabling_a_mode_less_head_gives_it_a_default_mode() {
         let mut st = state_with(mode_less_head());
-        st.edits[0].mode = None;
-        st.edits[0].enabled = false;
         repopulate(&mut st);
         // Wipe the option lists so only `set_enabled`'s own `repopulate` call
         // can refill them.
@@ -601,9 +469,9 @@ mod tests {
         st.refresh_options.clear();
 
         set_enabled(&mut st, true);
-        assert!(st.edits[0].enabled);
+        assert!(state::edits(&st)[0].enabled);
         assert_eq!(
-            st.edits[0].mode,
+            state::edits(&st)[0].mode,
             Some(ModeRequest {
                 width: 1920,
                 height: 1080,
@@ -620,6 +488,17 @@ mod tests {
         assert_eq!(st.refresh_options, vec![144_000, 60_000]);
     }
 
+    /// One that is on and has none of its modes keeps what it has.
+    // Mutation check: give each head without a mode the default one.
+    #[test]
+    fn only_a_head_that_is_switched_on_gets_a_mode() {
+        let mut head = multi_mode_head();
+        head.current_mode = None;
+        let mut st = state_with(head);
+        set_scale(&mut st, 2.0);
+        assert_eq!(state::edits(&st)[0].mode, None);
+    }
+
     /// Mutation check: have `pick_resolution` always take `refreshes.first()`;
     /// the retained-144 assertion fails. Also covers the trailing
     /// `repopulate` call: deleting it leaves `refresh_options` at the stale
@@ -628,7 +507,7 @@ mod tests {
     #[test]
     fn picking_a_resolution_keeps_the_refresh_when_it_is_offered() {
         let mut st = state_with(multi_mode_head());
-        st.edits[0].mode = Some(ModeRequest {
+        st.wish(0).mode = Some(ModeRequest {
             width: 1920,
             height: 1080,
             refresh_mhz: 144_000,
@@ -636,11 +515,14 @@ mod tests {
         repopulate(&mut st);
         // Re-pick 1920x1080: 144 Hz is still offered, so it survives.
         pick_resolution(&mut st, 0);
-        assert_eq!(st.edits[0].mode.map(|m| m.refresh_mhz), Some(144_000));
+        assert_eq!(
+            state::edits(&st)[0].mode.map(|m| m.refresh_mhz),
+            Some(144_000)
+        );
         // Pick 1280x720, which offers only 60 Hz: the highest is taken.
         pick_resolution(&mut st, 1);
         assert_eq!(
-            st.edits[0].mode,
+            state::edits(&st)[0].mode,
             Some(ModeRequest {
                 width: 1280,
                 height: 720,
@@ -658,7 +540,7 @@ mod tests {
     /// state.rs finding #14: a refresh pick on a mode-less head synthesizes a
     /// whole mode from the first resolution rather than being dropped.
     ///
-    /// Mutation check: delete the `else if` branch of `pick_refresh`; the mode
+    /// Mutation check: take only the mode's own size in `pick_refresh`; the mode
     /// stays `None` and this fails. Also covers the trailing `repopulate`
     /// call: the option lists are forced to look like only 1280x720 was ever
     /// offered before the pick, so only `pick_refresh`'s own `repopulate` call
@@ -668,7 +550,6 @@ mod tests {
     #[test]
     fn picking_a_refresh_on_a_mode_less_head_synthesizes_a_mode() {
         let mut st = state_with(mode_less_head());
-        st.edits[0].mode = None;
         repopulate(&mut st);
         // With no mode the refresh list is built for the first resolution;
         // force that resolution to 1280x720 so the eventual synthesized mode
@@ -679,7 +560,7 @@ mod tests {
 
         pick_refresh(&mut st, 0);
         assert_eq!(
-            st.edits[0].mode,
+            state::edits(&st)[0].mode,
             Some(ModeRequest {
                 width: 1280,
                 height: 720,
@@ -708,14 +589,14 @@ mod tests {
     #[test]
     fn picking_an_out_of_range_resolution_or_refresh_is_a_no_op() {
         let mut st = state_with(multi_mode_head());
-        let before_edit = st.edits[0].clone();
+        let before_edit = state::edits(&st);
         let before_res = st.res_options.clone();
         let before_refresh = st.refresh_options.clone();
 
         pick_resolution(&mut st, 99);
         pick_refresh(&mut st, 99);
 
-        assert_eq!(st.edits[0], before_edit, "the edit is untouched");
+        assert_eq!(state::edits(&st), before_edit, "the edit is untouched");
         assert!(!state::is_edited(&st), "an ignored pick is not an edit");
         assert_eq!(st.res_options, before_res);
         assert_eq!(st.refresh_options, before_refresh);
@@ -729,14 +610,18 @@ mod tests {
     fn picking_a_transform_writes_a_raw_wl_output_value() {
         let mut st = state_with(multi_mode_head());
         pick_transform(&mut st, 5);
-        assert_eq!(st.edits[0].transform, Some(TRANSFORM_VALUES[5]));
+        assert_eq!(state::edits(&st)[0].transform, Some(TRANSFORM_VALUES[5]));
         pick_transform(&mut st, 9);
-        assert_eq!(st.edits[0].transform, Some(0), "out of range falls back");
+        assert_eq!(
+            state::edits(&st)[0].transform,
+            Some(0),
+            "out of range falls back"
+        );
     }
 
     /// Each of the controls that give an output another size. One that is off has no place among
     /// the others, neither the one that is changed nor another.
-    // Mutation checks: have either control set its value alone; go by all heads.
+    // Mutation checks: have the neighbours stay; give one that is off its size.
     #[test]
     fn the_neighbours_go_along_with_each_control() {
         type Change = fn(&mut DisplaysState);
@@ -748,22 +633,24 @@ mod tests {
         for (change, edge) in changes {
             for off in [None, Some(0), Some(1)] {
                 let mut st = state_with(multi_mode_head());
-                for x in [1920, 3840] {
+                for (name, x) in [("DP-2", 1920), ("DP-3", 3840)] {
                     let mode = vec![mode(1920, 1080, 60_000, true)];
-                    let head = head_with_modes("DP-2", mode, x, 0, true);
-                    st.edits.push(baseline_edit(&head));
+                    let head = head_with_modes(name, mode, x, 0, true);
                     st.heads.push(head);
                 }
                 if let Some(off) = off {
-                    st.edits[off].enabled = false;
+                    st.wish(off).enabled = Some(false);
                 }
                 change(&mut st);
-                let places: Vec<_> = st.edits.iter().filter_map(|edit| edit.position).collect();
+                let places: Vec<_> = state::edits(&st)
+                    .iter()
+                    .filter_map(|edit| edit.position)
+                    .collect();
                 let expected = match off {
                     None => [(0, 0), (edge, 0), (edge + 1920, 0)],
                     Some(0) => [(0, 0), (1920, 0), (3840, 0)],
-                    // The last one is next to none.
-                    _ => [(0, 0), (1920, 0), (3840, 0)],
+                    // The one that is off keeps its place between them.
+                    _ => [(0, 0), (edge, 0), (edge + 1920, 0)],
                 };
                 assert_eq!(places, expected, "{off:?}");
             }
@@ -775,7 +662,7 @@ mod tests {
     fn setting_a_scale_writes_it_and_dirties_the_page() {
         let mut st = state_with(multi_mode_head());
         set_scale(&mut st, 1.75);
-        assert_eq!(st.edits[0].scale, Some(1.75));
+        assert_eq!(state::edits(&st)[0].scale, Some(1.75));
         assert!(state::is_edited(&st));
     }
 

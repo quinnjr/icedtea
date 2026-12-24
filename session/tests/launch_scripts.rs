@@ -279,6 +279,8 @@ fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
     let dir = tmpdir(tag);
     let runtime = dir.join("runtime");
     fs::create_dir_all(&runtime).expect("runtime dir");
+    let logout = runtime.join("icedtea-session-Quit.lock");
+    fs::write(&logout, "c1 :1.5").expect("write");
     let tools = dir.join("bin");
     fs::create_dir_all(&tools).expect("tools dir");
     let recorded = dir.join("systemctl.argv");
@@ -309,6 +311,8 @@ fn session_start(tag: &str, is_running: bool, id: Option<&str>) -> String {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // One that runs may yet have to be told of its lost logout. A new one has none.
+    assert_eq!(logout.exists(), is_running, "{tag}");
     let argv = fs::read_to_string(&recorded).expect("systemctl was called");
     let _ = fs::remove_dir_all(&dir);
     argv

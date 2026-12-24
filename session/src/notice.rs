@@ -241,12 +241,13 @@ impl Notice {
         });
     }
 
-    /// Why there is nothing to lock with, if the user is told.
-    pub(crate) fn why_no_locker(&self) -> Option<String> {
+    /// Why there is nothing to lock with, if the user is told, and whether that is so for as long
+    /// as nobody changes the settings. While they cannot be read, they may come at any time.
+    pub(crate) fn why_no_locker(&self) -> Option<(String, bool)> {
         let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
         let worst = now.worst().filter(|_| self.tell.get().is_some())?;
         let is_that = worst.trouble.is_with_policy() && worst.trouble.title() == NOT_LOCKED;
-        is_that.then_some(worst.text)
+        is_that.then_some((worst.text, worst.trouble != Trouble::NoPolicy))
     }
 
     /// `change` also returns whether to tell the user of what they were told of before.
@@ -389,23 +390,14 @@ pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     show(&bus, Some(note), 0).map(|_| ())
 }
 
-/// The same once there is somebody to show it, and until the user has dismissed it: there may be
-/// no screen yet. This does not wait for that.
+/// The same, and it stays until the user has dismissed it: they may not be there yet.
 ///
 /// # Errors
 ///
-/// When there cannot be a thread that does.
-pub fn tell_undone_later(member: &str, undone: Undone) -> std::io::Result<()> {
+/// When it does not, or there is none.
+pub fn tell_undone_until_seen(member: &str, undone: Undone) -> zbus::Result<()> {
     let note = Note::of_undone(member, undone, true);
-    std::thread::Builder::new()
-        .name("icedtea-session-undone".to_string())
-        .spawn(move || {
-            while let Err(err) = open().and_then(|bus| show(&bus, Some(note.clone()), 0)) {
-                tracing::warn!(%err, title = note.title, "cannot tell the user; trying again");
-                std::thread::sleep(RETRY);
-            }
-        })?;
-    Ok(())
+    show(&open()?, Some(note), 0).map(|_| ())
 }
 
 /// How long to wait for the word of a notification daemon that a notification is shown.
@@ -569,6 +561,25 @@ mod tests {
         assert!(more.is_err(), "it was shown: {more:?}");
         troubles.send(Some(Trouble::NotLocking)).expect("send");
         assert_eq!(next(), (5, Some(Trouble::NotLocking), 7));
+    }
+
+    /// Whoever asks for a lock learns why there is none, and need not wait, unless the settings
+    /// may yet come.
+    // Mutation checks: wait for any of them, or for none.
+    #[test]
+    fn why_there_is_no_locker_ends_the_wait_unless_it_may_yet_come() {
+        for trouble in Trouble::ALL {
+            let notice = Notice::default();
+            notice.tell_with(Box::new(|_| {}));
+            notice.begin(trouble, true);
+            let why = notice.why_no_locker().map(|(_, is_final)| is_final);
+            let expected = match trouble {
+                Trouble::NoLocker | Trouble::LockerDamaged => Some(true),
+                Trouble::NoPolicy => Some(false),
+                _ => None,
+            };
+            assert_eq!(why, expected, "{trouble:?}");
+        }
     }
 
     /// Every two troubles, begun in both orders and ended in both: the more serious one

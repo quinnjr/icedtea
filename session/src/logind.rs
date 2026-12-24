@@ -227,8 +227,9 @@ pub trait Logind {
         INHIBIT_DELAY_MAX
     }
     fn lock(&self) -> io::Result<()>;
-    /// Why nothing locks when it is asked for, if the user is told so each time.
-    fn why_not_locked(&self) -> Option<String> {
+    /// Why nothing locks when it is asked for, if the user is told so each time, and whether there
+    /// is no use in waiting for it.
+    fn why_not_locked(&self) -> Option<(String, bool)> {
         None
     }
     fn unlock(&self) -> io::Result<()>;

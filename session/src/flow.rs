@@ -383,7 +383,7 @@ impl Logind for SureLogind {
         Ok(())
     }
 
-    fn why_not_locked(&self) -> Option<String> {
+    fn why_not_locked(&self) -> Option<(String, bool)> {
         self.notice.why_no_locker()
     }
 
@@ -863,7 +863,7 @@ impl LockFlow {
             }
             if seen != LockState::Locked {
                 let left = budget.saturating_sub(world::now() - since);
-                seen = poll_until_locked(&*wm, left, poll_interval, u64::MAX);
+                seen = poll_until_locked(&*wm, left, poll_interval, u64::MAX, || false);
             }
             hold.is_seen_locked = seen == LockState::Locked;
         };
@@ -1786,8 +1786,9 @@ impl Drop for Hold {
     }
 }
 
-/// Poll `wm.lock_state()` until the compositor confirms a lock or `budget`
-/// elapses, and return the last conclusive state. Shared by the pre-sleep wait
+/// Poll `wm.lock_state()` until the compositor confirms a lock, or `budget`
+/// elapses, or it `is_in_vain` to wait any longer, and return the last
+/// conclusive state. Shared by the pre-sleep wait
 /// ([`LockFlow::on_prepare_for_sleep`]) and [`crate::service::SessionInterface::confirm_locked`]
 /// so the two do not drift.
 ///
@@ -1800,13 +1801,16 @@ pub(crate) fn poll_until_locked<W: WmClient + ?Sized>(
     budget: Duration,
     interval: Duration,
     unreachable_polls: u64,
+    mut is_in_vain: impl FnMut() -> bool,
 ) -> LockState {
     let deadline = world::now() + budget;
     let mut consecutive_unreachable: u64 = 0;
     loop {
-        let outcome = wm.lock_state();
-        match outcome {
+        // Before the look, which counts all the same.
+        let is_last = is_in_vain();
+        match wm.lock_state() {
             LockState::Locked => return LockState::Locked,
+            LockState::Unlocked if is_last => return LockState::Unlocked,
             LockState::Unlocked => consecutive_unreachable = 0,
             LockState::Unreachable => {
                 consecutive_unreachable += 1;

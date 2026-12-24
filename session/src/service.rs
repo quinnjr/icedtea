@@ -93,7 +93,7 @@ impl zbus::DBusError for PowerError {
 enum LockConfirm {
     /// The compositor confirmed the session locked.
     Confirmed,
-    /// The compositor answered unlocked for the whole budget.
+    /// The compositor answered unlocked for as long as a lock could come.
     TimedOut,
     /// The compositor could not be reached; no amount of polling would help.
     Unreachable,
@@ -335,7 +335,8 @@ impl SessionInterface {
     }
 
     /// Poll the compositor until it reports locked, the budget elapses, or the
-    /// compositor is unreachable. Delegates to [`crate::flow::poll_until_locked`]
+    /// compositor is unreachable, or there is nothing to lock with. Delegates to
+    /// [`crate::flow::poll_until_locked`]
     /// so this and the pre-sleep wait share one confirmation policy; used by
     /// [`Self::lock`] so a lock request that spawned nothing (no/denied
     /// `locker_command`) is not reported as a success, and so an unreachable
@@ -347,6 +348,7 @@ impl SessionInterface {
             self.lock_confirm_budget,
             LOCK_CONFIRM_POLL,
             crate::flow::UNREACHABLE_POLLS,
+            || self.logind.why_not_locked().is_some_and(|why| why.1),
         ) {
             LockState::Locked => LockConfirm::Confirmed,
             LockState::Unlocked => LockConfirm::TimedOut,
@@ -449,7 +451,7 @@ impl SessionInterface {
                 );
                 // Whoever asked has no need to tell the user as well then.
                 Err(match self.logind.why_not_locked() {
-                    Some(why) => zbus::fdo::Error::NotSupported(why),
+                    Some((why, _)) => zbus::fdo::Error::NotSupported(why),
                     None => {
                         zbus::fdo::Error::Failed("lock failed: session did not lock".to_string())
                     }
@@ -996,6 +998,53 @@ mod tests {
         iface
             .op_lock()
             .expect("a compositor that locks after two polls must confirm");
+    }
+
+    /// Nobody waits for a lock that cannot come. One that somebody else brings counts, and one that
+    /// may yet come is waited for.
+    // Mutation checks: wait in any case; or in none; give up without a look at the screen.
+    #[test]
+    fn a_lock_without_a_locker_is_not_waited_for() {
+        struct NoLocker(bool);
+        impl Logind for NoLocker {
+            fn session_path(&self) -> OwnedObjectPath {
+                FailingLogind(io::ErrorKind::Other).session_path()
+            }
+            fn inhibit(&self, _: &str, _: &str, _: InhibitMode) -> io::Result<OwnedFd> {
+                Err(io::ErrorKind::Other.into())
+            }
+            fn lock(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn why_not_locked(&self) -> Option<(String, bool)> {
+                Some(("why".to_string(), self.0))
+            }
+            fn unlock(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn power(&self, _: PowerAction, _: Expiry) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        use LockState::{Locked, Unlocked};
+        for (is_final, states, is_locked) in [
+            (true, vec![Unlocked, Locked], false),
+            (true, vec![Locked], true),
+            (false, vec![Unlocked, Locked], true),
+        ] {
+            let wm = Arc::new(ScriptedWm::new(states));
+            let mut iface = SessionInterface::new(Arc::new(NoLocker(is_final)), wm);
+            iface.lock_confirm_budget = Duration::from_secs(30);
+            let started = Instant::now();
+            match iface.op_lock() {
+                Ok(()) => assert!(is_locked, "{is_final}"),
+                Err(zbus::fdo::Error::NotSupported(why)) => {
+                    assert!(!is_locked && why == "why", "{is_final}");
+                }
+                Err(err) => panic!("{is_final}: {err}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(1), "{is_final}");
+        }
     }
 
     /// An unreachable compositor must end the confirmation wait at once with a
