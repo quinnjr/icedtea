@@ -1176,8 +1176,8 @@ impl LauncherModel {
     fn spawn_settings(&mut self, page: &str) -> Cmd<LauncherMsg> {
         let label = SETTINGS_PAGES
             .iter()
-            .find(|(name, _)| *name == page)
-            .map(|(_, title)| format!("Settings · {title}"))
+            .find(|it| it.name == page)
+            .map(|it| format!("Settings · {}", it.title))
             .unwrap_or_else(|| "Settings".to_string());
         self.spawn_app_id(SETTINGS_APP_ID, &label, false)
     }

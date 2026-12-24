@@ -14,26 +14,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{DesktopIndex, RecencyStore, entry_score, file_score, name_score};
+use super::{DesktopIndex, RecencyStore, entry_score, file_score, keyword_score, name_score};
 
 pub use super::recent::parse_recent;
 
 /// The settings app id the launcher asks the compositor to spawn. Mirrors
 /// `settings/src/main.rs`'s `APP_ID` and the desktop file's stem.
-pub use icedtea_contract::SETTINGS_APP_ID;
-
-/// The settings pages offered as search results, in switcher order.
-///
-/// SYNC: mirrors `icedtea_settings::pages::PageId::ALL` (name, title). The
-/// shell crate does not depend on `icedtea-settings`, so the list is
-/// duplicated here; keep both in step when a page is added.
-pub const SETTINGS_PAGES: &[(&str, &str)] = &[
-    ("appearance", "Appearance"),
-    ("behavior", "Behavior"),
-    ("workspaces", "Workspaces"),
-    ("keybindings", "Keybindings"),
-    ("displays", "Displays"),
-];
+pub use icedtea_contract::{SETTINGS_APP_ID, SETTINGS_PAGES};
 
 /// Cap on files one [`FilesProvider`] holds (and can return). Keeps the
 /// per-open scan bounded on a large home directory.
@@ -138,7 +125,8 @@ impl SearchProvider for AppsProvider<'_> {
     }
 }
 
-/// The settings pages, matched by title, page name, or the word "settings".
+/// The settings pages, matched by title, by page name and keywords as an app is by its own, or by
+/// the word "settings".
 pub struct SettingsProvider;
 
 impl SearchProvider for SettingsProvider {
@@ -154,16 +142,18 @@ impl SearchProvider for SettingsProvider {
         let is_generic = "settings".contains(&normalized);
         SETTINGS_PAGES
             .iter()
-            .filter_map(|(name, title)| {
-                let mut score = name_score(&title.to_lowercase(), &normalized);
-                score = score.max(name_score(name, &normalized));
+            .filter_map(|page| {
+                let words = page.keywords.iter().chain([&page.name]);
+                let words = words.map(|word| keyword_score(word, &normalized));
+                let title = name_score(&page.title.to_lowercase(), &normalized);
+                let mut score = words.fold(title, u32::max);
                 if score == 0 && is_generic {
                     score = 25;
                 }
                 (score > 0).then(|| SearchResult {
                     kind: ProviderKind::Settings,
-                    id: (*name).to_string(),
-                    title: (*title).to_string(),
+                    id: page.name.to_string(),
+                    title: page.title.to_string(),
                     subtitle: Some("Settings".to_string()),
                     score,
                     weight: 0,
@@ -584,17 +574,25 @@ mod tests {
         std::fs::remove_dir_all(&outside).unwrap();
     }
 
+    /// The pages were called otherwise once, and are looked for by what is on them.
+    ///
+    /// Mutation check: leave the keywords out of `search`, and each of these finds nothing.
     #[test]
-    fn settings_pages_and_app_id_stay_in_sync_with_icedtea_settings() {
-        let expected: Vec<(&str, &str)> = icedtea_settings::pages::PageId::ALL
-            .iter()
-            .map(|page| (page.name(), page.title()))
-            .collect();
-        assert_eq!(
-            SETTINGS_PAGES,
-            expected.as_slice(),
-            "SETTINGS_PAGES drifted from icedtea_settings::pages::PageId::ALL"
-        );
+    fn a_settings_page_is_found_by_its_other_names() {
+        for (query, page) in [
+            ("behavior", "Windows"),
+            ("Keybindings", "Shortcuts"),
+            ("wallpaper", "Appearance"),
+            ("monitor", "Displays"),
+        ] {
+            let found = SettingsProvider.search(query);
+            let titles: Vec<&str> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, [page], "{query}");
+        }
+    }
+
+    #[test]
+    fn the_app_id_stays_in_sync_with_the_desktop_file() {
         let desktop = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../settings/data/org.icedtea.Settings.desktop");
         assert_eq!(
@@ -810,9 +808,15 @@ mod tests {
             ),
             (
                 "term",
-                &["Terminal", "terminal.txt", "Foot", "determined.txt"],
+                &[
+                    "Terminal",
+                    "terminal.txt",
+                    "Foot",
+                    "Windows",
+                    "determined.txt",
+                ],
             ),
-            ("terminal", &["Terminal", "Foot", "terminal.txt"]),
+            ("terminal", &["Terminal", "Foot", "Windows", "terminal.txt"]),
             (
                 "thunar",
                 &[

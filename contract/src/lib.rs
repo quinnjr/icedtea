@@ -26,6 +26,54 @@ pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The app id of the settings app, by which its windows are known.
 pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
+
+/// A page of the settings app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsPage {
+    /// What `$ICEDTEA_SETTINGS_PAGE` calls it. It stays when the title changes.
+    pub name: &'static str,
+    /// What users see.
+    pub title: &'static str,
+    /// Its icon, by its name in the theme.
+    pub icon: &'static str,
+    /// Other words that the search of the start menu finds it by.
+    pub keywords: &'static [&'static str],
+}
+
+/// The pages of the settings app, in the order they are listed in. The list there and the start
+/// menu have them from here.
+pub const SETTINGS_PAGES: &[SettingsPage] = &[
+    SettingsPage {
+        name: "appearance",
+        title: "Appearance",
+        icon: "preferences-desktop-appearance-symbolic",
+        keywords: &["accent", "colours", "colors", "wallpaper", "taskbar"],
+    },
+    SettingsPage {
+        name: "behavior",
+        title: "Windows",
+        icon: "focus-windows-symbolic",
+        keywords: &["behavior", "focus", "snapping", "terminal"],
+    },
+    SettingsPage {
+        name: "workspaces",
+        title: "Workspaces",
+        icon: "view-app-grid-symbolic",
+        keywords: &[],
+    },
+    SettingsPage {
+        name: "keybindings",
+        title: "Shortcuts",
+        icon: "preferences-desktop-keyboard-shortcuts-symbolic",
+        keywords: &["keybindings", "keyboard"],
+    },
+    SettingsPage {
+        name: "displays",
+        title: "Displays",
+        icon: "preferences-desktop-display-symbolic",
+        keywords: &["screen", "monitor", "resolution", "scale"],
+    },
+];
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's
 /// proxy, the session daemon's `WmClient`, and the settings reload path so the
 /// literal lives in exactly one place.
