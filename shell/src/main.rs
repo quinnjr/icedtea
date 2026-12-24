@@ -28,13 +28,16 @@ use icedtea_ui::window::{SurfaceError, Window};
 fn main() {
     // Before anything else: this process may be a helper, for one icon.
     icedtea_ui::icons::helper::enter_with(notif_icons::draw);
-    icedtea_ui::icons::heap::keep_small();
+    let failed = icedtea_ui::icons::heap::keep_small();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    for failed in failed {
+        tracing::warn!(%failed, "freed memory is kept");
+    }
     if let Err(err) = run() {
         if is_disconnect(err.as_ref()) {
             tracing::info!(%err, "the compositor is gone; icedtea-shell ends");
