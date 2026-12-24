@@ -1042,6 +1042,12 @@ mod tests {
         assert!(has_mark(&m, "close"));
         assert!(matches!(update(&mut m, Msg::Apply), Cmd::None));
 
+        // Two that were set before their workspace went.
+        let (mut m, _workers) = model(&[]);
+        set(&mut m, "workspace:5", combo(&["SUPER"], "KEY_y"));
+        set(&mut m, "move_to_workspace:5", combo(&["SUPER"], "KEY_y"));
+        assert_eq!(footer_text(&m), "Unsaved changes");
+
         let same = combo(&["SUPER", "SHIFT"], "KEY_y");
         let other = combo(&["SHIFT", "SUPER"], "KEY_y");
         let saved = ["close", "quit", "reload"].map(|action| (action, same.clone()));

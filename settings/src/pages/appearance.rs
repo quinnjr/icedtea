@@ -392,14 +392,17 @@ mod tests {
     fn a_word_beside_a_control_is_level_with_it() {
         let (m, _workers) = crate::app::tests::test_model();
         let probe = crate::app::tests::probe_of(m);
-        let middle = |id: &str| {
-            let mut nodes = probe.root().descendants();
-            let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
-            let at = probe.allocation(&node.expect(id)).expect("a place");
-            at.border_box.y + at.border_box.height / 2.0
-        };
-        let off = middle("appearance_bar_position_when") - middle("appearance_bar_position");
-        assert!(off.abs() <= 1.0, "{off}");
+        let [word, control] =
+            ["appearance_bar_position_when", "appearance_bar_position"].map(|id| {
+                let mut nodes = probe.root().descendants();
+                let node = nodes.find(|node| node.id().is_some_and(|it| it.as_str() == id));
+                let at = probe.allocation(&node.expect(id)).expect("a place");
+                (at.border_box.y, at.border_box.height)
+            });
+        let middle = |(y, height): (f32, f32)| y + height / 2.0;
+        assert!((middle(word) - middle(control)).abs() <= 1.0);
+        // As tall as the row, it would have its text at the top.
+        assert!(word.1 < control.1, "{word:?} {control:?}");
     }
 
     #[test]

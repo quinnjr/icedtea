@@ -7339,6 +7339,8 @@ mod tests {
         come_to(&mut m, "pinned_a2");
         let cmd = update(&mut m, LauncherMsg::MoveRight);
         assert_eq!(focused(cmd).as_deref(), Some("pinned_a3"));
+        // The same app in another pane.
+        come_to(&mut m, "app_a2");
         let _ = update(&mut m, LauncherMsg::FocusMoved);
         assert_eq!(at(&m), None, "to something that is no row");
 

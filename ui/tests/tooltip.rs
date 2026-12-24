@@ -197,7 +197,7 @@ fn a_tooltip_follows_its_text() {
         wait(600),
         ScriptStep::Capture,
         // Mutation check: wrap between words alone.
-        say(&"/word".repeat(40)),
+        say(&"W".repeat(100)),
         wait(600),
         ScriptStep::Capture,
     ]);

@@ -611,6 +611,19 @@ mod tests {
             drag_began(&mut st, x, y);
             assert_eq!(st.selected, Some(selected));
         }
+        // The left edge of the second one is in the middle of the first one, and is not seen where
+        // that is selected.
+        let beside = [heads[0].clone(), head("DP-2", 1920, 1080, 960, 0, true)];
+        let shows_edge = |selected| {
+            let st = state_of(beside.to_vec(), Some(selected));
+            let (x, y) = tile_centre(&st, 0);
+            let surface = painted(&st);
+            let (x, y) = (x.round() as i32 + 20, y as i32 + 50);
+            let row = (x - 5..x + 5).map(|x| surface.pixel_buffer().get_pixel(x, y));
+            let row: Vec<_> = row.collect();
+            row.iter().any(|pixel| *pixel != row[0])
+        };
+        assert!(!shows_edge(0) && shows_edge(1));
         let snap = [true, false];
         assert_eq!(displays_canvas::stacked(&snap, None), [1, 0]);
         assert_eq!(displays_canvas::stacked(&snap, Some(1)), [0, 1]);
