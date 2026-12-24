@@ -2,11 +2,11 @@
 //! reads and writes the registry for the life of the shell, so that no menu waits for one that
 //! hangs, and what one menu has changed is there in the next.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use icedtea_registry::{Registry, RegistryError, bus};
-use icedtea_registry_schema::loading::until_it_works;
 use icedtea_registry_schema::{Behavior, LauncherConfig, ROOT};
 use icedtea_ui::view::InboxSender;
 
@@ -73,6 +73,11 @@ impl State {
         }
     }
 
+    /// What there is to be, but for what is stored already.
+    fn is_unsaved(&self) -> bool {
+        self.stored.as_ref().unwrap_or(&LauncherConfig::default()) != &self.wanted
+    }
+
     /// Whether the menu that is open was told.
     fn tell_menu(&self, news: LauncherMsg) -> bool {
         let menu = self.menu.as_ref();
@@ -132,7 +137,12 @@ impl MenuStore {
     pub fn load(&self, menu: InboxSender<LauncherMsg>) -> Option<Loaded> {
         let mut state = self.state();
         state.menu = Some(menu);
-        state.stored.as_ref()?;
+        if state.stored.is_none() {
+            if state.saving != Saving::Works {
+                state.tell_menu(LauncherMsg::Saving(state.saving.clone()));
+            }
+            return None;
+        }
         let loaded = state.loaded();
         state.refusal_is_told();
         Some(loaded)
@@ -164,23 +174,32 @@ impl MenuStore {
 
     /// Keep what is known and what is stored the same, for ever.
     fn serve(&self, connect: impl Fn() -> Result<Registry, RegistryError>) {
-        let registry = until_it_works(|| {
+        let open = || {
             let (registry, store) = (connect()?, self.clone());
             registry.watch(ROOT.to_string(), move |_, _| {
                 store.state().is_old = true;
                 store.has_changed();
             })?;
             Ok::<_, RegistryError>(registry)
-        });
+        };
+        let opened = OnceCell::new();
         let mut failures = 0;
         loop {
             let mut state = self.state();
-            while !state.is_old && state.stored.as_ref() == Some(&state.wanted) {
+            while !state.is_old && !state.is_unsaved() {
                 let woken = self.0.1.wait(state);
                 state = woken.unwrap_or_else(PoisonError::into_inner);
             }
             drop(state);
-            let Err(err) = self.read(&registry).and_then(|()| self.write(&registry)) else {
+            let work = || {
+                if opened.get().is_none() {
+                    let _ = opened.set(open()?);
+                }
+                opened.get().map_or(Ok(()), |registry| {
+                    self.read(registry).and_then(|()| self.write(registry))
+                })
+            };
+            let Err(err) = work() else {
                 failures = 0;
                 continue;
             };
@@ -188,11 +207,7 @@ impl MenuStore {
                 tracing::warn!(%err, "the registry does not work for the menu; trying again");
             }
             let mut state = self.state();
-            if state
-                .stored
-                .as_ref()
-                .is_some_and(|stored| *stored != state.wanted)
-            {
+            if state.is_unsaved() {
                 state.set_saving(Saving::Fails);
             }
             // The next change is another reason to try.

@@ -95,3 +95,57 @@ fn a_change_that_the_registry_refuses_goes_alone() {
         (open(&store).0.launcher.pinned == theirs.pinned).then_some(())
     });
 }
+
+/// The registry daemon is not there: not yet, or not any more. The menu says that what is changed
+/// in it is not saved, whether what is stored was ever read or not, until it is saved.
+// Mutation checks: say it only of what was read before; do not say it to a menu that opens later.
+#[test]
+fn a_menu_says_that_there_is_no_registry_to_save_in() {
+    let Some(bus) = private_bus::spawn() else {
+        eprintln!("{} no dbus-daemon", private_bus::SKIP_MARKER);
+        return;
+    };
+    // SAFETY: as above.
+    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address) };
+    let memory = Arc::new(Mutex::new(Store::in_memory(schema()).expect("a store")));
+    let direct = Registry::direct(Arc::clone(&memory));
+    let serve = || {
+        let (changes, emitted) = crossbeam_channel::unbounded();
+        service::spawn(Arc::clone(&memory), emitted, changes).expect("the registry")
+    };
+    let news = |inbox: &Inbox<LauncherMsg>| {
+        wait_for("nobody is told", || match inbox.try_recv() {
+            Some(LauncherMsg::Saving(saving)) => Some(saving),
+            _ => None,
+        })
+    };
+    let pins = |ids: &[&str]| LauncherConfig {
+        pinned: ids.iter().map(ToString::to_string).collect(),
+        ..LauncherConfig::default()
+    };
+    let is_stored = |config: &LauncherConfig| {
+        let stored = LauncherConfig::load(&direct).expect("load");
+        (stored == *config).then_some(())
+    };
+
+    let store = MenuStore::new(Registry::connect_in_time);
+    let (inbox, tx) = Inbox::new().expect("an inbox");
+    assert_eq!(store.load(tx), None);
+    store.join(&pins(&["early"]), |_| {});
+    assert_eq!(news(&inbox), Saving::Fails);
+    let (later, tx) = Inbox::new().expect("an inbox");
+    assert_eq!(store.load(tx), None);
+    assert_eq!(news(&later), Saving::Fails);
+    let served = serve();
+    assert_eq!(news(&later), Saving::Works);
+    wait_for("it is never saved", || is_stored(&pins(&["early"])));
+
+    let name = icedtea_registry::REGISTRY_BUS_NAME;
+    assert!(served.release_name(name).expect("release"));
+    let (menu, inbox) = open(&store);
+    store.save(&menu.launcher, &pins(&["early", "late"]));
+    assert_eq!(news(&inbox), Saving::Fails);
+    served.request_name(name).expect("request");
+    assert_eq!(news(&inbox), Saving::Works);
+    wait_for("it is never saved", || is_stored(&pins(&["early", "late"])));
+}
