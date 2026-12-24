@@ -9,6 +9,8 @@
 use crate::outputs::{Head, HeadEdit, Mode, ModeRequest};
 use crate::pages::displays_canvas::{Rect, View, head_rect};
 
+/// How far (canvas px) the pointer goes before a click is a drag.
+pub const DRAG_THRESHOLD: f64 = 3.0;
 /// Canvas padding (canvas px) kept clear around the scaled monitor layout.
 pub const CANVAS_MARGIN: f64 = 16.0;
 /// How close (layout px) a dragged edge must come before it snaps.
@@ -106,6 +108,23 @@ pub fn baseline_edit(h: &Head) -> HeadEdit {
         scale: Some(h.scale),
         transform: Some(h.transform),
     }
+}
+
+/// Whether applying the edits would change anything.
+pub fn is_edited(st: &DisplaysState) -> bool {
+    let differs = |(edit, head): (&HeadEdit, &Head)| {
+        let is = baseline_edit(head);
+        let mut edit = edit.clone();
+        // It is told in parts of 256.
+        if let (Some(to), Some(scale)) = (edit.scale, is.scale)
+            && (to - scale).abs() < 1.0 / 256.0
+        {
+            edit.scale = is.scale;
+        }
+        // One that is off and stays so is nowhere, and has no size.
+        (edit.enabled || is.enabled) && edit != is
+    };
+    st.edits.iter().zip(&st.heads).any(differs)
 }
 
 /// A sensible mode to adopt when a head gains a concrete mode but the edit

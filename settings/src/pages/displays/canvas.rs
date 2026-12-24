@@ -377,13 +377,17 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         .filter(|&(&i, _)| i != drag.head)
         .map(|(_, r)| *r)
         .collect();
-    let (nx, ny) = displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD);
-    // A click alone places nothing.
+    // A click alone places nothing, and a drag that ends where it began takes it back.
+    let is_drag = (x - drag.origin.0).hypot(y - drag.origin.1) > state::DRAG_THRESHOLD;
+    let (nx, ny) = match is_drag {
+        true => displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD),
+        false => drag.start,
+    };
     if st.edits[drag.head].position != Some((nx, ny)) {
         st.placed = None;
     }
     st.edits[drag.head].position = Some((nx, ny));
-    st.dirty = true;
+    st.dirty = state::is_edited(st);
 }
 
 /// End a drag at canvas point `(x, y)`: one last fold, then the drag is gone.

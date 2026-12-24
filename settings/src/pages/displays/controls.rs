@@ -215,7 +215,7 @@ pub fn set_enabled(st: &mut DisplaysState, on: bool) {
             st.edits[idx].mode = default_mode;
         }
     }
-    st.dirty = true;
+    st.dirty = state::is_edited(st);
     repopulate(st);
 }
 
@@ -225,10 +225,10 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
     let placed = st.placed.take().filter(|placed| placed.0 == before.0);
     let placed = placed.unwrap_or(before);
     change(&mut st.edits[idx]);
-    st.dirty = true;
     let (heads, now) = state::enabled_rects(st);
     // It had no size before.
     if heads != placed.0 {
+        st.dirty = state::is_edited(st);
         return;
     }
     let places = displays_canvas::arranged(&placed.1, &now);
@@ -238,6 +238,7 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
         }
     }
     st.placed = Some(placed);
+    st.dirty = state::is_edited(st);
 }
 
 /// Pick `index` from the resolution list.
@@ -278,14 +279,14 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
     };
     if let Some(mode) = st.edits[idx].mode.as_mut() {
         mode.refresh_mhz = r;
-        st.dirty = true;
+        st.dirty = state::is_edited(st);
     } else if let Some(&(w, h)) = st.res_options.first() {
         st.edits[idx].mode = Some(ModeRequest {
             width: w,
             height: h,
             refresh_mhz: r,
         });
-        st.dirty = true;
+        st.dirty = state::is_edited(st);
     }
     repopulate(st);
 }
@@ -568,7 +569,7 @@ mod tests {
                 refresh_mhz: 60_000,
             })
         );
-        assert!(st.dirty);
+        assert!(!st.dirty, "it is off yet, and there is nothing to apply");
         assert_eq!(
             st.res_options,
             vec![(1920, 1080), (1280, 720)],
@@ -650,7 +651,7 @@ mod tests {
         }
     }
 
-    /// Mutation check: drop the `dirty = true` from `resize`; this fails.
+    /// Mutation check: drop the last `dirty = ` from `resize`; this fails.
     /// Restore.
     #[test]
     fn setting_a_scale_writes_it_and_dirties_the_page() {

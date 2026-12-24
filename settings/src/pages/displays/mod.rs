@@ -300,9 +300,7 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             // Any in-flight drag was indexed against the *old* head list, which
             // the new one may reorder or shorten (state.rs finding #2).
             st.drag = None;
-            if !r.compatible {
-                st.dirty = false;
-            }
+            st.dirty &= r.compatible && state::is_edited(st);
             controls::repopulate(st);
             republish_view(st);
             // A `HeadsChanged` is NOT a terminal reply for an outstanding
@@ -624,6 +622,96 @@ mod tests {
             revert(&mut m);
             controls::set_scale(&mut m.displays, 2.0);
             assert_eq!(place(&m), Some((960, 0)), "{name}, taken back");
+        }
+    }
+
+    /// There is something to apply, or to take back, while anything is another than it is on:
+    /// not for a click, nor for what was changed and changed back, nor once others did the same.
+    // Mutation checks: go by any event of a drag, or by any change; snap with a click; go by the
+    // scale to the last digit; go by outputs that are off; go on when others did the same.
+    #[test]
+    fn edited_is_what_differs_from_what_is_applied() {
+        type Change = fn(&mut SettingsModel);
+        fn drag(m: &mut SettingsModel, by: &[f64]) {
+            let st = &mut m.displays;
+            republish_view(st);
+            let (_, rects) = state::enabled_rects(st);
+            let at = st.view.to_canvas(&rects[1]);
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+            canvas::drag_began(st, x, y);
+            for by in by {
+                canvas::dragged(st, x, y + by);
+            }
+            let by = by.last().copied().unwrap_or_default();
+            canvas::drag_ended(st, x, y + by);
+        }
+        let cases: [(&str, Change, bool); 11] = [
+            ("nothing", |_| {}, false),
+            // It is 10 pixels off the other one, which it would snap to.
+            ("a click", |m| drag(m, &[]), false),
+            ("an unsteady click", |m| drag(m, &[1.0, 2.0]), false),
+            ("a drag", |m| drag(m, &[30.0]), true),
+            ("a drag and back", |m| drag(m, &[30.0, 0.0]), false),
+            (
+                "a scale",
+                |m| controls::set_scale(&mut m.displays, 2.0),
+                true,
+            ),
+            (
+                "a scale and back",
+                |m| {
+                    controls::set_scale(&mut m.displays, 2.0);
+                    controls::set_scale(&mut m.displays, 1.1);
+                },
+                false,
+            ),
+            (
+                "turned and back",
+                |m| {
+                    controls::pick_transform(&mut m.displays, 1);
+                    controls::pick_transform(&mut m.displays, 0);
+                },
+                false,
+            ),
+            (
+                "off",
+                |m| controls::set_enabled(&mut m.displays, false),
+                true,
+            ),
+            (
+                "a place for one that is off",
+                |m| {
+                    m.displays.edits[2].position = Some((9, 9));
+                    drag(m, &[]);
+                },
+                false,
+            ),
+            (
+                "what others did as well",
+                |m| {
+                    controls::set_scale(&mut m.displays, 2.0);
+                    let mut heads = m.displays.heads.clone();
+                    heads[0].scale = 2.0;
+                    let places = m.displays.edits.iter().map(|edit| edit.position);
+                    for (head, place) in heads.iter_mut().zip(places) {
+                        (head.x, head.y) = place.unwrap();
+                    }
+                    on_outputs(m, &OutputsMsg::HeadsChanged(heads));
+                },
+                false,
+            ),
+        ];
+        for (name, change, is_edited) in cases {
+            let (mut m, _workers) = crate::app::tests::test_model();
+            let mut heads = vec![head("DP-1", true), head("DP-2", true), head("DP-3", false)];
+            heads[0].scale = 1.1015625;
+            heads[1].x = 1753;
+            m.displays.edits = heads.iter().map(baseline_edit).collect();
+            m.displays.heads = heads;
+            m.displays.selected = Some(0);
+            controls::repopulate(&mut m.displays);
+            change(&mut m);
+            assert_eq!(m.displays.dirty, is_edited, "{name}");
         }
     }
 
