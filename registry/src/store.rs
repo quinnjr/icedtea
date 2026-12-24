@@ -104,6 +104,8 @@ impl redb::StorageBackend for Disk {
         if tests::FAILS.get() == Some("sync") {
             return self.noted(tests::fail());
         }
+        #[cfg(test)]
+        tests::SYNCS.set(tests::SYNCS.get() + 1);
         self.noted(self.0.sync_data())
     }
 
@@ -131,7 +133,7 @@ impl Store {
             // Unless it is the file that is no good, or somebody else's.
             Err(err) if has_failed.swap(false, Ordering::SeqCst) => {
                 let copy = match std::fs::exists(db_path) {
-                    Ok(false) => with_tables(InMemoryBackend::new(), true),
+                    Ok(false) => with_tables(InMemoryBackend::new(), Tables::New),
                     _ => copy_of(db_path),
                 };
                 (copy.map_err(|_| err)?, true)
@@ -151,7 +153,7 @@ impl Store {
     /// hermetic backend consumer unit tests build a [`crate::Registry::direct`]
     /// over, so no file and no daemon are involved.
     pub fn in_memory(schema: Schema) -> Result<Store, RegistryError> {
-        let db = with_tables(InMemoryBackend::new(), true)?;
+        let db = with_tables(InMemoryBackend::new(), Tables::New)?;
         Ok(Self::of(db, schema))
     }
 
@@ -589,7 +591,12 @@ fn open_file(path: &Path, has_failed: &Arc<AtomicBool>) -> Result<Database, Regi
         FileBackend::new(file).map_err(storage_err)?,
         Arc::clone(has_failed),
     );
-    let opened = with_tables(disk, is_new);
+    let tables = match is_new {
+        true => Tables::New,
+        // In memory first, where that takes nothing of the disk.
+        false => copy_of(path).map(|_| Tables::Checked)?,
+    };
+    let opened = with_tables(disk, tables);
     // redb takes one that was only begun for damaged.
     if is_new && opened.is_err() {
         begun.set_len(0).map_err(storage_err)?;
@@ -604,18 +611,35 @@ fn copy_of(path: &Path) -> Result<Database, RegistryError> {
     let len = u64::try_from(bytes.len()).map_err(storage_err)?;
     redb::StorageBackend::set_len(&copy, len).map_err(storage_err)?;
     redb::StorageBackend::write(&copy, 0, &bytes).map_err(storage_err)?;
-    with_tables(copy, bytes.is_empty())
+    let tables = match bytes.is_empty() {
+        true => Tables::New,
+        false => Tables::Unchecked,
+    };
+    with_tables(copy, tables)
+}
+
+/// What is known of the tables in a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tables {
+    /// There are none.
+    New,
+    /// Only a whole commit finds all that is damaged of them.
+    Unchecked,
+    /// That was done. If any is missing, the first write makes it.
+    Checked,
 }
 
 fn with_tables(
     backend: impl redb::StorageBackend,
-    is_new: bool,
+    tables: Tables,
 ) -> Result<Database, RegistryError> {
     // The first use of the tables can find what opening the file did not.
     let opened = catch_unwind_silently(AssertUnwindSafe(move || {
         let db = Database::builder().create_with_backend(backend);
         let db = db.map_err(storage_err)?;
-        ensure_tables(&db, is_new)?;
+        if tables != Tables::Checked {
+            ensure_tables(&db, tables)?;
+        }
         Ok(db)
     }));
     opened.unwrap_or_else(|payload| {
@@ -626,12 +650,11 @@ fn with_tables(
     })
 }
 
-fn ensure_tables(db: &Database, is_new: bool) -> Result<(), RegistryError> {
+fn ensure_tables(db: &Database, tables: Tables) -> Result<(), RegistryError> {
     let mut write = db.begin_write().map_err(storage_err)?;
-    if is_new {
+    if tables == Tables::New {
         // The next commit has the disk keep them, and until then they can be made again. A
         // slow disk takes its time for each, and the desktop waits for the first settings.
-        // An older file may be damaged, and only a whole commit finds that out.
         let none = write.set_durability(Durability::None);
         none.map_err(storage_err)?;
     }
@@ -800,6 +823,8 @@ mod tests {
     thread_local! {
         /// What the disk does not do the next time that this thread has it do that.
         pub(super) static FAILS: Cell<Option<&'static str>> = const { Cell::new(None) };
+        /// How often this thread had the disk keep what was written.
+        pub(super) static SYNCS: Cell<usize> = const { Cell::new(0) };
         /// How opening the file for writing fails, if it does.
         pub(super) static OPENING_FAILS: Cell<Option<io::ErrorKind>> = const { Cell::new(None) };
     }
@@ -971,7 +996,7 @@ mod tests {
         let store = Store::of(db, schema());
         let taken = || syncs.swap(0, Ordering::SeqCst);
         taken();
-        ensure_tables(&store.db.borrow(), true).unwrap();
+        ensure_tables(&store.db.borrow(), Tables::New).unwrap();
         assert_eq!(taken(), 0);
         store.mark_done(&["one", "two"], Some(1)).unwrap();
         assert_eq!(taken(), 1);
@@ -979,6 +1004,63 @@ mod tests {
         assert_eq!(taken(), 0, "there was nothing to do");
         assert!(store.is_done("one").unwrap() && store.is_done("two").unwrap());
         assert_eq!(store.schema_version().unwrap(), Some(1));
+    }
+
+    /// Nothing is written at a start with nothing to change, and nothing of ours is kept by the
+    /// disk. What redb syncs by itself is counted here, so that a new version of it which takes
+    /// more is seen: it marks the file as in use, and repairs one that was not closed, which is
+    /// each, as the daemon ends with the session.
+    // Mutation check: commit the tables each time.
+    #[test]
+    fn a_start_syncs_only_what_redb_does_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.redb");
+        let store = Store::open(&path, schema()).unwrap();
+        store.set("/apps/test/x", &Value::Uint(1)).unwrap();
+        let in_use = std::fs::read(&path).unwrap();
+        drop(store);
+        let closed = std::fs::read(&path).unwrap();
+        for (bytes, of_redb) in [(closed, 1), (in_use, 5)] {
+            // It stays open, and so locked: the next one is another file.
+            let syncs = |open: &dyn Fn()| {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                SYNCS.set(0);
+                open();
+                assert_eq!(std::fs::read(&path).unwrap().len(), bytes.len());
+                SYNCS.get()
+            };
+            let bare = syncs(&|| {
+                let file = FileBackend::new(own_file(&path).unwrap()).unwrap();
+                let disk = Disk(file, Arc::default());
+                std::mem::forget(Database::builder().create_with_backend(disk).unwrap());
+            });
+            let ours = syncs(&|| std::mem::forget(Store::open(&path, schema()).unwrap()));
+            assert_eq!(ours, bare);
+            assert_eq!(bare, of_redb);
+        }
+    }
+
+    /// The first start may end before the disk has the tables.
+    // Mutation check: have a table that is missing be an error to whoever reads.
+    #[test]
+    fn a_file_without_the_tables_is_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.redb");
+        drop(Database::create(&path).unwrap());
+        let store = Store::open(&path, schema()).unwrap();
+        let root = "/apps/test";
+        assert_eq!((store.seq(), store.key_count()), (Ok(0), Ok(0)));
+        assert_eq!(store.get("/apps/test/x"), Ok(None));
+        assert_eq!(store.list(root, true), Ok(Vec::new()));
+        assert_eq!(store.dump(root), Ok(Vec::new()));
+        assert_eq!(
+            (store.schema_version(), store.is_done("one")),
+            (Ok(None), Ok(false))
+        );
+        assert_eq!(store.was_changed("/apps/test/x"), Ok(false));
+        assert_eq!(store.set("/apps/test/x", &Value::Uint(1)).unwrap().seq, 1);
+        assert_eq!(store.dump(root).unwrap().len(), 1);
     }
 
     /// The first login of all, on a disk that has room for the name of the file, and its length,
