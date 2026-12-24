@@ -114,7 +114,7 @@ is inside `view()`.
      Files, and a search finds them. They are read anew each time the menu opens,
      on threads of their own: the menu opens with those of the last time, and one
      that does not answer within a second (a network disk) is left out until it
-     does. With all of them the rail takes 400 px of 600. A screen that is too
+     does. With all of them the rail takes some 420 px of 600. A screen that is too
      low for the menu cuts off its top (with the bar at the bottom), and then
      the avatar goes first, and the folders from Documents down.
 3. **Status** (`#launcher_status`) — the existing optional line, unchanged,
