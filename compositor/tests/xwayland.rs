@@ -957,6 +957,7 @@ fn an_x11_window_that_opens_behind_the_lock_takes_no_focus() {
 #[test]
 fn windows_follow_their_output_that_is_moved() {
     let _x11_guard = x11_test_guard();
+    icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
     if !xwayland_on_path() {
         eprintln!("SKIP: Xwayland is not installed on this host");
         return;
@@ -987,8 +988,20 @@ fn windows_follow_their_output_that_is_moved() {
     let before: Vec<_> = ids.iter().map(|id| geometry(*id)).collect();
     let (x11_before, place_before) = (geometry(x11), place());
 
-    let apply = |change| {
-        OutputManagerClient::apply(&comp.socket, "HEADLESS-1", change);
+    let outputs = || OutputManagerClient::outputs(&comp.socket);
+    let (x, y) = (before[0].x, before[0].y);
+    let (home, others): (Vec<_>, Vec<_>) = outputs().into_iter().partition(|output| {
+        let (left, top) = output.position;
+        (left..left + 1280).contains(&x) && (top..top + 720).contains(&y)
+    });
+    let (home, other) = (&home[0], &others[0]);
+    let position = |name: &str| {
+        let outputs = outputs();
+        let output = outputs.iter().find(|output| output.name == name);
+        output.expect("it is there").position
+    };
+    let apply = |name: &str, change| {
+        OutputManagerClient::apply(&comp.socket, name, change);
         comp.settle();
     };
     let is_told = || {
@@ -1006,23 +1019,45 @@ fn windows_follow_their_output_that_is_moved() {
             place()
         );
     };
-    apply(OutputChange::Move(500, 300));
+    // X11 has no clicks for a window at a negative place, so there is none.
+    let (left, top) = home.position;
+    apply(&other.name, OutputChange::Move(left - 1280, top - 300));
+    assert_eq!(position(&other.name), (0, 0));
+    assert_eq!(position(&home.name), (1280, 300));
     for (id, before) in ids.iter().zip(&before) {
-        let (x, y) = (before.x + 500, before.y + 300);
+        let (x, y) = (before.x - left + 1280, before.y - top + 300);
         assert_eq!(geometry(*id), Rectangle { x, y, ..*before });
     }
     is_told();
-    apply(OutputChange::Resize(420, 340));
+    apply(&home.name, OutputChange::Resize(420, 340));
     for id in &ids {
         let is = geometry(*id);
-        assert!(is.x >= 500 && is.y >= 300 && is.x < 920, "{is:?}");
-        assert!(is.width > 420 || is.x + is.width <= 920, "{is:?}");
+        assert!(is.x >= 1280 && is.y >= 300 && is.x < 1700, "{is:?}");
+        assert!(is.width > 420 || is.x + is.width <= 1700, "{is:?}");
         assert!(is.height > 340 || is.y + is.height <= 640, "{is:?}");
     }
     is_told();
-    apply(OutputChange::Move(0, 0));
+    apply(&home.name, OutputChange::Move(0, 300));
     is_told();
     wayland.detach();
+}
+
+/// A tool that has its own layout may ask for it whenever it is told of another one, which is
+/// always so for one that starts above 0,0.
+///
+/// Mutation check: have `output_configuration_applied` not go through `place_outputs`.
+#[test]
+fn a_client_that_wants_negative_places_is_not_told_again_and_again() {
+    icedtea_harness::OUTPUTS.store(2, std::sync::atomic::Ordering::Relaxed);
+    let comp = Compositor::spawn();
+    let places = [("HEADLESS-1", (0, 0)), ("HEADLESS-2", (200, -768))];
+    assert!(OutputManagerClient::insist(&comp.socket, &places) <= 2);
+    assert_eq!(OutputManagerClient::insist(&comp.socket, &places), 1);
+    let outputs = OutputManagerClient::outputs(&comp.socket);
+    let mut outputs: Vec<_> = outputs.into_iter().map(|o| (o.name, o.position)).collect();
+    outputs.sort();
+    let expected = [("HEADLESS-1", (0, 768)), ("HEADLESS-2", (200, 0))];
+    assert_eq!(outputs, expected.map(|(name, at)| (name.to_owned(), at)));
 }
 
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top

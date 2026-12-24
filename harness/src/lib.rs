@@ -5977,6 +5977,34 @@ impl OutputManagerClient {
         state.heads.into_iter().map(|head| head.info).collect()
     }
 
+    /// Be a client that has its own layout, and asks for `places` whenever it is told of the
+    /// outputs. Returns how often that was. It gives up after some times.
+    pub fn insist(socket: &str, places: &[(&str, (i32, i32))]) -> usize {
+        let (mut queue, mut state) = Self::connect(socket);
+        let qh = queue.handle();
+        let manager = state.manager.clone().expect("no zwlr_output_manager_v1");
+        let mut times = 0;
+        while let Some(serial) = state.serial.take().filter(|_| times < 20) {
+            times += 1;
+            let config = manager.create_configuration(serial, &qh, ());
+            for (name, (x, y)) in places {
+                let head = state.heads.iter().find(|head| head.info.name == *name);
+                let head = config.enable_head(&head.expect("no such output").head, &qh, ());
+                head.set_position(*x, *y);
+            }
+            state.result = None;
+            config.apply();
+            while state.result.is_none() {
+                queue.blocking_dispatch(&mut state).expect("dispatch");
+            }
+            // What comes of it is told by then.
+            for _ in 0..3 {
+                queue.roundtrip(&mut state).expect("roundtrip");
+            }
+        }
+        times
+    }
+
     /// Change the output of that name, and leave the others as they are. Panics
     /// if the compositor refuses.
     pub fn apply(socket: &str, name: &str, change: OutputChange) {

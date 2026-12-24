@@ -187,7 +187,7 @@ pub fn submit(m: &mut SettingsModel, is_test: bool) {
         // unavailable state and there is nothing to latch.
         return;
     };
-    let edits = state::edits(&m.displays);
+    let edits = state::request(&m.displays);
     let result = if is_test {
         pump.test_configuration(&edits)
     } else {
@@ -984,8 +984,10 @@ mod tests {
     struct World {
         page: DisplaysState,
         in_flight: bool,
-        /// How they are on.
+        /// How they are on, as they were asked for. They are told from 0,0 on.
         live: [Head; 3],
+        /// What that is for the page now.
+        origin: (i32, i32),
         /// What was sent, unless others came before it.
         sent: Option<Option<Vec<HeadEdit>>>,
         log: Vec<Happened>,
@@ -1000,9 +1002,11 @@ mod tests {
     impl World {
         fn new(live: [Head; 3]) -> Self {
             let mut page = DisplaysState::new();
-            state::follow(&mut page, &live);
+            let origin = origin(&live);
+            state::follow(&mut page, &told(&live));
             World {
                 page,
+                origin,
                 in_flight: false,
                 live,
                 sent: None,
@@ -1035,7 +1039,14 @@ mod tests {
 
         fn shown(&self) -> [(HeadEdit, Rect); 3] {
             let (edits, rects) = (edits(&self.page), state::all_rects(&self.page).0);
-            std::array::from_fn(|i| (edits[self.at(i)].clone(), rects[self.at(i)]))
+            let (left, top) = self.origin;
+            std::array::from_fn(|i| {
+                let (mut edit, mut rect) = (edits[self.at(i)].clone(), rects[self.at(i)]);
+                edit.position = edit.position.map(|(x, y)| (x + left, y + top));
+                rect.x += f64::from(left);
+                rect.y += f64::from(top);
+                (edit, rect)
+            })
         }
 
         fn set(&mut self, i: usize, set: Set) {
@@ -1044,14 +1055,16 @@ mod tests {
 
         fn tell(&mut self, m: &mut SettingsModel, before: [Head; 3]) {
             m.displays = self.page.clone();
-            on_outputs(m, &OutputsMsg::HeadsChanged(self.live.to_vec()));
+            let live = told(&self.live);
+            self.origin = origin(&self.live);
+            on_outputs(m, &OutputsMsg::HeadsChanged(live.to_vec()));
             let one = m.displays.clone();
             m.displays = self.page.clone();
-            let mut turned = self.live.to_vec();
+            let mut turned = live.to_vec();
             turned.rotate_left(1);
             // The next time it is the other way round.
             if self.page.heads[0].name != NAMES[0] {
-                turned = self.live.to_vec();
+                turned = live.to_vec();
             }
             on_outputs(m, &OutputsMsg::HeadsChanged(turned));
             for edit in edits(&one) {
@@ -1061,6 +1074,27 @@ mod tests {
             self.log
                 .push(Happened::Told(Box::new([before, self.live.clone()])));
         }
+    }
+
+    /// Where those start that are on.
+    fn origin(heads: &[Head; 3]) -> (i32, i32) {
+        let on = || heads.iter().filter(|head| head.enabled);
+        let left = on().map(|head| head.x).min();
+        let top = on().map(|head| head.y).min();
+        (left.unwrap_or_default(), top.unwrap_or_default())
+    }
+
+    /// As the compositor tells of them. Of one that is off it does not say where it is.
+    fn told(heads: &[Head; 3]) -> [Head; 3] {
+        let (left, top) = origin(heads);
+        heads.clone().map(|head| match head.enabled {
+            true => Head {
+                x: head.x - left,
+                y: head.y - top,
+                ..head
+            },
+            false => head,
+        })
     }
 
     fn step(m: &mut SettingsModel, was: &World, what: Do) -> Option<World> {
@@ -1107,10 +1141,13 @@ mod tests {
                 let others = || (0..3).filter(|i| *i != last && before[*i].0.enabled);
                 let is_away = |i: usize| before[i].0.position != Some((live[i].x, live[i].y));
                 world.had_moved |= others().any(is_away);
-                let at = state::beside(st, was.at(last), (f64::from(to.0), f64::from(to.1)));
+                let (left, top) = was.origin;
+                let spot = (f64::from(to.0 - left), f64::from(to.1 - top));
+                let at = state::beside(st, was.at(last), spot);
                 assert_eq!(at.is_none(), others().count() == 0, "there is a place");
                 let wanted = to;
-                let to = at?;
+                let on_page = at?;
+                let to = (on_page.0 + left, on_page.1 + top);
                 let is_free = |(x, y): (i32, i32)| {
                     let (x, y) = (f64::from(x), f64::from(y));
                     let rect = Rect {
@@ -1129,7 +1166,7 @@ mod tests {
                 if before[last].0.position == Some(to) {
                     return None;
                 }
-                state::place(st, was.at(last), to);
+                state::place(st, was.at(last), on_page);
                 world.set(last, Set::Place(to));
                 world.page = st.clone();
                 let after = world.shown();
@@ -1172,6 +1209,7 @@ mod tests {
                     for (head, edit) in world.live.iter_mut().zip(&sent) {
                         *head = state::applied_to(head, edit);
                     }
+                    world.origin = origin(&world.live);
                     on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
                     world.log.push(Happened::Answered(true));
                     world.page = m.displays.clone();
@@ -1403,6 +1441,36 @@ mod tests {
             .modes
             .push(fixtures::mode(1280, 720, 60_000, false));
         heads
+    }
+
+    /// The compositor has them start at 0,0 again when one comes above them. That moves none of
+    /// them among the others, and what is dragged and not applied stays where it was dragged to.
+    ///
+    /// Mutation checks: leave `shift_wishes` out of `follow`; have `from_origin` shift nothing.
+    #[test]
+    fn what_was_dragged_goes_along_when_all_are_shifted() {
+        let mut right = head("HDMI-A-1", true);
+        right.x = 1920;
+        let mut above = head("DP-2", false);
+        let mut st = {
+            let mut st = DisplaysState::new();
+            state::follow(&mut st, &[head("DP-1", true), right.clone(), above.clone()]);
+            st
+        };
+        state::place(&mut st, 1, (1920, -200));
+        assert_eq!(edits(&st)[1].position, Some((1920, -200)));
+        // It is asked for from 0,0 on.
+        let asked = state::request(&st);
+        let places = [&asked[0], &asked[1]].map(|edit| edit.position);
+        assert_eq!(places, [Some((0, 200)), Some((1920, 0))]);
+
+        above.enabled = true;
+        let mut first = head("DP-1", true);
+        (first.y, right.y) = (1080, 1080);
+        assert!(!state::follow(&mut st, &[first, right, above]));
+        assert_eq!(edits(&st)[0].position, Some((0, 1080)));
+        assert_eq!(edits(&st)[1].position, Some((1920, 880)));
+        assert_eq!(edits(&st)[2].position, Some((0, 0)));
     }
 
     /// Whatever comes in whichever order, the page shows what the user has set of each output, or
