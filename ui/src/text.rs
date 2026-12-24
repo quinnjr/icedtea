@@ -18,8 +18,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::Once;
+use std::sync::{Arc, Once};
+#[cfg(feature = "fontconfig")]
+use std::sync::{LazyLock, Mutex};
 
 use skia_rs_safe::canvas::Canvas;
 use skia_rs_safe::core::Point;
@@ -329,7 +330,7 @@ impl FontDatabase {
         let face = match self.fontconfig.as_ref() {
             // A fontconfig miss still falls through to the probe list: a
             // configured-but-empty fontconfig must not leave the UI textless.
-            Some(fc) => fc_match(fc, query).or_else(|| probe_face(query)),
+            Some(fc) => fc_match_once(fc, key.clone(), query).or_else(|| probe_face(query)),
             None => probe_face(query),
         };
         #[cfg(not(feature = "fontconfig"))]
@@ -559,6 +560,29 @@ fn family_names(family: &FontFamily) -> Vec<&str> {
         FontFamily::Generic(GenericFamily::Fantasy) => vec!["fantasy"],
         FontFamily::Generic(GenericFamily::SystemUi) => vec!["system-ui", "sans-serif"],
     }
+}
+
+/// What fontconfig has answered, for all windows: it reads its configuration once for the process.
+/// Each start menu that opens has a new [`FontDatabase`], and each answer leaves 2 KiB behind, as
+/// `font_match` of `fontconfig` 0.11.0 takes a reference to a pattern that is its own already.
+#[cfg(feature = "fontconfig")]
+static MATCHED: LazyLock<Mutex<BoundedCache<String, Option<FontFace>>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(FACE_CACHE_CAPACITY)));
+
+/// [`fc_match`], unless it was asked for `key` before.
+#[cfg(feature = "fontconfig")]
+fn fc_match_once(
+    fc: &fontconfig::Fontconfig,
+    key: String,
+    query: &FontQuery<'_>,
+) -> Option<FontFace> {
+    let mut matched = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(face) = matched.get(&key) {
+        return face.clone();
+    }
+    let face = fc_match(fc, query);
+    matched.insert(key, face.clone());
+    face
 }
 
 /// One `FcPattern` carrying the whole family list in priority order plus
@@ -3273,6 +3297,31 @@ mod tests {
             face.path.display()
         );
         assert!(!face.family.is_empty());
+    }
+
+    /// Mutation checks: ask fontconfig each time; do not keep what it answers.
+    #[cfg(feature = "fontconfig")]
+    #[test]
+    fn fontconfig_is_asked_once_by_all_databases() {
+        let families = [FontFamily::Named("Asked for once".into())];
+        let query = query(&families);
+        let key = super::match_cache_key(&query);
+        let mut db = FontDatabase::new();
+        if !db.has_fontconfig() {
+            eprintln!("fontconfig unavailable; check skipped");
+            return;
+        }
+        let answer = db.match_face(&query);
+        let mut matched = super::MATCHED.lock().expect("no panic");
+        assert_eq!(matched.get(&key), Some(&answer));
+        let other = Some(FontFace {
+            path: "/other".into(),
+            index: 0,
+            family: "Other".into(),
+        });
+        matched.insert(key, other.clone());
+        drop(matched);
+        assert_eq!(FontDatabase::new().match_face(&query), other);
     }
 
     #[test]
