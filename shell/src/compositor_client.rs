@@ -223,6 +223,10 @@ fn update_of(signal: &zbus::Message) -> Option<(u64, CompositorUpdate)> {
             let (seq, is_locked) = body.deserialize::<(u64, bool)>().ok()?;
             (seq, is_locked.then_some(CompositorUpdate::Locked)?)
         }
+        "ShortcutsInhibited" => {
+            let (seq, are_they) = body.deserialize::<(u64, bool)>().ok()?;
+            (seq, CompositorUpdate::ShortcutsInhibited(are_they))
+        }
         _ => return None,
     })
 }

@@ -422,6 +422,9 @@ pub fn update(m: &mut PanelModel, msg: Msg) -> Cmd<Msg> {
                 m.shortcuts_inhibited = s.shortcuts_inhibited;
                 m.keyboard_layout = s.keyboard_layout.clone();
             }
+            if let CompositorUpdate::ShortcutsInhibited(are_they) = *u {
+                m.shortcuts_inhibited = are_they;
+            }
             // Once the screen locks the menu closes, whoever asked for that. It would be there
             // when it is unlocked, and whatever failed meanwhile has a notice of its own.
             if matches!(*u, CompositorUpdate::Locked) && m.launcher_open {
@@ -2600,6 +2603,18 @@ mod tests {
             vec![None, Some("inhibit"), Some("clip")],
             "the badge sits in the right group, ahead of clip"
         );
+    }
+
+    /// The state that the bar started with does not come again.
+    // Mutation check: leave the news to the taskbar.
+    #[test]
+    fn the_badge_comes_and_goes_with_the_inhibitor() {
+        let (mut m, _, _) = seeded();
+        for inhibited in [true, false, true] {
+            let news = CompositorUpdate::ShortcutsInhibited(inhibited);
+            let _ = update(&mut m, Msg::Compositor(Arc::new(news)));
+            assert_eq!(by_id(&view(&m), "inhibit").is_some(), inhibited);
+        }
     }
 
     #[test]

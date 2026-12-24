@@ -4172,6 +4172,48 @@ fn an_inhibitor_does_not_outlast_the_focus_nor_hold_back_the_way_out() {
     }
 }
 
+/// Whoever shows whether the shortcuts are held back hears of each change, whatever it comes of,
+/// and the state agrees with that. The settings app holds them back too briefly for that.
+// Mutation checks: tell only as an inhibitor comes or goes, not as the focus moves; tell of the
+// settings app; have the state be another than what was told.
+#[test]
+fn it_is_told_whenever_the_shortcuts_are_held_back_or_not() {
+    let comp = Compositor::spawn();
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    settings.inhibit();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !comp.holds_shortcuts_back() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!comp.snapshot().shortcuts_inhibited);
+
+    let next = || {
+        let is_it = |event: &Event| matches!(event, Event::ShortcutsInhibited(_));
+        let news = comp.wait_event(is_it);
+        let state = comp.snapshot().shortcuts_inhibited;
+        assert_eq!(news, Event::ShortcutsInhibited(state));
+        state
+    };
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    assert!(holder.wait_until(|c| c.has_input_serial()));
+    holder.inhibit();
+    assert!(next(), "the first news is not of the settings app");
+    holder.destroy();
+    assert!(!next(), "it lets go of them");
+    holder.inhibit();
+    assert!(next());
+    let other = TestClient::map_toplevel(&comp.socket, "other", "other");
+    assert!(!next(), "the focus is elsewhere");
+    drop(other);
+    assert!(next(), "and back");
+    drop(holder);
+    assert!(!next(), "its client is gone");
+}
+
 /// The settings app gets the shortcut that ends the session as well, to record it. Who says it is
 /// that app keeps no user in with it: pressed again, it ends the session.
 // Mutation checks: let it through at once; keep it each time; keep it no more once it was,

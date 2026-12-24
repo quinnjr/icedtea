@@ -1218,6 +1218,8 @@ pub struct State {
     /// The active keyboard shortcuts inhibitors, each with what had the keyboard when it came:
     /// see [`Self::keyboard_root`].
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
+    /// Whether the clients were told that the shortcuts are held back.
+    told_inhibited: bool,
     /// The last thing the user did was to press the shortcut that ends the session, and
     /// [`Self::keeps_quit`] had the settings app get it.
     quit_was_kept: bool,
@@ -1739,6 +1741,7 @@ impl State {
             layers: HashMap::new(),
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
+            told_inhibited: false,
             quit_was_kept: false,
             layer_focus: None,
             next_layer_sequence: 0,
@@ -5810,7 +5813,8 @@ impl State {
                     .map(|rt| rt.input_method_active())
                     .unwrap_or(false);
                 snapshot.keyboard_layout = self.keyboard_layout_name();
-                snapshot.shortcuts_inhibited = self.shortcuts_inhibited();
+                // Any change since is told of after this turn.
+                snapshot.shortcuts_inhibited = self.told_inhibited;
                 // M7 input mirrors live on `State` (the window model has no
                 // runtime to read them from -- see `snapshot()`'s own doc).
                 // Pure reads: no model mutation happens here, so the early
@@ -5967,6 +5971,10 @@ impl State {
                     .runtime()
                     .and_then(|rt| rt.drag_icon_position());
                 let _ = reply.send(pos);
+                return Some(());
+            }
+            DbCommand::HoldsShortcutsBack { reply } => {
+                let _ = reply.send(self.shortcuts_inhibited());
                 return Some(());
             }
             DbCommand::PopupsDismissed { reply } => {
@@ -6614,6 +6622,19 @@ impl State {
                 .wayland
                 .runtime()
                 .is_some_and(|rt| rt.shortcuts_inhibited())
+    }
+
+    /// Tell of it if the shortcuts are held back now, or not any more. That can come of all
+    /// that moves the keyboard, and so this is to be called after each turn of the loop.
+    ///
+    /// Not while the settings app records one: the bar would have its badge for a moment.
+    fn tell_of_inhibitors(&mut self) {
+        let inhibited = self.shortcuts_inhibited() && !self.is_recording_a_shortcut();
+        if inhibited != self.told_inhibited {
+            self.told_inhibited = inhibited;
+            self.emit(Event::ShortcutsInhibited(inhibited));
+            self.emit_pending();
+        }
     }
 
     /// Whether the settings app has the keyboard and holds back the shortcuts: it records one.
@@ -8645,6 +8666,7 @@ impl wlr::LoopHandler for State {
         // not sit past this turn just because it wasn't *this* wake source.
         self.drain_wallpaper();
         self.drain_title_icons();
+        self.tell_of_inhibitors();
         self.quitting
     }
 }

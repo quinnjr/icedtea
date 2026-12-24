@@ -510,6 +510,18 @@ fn shift_a_while_capturing_records_base_a_with_shift() {
     );
 }
 
+/// Wait until the settings app holds back the shortcuts, or does not.
+fn waits(s: &Settings, holds_back: bool) -> bool {
+    let started = Instant::now();
+    while s.compositor.holds_shortcuts_back() != holds_back {
+        if started.elapsed() >= REPORT_TIMEOUT {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+    true
+}
+
 /// A shortcut that is in use is recorded while one is being set, and not carried out. After
 /// that it does what it did.
 // Mutation checks: do not ask the compositor for the keys; keep them when the capture is over.
@@ -534,7 +546,7 @@ fn a_shortcut_in_use_is_recorded_and_not_carried_out() {
         false
     };
     let is_fullscreen = |shot: &icedtea_contract::Snapshot| shot.windows[0].fullscreen;
-    assert!(wait(&s, &|shot| shot.shortcuts_inhibited));
+    assert!(waits(&s, true));
     let press = |s: &mut Settings| {
         s.keyboard.key_down(KEY_LEFTMETA);
         s.keyboard.key_press(KEY_F);
@@ -544,7 +556,7 @@ fn a_shortcut_in_use_is_recorded_and_not_carried_out() {
     press(&mut s);
     let line = s.wait_for_line("binding close ").expect("a binding");
     assert_eq!(line, "binding close SUPER KEY_f");
-    assert!(wait(&s, &|shot| !shot.shortcuts_inhibited));
+    assert!(waits(&s, false));
     assert!(!is_fullscreen(&s.compositor.snapshot()));
     press(&mut s);
     assert!(wait(&s, &is_fullscreen));
@@ -563,11 +575,7 @@ fn the_shortcut_that_ends_the_session_can_be_recorded() {
     s.click_id("kb_set_quit");
     s.wait_for_line("msg CaptureArmed(\"quit\")")
         .expect("armed");
-    let started = Instant::now();
-    while !s.compositor.snapshot().shortcuts_inhibited {
-        assert!(started.elapsed() < REPORT_TIMEOUT, "it asks for the keys");
-        std::thread::sleep(POLL);
-    }
+    assert!(waits(&s, true), "it asks for the keys");
     s.keyboard.key_down(KEY_LEFTMETA);
     s.keyboard.key_down(KEY_LEFTSHIFT);
     s.keyboard.key_press(KEY_Q);

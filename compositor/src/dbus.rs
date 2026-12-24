@@ -200,6 +200,11 @@ pub enum DbCommand {
     PopupsDismissed {
         reply: Sender<usize>,
     },
+    /// Whether the shortcuts are held back, also by the settings app, of which the snapshot does
+    /// not tell. Only the harness sends this.
+    HoldsShortcutsBack {
+        reply: Sender<bool>,
+    },
     /// Whether the session is locked, and the desktop off every screen.
     /// Backs both `CompositorInterface::is_locked` (the production `IsLocked()`
     /// D-Bus method).
@@ -449,6 +454,7 @@ pub fn event_signal_name(event: &Event) -> &'static str {
         Event::GestureEnded => "GestureEnded",
         Event::SwitchToggled { .. } => "SwitchToggled",
         Event::SessionLockChanged(_) => "SessionLockChanged",
+        Event::ShortcutsInhibited(_) => "ShortcutsInhibited",
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this arm).
         // A future variant must add an explicit arm here *and* in `emit_event`
         // below. Warn loudly if one is ever missed: `UnknownEvent` is a
@@ -822,6 +828,7 @@ impl CompositorInterface {
 ///   GestureEnded   t
 ///   SwitchToggled  (tb)
 ///   SessionLockChanged (tb)
+///   ShortcutsInhibited (tb)
 /// (M7: the gesture signals carry no payload beyond `seq` -- the phase is the
 /// member name itself, since the full-fidelity gesture data already reached
 /// clients through the crate's token path and never belonged on this feed. A
@@ -892,12 +899,12 @@ fn emit_event(conn: &Connection, seq: u64, event: &Event) -> zbus::Result<()> {
             name,
             &(seq, *lid_closed),
         ),
-        Event::SessionLockChanged(locked) => conn.emit_signal(
+        Event::SessionLockChanged(is) | Event::ShortcutsInhibited(is) => conn.emit_signal(
             dest,
             COMPOSITOR_PATH,
             COMPOSITOR_BUS_NAME,
             name,
-            &(seq, *locked),
+            &(seq, *is),
         ),
         // `Event` is `#[non_exhaustive]` (a cross-crate match needs this
         // arm). A future variant must add an explicit arm above; dropping it
@@ -1155,6 +1162,7 @@ pub(crate) mod tests {
         Event::GestureEnded,
         Event::SwitchToggled { lid_closed: false },
         Event::SessionLockChanged(false),
+        Event::ShortcutsInhibited(false),
     ];
 
     /// Pins the wire contract the shell's `CompositorProxy::spawn_app`

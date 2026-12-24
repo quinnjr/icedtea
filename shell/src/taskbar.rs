@@ -56,6 +56,8 @@ pub enum CompositorUpdate {
     },
     /// The screen was locked, by whomever.
     Locked,
+    /// Whether what has the keyboard holds back the shortcuts.
+    ShortcutsInhibited(bool),
 }
 
 impl TaskbarModel {
@@ -91,7 +93,7 @@ impl TaskbarModel {
             CompositorUpdate::GestureEnded => self.gesture_active = false,
             CompositorUpdate::SwitchToggled { lid_closed } => self.lid_closed = lid_closed,
             // The panel's: see its `update`.
-            CompositorUpdate::Locked => {}
+            CompositorUpdate::Locked | CompositorUpdate::ShortcutsInhibited(_) => {}
         }
     }
 }

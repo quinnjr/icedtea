@@ -778,6 +778,16 @@ impl Compositor {
             .expect("compositor never answered PopupsDismissed")
     }
 
+    /// Whether the shortcuts are held back, by the settings app as well. Blocks on the reply --
+    /// see [`Self::inject_touch_down`]'s doc.
+    pub fn holds_shortcuts_back(&self) -> bool {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.send(DbCommand::HoldsShortcutsBack { reply: reply_tx });
+        reply_rx
+            .recv_timeout(timeout())
+            .expect("compositor never answered HoldsShortcutsBack")
+    }
+
     /// Whether the session is locked, though the desktop may still be on a
     /// screen for a frame. Blocks on the reply -- see
     /// [`Self::inject_touch_down`]'s doc.
