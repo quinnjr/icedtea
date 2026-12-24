@@ -10,6 +10,7 @@
 //! when no daemon is there, never a panic.
 
 use std::fs::{File, TryLockError};
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -114,8 +115,8 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(err)) => {
             tracing::error!(%err, member, "no success");
-            match err {
-                zbus::Error::MethodError(name, why, _) => match name.as_str() {
+            match &err {
+                zbus::Error::MethodError(name, ..) => match name.as_str() {
                     "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
                     // The compositor has ended, and the session with it. Or it has crashed.
                     "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !comes_back() => {
@@ -123,12 +124,9 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
                     }
                     // The daemon has ended. It may have passed it on before.
                     service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
-                    "org.freedesktop.DBus.Error.ServiceUnknown" => {
-                        Undone::Failed("Nobody is there to do it.".to_string())
-                    }
-                    _ => Undone::Failed(why.unwrap_or(name.to_string())),
+                    _ => Undone::Failed(reason(&err)),
                 },
-                _ => Undone::Failed(err.to_string()),
+                _ => Undone::Failed(reason(&err)),
             }
         }
         Err(_) => {
@@ -141,10 +139,33 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
         Undone::Unknown => ExitCode::from(SESSION_CLI_NO_ANSWER),
         Undone::Failed(_) => ExitCode::FAILURE,
     };
+    if let Undone::Failed(why) = &undone {
+        say(why);
+    }
     if let Err(err) = notice::tell_undone(member, undone) {
         tracing::error!(%err, "cannot tell the user");
     }
     code
+}
+
+/// Have `why` be the last line on stderr, which the menu shows: see `run_power_command` in the
+/// shell. It may be gone by now, and the user is still to get the notice.
+fn say(why: &str) {
+    let _ = writeln!(std::io::stderr(), "{why}");
+}
+
+/// Why a request failed, for the user.
+fn reason(err: &zbus::Error) -> String {
+    match err {
+        zbus::Error::MethodError(name, why, _) => match (name.as_str(), why) {
+            ("org.freedesktop.DBus.Error.ServiceUnknown", _) => {
+                "Nobody is there to do it.".to_string()
+            }
+            (_, Some(why)) => why.clone(),
+            (name, None) => name.to_string(),
+        },
+        _ => err.to_string(),
+    }
 }
 
 /// Whether there is a compositor again after the one before has ended without a word. It is
@@ -312,6 +333,7 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "org.icedtea.Session call failed");
+            say(&reason(&err));
             ExitCode::FAILURE
         }
     }

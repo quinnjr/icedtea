@@ -705,8 +705,11 @@ fn the_user_is_told_why_nothing_happens() {
         return;
     };
     let says = |why: &str| {
-        let status = desktop.ask("poweroff").status().expect("run it");
-        assert_eq!(status.code(), Some(1), "{why}");
+        let output = desktop.ask("poweroff").output().expect("run it");
+        assert_eq!(output.status.code(), Some(1), "{why}");
+        // The menu goes by this.
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(said.lines().last(), Some(why), "{said}");
         assert_eq!(desktop.told(1), ["Could not Shut down"], "{why}");
         assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
     };
