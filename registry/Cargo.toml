@@ -14,5 +14,6 @@ crossbeam-channel.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 zbus = { workspace = true, features = ["p2p"] }
