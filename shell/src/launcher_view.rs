@@ -1130,7 +1130,13 @@ impl LauncherModel {
         match (self.file_open)(path) {
             Ok(()) => self.close(),
             Err(err) => {
-                self.status = Some(format!("Could not open {path}: {err}"));
+                // What is not found is never `path`, which it is for the program to look for.
+                self.status = Some(match err.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        format!("{XDG_OPEN_NAME}, which opens files and folders, is not installed")
+                    }
+                    _ => format!("Could not open {path}: {err}"),
+                });
                 Cmd::None
             }
         }
@@ -5396,7 +5402,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -6269,7 +6275,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -6686,7 +6692,7 @@ mod tests {
         m.open = true;
         m.file_open = Rc::new(|_| {
             Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied,
                 "no registered handler",
             ))
         });
@@ -6697,6 +6703,23 @@ mod tests {
             "the failure surfaces: {status}"
         );
         assert!(!quits(&cmd), "a failed open leaves the menu up");
+    }
+
+    /// It is the program that is missing, and not the folder.
+    // Mutation check: say it like any other failure.
+    #[test]
+    fn a_missing_opener_is_named_and_not_the_folder() {
+        let (mut m, _) = seeded();
+        m.open = true;
+        m.file_open = Rc::new(|path| open_detached("/nonexistent/xdg-open", path));
+        let dir = std::env::temp_dir().display().to_string();
+        let _ = m.open_file(&dir);
+        let status = m.status.clone().expect("a status line");
+        assert!(
+            status.contains("xdg-open") && status.contains("not installed"),
+            "{status}"
+        );
+        assert!(!status.contains(&dir), "{status}");
     }
 
     /// The unset/empty `$HOME` guard is where the "no home" judgement is
