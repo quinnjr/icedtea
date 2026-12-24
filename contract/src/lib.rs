@@ -17,6 +17,11 @@ pub const SESSION_CLI_EARLIER: u8 = 77;
 /// more.
 pub const SESSION_CLI_GAVE_UP: u8 = 76;
 
+/// How the line on stderr begins that says how it is about to exit, before it tells the user, and
+/// why: this, the number, a space, and the reason. It comes only if a request was not done.
+/// Nothing else there is meant for whoever asked.
+pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
+
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's

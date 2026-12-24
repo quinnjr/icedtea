@@ -446,6 +446,7 @@ that but the person in front of it. So what the user can do does not depend on i
 | An output was off when the session was locked, or cannot be lit | it stays so, and the locker does not wait for it |
 | No frame gets to an output that is on | not told of as locked; after 4 s a notice with its name, over the lock screen, until it works, is off or is unplugged |
 | An output is powered off or on while locked | as when unlocked; one that was powered off stays off |
+| A window opens while locked | it is there after the unlock, below the one that had the keyboard before the lock and has it again |
 
 *What the settings do.* "Damaged" is as above, "before" is what was known until then, and
 an empty cell is any. The user is told at once, if not otherwise said, and whenever they

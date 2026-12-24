@@ -34,10 +34,14 @@ impl Rect {
 /// and `wl_output.transform` value. A 90°/270° transform (raw 1, 3, 5, 7) swaps
 /// width and height; the fractional scale divides both. Returned as a [`Rect`]
 /// positioned at `(x, y)` in layout space.
+///
+/// The size is in whole pixels, just as wlroots has it (`wlr_output_effective_resolution`): it
+/// divides as an `f32`, and drops the rest. All that is laid out here goes by this one.
 pub fn head_rect(width: i32, height: i32, scale: f64, transform: i32, x: i32, y: i32) -> Rect {
     let s = if scale > 0.0 { scale } else { 1.0 };
-    let mut w = width as f64 / s;
-    let mut h = height as f64 / s;
+    let whole = |pixels: i32| f64::from((pixels as f32 / s as f32) as i32);
+    let mut w = whole(width);
+    let mut h = whole(height);
     // 90/270 and their flipped variants rotate the output a quarter turn.
     if matches!(transform, 1 | 3 | 5 | 7) {
         std::mem::swap(&mut w, &mut h);
@@ -179,12 +183,11 @@ fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
 /// it, as near as there is room. One that was next to none stays where it is, if there is room.
 /// The upper left corner of them all stays as well.
 ///
-/// It goes by nothing else, so that going back to a size goes back to its places. An output has
-/// whole pixels, and so have these.
+/// It goes by nothing else, so that going back to a size goes back to its places. The sizes are
+/// those of [`head_rect`].
 pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
-    let whole = |r: &Rect| Rect::new(r.x, r.y, r.w.floor(), r.h.floor());
-    let before: Vec<Rect> = placed.iter().map(whole).collect();
-    let sized = |i: usize, x, y| Rect::new(x, y, now[i].w.floor(), now[i].h.floor());
+    let before = placed;
+    let sized = |i: usize, x, y| Rect::new(x, y, now[i].w, now[i].h);
     // As one reads them, so that it does not matter who comes first in the list.
     let mut left: Vec<usize> = (0..before.len()).collect();
     left.sort_by(|a, b| {
@@ -240,7 +243,7 @@ pub fn arranged(placed: &[Rect], now: &[Rect]) -> Vec<Rect> {
     }
     there.sort_by_key(|(i, _)| *i);
     let mut all: Vec<Rect> = there.into_iter().map(|(_, to)| to).collect();
-    if let (Some(from), Some(to)) = (content_bounds(&before), content_bounds(&all)) {
+    if let (Some(from), Some(to)) = (content_bounds(before), content_bounds(&all)) {
         for rect in &mut all {
             rect.x += from.0 - to.0;
             rect.y += from.1 - to.1;
@@ -311,6 +314,9 @@ mod tests {
         // 90° transform swaps width/height.
         let rot = head_rect(1920, 1080, 1.0, 1, 0, 0);
         assert_eq!(rot, Rect::new(0.0, 0.0, 1080.0, 1920.0));
+        // What is left of a pixel is not there: 1706.67, 960.
+        let r = head_rect(2560, 1440, 1.5, 0, 0, 0);
+        assert_eq!(r, Rect::new(0.0, 0.0, 1706.0, 960.0));
     }
 
     #[test]
@@ -411,7 +417,7 @@ mod tests {
 
     /// The outputs before, which of them gets which size, and the places then.
     // Mutation checks: leave out any of the four sides; leave one that lies over another, or next
-    // to none; move one that did so before; count parts of a pixel; go by the order in the list.
+    // to none; move one that did so before; go by the order in the list.
     #[test]
     fn the_neighbours_go_along_with_the_edge_of_an_output() {
         type Size = (f64, f64);
@@ -421,7 +427,7 @@ mod tests {
         const HALF: Size = (960.0, 540.0);
         const UPRIGHT: Size = (1080.0, 1920.0);
         // It is the first one of them that gets the size.
-        let cases: [Case; 22] = [
+        let cases: [Case; 21] = [
             ("alone", &[((0, 0), HD)], HALF, &[(0, 0)]),
             (
                 "the same",
@@ -550,13 +556,6 @@ mod tests {
                 &[((0, 0), HD), ((1920, 1000), HD), ((3840, 1000), HD)],
                 HALF,
                 &[(0, 0), (960, 0), (2880, 0)],
-            ),
-            // 1920 / 1.75 and 1080 / 1.75.
-            (
-                "parts of a pixel",
-                &[((0, 0), (1097.142, 617.142)), ((1097, 0), HD)],
-                (1280.5, 720.9),
-                &[(0, 0), (1280, 0)],
             ),
         ];
         for (name, before, (width, height), places) in cases {

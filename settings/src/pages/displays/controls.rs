@@ -109,9 +109,14 @@ pub fn transform_index(st: &DisplaysState) -> usize {
 }
 
 /// The scale spinner's value; `1.0` when the edit names none.
+///
+/// It is what the spinner shows of the scale, and so what was typed: given anything else, the
+/// spinner writes that out over a number that is not typed to its end.
 #[must_use]
 pub fn scale_value(st: &DisplaysState) -> f64 {
-    selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0))
+    let scale = selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0));
+    let shown = 10_f64.powi(SCALE_DIGITS as i32);
+    (scale * shown).round() / shown
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected.
@@ -215,7 +220,6 @@ pub fn set_enabled(st: &mut DisplaysState, on: bool) {
             st.edits[idx].mode = default_mode;
         }
     }
-    st.dirty = state::is_edited(st);
     repopulate(st);
 }
 
@@ -228,7 +232,6 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
     let (heads, now) = state::enabled_rects(st);
     // It had no size before.
     if heads != placed.0 {
-        st.dirty = state::is_edited(st);
         return;
     }
     let places = displays_canvas::arranged(&placed.1, &now);
@@ -238,7 +241,6 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
         }
     }
     st.placed = Some(placed);
-    st.dirty = state::is_edited(st);
 }
 
 /// Pick `index` from the resolution list.
@@ -279,14 +281,12 @@ pub fn pick_refresh(st: &mut DisplaysState, index: usize) {
     };
     if let Some(mode) = st.edits[idx].mode.as_mut() {
         mode.refresh_mhz = r;
-        st.dirty = state::is_edited(st);
     } else if let Some(&(w, h)) = st.res_options.first() {
         st.edits[idx].mode = Some(ModeRequest {
             width: w,
             height: h,
             refresh_mhz: r,
         });
-        st.dirty = state::is_edited(st);
     }
     repopulate(st);
 }
@@ -299,10 +299,17 @@ pub fn pick_transform(st: &mut DisplaysState, index: usize) {
     resize(st, idx, |edit| edit.transform = Some(transform));
 }
 
-/// Set the selected head's scale.
+/// Set the selected head's scale, which the protocol has in parts of 256.
+///
+/// One that reads like what is on is that: the spinner does not show all of the digits.
 pub fn set_scale(st: &mut DisplaysState, value: f64) {
     let Some(idx) = selection(st) else { return };
-    resize(st, idx, |edit| edit.scale = Some(value));
+    let is = st.heads[idx].scale;
+    let scale = match (value - is).abs() < 0.5 / 10_f64.powi(SCALE_DIGITS as i32) {
+        true => is,
+        false => (value * 256.0).round() / 256.0,
+    };
+    resize(st, idx, |edit| edit.scale = Some(scale));
 }
 
 #[cfg(test)]
@@ -494,7 +501,7 @@ mod tests {
             }),
             "the preferred advertised mode is adopted so the head is placeable"
         );
-        assert!(st.dirty);
+        assert!(state::is_edited(&st));
         assert_eq!(
             st.res_options,
             vec![(1920, 1080), (1280, 720)],
@@ -530,7 +537,7 @@ mod tests {
                 refresh_mhz: 60_000,
             })
         );
-        assert!(st.dirty);
+        assert!(state::is_edited(&st));
         assert_eq!(
             st.refresh_options,
             vec![60_000],
@@ -569,7 +576,10 @@ mod tests {
                 refresh_mhz: 60_000,
             })
         );
-        assert!(!st.dirty, "it is off yet, and there is nothing to apply");
+        assert!(
+            !state::is_edited(&st),
+            "it is off yet, and there is nothing to apply"
+        );
         assert_eq!(
             st.res_options,
             vec![(1920, 1080), (1280, 720)],
@@ -589,7 +599,6 @@ mod tests {
     fn picking_an_out_of_range_resolution_or_refresh_is_a_no_op() {
         let mut st = state_with(multi_mode_head());
         let before_edit = st.edits[0].clone();
-        let before_dirty = st.dirty;
         let before_res = st.res_options.clone();
         let before_refresh = st.refresh_options.clone();
 
@@ -597,7 +606,7 @@ mod tests {
         pick_refresh(&mut st, 99);
 
         assert_eq!(st.edits[0], before_edit, "the edit is untouched");
-        assert_eq!(st.dirty, before_dirty, "an ignored pick is not an edit");
+        assert!(!state::is_edited(&st), "an ignored pick is not an edit");
         assert_eq!(st.res_options, before_res);
         assert_eq!(st.refresh_options, before_refresh);
     }
@@ -651,14 +660,13 @@ mod tests {
         }
     }
 
-    /// Mutation check: drop the last `dirty = ` from `resize`; this fails.
-    /// Restore.
+    /// Mutation check: do not write it; this fails.
     #[test]
     fn setting_a_scale_writes_it_and_dirties_the_page() {
         let mut st = state_with(multi_mode_head());
         set_scale(&mut st, 1.75);
         assert_eq!(st.edits[0].scale, Some(1.75));
-        assert!(st.dirty);
+        assert!(state::is_edited(&st));
     }
 
     /// Every mutator with nothing selected is a no-op, never a panic.
@@ -675,6 +683,9 @@ mod tests {
         pick_refresh(&mut st, 0);
         pick_transform(&mut st, 3);
         set_scale(&mut st, 2.0);
-        assert!(!st.dirty, "nothing selected means nothing edited");
+        assert!(
+            !state::is_edited(&st),
+            "nothing selected means nothing edited"
+        );
     }
 }

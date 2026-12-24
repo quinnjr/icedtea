@@ -517,24 +517,19 @@ pub fn persist_launcher_config(
 // `org.icedtea.Session`; this adapter maps its exit status to a launcher
 // result.
 fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
-    let output = core_run_power_command(program, args)?;
-    let status = output.status;
-    if status.success() {
+    let (code, why) = core_run_power_command(program, args)?;
+    let is = |what: u8| code == Some(i32::from(what));
+    if is(0) {
         Ok(())
-    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_GAVE_UP)) {
+    } else if is(icedtea_contract::SESSION_CLI_GAVE_UP) {
         Err(std::io::ErrorKind::TimedOut.into())
-    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
+    } else if is(icedtea_contract::SESSION_CLI_NO_ANSWER) {
         Err(std::io::ErrorKind::WouldBlock.into())
-    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_EARLIER)) {
+    } else if is(icedtea_contract::SESSION_CLI_EARLIER) {
         Err(std::io::ErrorKind::ResourceBusy.into())
     } else {
         // What the notice says as well.
-        let said = String::from_utf8_lossy(&output.stderr);
-        let why = said.lines().map(str::trim).rfind(|line| !line.is_empty());
-        Err(std::io::Error::other(why.map_or_else(
-            || format!("{program} exited with {status}"),
-            str::to_string,
-        )))
+        Err(std::io::Error::other(why))
     }
 }
 
@@ -4705,18 +4700,38 @@ mod tests {
             assert_eq!(power_failure(action, &err), says(action));
         }
         let fails = stub(&dir, "fails.sh", 1);
+        let answer = icedtea_contract::SESSION_CLI_ANSWER;
+        let no_answer = format!("{fails} exited with exit status: 1");
         for (says, line) in [
             (
-                "It may still lock.\nNobody is there to do it.\n",
+                format!("It may still lock.\n{answer}1 Nobody is there to do it.\nBye.\n"),
                 "Nobody is there to do it.",
             ),
-            ("", &*format!("{fails} exited with exit status: 1")),
+            ("thread panicked\n".to_string(), &*no_answer),
+            (String::new(), &*no_answer),
         ] {
             let script = format!("#!/bin/sh\nprintf '%s' '{says}' >&2\nexit 1\n");
             std::fs::write(&fails, script).expect("stub script");
             let err = run_power_command(&fails, &[]).expect_err("it fails");
             let shown = power_failure(PowerAction::PowerOff, &err);
             assert_eq!(shown, format!("Could not Shut down: {line}"));
+        }
+        // It says so before it tells the user, which nobody waits for.
+        let late = stub(&dir, "late.sh", 0);
+        let done = dir.join("told");
+        let code = icedtea_contract::SESSION_CLI_NO_ANSWER;
+        let script = format!(
+            "#!/bin/sh\necho '{answer}{code} ' >&2\nsleep 1\necho more >&2\n: > {}\nexit {code}\n",
+            done.display()
+        );
+        std::fs::write(&late, script).expect("stub script");
+        let err = run_power_command(&late, &[]).expect_err("no answer");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!done.exists(), "it was waited for");
+        let start = std::time::Instant::now();
+        while !done.exists() {
+            assert!(start.elapsed().as_secs() < 20, "it did not live to tell");
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         // It has a limit of its own, and the line is not free before it has ended.
         let slow = stub(&dir, "slow.sh", 0);

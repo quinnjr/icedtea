@@ -251,6 +251,24 @@ pub struct PopupEntry {
     pub geometry: Rectangle,
 }
 
+/// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
+/// that its center is on it, next that more of it is, and then that it is nearer.
+fn remoteness(frame: Rectangle, place: Rectangle) -> (i64, i128) {
+    let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
+    if place.contains(center.0, center.1) {
+        return (i64::MIN, 0);
+    }
+    // How far the two reach into each other; less than 0 is a gap.
+    let reach = |at: i32, size: i32, from: i32, all: i32| {
+        let [at, size, from, all] = [at, size, from, all].map(i64::from);
+        (at + size).min(from + all) - at.max(from)
+    };
+    let x = reach(frame.x, frame.width, place.x, place.width);
+    let y = reach(frame.y, frame.height, place.y, place.height);
+    let gap = |reach: i64| i128::from(reach.min(0)).pow(2);
+    (-(x.max(0) * y.max(0)), gap(x) + gap(y))
+}
+
 /// Shrink `rect` by one layer entry's positive exclusive zone along
 /// whichever single edge it is anchored to: `top`-anchored (regardless of
 /// whether `left`/`right` are also set -- "single edge or
@@ -3188,8 +3206,9 @@ impl State {
     /// Have the windows follow their outputs, once any of those is another one than when this
     /// was last done.
     ///
-    /// A window belongs to the output that its center is on, and keeps its place on it wherever
-    /// that goes, or on the first one if it is gone. If that is smaller, or the title bar would be
+    /// A window belongs to the output that its center is on, or else to the one that shows most of
+    /// it, or that is nearest. It keeps its place on it wherever that goes, or on the first one if
+    /// it is gone. If that is smaller, or the title bar would be
     /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
     /// anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
@@ -3199,7 +3218,14 @@ impl State {
         if self.outputs.is_empty() || all_settled {
             return;
         }
-        self.cancel_grab();
+        // Another gap moves nothing that is dragged or resized.
+        let is_there = |o: &OutputSurface| {
+            let settled = o.settled.map(|(geometry, usable, _)| (geometry, usable));
+            settled == Some((o.geometry, o.usable))
+        };
+        if !self.gone_outputs.is_empty() || !self.outputs.values().all(is_there) {
+            self.cancel_grab();
+        }
         let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
         let mut window_outputs = HashMap::new();
         for id in ids {
@@ -3256,24 +3282,25 @@ impl State {
     /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,
     /// and where it is on it now.
     fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
-        let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
-        let has = |place: &Rectangle| place.contains(center.0, center.1);
-        let on = |place: fn(&OutputSurface) -> Option<Rectangle>| {
-            let outputs = self.outputs.iter();
-            let outputs = outputs.filter_map(|(on, o)| Some((*on, place(o).filter(has)?)));
-            outputs.min_by_key(|(on, _)| (Some(*on) != was_on, *on))
-        };
-        let settled = on(|o| o.settled.map(|(geometry, ..)| geometry));
-        let gone = self.gone_outputs.iter().copied().find(has);
-        let (on, was) = match (settled, gone) {
-            (Some((on, was)), _) => (on, was),
-            (None, Some(was)) => (*self.outputs.keys().min()?, was),
-            (None, None) => {
-                let first = *self.outputs.keys().min()?;
-                let on = on(|o| Some(o.geometry)).map_or(first, |(on, _)| on);
-                (on, self.outputs[&on].geometry)
-            }
-        };
+        let first = *self.outputs.keys().min()?;
+        // Where they were when the window was placed. One that was not there yet does not count,
+        // unless there is no other.
+        let there = self.outputs.iter().map(|(on, output)| {
+            let settled = output.settled.map(|(geometry, ..)| geometry);
+            let kind = if settled.is_some() { 0 } else { 2 };
+            (kind, *on, settled.unwrap_or(output.geometry))
+        });
+        let gone = self.gone_outputs.iter().map(|was| (1, first, *was));
+        let (_, on, was) = there.chain(gone).min_by_key(|(kind, on, was)| {
+            let is_new = *kind == 2;
+            (
+                is_new,
+                remoteness(frame, *was),
+                *kind,
+                Some(*on) != was_on,
+                *on,
+            )
+        })?;
         let OutputSurface {
             geometry: is,
             usable,
@@ -4200,6 +4227,7 @@ impl State {
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
         self.raise(window_id);
+        self.keep_focus_behind_lock(previous);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
@@ -4696,6 +4724,7 @@ impl State {
         // boot path uses, so a clear (Some -> None) is compared and spawned as
         // the installed default, not as `None` (which would go flat).
         let old_wallpaper = self.resolved_wallpaper();
+        let old_gap = self.config.appearance.snap_gap;
 
         let events = self.apply_config(cfg);
         // Review finding I2: these used to be extended onto a separate
@@ -4724,6 +4753,9 @@ impl State {
             runtime.set_rect_color(bg, render::wallpaper_color(&self.config.appearance));
         }
         self.sync_snap_preview();
+        if self.config.appearance.snap_gap != old_gap {
+            self.arrange_layers();
+        }
         let new_wallpaper = self.resolved_wallpaper();
         if new_wallpaper != old_wallpaper {
             // Carried-forward obligation (task 7 review): clear the decoded
@@ -7284,6 +7316,7 @@ impl State {
         self.wayland.bind(id, toplevel);
         // It has its place since it was created, below those that were since.
         self.raise(id);
+        self.keep_focus_behind_lock(previous);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -7301,6 +7334,17 @@ impl State {
         self.sync_window_to_scene(id);
         self.sync_focus_change(previous);
         self.emit_pending();
+    }
+
+    /// A window that opens while the session is locked takes neither the keyboard nor the
+    /// place on top from the one that had them: what the user types after the unlock goes
+    /// where they were.
+    fn keep_focus_behind_lock(&mut self, previous: Option<WindowId>) {
+        if let Some(previous) = previous.filter(|_| self.session_locked)
+            && self.window_manager.focus(previous).is_some()
+        {
+            self.raise(previous);
+        }
     }
 
     /// The decoration preference of a toplevel that is not mapped: parked if
@@ -8565,18 +8609,20 @@ impl wlr::ToplevelHandler for State {
         // placed with: that is the one it goes back to. And maximized before
         // fullscreen, which goes back to that in turn.
         let requested = toplevel.requested();
-        if requested.maximized {
-            self.reconcile_maximized(key, true);
+        // It starts like that, also behind the lock: it was configured so.
+        let window = self.wayland.window_for(key);
+        if let Some(window_id) = window.filter(|_| requested.maximized) {
+            self.set_maximized_target(window_id, true);
         }
-        if requested.fullscreen {
-            self.reconcile_fullscreen(key, true);
+        if let Some(window_id) = window.filter(|_| requested.fullscreen) {
+            self.set_fullscreen_target(window_id, true);
         }
         // The map commit is the client's answer to the initial configure,
         // already acked, and an idle client may not commit again: frame
         // what it mapped with now. The configure `new_toplevel` just
         // scheduled has not gone out yet, so the reframe's size replaces
         // it rather than following it.
-        if let Some(window_id) = self.wayland.window_for(key) {
+        if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
         }
     }
@@ -12122,7 +12168,7 @@ mod tests {
     /// What the user is in the middle of ends only with a change of the settings that it goes
     /// by. Anybody may save any other at any time.
     // Mutation checks: end each of them always, or never; go by the bindings or the
-    // workspaces only.
+    // workspaces only; end them when the windows are laid out with another gap.
     #[test]
     fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
         type Change = fn(&mut Config);
@@ -12165,6 +12211,7 @@ mod tests {
                     height: 800,
                 }),
             );
+            state.arrange_layers();
             let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
             let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
 
@@ -15087,6 +15134,83 @@ mod tests {
         assert_eq!(state.resize.window_id(), None);
     }
 
+    /// The output of a window whose center is on none.
+    // Mutation checks: take the first one; do not look at how much is on it, or how near it is;
+    // take one that has only just come.
+    #[test]
+    fn a_window_beside_the_outputs_belongs_to_the_one_that_shows_most_of_it() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (frame, on) in [
+            (rect(1700, 100, 400, 300), 1),
+            // 100 pixels of it are on the left one, and 200 on the right.
+            (rect(900, 750, 300, 200), 1),
+            (rect(800, 750, 300, 200), 0),
+            (rect(2300, 100, 100, 100), 1),
+            (rect(-900, 100, 100, 100), 0),
+            (rect(1500, 900, 100, 100), 1),
+        ] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            assert_eq!(state.followed(frame, None).unwrap().0, on, "{frame:?}");
+            // The left one gets smaller, and the right one moves up to it.
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            state.outputs.get_mut(&0).unwrap().geometry.width = 600;
+            state.outputs.get_mut(&1).unwrap().geometry.x = 600;
+            // It is in the place that another one had, and says nothing of any window.
+            state.create_output(2, rect(1600, 0, 1000, 1000));
+            state.arrange_layers();
+            let is = state.window_manager.get(id).unwrap().geometry;
+            if on == 1 {
+                assert_eq!(is.x, frame.x - 400, "{frame:?}");
+            } else {
+                assert!(is.x >= 0 && is.x + is.width <= 600, "{frame:?}: {is:?}");
+            }
+        }
+    }
+
+    /// Another gap counts at once, and not when a panel says something next, which then ends no
+    /// drag.
+    // Mutation check: do not arrange with the gap.
+    #[test]
+    fn a_new_gap_is_there_at_once() {
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.arrange_layers();
+        let maximized = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+        state.set_maximized_target(maximized, true).unwrap();
+        let snapped = state.window_manager.add_window("b", "B", 1, DEFAULT_GEO);
+        state.snap(snapped, SnapZone::Left).unwrap();
+        let mut config = state.config.clone();
+        config.appearance.snap_gap += 20;
+        let gap = config.appearance.snap_gap;
+        state.apply_reloaded_config(config.clone());
+        let output = state.outputs[&0].usable;
+        let is = |state: &State, id| state.window_manager.get(id).unwrap().geometry;
+        let expected = layout::maximized_geometry(output, gap);
+        assert_eq!(is(&state, maximized), expected);
+        let expected = layout::snapped_geometry(output, SnapZone::Left, gap);
+        assert_eq!(is(&state, snapped), expected);
+
+        let key = crate::wayland::ToplevelKey::for_test(1);
+        state.new_toplevel(key, "c", "C", 1);
+        let resized = state.wayland.window_for(key).unwrap();
+        let geometry = is(&state, resized);
+        let edges = input::ResizeEdges {
+            right: true,
+            ..Default::default()
+        };
+        state.resize.begin(resized, edges, geometry, (500, 200));
+        state.held = state.held_as_it_is(resized);
+        state.apply_reloaded_config(config);
+        state.arrange_layers();
+        assert_eq!(state.resize.window_id(), Some(resized));
+    }
+
     #[test]
     fn migration_with_no_surviving_output_keeps_geometry() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -16778,6 +16902,37 @@ mod tests {
             state.session_lock_changed(true);
             ask(&mut state, sid, false);
             assert_eq!(is_so(&state), !leaves, "{name}, back");
+        }
+    }
+
+    /// The user finds the window that they were in as they left it, also among several that
+    /// have opened since, and wherever the focus does not raise. Without one, the first that
+    /// opens has the keyboard.
+    // Mutation checks: do not give the focus back; do not raise; do so without a lock.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_leaves_the_focus_where_it_was() {
+        use wlr::SeatHandler as _;
+        for (raises, had_one) in [(true, true), (false, true), (false, false)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.config.behavior.raise_on_focus = raises;
+            let open = |state: &mut State, n: u64| {
+                let key = crate::wayland::ToplevelKey::for_test(n);
+                state.new_toplevel(key, "a", "A", 1);
+                state.wayland.window_for(key).unwrap()
+            };
+            let before = had_one.then(|| open(&mut state, 1));
+            state.session_lock_changed(true);
+            let first = open(&mut state, 2);
+            open(&mut state, 3);
+            let expected = before.unwrap_or(first);
+            for locked in [true, false] {
+                state.session_lock_changed(locked);
+                let top = state.window_manager.painted_windows().next().unwrap().id;
+                assert_eq!(state.focused_id(), Some(expected), "{raises}, {locked}");
+                assert_eq!(top, expected, "{raises}, {locked}");
+            }
+            let last = open(&mut state, 4);
+            assert_eq!(state.focused_id(), Some(last), "control");
         }
     }
 

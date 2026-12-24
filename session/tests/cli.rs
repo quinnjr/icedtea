@@ -4,14 +4,15 @@
 
 mod support;
 
+use std::io::BufRead as _;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP,
-    SESSION_CLI_NO_ANSWER,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_ANSWER, SESSION_CLI_EARLIER,
+    SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
 use icedtea_session::logind::{Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::notice::NOT_LOCKED;
@@ -627,10 +628,10 @@ fn what_may_still_happen_is_not_given_up() {
 }
 
 /// Whoever was asked has ended with the request, and the bus says so. The daemon may have passed
-/// it on. The compositor takes the session with it, which was asked for, unless it has crashed and
-/// is there again.
-// Mutation checks: say nothing; take the one for the other; do not wait for the compositor, or
-// take any that has ended for one that crashed.
+/// it on. The compositor takes the session with it, which was asked for, unless it has crashed:
+/// systemd knows, however long it takes until there is another one.
+// Mutation checks: say nothing; take the one for the other; go by either of the two units, or by
+// the name, alone; have an answer with the first look; take silence for either answer.
 #[test]
 fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     struct Ends(Mutex<std::sync::mpsc::Sender<()>>);
@@ -664,26 +665,107 @@ fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
 
     let name = COMPOSITOR_BUS_NAME;
     desktop.served.release_name(name).expect("it goes");
-    for crashes in [false, true] {
+    let no_answer = SESSION_CLI_NO_ANSWER;
+    // What the target and the compositor are for systemd some time after that has ended, if there
+    // is a systemd, and whether there is another compositor by then.
+    type Later = (u64, Option<(&'static str, &'static str)>, bool);
+    let cases: [(&[Later], u8); 7] = [
+        (&[(0, None, false)], 0),
+        (&[(0, Some(("inactive", "success")), false)], 0),
+        (
+            &[
+                (0, Some(("active", "success")), false),
+                (700, Some(("inactive", "success")), false),
+            ],
+            0,
+        ),
+        // It has left something behind that takes its time to end.
+        (&[(0, Some(("active", "core-dump")), false)], no_answer),
+        (
+            &[
+                (0, Some(("active", "success")), false),
+                (700, Some(("active", "signal")), false),
+            ],
+            no_answer,
+        ),
+        (&[(0, Some(("active", "success")), true)], no_answer),
+        // It has crashed too often.
+        (&[(0, Some(("inactive", "signal")), false)], 0),
+    ];
+    for (later, code) in cases {
+        let case = format!("{later:?}");
         let (asked, is_asked) = std::sync::mpsc::channel();
         let compositor = EndsToo(Ends(Mutex::new(asked)));
         let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
             .and_then(|b| b.serve_at(COMPOSITOR_PATH, compositor)?.name(name)?.build())
             .expect("a compositor");
+        let units = Arc::new(Mutex::new(("active", "success")));
+        let systemd = later[0].1.map(|_| {
+            let unit = |name: &str| format!("/org/freedesktop/systemd1/unit/icedtea_2d{name}");
+            let (target, service) = (unit("session_2etarget"), unit("compositor_2eservice"));
+            zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
+                .and_then(|b| b.serve_at(target, Target(Arc::clone(&units))))
+                .and_then(|b| b.serve_at(service, Service(Arc::clone(&units))))
+                .and_then(|b| b.name("org.freedesktop.systemd1")?.build())
+                .expect("a systemd")
+        });
         let mut ask = desktop.ask("logout").spawn().expect("run it");
         is_asked
             .recv_timeout(Duration::from_secs(20))
             .expect("it asks");
-        compositor.close().expect("it ends");
-        if crashes {
-            std::thread::sleep(Duration::from_millis(1500));
-            desktop.served.request_name(name).expect("it is back");
-            assert_eq!(ask.wait().expect("it ends").code(), code);
-            assert_eq!(desktop.told(1), ["No answer to Log out"]);
-        } else {
-            assert_eq!(ask.wait().expect("it ends").code(), Some(0));
-            assert_eq!(desktop.shown(), Vec::<String>::new());
+        if let Some(is) = later[0].1 {
+            *units.lock().expect("not poisoned") = is;
         }
+        compositor.close().expect("it ends");
+        for (after, is, is_back) in later {
+            std::thread::sleep(Duration::from_millis(*after));
+            if let Some(is) = is {
+                *units.lock().expect("not poisoned") = *is;
+            }
+            if *is_back {
+                desktop.served.request_name(name).expect("it is back");
+            }
+        }
+        let start = Instant::now();
+        assert_eq!(
+            ask.wait().expect("it ends").code(),
+            Some(code.into()),
+            "{case}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3), "{case}");
+        let says: &[&str] = if code == 0 {
+            &[]
+        } else {
+            &["No answer to Log out"]
+        };
+        assert_eq!(desktop.shown(), says, "{case}");
+        if later.iter().any(|(.., is_back)| *is_back) {
+            desktop.served.release_name(name).expect("it goes");
+        }
+        if let Some(systemd) = systemd {
+            systemd.close().expect("it ends");
+        }
+    }
+}
+
+/// What systemd has as the state of the target, and as the result of the compositor.
+type Units = Arc<Mutex<(&'static str, &'static str)>>;
+struct Target(Units);
+struct Service(Units);
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+impl Target {
+    #[zbus(property)]
+    fn active_state(&self) -> String {
+        self.0.lock().expect("not poisoned").0.to_string()
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Service")]
+impl Service {
+    #[zbus(property)]
+    fn result(&self) -> String {
+        self.0.lock().expect("not poisoned").1.to_string()
     }
 }
 
@@ -709,20 +791,21 @@ fn the_user_is_told_why_nothing_happens() {
         assert_eq!(output.status.code(), Some(1), "{why}");
         // The menu goes by this.
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(said.lines().last(), Some(why), "{said}");
+        assert_eq!(said, format!("{SESSION_CLI_ANSWER}1 {why}\n"));
         assert_eq!(desktop.told(1), ["Could not Shut down"], "{why}");
         assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
     };
     says("Nobody is there to do it.");
     for fails in [Some("logind does not"), None] {
         let daemon = desktop.serve(Fails(fails));
-        says(fails.unwrap_or("who are you"));
+        says(fails.unwrap_or("Not allowed."));
         daemon.close().expect("it ends");
     }
 }
 
-/// The menu waits for the end of the process, and takes no other request until then.
-// Mutation check: wait for the notification daemon.
+/// The menu has its answer before the user is told, and a notification daemon that says nothing is
+/// not waited for. The log has it then.
+// Mutation checks: wait for the notification daemon, or not at all; answer after that.
 #[test]
 fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
     let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(4)) else {
@@ -730,9 +813,23 @@ fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
     };
     for _ in 0..2 {
         let start = Instant::now();
-        let status = desktop.ask("poweroff").status().expect("run it");
-        assert_eq!(status.code(), Some(1));
+        let mut ask = desktop.ask("poweroff");
+        let mut ask = ask
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run it");
+        let mut answer = String::new();
+        let said = ask.stderr.take().expect("a pipe");
+        std::io::BufReader::new(said)
+            .read_line(&mut answer)
+            .expect("read");
+        assert!(answer.starts_with(SESSION_CLI_ANSWER), "{answer}");
+        assert!(ask.try_wait().expect("look").is_none(), "it asks nobody");
+        let output = ask.wait_with_output().expect("it ends");
+        assert_eq!(output.status.code(), Some(1));
         assert!(start.elapsed() < Duration::from_secs(2), "it was held up");
+        let log = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(log.contains("cannot tell the user"), "{log}");
     }
     assert_eq!(desktop.told(2), ["Could not Shut down"; 2]);
 }

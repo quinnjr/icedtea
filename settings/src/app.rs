@@ -1053,7 +1053,10 @@ pub fn state_report_lines(m: &SettingsModel) -> Vec<String> {
     vec![
         format!("state displays.position {position}"),
         format!("state displays.selected {selected}"),
-        format!("state displays.dirty {}", m.displays.dirty),
+        format!(
+            "state displays.dirty {}",
+            crate::pages::displays::state::is_edited(&m.displays)
+        ),
         format!("state displays.scale {scale}"),
         format!("state displays.in_flight {}", m.displays_in_flight),
     ]
@@ -3054,27 +3057,28 @@ pub(crate) mod tests {
     #[test]
     fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
         let (mut m, _dir, _workers) = model();
-        m.displays.dirty = true;
+        let is_edited = |m: &SettingsModel| crate::pages::displays::state::is_edited(&m.displays);
+        m.displays.heads = vec![head("DP-1")];
+        m.displays.edits = vec![crate::pages::displays::state::baseline_edit(&head("DP-1"))];
+        m.displays.edits[0].position = Some((640, 480));
         m.displays_in_flight = true;
         update(
             &mut m,
             Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: true })),
         );
         assert!(!m.displays_in_flight);
-        assert!(
-            m.displays.dirty,
-            "a successful *test* keeps the pending edits"
-        );
+        assert!(is_edited(&m), "a successful *test* keeps the pending edits");
         assert_eq!(m.displays_status, "Test succeeded");
 
         m.displays_in_flight = true;
+        m.displays.submitted = Some(m.displays.edits.clone());
         update(
             &mut m,
             Msg::Outputs(Arc::new(OutputsMsg::ApplySucceeded { is_test: false })),
         );
         assert!(!m.displays_in_flight);
         assert!(
-            !m.displays.dirty,
+            !is_edited(&m),
             "a successful apply is no longer pending work"
         );
         assert_eq!(m.displays_status, "Applied");
@@ -3310,7 +3314,6 @@ pub(crate) mod tests {
         m.displays.heads = vec![head];
         m.displays.selected = Some(0);
         m.displays.edits[0].position = Some((1920, -180));
-        m.displays.dirty = true;
         let lines = super::state_report_lines(&m);
         assert!(
             lines

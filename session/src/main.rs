@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, POWER_REQUEST_LASTS,
-    SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    SESSION_CLI_ANSWER, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
@@ -119,7 +119,7 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
                 zbus::Error::MethodError(name, ..) => match name.as_str() {
                     "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
                     // The compositor has ended, and the session with it. Or it has crashed.
-                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !comes_back() => {
+                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" && !goes_on() => {
                         return ExitCode::SUCCESS;
                     }
                     // The daemon has ended. It may have passed it on before.
@@ -134,24 +134,26 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             Undone::GivenUp
         }
     };
-    let code = match undone {
-        Undone::GivenUp => ExitCode::from(SESSION_CLI_GAVE_UP),
-        Undone::Unknown => ExitCode::from(SESSION_CLI_NO_ANSWER),
-        Undone::Failed(_) => ExitCode::FAILURE,
+    let (code, why) = match &undone {
+        Undone::GivenUp => (SESSION_CLI_GAVE_UP, ""),
+        Undone::Unknown => (SESSION_CLI_NO_ANSWER, ""),
+        Undone::Failed(why) => (FAILED, &**why),
     };
-    if let Undone::Failed(why) = &undone {
-        say(why);
-    }
+    answer_with(code, why);
     if let Err(err) = notice::tell_undone(member, undone) {
         tracing::error!(%err, "cannot tell the user");
     }
-    code
+    ExitCode::from(code)
 }
 
-/// Have `why` be the last line on stderr, which the menu shows: see `run_power_command` in the
-/// shell. It may be gone by now, and the user is still to get the notice.
-fn say(why: &str) {
-    let _ = writeln!(std::io::stderr(), "{why}");
+/// What a request that failed exits with.
+const FAILED: u8 = 1;
+
+/// Tell the menu, if it is that which asked, how this exits and why: see [`SESSION_CLI_ANSWER`].
+/// It may be gone by now, and the user is still to get the notice.
+fn answer_with(code: u8, why: &str) {
+    let why = why.replace('\n', " ");
+    let _ = writeln!(std::io::stderr(), "{SESSION_CLI_ANSWER}{code} {why}");
 }
 
 /// Why a request failed, for the user.
@@ -161,6 +163,7 @@ fn reason(err: &zbus::Error) -> String {
             ("org.freedesktop.DBus.Error.ServiceUnknown", _) => {
                 "Nobody is there to do it.".to_string()
             }
+            ("org.freedesktop.DBus.Error.AccessDenied", _) => "Not allowed.".to_string(),
             (_, Some(why)) => why.clone(),
             (name, None) => name.to_string(),
         },
@@ -168,39 +171,54 @@ fn reason(err: &zbus::Error) -> String {
     }
 }
 
-/// Whether there is a compositor again after the one before has ended without a word. It is
-/// started again one second after a crash, and the session goes on.
+/// Whether the session goes on after the compositor has ended without a word: it has crashed, and
+/// is started again. systemd knows, and says so long before there is another one: that waits for
+/// what the crashed one has left behind.
 ///
-/// Nobody waits for this at a logout, which ends all of the session.
-fn comes_back() -> bool {
+/// At a logout the target ends as soon as the compositor has, so nobody waits for this.
+fn goes_on() -> bool {
+    const SYSTEMD: &str = "org.freedesktop.systemd1";
+    const TARGET: &str = "/org/freedesktop/systemd1/unit/icedtea_2dsession_2etarget";
+    const COMPOSITOR: &str = "/org/freedesktop/systemd1/unit/icedtea_2dcompositor_2eservice";
     let bus = zbus::connection::Builder::session();
     let Ok(bus) = bus.and_then(|bus| bus::connect(bus, Duration::from_secs(1))) else {
         return false;
     };
-    let is_there = || {
-        let (name, path) = ("org.freedesktop.DBus", "/org/freedesktop/DBus");
-        bus.call_method(
-            Some(name),
-            path,
-            Some(name),
-            "NameHasOwner",
-            &COMPOSITOR_BUS_NAME,
-        )?
-        .body()
-        .deserialize::<bool>()
+    let get = |path: &str, iface: &str, property: &str| -> zbus::Result<String> {
+        let what = (format!("{SYSTEMD}.{iface}"), property);
+        let properties = Some("org.freedesktop.DBus.Properties");
+        let value = bus.call_method(Some(SYSTEMD), path, properties, "Get", &what)?;
+        let value: zbus::zvariant::OwnedValue = value.body().deserialize()?;
+        Ok(String::try_from(value)?)
+    };
+    let look = || -> zbus::Result<Option<bool>> {
+        if get(TARGET, "Unit", "ActiveState")? != "active" {
+            return Ok(Some(false));
+        }
+        // It is that of the crash until there is another one, which has the name soon.
+        let has_failed = get(COMPOSITOR, "Service", "Result")? != "success";
+        let name = "org.freedesktop.DBus";
+        let (path, whose) = ("/org/freedesktop/DBus", &COMPOSITOR_BUS_NAME);
+        let is_there = bus.call_method(Some(name), path, Some(name), "NameHasOwner", whose)?;
+        Ok((has_failed || is_there.body().deserialize()?).then_some(true))
     };
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(100));
-        match is_there() {
-            Ok(false) => {}
-            Ok(true) => return true,
-            // The bus has ended with the session.
+    while start.elapsed() < UNDECIDED {
+        std::thread::sleep(Duration::from_millis(50));
+        match look() {
+            Ok(Some(goes_on)) => return goes_on,
+            Ok(None) => {}
+            Err(err) if bus::is_timeout(&err) => {}
+            // The bus has ended with the session, or nothing here starts a compositor again.
             Err(_) => return false,
         }
     }
-    false
+    true
 }
+
+/// How long the session may be there without a compositor before nobody can say what becomes of
+/// it. A compositor that is stopped has 10 s for that, and is started again 1 s after.
+const UNDECIDED: Duration = Duration::from_secs(15);
 
 /// Have the session locked. The request stays until there is an answer, or the daemon is gone:
 /// it does no harm when it comes late. Whatever becomes of it, the user is told if the session
@@ -333,8 +351,8 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "org.icedtea.Session call failed");
-            say(&reason(&err));
-            ExitCode::FAILURE
+            answer_with(FAILED, &reason(&err));
+            ExitCode::from(FAILED)
         }
     }
 }
