@@ -5,7 +5,7 @@ mod support;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use icedtea_harness::{Compositor, ScreencopyClient, VirtualPointerClient};
+use icedtea_harness::{Compositor, ScreencopyClient, VirtualKeyboardClient, VirtualPointerClient};
 use support::{
     EntryAllocation, click, client_origin, dominant_colour, latest_allocations,
     latest_probe_points, matches as colour_matches, paints_something, pixel_at, seeded_config_dir,
@@ -331,6 +331,44 @@ fn a_colour_pick_changes_the_swatch() {
         colour_matches(after, expected_rgb),
         "the swatch shows the picked palette entry: expected {expected_rgb:?}, got {after:?}"
     );
+}
+
+/// Escape closes the palette, as it does any dialog, and changes nothing.
+// Mutation checks: leave the focus where it was; do not take the key.
+#[test]
+fn escape_closes_the_palette() {
+    let compositor = Compositor::spawn();
+    let socket = compositor.socket_path().to_string_lossy().to_string();
+    let config = seeded_config_dir(|_| {});
+    let mut pointer = VirtualPointerClient::spawn(&socket);
+    let mut keyboard = VirtualKeyboardClient::spawn(&socket);
+    let report = tempfile::NamedTempFile::new().expect("report file");
+    let _settings = spawn_settings(&socket, config.path(), "", "appearance", report.path());
+    let wait_for = |line: &str| {
+        wait_for_prefix(report.path(), line, Duration::from_secs(30))
+            .unwrap_or_else(|| panic!("no {line}"));
+    };
+
+    wait_for("alloc appearance_accent ");
+    let (ox, oy) = client_origin(wait_for_window(&compositor));
+    let mut screencopy = ScreencopyClient::spawn(&socket);
+    let swatch = latest_allocations(report.path())
+        .remove("appearance_accent")
+        .expect("the swatch has an allocation");
+    click(
+        &mut pointer,
+        &mut screencopy,
+        ox + swatch.x as i32 + swatch.width as i32 / 2,
+        oy + swatch.y as i32 + swatch.height as i32 / 2,
+    );
+    wait_for("alloc appearance_picker_close ");
+
+    const KEY_ESC: u32 = 1;
+    keyboard.key_press(KEY_ESC);
+    keyboard.pump();
+    wait_for("msg ColorPickerClosed");
+    let report = std::fs::read_to_string(report.path()).expect("the report");
+    assert!(!report.contains("Picked"), "{report}");
 }
 
 /// The Behavior page's only handler shape, end to end: a switch click reaches

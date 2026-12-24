@@ -732,7 +732,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::ColorPickerOpened(slot) => {
             m.color_picker = Some(slot);
-            Cmd::None
+            // The button that had the focus goes, and without a focus there are no keys.
+            // Tab leads from the switcher to the palette.
+            Cmd::FocusId("nav".to_string())
         }
         Msg::ColorPickerClosed => {
             m.color_picker = None;
@@ -1166,7 +1168,13 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         // for every key press and M3's P4-D19 whole-dispatch stop swallows
         // the keystroke a focused `Entry` was waiting for.
         let armed = m.capturing.is_some();
-        move |ev| pages::keybindings::capture_key(armed, ev)
+        let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
+        move |ev| {
+            if has_picker && ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape {
+                return Some(Msg::ColorPickerClosed);
+            }
+            pages::keybindings::capture_key(armed, ev)
+        }
     })
 }
 
