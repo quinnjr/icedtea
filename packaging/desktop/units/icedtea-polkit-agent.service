@@ -3,6 +3,8 @@ Description=icedtea session: ask for passwords on behalf of polkit
 Documentation=https://github.com/quinnjr/icedtea
 After=icedtea-wayland-env.service
 PartOf=icedtea-session.target
+# It ends with the compositor, whose return can take longer than a few tries.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
