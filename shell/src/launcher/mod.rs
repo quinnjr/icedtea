@@ -582,6 +582,9 @@ pub fn power_waiting_message(action: PowerAction) -> String {
 /// Run one [`power_argv`] command until it says what it exits with, and why, or does so. It has a
 /// limit of its own, but for a lock. What else it says goes where our own log goes.
 ///
+/// It has the user to tell after its answer, and nobody is to wait for that but the thread that
+/// runs it. Without such a thread nothing is asked.
+///
 /// The sibling view calls this instead of spawning directly, so the
 /// argv contract ([`power_argv`]) and the execution live together in
 /// the unit-testable core.
@@ -590,24 +593,25 @@ pub(crate) fn run_power_command(
     args: &[&str],
 ) -> std::io::Result<(Option<i32>, String)> {
     let mut command = std::process::Command::new(program);
-    let mut child = command
-        .args(args)
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let mut said = child.stderr.take().map(std::io::BufReader::new);
-    let answer = said.as_mut().and_then(pass_on_until_answered);
-    if let Some(answer) = answer {
-        // It has the user to tell, and nobody is to wait for that.
-        std::thread::Builder::new()
-            .name("launcher-power-rest".into())
-            .spawn(move || {
-                while said.as_mut().and_then(pass_on_until_answered).is_some() {}
-                let _ = child.wait();
-            })?;
-        return Ok(answer);
-    }
-    let status = child.wait()?;
-    Ok((status.code(), format!("{program} exited with {status}")))
+    command.args(args).stderr(std::process::Stdio::piped());
+    let program = program.to_string();
+    let (tell, answer) = std::sync::mpsc::channel();
+    let mut run = move |tell: &std::sync::mpsc::Sender<_>| {
+        let mut child = command.spawn()?;
+        let mut said = child.stderr.take().map(std::io::BufReader::new);
+        while let Some(answer) = said.as_mut().and_then(pass_on_until_answered) {
+            let _ = tell.send(Ok(answer));
+        }
+        let status = child.wait()?;
+        Ok((status.code(), format!("{program} exited with {status}")))
+    };
+    std::thread::Builder::new()
+        .name("launcher-power-run".into())
+        .spawn(move || {
+            let last = run(&tell);
+            let _ = tell.send(last);
+        })?;
+    answer.recv().map_err(std::io::Error::other)?
 }
 
 /// Write what comes from `said` to our own stderr, until there is the
