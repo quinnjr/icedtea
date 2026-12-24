@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use icedtea_contract::{
     COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_PATH, Expiry, POWER_REQUEST_LASTS,
-    SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    SESSION_CLI_ANSWER, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
 use icedtea_registry::{RegistryError, bus};
 use icedtea_registry_schema::power::{self, Policy};
@@ -134,24 +134,26 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
             Undone::GivenUp
         }
     };
-    let code = match undone {
-        Undone::GivenUp => ExitCode::from(SESSION_CLI_GAVE_UP),
-        Undone::Unknown => ExitCode::from(SESSION_CLI_NO_ANSWER),
-        Undone::Failed(_) => ExitCode::FAILURE,
+    let (code, why) = match &undone {
+        Undone::GivenUp => (SESSION_CLI_GAVE_UP, ""),
+        Undone::Unknown => (SESSION_CLI_NO_ANSWER, ""),
+        Undone::Failed(why) => (FAILED, &**why),
     };
-    if let Undone::Failed(why) = &undone {
-        say(why);
-    }
+    answer_with(code, why);
     if let Err(err) = notice::tell_undone(member, undone) {
         tracing::error!(%err, "cannot tell the user");
     }
-    code
+    ExitCode::from(code)
 }
 
-/// Have `why` be the last line on stderr, which the menu shows: see `run_power_command` in the
-/// shell. It may be gone by now, and the user is still to get the notice.
-fn say(why: &str) {
-    let _ = writeln!(std::io::stderr(), "{why}");
+/// What a request that failed exits with.
+const FAILED: u8 = 1;
+
+/// Tell the menu, if it is that which asked, how this exits and why: see [`SESSION_CLI_ANSWER`].
+/// It may be gone by now, and the user is still to get the notice.
+fn answer_with(code: u8, why: &str) {
+    let why = why.replace('\n', " ");
+    let _ = writeln!(std::io::stderr(), "{SESSION_CLI_ANSWER}{code} {why}");
 }
 
 /// Why a request failed, for the user.
@@ -348,8 +350,8 @@ fn call_outcome(result: zbus::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "org.icedtea.Session call failed");
-            say(&reason(&err));
-            ExitCode::FAILURE
+            answer_with(FAILED, &reason(&err));
+            ExitCode::from(FAILED)
         }
     }
 }

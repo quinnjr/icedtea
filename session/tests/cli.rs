@@ -4,14 +4,15 @@
 
 mod support;
 
+use std::io::BufRead as _;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP,
-    SESSION_CLI_NO_ANSWER,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_ANSWER, SESSION_CLI_EARLIER,
+    SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
 };
 use icedtea_session::logind::{Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::notice::NOT_LOCKED;
@@ -790,7 +791,7 @@ fn the_user_is_told_why_nothing_happens() {
         assert_eq!(output.status.code(), Some(1), "{why}");
         // The menu goes by this.
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(said.lines().last(), Some(why), "{said}");
+        assert_eq!(said, format!("{SESSION_CLI_ANSWER}1 {why}\n"));
         assert_eq!(desktop.told(1), ["Could not Shut down"], "{why}");
         assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
     };
@@ -802,8 +803,9 @@ fn the_user_is_told_why_nothing_happens() {
     }
 }
 
-/// The menu waits for the end of the process, and takes no other request until then.
-// Mutation check: wait for the notification daemon.
+/// The menu has its answer before the user is told, and a notification daemon that says nothing is
+/// not waited for. The log has it then.
+// Mutation checks: wait for the notification daemon, or not at all; answer after that.
 #[test]
 fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
     let Some(desktop) = Desktop::with_slow_notifications(Duration::from_secs(4)) else {
@@ -811,9 +813,23 @@ fn a_notification_daemon_that_hangs_does_not_keep_the_answer() {
     };
     for _ in 0..2 {
         let start = Instant::now();
-        let status = desktop.ask("poweroff").status().expect("run it");
-        assert_eq!(status.code(), Some(1));
+        let mut ask = desktop.ask("poweroff");
+        let mut ask = ask
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run it");
+        let mut answer = String::new();
+        let said = ask.stderr.take().expect("a pipe");
+        std::io::BufReader::new(said)
+            .read_line(&mut answer)
+            .expect("read");
+        assert!(answer.starts_with(SESSION_CLI_ANSWER), "{answer}");
+        assert!(ask.try_wait().expect("look").is_none(), "it asks nobody");
+        let output = ask.wait_with_output().expect("it ends");
+        assert_eq!(output.status.code(), Some(1));
         assert!(start.elapsed() < Duration::from_secs(2), "it was held up");
+        let log = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(log.contains("cannot tell the user"), "{log}");
     }
     assert_eq!(desktop.told(2), ["Could not Shut down"; 2]);
 }

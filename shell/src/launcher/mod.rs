@@ -18,12 +18,14 @@ pub use provider::{
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use icedtea_ui::icons::desktop::AppIcon;
 use icedtea_ui::icons::entry::{find, scan};
 
+use icedtea_contract::SESSION_CLI_ANSWER;
 use icedtea_registry_schema::{TileGroup, default_tile_size};
 
 /// Cap on distinct apps tracked by [`RecencyStore`]; oldest prune first.
@@ -577,8 +579,8 @@ pub fn power_waiting_message(action: PowerAction) -> String {
     format!("{name}: waiting for the session\u{2026}")
 }
 
-/// Run one [`power_argv`] command to its end. It has a limit of its own, but for a lock.
-/// What it says on stderr comes with it.
+/// Run one [`power_argv`] command until it says what it exits with, and why, or does so. It has a
+/// limit of its own, but for a lock. What else it says goes where our own log goes.
 ///
 /// The sibling view calls this instead of spawning directly, so the
 /// argv contract ([`power_argv`]) and the execution live together in
@@ -586,11 +588,43 @@ pub fn power_waiting_message(action: PowerAction) -> String {
 pub(crate) fn run_power_command(
     program: &str,
     args: &[&str],
-) -> std::io::Result<std::process::Output> {
-    // Its log goes where that of the shell goes.
+) -> std::io::Result<(Option<i32>, String)> {
     let mut command = std::process::Command::new(program);
-    let command = command.args(args).stdout(std::process::Stdio::inherit());
-    command.output()
+    let mut child = command
+        .args(args)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut said = child.stderr.take().map(std::io::BufReader::new);
+    let answer = said.as_mut().and_then(pass_on_until_answered);
+    if let Some(answer) = answer {
+        // It has the user to tell, and nobody is to wait for that.
+        std::thread::Builder::new()
+            .name("launcher-power-rest".into())
+            .spawn(move || {
+                while said.as_mut().and_then(pass_on_until_answered).is_some() {}
+                let _ = child.wait();
+            })?;
+        return Ok(answer);
+    }
+    let status = child.wait()?;
+    Ok((status.code(), format!("{program} exited with {status}")))
+}
+
+/// Write what comes from `said` to our own stderr, until there is the
+/// [answer](SESSION_CLI_ANSWER) or no more.
+fn pass_on_until_answered(said: &mut impl std::io::BufRead) -> Option<(Option<i32>, String)> {
+    let mut line = Vec::new();
+    while said.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = String::from_utf8_lossy(&line);
+        let answer = text.trim_end().strip_prefix(SESSION_CLI_ANSWER);
+        let answer = answer.and_then(|answer| answer.split_once(' ').or(Some((answer, ""))));
+        if let Some((Ok(code), why)) = answer.map(|(code, why)| (code.parse(), why)) {
+            return Some((Some(code), why.to_string()));
+        }
+        let _ = std::io::stderr().write_all(&line);
+        line.clear();
+    }
+    None
 }
 
 #[cfg(test)]

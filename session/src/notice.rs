@@ -13,7 +13,6 @@ use std::time::Duration;
 use icedtea_registry_schema::Power;
 use zbus::blocking::Connection;
 use zbus::connection::Builder;
-use zbus::message::{Flags, Message};
 use zbus::zvariant::Value;
 
 /// When the session is locked without anyone asking for it, by the settings that are in
@@ -370,12 +369,12 @@ pub enum Undone {
 
 /// Tell the user what became of the request for `member`, which is not for a lock.
 ///
-/// Whoever asked waits for this process to end, and a notification daemon may hang: it gets
-/// this one time what to show, and is not waited for.
+/// Whoever asked in a script waits for this process to end, and a notification daemon may hang: it
+/// gets this one time what to show, and has [`AT_ONCE`] to say that it does.
 ///
 /// # Errors
 ///
-/// When there is no bus to send it on.
+/// When it does not, or there is none.
 pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     let name = match member {
         "PowerOff" => "Shut down",
@@ -401,14 +400,12 @@ pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
         text,
         stays: false,
     };
-    let bus = icedtea_registry::bus::connect(Builder::session()?, ANSWER)?;
-    let call = Message::method_call(PATH, "Notify")?
-        .destination(NAME)?
-        .interface(NAME)?
-        .with_flags(Flags::NoReplyExpected)?
-        .build(&content(note, 0))?;
-    bus.send(&call)
+    let bus = icedtea_registry::bus::connect(Builder::session()?, AT_ONCE)?;
+    show(&bus, Some(note), 0).map(|_| ())
 }
+
+/// How long to wait for the word of a notification daemon that a notification is shown.
+const AT_ONCE: Duration = Duration::from_millis(500);
 
 /// Show each trouble, and the last one again until that succeeds. `show` is told
 /// which notification to replace, and returns the new one. For `None` it is to take
