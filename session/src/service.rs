@@ -365,8 +365,9 @@ impl SessionInterface {
     /// refused `locker_command` leaves the session unlocked. This replies `Ok`
     /// only once the compositor confirms the lock within
     /// [`LOCK_CONFIRM_BUDGET`]; otherwise it is an error reply (the CLI exits
-    /// non-zero) with an error-level log. An unreachable compositor is reported
-    /// distinctly and without waiting out the budget.
+    /// non-zero) with an error-level log. If there is nothing to lock with, that is
+    /// `NotSupported` with the text of the notice that the user has got by then. An
+    /// unreachable compositor is reported distinctly and without waiting out the budget.
     async fn lock(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
         self.gated(header, Self::op_lock).await
     }
@@ -446,9 +447,13 @@ impl SessionInterface {
                     "org.icedtea.Session.Lock: compositor did not confirm the lock; \
                      reporting failure"
                 );
-                Err(zbus::fdo::Error::Failed(
-                    "lock failed: session did not lock".to_string(),
-                ))
+                // Whoever asked has no need to tell the user as well then.
+                Err(match self.logind.why_not_locked() {
+                    Some(why) => zbus::fdo::Error::NotSupported(why),
+                    None => {
+                        zbus::fdo::Error::Failed("lock failed: session did not lock".to_string())
+                    }
+                })
             }
         }
     }

@@ -227,6 +227,10 @@ pub trait Logind {
         INHIBIT_DELAY_MAX
     }
     fn lock(&self) -> io::Result<()>;
+    /// Why nothing locks when it is asked for, if the user is told so each time.
+    fn why_not_locked(&self) -> Option<String> {
+        None
+    }
     fn unlock(&self) -> io::Result<()>;
     /// Have the machine do `action`, unless the request for it is over by now, which is
     /// [`io::ErrorKind::TimedOut`]. [`io::ErrorKind::WouldBlock`] is that logind has it and did

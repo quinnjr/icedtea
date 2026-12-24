@@ -75,9 +75,13 @@ impl Logind {
     }
 }
 
-/// The notification daemon, which notes the titles, and the texts.
+/// The notification daemon, which notes the titles, the texts, and what is taken away.
 #[derive(Default, Clone)]
-struct Notifications(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
+struct Notifications(
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<u32>>>,
+);
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Notifications {
@@ -96,6 +100,10 @@ impl Notifications {
         self.1.lock().expect("lock").push(body.to_string());
         self.0.lock().expect("lock").push(summary.to_string());
         1
+    }
+
+    fn close_notification(&self, id: u32) {
+        self.2.lock().expect("lock").push(id);
     }
 }
 
@@ -120,6 +128,34 @@ impl Locking {
 
     fn is_locked(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A compositor that nobody locks.
+struct Open;
+
+#[zbus::interface(name = "org.icedtea.Compositor")]
+impl Open {
+    fn lock_screen(&self) -> (bool, u8) {
+        (false, icedtea_contract::LockScreenState::Absent as u8)
+    }
+
+    fn is_locked(&self) -> bool {
+        false
+    }
+}
+
+/// The login session, which passes on what it is asked for.
+struct LoginSession;
+
+#[zbus::interface(name = "org.freedesktop.login1.Session")]
+impl LoginSession {
+    #[zbus(name = "Lock")]
+    async fn ask_for_lock(&self, #[zbus(connection)] bus: &zbus::Connection) {
+        let session = "org.freedesktop.login1.Session";
+        bus.emit_signal(None::<&str>, SESSION_PATH, session, "Lock", &())
+            .await
+            .expect("emit");
     }
 }
 
@@ -562,6 +598,45 @@ fn a_lock_that_is_asked_for_while_the_daemon_starts_is_not_lost() {
         assert!(Instant::now() < deadline, "the lock was lost");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Without a lock command the daemon tells the user, by what is to be done about it. Whoever asked
+/// says the same to the menu, and shows no notice of its own: an earlier one of those goes.
+// Mutation checks: let the daemon answer as for a slow locker; have whoever asked tell as well, or
+// leave the earlier notice.
+#[test]
+fn that_there_is_no_locker_is_told_once() {
+    let Some(login) = Login::new() else {
+        eprintln!("{SKIP_MARKER} no dbus-daemon");
+        return;
+    };
+    let told = login.notifications();
+    let server = login.conn.object_server();
+    let path = icedtea_contract::COMPOSITOR_PATH;
+    assert!(server.at(path, Open).expect("serve"));
+    assert!(server.at(SESSION_PATH, LoginSession).expect("serve"));
+    let name = icedtea_contract::COMPOSITOR_BUS_NAME;
+    login.conn.request_name(name).expect("a name");
+    let owner = login.conn.unique_name().expect("a name");
+    let notice = login.dir.path().join("icedtea-session-notice");
+    std::fs::write(&notice, format!("{owner} 5")).expect("write");
+    let _daemon = login.start();
+    let bus = zbus::blocking::fdo::DBusProxy::new(&login.conn).expect("the bus");
+    let name = icedtea_session::service::SESSION_BUS_NAME;
+    wait_for("daemon", || {
+        let owner = bus.name_has_owner(name.try_into().expect("a name"));
+        owner.expect("an answer")
+    });
+    let mut lock = login.command(Stdio::null());
+    let lock = lock.arg("lock").stderr(Stdio::piped()).output();
+    let lock = lock.expect("run it");
+    assert_eq!(lock.status.code(), Some(1));
+    let text = "Set a lock command in the power settings";
+    let answer = String::from_utf8_lossy(&lock.stderr);
+    assert!(answer.contains(text), "{answer}");
+    let texts = told.1.lock().expect("lock").clone();
+    assert!(texts.len() == 1 && texts[0].contains(text), "{texts:?}");
+    assert_eq!(*told.2.lock().expect("lock"), [5]);
 }
 
 /// Nobody can ask for a lock before the daemon hears logind, however long that takes.

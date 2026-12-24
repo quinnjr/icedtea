@@ -235,8 +235,11 @@ fn lock(waits: Option<File>) -> ExitCode {
     match result {
         Err(err) if !screen.is_locked() => {
             tracing::error!(%err, "org.icedtea.Session call failed");
+            // Then the daemon has told the user, and more precisely.
+            let is_told = matches!(&err, zbus::Error::MethodError(name, ..)
+                if name.as_str() == "org.freedesktop.DBus.Error.NotSupported");
             answer_with(FAILED, &reason(&err), || {
-                settle_notice(true, || screen.is_locked());
+                settle_notice(!is_told, || is_told || screen.is_locked());
             })
         }
         // There may be a notice to take away.

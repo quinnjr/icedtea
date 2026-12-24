@@ -241,6 +241,14 @@ impl Notice {
         });
     }
 
+    /// Why there is nothing to lock with, if the user is told.
+    pub(crate) fn why_no_locker(&self) -> Option<String> {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let worst = now.worst().filter(|_| self.tell.get().is_some())?;
+        let is_that = worst.trouble.is_with_policy() && worst.trouble.title() == NOT_LOCKED;
+        is_that.then_some(worst.text)
+    }
+
     /// `change` also returns whether to tell the user of what they were told of before.
     fn change<T>(&self, change: impl FnOnce(&mut Now) -> (T, bool)) -> T {
         // Held while telling, so that what is told last is what is true.
