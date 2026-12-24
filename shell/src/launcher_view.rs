@@ -1165,7 +1165,11 @@ impl LauncherModel {
     /// Write back what was done so far. The session may end with the menu still open.
     ///
     /// Not before there is what is stored: what is done here is added to that, once.
-    fn save(&self) {
+    fn save(&mut self) {
+        // That was of an earlier change. The store says so if it refuses this one as well.
+        if matches!(self.saving, Saving::Refused(_)) {
+            self.saving = Saving::Works;
+        }
         if self.opened.borrow().is_some()
             && let Some(persist) = &self.on_persist
         {
@@ -4952,6 +4956,7 @@ mod tests {
             }
             let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
             let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+            assert_eq!(m.saving.text(), None, "that was of the change before");
             wait_for("it is not saved", &mut || {
                 stored().pinned.last().is_some_and(|last| last == "music")
             });
