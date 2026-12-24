@@ -78,10 +78,10 @@ fn x11_test_guard() -> MutexGuard<'static, ()> {
 }
 
 use icedtea_compositor::dbus::DbCommand;
-use icedtea_contract::WindowId;
+use icedtea_contract::{Rectangle, WindowId};
 use icedtea_harness::{
-    Compositor, DataControlClient, SessionLockClient, TestClient, VirtualPointerClient,
-    advertised_globals,
+    Compositor, DataControlClient, OutputChange, OutputManagerClient, SessionLockClient,
+    TestClient, VirtualPointerClient, advertised_globals,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -916,6 +916,80 @@ fn an_x11_client_starts_no_grab_behind_the_lock() {
             assert_eq!(after == before, locks, "{direction}: {before:?}, {after:?}");
         }
     }
+}
+
+/// A client of either kind has its output move, get smaller, and move back. An X11 one is told
+/// where it is each time.
+// Mutation check: do not have the windows follow.
+#[test]
+fn windows_follow_their_output_that_is_moved() {
+    let _x11_guard = x11_test_guard();
+    if !xwayland_on_path() {
+        eprintln!("SKIP: Xwayland is not installed on this host");
+        return;
+    }
+    let comp = Compositor::spawn();
+    let Some(display) = comp.xwayland_display() else {
+        eprintln!("SKIP: the compositor advertised no Xwayland DISPLAY");
+        return;
+    };
+    let (conn, screen_num) = connect_with_retry(&display);
+    let screen = conn.setup().roots[screen_num].clone();
+    let win = map_managed_x11(&conn, &screen, 400, 300);
+    let x11 = poll_for_window(&comp, map_timeout()).expect("no window").id;
+    let wayland = TestClient::map_toplevel(&comp.socket, "follows.app", "Follows");
+    comp.settle();
+    let geometry = |id| {
+        let windows = comp.snapshot().windows;
+        windows.iter().find(|w| w.id == id).expect("gone").geometry
+    };
+    let windows = comp.snapshot().windows;
+    let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
+    assert_eq!(ids.len(), 2, "{windows:?}");
+    let place = || {
+        let geometry = conn.get_geometry(win).expect("ask").reply();
+        let geometry = geometry.expect("a reply");
+        (i32::from(geometry.x), i32::from(geometry.y))
+    };
+    let before: Vec<_> = ids.iter().map(|id| geometry(*id)).collect();
+    let (x11_before, place_before) = (geometry(x11), place());
+
+    let apply = |change| {
+        OutputManagerClient::apply(&comp.socket, "HEADLESS-1", change);
+        comp.settle();
+    };
+    let is_told = || {
+        let (dx, dy) = (
+            geometry(x11).x - x11_before.x,
+            geometry(x11).y - x11_before.y,
+        );
+        let is = |place: &x11rb::protocol::xproto::GetGeometryReply| {
+            let expected = (place_before.0 + dx, place_before.1 + dy);
+            (i32::from(place.x), i32::from(place.y)) == expected
+        };
+        assert!(
+            poll_x_geometry(&conn, win, map_timeout(), is),
+            "{:?}",
+            place()
+        );
+    };
+    apply(OutputChange::Move(500, 300));
+    for (id, before) in ids.iter().zip(&before) {
+        let (x, y) = (before.x + 500, before.y + 300);
+        assert_eq!(geometry(*id), Rectangle { x, y, ..*before });
+    }
+    is_told();
+    apply(OutputChange::Resize(420, 340));
+    for id in &ids {
+        let is = geometry(*id);
+        assert!(is.x >= 500 && is.y >= 300 && is.x < 920, "{is:?}");
+        assert!(is.width > 420 || is.x + is.width <= 920, "{is:?}");
+        assert!(is.height > 340 || is.y + is.height <= 640, "{is:?}");
+    }
+    is_told();
+    apply(OutputChange::Move(0, 0));
+    is_told();
+    wayland.detach();
 }
 
 /// M2 arm — RESTACK on raise. Two managed X11 windows; the second maps on top
