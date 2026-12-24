@@ -69,30 +69,19 @@ fn memory(pid: u32) -> (f64, f64, usize) {
     (all as f64 / 1024.0, arenas as f64 / 1024.0, count)
 }
 
-/// An app for each of the icons in `/usr/share/icons`, up to `count`.
+/// This many apps, each with an icon of its own.
 fn settle_in(home: &Path, count: usize) {
     let apps = home.join("applications");
     std::fs::create_dir_all(&apps).expect("a dir");
-    let mut from = vec![std::path::PathBuf::from("/usr/share/icons")];
-    let mut icons = Vec::new();
-    while let Some(at) = from.pop() {
-        for file in std::fs::read_dir(&at).into_iter().flatten().flatten() {
-            let path = file.path();
-            if path.is_dir() {
-                from.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|it| it == "svg" || it == "png")
-            {
-                icons.push(path);
-            }
-        }
-    }
-    icons.sort();
-    icons.truncate(count);
     for n in 0..count {
-        let icon = icons.get(n).map(|icon| icon.display().to_string());
-        let icon = icon.unwrap_or_default();
+        let icon = home.join(format!("app{n}.svg"));
+        let hue = n * 360 / count;
+        let drawn = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'>\
+             <circle cx='24' cy='24' r='20' fill='hsl({hue}, 80%, 50%)'/></svg>"
+        );
+        std::fs::write(&icon, drawn).expect("an icon");
+        let icon = icon.display();
         let entry = format!("[Desktop Entry]\nName=Some app {n}\nExec=app{n}\nIcon={icon}\n");
         std::fs::write(apps.join(format!("app{n}.desktop")), entry).expect("an entry");
     }
@@ -119,7 +108,7 @@ fn what_the_menu_took_is_given_back() {
         .env("HOME", home.path())
         .env("XDG_DATA_HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())
-        .env("XDG_DATA_DIRS", "/usr/share")
+        .env("XDG_DATA_DIRS", home.path())
         .env("ICEDTEA_PROBE_REPORT", &report)
         // No bus, or it waits for a compositor there.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")

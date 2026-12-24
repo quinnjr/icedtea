@@ -516,6 +516,10 @@ impl Compositor {
             let (cmd_wake_write, cmd_wake_id) =
                 icedtea_compositor::backend::wake_source(&runtime).expect("cmd wake source");
             state.set_cmd_wake_source(cmd_wake_id);
+            let (reload_wake_write, reload_wake_id) =
+                icedtea_compositor::backend::wake_source(&runtime).expect("reload wake source");
+            state.set_config_reload_wake_source(reload_wake_id);
+            state.set_config_reload_wake(reload_wake_write);
 
             let socket = display.add_socket_auto().expect("wayland socket");
             // Deliberately no `set_var("WAYLAND_DISPLAY", ...)`: see the

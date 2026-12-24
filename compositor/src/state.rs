@@ -28,6 +28,7 @@ use icedtea_registry_schema::displays;
 // `gesture_began/ended`) on the loop thread.
 use wlr::SeatHandler;
 
+use crate::arrangement::{Arrangement, Asked};
 use crate::input;
 use crate::layout::{self, SnapZone};
 use crate::lock::LockKey;
@@ -77,10 +78,9 @@ pub struct OutputSurface {
     /// Defaults to `1.0` for the unit-test outputs built through [`Self::new`];
     /// `new_output` records the real applied scale on a live output.
     pub scale: f64,
-    /// Where the user, a client, or what is saved wants it. Only how such places are to each
-    /// other counts, see [`State::place_outputs`]. `None` for one that nobody has placed:
-    /// wlroots has it on the right of the others, whatever they do.
-    pub wanted: Option<(i32, i32)>,
+    /// Where clients were last told that it is. They repeat that of an output that they do not
+    /// mean to move.
+    pub told: (i32, i32),
     /// `geometry`, `usable` and the gap at the edges as they were when the windows were last
     /// placed by them, see [`State::settle_windows`]. `None` for an output that has no windows yet.
     pub settled: Option<(Rectangle, Rectangle, i32)>,
@@ -105,7 +105,7 @@ impl OutputSurface {
             usable: geometry,
             name: String::new(),
             scale: 1.0,
-            wanted: None,
+            told: (geometry.x, geometry.y),
             settled: None,
         }
     }
@@ -461,11 +461,9 @@ pub(crate) struct OffOutput {
     /// Its connector.
     pub(crate) name: String,
     pub(crate) why: OffReason,
-    /// Where it was among the others when it went off, as [`OutputSurface::wanted`].
-    place: Option<(i32, i32)>,
-    /// Its box in the layout then. A client that enables it and says nothing of a place has
-    /// it there again, however the others have moved.
-    was: Option<Rectangle>,
+    /// Where clients are told that it is. One that enables it there has not said where it
+    /// wants it.
+    told: (i32, i32),
 }
 
 /// Verdict of [`State::resolve_unique_disabled`] -- the name->id lookup a
@@ -1050,6 +1048,11 @@ pub struct State {
     /// `output_configuration_applied`, which is handed no id. `destroyed` prunes
     /// this.
     pub(crate) off_outputs: HashMap<wlr::OutputId, OffOutput>,
+    /// Where the outputs are to each other, on and off.
+    arrangement: Arrangement,
+    /// What clients have asked for before the saved displays were read. That is applied to those
+    /// once they are.
+    asked_unread: Vec<Vec<Asked>>,
     /// See [`Self::settle_stand_in`]: the outputs that the user disabled and that are
     /// on all the same, as there is no other or as they could not be switched off.
     stand_in: Vec<wlr::OutputId>,
@@ -1218,6 +1221,9 @@ pub struct State {
     /// (see `layer_surface_unmapped`'s doc, mirroring the toplevel
     /// unmapped/mapped distinction `Window::mapped` already draws).
     pub layers: HashMap<wlr::LayerSurfaceId, LayerEntry>,
+    /// The name of the output that a surface was on before it went to another one because that
+    /// was gone. It goes back there.
+    layer_homes: HashMap<wlr::LayerSurfaceId, String>,
     /// The bars that are out of sight under a fullscreen window
     /// ([`State::sync_hidden_bars`]).
     hidden_bars: HashSet<wlr::LayerSurfaceId>,
@@ -1233,6 +1239,10 @@ pub struct State {
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
     /// Whether the clients were told that the shortcuts are held back.
     told_inhibited: bool,
+    /// Since when the settings app records a shortcut, and when it ended if it does not now, see
+    /// [`Self::tell_of_inhibitors`]; and when the loop wakes for that at the latest.
+    recording: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    recording_wake: Option<std::time::Instant>,
     /// The last thing the user did was to press the shortcut that ends the session, and
     /// [`Self::keeps_quit`] had the settings app get it.
     quit_was_kept: bool,
@@ -1719,6 +1729,8 @@ impl State {
             last_request: HashMap::new(),
             pending_test_action: None,
             off_outputs: HashMap::new(),
+            arrangement: Arrangement::default(),
+            asked_unread: Vec::new(),
             stand_in: Vec::new(),
             outputs_changed: false,
             outputs_moved: false,
@@ -1753,9 +1765,12 @@ impl State {
             pending_decorations: HashMap::new(),
             opening: HashMap::new(),
             layers: HashMap::new(),
+            layer_homes: HashMap::new(),
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
             told_inhibited: false,
+            recording: None,
+            recording_wake: None,
             quit_was_kept: false,
             layer_focus: None,
             next_layer_sequence: 0,
@@ -3090,7 +3105,9 @@ impl State {
         let orphaned: Vec<wlr::LayerSurfaceId> = self
             .layers
             .iter()
-            .filter(|(_, entry)| !self.outputs.contains_key(&entry.output))
+            .filter(|(id, entry)| {
+                !self.outputs.contains_key(&entry.output) || self.home_of_layer(id).is_some()
+            })
             .map(|(&id, _)| id)
             .collect();
         if orphaned.is_empty() {
@@ -3131,7 +3148,12 @@ impl State {
                     .find(|(_, out)| out.geometry.contains(cx, cy))
                     .map(|(&idx, _)| idx)
             });
-            let Some(survivor) = hit.or_else(|| self.outputs.keys().min().copied()) else {
+            let home = self.home_of_layer(id);
+            if home.is_some() {
+                self.layer_homes.remove(id);
+            }
+            let survivor = home.or(hit).or_else(|| self.outputs.keys().min().copied());
+            let Some(survivor) = survivor else {
                 continue;
             };
             if let Some(entry) = self.layers.get_mut(id) {
@@ -3145,6 +3167,14 @@ impl State {
             self.configure_layer(*id);
         }
         self.arrange_layers();
+    }
+
+    /// The output that this surface had to leave, if it is back.
+    fn home_of_layer(&self, id: &wlr::LayerSurfaceId) -> Option<u32> {
+        let name = self.layer_homes.get(id).filter(|name| !name.is_empty())?;
+        let mut outputs = self.outputs.iter();
+        let (index, _) = outputs.find(|(_, output)| output.name == *name)?;
+        Some(*index)
     }
 
     /// The live `wlr::OutputId` behind this crate's own `u32` index, the
@@ -3243,6 +3273,12 @@ impl State {
     pub fn output_is_gone(&mut self, output: &OutputSurface) {
         let settled = output.settled.map(|(geometry, ..)| geometry);
         self.gone_outputs.push(settled.unwrap_or(output.geometry));
+        for (id, entry) in &self.layers {
+            if entry.output != NO_OUTPUT && !self.outputs.contains_key(&entry.output) {
+                let home = self.layer_homes.entry(*id);
+                home.or_insert_with(|| output.name.clone());
+            }
+        }
     }
 
     /// Have the windows follow their outputs, once any of those is another one than when this
@@ -4752,12 +4788,26 @@ impl State {
             true => None,
             false => Some(std::mem::take(&mut self.config.displays)),
         };
+        let asked_unread = std::mem::take(&mut self.asked_unread);
         if let Some(changed) = &changed {
+            self.arrangement.reload(&cfg.displays);
+            for asked in &asked_unread {
+                self.arrangement.ask(asked);
+            }
             Self::keep_changed_displays(&mut cfg.displays, changed);
         } else {
-            let mut ours = std::mem::take(&mut self.config.displays);
+            let mut ours = self.config.displays.clone();
             ours.retain(|display| self.changed_displays.contains_key(&display.name));
             Self::keep_changed_displays(&mut cfg.displays, &ours);
+        }
+        // Any other place than what is known is not from here.
+        let is_as_known = |saved: &icedtea_registry_schema::DisplayConfig| {
+            let mut known = self.config.displays.iter();
+            known.any(|known| (&known.name, known.x, known.y) == (&saved.name, saved.x, saved.y))
+        };
+        let is_moved = changed.is_none() && !cfg.displays.iter().all(is_as_known);
+        if is_moved {
+            self.arrangement.reload(&cfg.displays);
         }
         // Captured before `apply_config` overwrites `self.config` -- this is
         // the only way to tell whether the wallpaper *path* changed rather
@@ -4815,9 +4865,23 @@ impl State {
         self.sync_scene();
 
         self.emit_pending();
+        if is_moved && let Some(runtime) = self.wayland.runtime().cloned() {
+            self.settle_outputs(&runtime);
+        }
         if let Some(changed) = changed {
             self.apply_saved_displays(&changed);
-            let names: Vec<&str> = changed.iter().map(|display| &*display.name).collect();
+            let mut names: Vec<String> = changed.into_iter().map(|display| display.name).collect();
+            if let Some(runtime) =
+                self.wayland.runtime().cloned().filter(|_| {
+                    !names.is_empty() || asked_unread.iter().flatten().any(Asked::is_moved)
+                })
+            {
+                // They may have got another mode just now.
+                let asked = self.asked(&runtime, &[]);
+                self.arrangement.ask(&asked);
+                names.extend(self.save_the_others(&runtime, &[]));
+                names.extend(self.save_places());
+            }
             self.spawn_config_save(&names);
         }
         events
@@ -4862,9 +4926,6 @@ impl State {
                 Some((name.clone(), *id, *index, *saved.get(name)?))
             })
             .collect();
-        if lit.is_empty() {
-            return;
-        }
         // The first one stands in if all are disabled, as in `settle_stand_in`.
         lit.sort_by(|a, b| b.0.cmp(&a.0));
         for (name, id, index, is_enabled) in lit {
@@ -5006,12 +5067,7 @@ impl State {
     /// # Errors
     ///
     /// When no mode lights it.
-    pub(crate) fn light_output(
-        &self,
-        runtime: &wlr::Runtime,
-        output: &wlr::Output<'_>,
-        name: &str,
-    ) -> wlr::Result<f64> {
+    pub(crate) fn light_output(&self, output: &wlr::Output<'_>, name: &str) -> wlr::Result<f64> {
         let cannot_light = &self.cannot_light_for_test;
         if cannot_light.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(wlr::Error::Operation("not lit, for a test"));
@@ -5046,186 +5102,199 @@ impl State {
         if let Err(err) = output.set_transform(Self::transform_from_i32(saved.transform)) {
             tracing::warn!(%err, %name, "the saved transform was refused");
         }
-        if runtime
-            .set_output_position(output.id(), saved.x, saved.y)
-            .is_none()
-        {
-            tracing::warn!(%name, "the saved position was refused");
-        }
         Ok(f64::from(scale))
     }
 
-    /// Where the output `name` is saved to be.
-    fn saved_place(&self, name: &str) -> Option<(i32, i32)> {
-        let saved = self.config.displays.iter().find(|d| d.name == name)?;
-        Some((saved.x, saved.y))
-    }
-
-    /// The left and the top of all places that are wanted, which is 0,0 of the layout.
-    fn origin(&self) -> (i32, i32) {
-        let wanted = || self.outputs.values().filter_map(|output| output.wanted);
-        let left = wanted().map(|(x, _)| x).min();
-        let top = wanted().map(|(_, y)| y).min();
-        (left.unwrap_or_default(), top.unwrap_or_default())
-    }
-
-    /// This one goes off, or one that nobody has placed would find another arrangement when it
-    /// comes back: if it was the first of the row that wlroots has made, the row starts after
-    /// it, and has to be moved. So all of the row are wanted where they are from now on.
-    fn keep_row_without(&mut self, runtime: &wlr::Runtime, id: wlr::OutputId) {
-        let origin = self.origin();
-        let place = |id| {
-            let (x, y, ..) = runtime.output_layout_box(id)?;
-            Some((x.saturating_add(origin.0), y.saturating_add(origin.1)))
-        };
-        let others = self.output_ids.keys().filter(|other| **other != id);
-        let left = others.filter_map(|other| place(*other)).map(|(x, _)| x);
-        if left.min().is_none_or(|left| left == origin.0) {
-            return;
-        }
-        for (id, index) in &self.output_ids {
-            if let Some(output) = self.outputs.get_mut(index) {
-                output.wanted = output.wanted.or_else(|| place(*id));
-            }
-        }
-    }
-
-    fn is_any_placed(&self) -> bool {
-        self.outputs.values().any(|output| output.wanted.is_some())
-    }
-
-    /// One was unplugged. If nobody has placed any of the others, no gap stays in their row.
-    fn close_row(&mut self, runtime: &wlr::Runtime) {
-        let on = self.outputs.values().map(|output| &output.name);
-        let mut names = on.chain(self.off_outputs.values().map(|off| &off.name));
-        if names.any(|name| self.saved_place(name).is_some()) || !self.is_any_placed() {
-            return;
-        }
-        let on = self.output_ids.iter().filter_map(|(id, index)| {
-            let output = self.outputs.get(index)?;
-            Some((output.wanted?, *id))
-        });
-        let off = self.off_outputs.iter();
-        let off = off.filter_map(|(id, off)| Some((off.place?, *id)));
-        let mut row: Vec<_> = on.chain(off).collect();
-        row.sort_by_key(|(place, _)| *place);
-        let mut right = 0i32;
-        for (_, id) in row {
-            let place = Some((right, 0));
-            let width = runtime.output_layout_box(id).map(|(_, _, width, _)| width);
-            right = right.saturating_add(width.unwrap_or_default());
-            let index = self.output_ids.get(&id);
-            if let Some(output) = index.and_then(|index| self.outputs.get_mut(index)) {
-                output.wanted = place;
-            } else if let Some(off) = self.off_outputs.get_mut(&id) {
-                off.place = place;
-            }
-        }
-    }
-
-    /// Put the outputs where they are wanted, all shifted so that they start at 0,0: X11 has no
-    /// clicks for a window at a negative place. What is wanted stays as it is, so that one that
-    /// comes back finds the others where they were.
-    fn place_outputs(&mut self, runtime: &wlr::Runtime) {
-        let (left, top) = self.origin();
-        for (id, index) in &self.output_ids {
-            let wanted = self.outputs.get(index).and_then(|output| output.wanted);
-            let Some((x, y)) = wanted else {
-                continue;
-            };
-            let to = (x.saturating_sub(left), y.saturating_sub(top));
+    /// Put the outputs where they are in the [arrangement](Arrangement), and know what they are
+    /// like now. Returns whether anything has changed.
+    fn place_outputs(&mut self, runtime: &wlr::Runtime) -> bool {
+        let mut ids: Vec<(u32, wlr::OutputId)> = self
+            .output_ids
+            .iter()
+            .map(|(id, index)| (*index, *id))
+            .collect();
+        ids.sort_by_key(|(index, _)| *index);
+        ids.retain(|(index, _)| self.outputs.contains_key(index));
+        let on: Vec<(&str, (i32, i32))> = ids
+            .iter()
+            .filter_map(|(index, id)| {
+                let output = self.outputs.get(index)?;
+                let known = (output.geometry.width, output.geometry.height);
+                let size = runtime.output_layout_box(*id);
+                let size = size.map_or(known, |(_, _, width, height)| (width, height));
+                Some((&*output.name, size))
+            })
+            .collect();
+        let sizes: Vec<_> = on.iter().map(|(_, size)| *size).collect();
+        let places = self.arrangement.places(&on);
+        let mut has_changed = false;
+        for ((index, id), ((x, y), (width, height))) in
+            ids.iter().zip(places.into_iter().zip(sizes))
+        {
             let is = runtime.output_layout_box(*id);
-            if is.is_none_or(|(x, y, ..)| (x, y) != to)
-                && runtime.set_output_position(*id, to.0, to.1).is_none()
-            {
-                tracing::warn!(?to, "the output cannot be placed");
+            if is.is_none_or(|(is_x, is_y, ..)| (is_x, is_y) != (x, y)) {
+                has_changed = true;
+                if runtime.set_output_position(*id, x, y).is_none() {
+                    tracing::warn!(x, y, "the output cannot be placed");
+                }
             }
-        }
-        // Those that nobody has placed have gone along.
-        for (id, index) in &self.output_ids {
-            if let Some((x, y, width, height)) = runtime.output_layout_box(*id)
-                && let Some(output) = self.outputs.get_mut(index)
-            {
-                output.geometry = icedtea_contract::Rectangle {
+            if let Some(output) = self.outputs.get_mut(index) {
+                let geometry = icedtea_contract::Rectangle {
                     x,
                     y,
                     width,
                     height,
                 };
+                has_changed |= output.geometry != geometry;
+                output.geometry = geometry;
+                output.told = (x, y);
             }
         }
+        has_changed
     }
 
-    /// Have the places in `heads` be [wanted](OutputSurface::wanted) ones. The client goes by
-    /// the places that it was told. If all that were on and stay so have moved alike, they have
-    /// not moved, and any others are where they are to those. So one that asks for the same
-    /// negative places again and again changes nothing. Returns whether it was such a move.
-    fn want_places(&self, heads: &mut [wlr::AppliedHead]) -> bool {
-        let (left, top) = self.origin();
-        let returns: Vec<_> = heads
-            .iter()
-            .map(|head| self.place_of_returning(head, heads))
-            .collect();
-        let mut moved = heads.iter().filter(|head| head.enabled).filter_map(|head| {
-            let (x, y) = self.wanted_place(head.name.as_deref()?)?;
-            let at = (head.x.saturating_add(left), head.y.saturating_add(top));
-            Some((at.0.saturating_sub(x), at.1.saturating_sub(y)))
+    /// Tell the clients of the output manager what the outputs are like. One that is off is
+    /// where it would be if it were switched on: so a client that repeats that means it.
+    fn tell_outputs(&mut self, runtime: &wlr::Runtime) {
+        let on = self.outputs.values();
+        let on = on.map(|output| {
+            (
+                &*output.name,
+                (output.geometry.width, output.geometry.height),
+            )
         });
-        let first = moved.next().unwrap_or_default();
-        let (right, down) = match moved.all(|by| by == first) {
-            true => first,
-            false => (0, 0),
-        };
-        for (head, returns) in heads.iter_mut().zip(returns) {
-            if let Some(place) = returns {
-                (head.x, head.y) = place;
-            } else if head.enabled {
-                head.x = head.x.saturating_add(left).saturating_sub(right);
-                head.y = head.y.saturating_add(top).saturating_sub(down);
+        let mut all: Vec<(&str, (i32, i32))> = on.collect();
+        for (id, off) in &mut self.off_outputs {
+            off.told = (0, 0);
+            if let Some((x, y, width, height)) = runtime.output_layout_box(*id) {
+                all.push((&off.name, (width, height)));
+                let mut places = self.arrangement.places(&all);
+                let (to_x, to_y) = places.pop().unwrap_or_default();
+                all.pop();
+                // The others may go along then. Next to where they are now, so that a client
+                // that says as much of all does not mean another place.
+                let is = self.outputs.values().map(|output| output.told);
+                let first = is.zip(places).min();
+                let by = first.map_or((0, 0), |(is, would)| (is.0 - would.0, is.1 - would.1));
+                off.told = (to_x + by.0, to_y + by.1);
+                if off.told != (x, y) {
+                    let _ = runtime.set_output_position(*id, off.told.0, off.told.1);
+                }
             }
         }
-        (right, down) != (0, 0)
+        runtime.update_output_manager_state();
     }
 
-    /// The place of `head` if it was off, and is enabled where it was told to be then, but would
-    /// be over another one there: the client has not said where it wants it.
-    fn place_of_returning(
-        &self,
-        head: &wlr::AppliedHead,
-        heads: &[wlr::AppliedHead],
-    ) -> Option<(i32, i32)> {
-        let name = head.name.as_deref().filter(|_| head.enabled)?;
-        let mut off = self.off_outputs.values();
-        let off = off.find(|off| off.name == name)?;
-        let was = off.was.filter(|was| (was.x, was.y) == (head.x, head.y))?;
-        let mut on = heads.iter().filter(|head| head.enabled).filter_map(|head| {
-            let mut outputs = self.outputs.values();
-            let output = outputs.find(|output| Some(&*output.name) == head.name.as_deref())?;
-            let (x, y) = (head.x, head.y);
-            Some(Rectangle {
-                x,
-                y,
-                ..output.geometry
+    /// The outputs that are on with `heads`, and where those have them.
+    fn asked(&self, runtime: &wlr::Runtime, heads: &[wlr::AppliedHead]) -> Vec<Asked> {
+        let on = self.output_ids.iter().filter_map(|(id, index)| {
+            let output = self.outputs.get(index)?;
+            Some((*id, &output.name, output.told, true))
+        });
+        let off = self.off_outputs.iter();
+        let off = off.map(|(id, off)| (*id, &off.name, off.told, false));
+        let asked = on.chain(off).filter_map(|(id, name, told, is_on)| {
+            let mut heads = heads.iter();
+            let head = heads.find(|head| head.name.as_ref() == Some(name));
+            if !head.map_or(is_on, |head| head.enabled) {
+                return None;
+            }
+            let size = runtime.output_layout_box(id);
+            let size = size.map(|(_, _, width, height)| (width, height));
+            Some(Asked {
+                name: name.clone(),
+                size: size.or(head.map(|head| (head.width, head.height)))?,
+                told,
+                place: head.map(|head| (head.x, head.y)),
             })
         });
-        let is_over = |other: Rectangle| {
-            was.x < other.x + other.width
-                && other.x < was.x + was.width
-                && was.y < other.y + other.height
-                && other.y < was.y + was.height
-        };
-        on.any(is_over)
-            .then(|| self.saved_place(name).or(off.place))?
+        let mut asked: Vec<Asked> = asked.collect();
+        asked.sort_by(|a, b| a.name.cmp(&b.name));
+        asked
     }
 
-    /// Where the output `name` is [wanted](OutputSurface::wanted), or is as if it were, if it
-    /// is on.
-    fn wanted_place(&self, name: &str) -> Option<(i32, i32)> {
-        let output = self.outputs.values().find(|output| output.name == name)?;
-        let (left, top) = self.origin();
-        let is = output.geometry;
-        let is = (is.x.saturating_add(left), is.y.saturating_add(top));
-        Some(output.wanted.unwrap_or(is))
+    /// Have the saved displays be where the outputs are to each other. Returns those that this
+    /// has changed.
+    fn save_places(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for display in &mut self.config.displays {
+            if let Some((x, y)) = self.arrangement.place(&display.name)
+                && (x, y) != (display.x, display.y)
+            {
+                (display.x, display.y) = (x, y);
+                changed.push(display.name.clone());
+            }
+        }
+        changed
+    }
+
+    /// Have all outputs that are here be saved, now that one is: how they are to each other can
+    /// only be saved of all. Returns those that were not.
+    fn save_the_others(
+        &mut self,
+        runtime: &wlr::Runtime,
+        heads: &[wlr::AppliedHead],
+    ) -> Vec<String> {
+        let is_saved =
+            |state: &Self, name: &str| state.config.displays.iter().any(|saved| saved.name == name);
+        let on = self.outputs.values();
+        let on = on.map(|output| (&output.name, output.scale, true));
+        let off = self.off_outputs.values();
+        let off = off.map(|off| (&off.name, 1.0, off.why != OffReason::Disabled));
+        let mut others: Vec<_> = on
+            .chain(off)
+            .filter(|(name, ..)| !name.is_empty() && !is_saved(self, name))
+            .map(|(name, scale, enabled)| (name.clone(), scale, enabled))
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, scale, enabled) in &others {
+            let is_it = |head: &&wlr::AppliedHead| head.name.as_ref() == Some(name);
+            if let Some(head) = heads.iter().filter(|head| head.enabled).find(is_it) {
+                self.upsert_displays_from_heads(std::slice::from_ref(head));
+                continue;
+            }
+            // In its preferred mode, see below.
+            self.config
+                .displays
+                .push(icedtea_registry_schema::DisplayConfig {
+                    name: name.clone(),
+                    enabled: *enabled,
+                    width: 0,
+                    height: 0,
+                    refresh_mhz: 0,
+                    x: 0,
+                    y: 0,
+                    scale: *scale,
+                    transform: 0,
+                });
+        }
+        // One without a mode has its preferred one. But how large it is counts for where the
+        // others are.
+        let on = self.output_ids.iter().filter_map(|(id, index)| {
+            let output = self.outputs.get(index)?;
+            Some((*id, &output.name))
+        });
+        let off = self.off_outputs.iter().map(|(id, off)| (*id, &off.name));
+        let mut changed: Vec<String> = others.into_iter().map(|(name, ..)| name).collect();
+        for (id, name) in on.chain(off) {
+            let mut displays = self.config.displays.iter_mut();
+            let saved = displays.find(|saved| saved.name == *name && saved.width <= 0);
+            let (Some(saved), Some(output)) = (saved, runtime.output(id)) else {
+                continue;
+            };
+            let modes = output.modes();
+            let mode = modes.iter().find(|mode| mode.preferred).or(modes.first());
+            let (width, height) = output.size();
+            let is = (width > 0 && height > 0).then_some((width, height, 0));
+            let mode = mode
+                .map(|mode| (mode.width, mode.height, mode.refresh_mhz))
+                .or(is);
+            if let Some(mode) = mode {
+                (saved.width, saved.height, saved.refresh_mhz) = mode;
+                changed.push(name.clone());
+            }
+        }
+        changed
     }
 
     /// Take an output that is lit into the active set.
@@ -5237,7 +5306,6 @@ impl State {
         id: wlr::OutputId,
         name: String,
         scale: f64,
-        wanted: Option<(i32, i32)>,
         fallback: icedtea_contract::Rectangle,
     ) {
         // A counter and not `outputs.len()`, which would hand out an index again
@@ -5254,11 +5322,15 @@ impl State {
                     height,
                 }
             });
+        // wlroots moves one that it was not told a place of whenever another one is placed.
+        let _ = runtime.set_output_position(id, geometry.x, geometry.y);
         self.create_output(index, geometry);
+        self.arrangement.learn(&self.config.displays);
+        self.arrangement
+            .add(&name, (geometry.width, geometry.height));
         if let Some(surface) = self.outputs.get_mut(&index) {
             surface.name = name;
             surface.scale = scale;
-            surface.wanted = wanted;
         }
         self.off_outputs.remove(&id);
         self.output_ids.insert(id, index);
@@ -5275,32 +5347,27 @@ impl State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
-        let is_moved = self.output_ids.iter().any(|(id, index)| {
-            let is = runtime.output_layout_box(*id);
-            let known = self.outputs.get(index).map(|output| output.geometry);
-            is.zip(known)
-                .is_some_and(|((x, y, ..), known)| (x, y) != (known.x, known.y))
-        });
-        if is_moved {
-            self.settle_outputs(&runtime);
+        if self.place_outputs(&runtime) {
+            self.fit_outputs();
         }
+        self.tell_outputs(&runtime);
     }
 
     /// Have everything on the desktop fit the outputs there are now, once those are in place.
     fn settle_outputs(&mut self, runtime: &wlr::Runtime) {
         self.place_outputs(runtime);
-        self.fit_outputs(runtime);
+        self.fit_outputs();
+        self.tell_outputs(runtime);
     }
 
     /// Have everything on the desktop fit the outputs as they are.
-    fn fit_outputs(&mut self, runtime: &wlr::Runtime) {
+    fn fit_outputs(&mut self) {
         // A panel that comes here takes its space before the windows do.
         self.resolve_orphaned_layers();
         self.arrange_layers();
         self.sync_wallpaper_nodes();
         self.sync_scene();
         self.emit_pending();
-        runtime.update_output_manager_state();
     }
 
     /// The largest output scale the compositor will honour. Real HiDPI outputs
@@ -5364,22 +5431,10 @@ impl State {
     /// Take an output that is off, and is to stay so, out of the active set, and
     /// record why it is off. Its windows go to one that is on.
     fn output_went_off(&mut self, id: wlr::OutputId, name: String, why: OffReason) {
-        if let Some(runtime) = self.wayland.runtime().cloned() {
-            self.keep_row_without(&runtime, id);
-        }
-        let place = self.wanted_place(&name);
         let index = self.output_ids.remove(&id);
         let dead = index.and_then(|index| self.outputs.remove(&index));
-        let was = dead.as_ref().map(|dead| dead.geometry);
-        self.off_outputs.insert(
-            id,
-            OffOutput {
-                name,
-                why,
-                place,
-                was,
-            },
-        );
+        let told = dead.as_ref().map_or((0, 0), |dead| dead.told);
+        self.off_outputs.insert(id, OffOutput { name, why, told });
         self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
         if let Some(dead) = dead {
@@ -5482,7 +5537,12 @@ impl State {
         const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
         let delay = waited.map_or(FIRST, |waited| (waited * 2).min(LONGEST));
         self.relight = Some((now + delay, delay));
-        // Any wakeup makes the loop turn.
+        self.wake_in(delay);
+    }
+
+    /// Have the loop turn after that time.
+    fn wake_in(&self, delay: std::time::Duration) {
+        // Any wakeup makes it.
         let wake = self.config_reload_wake.as_ref();
         if let Some(wake) = wake.and_then(|wake| wake.try_clone().ok()) {
             std::thread::spawn(move || {
@@ -5501,7 +5561,7 @@ impl State {
     ) -> Option<wlr::Result<()>> {
         let lit = runtime
             .output(id)
-            .map(|output| self.light_output(runtime, &output, name))?;
+            .map(|output| self.light_output(&output, name))?;
         Some(lit.map(|scale| {
             let fallback = icedtea_contract::Rectangle {
                 x: 0,
@@ -5509,11 +5569,7 @@ impl State {
                 width: 1920,
                 height: 1080,
             };
-            // In a row that nobody has touched, wlroots has it where it was.
-            let off = self.off_outputs.get(&id).filter(|_| self.is_any_placed());
-            let place = off.and_then(|off| off.place);
-            let wanted = self.saved_place(name).or(place);
-            self.adopt_output(runtime, id, name.to_string(), scale, wanted, fallback);
+            self.adopt_output(runtime, id, name.to_string(), scale, fallback);
         }))
     }
 
@@ -5529,13 +5585,11 @@ impl State {
         let id = found.map(|(id, _)| *id)?;
         let lit = runtime
             .output(id)
-            .map(|output| self.light_output(runtime, &output, name));
-        let saved = self.saved_place(name);
+            .map(|output| self.light_output(&output, name));
         match lit {
             Some(Ok(scale)) => {
                 if let Some(surface) = self.outputs.get_mut(&index) {
                     surface.scale = scale;
-                    surface.wanted = saved.or(surface.wanted);
                     if let Some((x, y, width, height)) = runtime.output_layout_box(id) {
                         surface.geometry = icedtea_contract::Rectangle {
                             x,
@@ -5558,8 +5612,8 @@ impl State {
     }
 
     /// Whether `head` says anything of its output that is not so already. What is saved, or
-    /// known of that, does not count: it need not be what the output is like. The place is a
-    /// [wanted](Self::want_places) one.
+    /// known of that, does not count: it need not be what the output is like. Nor does its
+    /// place, see [`Arrangement::ask`].
     fn is_news(&self, runtime: &wlr::Runtime, head: &wlr::AppliedHead) -> bool {
         let Some(name) = head.name.as_deref() else {
             return false;
@@ -5572,14 +5626,13 @@ impl State {
         if id.is_some_and(|(id, _)| self.reshaped.contains(id)) {
             return true;
         }
-        let is_placed = id
+        let is_as_large = id
             .and_then(|(id, _)| runtime.output_layout_box(*id))
             .is_none_or(|(_, _, width, height)| {
                 (width, height) == (output.geometry.width, output.geometry.height)
             });
-        let is_placed = is_placed && self.wanted_place(name) == Some((head.x, head.y));
         let is_scaled = (output.scale - f64::from(head.scale)).abs() < 1e-3;
-        !(head.enabled && is_placed && is_scaled)
+        !(head.enabled && is_as_large && is_scaled)
     }
 
     /// Whether disabling the active output at `index` right now would strand
@@ -6856,9 +6909,30 @@ impl State {
     /// Tell of it if the shortcuts are held back now, or not any more. That can come of all
     /// that moves the keyboard, and so this is to be called after each turn of the loop.
     ///
-    /// Not while the settings app records one: the bar would have its badge for a moment.
+    /// Not while the settings app records one: the bar would have its badge for a moment. But
+    /// any program can say that it is that one, so that is only for a while.
     fn tell_of_inhibitors(&mut self) {
-        let inhibited = self.shortcuts_inhibited() && !self.is_recording_a_shortcut();
+        let now = std::time::Instant::now();
+        let is_recording = self.is_recording_a_shortcut();
+        self.recording = match self.recording {
+            Some((since, None)) if !is_recording => Some((since, Some(now))),
+            Some((since, Some(end))) if is_recording && now < end + RECORDING_PAUSES => {
+                Some((since, None))
+            }
+            Some((since, None)) => Some((since, None)),
+            _ if is_recording => Some((now, None)),
+            ended => ended,
+        };
+        let since = self.recording.filter(|(_, end)| end.is_none());
+        let until = since.map(|(since, _)| since + RECORDING_TAKES);
+        let until = until.filter(|until| now < *until);
+        if let Some(until) = until
+            && self.recording_wake.is_none_or(|at| at <= now)
+        {
+            self.recording_wake = Some(until);
+            self.wake_in(until - now);
+        }
+        let inhibited = self.shortcuts_inhibited() && until.is_none();
         if inhibited != self.told_inhibited {
             self.told_inhibited = inhibited;
             self.emit(Event::ShortcutsInhibited(inhibited));
@@ -8127,6 +8201,13 @@ impl State {
 /// without bound.
 const COMMIT_LOG_CAP: usize = 64;
 
+/// For how long the settings app can hold back the shortcuts to record one before the user is
+/// told that something does.
+const RECORDING_TAKES: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A pause that is shorter than this does not end that, or a program could make one in time.
+const RECORDING_PAUSES: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl State {
     /// Push one commit-family delivery onto `commit_log`, dropping the
     /// oldest entry past the cap so the log stays bounded over a session.
@@ -8175,8 +8256,7 @@ impl wlr::OutputHandler for State {
                 true => OffReason::Disabled,
                 false => OffReason::Failed,
             },
-            place: None,
-            was: None,
+            told: (0, 0),
         };
         self.off_outputs.insert(output.id(), off);
         self.outputs_changed = true;
@@ -8190,7 +8270,7 @@ impl wlr::OutputHandler for State {
         // none, as `wlr-randr --on` does: that is lit for a moment.
         let mut scale = None;
         if !is_disabled || output.modes().is_empty() {
-            match self.light_output(&runtime, output, &name) {
+            match self.light_output(output, &name) {
                 Ok(lit) => scale = Some(lit),
                 Err(err) => tracing::error!(%err, %name, "could not enable output"),
             }
@@ -8203,7 +8283,7 @@ impl wlr::OutputHandler for State {
                 Err(err) => {
                     tracing::error!(%err, %name, "could not disable output per persisted config; keeping it live");
                     if scale.is_none() {
-                        scale = self.light_output(&runtime, output, &name).ok();
+                        scale = self.light_output(output, &name).ok();
                     }
                 }
             }
@@ -8211,7 +8291,7 @@ impl wlr::OutputHandler for State {
         let Some(scale) = scale else {
             // It has no box, and stays out of the active set: a 0x0 phantom there
             // would take new windows. See `settle_stand_in` for if it is the only one.
-            runtime.update_output_manager_state();
+            self.tell_outputs(&runtime);
             return;
         };
 
@@ -8222,8 +8302,7 @@ impl wlr::OutputHandler for State {
             width,
             height,
         };
-        let wanted = self.saved_place(&name);
-        self.adopt_output(&runtime, output.id(), name, scale, wanted, fallback);
+        self.adopt_output(&runtime, output.id(), name, scale, fallback);
         // It needs its own wallpaper node, the windows and panels that had no
         // output (review finding M5b) come to it, and every client of the
         // output manager is to see it.
@@ -8384,51 +8463,34 @@ impl wlr::OutputHandler for State {
     fn destroyed(&mut self, id: wlr::OutputId) {
         // One that is off can be unplugged too. A reconnected connector of the
         // same name must not find the dead id.
-        let was_off = self.off_outputs.remove(&id).is_some();
+        let off = self.off_outputs.remove(&id);
+        let mut name = off.map(|off| off.name);
         self.outputs_changed = true;
         self.stand_in.retain(|other| *other != id);
         self.forget_commits(id);
         // `remove` on an unknown id, not indexing: this can name an output
         // this handler was never told about (see the library's own docs), and
         // a panic here aborts.
-        if let Some(index) = self.output_ids.remove(&id) {
-            if let Some(dead) = self.outputs.remove(&index) {
-                self.output_is_gone(&dead);
-            }
-            // The gone output's wallpaper node (if any) must go with it --
-            // nothing else calls `sync_wallpaper_nodes` when the output set
-            // shrinks, and a stale node would otherwise sit in the scene
-            // pointing at nothing.
-            self.sync_wallpaper_nodes();
-
-            if let Some(runtime) = self.wayland.runtime().cloned() {
-                self.close_row(&runtime);
-                self.place_outputs(&runtime);
-            }
-
-            // Review finding M5a: every layer surface `entry.output ==
-            // index` owned is now orphaned exactly like `dead`'s windows
-            // were -- re-home them onto a survivor (or leave them parked,
-            // with no survivor, for `resolve_orphaned_layers`'s own doc's
-            // self-heal via the next `new_output`) so a bar on an
-            // undocked external display keeps being configured instead of
-            // going silent forever.
-            self.resolve_orphaned_layers();
-            // Its windows follow.
-            self.arrange_layers();
-        } else if was_off && let Some(runtime) = self.wayland.runtime().cloned() {
-            self.close_row(&runtime);
-            self.settle_outputs(&runtime);
+        if let Some(index) = self.output_ids.remove(&id)
+            && let Some(dead) = self.outputs.remove(&index)
+        {
+            self.output_is_gone(&dead);
+            name = Some(dead.name);
         }
-        // Re-advertise even when the id was unknown-to-us: the output is gone
-        // from wlroots' layout regardless, and a bound manager client must
-        // see the shrunk head set. A no-op when no manager exists.
-        if let Some(runtime) = self.wayland.runtime() {
-            runtime.update_output_manager_state();
+        if let Some(name) = name
+            && !self.config.displays.iter().any(|saved| saved.name == name)
+        {
+            self.arrangement.forget(&name);
+        }
+        // Its panels and windows go to one that is left, and so do those that come next. Even
+        // when the id was unknown to us: the output is gone from wlroots' layout regardless,
+        // and a bound manager client must see the shrunk head set.
+        if let Some(runtime) = self.wayland.runtime().cloned() {
+            self.settle_outputs(&runtime);
         }
     }
 
-    fn output_configuration_applied(&mut self, mut heads: Vec<wlr::AppliedHead>) {
+    fn output_configuration_applied(&mut self, heads: Vec<wlr::AppliedHead>) {
         // The crate has already committed each head and applied its layout
         // position by the time this runs (see the trait doc); our job is to
         // re-derive geometry from the new layout, migrate any window off an
@@ -8439,8 +8501,12 @@ impl wlr::OutputHandler for State {
             return;
         };
 
-        // From here on.
-        let is_shift = self.want_places(&mut heads);
+        let asked = self.asked(&runtime, &heads);
+        let has_moved = self.arrangement.ask(&asked);
+        let is_moved = |name: &str| {
+            let asked = asked.iter().find(|asked| asked.name == name);
+            has_moved && asked.is_some_and(Asked::is_moved)
+        };
 
         // Review finding #5 (interactive guard): whether any head in THIS
         // batch is being enabled. A disable that would empty `self.outputs` is
@@ -8454,32 +8520,18 @@ impl wlr::OutputHandler for State {
         // what is on now. If none does, that is what the client means: keep it all like this.
         // But not before it is known what was saved: what is on now is not what it was meant
         // to be then.
-        // Once one is placed, so are those that wlroots had put beside it: it would do so again.
-        let is_placed = |head: &wlr::AppliedHead| {
-            let name = head.name.as_deref();
-            head.enabled && name.is_some_and(|n| self.wanted_place(n) != Some((head.x, head.y)))
-        };
-        let is_any_placed = heads.iter().any(is_placed);
-        let is_unplaced = |head: &wlr::AppliedHead| {
-            let name = head.name.as_deref();
-            let is_stored = name.is_some_and(|name| self.saved_place(name).is_some());
-            head.enabled && self.displays_loaded && !is_stored
-        };
         let mut stored: Vec<&str> = heads
             .iter()
-            .filter(|head| self.is_news(&runtime, head) || (is_any_placed && is_unplaced(head)))
+            .filter(|head| {
+                self.is_news(&runtime, head) || head.name.as_deref().is_some_and(is_moved)
+            })
             .filter_map(|head| head.name.as_deref())
             .collect();
-        let keeps_all = stored.is_empty() && !is_shift && self.displays_loaded;
+        let keeps_all =
+            stored.is_empty() && !asked.iter().any(Asked::is_moved) && self.displays_loaded;
         if keeps_all {
             stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
         }
-        // Where those were that are disabled now.
-        let gone = heads.iter().filter(|head| !head.enabled);
-        let gone = gone.filter_map(|head| head.name.as_deref());
-        let places: Vec<(&str, (i32, i32))> = gone
-            .filter_map(|name| Some((name, self.wanted_place(name)?)))
-            .collect();
 
         for head in &heads {
             let Some(head_name) = head.name.as_deref() else {
@@ -8517,8 +8569,7 @@ impl wlr::OutputHandler for State {
                         };
                         let scale = f64::from(head.scale);
                         let name = head_name.to_string();
-                        let wanted = Some((head.x, head.y));
-                        self.adopt_output(&runtime, oid, name, scale, wanted, fallback);
+                        self.adopt_output(&runtime, oid, name, scale, fallback);
                     }
                     continue;
                 }
@@ -8527,9 +8578,6 @@ impl wlr::OutputHandler for State {
             let old_geometry = self.outputs.get(&index).map(|o| o.geometry);
 
             if head.enabled {
-                if let Some(surface) = self.outputs.get_mut(&index) {
-                    surface.wanted = Some((head.x, head.y));
-                }
                 let mut stand_in = self.stand_in.iter().copied();
                 if let Some(id) = stand_in.find(|id| self.output_ids.get(id) == Some(&index)) {
                     if !stored.contains(&head_name) {
@@ -8609,43 +8657,28 @@ impl wlr::OutputHandler for State {
             }
         }
 
-        // Recompute panel exclusive zones and have the windows follow, now that
-        // EVERY head has been re-derived (review finding #10).
-        // `resolve_orphaned_layers` early-returns when nothing was orphaned, so a pure reposition/resize (which orphans
-        // no layer) would otherwise leave `usable` stuck at the full box and
-        // exclusive zones / maximized windows stale. Mirrors the
-        // create_output -> arrange_layers -> sync sequence `new_output` runs.
-        self.place_outputs(&runtime);
-        self.resolve_orphaned_layers();
-        self.arrange_layers();
-
-        // Re-run the scene sequence a hotplug runs, so windows and layers
-        // settle onto the re-derived geometry.
-        self.sync_wallpaper_nodes();
-        self.sync_scene();
-        self.emit_pending();
-
         // Persist: upsert these heads into `config.displays`, then write off-loop.
+        let is_stored = |head: &wlr::AppliedHead| {
+            let name = head.name.as_deref();
+            name.is_some_and(|name| stored.contains(&name))
+        };
         let heads_to_persist: Vec<wlr::AppliedHead> = heads
             .iter()
-            .filter(|h| h.name.as_deref().is_some_and(|name| stored.contains(&name)))
-            .map(|head| {
-                let mut head = head.clone();
-                let place = places
-                    .iter()
-                    .find(|(name, _)| Some(*name) == head.name.as_deref());
-                if let Some((_, place)) = place {
-                    (head.x, head.y) = *place;
-                }
-                head
-            })
+            .filter(|head| is_stored(head))
+            .cloned()
             .collect();
         self.upsert_displays_from_heads(&heads_to_persist);
-        self.spawn_config_save(&stored);
+        let mut saved: Vec<String> = stored.iter().map(|name| (*name).to_string()).collect();
+        if !self.displays_loaded {
+            self.asked_unread.push(asked);
+        } else if !stored.is_empty() {
+            saved.extend(self.save_the_others(&runtime, &heads));
+            saved.extend(self.save_places());
+        }
+        self.spawn_config_save(&saved);
 
-        // The trait doc REQUIRES this once the layout is settled and
-        // persisted, so other bound managers see the fresh state + serial.
-        runtime.update_output_manager_state();
+        // Now that every head has been re-derived (review finding #10).
+        self.settle_outputs(&runtime);
     }
 
     /// A client requested an output power mode: power the output off
@@ -8783,9 +8816,9 @@ impl wlr::OutputHandler for State {
         // windows, so reclaim against the fully-updated geometry, recompute
         // exclusive zones, and re-run the scene sequence a hotplug runs. The other outputs are
         // looked at once this turn is over: this may be a part of what a client applies, and
-        // where they are is yet to be compared to that.
+        // where they are is yet to be compared to what clients were told before.
         self.outputs_moved = true;
-        self.fit_outputs(&runtime);
+        self.fit_outputs();
     }
 
     /// An output state is about to commit: record the staged-field mask plus
@@ -9487,6 +9520,7 @@ impl wlr::ToplevelHandler for State {
             self.sync_seat_focus();
         }
         self.layers.remove(&id);
+        self.layer_homes.remove(&id);
         self.hidden_bars.remove(&id);
         self.arrange_layers();
     }
@@ -16374,6 +16408,47 @@ mod tests {
         );
     }
 
+    /// The bar goes back to its screen once that is there again, and only then: not to one that
+    /// it was on meanwhile.
+    // Mutation checks: do not go back; have the last screen be the one to go back to.
+    #[test]
+    fn a_layer_surface_returns_to_the_output_that_it_had_to_leave() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = State::new(icedtea_registry_schema::default_config(), tx);
+        let add = |state: &mut State, index: u32, name: &str| {
+            let geometry = Rectangle {
+                x: 800 * i32::try_from(index).expect("small"),
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            state.create_output(index, geometry);
+            state.outputs.get_mut(&index).expect("added").name = name.to_string();
+            state.resolve_orphaned_layers();
+        };
+        let remove = |state: &mut State, index: u32| {
+            let dead = state.outputs.remove(&index).expect("it is there");
+            state.output_is_gone(&dead);
+            state.resolve_orphaned_layers();
+        };
+        add(&mut state, 0, "A");
+        add(&mut state, 1, "B");
+        let id = wlr::LayerSurfaceId::dangling_for_test();
+        state.layers.insert(id, top_panel_entry(30, true));
+        assert_eq!(state.layers[&id].output, 0);
+        remove(&mut state, 0);
+        assert_eq!(state.layers[&id].output, 1);
+        add(&mut state, 2, "C");
+        assert_eq!(state.layers[&id].output, 1, "that is not its own");
+        remove(&mut state, 1);
+        assert_eq!(state.layers[&id].output, 2);
+        add(&mut state, 3, "B");
+        assert_eq!(state.layers[&id].output, 2, "it was there meanwhile only");
+        add(&mut state, 4, "A");
+        assert_eq!(state.layers[&id].output, 4, "it is back");
+        assert!(state.layer_homes.is_empty());
+    }
+
     /// Task 8, M5: each orphaned entry re-homes to whichever surviving
     /// output its own last-known placement's frame center actually sits
     /// over, not a single survivor picked once for the whole batch (the
@@ -19426,7 +19501,7 @@ mod tests {
         let mut in_use = Vec::new();
         for (at, now) in is_now.iter().enumerate() {
             let stored = find(&is_stored, &now.name);
-            let wanted = match says[at] {
+            let mut wanted = match says[at] {
                 Says::Same => is_kept.then(|| now.clone()),
                 Says::Scale => Some(displays::DisplayConfig {
                     scale: 2.0,
@@ -19442,9 +19517,24 @@ mod tests {
                         ..now.clone()
                     });
                     had.enabled = false;
+                    if had.width == 0 {
+                        (had.width, had.height, had.refresh_mhz) = (now.width, now.height, 0);
+                    }
                     Some(had)
                 }
             };
+            // How they are to each other can only be stored of all: it is of any others too.
+            let is_known = find(&known, &now.name).is_some();
+            if wanted.is_none() && !is_known && says != [Says::Same; 2] {
+                wanted = Some(match says[at] {
+                    // In its preferred mode. A headless one has none.
+                    is if is == Says::Off || !is_loaded => displays::DisplayConfig {
+                        refresh_mhz: 0,
+                        ..now.clone()
+                    },
+                    _ => now.clone(),
+                });
+            }
             in_use.extend(wanted.clone().or(stored.clone()));
             in_store.extend(match before {
                 Stored::Damage => None,
@@ -19456,8 +19546,17 @@ mod tests {
         if !is_loaded {
             state.reload_config_from_disk();
         }
+        // Then they are at places with other sizes. That is for the test of the arrangement.
+        let of = |displays: &[displays::DisplayConfig]| {
+            let mut displays = displays.to_vec();
+            for display in displays.iter_mut().filter(|_| !is_loaded) {
+                (display.x, display.y) = (0, 0);
+            }
+            displays
+        };
         let start = std::time::Instant::now();
-        while displays::DisplayConfig::load_all(&registry).unwrap() != in_store {
+        let load = || displays::DisplayConfig::load_all(&registry).unwrap();
+        while of(&load()) != of(&in_store) {
             let stored = displays::DisplayConfig::load_all(&registry);
             assert!(
                 start.elapsed().as_secs() < 10,
@@ -19469,58 +19568,96 @@ mod tests {
         for _ in 0..2 {
             state.reload_config_from_disk();
             state.config.displays.sort_by(|a, b| a.name.cmp(&b.name));
-            assert_eq!(state.config.displays, in_use, "{case}: after a reload");
+            assert_eq!(
+                of(&state.config.displays),
+                of(&in_use),
+                "{case}: after a reload"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         // As when it is plugged in again.
         for (name, id) in &outputs {
             let output = runtime.output(*id).expect("it is there");
-            let scale = state
-                .light_output(runtime, &output, name)
-                .expect("it is lit");
+            let scale = state.light_output(&output, name).expect("it is lit");
             let wanted = find(&in_use, name).map_or(1.0, |display| display.scale);
             assert_eq!(scale, wanted, "{case}: after a hotplug");
         }
     }
 
     /// Whatever clients ask for, and whatever goes, comes, or is read from the settings, in any
-    /// order: the outputs start at 0,0, and are to each other as they were asked to be. That
-    /// goes for one that was off meanwhile as well. Their windows go along, and what is stored
-    /// brings the same back. A client that asks for the same again changes nothing.
-    // Mutation checks: do not shift them; take a move of all of them for one; do not have one that
-    // comes back where it was, by a client or a power request; do not store those that nobody had
-    // placed; do not keep the row when its first one goes off, or leave a gap in it when one is
-    // unplugged, on or off.
+    /// order: the outputs start at 0,0, none is over another, and the pointer gets to each. They
+    /// are to each other as a client had asked last, whatever was off since, and so they are
+    /// after a login, once anything is stored. Their windows and wallpapers are where they are.
+    // Mutation checks: have the wallpaper not follow; take what is told of one that is off for
+    // the place it is to have; store only what is new; have what is off, or unplugged, or resized
+    // change the arrangement; let a shift of all be one; have clients told in the middle of a
+    // request; keep nothing but what was saved from somebody else.
     #[test]
-    fn the_outputs_start_at_the_origin_and_keep_their_arrangement() {
-        const COUNT: usize = 15;
-        for number in 0..2 * COUNT.pow(3) {
+    fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Row);
+    }
+
+    /// The same if they are saved, with two others that are saved to be at one place.
+    #[test]
+    fn saved_outputs_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Saved);
+    }
+
+    /// The same if clients ask for something before that is read.
+    // Mutation check: do not apply that to what is read.
+    #[test]
+    fn outputs_that_are_read_late_start_at_the_origin_and_keep_their_arrangement() {
+        the_outputs_keep_their_arrangement(Start::Late);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Start {
+        Row,
+        Saved,
+        Late,
+    }
+
+    fn the_outputs_keep_their_arrangement(start: Start) {
+        const COUNT: usize = 22;
+        for number in 0..COUNT.pow(3) {
             let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
-            let is_saved = number / COUNT.pow(3) == 1;
+            // The last kind is that they are read.
+            let reads = steps.iter().filter(|step| **step == COUNT - 1).count();
+            if reads > usize::from(start == Start::Late) {
+                continue;
+            }
             // Each start of the backend counts on in the same process.
+            static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let names = [1, 2, 3].map(|i| format!("HEADLESS-{}", 3 * number + i));
-            let saved_as = names.clone();
+            // Above, on the left, and in the middle. The others were once on the left above.
+            let places = [(0, -720), (-1280, 0), (0, 0), (-1280, -720), (-1280, -720)];
+            let gone = ["X".to_string(), "Y".to_string()];
+            let saved: Vec<_> = names
+                .iter()
+                .chain(&gone)
+                .zip(places)
+                .map(|(name, (x, y))| icedtea_registry_schema::DisplayConfig {
+                    name: name.clone(),
+                    enabled: true,
+                    width: 1280,
+                    height: 720,
+                    refresh_mhz: 0,
+                    x,
+                    y,
+                    scale: 1.0,
+                    transform: 0,
+                })
+                .collect();
+            let known = saved.clone();
             let before = move |state: &mut State| {
-                state.displays_loaded = true;
-                if is_saved {
-                    // Above, on the left, and in the middle.
-                    let places = [(0, -720), (-1280, 0), (0, 0)];
-                    let heads: Vec<_> = saved_as
-                        .iter()
-                        .zip(places)
-                        .map(|(name, (x, y))| wlr::AppliedHead {
-                            x,
-                            y,
-                            width: 1280,
-                            height: 720,
-                            ..head(name, true)
-                        })
-                        .collect();
-                    state.upsert_displays_from_heads(&heads);
+                state.displays_loaded = start != Start::Late;
+                if start == Start::Saved {
+                    state.config.displays = known;
                 }
             };
             with_headless_outputs(3, before, move |state, runtime| {
-                outputs_keep_their_arrangement(state, runtime, &names, steps, is_saved);
+                outputs_keep_their_arrangement(state, runtime, &names, steps, start, &saved);
             });
         }
     }
@@ -19570,15 +19707,96 @@ mod tests {
         );
     }
 
+    /// What a client asked for before the saved displays were read holds once they are, whichever
+    /// of the outputs that is about. How they are then is stored: where they are, and how large
+    /// without their scale, also of those that were saved without a mode.
+    // Mutation checks: do not settle if all were changed; store the size in the layout, or where
+    // they would be with the sizes that were saved.
+    #[test]
+    fn how_the_outputs_are_after_a_late_read_is_stored() {
+        use wlr::{LoopHandler as _, OutputHandler as _};
+        for scaled in [vec![0], vec![1], vec![0, 1]] {
+            let before = |state: &mut State| state.displays_loaded = false;
+            with_headless_outputs(3, before, move |state, runtime| {
+                let mut ids: Vec<(String, wlr::OutputId)> = state
+                    .output_ids
+                    .iter()
+                    .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                    .collect();
+                ids.sort_by_key(|(_, id)| runtime.output_layout_box(*id));
+                let scale = |state: &mut State, id: wlr::OutputId| {
+                    let output = runtime.output(id).expect("there");
+                    output.set_scale(2.0).expect("scaled");
+                    let fields = wlr::CommittedFields::SCALE;
+                    state.output_committed(&output, fields, std::time::Duration::ZERO);
+                };
+                let told: Vec<_> = ids[..2]
+                    .iter()
+                    .map(|(_, id)| runtime.output_layout_box(*id).expect("on"))
+                    .collect();
+                for i in &scaled {
+                    scale(state, ids[*i].1);
+                }
+                let heads = scaled.iter().map(|i| wlr::AppliedHead {
+                    x: told[*i].0,
+                    y: told[*i].1,
+                    width: 1280,
+                    height: 720,
+                    scale: 2.0,
+                    ..head(&ids[*i].0, true)
+                });
+                state.output_configuration_applied(heads.collect());
+                // The last one is not saved, and is not in that request.
+                scale(state, ids[2].1);
+                let index = state.output_ids[&ids[2].1];
+                state.outputs.get_mut(&index).expect("on").scale = 2.0;
+                state.should_stop();
+
+                // The other way round.
+                let mut config = state.config.clone();
+                config.displays = [(0, 5000), (1, 0)]
+                    .map(
+                        |(i, x): (usize, i32)| icedtea_registry_schema::DisplayConfig {
+                            name: ids[i].0.clone(),
+                            enabled: true,
+                            width: 0,
+                            height: 0,
+                            refresh_mhz: 0,
+                            x,
+                            y: 0,
+                            // It cannot be that, and so is not as large as that says.
+                            scale: 100.0,
+                            transform: 0,
+                        },
+                    )
+                    .to_vec();
+                state.apply_reloaded_config(config);
+                state.should_stop();
+                let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
+                assert_eq!(is(1).0, 0, "{scaled:?}");
+                assert_eq!(is(0).0, is(1).2, "{scaled:?}");
+                assert_eq!(is(2).0, is(1).2 + is(0).2, "{scaled:?}");
+                for (i, (name, _)) in ids.iter().enumerate() {
+                    let mut displays = state.config.displays.iter();
+                    let stored = displays.find(|saved| saved.name == *name).expect("stored");
+                    assert_eq!((stored.x, stored.y), (is(i).0, is(i).1), "{scaled:?}: {i}");
+                    let size = (stored.width, stored.height);
+                    assert_eq!(size, (1280, 720), "{scaled:?}: {i}");
+                }
+            });
+        }
+    }
+
     fn outputs_keep_their_arrangement(
         state: &mut State,
         runtime: &wlr::Runtime,
         names: &[String; 3],
         steps: [usize; 3],
-        is_saved: bool,
+        start_as: Start,
+        saved_displays: &[icedtea_registry_schema::DisplayConfig],
     ) {
         use wlr::OutputHandler as _;
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
         enum Does {
             /// A client has the last one above the first, or left of it.
             Above,
@@ -19588,6 +19806,8 @@ mod tests {
             Same,
             /// The same as the last time, whatever it was told since.
             Again,
+            /// It gives the first one another size and says nothing of the places.
+            Scale,
             /// It switches this one, on the left of all others or on their right.
             Switch(usize, bool),
             /// It switches this one on, and says nothing of a place.
@@ -19595,23 +19815,38 @@ mod tests {
             Power(usize),
             Reload,
             Unplug(usize),
+            /// It has all in a row, the last one first, and switches on those that are off.
+            Row,
+            /// It switches this one on, and gives the one on the left another size.
+            OnScaled(usize),
+            /// Somebody else writes that the last one is on the left of all.
+            Outside,
+            /// What was saved is read only now.
+            Read,
         }
-        const DOES: [Does; 15] = [
+        const DOES: [Does; 22] = [
             Does::Above,
             Does::Left,
             Does::Shift,
             Does::Same,
             Does::Again,
+            Does::Scale,
             Does::Switch(0, true),
             Does::Switch(1, true),
             Does::Switch(1, false),
+            Does::Switch(2, false),
             Does::On(1),
+            Does::On(2),
             Does::Power(0),
             Does::Power(1),
             Does::Power(2),
             Does::Reload,
             Does::Unplug(1),
             Does::Unplug(2),
+            Does::Row,
+            Does::OnScaled(1),
+            Does::Outside,
+            Does::Read,
         ];
         type Place = (i32, i32);
         let mut ids: Vec<Option<wlr::OutputId>> = Vec::new();
@@ -19620,25 +19855,77 @@ mod tests {
             let id = all.find(|(_, index)| state.outputs[index].name == *name);
             ids.push(id.map(|(id, _)| *id));
         }
-        let told = |state: &State, id: Option<wlr::OutputId>| -> Option<Place> {
-            // One that is off keeps its place there.
-            let id = id.filter(|id| state.output_ids.contains_key(id))?;
-            let (x, y, ..) = runtime.output_layout_box(id)?;
-            Some((x, y))
+        // One that is off keeps its box there.
+        let is_on = |state: &State, id: Option<wlr::OutputId>| {
+            id.filter(|id| state.output_ids.contains_key(id))
         };
-        // How they are to each other, also those that are off. Where that starts says nothing.
-        let mut wanted: Vec<Place> = ids.iter().map(|id| told(state, *id).expect("on")).collect();
-        if is_saved {
-            assert_eq!(wanted, [(1280, 0), (0, 720), (1280, 720)], "as saved");
+        let boxes = |state: &State, ids: &[Option<wlr::OutputId>]| -> Vec<Option<Rectangle>> {
+            let of = |id: &Option<wlr::OutputId>| {
+                let (x, y, width, height) = runtime.output_layout_box(is_on(state, *id)?)?;
+                Some(Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            };
+            ids.iter().map(of).collect()
+        };
+        let beside = |a: &Rectangle, b: &Rectangle| {
+            let across = a.x.max(b.x) - (a.x + a.width).min(b.x + b.width);
+            let down = a.y.max(b.y) - (a.y + a.height).min(b.y + b.height);
+            (across, down)
+        };
+        let is_whole = |on: &[Rectangle]| {
+            let pairs = || {
+                on.iter()
+                    .enumerate()
+                    .flat_map(|(i, a)| on[..i].iter().map(move |b| (a, b)))
+            };
+            let is_over = |(a, b)| beside(a, b).0 < 0 && beside(a, b).1 < 0;
+            let is_next = |(a, b)| matches!(beside(a, b), (0, ..0) | (..0, 0));
+            !pairs().any(is_over) && pairs().filter(|pair| is_next(*pair)).count() + 1 >= on.len()
+        };
+        let from_origin = |all: &[Option<Rectangle>]| -> Vec<Option<Rectangle>> {
+            let left = all
+                .iter()
+                .flatten()
+                .map(|is| is.x)
+                .min()
+                .unwrap_or_default();
+            let top = all
+                .iter()
+                .flatten()
+                .map(|is| is.y)
+                .min()
+                .unwrap_or_default();
+            let to = |is: Rectangle| Rectangle {
+                x: is.x - left,
+                y: is.y - top,
+                ..is
+            };
+            all.iter().map(|is| is.map(to)).collect()
+        };
+        let start: Vec<Option<Place>> = boxes(state, &ids)
+            .iter()
+            .map(|is| is.map(|is| (is.x, is.y)))
+            .collect();
+        if start_as == Start::Saved {
+            let saved = [(1280, 0), (0, 720), (1280, 720)];
+            assert_eq!(start, saved.map(Some), "as saved");
         } else {
             // In the order in which they came, whichever that is.
-            let mut row = wanted.clone();
+            let mut row = start.clone();
             row.sort_unstable();
-            assert_eq!(row, [(0, 0), (1280, 0), (2560, 0)], "in a row");
+            assert_eq!(row, [(0, 0), (1280, 0), (2560, 0)].map(Some), "in a row");
         }
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255]));
+        state.wallpaper.set_decoded(Some(image));
+        state.sync_wallpaper_nodes();
         // On each a window.
         let mut windows = Vec::new();
-        for (i, (x, y)) in wanted.iter().enumerate() {
+        for (i, at) in start.iter().enumerate() {
+            let (x, y) = at.expect("on");
             let geometry = Rectangle {
                 x: x + 100,
                 y: y + 100,
@@ -19649,17 +19936,28 @@ mod tests {
         }
         state.arrange_layers();
         let mut asked: Option<Vec<Option<Place>>> = None;
+        // Whether the last thing was that a client has moved some.
+        let mut has_wished = false;
+        // How they were when these were on, since that was last changed.
+        let mut known: Vec<Vec<Option<Rectangle>>> = vec![boxes(state, &ids)];
 
         for (step, number) in steps.iter().enumerate() {
             let does = DOES[*number];
             let case = format!(
-                "saved: {is_saved}, {:?}",
+                "{start_as:?}, {:?}",
                 steps[..=step].iter().map(|i| DOES[*i]).collect::<Vec<_>>()
             );
-            let is: Vec<Option<Place>> = ids.iter().map(|id| told(state, *id)).collect();
+            let was = boxes(state, &ids);
+            let is: Vec<Option<Place>> = was.iter().map(|is| is.map(|is| (is.x, is.y))).collect();
             let on: Vec<usize> = (0..3).filter(|i| is[*i].is_some()).collect();
+            let told = ids.iter().zip(&is).map(|(id, is)| {
+                let off = id.and_then(|id| state.off_outputs.get(&id));
+                is.or(off.map(|off| off.told))
+            });
+            let told: Vec<Option<Place>> = told.collect();
             let (first, last) = (on[0], on[on.len() - 1]);
-            let at = |i: usize| is[i].expect("it is on");
+            let at = |i: usize| was[i].expect("it is on");
+            let mut scale = None;
             // What a client asks for.
             let mut asks: Option<Vec<Option<Place>>> = None;
             match does {
@@ -19667,25 +19965,16 @@ mod tests {
                     if first == last {
                         return;
                     }
-                    let (x, y) = at(first);
                     let mut all = is.clone();
                     all[last] = Some(match does {
-                        Does::Above => (x, y - 720),
-                        _ => (x - 1280, y),
+                        Does::Above => (at(first).x, at(first).y - at(last).height),
+                        _ => (at(first).x - at(last).width, at(first).y),
                     });
-                    // They are in nobody's way.
-                    let is_taken = on.iter().any(|i| *i != last && all[*i] == all[last]);
-                    if is_taken {
-                        return;
-                    }
                     asks = Some(all);
                 }
                 Does::Shift => {
-                    asks = Some(
-                        is.iter()
-                            .map(|at| at.map(|(x, y)| (x - 300, y + 200)))
-                            .collect(),
-                    );
+                    let to = |at: &Option<Place>| at.map(|(x, y)| (x - 300, y + 200));
+                    asks = Some(is.iter().map(to).collect());
                 }
                 Does::Same => asks = Some(is.clone()),
                 Does::Again => {
@@ -19697,29 +19986,35 @@ mod tests {
                         return;
                     }
                 }
+                Does::Scale => {
+                    scale = Some(first);
+                    asks = Some(is.clone());
+                }
                 Does::Switch(i, is_left) => {
                     let mut all = is.clone();
                     if ids[i].is_none() || on == [i] {
                         return;
                     }
+                    let row = on.iter().map(|i| at(*i));
                     all[i] = match is[i] {
                         Some(_) => None,
-                        None if is_left => Some((-1280, 0)),
-                        None => {
-                            let right = on.iter().map(|i| at(*i).0).max();
-                            Some((right.expect("one is on") + 1280, 0))
-                        }
+                        None if is_left => row.min_by_key(|is| is.x).map(|is| (is.x - 1280, is.y)),
+                        None => row
+                            .max_by_key(|is| is.x + is.width)
+                            .map(|is| (is.x + is.width, is.y)),
                     };
                     asks = Some(all);
                 }
-                Does::On(i) => {
+                Does::On(i) | Does::OnScaled(i) => {
                     // `wlr` fills in what it knows of it.
                     let Some(id) = ids[i].filter(|_| is[i].is_none()) else {
                         return;
                     };
-                    let (x, y, ..) = runtime.output_layout_box(id).expect("it is known");
                     let mut all = is.clone();
-                    all[i] = Some((x, y));
+                    all[i] = Some(state.off_outputs[&id].told);
+                    if matches!(does, Does::OnScaled(_)) {
+                        scale = on.iter().copied().min_by_key(|i| at(*i).x);
+                    }
                     asks = Some(all);
                 }
                 Does::Power(i) => {
@@ -19736,139 +20031,258 @@ mod tests {
                     };
                     state.output_power_mode_requested(id, mode);
                 }
-                Does::Reload => state.apply_saved_displays(&[]),
+                Does::Row => {
+                    let mut left = 0;
+                    let mut all = is.clone();
+                    for i in [2, 1, 0] {
+                        if let Some(output) = ids[i].and_then(|id| runtime.output(id)) {
+                            all[i] = Some((left, 0));
+                            left += output.effective_resolution().0;
+                        }
+                    }
+                    asks = Some(all);
+                }
+                Does::Outside => {
+                    let mut config = state.config.clone();
+                    let left = config.displays.iter().map(|saved| saved.x).min();
+                    let mut displays = config.displays.iter_mut();
+                    let saved = displays.find(|saved| saved.name == names[last]);
+                    let (Some(saved), true) = (saved, state.displays_loaded) else {
+                        return;
+                    };
+                    saved.x = left.expect("one is saved") - 1280;
+                    state.apply_reloaded_config(config);
+                }
+                Does::Read => {
+                    let mut config = state.config.clone();
+                    config.displays = saved_displays.to_vec();
+                    state.apply_reloaded_config(config);
+                }
+                Does::Reload if !state.displays_loaded => return,
+                Does::Reload => {
+                    state.arrangement.reload(&state.config.displays);
+                    state.apply_saved_displays(&[]);
+                }
                 Does::Unplug(i) => {
                     // Nothing can be unplugged there: it is only told.
                     let Some(id) = ids[i].filter(|_| on != [i]) else {
                         return;
                     };
-                    // And wlroots does not close its row.
-                    if state.outputs.values().any(|output| output.wanted.is_none()) {
-                        return;
-                    }
                     let output = runtime.output(id).expect("it is there");
                     output.disable().expect("off");
                     state.destroyed(id);
                     ids[i] = None;
-                    // Nobody has placed them: no gap stays.
-                    let mut rest: Vec<usize> = (0..3).filter(|i| ids[*i].is_some()).collect();
-                    let is_stored = |i: &usize| state.saved_place(&names[*i]).is_some();
-                    if !rest.iter().any(is_stored) {
-                        asked = None;
-                        rest.sort_by_key(|i| wanted[*i]);
-                        for (x, i) in (0..).step_by(1280).zip(rest) {
-                            wanted[i] = (x, 0);
-                        }
-                    }
                 }
             }
             let saved_before = state.config.displays.clone();
+            let mut is_changed = false;
             if let Some(asks) = asks {
-                let stay = on.iter().filter(|i| asks[**i].is_some());
-                let by = |i: &usize| {
-                    let (to, from) = (asks[*i].expect("on"), at(*i));
-                    (to.0 - from.0, to.1 - from.1)
-                };
-                let mut moves: Vec<Place> = stay.map(by).collect();
-                moves.dedup();
-                let moved = if let [all] = moves[..] { all } else { (0, 0) };
-                // From where it was told that they are to how they are to each other.
-                let (x, y) = (wanted[first].0 - at(first).0, wanted[first].1 - at(first).1);
-                let is_over = |i: usize, to: Place| {
-                    let others = on.iter().filter(|other| **other != i);
-                    let mut others = others.filter_map(|other| asks[*other]);
-                    others.any(|at| (at.0 - to.0).abs() < 1280 && (at.1 - to.1).abs() < 720)
-                };
-                for (i, (wanted, asks)) in wanted.iter_mut().zip(&asks).enumerate() {
-                    if let Some(to) = asks {
-                        if matches!(does, Does::On(it) if it == i) && is_over(i, *to) {
-                            // Where it was, then.
-                            continue;
-                        }
-                        *wanted = (to.0 - moved.0 + x, to.1 - moved.1 + y);
-                    }
-                }
-                let heads = ids.iter().zip(&asks).zip(names);
-                let heads = heads.filter_map(|((id, to), name)| {
+                let mut heads = Vec::new();
+                for (i, ((id, to), name)) in ids.iter().zip(&asks).zip(names).enumerate() {
                     // As `wlr` does it.
-                    let output = runtime.output((*id)?)?;
-                    let is_on = told(state, *id).is_some();
+                    let Some(id) = *id else {
+                        continue;
+                    };
+                    let output = runtime.output(id).expect("it is there");
+                    let is_on = is_on(state, Some(id)).is_some();
                     match to {
-                        Some((x, y)) => {
-                            if !is_on {
-                                output.enable_with_preferred_mode().expect("on");
-                            }
-                            let to = runtime.set_output_position((*id)?, *x, *y);
-                            to.expect("placed");
-                        }
+                        Some(_) if !is_on => output.enable_with_preferred_mode().expect("on"),
                         None if is_on => output.disable().expect("off"),
-                        None => {}
+                        _ => {}
                     }
-                    let is_on = to.is_some();
+                    if scale == Some(i) {
+                        output.set_scale(2.0).expect("scaled");
+                        if matches!(does, Does::OnScaled(_)) {
+                            state.output_committed(
+                                &output,
+                                wlr::CommittedFields::MODE,
+                                std::time::Duration::ZERO,
+                            );
+                        }
+                    }
                     let (x, y) = to.unwrap_or_default();
-                    Some(wlr::AppliedHead {
+                    runtime.set_output_position(id, x, y).expect("placed");
+                    let is_on = to.is_some();
+                    heads.push(wlr::AppliedHead {
                         x,
                         y,
                         width: if is_on { 1280 } else { 0 },
                         height: if is_on { 720 } else { 0 },
+                        scale: (output.size().0 / output.effective_resolution().0.max(1)) as f32,
                         ..head(name, is_on)
+                    });
+                }
+                let is_asked: Vec<Option<Rectangle>> = asks
+                    .iter()
+                    .zip(&ids)
+                    .map(|(to, id)| {
+                        let (x, y) = (*to)?;
+                        let (_, _, width, height) = runtime.output_layout_box((*id)?)?;
+                        Some(Rectangle {
+                            x,
+                            y,
+                            width,
+                            height,
+                        })
                     })
-                });
-                let heads = heads.collect();
+                    .collect();
                 state.output_configuration_applied(heads);
+                let lit: Vec<Rectangle> = is_asked.iter().flatten().copied().collect();
+                let now = boxes(state, &ids);
                 if matches!(does, Does::Again | Does::Same | Does::Shift) {
-                    let now: Vec<_> = ids.iter().map(|id| told(state, *id)).collect();
-                    assert_eq!(now, is, "{case}: nothing has moved");
+                    // Unless there was one between them then that is off now: it has a gap.
+                    if does != Does::Again || is_whole(&lit) {
+                        assert_eq!(now, was, "{case}: nothing has moved");
+                    }
                     for was in &saved_before {
                         // One that was only powered off is to stay so from here on.
                         let off = icedtea_registry_schema::DisplayConfig {
                             enabled: false,
                             ..was.clone()
                         };
-                        let is_kept = |now: &_| now == was || *now == off;
-                        assert!(state.config.displays.iter().any(is_kept), "{case}: {was:?}");
-                    }
-                }
-                let is_placed = asks
-                    .iter()
-                    .zip(&is)
-                    .any(|(to, from)| to.is_some() && from.is_none())
-                    || moves.len() > 1;
-                if is_placed {
-                    // As it comes after a login.
-                    for i in (0..3).filter(|i| asks[*i].is_some()) {
-                        let place = |i: usize| {
-                            let place = state.saved_place(&names[i]);
-                            place.unwrap_or_else(|| panic!("{case}: {i} is not stored"))
+                        let is_as_before = |now: &icedtea_registry_schema::DisplayConfig| {
+                            // Where it is starts at 0,0 from then on.
+                            let (x, y) = (now.x, now.y);
+                            let off = icedtea_registry_schema::DisplayConfig {
+                                x,
+                                y,
+                                ..off.clone()
+                            };
+                            now.name == was.name && now.enabled == was.enabled || *now == off
                         };
-                        let saved = place(i);
-                        let other = (0..3).find(|i| asks[*i].is_some()).expect("one");
-                        let to = place(other);
-                        let is = (saved.0 - to.0, saved.1 - to.1);
-                        let to = (wanted[i].0 - wanted[other].0, wanted[i].1 - wanted[other].1);
-                        assert_eq!(is, to, "{case}: what is stored of {i}");
+                        let displays = &state.config.displays;
+                        assert!(displays.iter().any(is_as_before), "{case}: {was:?}");
                     }
                 }
-                asked = (!matches!(does, Does::On(_))).then_some(asks);
+                if !matches!(does, Does::On(_) | Does::OnScaled(_)) && is_whole(&lit) {
+                    assert_eq!(now, from_origin(&is_asked), "{case}: as it was asked for");
+                }
+                // One that is switched off changes nothing for the others.
+                let is_off = matches!(does, Does::Switch(i, _) if was[i].is_some());
+                is_changed = match does {
+                    Does::Above | Does::Left | Does::Scale | Does::Row | Does::OnScaled(_) => true,
+                    Does::Switch(..) => !is_off,
+                    _ => false,
+                };
+                if state.displays_loaded && !matches!(does, Does::Shift | Does::Again) {
+                    for (id, name) in ids.iter().zip(names) {
+                        let is_there = state
+                            .config
+                            .displays
+                            .iter()
+                            .any(|saved| saved.name == *name);
+                        assert!(id.is_none() || is_there, "{case}: {name} is not stored");
+                    }
+                }
+                // Those are the last word of all that are here.
+                let is_placed = !matches!(does, Does::On(_) | Does::OnScaled(_) | Does::Scale);
+                // One that is switched on where it was told to be has no wish.
+                let is_wish =
+                    |(to, told): (&Option<Place>, &Option<Place>)| to.is_some() && to != told;
+                has_wished = matches!(does, Does::Above | Does::Left | Does::Row)
+                    && asks.iter().zip(&told).any(is_wish);
+                asked = is_placed.then_some(asks);
+                state.follow_moved_outputs();
+                assert_eq!(boxes(state, &ids), now, "{case}: and so it stays");
+            } else if matches!(does, Does::Read | Does::Outside) {
+                is_changed = true;
+                asked = None;
+                if does == Does::Read && has_wished {
+                    let now = boxes(state, &ids);
+                    assert_eq!(now, was, "{case}: that is the last word, not what is saved");
+                }
             } else {
                 assert_eq!(state.config.displays, saved_before, "{case}");
             }
 
-            let on: Vec<usize> = (0..3).filter(|i| told(state, ids[*i]).is_some()).collect();
-            let left = on.iter().map(|i| wanted[*i].0).min().expect("one is on");
-            let top = on.iter().map(|i| wanted[*i].1).min().expect("one is on");
-            for i in &on {
-                let to = (wanted[*i].0 - left, wanted[*i].1 - top);
-                assert_eq!(told(state, ids[*i]), Some(to), "{case}: {i} of {on:?}");
-                let index = &state.output_ids[&ids[*i].expect("on")];
-                let geometry = state.outputs[index].geometry;
-                assert_eq!((geometry.x, geometry.y), to, "{case}: the model of {i}");
+            has_wished &= matches!(does, Does::Above | Does::Left | Does::Row);
+            let now = boxes(state, &ids);
+            let lit: Vec<Rectangle> = now.iter().flatten().copied().collect();
+            assert!(is_whole(&lit), "{case}: {now:?}");
+            assert_eq!(now, from_origin(&now), "{case}: from 0,0 on");
+            let is_on_as = |a: &Vec<Option<Rectangle>>| {
+                a.iter()
+                    .map(Option::is_some)
+                    .eq(now.iter().map(Option::is_some))
+            };
+            // Those that only get another size keep their sides.
+            if matches!(does, Does::Scale | Does::OnScaled(_))
+                && let Some(known) = known.iter().find(|known| is_on_as(known))
+            {
+                for (a, was) in known.iter().enumerate() {
+                    for (b, other) in known.iter().enumerate() {
+                        let (Some(was), Some(other)) = (was, other) else {
+                            continue;
+                        };
+                        let (a, b) = (now[a].expect("on"), now[b].expect("on"));
+                        if was.x + was.width <= other.x && was.y == other.y {
+                            assert!(a.x < b.x, "{case}: {known:?}, {now:?}");
+                        }
+                    }
+                }
             }
-            windows.retain(|(i, _)| on.contains(i));
-            for (i, id) in &windows {
-                let is = state.window_manager.get(*id).expect("there").geometry;
-                let to = (wanted[*i].0 - left + 100, wanted[*i].1 - top + 100);
-                assert_eq!((is.x, is.y), to, "{case}: the window on {i}");
+            if does == Does::Outside
+                && let Some(is) = now[last]
+            {
+                assert_eq!(is.x, 0, "{case}: it is on the left");
+            }
+            let is_other = does == Does::Again && now != was;
+            if is_changed || is_other || matches!(does, Does::Unplug(_)) {
+                known.clear();
+            }
+            match known.iter().find(|known| is_on_as(known)) {
+                Some(known) => assert_eq!(now, *known, "{case}: as it was before"),
+                None => known.push(now.clone()),
+            }
+            // The order of those that nobody has moved.
+            if !is_changed {
+                for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                    let of = |all: &[Option<Rectangle>]| Some(all[a]?.x.cmp(&all[b]?.x));
+                    if let (Some(before), Some(now)) = (of(&was), of(&now)) {
+                        assert_eq!(before, now, "{case}: {a} and {b}");
+                    }
+                }
+            }
+            // As it comes after a login.
+            let here = ids.iter().zip(names).filter(|(id, _)| id.is_some());
+            let is_stored = |name: &String| {
+                let mut saved = state.config.displays.iter();
+                saved.any(|saved| saved.name == *name)
+            };
+            if state.displays_loaded && here.clone().all(|(_, name)| is_stored(name)) {
+                let mut arrangement = Arrangement::default();
+                arrangement.learn(&state.config.displays);
+                let on = now.iter().zip(names);
+                let on = on.filter_map(|(is, name)| Some((&**name, is.as_ref()?)));
+                let sizes: Vec<_> = on.map(|(name, is)| (name, (is.width, is.height))).collect();
+                let to: Vec<Place> = lit.iter().map(|is| (is.x, is.y)).collect();
+                assert_eq!(arrangement.places(&sizes), to, "{case}: after a login");
+            }
+            let is_stored = state.displays_loaded && !matches!(does, Does::Outside);
+            if is_stored && state.config.displays != saved_before {
+                let displays = &state.config.displays;
+                let left = displays.iter().map(|saved| saved.x).min();
+                let top = displays.iter().map(|saved| saved.y).min();
+                assert_eq!((left, top), (Some(0), Some(0)), "{case}: what is stored");
+            }
+
+            windows.retain(|(i, _)| now[*i].is_some());
+            for (i, to) in now.iter().enumerate() {
+                let Some(to) = to else {
+                    continue;
+                };
+                let index = &state.output_ids[&ids[i].expect("on")];
+                let output = &state.outputs[index];
+                assert_eq!((output.geometry, output.usable), (*to, *to), "{case}: {i}");
+                assert_eq!(output.told, (to.x, to.y), "{case}: what is told of {i}");
+                let node = state.wallpaper_nodes.get(index).expect("a wallpaper");
+                let node = runtime.buffer_node(*node).expect("a node");
+                let is = runtime.node_position(node);
+                assert_eq!(is, Some((to.x, to.y)), "{case}: the wallpaper of {i}");
+                if let Some((_, id)) = windows.iter().find(|(on, _)| *on == i) {
+                    let is = state.window_manager.get(*id).expect("there").geometry;
+                    assert_eq!((is.x - to.x, is.y - to.y), (100, 100), "{case}: window {i}");
+                }
             }
         }
     }

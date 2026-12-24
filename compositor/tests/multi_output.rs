@@ -582,6 +582,7 @@ fn disabling_every_output_keeps_at_least_one_active() {
     // 0x0 mode; persisting that would flip the record to disabled and wipe the
     // saved mode -- which the next boot would then force-enable at preferred,
     // losing everything.
+    state.config.displays.retain(|saved| saved.name != name_b);
     state
         .config
         .displays

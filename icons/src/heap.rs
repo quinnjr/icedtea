@@ -20,14 +20,17 @@ static CLOSED: OnceLock<Sender<()>> = OnceLock::new();
 
 /// Have this process keep little memory that it does not use. This goes to the start of `main`,
 /// before there is another thread. It is not by the environment, which the programs that this
-/// one starts would inherit.
-pub fn keep_small() {
+/// one starts would inherit. Returns what of that could not be done, as nothing is logged yet.
+#[must_use]
+pub fn keep_small() -> Vec<String> {
+    #[cfg_attr(not(target_env = "gnu"), expect(unused_mut))]
+    let mut failed = Vec::new();
     #[cfg(target_env = "gnu")]
     {
         // SAFETY: it takes two numbers, and sets a limit.
         let is_set = unsafe { libc::mallopt(libc::M_ARENA_MAX, ARENAS) } == 1;
         if !is_set {
-            tracing::warn!("the C library takes no limit for its arenas");
+            failed.push("the C library takes no limit for its arenas".to_string());
         }
         let (closed, news) = channel();
         // That takes some 5 ms for 40 MiB, less than a frame, in which nobody else allocates.
@@ -42,9 +45,10 @@ pub fn keep_small() {
             Ok(_) => {
                 let _ = CLOSED.set(closed);
             }
-            Err(err) => tracing::warn!(%err, "no thread to give memory back"),
+            Err(err) => failed.push(format!("no thread to give memory back: {err}")),
         }
     }
+    failed
 }
 
 /// Something that takes much memory has closed. Once nothing else has for a while, what it has
