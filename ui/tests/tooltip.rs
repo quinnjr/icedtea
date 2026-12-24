@@ -204,6 +204,26 @@ fn a_tooltip_follows_its_text() {
     assert!(right - left > 250 && bottom - top > 40, "wrapped");
 }
 
+/// A text of one line is one line in its tooltip, whatever fraction of a px it is as wide as.
+// Mutation check: give the tooltip just the width that the layout had for its text.
+#[test]
+fn a_tooltip_is_as_wide_as_its_text() {
+    let titles: Vec<String> = (1..30)
+        .map(|n| format!("{}@icedtea-vm:~", &"vagrantilliquorum".repeat(2)[..n]))
+        .collect();
+    let mut steps = vec![enter(230.0), wait(600)];
+    for title in &titles {
+        steps.push(ScriptStep::Message(title.clone()));
+        steps.push(ScriptStep::Capture);
+    }
+    let frames = drawn(steps);
+    let height = |n| tip(&frames, n).map(|(_, top, _, bottom)| bottom - top);
+    for (n, title) in titles.iter().enumerate() {
+        assert_eq!(height(n), height(0), "{title}");
+    }
+    assert!(height(0).is_some_and(|height| height < 40), "one line");
+}
+
 /// Live, on a bar along the bottom edge, like the panel: the compositor flips
 /// the tooltip above it, and it goes when the pointer leaves.
 // Mutation check: place it with no constraint adjustment and it is cut off;

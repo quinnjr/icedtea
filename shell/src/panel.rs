@@ -782,6 +782,9 @@ const BAR_RESERVED_PX: i32 = 420;
 /// What each workspace button keeps besides.
 const WORKSPACE_PX: i32 = 40;
 
+/// How much of a title its tooltip says, which is one line.
+const TOOLTIP_CELLS: usize = 50;
+
 /// How much of each app button's title there is room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LabelFit {
@@ -847,7 +850,10 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
     let shown = match fit {
         LabelFit::Whole => title.to_owned(),
         LabelFit::Cut(cells) => row_text(title, cells),
-        LabelFit::IconOnly => return in_full(button_from(icon), &[], title),
+        LabelFit::IconOnly => {
+            let view = in_full(button_from(icon), &[], title);
+            return view.tooltip(&row_text(title, TOOLTIP_CELLS));
+        }
     };
     let view = button_from(
         box_(
@@ -856,7 +862,11 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
         )
         .spacing(6),
     );
-    in_full(view, &[&shown], title)
+    let view = in_full(view, &[&shown], title);
+    match shown == title {
+        true => view,
+        false => view.tooltip(&row_text(title, TOOLTIP_CELLS)),
+    }
 }
 
 /// One button per window, keyed by window id.
@@ -1570,10 +1580,10 @@ mod tests {
             .collect()
     }
 
-    /// A button's accessible name for these tests: the tooltip when its
+    /// A button's accessible name for these tests: the one it has when its
     /// title is cut or hidden, else its text.
     fn button_name(v: &View<Msg>) -> Option<&str> {
-        v.props.str(PropName::Tooltip).or_else(|| text(v))
+        v.props.str(PropName::AccessibleName).or_else(|| text(v))
     }
 
     /// The first text a view shows.
@@ -1746,6 +1756,23 @@ mod tests {
         let (label, tooltip, name) = shown(20);
         assert_eq!(name, tooltip);
         assert_eq!((label, tooltip.as_deref()), (None, Some(title)), "icons");
+
+        // One that is longer than a line of a tooltip is shortened there as well.
+        // Mutation check: have the tooltip say all of it.
+        let title = "A window title that nobody has thought of as long as this";
+        for n in [4, 20] {
+            m.taskbar.windows = (1..=n).map(|id| win(id, title)).collect();
+            let v = view(&m);
+            let button = by_id(&v, "window_1").expect("the button");
+            let tooltip = button.props.str(PropName::Tooltip).expect("a tooltip");
+            assert!(tooltip.ends_with('\u{2026}'), "{tooltip}");
+            assert_eq!(text_cells(tooltip), TOOLTIP_CELLS);
+            assert_eq!(
+                button_name(button),
+                Some(title),
+                "a screen reader has all of it"
+            );
+        }
     }
 
     /// A pin the config has twice is one button, and takes the room of one.
