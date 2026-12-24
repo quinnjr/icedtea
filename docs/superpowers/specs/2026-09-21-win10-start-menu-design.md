@@ -124,7 +124,9 @@ is inside `view()`.
 - **`Pinned`** is the default empty-query view: a header row (`Pinned`, and an
   `All apps ›` control that switches to `AllApps`), then — when the query is
   empty — two derived sections **Recent** and **Most used**, then the
-  **pinned app grid** and the **tile pane**.
+  **pinned app grid** and the **tile pane**. As long as nothing is pinned, all
+  apps are there as tiles instead, and the header says `Apps`; with the first
+  pin they are the list under `All apps`.
 - **`AllApps`** replaces the middle content with a single scrollable A–Z list:
   one header per starting letter, one row per app in `DesktopIndex` order. A
   back control (`‹ Back`) returns to `Pinned`. The existing **letter jump**

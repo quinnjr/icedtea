@@ -2127,7 +2127,7 @@ fn content(m: &LauncherModel) -> View<LauncherMsg> {
 /// pinned apps and the tile groups as tile grids (`#launcher_content`), then
 /// the empty-query sections (only when the query is empty and recency
 /// exists), then the All list under a title of its own. With nothing pinned the apps are the tiles
-/// ([`all_tiles`]), and there is no list. In `Results` the same shape holds the
+/// ([`all_tiles`]) and what the header names, and there is no list. In `Results` the same shape holds the
 /// matches.
 fn pinned_content(
     m: &LauncherModel,
@@ -2142,6 +2142,7 @@ fn pinned_content(
     let tiled = m.mode() == Mode::Pinned && !m.has_tiles(results);
     let title = match (m.mode(), m.waits_for_pins) {
         (Mode::Results, _) => "Results",
+        (_, false) if tiled => "Apps",
         (_, false) => "Pinned",
         (_, true) if tiled => "Apps \u{2014} your pins are not loaded yet",
         (_, true) => "Pinned \u{2014} the others are not loaded yet",
@@ -6760,6 +6761,16 @@ mod tests {
                 .map(str::to_string)
         };
         assert_eq!(title(&m).as_deref(), Some("Pinned"));
+        // All apps are the tiles as long as none is pinned, which are not called pinned.
+        let mut none = seeded().0;
+        (none.pins, none.tiles) = (PinStore::default(), TileStore::default());
+        assert_eq!(title(&none).as_deref(), Some("Apps"));
+        let _ = update(&mut none, LauncherMsg::SetPinned("music".into(), true));
+        assert_eq!(title(&none).as_deref(), Some("Pinned"));
+        assert!(
+            by_id(&view(&none), "app_firefox").is_some(),
+            "the others are listed"
+        );
         let _ = update(&mut m, LauncherMsg::SearchChanged("mus".into()));
         assert_eq!(m.mode(), Mode::Results);
         assert_eq!(title(&m).as_deref(), Some("Results"));
