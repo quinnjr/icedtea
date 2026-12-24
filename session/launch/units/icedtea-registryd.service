@@ -7,8 +7,9 @@ Documentation=https://github.com/quinnjr/icedtea
 Before=icedtea-compositor.service icedtea-notifications.service icedtea-session.service icedtea-clipboard.service icedtea-shell.service
 # Ends with the session.
 PartOf=icedtea-session.target
-# Never given up on: the bus may be away for a while. The steps below keep one that is
-# broken from being started all the time.
+# Never given up on: the bus may be away for a while. RestartSec= keeps one that is
+# broken from being started all the time. It does not grow with RestartSteps=: systemd
+# counts all restarts of a session for that, however well the program ran in between.
 StartLimitIntervalSec=0
 
 [Service]
@@ -19,9 +20,7 @@ Type=simple
 Environment=RUST_LOG=info
 ExecStart=/usr/bin/env icedtea-registryd
 Restart=on-failure
-RestartSec=1
-RestartSteps=5
-RestartMaxDelaySec=10
+RestartSec=2
 # It starts no program, and talks to the session bus alone.
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX

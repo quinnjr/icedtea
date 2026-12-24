@@ -133,7 +133,7 @@ session) down.
 | Compositor crash, nothing left running | it is back about a second later in the same session, and so are its clients | `Restart=on-failure` |
 | Compositor crash, apps or Xwayland still running | the same, once they are gone: a second or two, and 10 s at most for an app that ignores SIGTERM | `Requires=`; `BindsTo=` ended the session here, as a unit whose leftovers are being killed counts as stopping |
 | Another service crashes | that service alone is restarted | `Wants=` |
-| Another service fails each time | it is tried again every 10 s; the session goes on without it | `RestartSteps=`, `Wants=` |
+| Another service fails each time | it is tried again every 2 s; the session goes on without it | `StartLimitIntervalSec=0`, `Wants=`. Not `RestartSteps=`: systemd counts all restarts of a session for that, however well the program ran in between |
 | The compositor fails more than five times in three minutes: it exits with an error, crashes, or cannot start its backend | the session ends and the greeter is back | `OnFailure=icedtea-session-end.service`, whatever the result (systemd 262 says `start-limit-hit` in all three cases); `RestartMode=direct` keeps it from running before a restart. The three minutes are for slow crashes, with a core to dump and an app to kill |
 | An app had to be killed at a logout, or when the compositor was restarted by hand | nothing more: a login made meanwhile goes on | the one result that `icedtea-session-end.service` ignores, `timeout` |
 | Login from an X11 display manager | not offered | no entry in `xsessions/` |
@@ -685,8 +685,8 @@ generated, redistributable image kept in the repo.
 
 ## Failure handling
 
-- A unit that exits non-zero is restarted (`Restart=on-failure`), later each time up to
-  10 s. Only the compositor is given up on (`StartLimitBurst`/`StartLimitIntervalSec`).
+- A unit that exits non-zero is restarted (`Restart=on-failure`) after 2 s, the
+  compositor after 1 s. Only the compositor is given up on (`StartLimitBurst`/`StartLimitIntervalSec`).
 - Giving up on the compositor stops `icedtea-session.target` (D3); the verification
   script reports the inactive unit and its journal tail.
 - `icedtea-wait` failing exits the dependent unit non-zero, so a missing
