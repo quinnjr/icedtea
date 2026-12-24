@@ -7,7 +7,7 @@
 //! unit-testable with `RecordingLogind`/`RecordingWm` and no bus.
 //!
 //! A method never panics on a foreign (D-Bus dispatch) thread: the logind
-//! methods propagate their `io::Error` as a [`zbus::fdo::Error::Failed`] so the
+//! methods propagate their `io::Error` as an error of their own, so the
 //! caller's `call_method` sees a D-Bus error reply (and the CLI exits
 //! non-zero), and the compositor seam already collapses every failure to
 //! `false`.
@@ -25,7 +25,8 @@ use icedtea_contract::Expiry;
 use icedtea_registry::bus;
 use zbus::blocking::Connection;
 use zbus::interface;
-use zbus::message::Header;
+use zbus::message::{Header, Message};
+use zbus::names::ErrorName;
 use zbus::zvariant::OwnedValue;
 
 use crate::logind::{Logind, PowerAction};
@@ -41,6 +42,48 @@ use crate::wm_client::{LockState, WmClient};
 const LOCK_CONFIRM_BUDGET: Duration = Duration::from_secs(2);
 /// How often [`SessionInterface::confirm_locked`] re-checks the compositor.
 const LOCK_CONFIRM_POLL: Duration = Duration::from_millis(50);
+
+/// The name of the error that says that logind has the request, and is silent. It is ours alone:
+/// the bus itself says `NoReply` when whoever was asked is gone.
+pub const NO_ANSWER: &str = "org.icedtea.Session.Error.NoAnswer";
+
+/// How a request for a power action fails.
+#[derive(Debug)]
+pub enum PowerError {
+    /// It may still happen: see [`NO_ANSWER`].
+    NoAnswer(String),
+    /// It does not happen.
+    Over(zbus::fdo::Error),
+}
+
+impl From<zbus::fdo::Error> for PowerError {
+    fn from(err: zbus::fdo::Error) -> Self {
+        Self::Over(err)
+    }
+}
+
+impl zbus::DBusError for PowerError {
+    fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
+        match self {
+            Self::NoAnswer(what) => Message::error(call, NO_ANSWER)?.build(what),
+            Self::Over(err) => err.create_reply(call),
+        }
+    }
+
+    fn name(&self) -> ErrorName<'_> {
+        match self {
+            Self::NoAnswer(_) => ErrorName::from_static_str_unchecked(NO_ANSWER),
+            Self::Over(err) => err.name(),
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        match self {
+            Self::NoAnswer(what) => Some(what),
+            Self::Over(err) => err.description(),
+        }
+    }
+}
 
 /// Outcome of [`SessionInterface::confirm_locked`]. Distinguishes a compositor
 /// that answered "not yet locked" from one that could not be reached at all, so
@@ -238,11 +281,11 @@ impl SessionInterface {
     /// deliberately not gated: it is a read-only presence/timing oracle, and
     /// the compositor's own `SessionLockChanged` signal already broadcasts the
     /// same state to any same-user peer.
-    async fn gated(
+    async fn gated<E: From<zbus::fdo::Error> + Send + 'static>(
         &self,
         header: Header<'_>,
-        op: impl FnOnce(&Self) -> zbus::fdo::Result<()> + Send + 'static,
-    ) -> zbus::fdo::Result<()> {
+        op: impl FnOnce(&Self) -> Result<(), E> + Send + 'static,
+    ) -> Result<(), E> {
         let sender = header.sender().map(ToString::to_string);
         let this = self.clone();
         let work = move || {
@@ -259,7 +302,7 @@ impl SessionInterface {
         action: PowerAction,
         until: Expiry,
         header: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PowerError> {
         let one = self.power.lock_arc().await;
         let op = move |it: &Self| {
             let _one = one;
@@ -336,7 +379,7 @@ impl SessionInterface {
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PowerError> {
         self.power(PowerAction::Suspend, until, header).await
     }
 
@@ -345,7 +388,7 @@ impl SessionInterface {
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PowerError> {
         self.power(PowerAction::Hibernate, until, header).await
     }
 
@@ -354,7 +397,7 @@ impl SessionInterface {
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PowerError> {
         self.power(PowerAction::PowerOff, until, header).await
     }
 
@@ -363,7 +406,7 @@ impl SessionInterface {
         &self,
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PowerError> {
         self.power(PowerAction::Reboot, until, header).await
     }
 
@@ -412,17 +455,16 @@ impl SessionInterface {
         }
     }
 
-    /// The body of the power operations, without the sender gate. An error says whether it may
-    /// still happen: `TimedOut` is that it does not, and `NoReply` that logind has it.
-    fn op_power(&self, action: PowerAction, until: Expiry) -> zbus::fdo::Result<()> {
+    /// The body of the power operations, without the sender gate.
+    fn op_power(&self, action: PowerAction, until: Expiry) -> Result<(), PowerError> {
         self.logind.power(action, until).map_err(|err| {
             let member = action.member();
             tracing::warn!(%err, member, "org.icedtea.Session logind call failed");
             let what = format!("{member} failed: {err}");
             match err.kind() {
-                io::ErrorKind::TimedOut => zbus::fdo::Error::TimedOut(what),
-                io::ErrorKind::WouldBlock => zbus::fdo::Error::NoReply(what),
-                _ => zbus::fdo::Error::Failed(what),
+                io::ErrorKind::TimedOut => zbus::fdo::Error::TimedOut(what).into(),
+                io::ErrorKind::WouldBlock => PowerError::NoAnswer(what),
+                _ => zbus::fdo::Error::Failed(what).into(),
             }
         })
     }
@@ -662,7 +704,7 @@ mod tests {
             let (iface, logind, _wm) = service(false);
             let late = iface.op_power(action, Expiry::after(Duration::ZERO));
             assert!(
-                matches!(late, Err(zbus::fdo::Error::TimedOut(_))),
+                matches!(late, Err(PowerError::Over(zbus::fdo::Error::TimedOut(_)))),
                 "{late:?}"
             );
             assert_eq!(logind.calls(), []);
@@ -692,14 +734,14 @@ mod tests {
             Arc::new(RecordingWm::new(false)),
         );
         for (operation, result) in [
-            ("lock", iface.op_lock()),
+            ("lock", iface.op_lock().map_err(PowerError::Over)),
             (
                 "Reboot",
                 iface.op_power(PowerAction::Reboot, Expiry::of_now()),
             ),
         ] {
             match result {
-                Err(zbus::fdo::Error::Failed(message)) => {
+                Err(PowerError::Over(zbus::fdo::Error::Failed(message))) => {
                     assert!(
                         message.contains(operation),
                         "{operation}: error reply names the operation: {message}"
@@ -721,12 +763,10 @@ mod tests {
             failed.expect_err("it fails")
         };
         let over = fails_as(io::ErrorKind::TimedOut);
-        assert!(matches!(over, zbus::fdo::Error::TimedOut(_)), "{over:?}");
+        let is_over = matches!(over, PowerError::Over(zbus::fdo::Error::TimedOut(_)));
+        assert!(is_over, "{over:?}");
         let unknown = fails_as(io::ErrorKind::WouldBlock);
-        assert!(
-            matches!(unknown, zbus::fdo::Error::NoReply(_)),
-            "{unknown:?}"
-        );
+        assert!(matches!(unknown, PowerError::NoAnswer(_)), "{unknown:?}");
     }
 
     /// Pin the wire surface: every spec method is exposed under its PascalCase
@@ -796,7 +836,10 @@ mod tests {
             drop(under_way);
             let denied = waits.join().expect("it ends");
             assert!(
-                matches!(denied, Err(zbus::fdo::Error::AccessDenied(_))),
+                matches!(
+                    denied,
+                    Err(PowerError::Over(zbus::fdo::Error::AccessDenied(_)))
+                ),
                 "{denied:?}"
             );
         });

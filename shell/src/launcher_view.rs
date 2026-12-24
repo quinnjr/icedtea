@@ -47,8 +47,9 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_earlier_message, power_error_message, power_name, power_timeout_message,
-    power_waiting_message, rank_results, run_power_command as core_run_power_command,
+    power_argv, power_earlier_message, power_error_message, power_name, power_silent_message,
+    power_timeout_message, power_waiting_message, rank_results,
+    run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
 
@@ -522,6 +523,8 @@ fn run_power_command(program: &str, args: &[&str]) -> std::io::Result<()> {
         Err(std::io::ErrorKind::TimedOut.into())
     } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_NO_ANSWER)) {
         Err(std::io::ErrorKind::WouldBlock.into())
+    } else if status.code() == Some(i32::from(icedtea_contract::SESSION_CLI_EARLIER)) {
+        Err(std::io::ErrorKind::ResourceBusy.into())
     } else {
         Err(std::io::Error::other(format!(
             "{program} exited with {status}"
@@ -1585,7 +1588,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
 fn power_failure(action: PowerAction, err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::TimedOut => power_timeout_message(action),
-        std::io::ErrorKind::WouldBlock => power_earlier_message(action),
+        std::io::ErrorKind::WouldBlock => power_silent_message(action),
+        std::io::ErrorKind::ResourceBusy => power_earlier_message(action),
         _ => power_error_message(action, &err.to_string()),
     }
 }
@@ -4681,18 +4685,19 @@ mod tests {
             run_power_command(&denied, &[]).is_err(),
             "exit 3 is a refusal"
         );
-        let late = stub(&dir, "late.sh", icedtea_contract::SESSION_CLI_NO_ANSWER);
-        let err = run_power_command(&late, &[]).expect_err("no answer");
-        assert_eq!(
-            power_failure(PowerAction::Lock, &err),
-            power_earlier_message(PowerAction::Lock)
-        );
-        let given_up = stub(&dir, "given-up.sh", icedtea_contract::SESSION_CLI_GAVE_UP);
-        let err = run_power_command(&given_up, &[]).expect_err("no answer");
-        assert_eq!(
-            power_failure(PowerAction::Suspend, &err),
-            power_timeout_message(PowerAction::Suspend)
-        );
+        for (code, says) in [
+            (
+                icedtea_contract::SESSION_CLI_NO_ANSWER,
+                power_silent_message as fn(PowerAction) -> String,
+            ),
+            (icedtea_contract::SESSION_CLI_EARLIER, power_earlier_message),
+            (icedtea_contract::SESSION_CLI_GAVE_UP, power_timeout_message),
+        ] {
+            let late = stub(&dir, &format!("late-{code}.sh"), code);
+            let err = run_power_command(&late, &[]).expect_err("no answer");
+            let action = PowerAction::Suspend;
+            assert_eq!(power_failure(action, &err), says(action));
+        }
         // It has a limit of its own, and the line is not free before it has ended.
         let slow = stub(&dir, "slow.sh", 0);
         let done = dir.join("done");

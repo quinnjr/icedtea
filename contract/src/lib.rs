@@ -5,9 +5,13 @@ pub mod notifications;
 pub mod pixels;
 pub mod types;
 
-/// What `icedtea-session <request>` exits with when there is no answer yet, and it may still be
-/// done: an earlier one of the same kind waits, or logind has it.
+/// What `icedtea-session <request>` exits with when it may still be done, as logind has it and
+/// does not say.
 pub const SESSION_CLI_NO_ANSWER: u8 = 75;
+
+/// What it exits with when it asked for nothing, as an earlier one of the same kind still waits
+/// for its answer.
+pub const SESSION_CLI_EARLIER: u8 = 77;
 
 /// What it exits with when the request, which was not for a lock, is over: it is not done any
 /// more.

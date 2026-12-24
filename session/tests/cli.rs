@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{
-    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_GAVE_UP, SESSION_CLI_NO_ANSWER,
+    COMPOSITOR_BUS_NAME, COMPOSITOR_PATH, Expiry, SESSION_CLI_EARLIER, SESSION_CLI_GAVE_UP,
+    SESSION_CLI_NO_ANSWER,
 };
 use icedtea_session::logind::{Logind, LogindCall, PowerAction, RecordingLogind};
 use icedtea_session::notice::NOT_LOCKED;
-use icedtea_session::service::{self, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
+use icedtea_session::service::{self, PowerError, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH};
 use icedtea_session::wm_client::{RecordingWm, WmCall, WmClient};
 
 /// Run the binary with the given argument against an unreachable session bus,
@@ -159,12 +160,12 @@ struct TooLate(bool);
 
 #[zbus::interface(name = "org.icedtea.Session")]
 impl TooLate {
-    fn suspend(&self, until: Expiry) -> zbus::fdo::Result<()> {
+    fn suspend(&self, until: Expiry) -> Result<(), PowerError> {
         assert!(until.left().is_some(), "it is over at once");
         let why = "logind is slow".to_string();
         Err(match self.0 {
-            true => zbus::fdo::Error::TimedOut(why),
-            false => zbus::fdo::Error::NoReply(why),
+            true => zbus::fdo::Error::TimedOut(why).into(),
+            false => PowerError::NoAnswer(why),
         })
     }
 }
@@ -480,7 +481,7 @@ fn a_lock_comes_once_however_late_the_daemon_answers() {
     for what in ["lock", "lock", "suspend"] {
         let start = Instant::now();
         let status = desktop.ask(what).status().expect("run it");
-        assert_eq!(status.code(), Some(i32::from(SESSION_CLI_NO_ANSWER)));
+        assert_eq!(status.code(), Some(i32::from(SESSION_CLI_EARLIER)));
         assert!(start.elapsed() < Duration::from_secs(4), "it waits as well");
     }
     for asks in [&mut lock, &mut suspend] {
@@ -615,6 +616,32 @@ fn what_may_still_happen_is_not_given_up() {
         assert_eq!(status.code(), Some(i32::from(code)));
         assert_eq!(desktop.shown(), says);
     }
+}
+
+/// Whoever was asked has ended with the request, and the bus says so. Nobody has it then.
+// Mutation check: take that for logind's silence.
+#[test]
+fn a_request_is_over_when_whoever_was_asked_has_ended() {
+    struct Ends(Mutex<std::sync::mpsc::Sender<()>>);
+    #[zbus::interface(name = "org.icedtea.Session")]
+    impl Ends {
+        async fn suspend(&self, _until: Expiry) {
+            let _ = self.0.lock().expect("not poisoned").send(());
+            std::future::pending::<()>().await;
+        }
+    }
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let daemon = desktop.serve(Ends(Mutex::new(asked)));
+    let mut ask = desktop.ask("suspend").spawn().expect("run it");
+    is_asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("it asks");
+    daemon.close().expect("it ends");
+    assert_eq!(ask.wait().expect("it ends").code(), Some(1));
+    assert_eq!(desktop.shown(), Vec::<String>::new());
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.

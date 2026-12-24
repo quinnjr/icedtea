@@ -556,12 +556,18 @@ pub fn power_timeout_message(action: PowerAction) -> String {
     format!("No answer to {name}. It was given up")
 }
 
-/// What to say if an earlier one of the same kind still waits, as somebody else's, or if logind
-/// has it and does not say.
+/// What to say if logind has it and does not say.
+#[must_use]
+pub fn power_silent_message(action: PowerAction) -> String {
+    let name = power_name(action);
+    format!("No answer to {name} yet. It may still happen")
+}
+
+/// What to say if an earlier one of the same kind still waits, as of a key.
 #[must_use]
 pub fn power_earlier_message(action: PowerAction) -> String {
     let name = power_name(action);
-    format!("No answer to {name} yet. It may still happen")
+    format!("{name} was asked for before, and still waits")
 }
 
 /// What to say as long as there is no answer.
