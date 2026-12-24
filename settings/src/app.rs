@@ -117,6 +117,9 @@ const APPLYING: &str = "Applying\u{2026}";
 /// What there is to say until a Revert is answered.
 const READING: &str = "Reading your saved settings\u{2026}";
 
+/// How long the button of the file chooser is off after the portal could not be used.
+const PORTAL_REST: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What there is to say as long as the working copy is the defaults only because
 /// the saved settings could not be read.
 const NOT_LOADED: &str =
@@ -417,8 +420,10 @@ pub enum Msg {
     WallpaperChosen(std::path::PathBuf),
     /// The portal worker could not produce a path; the status line shows why
     /// (contract §2.2). This is the *unavailable* case, and it latches
-    /// `portal_available` off.
+    /// `portal_available` off for [`PORTAL_REST`].
     WallpaperPickerFailed(String),
+    /// [`PORTAL_REST`] is over: the portal may be there by now.
+    WallpaperPickerRested,
     /// The user dismissed the file chooser. A working portal, a normal
     /// action: the status line says so and Browse stays live (amendment
     /// P2-D16).
@@ -727,7 +732,9 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
         }
         Msg::ColorPickerOpened(slot) => {
             m.color_picker = Some(slot);
-            Cmd::None
+            // The button that had the focus goes, and without a focus there are no keys.
+            // Tab leads from the switcher to the palette.
+            Cmd::FocusId("nav".to_string())
         }
         Msg::ColorPickerClosed => {
             m.color_picker = None;
@@ -831,6 +838,8 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
                 Cmd::None
             } else {
                 m.browse_in_flight = true;
+                // What was wrong with the last try is no news of this one.
+                m.failures.retain(|(what, _)| *what != Failure::Chooser);
                 let handles = m.workers.clone();
                 let current = m
                     .model
@@ -848,10 +857,14 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.fail(Failure::Chooser, reason);
             m.portal_available = false;
             m.browse_in_flight = false;
+            Cmd::After(PORTAL_REST, Rc::new(|| Msg::WallpaperPickerRested))
+        }
+        Msg::WallpaperPickerRested => {
+            m.portal_available = m.workers.portal_available();
             Cmd::None
         }
         // No latch: the portal answered, and answered normally. Greying
-        // Browse for the session because someone pressed Escape once is the
+        // Browse because someone pressed Escape once is the
         // bug amendment P2-D16 records; contract §2.6's latch text is about
         // a portal that is not there.
         Msg::WallpaperPickerCancelled => {
@@ -1014,6 +1027,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::WallpaperChosen(_)
         | Msg::WallpaperValidated { .. }
         | Msg::WallpaperPickerFailed(_)
+        | Msg::WallpaperPickerRested
         | Msg::WallpaperPickerCancelled
         | Msg::CaptureArmed(_)
         | Msg::CaptureCancelled
@@ -1157,7 +1171,13 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
         // for every key press and M3's P4-D19 whole-dispatch stop swallows
         // the keystroke a focused `Entry` was waiting for.
         let armed = m.capturing.is_some();
-        move |ev| pages::keybindings::capture_key(armed, ev)
+        let has_picker = m.page == PageId::Appearance && m.color_picker.is_some();
+        move |ev| {
+            if has_picker && ev.pressed && ev.keysym.raw() == xkbcommon::xkb::keysyms::KEY_Escape {
+                return Some(Msg::ColorPickerClosed);
+            }
+            pages::keybindings::capture_key(armed, ev)
+        }
     })
 }
 
@@ -3172,20 +3192,35 @@ pub(crate) mod tests {
         assert_eq!(m.model.working.appearance.wallpaper, None);
     }
 
+    /// Not for good: the portal may have been late, or was started since.
+    // Mutation checks: do not turn it on again; turn it on without a worker; keep what
+    // was said of the last try.
     #[test]
     fn a_failed_picker_disables_browse_without_touching_the_model() {
         let (mut m, _workers) = test_model();
         let before = m.model.working.clone();
 
-        update(
+        let cmd = update(
             &mut m,
             Msg::WallpaperPickerFailed("No file portal available".to_string()),
         );
 
-        assert!(!m.portal_available, "Browse is greyed for the session");
+        assert!(!m.portal_available, "Browse is greyed");
         assert_eq!(m.said(), "No file portal available");
         assert_eq!(m.model.working, before, "the working copy is untouched");
         assert!(!m.model.is_dirty());
+
+        let Cmd::After(_, rested) = cmd else {
+            panic!("nothing turns it on again: {cmd:?}");
+        };
+        update(&mut m, rested());
+        assert!(m.portal_available, "Browse can be tried again");
+        assert!(matches!(update(&mut m, Msg::WallpaperBrowse), Cmd::Task(_)));
+        assert_eq!(m.said(), "", "of the last try");
+
+        m.workers = crate::ipc::dead_handles_for_test();
+        update(&mut m, Msg::WallpaperPickerRested);
+        assert!(!m.portal_available, "nobody is there to ask the portal");
     }
 
     /// Amendment P2-D16: Escape in a working chooser is not a portal failure.

@@ -3181,17 +3181,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
                 // client can pick its own size is the ordinary xdg-shell case,
                 // and `Window::open`'s `.max(1)` would turn a `Some((0, 0))`
                 // into a 1x1 buffer.
-                let (w, h) = (
+                let (mut w, mut h) = (
                     u32::try_from(width).unwrap_or(0),
                     u32::try_from(height).unwrap_or(0),
                 );
+                state.states = SurfaceStates::from_wire(&states);
+                // The first size of a floating window is what the compositor gives any
+                // window, whatever is in it. It is a maximum only in the other states.
+                if state.configured.is_none()
+                    && (state.states - SurfaceStates::ACTIVATED).is_empty()
+                {
+                    w = w.max(state.default_size.0);
+                    h = h.max(state.default_size.1);
+                }
                 state.configured = Some(configured_size_with_default(
                     state.configured,
                     state.default_size,
                     w,
                     h,
                 ));
-                state.states = SurfaceStates::from_wire(&states);
             }
             xdg_toplevel::Event::Close => state.close(),
             // `ConfigureBounds` and `WmCapabilities` are advisory; a window

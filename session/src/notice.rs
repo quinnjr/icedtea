@@ -124,7 +124,7 @@ impl Trouble {
     pub fn text(self, locks: Locks) -> String {
         let text = match self {
             Self::NoLocker => {
-                "Set a lock command in the power settings to lock this computer. There is none."
+                "Run “registry set /org/icedtea/power/locker_command swaylock”, or name another lock program. There is none."
             }
             Self::NoPolicy => {
                 "The settings cannot be read, so it is not known how to lock it. A lock that was asked for is tried once they can be."
@@ -142,7 +142,7 @@ impl Trouble {
                 );
             }
             Self::NotLocking => {
-                "Check the lock command in the power settings. It was tried and did not lock."
+                "Look at “registry get /org/icedtea/power/locker_command”. This lock command was tried and did not lock."
             }
             Self::SleptUnlocked => {
                 "This computer may have gone to sleep before its screen was locked."
@@ -629,6 +629,29 @@ mod tests {
                     assert_eq!(on_screen, None, "{what}");
                 }
             }
+        }
+    }
+
+    /// Settings has no page for any of this, so where there is something to set, the
+    /// text says with which command, which is of a key that there is.
+    // Mutation checks: name a page of Settings instead; get a path wrong.
+    #[test]
+    fn what_to_set_is_said_with_a_command() {
+        use icedtea_registry_schema::power::LOCKER_COMMAND;
+        for trouble in Trouble::ALL {
+            let text = trouble.text(Locks::ALL[0]);
+            let command = text.split_once('“').and_then(|(_, it)| it.split_once('”'));
+            let command: Vec<&str> = command.map_or(vec![], |(it, _)| it.split(' ').collect());
+            let expected: &[&str] = match trouble {
+                Trouble::NoLocker => &["registry", "set", LOCKER_COMMAND, "swaylock"],
+                Trouble::LockerDamaged | Trouble::LockerRemembered => {
+                    &["registry", "unset", LOCKER_COMMAND]
+                }
+                Trouble::PolicyDamaged => &["registry", "reset", "/org/icedtea/power"],
+                Trouble::NotLocking => &["registry", "get", LOCKER_COMMAND],
+                Trouble::NoPolicy | Trouble::SleptUnlocked | Trouble::NameTaken => &[],
+            };
+            assert_eq!(command, expected, "{text}");
         }
     }
 

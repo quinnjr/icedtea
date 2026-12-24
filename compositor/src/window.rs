@@ -16,6 +16,8 @@ pub struct Window {
     pub maximized: bool,
     pub minimized: bool,
     pub fullscreen: bool,
+    /// Whether it is the focused window of its workspace, which need not be the one
+    /// shown. What others are told is [`WindowManager::to_info`].
     pub focused: bool,
     /// Whether this window's client currently has a mapped buffer attached.
     /// `true` from `add_window` (the model row is only ever created on a
@@ -468,7 +470,7 @@ impl WindowManager {
         self.emit(Event::WindowUpdated {
             id,
             update: WindowUpdate {
-                focused: Some(true),
+                focused: Some(ws == self.active_workspace),
                 minimized: was_minimized.then_some(false),
                 attention: cleared_attention.then_some(false),
                 ..Default::default()
@@ -541,9 +543,29 @@ impl WindowManager {
         if !self.workspace_exists(id) {
             return false;
         }
+        self.show_workspace(id);
+        true
+    }
+
+    /// Make `id` the workspace shown, whose focused window is the only one there is for
+    /// all others.
+    fn show_workspace(&mut self, id: u32) {
+        let hidden = self.focused_window().map(|w| w.id);
         self.active_workspace = id;
         self.emit(Event::WorkspaceSet { id, active: true });
-        true
+        let shown = self.focused_window().map(|w| w.id);
+        if hidden != shown {
+            let changed = [hidden.zip(Some(false)), shown.zip(Some(true))];
+            for (id, focused) in changed.into_iter().flatten() {
+                self.emit(Event::WindowUpdated {
+                    id,
+                    update: WindowUpdate {
+                        focused: Some(focused),
+                        ..Default::default()
+                    },
+                });
+            }
+        }
     }
 
     pub fn active_workspace(&self) -> u32 {
@@ -683,7 +705,7 @@ impl WindowManager {
             maximized: w.maximized,
             minimized: w.minimized,
             fullscreen: w.fullscreen,
-            focused: w.focused,
+            focused: w.focused && w.workspace == self.active_workspace,
             attention: w.attention,
         }
     }
@@ -720,12 +742,22 @@ impl WindowManager {
         }
     }
 
+    /// The visible windows, the one used last first.
     pub fn alt_tab_entries(&self) -> Vec<WindowId> {
-        self.windows_in_workspace(self.active_workspace)
-            .into_iter()
-            .filter(|w| !w.minimized && w.mapped)
-            .map(|w| w.id)
-            .collect()
+        self.visible_windows().iter().map(|w| w.id).collect()
+    }
+
+    /// Of `entries`, only the one that has the focus now was used. Those that it was
+    /// cycled through on the way there go back to their order.
+    pub fn end_cycling(&mut self, entries: &[WindowId]) {
+        let focused = self.focused_window().map(|w| w.id);
+        let mut order = entries.to_vec();
+        order.retain(|id| self.windows.contains_key(id));
+        order.sort_by_key(|id| Some(*id) != focused);
+        let slots = self.focus_mru.iter_mut();
+        for (slot, id) in slots.filter(|id| entries.contains(id)).zip(order) {
+            *slot = id;
+        }
     }
 
     /// The id the next `add_window` call will assign.
@@ -832,11 +864,7 @@ impl WindowManager {
         // emits -- otherwise subscribers keep showing the vanished workspace
         // until a manual switch.
         if self.active_workspace >= new_len {
-            self.active_workspace = 0;
-            self.emit(Event::WorkspaceSet {
-                id: 0,
-                active: true,
-            });
+            self.show_workspace(0);
         }
     }
 
@@ -920,6 +948,54 @@ mod tests {
         assert_eq!(snap.windows[0].id, id);
         assert_eq!(snap.windows[0].pid, 7);
         assert_eq!(snap.workspaces.len(), 2);
+    }
+
+    /// For everybody else at most one window is focused, the one of the workspace shown,
+    /// whether they ask or follow the events.
+    // Mutation checks: say it of a window on another workspace, in the event or in the
+    // answer; do not say it, or that it is over, when the workspace changes.
+    #[test]
+    fn others_see_the_focus_of_the_workspace_shown() {
+        let mut m = mgr();
+        let a = m.add_window("a", "a", 1, GEO);
+        let b = m.add_window("b", "b", 2, GEO);
+        let mut told = std::collections::BTreeSet::from([a]);
+        let mut check = |m: &mut WindowManager, expected: Option<WindowId>, what: &str| {
+            for event in m.pending_events.drain(..) {
+                match event.event {
+                    Event::WindowUpdated { id, update } if update.focused == Some(true) => {
+                        told.insert(id);
+                    }
+                    Event::WindowUpdated { id, update } if update.focused == Some(false) => {
+                        told.remove(&id);
+                    }
+                    Event::WindowClosed(id) => {
+                        told.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+            let windows = m.snapshot().windows;
+            let asked: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
+            assert_eq!(asked, Vec::from_iter(expected), "{what}");
+            assert_eq!(Vec::from_iter(told.clone()), asked, "{what}, by the events");
+        };
+        check(&mut m, Some(b), "two windows");
+        m.set_active_workspace(1);
+        check(&mut m, None, "an empty workspace");
+        let c = m.add_window("c", "c", 3, GEO);
+        check(&mut m, Some(c), "a window on it");
+        m.focus(a).unwrap();
+        check(&mut m, Some(c), "a focus on the other one");
+        m.set_active_workspace(0);
+        check(&mut m, Some(a), "back");
+        m.set_active_workspace(0);
+        check(&mut m, Some(a), "to where it was");
+        m.set_active_workspace(1);
+        m.set_workspace_names(vec!["only".to_string()]);
+        check(&mut m, Some(a), "the workspace is gone");
+        m.remove_window(a);
+        check(&mut m, None, "the window is gone");
     }
 
     #[test]

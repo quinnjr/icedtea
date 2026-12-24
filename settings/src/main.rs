@@ -22,7 +22,8 @@ use icedtea_ui::window::{Role, SurfaceSpec, Window};
 
 const APP_ID: &str = "org.icedtea.Settings";
 const TITLE: &str = "icedtea Settings";
-const SIZE: (u32, u32) = (480, 420);
+/// Wide enough for the tabs, side by side.
+const SIZE: (u32, u32) = (720, 540);
 /// How long the window has nothing in it for the settings to come.
 const WINDOW_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 const STYLE: &str = include_str!("../style.css");

@@ -1533,6 +1533,98 @@ fn an_unmapping_client_releases_focus_and_alt_tab() {
     second.detach();
 }
 
+/// The windows of a workspace that is left are not focused any more for the bar.
+// Mutation check: tell of the focused window of each workspace.
+#[test]
+fn only_the_workspace_shown_has_a_focused_window() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_1: u32 = 2;
+    const KEY_2: u32 = 3;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let focused = |vk: &mut VirtualKeyboardClient, digit: u32| {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_press(digit);
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        assert_eq!(snapshot.active_workspace, digit - KEY_1);
+        let focused = snapshot.windows.into_iter().filter(|w| w.focused);
+        focused.map(|w| w.title).collect::<Vec<String>>()
+    };
+    let one = TestClient::map_toplevel(&comp.socket, "one", "one");
+    assert_eq!(focused(&mut vk, KEY_2), Vec::<String>::new());
+    let two = TestClient::map_toplevel(&comp.socket, "two", "two");
+    assert_eq!(focused(&mut vk, KEY_2), ["two"]);
+    assert_eq!(focused(&mut vk, KEY_1), ["one"]);
+    one.detach();
+    two.detach();
+}
+
+/// A window that opens larger than was made room for is all on the output, and one that is
+/// larger than that is told to be no larger. One that fits stays where it was put.
+// Mutation checks: leave the size as it is; leave the place as it is.
+#[test]
+fn a_large_window_opens_on_the_output() {
+    let comp = Compositor::spawn();
+    let (width, height) = comp.output_size();
+    let first = TestClient::map_toplevel(&comp.socket, "first", "first");
+    let beside = TestClient::map_toplevel_drawn(
+        &comp.socket,
+        "beside",
+        "beside",
+        (width - 640, height - 400),
+    );
+    let mut larger = TestClient::map_toplevel_drawn(&comp.socket, "larger", "larger", (2000, 9));
+    assert!(
+        larger.wait_until(|c| c.last_configure().is_some_and(|(w, _)| w == width)),
+        "{:?}",
+        larger.last_configure()
+    );
+    let snapshot = comp.snapshot();
+    let frame = |app: &str| {
+        let window = snapshot.windows.iter().find(|w| w.app_id == app);
+        let frame = window.expect("a window").geometry;
+        (frame.x, frame.y, frame.width, frame.height)
+    };
+    assert_eq!(frame("first"), (0, 0, 640, 400));
+    assert_eq!(frame("beside"), (0, 0, width, height));
+    assert_eq!(frame("larger").0, 0);
+    first.detach();
+    beside.detach();
+    larger.detach();
+}
+
+/// SUPER+Tab goes to the window used before this one, and back, whichever is the oldest.
+/// Those that it passes on the way further were not used.
+// Mutation checks: begin with the first entry; order them by age; leave the passed ones
+// in the order they were passed in.
+#[test]
+fn super_tab_goes_to_the_window_used_before() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_TAB: u32 = 15;
+
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let windows = ["a", "b", "c"].map(|it| TestClient::map_toplevel(&comp.socket, it, it));
+    for (tabs, expected) in [(1, "b"), (1, "c"), (2, "a"), (1, "c"), (3, "c"), (1, "a")] {
+        vk.key_down(KEY_LEFTMETA);
+        for _ in 0..tabs {
+            vk.key_press(KEY_TAB);
+        }
+        vk.key_up(KEY_LEFTMETA);
+        vk.pump();
+        let snapshot = comp.snapshot();
+        let focused = snapshot.windows.iter().filter(|w| w.focused);
+        let focused: Vec<&str> = focused.map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, [expected], "after {tabs}");
+    }
+    for window in windows {
+        window.detach();
+    }
+}
+
 /// Task 20: a real `zwlr_layer_shell_v1` panel gets configured (mandatory --
 /// an unanswered layer surface hangs its client) and its exclusive zone
 /// carves the usable area a maximized toplevel is placed against.

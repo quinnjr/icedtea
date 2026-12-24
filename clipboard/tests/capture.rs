@@ -126,6 +126,54 @@ fn daemon_captures_a_copy_and_repastes_it() {
         );
     }
 
+    // A second pick pastes as well: that it cancels the source of the first one says
+    // nothing about its own.
+    let second_id = {
+        let s = snapshot.lock().unwrap();
+        s.iter().find(|e| e.preview == "second").unwrap().id
+    };
+    let picked = Instant::now();
+    cmd_tx.send(Command::Activate(second_id)).unwrap();
+    {
+        use std::io::Write as _;
+        let mut w = &wake_write;
+        w.write_all(&[1]).unwrap();
+    }
+    loop {
+        let mut reader = DataControlClient::spawn(&comp.socket);
+        assert!(reader.wait_until(|c| c.has_offer()));
+        let pasted = reader.read_offer_blocking("text/plain;charset=utf-8");
+        if pasted == b"second" {
+            break;
+        }
+        assert!(
+            pasted == b"first" && picked.elapsed() < Duration::from_secs(5),
+            "the second pick pasted {:?}",
+            String::from_utf8_lossy(&pasted)
+        );
+    }
+
+    // A daemon that took its own offer for the copy of another client asks itself for
+    // it, and serves nobody until it gives up after two seconds.
+    assert!(
+        picked.elapsed() < Duration::from_secs(2),
+        "the second pick was served only after {:?}",
+        picked.elapsed()
+    );
+
+    // And a copy that replaces it is captured again. Not one of `app`, whose serial is
+    // older than the pick.
+    reader.set_clipboard("text/plain;charset=utf-8", b"third");
+    let end = Instant::now() + Duration::from_secs(5);
+    while snapshot.lock().unwrap()[0].preview != "third" {
+        reader.pump();
+        assert!(
+            Instant::now() < end,
+            "the copy after a pick was not captured"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     // Tear the daemon down cleanly (disconnecting it before the compositor).
     drop(reader);
     cmd_tx.send(Command::Quit).unwrap();

@@ -68,9 +68,9 @@ struct App {
     /// Set when a new selection offer arrives; drained by the loop to capture.
     pending_capture: bool,
 
-    /// The source we set for a re-paste, and the payload it answers `send` with.
+    /// The source we set for a re-paste, while it is the selection. The payload it
+    /// answers `send` with is its own user data.
     our_source: Option<src::ZwlrDataControlSourceV1>,
-    our_serve: Option<(String, Vec<u8>)>,
 
     history: History,
     changes: Sender<Change>,
@@ -167,10 +167,9 @@ impl App {
         let Some(device) = self.device.as_ref() else {
             return;
         };
-        let source = manager.create_data_source(qh, ());
-        source.offer(mime.clone());
+        let source = manager.create_data_source(qh, (mime.clone(), bytes));
+        source.offer(mime);
         device.set_selection(Some(&source));
-        self.our_serve = Some((mime, bytes));
         self.our_source = Some(source);
         // While `our_source` is set, `capture()` skips — so the compositor's
         // echo of this selection is not re-captured, and we never `receive()`
@@ -252,28 +251,30 @@ impl Dispatch<offer::ZwlrDataControlOfferV1, ()> for App {
     }
 }
 
-impl Dispatch<src::ZwlrDataControlSourceV1, ()> for App {
+impl Dispatch<src::ZwlrDataControlSourceV1, (String, Vec<u8>)> for App {
     fn event(
         state: &mut Self,
-        _: &src::ZwlrDataControlSourceV1,
+        source: &src::ZwlrDataControlSourceV1,
         event: src::Event,
-        _: &(),
+        (mime, bytes): &(String, Vec<u8>),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             src::Event::Send { mime_type, fd } => {
-                if let Some((mime, bytes)) = state.our_serve.as_ref()
-                    && &mime_type == mime
-                {
+                if &mime_type == mime {
                     use std::io::Write as _;
                     let mut f = std::fs::File::from(fd);
                     let _ = f.write_all(bytes);
                 }
             }
             src::Event::Cancelled => {
-                state.our_source = None;
-                state.our_serve = None;
+                // A second pick cancels the source of the first, which is not ours to
+                // forget the second for.
+                if state.our_source.as_ref() == Some(source) {
+                    state.our_source = None;
+                }
+                source.destroy();
             }
             _ => {}
         }
@@ -312,7 +313,6 @@ pub fn run(
         offer_mimes: Vec::new(),
         pending_capture: false,
         our_source: None,
-        our_serve: None,
         history,
         changes,
         snapshot,
