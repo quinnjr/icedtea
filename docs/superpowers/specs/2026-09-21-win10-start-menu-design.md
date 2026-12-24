@@ -164,14 +164,16 @@ A tile is a button carrying an icon
 class selection and the existing keyboard index space are preserved. The tiles
 pane keeps whatever DnD it has today; this design adds no new drag behaviour.
 
-**Arrow keys.** In a pane of tiles, Left and Right go through them in reading
-order, from the end of one row to the start of the next, and Up and Down go to
-the nearest tile in the row above or below, the last one where that row is
-shorter. Past a pane's edge they go on to the neighbouring pane, so Down goes on
-from the last row of tiles to the first of the lists shown. In a list Up
-and Down stay in it, and Left and Right jump to the start of the next pane.
-Tab goes on from there, and the arrow keys from what Tab came to; while a search
-is typed the search box keeps the keyboard until Tab.
+**Arrow keys.** All that is shown is one order, from top to bottom: the tiles,
+"Recent", "Most used", "All apps". Up and Down go through all of it line by line,
+from pane to pane, and stop only at its first and last line; in a row of tiles
+they go to the nearest one, the last where that row is shorter. With nothing
+selected Down starts at the first line and Up at the last, and in a search both
+go on from the best match, which is marked. Left and Right go through tiles in
+reading order, from the end of one row to the start of the next and on into the
+neighbouring pane, and in a list they jump to the start of the next pane.
+Tab goes on from the selected row, and the arrow keys from what Tab came to; while
+a search is typed the search box keeps the keyboard until Tab.
 
 **Selection and focus.** An app can be shown several times: as a tile, under
 "Recent" or "Most used", and in "All apps". Each of these is a row of its own.

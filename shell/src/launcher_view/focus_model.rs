@@ -10,13 +10,16 @@ use icedtea_ui::view::{EventKind, Kind, Prop, PropName};
 
 use super::*;
 
-struct Wm;
+/// What it was to start.
+#[derive(Default)]
+struct Wm(Rc<RefCell<Vec<String>>>);
 
 impl CompositorCommands for Wm {
     fn focus_window(&self, _: u32) {}
     fn close_window(&self, _: u32) {}
     fn set_workspace(&self, _: u32) {}
-    fn spawn_app(&self, _: &str) -> bool {
+    fn spawn_app(&self, id: &str) -> bool {
+        self.0.borrow_mut().push(id.to_string());
         true
     }
 }
@@ -154,7 +157,7 @@ fn row(view: &View<LauncherMsg>) -> Option<LauncherMsg> {
 
 impl Menu {
     fn new() -> Self {
-        let mut model = LauncherModel::new(Rc::new(Wm));
+        let mut model = LauncherModel::new(Rc::new(Wm::default()));
         let entry = |(id, name): (&str, &str)| {
             let text = format!("[Desktop Entry]\nName={name}\nExec={id}\n");
             icedtea_ui::icons::entry::parse_entry_with_id(id, &text).expect("an app")
@@ -251,7 +254,8 @@ impl Menu {
             let mut found = Vec::new();
             stops(&self.view, &mut found);
             let ids: Vec<_> = found.into_iter().filter_map(id).collect();
-            let at = ids.iter().position(|id| *id == self.focus);
+            let from = tab_from(&self.model).unwrap_or_else(|| self.focus.clone());
+            let at = ids.iter().position(|id| *id == from);
             let next = at.map_or(0, |at| (at + 1) % ids.len());
             self.focus_on(ids[next].to_string());
         } else if let Some(text) = text.filter(|_| self.focus == AUTOFOCUS_ID) {
@@ -385,17 +389,15 @@ fn check_step(event: Event, before: &Menu, after: &Menu) -> Result<(), String> {
     {
         return Err(format!("{selected:?} is selected by the pointer"));
     }
-    // Past the last row of tiles come the lists.
-    let line = |menu: &Menu| {
-        let lines = menu.model.lines(&menu.model.results());
-        let (line, _) = place(&menu.model, &lines)?;
-        Some((line, lines[line].grid, lines.len()))
-    };
-    if event == Down
-        && let Some((from, true, count)) = line(before)
-        && line(after).map(|(to, ..)| to) != Some((from + 1).min(count - 1))
+    let rows = before.rows();
+    let at = before
+        .selected()
+        .and_then(|it| rows.iter().position(|row| *row == it));
+    if event == Tab
+        && let Some(next) = at.and_then(|at| rows.get(at + 1))
+        && after.focus != *next
     {
-        return Err("Down does not go on from the tiles".to_string());
+        return Err(format!("Tab goes to {} and not {next}", after.focus));
     }
     // The list may have another order; what Enter opens is the same.
     let opens = |menu: &Menu| {
@@ -408,6 +410,99 @@ fn check_step(event: Event, before: &Menu, after: &Menu) -> Result<(), String> {
         return Err(format!("{:?} became {:?}", opens(before), opens(after)));
     }
     Ok(())
+}
+
+/// Where the keys lead from here, which `events` led to: Down to the last row shown and Up to the
+/// first, one back from the other, and Down and Right through all of them. Enter opens the one
+/// that is marked.
+fn check_keys(events: &[Event]) -> Result<(), String> {
+    let mut menu = run(events).expect("it went well");
+    let rows = menu.rows();
+    let is_marked = |row: &&String| {
+        let row = find(&menu.view, row).expect("it is there");
+        let classes = row.props.get(PropName::Classes);
+        matches!(classes, Some(Prop::Classes(all))
+            if all.iter().any(|it| matches!(&**it, "active" | "suggested-action")))
+    };
+    let marked = rows.iter().find(is_marked).cloned();
+    if let Some(Down | Up) = events.last().filter(|_| !rows.is_empty())
+        && marked.is_none()
+    {
+        return Err("nothing is marked after an arrow key".to_string());
+    }
+    let line = |menu: &Menu| {
+        let lines = menu.model.lines(&menu.model.results());
+        place(&menu.model, &lines).map(|(line, cell)| (line, lines[line].grid, cell))
+    };
+    // One that is marked is where they go on from, be it selected or not.
+    let start = marked.clone();
+    let count = menu.model.lines(&menu.model.results()).len();
+    let is_last = line(&menu).map_or(start.as_ref() == rows.last(), |(at, ..)| at + 1 == count);
+    menu.happens(Down);
+    if start.is_some() && !is_last && menu.selected() == start {
+        return Err(format!("Down stays on {start:?}"));
+    }
+    if start.is_some() && menu.selected() != start {
+        let is_grid = line(&menu).is_some_and(|(_, grid, _)| grid);
+        menu.happens(Up);
+        let is_back = menu.selected() == start;
+        let in_grid = line(&menu).is_some_and(|(_, grid, _)| grid);
+        if !is_back && !(is_grid || in_grid) {
+            return Err(format!(
+                "Down and Up lead from {start:?} to {:?}",
+                menu.selected()
+            ));
+        }
+    } else if start.is_none() && menu.selected().as_ref() != rows.first() {
+        return Err(format!("the first Down goes to {:?}", menu.selected()));
+    }
+    for (arrow, end) in [(Down, rows.last()), (Up, rows.first())] {
+        for _ in 0..=rows.len() {
+            menu.happens(arrow);
+        }
+        let lines = menu.model.lines(&menu.model.results());
+        let edge = if arrow == Up {
+            0
+        } else {
+            lines.len().saturating_sub(1)
+        };
+        if end.is_some() && line(&menu).map(|(at, ..)| at) != Some(edge) {
+            return Err(format!("{arrow:?} ends at {:?}", menu.selected()));
+        }
+    }
+    // By now this is on the first line.
+    for _ in 0..rows.len() {
+        menu.happens(Left);
+    }
+    let mut passed = Vec::from_iter(menu.selected());
+    for _ in 1..rows.len() {
+        let is_grid = line(&menu).is_some_and(|(_, grid, _)| grid);
+        menu.happens(if is_grid { Right } else { Down });
+        passed.extend(menu.selected());
+    }
+    if passed != rows {
+        return Err(format!("the keys pass {passed:?}, and shown is {rows:?}"));
+    }
+    // Enter is the panel's with a selection, and the search box's with a best match.
+    let mut menu = run(events).expect("it went well");
+    let opened = Rc::<RefCell<Vec<String>>>::default();
+    menu.model.wm = Rc::new(Wm(Rc::clone(&opened)));
+    let is_searching = menu.focus == AUTOFOCUS_ID;
+    match menu.model.selected.is_some() {
+        true => menu.key(xkb::Keysym::Return, None),
+        false if is_searching => menu.fold(LauncherMsg::SearchActivated),
+        false => return Ok(()),
+    }
+    let opened = opened.borrow().first().cloned();
+    let is_it = match (&marked, &opened) {
+        (Some(marked), Some(opened)) => marked.ends_with(&format!("_{opened}")),
+        (None, None) => true,
+        _ => false,
+    };
+    match is_it {
+        true => Ok(()),
+        false => Err(format!("Enter opens {opened:?}, and marked is {marked:?}")),
+    }
 }
 
 fn run(events: &[Event]) -> Option<Menu> {
@@ -423,7 +518,8 @@ fn run(events: &[Event]) -> Option<Menu> {
 // row gets the focus; mark each copy of the selected app; leave the sections out of the
 // arrows' way, or put them after all apps; let a letter without an app drop the selection;
 // leave the focus where it is after a list came; keep a selection whose row is gone;
-// have an app be a tile in two groups.
+// have an app be a tile in two groups; keep Up and Down in a pane; have the first Down go to all
+// apps; send Tab on from the search box.
 #[test]
 fn the_focus_and_the_selection_are_one_wherever_the_user_goes() {
     let mut seen = HashSet::from([Menu::new().state()]);
@@ -442,6 +538,9 @@ fn the_focus_and_the_selection_are_one_wherever_the_user_goes() {
             if let Err(what) = is_well {
                 wrong.push(format!("{events:?}: {what}"));
             } else if seen.insert(after.state()) {
+                if let Err(what) = check_keys(&events) {
+                    wrong.push(format!("{events:?}: {what}"));
+                }
                 to_do.push_back(events);
             }
         }

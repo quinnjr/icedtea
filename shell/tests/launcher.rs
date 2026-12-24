@@ -1670,6 +1670,7 @@ fn run_logged(
         launcher_view::view,
     )
     .with_autofocus_id(launcher_view::AUTOFOCUS_ID)
+    .with_tab_from(launcher_view::tab_from)
     .with_popups_dismissed_by_press(true)
     .on_popup(launcher_view::menu_popup_message)
     .with_sheet(small_sheet())
@@ -1820,6 +1821,35 @@ fn a_letter_then_enter_works_right_after_all_apps_is_clicked() {
     let (_, log) = run_logged(pinned_model(), steps);
     assert!(log.contains(&"LetterJump('t')".to_string()), "{log:?}");
     assert_eq!(log.last().map(String::as_str), Some("ActivateSelected"));
+}
+
+/// Tab goes on from the result that Down came to while the search box has the focus, and Down goes
+/// on from there.
+// Mutation check: leave out `with_tab_from`.
+#[test]
+fn tab_goes_on_from_the_selected_result_of_a_search() {
+    use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Tab, KEY_p};
+    let steps = vec![
+        ScriptStep::Capture,
+        ScriptStep::Event(InputEvent::keyboard_enter(1)),
+        ScriptStep::Capture,
+        key(KEY_p, Some("p")),
+        ScriptStep::Capture,
+        key(KEY_Down, None),
+        ScriptStep::Capture,
+        key(KEY_Down, None),
+        ScriptStep::Capture,
+        key(KEY_Tab, None),
+        ScriptStep::Capture,
+        key(KEY_Down, None),
+        ScriptStep::Capture,
+    ];
+    let (_, log) = run_logged(pinned_model(), steps);
+    let mut rows = log.iter().filter(|msg| msg.starts_with("RowFocused"));
+    let mut row = || rows.next().map(String::as_str);
+    // "P app 0" and "P app 1" are the best, and of the others "A app 0" is the first.
+    assert_eq!(row(), Some("RowFocused(All, App, \"a1\")"), "{log:?}");
+    assert_eq!(row(), Some("RowFocused(All, App, \"b0\")"), "{log:?}");
 }
 
 /// With nothing selected Enter presses the focused button; it does not launch
