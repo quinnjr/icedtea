@@ -78,6 +78,7 @@ fn icons_come_by_themselves<M: 'static, M1: Clone + std::fmt::Debug + Send + 'st
         }
         let frames = frames.lock().expect("no panic");
         let mut gaps: Vec<Duration> = frames.windows(2).map(|two| two[1] - two[0]).collect();
+        assert!(!gaps.is_empty(), "no two frames in {time:?}");
         gaps.sort_unstable();
         gaps
     };
@@ -104,6 +105,9 @@ fn icons_come_by_themselves<M: 'static, M1: Clone + std::fmt::Debug + Send + 'st
 }
 
 fn the_bar(fault: Fault) {
+    // The first look at the clock reads the time zones from the disk, however long
+    // that takes. It is not what is timed here.
+    let _ = jiff::Zoned::now();
     let app = |worker: IconWorker, inbox: Inbox<Msg>| {
         let wm = Rc::new(MockWm::default());
         let mut model = PanelModel::new(wm, Rc::new(MockClip::default()));
