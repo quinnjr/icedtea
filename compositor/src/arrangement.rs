@@ -183,17 +183,19 @@ impl Arrangement {
         self.0.push((name.to_string(), area));
     }
 
-    /// Know those that are `saved`, unless they are known.
+    /// Know those that are `saved` with a place, unless they are known.
     pub(crate) fn learn(&mut self, saved: &[DisplayConfig]) {
         for display in saved {
-            if self.find(&display.name).is_none() {
-                let area = Area::new((display.x, display.y), saved_size(display));
+            if let Some(place) = display.place
+                && self.find(&display.name).is_none()
+            {
+                let area = Area::new(place, saved_size(display));
                 self.0.push((display.name.clone(), area));
             }
         }
     }
 
-    /// Have those that are `saved` be as they are there. The others come on their right.
+    /// Have those that are `saved` with a place be there. The others come on their right.
     pub(crate) fn reload(&mut self, saved: &[DisplayConfig]) {
         let mut others = std::mem::take(&mut self.0);
         self.learn(saved);

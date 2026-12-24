@@ -4781,8 +4781,9 @@ impl State {
     /// to inspect what was produced.
     ///
     /// The first config that could be read brings the saved displays. They apply to
-    /// the outputs that are on, but for those that were changed before. A later one touches no
-    /// output, and one that was changed here and not saved when it was read stays as it is.
+    /// the outputs that are on, but for those that were changed before. Of a later one only the
+    /// places do, if they are others than what is known. One that was changed here and not saved
+    /// when it was read stays as it is.
     pub fn apply_reloaded_config(&mut self, mut cfg: Config) -> Vec<Event> {
         let changed = match std::mem::replace(&mut self.displays_loaded, true) {
             true => None,
@@ -4800,10 +4801,27 @@ impl State {
             ours.retain(|display| self.changed_displays.contains_key(&display.name));
             Self::keep_changed_displays(&mut cfg.displays, &ours);
         }
+        // Whoever saved one without a place has nothing against where it is.
+        let mut replaced = Vec::new();
+        if changed.is_none() {
+            for saved in cfg
+                .displays
+                .iter_mut()
+                .filter(|saved| saved.place.is_none())
+            {
+                let mut known = self.config.displays.iter();
+                let known = known.find(|known| known.name == saved.name);
+                saved.place = known.and_then(|known| known.place);
+                if saved.place.is_some() {
+                    replaced.push(saved.name.clone());
+                }
+            }
+        }
         // Any other place than what is known is not from here.
         let is_as_known = |saved: &icedtea_registry_schema::DisplayConfig| {
             let mut known = self.config.displays.iter();
-            known.any(|known| (&known.name, known.x, known.y) == (&saved.name, saved.x, saved.y))
+            saved.place.is_none()
+                || known.any(|known| (&known.name, known.place) == (&saved.name, saved.place))
         };
         let is_moved = changed.is_none() && !cfg.displays.iter().all(is_as_known);
         if is_moved {
@@ -4868,14 +4886,12 @@ impl State {
         if is_moved && let Some(runtime) = self.wayland.runtime().cloned() {
             self.settle_outputs(&runtime);
         }
+        self.spawn_config_save(&replaced);
         if let Some(changed) = changed {
             self.apply_saved_displays(&changed);
             let mut names: Vec<String> = changed.into_iter().map(|display| display.name).collect();
-            if let Some(runtime) =
-                self.wayland.runtime().cloned().filter(|_| {
-                    !names.is_empty() || asked_unread.iter().flatten().any(Asked::is_moved)
-                })
-            {
+            let is_asked = !names.is_empty() || asked_unread.iter().flatten().any(Asked::is_moved);
+            if let Some(runtime) = self.wayland.runtime().cloned().filter(|_| is_asked) {
                 // They may have got another mode just now.
                 let asked = self.asked(&runtime, &[]);
                 self.arrangement.ask(&asked);
@@ -5219,9 +5235,9 @@ impl State {
         let mut changed = Vec::new();
         for display in &mut self.config.displays {
             if let Some((x, y)) = self.arrangement.place(&display.name)
-                && (x, y) != (display.x, display.y)
+                && Some((x, y)) != display.place
             {
-                (display.x, display.y) = (x, y);
+                display.place = Some((x, y));
                 changed.push(display.name.clone());
             }
         }
@@ -5262,8 +5278,7 @@ impl State {
                     width: 0,
                     height: 0,
                     refresh_mhz: 0,
-                    x: 0,
-                    y: 0,
+                    place: None,
                     scale: *scale,
                     transform: 0,
                 });
@@ -5738,8 +5753,7 @@ impl State {
                 width: if has_mode { head.width } else { 0 },
                 height: if has_mode { head.height } else { 0 },
                 refresh_mhz: head.refresh_mhz,
-                x: head.x,
-                y: head.y,
+                place: Some((head.x, head.y)),
                 scale: head.scale as f64,
                 transform: Self::transform_to_i32(head.transform),
             };
@@ -19282,8 +19296,7 @@ mod tests {
             width,
             height: width,
             refresh_mhz: 60_000,
-            x: 7,
-            y: 7,
+            place: Some((7, 7)),
             scale,
             transform: 0,
         };
@@ -19319,7 +19332,7 @@ mod tests {
             let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
             state.upsert_displays_from_heads(&[head(name, true)]);
             let mut display = state.config.displays.remove(0);
-            display.x = x;
+            display.place = Some((x, 0));
             display
         };
         let (changed, changes) = crossbeam_channel::unbounded();
@@ -19330,7 +19343,9 @@ mod tests {
         let mut left_to_fail = 4;
         let worker = std::thread::spawn(move || {
             let save = |displays: &[DisplayConfig]| {
-                let shown = displays.iter().map(|d| (d.name.clone(), d.x));
+                let shown = displays
+                    .iter()
+                    .map(|d| (d.name.clone(), d.place.expect("placed").0));
                 tried.send(shown.collect::<Vec<_>>()).unwrap();
                 if left_to_fail > 0 {
                     left_to_fail -= 1;
@@ -19550,7 +19565,7 @@ mod tests {
         let of = |displays: &[displays::DisplayConfig]| {
             let mut displays = displays.to_vec();
             for display in displays.iter_mut().filter(|_| !is_loaded) {
-                (display.x, display.y) = (0, 0);
+                display.place = None;
             }
             displays
         };
@@ -19591,7 +19606,8 @@ mod tests {
     // Mutation checks: have the wallpaper not follow; take what is told of one that is off for
     // the place it is to have; store only what is new; have what is off, or unplugged, or resized
     // change the arrangement; let a shift of all be one; have clients told in the middle of a
-    // request; keep nothing but what was saved from somebody else.
+    // request; keep nothing but what was saved from somebody else; take no
+    // place that is saved for 0,0.
     #[test]
     fn outputs_in_a_row_start_at_the_origin_and_keep_their_arrangement() {
         the_outputs_keep_their_arrangement(Start::Row);
@@ -19618,7 +19634,7 @@ mod tests {
     }
 
     fn the_outputs_keep_their_arrangement(start: Start) {
-        const COUNT: usize = 22;
+        const COUNT: usize = 23;
         for number in 0..COUNT.pow(3) {
             let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
             // The last kind is that they are read.
@@ -19643,8 +19659,7 @@ mod tests {
                     width: 1280,
                     height: 720,
                     refresh_mhz: 0,
-                    x,
-                    y,
+                    place: Some((x, y)),
                     scale: 1.0,
                     transform: 0,
                 })
@@ -19762,8 +19777,7 @@ mod tests {
                             width: 0,
                             height: 0,
                             refresh_mhz: 0,
-                            x,
-                            y: 0,
+                            place: Some((x, 0)),
                             // It cannot be that, and so is not as large as that says.
                             scale: 100.0,
                             transform: 0,
@@ -19779,10 +19793,67 @@ mod tests {
                 for (i, (name, _)) in ids.iter().enumerate() {
                     let mut displays = state.config.displays.iter();
                     let stored = displays.find(|saved| saved.name == *name).expect("stored");
-                    assert_eq!((stored.x, stored.y), (is(i).0, is(i).1), "{scaled:?}: {i}");
+                    assert_eq!(stored.place, Some((is(i).0, is(i).1)), "{scaled:?}: {i}");
                     let size = (stored.width, stored.height);
                     assert_eq!(size, (1280, 720), "{scaled:?}: {i}");
                 }
+            });
+        }
+    }
+
+    /// Somebody who saves only a scale has not taken the place from what is saved.
+    // Mutation check: do not save it again.
+    #[test]
+    fn a_place_that_somebody_else_has_left_out_is_saved_again() {
+        let store = icedtea_registry::Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+        let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let mut state = State::new(default_config(), crossbeam_channel::unbounded().0);
+        state.registry = Some(registry.clone());
+        state.upsert_displays_from_heads(&[wlr::AppliedHead {
+            x: 1280,
+            ..head("DP-1", true)
+        }]);
+        let mut wanted = state.config.displays.clone();
+        (wanted[0].scale, wanted[0].place) = (1.5, None);
+        displays::DisplayConfig::save_all(&registry, &wanted).unwrap();
+        state.reload_config_from_disk();
+        wanted[0].place = Some((1280, 0));
+        assert_eq!(state.config.displays, wanted);
+        let start = std::time::Instant::now();
+        while displays::DisplayConfig::load_all(&registry).unwrap() != wanted {
+            assert!(start.elapsed().as_secs() < 10, "it is not saved");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// One that is saved without a place comes beside those that have one.
+    // Mutation check: take that for 0,0.
+    #[test]
+    fn a_saved_output_without_a_place_comes_after_the_others() {
+        for bare in [0, 1] {
+            let before = |state: &mut State| state.displays_loaded = false;
+            with_headless_outputs(2, before, move |state, runtime| {
+                let mut ids: Vec<(String, wlr::OutputId)> = state
+                    .output_ids
+                    .iter()
+                    .map(|(id, index)| (state.outputs[index].name.clone(), *id))
+                    .collect();
+                ids.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut config = state.config.clone();
+                let saved = |i: usize| icedtea_registry_schema::DisplayConfig {
+                    name: ids[i].0.clone(),
+                    enabled: true,
+                    width: 1280,
+                    height: 720,
+                    refresh_mhz: 0,
+                    place: (i != bare).then_some((0, 0)),
+                    scale: 1.0,
+                    transform: 0,
+                };
+                config.displays = vec![saved(0), saved(1)];
+                state.apply_reloaded_config(config);
+                let is = |i: usize| runtime.output_layout_box(ids[i].1).expect("on");
+                assert_eq!((is(1 - bare).0, is(bare).0), (0, 1280), "{bare}");
             });
         }
     }
@@ -19821,10 +19892,12 @@ mod tests {
             OnScaled(usize),
             /// Somebody else writes that the last one is on the left of all.
             Outside,
+            /// Somebody else saves only a scale of the last one.
+            Bare,
             /// What was saved is read only now.
             Read,
         }
-        const DOES: [Does; 22] = [
+        const DOES: [Does; 23] = [
             Does::Above,
             Does::Left,
             Does::Shift,
@@ -19846,6 +19919,7 @@ mod tests {
             Does::Row,
             Does::OnScaled(1),
             Does::Outside,
+            Does::Bare,
             Does::Read,
         ];
         type Place = (i32, i32);
@@ -20011,7 +20085,9 @@ mod tests {
                         return;
                     };
                     let mut all = is.clone();
-                    all[i] = Some(state.off_outputs[&id].told);
+                    all[i] = Some(match does {
+                        _ => state.off_outputs[&id].told,
+                    });
                     if matches!(does, Does::OnScaled(_)) {
                         scale = on.iter().copied().min_by_key(|i| at(*i).x);
                     }
@@ -20044,14 +20120,45 @@ mod tests {
                 }
                 Does::Outside => {
                     let mut config = state.config.clone();
-                    let left = config.displays.iter().map(|saved| saved.x).min();
+                    let places = config.displays.iter().filter_map(|saved| saved.place);
+                    let left = places.map(|(x, _)| x).min();
                     let mut displays = config.displays.iter_mut();
                     let saved = displays.find(|saved| saved.name == names[last]);
-                    let (Some(saved), true) = (saved, state.displays_loaded) else {
+                    let (Some(saved), Some(left), true) = (saved, left, state.displays_loaded)
+                    else {
                         return;
                     };
-                    saved.x = left.expect("one is saved") - 1280;
+                    let (_, y) = saved.place.unwrap_or_default();
+                    saved.place = Some((left - 1280, y));
                     state.apply_reloaded_config(config);
+                }
+                Does::Bare => {
+                    if !state.displays_loaded || at(last).width != 1280 {
+                        return;
+                    }
+                    let mut config = state.config.clone();
+                    let mut displays = config.displays.iter();
+                    let known = displays.find(|saved| saved.name == names[last]);
+                    let place = known.and_then(|known| known.place);
+                    config.displays.retain(|saved| saved.name != names[last]);
+                    config
+                        .displays
+                        .push(icedtea_registry_schema::DisplayConfig {
+                            name: names[last].clone(),
+                            enabled: true,
+                            width: 0,
+                            height: 0,
+                            refresh_mhz: 0,
+                            place: None,
+                            // As large as it is, for one that has 1920x1080.
+                            scale: 1.5,
+                            transform: 0,
+                        });
+                    state.apply_reloaded_config(config);
+                    let mut displays = state.config.displays.iter();
+                    let saved = displays.find(|saved| saved.name == names[last]);
+                    assert_eq!(saved.expect("saved").place, place, "{case}");
+                    assert_eq!(boxes(state, &ids), was, "{case}: nothing has moved");
                 }
                 Does::Read => {
                     let mut config = state.config.clone();
@@ -20108,7 +20215,10 @@ mod tests {
                         y,
                         width: if is_on { 1280 } else { 0 },
                         height: if is_on { 720 } else { 0 },
-                        scale: (output.size().0 / output.effective_resolution().0.max(1)) as f32,
+                        scale: {
+                            let (is, shown) = (output.size().0, output.effective_resolution().0);
+                            (is as f32 / shown.max(1) as f32 * 4.0).round() / 4.0
+                        },
                         ..head(name, is_on)
                     });
                 }
@@ -20141,11 +20251,17 @@ mod tests {
                             ..was.clone()
                         };
                         let is_as_before = |now: &icedtea_registry_schema::DisplayConfig| {
-                            // Where it is starts at 0,0 from then on.
-                            let (x, y) = (now.x, now.y);
+                            // Where it is starts at 0,0 from then on, and one without a mode has
+                            // its own.
+                            let (width, height, refresh_mhz) = match was.width {
+                                0 => (now.width, now.height, now.refresh_mhz),
+                                _ => (was.width, was.height, was.refresh_mhz),
+                            };
                             let off = icedtea_registry_schema::DisplayConfig {
-                                x,
-                                y,
+                                place: now.place,
+                                width,
+                                height,
+                                refresh_mhz,
                                 ..off.clone()
                             };
                             now.name == was.name && now.enabled == was.enabled || *now == off
@@ -20154,7 +20270,8 @@ mod tests {
                         assert!(displays.iter().any(is_as_before), "{case}: {was:?}");
                     }
                 }
-                if !matches!(does, Does::On(_) | Does::OnScaled(_)) && is_whole(&lit) {
+                let is_on_again = matches!(does, Does::On(_) | Does::OnScaled(_));
+                if !is_on_again && is_whole(&lit) {
                     assert_eq!(now, from_origin(&is_asked), "{case}: as it was asked for");
                 }
                 // One that is switched off changes nothing for the others.
@@ -20175,7 +20292,7 @@ mod tests {
                     }
                 }
                 // Those are the last word of all that are here.
-                let is_placed = !matches!(does, Does::On(_) | Does::OnScaled(_) | Does::Scale);
+                let is_placed = !is_on_again && does != Does::Scale;
                 // One that is switched on where it was told to be has no wish.
                 let is_wish =
                     |(to, told): (&Option<Place>, &Option<Place>)| to.is_some() && to != told;
@@ -20197,6 +20314,8 @@ mod tests {
 
             has_wished &= matches!(does, Does::Above | Does::Left | Does::Row);
             let now = boxes(state, &ids);
+            // It has the scale now that somebody else has saved.
+            is_changed |= now.iter().flatten().any(|is| is.width == 853);
             let lit: Vec<Rectangle> = now.iter().flatten().copied().collect();
             assert!(is_whole(&lit), "{case}: {now:?}");
             assert_eq!(now, from_origin(&now), "{case}: from 0,0 on");
@@ -20249,7 +20368,23 @@ mod tests {
                 let mut saved = state.config.displays.iter();
                 saved.any(|saved| saved.name == *name)
             };
-            if state.displays_loaded && here.clone().all(|(_, name)| is_stored(name)) {
+            // Not if somebody has saved another scale, which it has only then.
+            let is_as_large = now.iter().zip(names).all(|(is, name)| {
+                let mut saved = state.config.displays.iter();
+                let saved = saved.find(|saved| saved.name == *name);
+                is.zip(saved).is_none_or(|(is, saved)| {
+                    let width = if saved.width > 0 { saved.width } else { 1920 };
+                    (f64::from(width) / saved.scale) as i32 == is.width
+                })
+            });
+            let is_rescaled = steps[..=step].iter().any(|i| DOES[*i] == Does::Bare);
+            assert!(
+                is_as_large || is_rescaled,
+                "{case}: {:?}",
+                state.config.displays
+            );
+            if state.displays_loaded && is_as_large && here.clone().all(|(_, name)| is_stored(name))
+            {
                 let mut arrangement = Arrangement::default();
                 arrangement.learn(&state.config.displays);
                 let on = now.iter().zip(names);
@@ -20261,8 +20396,14 @@ mod tests {
             let is_stored = state.displays_loaded && !matches!(does, Does::Outside);
             if is_stored && state.config.displays != saved_before {
                 let displays = &state.config.displays;
-                let left = displays.iter().map(|saved| saved.x).min();
-                let top = displays.iter().map(|saved| saved.y).min();
+                let left = displays
+                    .iter()
+                    .filter_map(|saved| Some(saved.place?.0))
+                    .min();
+                let top = displays
+                    .iter()
+                    .filter_map(|saved| Some(saved.place?.1))
+                    .min();
                 assert_eq!((left, top), (Some(0), Some(0)), "{case}: what is stored");
             }
 
