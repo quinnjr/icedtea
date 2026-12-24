@@ -976,6 +976,45 @@ fn an_output_that_the_user_disabled_is_off_after_the_login() {
     }
 }
 
+/// One that was never lit has been told no place. If it is enabled and nothing is said of one,
+/// it goes where it was saved to be, not to 0,0 over the other.
+// Mutation check: do not have `tell_outputs` place one that is off, and take the place in each
+// head for one that a client asks for.
+#[test]
+fn an_output_that_is_enabled_after_the_login_goes_where_it_was() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let registry = session.unit_dir.path().join("registry.redb");
+    let schema = icedtea_registry_schema::schema();
+    let store = icedtea_registry::store::Store::open(&registry, schema).expect("registry");
+    for (name, enabled, y) in [("HEADLESS-1", false, 720), ("HEADLESS-2", true, 0)] {
+        let saved = icedtea_registry_schema::displays::DisplayConfig {
+            name: name.to_string(),
+            enabled,
+            width: 1280,
+            height: 720,
+            refresh_mhz: 0,
+            x: 0,
+            y,
+            scale: 1.0,
+            transform: 0,
+        };
+        for (path, value) in saved.entries() {
+            store.set(&path, &value).expect("set");
+        }
+    }
+    drop(store);
+    let (_compositor, socket) = login_with_disabled(&session, 2, []);
+    assert_eq!(enabled(&socket), ["HEADLESS-2"]);
+    OutputManagerClient::apply(&socket, "HEADLESS-1", OutputChange::Enable);
+    let outputs = OutputManagerClient::outputs(&socket);
+    let mut places: Vec<_> = outputs.into_iter().map(|o| (o.name, o.position)).collect();
+    places.sort();
+    let expected = [("HEADLESS-1", (0, 720)), ("HEADLESS-2", (0, 0))];
+    assert_eq!(places, expected.map(|(name, at)| (name.to_owned(), at)));
+}
+
 /// Also if it was powered off when they disabled it, and not if it was only
 /// powered off while they changed another.
 #[test]
