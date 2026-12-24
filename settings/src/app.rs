@@ -428,6 +428,9 @@ pub enum Msg {
     /// action: the status line says so and Browse stays live (amendment
     /// P2-D16).
     WallpaperPickerCancelled,
+    /// The chooser ended, and the portal does not say why: see
+    /// [`crate::ipc::portal::PortalOutcome::Ended`].
+    WallpaperPickerEnded,
     /// The field's clear control.
     WallpaperCleared,
     /// The filesystem worker's verdict on `text`, which is applied only
@@ -877,6 +880,11 @@ pub fn update(m: &mut SettingsModel, msg: Msg) -> Cmd<Msg> {
             m.browse_in_flight = false;
             Cmd::None
         }
+        Msg::WallpaperPickerEnded => {
+            m.mention("No wallpaper chosen: the file dialog was closed, or could not open");
+            m.browse_in_flight = false;
+            Cmd::None
+        }
         Msg::WorkspaceRenamed(index, text) => {
             pages::workspaces::rename_workspace(&mut m.model.working, index, &text);
             Cmd::None
@@ -1034,6 +1042,7 @@ fn clears_status(msg: &Msg) -> bool {
         | Msg::WallpaperPickerFailed(_)
         | Msg::WallpaperPickerRested
         | Msg::WallpaperPickerCancelled
+        | Msg::WallpaperPickerEnded
         | Msg::CaptureArmed(_)
         | Msg::CaptureCancelled
         | Msg::HeadDragBegan(..)
@@ -2805,11 +2814,12 @@ pub(crate) mod tests {
         type Said<'a> = &'a dyn Fn(&SettingsModel) -> Msg;
         let reloaded = ReloadOutcome::Reloaded;
         let absent = ReloadOutcome::CompositorAbsent;
-        let cases: [(Said, bool); 9] = [
+        let cases: [(Said, bool); 10] = [
             (&|_| Msg::Apply, true),
             (&|m| applied(m, reloaded, &[]), false),
             (&|m| applied(m, absent, &[]), false),
             (&|_| Msg::WallpaperPickerCancelled, false),
+            (&|_| Msg::WallpaperPickerEnded, false),
             (&|_| Msg::ConfigReloaded, false),
             (&|m| applied(m, reloaded, &[terminal]), true),
             (&|m| applied(m, absent, &[terminal]), true),

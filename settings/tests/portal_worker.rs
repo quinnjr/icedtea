@@ -134,8 +134,8 @@ impl DismissedPortal {
     }
 }
 
-/// Escape is `1` in some portals and `2` in the GTK one.
-// Mutation check: take one of them for a failure.
+/// Escape is `1` in some portals and `2` in the GTK one, where that may also be a crash.
+// Mutation checks: take one of them for a failure; or for the other.
 #[test]
 fn a_dismissed_dialog_is_no_failure_of_the_portal() {
     let mut daemon = Command::new("dbus-daemon")
@@ -163,10 +163,11 @@ fn a_dismissed_dialog_is_no_failure_of_the_portal() {
             .send(PortalRequest::OpenFile { current: None })
             .expect("queue the request");
         let answer = wait_for_answer(&inbox);
-        assert!(
-            matches!(answer, Msg::WallpaperPickerCancelled),
-            "{code}: {answer:?}"
-        );
+        let is_right = match code {
+            1 => matches!(answer, Msg::WallpaperPickerCancelled),
+            _ => matches!(answer, Msg::WallpaperPickerEnded),
+        };
+        assert!(is_right, "{code}: {answer:?}");
         drop(req_tx);
         worker.join().expect("the worker exits");
     }
