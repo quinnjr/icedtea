@@ -6353,6 +6353,11 @@ impl ShortcutsInhibitClient {
         }
     }
 
+    /// The window that it inhibits them for.
+    pub fn window(&mut self) -> &mut TestClient {
+        &mut self.client
+    }
+
     /// Inhibit the compositor's keybindings on this client's (focused)
     /// surface. Panics if one is already active -- callers destroy before
     /// inhibiting again.

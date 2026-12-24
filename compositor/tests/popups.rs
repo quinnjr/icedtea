@@ -17,8 +17,8 @@ use std::time::Duration;
 use icedtea_contract::{Event, Rectangle};
 use icedtea_harness::{
     Compositor, InputMethodClient, PointerConstraintsClient, PopupAnchor, PopupConstraint,
-    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, TestClient, TextInputClient,
-    TouchClient, VirtualKeyboardClient, VirtualPointerClient,
+    PopupGravity, PopupSpec, ScreencopyClient, SessionLockClient, ShortcutsInhibitClient,
+    TestClient, TextInputClient, TouchClient, VirtualKeyboardClient, VirtualPointerClient,
 };
 
 /// `BTN_LEFT`, the only button the compositor's decoration path acts on.
@@ -1200,6 +1200,57 @@ fn input_method_candidates_follow_the_caret_into_a_popup() {
     let below_the_caret = (below_the_caret.0 + 2 - 8, below_the_caret.1 - 8);
     comp.wait_until_popup_position(|at| at == Some(below_the_caret));
     assert_eq!(comp.input_popup_position(), Some(below_the_caret));
+}
+
+/// While a window holds back the shortcuts, a popup of something else has them work: what is
+/// typed goes to that one. A menu of the window itself leaves them held back.
+// Mutation checks: go by the focused window alone; let no popup leave them held back.
+#[test]
+fn an_inhibitor_does_not_count_while_a_popup_of_something_else_has_the_keyboard() {
+    let comp = Compositor::spawn();
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let _vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut panel = TestClient::map_layer_panel(&comp.socket, 28);
+    let mut holder = ShortcutsInhibitClient::spawn(&comp.socket);
+    let has = |inhibited: bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while comp.snapshot().shortcuts_inhibited != inhibited {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    assert!(
+        holder
+            .window()
+            .wait_until(TestClient::toplevel_has_keyboard)
+    );
+    holder.inhibit();
+    assert!(has(true));
+
+    click_at(&comp, &mut vp, (40, 14));
+    assert!(panel.wait_until(|p| p.pointer_buttons().len() == 2));
+    let serial = panel.last_pointer_serial().expect("a click has a serial");
+    panel.open_popup(menu(serial));
+    assert!(panel.wait_until(|p| p.popup_has_keyboard()));
+    assert!(has(false), "the keys are the popup's");
+    panel.destroy_popup();
+    assert!(has(true), "and the window's again");
+
+    let content = content_rect_of(&comp, "icedtea-harness-shortcuts-inhibit");
+    let inside = (
+        content.x + content.width / 2,
+        content.y + content.height / 2,
+    );
+    let window = holder.window();
+    let serial = mint_pointer_serial(&comp, &mut vp, window, inside);
+    window.open_popup(menu(serial));
+    assert!(window.wait_until(|c| c.popup_has_keyboard(0)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(comp.snapshot().shortcuts_inhibited, "it is its own menu");
+    window.destroy_popup();
 }
 
 /// A popup that asked for no grab, a tooltip say, leaves the keyboard alone,

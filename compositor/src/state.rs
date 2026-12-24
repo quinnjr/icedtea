@@ -1215,8 +1215,9 @@ pub struct State {
     /// check before calling `sync_seat_focus` to hand focus back to
     /// whatever the model says is focused.
     layer_focus: Option<wlr::LayerSurfaceId>,
-    /// The active keyboard shortcuts inhibitors, each with what had the focus when it came.
-    inhibitors: HashMap<wlr::ShortcutsInhibitorId, (Option<WindowId>, Option<wlr::LayerSurfaceId>)>,
+    /// The active keyboard shortcuts inhibitors, each with what had the keyboard when it came:
+    /// see [`Self::keyboard_root`].
+    inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
     /// Source of [`LayerEntry::sequence`]. Monotonic and never reused, the
     /// same shape as `next_title_generation`.
     next_layer_sequence: u64,
@@ -2364,6 +2365,26 @@ impl State {
     /// What the model has focused, popups aside.
     fn model_focus(&self) -> (Option<WindowId>, Option<wlr::LayerSurfaceId>) {
         (self.focused_id(), self.layer_focus)
+    }
+
+    /// The window or layer surface that has the keyboard, itself or with a popup of its own.
+    /// `None` if none does: an X11 menu can have it as well.
+    fn keyboard_root(&self) -> Option<PopupRoot> {
+        if self.focus_before_popup.is_some() {
+            return self.focus_before_popup;
+        }
+        if self.menu_with_keyboard().is_some() {
+            return None;
+        }
+        let layer = self.layer_focus.filter(|_| {
+            layer_holds_keyboard_focus(self.layer_focus, &self.layers)
+                && !self.promoted_window_has_keyboard()
+        });
+        let window = self.focused_id();
+        let window = window.filter(|&id| self.window_manager.is_visible_id(id));
+        layer
+            .map(PopupRoot::Layer)
+            .or(window.map(PopupRoot::Window))
     }
 
     /// Drop `popup` from the model. A no-op, panic-free, on a key this
@@ -6578,11 +6599,13 @@ impl State {
     /// source of truth here. No runtime (every model-only unit test) reads as
     /// uninhibited.
     ///
-    /// An inhibitor counts while what had the focus when it came has it. `wlr` keeps it active
-    /// wherever the focus goes, and does not say what it is of.
+    /// An inhibitor counts while what had the keyboard when it came has it, and not while a
+    /// popup of something else does. `wlr` keeps it active wherever the focus goes, and does not
+    /// say what it is of.
     fn shortcuts_inhibited(&self) -> bool {
-        let is_of_focus = |of: &(_, _)| *of == self.model_focus();
-        self.inhibitors.values().any(is_of_focus)
+        let holder = self.keyboard_root();
+        holder.is_some()
+            && self.inhibitors.values().any(|of| *of == holder)
             && self
                 .wayland
                 .runtime()
@@ -9963,7 +9986,7 @@ impl State {
 impl wlr::SeatHandler for State {
     fn shortcuts_inhibitor_toggled(&mut self, id: wlr::ShortcutsInhibitorId, active: bool) {
         match active {
-            true => self.inhibitors.insert(id, self.model_focus()),
+            true => self.inhibitors.insert(id, self.keyboard_root()),
             false => self.inhibitors.remove(&id),
         };
     }
