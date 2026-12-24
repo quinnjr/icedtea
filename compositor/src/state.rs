@@ -8565,18 +8565,20 @@ impl wlr::ToplevelHandler for State {
         // placed with: that is the one it goes back to. And maximized before
         // fullscreen, which goes back to that in turn.
         let requested = toplevel.requested();
-        if requested.maximized {
-            self.reconcile_maximized(key, true);
+        // It starts like that, also behind the lock: it was configured so.
+        let window = self.wayland.window_for(key);
+        if let Some(window_id) = window.filter(|_| requested.maximized) {
+            self.set_maximized_target(window_id, true);
         }
-        if requested.fullscreen {
-            self.reconcile_fullscreen(key, true);
+        if let Some(window_id) = window.filter(|_| requested.fullscreen) {
+            self.set_fullscreen_target(window_id, true);
         }
         // The map commit is the client's answer to the initial configure,
         // already acked, and an idle client may not commit again: frame
         // what it mapped with now. The configure `new_toplevel` just
         // scheduled has not gone out yet, so the reframe's size replaces
         // it rather than following it.
-        if let Some(window_id) = self.wayland.window_for(key) {
+        if let Some(window_id) = window {
             self.adopt_drawn_size(window_id, toplevel.window_geometry());
         }
     }

@@ -993,6 +993,34 @@ fn a_client_that_asks_before_it_maps_opens_as_it_asked() {
     }
 }
 
+/// It does so behind the lock as well, where no other request for it is granted: it is told so
+/// before it draws anything.
+// Mutation check: refuse either in `mapped` while the session is locked.
+#[test]
+fn a_client_that_opens_behind_the_lock_starts_as_it_asked() {
+    for (ask, size, state) in [
+        (Ask::Maximize(true), (1264, 676), MAXIMIZED),
+        (Ask::Fullscreen(true), (1280, 720), FULLSCREEN),
+    ] {
+        let comp = Compositor::spawn();
+        let mut locker = SessionLockClient::spawn(&comp.socket);
+        locker.lock();
+        assert!(locker.wait_locked(), "the session never locked");
+        let mut client = TestClient::map_toplevel_asking(&comp.socket, "early.app", &[ask], &[]);
+        comp.settle();
+        client.pump();
+        assert_eq!(client.mapped_size(), size, "{ask:?}");
+        assert_eq!(client.last_configure(), Some(size), "{ask:?}");
+        assert!(client.states().contains(&state), "{ask:?}");
+        let (_, maximized, fullscreen) = stands(&comp);
+        assert_eq!(
+            (maximized, fullscreen),
+            (state == MAXIMIZED, state == FULLSCREEN)
+        );
+        client.detach();
+    }
+}
+
 /// A client that takes its request back before it maps opens as any other.
 ///
 /// Mutation check: do not stage anew in `request_maximize` and
