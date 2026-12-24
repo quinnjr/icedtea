@@ -13,7 +13,7 @@ use icedtea_ui::view::builders::{
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
-use crate::outputs::{HeadEdit, ModeRequest};
+use crate::outputs::{Head, HeadEdit, ModeRequest};
 use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
@@ -275,41 +275,71 @@ pub fn take_back(st: &mut DisplaysState, refused: &[HeadEdit]) {
     let live: Vec<HeadEdit> = st.heads.iter().map(state::baseline_edit).collect();
     let (is, was) = (state::rects_of(&live, &st.heads), state::enabled_rects(st));
     let placed = st.placed.take().unwrap_or_else(|| was.clone());
-    let placed = match placed == state::rects_of(refused, &st.heads) {
+    let placed = match st.placed_before.take().as_ref() == Some(&placed) {
         true => is.clone(),
         false => placed,
     };
     for ((edit, live), refused) in st.edits.iter_mut().zip(live).zip(refused) {
-        if edit.enabled == refused.enabled {
-            edit.enabled = live.enabled;
+        state::rebase(edit, refused, live);
+    }
+    arrange(st, &placed, &is, &was);
+}
+
+/// The heads are told, which are the same ones as before. What the user has not changed of each is
+/// as it is told, and what they have stays. A place counts only if they put a head there: one
+/// that comes of the sizes does so again.
+pub fn follow(st: &mut DisplaysState, heads: &[Head], edits: Vec<HeadEdit>) {
+    let live = |heads: &[Head]| heads.iter().map(state::baseline_edit).collect::<Vec<_>>();
+    // They may be in another order now.
+    let to = |head: &usize| {
+        let name = &st.heads[*head].name;
+        heads.iter().position(|head| head.name == *name)
+    };
+    let moved = |(old, rects): Places| -> Places {
+        let now = old.iter().filter_map(to).zip(rects);
+        now.unzip()
+    };
+    let before = moved(state::rects_of(&live(&st.heads), &st.heads));
+    let was = moved(state::enabled_rects(st));
+    let placed = st.placed.take().map_or_else(|| was.clone(), moved);
+    let is = state::rects_of(&live(heads), heads);
+    st.heads = heads.to_vec();
+    st.edits = edits;
+    let mut own = Places::default();
+    for (head, rect) in placed.0.into_iter().zip(placed.1) {
+        let is_users = find(&before, head).is_none_or(|was| (was.x, was.y) != (rect.x, rect.y));
+        if !is_users {
+            st.edits[head].position = Some((heads[head].x, heads[head].y));
         }
-        if edit.mode == refused.mode {
-            // One that was switched on since needs one.
-            edit.mode = live.mode.or(edit.mode);
-        }
-        if edit.position == refused.position {
-            edit.position = live.position;
-        }
-        if edit.scale == refused.scale {
-            edit.scale = live.scale;
-        }
-        if edit.transform == refused.transform {
-            edit.transform = live.transform;
+        if let Some(rect) = is_users.then_some(rect).or(find(&is, head)) {
+            own.0.push(head);
+            own.1.push(rect);
         }
     }
+    arrange(st, &own, &is, &was);
+}
 
-    let find = |(heads, rects): &(Vec<usize>, Vec<Rect>), head: usize| {
-        let at = heads.iter().position(|other| *other == head)?;
-        Some(rects[at])
-    };
+/// Some of the heads, and where each is.
+type Places = (Vec<usize>, Vec<Rect>);
+
+fn find((heads, rects): &Places, head: usize) -> Option<Rect> {
+    let at = heads.iter().position(|other| *other == head)?;
+    Some(rects[at])
+}
+
+/// Have the heads as they were `placed`, with the sizes that they have now. One that was not goes
+/// where it is, or beside the others if one is there. It may lie over one if it does so in what
+/// `is` on, or did in what `was` shown.
+fn arrange(st: &mut DisplaysState, placed: &Places, is: &Places, was: &Places) {
     let (heads, rects) = state::enabled_rects(st);
     let now = heads.into_iter().zip(rects);
     let (known, others): (Vec<_>, Vec<_>) =
-        now.partition(|(head, _)| find(&placed, *head).is_some());
-    let before: Vec<Rect> = known.iter().filter_map(|to| find(&placed, to.0)).collect();
+        now.partition(|(head, _)| find(placed, *head).is_some());
+    let before: Vec<Rect> = known.iter().filter_map(|to| find(placed, to.0)).collect();
     let (heads, now): (Vec<usize>, Vec<Rect>) = known.into_iter().unzip();
     let places = displays_canvas::arranged(&before, &now);
-    let mut there: Vec<(usize, Rect)> = heads.into_iter().zip(places).collect();
+    let mut there: Vec<(usize, Rect)> = heads.iter().copied().zip(places).collect();
+    st.placed = others.is_empty().then_some((heads, before));
     for (head, rect) in others {
         // The user may have some lie over each other.
         let is_over = |all, other| match (find(all, head), find(all, other)) {
@@ -318,7 +348,7 @@ pub fn take_back(st: &mut DisplaysState, refused: &[HeadEdit]) {
         };
         let is_free = there
             .iter()
-            .all(|(other, to)| !rect.is_over(to) || is_over(&is, *other) || is_over(&was, *other));
+            .all(|(other, to)| !rect.is_over(to) || is_over(is, *other) || is_over(was, *other));
         let all: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
         let beside = displays_canvas::nearest_fit(rect, &all).filter(|_| !is_free);
         there.push((head, beside.unwrap_or(rect)));
@@ -395,7 +425,7 @@ pub fn set_scale(st: &mut DisplaysState, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outputs::{Head, ModeRequest};
+    use crate::outputs::ModeRequest;
     use crate::pages::displays::fixtures::{head_with_modes, mode};
     use crate::pages::displays::state::{DisplaysState, baseline_edit};
 

@@ -142,7 +142,7 @@ pub const STATUS_READY: &str = "Ready";
 /// under way.
 pub fn reset_edits(st: &mut DisplaysState) {
     st.edits = state::applied_edits(st);
-    st.placed = None;
+    st.placed = st.submitted.as_ref().and(st.placed_before.clone());
     if st.selected.is_none_or(|i| i >= st.heads.len()) {
         st.selected = if st.heads.is_empty() { None } else { Some(0) };
     }
@@ -174,8 +174,9 @@ fn begin_request(m: &mut SettingsModel, is_test: bool) {
     m.displays_in_flight = true;
     m.displays.submitted = (!is_test).then(|| m.displays.edits.clone());
     if !is_test {
-        // What the user places from now on is told from that by this: see `take_back`.
-        m.displays.placed = Some(state::enabled_rects(&m.displays));
+        let placed = m.displays.placed.clone();
+        let placed = placed.unwrap_or_else(|| state::enabled_rects(&m.displays));
+        m.displays.placed_before = Some(placed);
     }
     m.displays_status = if is_test {
         STATUS_TESTING.to_string()
@@ -301,11 +302,13 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             let st = &mut m.displays;
             let r = state::reconcile(&st.heads, &st.edits, st.selected, heads);
             st.submitted = None;
-            st.heads = heads.clone();
-            if r.edits != st.edits {
+            if r.compatible {
+                controls::follow(st, heads, r.edits);
+            } else {
+                st.heads = heads.clone();
+                st.edits = r.edits;
                 st.placed = None;
             }
-            st.edits = r.edits;
             st.selected = r.selected;
             // Any in-flight drag was indexed against the *old* head list, which
             // the new one may reorder or shorten (state.rs finding #2).
@@ -559,7 +562,7 @@ mod tests {
     /// An output that has its old size again has its neighbours where they were, unless another
     /// arrangement was made of them in the meantime. That is the one that counts then.
     // Mutation checks: forget what was placed with each size, with a click, or with each message;
-    // keep it when one is dragged or switched off, when it was applied or taken back, or when others changed it.
+    // keep it when one is dragged or switched off, or when it was applied or taken back.
     #[test]
     fn a_size_goes_back_to_the_places_that_it_had() {
         type Meanwhile = fn(&mut SettingsModel);
@@ -620,7 +623,7 @@ mod tests {
                     heads[2].y = 500;
                     on_outputs(m, &OutputsMsg::HeadsChanged(heads));
                 },
-                (1920, 0),
+                (1920, 1000),
             ),
         ];
         for (name, meanwhile, expected) in cases {
@@ -878,15 +881,22 @@ mod tests {
             fn all(&self) -> [Is; 2] {
                 std::array::from_fn(|i| self.wants[i].with(self.was()[i]))
             }
-            /// The outputs are told, which were as in `before`. One that is changed stays as it is
-            /// on the page.
+            /// The outputs are told, which were as in `before`. What was changed since stays so.
             fn tell(&mut self, m: &mut SettingsModel, before: [Is; 2], all: [Is; 2]) {
                 on_outputs(m, &OutputsMsg::HeadsChanged(self.heads.clone()));
+                self.wants = std::array::from_fn(|i| Wants::of(all[i], before[i]));
+                self.rebase();
+            }
+            /// What is wanted may be how it is.
+            fn rebase(&mut self) {
                 let live = self.live();
-                self.wants = std::array::from_fn(|i| match reads(all[i]) == reads(before[i]) {
-                    true => Wants::default(),
-                    false => Wants::of(all[i], live[i]),
-                });
+                for (wants, live) in self.wants.iter_mut().zip(live) {
+                    let mut to = wants.with(live);
+                    if controls::reads_as(to.scale) == controls::reads_as(live.scale) {
+                        to.scale = live.scale;
+                    }
+                    *wants = Wants::of(to, live);
+                }
             }
         }
         fn step(m: &mut SettingsModel, world: &World, what: Do) -> Option<World> {
@@ -960,10 +970,7 @@ mod tests {
                     }
                     Some(_) => {
                         on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
-                        // What is wanted since then may be how it is.
-                        world.wants = std::array::from_fn(|i| {
-                            Wants::of(world.wants[i].with(live[i]), live[i])
-                        });
+                        world.rebase();
                     }
                     None => return None,
                 },
@@ -1043,10 +1050,11 @@ mod tests {
         }
     }
 
-    /// Whatever is changed before and after an Apply that is refused, no output comes to lie over
+    /// What others change of an output is on the page, unless the user has changed just that, and
+    /// not only had it pushed along. Whatever is changed before and after an Apply that is refused, no output comes to lie over
     /// another one that the user has not put there, and without a change since then they are all
     /// where they are on.
-    // Mutation checks: take back outputs as a whole; do not arrange them again, or go by what is
+    // Mutation checks: keep all of an output that was pushed along; take back outputs as a whole; do not arrange them again, or go by what is
     // on also if they were placed since; have one that is on again where it was.
     #[test]
     fn a_refused_apply_leaves_no_output_over_another() {
@@ -1061,8 +1069,12 @@ mod tests {
             Place(bool),
             Apply,
             Refuse,
+            /// Somebody else switches the last one, or sets the scale of the first, or places the
+            /// second.
+            Others(usize),
+            Revert,
         }
-        const ALL: [Do; 9] = [
+        const ALL: [Do; 13] = [
             Do::Scale(0.5),
             Do::Scale(2.0),
             Do::Turn,
@@ -1072,6 +1084,10 @@ mod tests {
             Do::Place(false),
             Do::Apply,
             Do::Refuse,
+            Do::Others(0),
+            Do::Others(1),
+            Do::Others(2),
+            Do::Revert,
         ];
         /// Which ones lie over each other.
         fn over((heads, rects): &(Vec<usize>, Vec<Rect>)) -> Vec<(usize, usize)> {
@@ -1110,26 +1126,64 @@ mod tests {
                         let (_, rects, _) = state::all_rects(st);
                         let x = if is_left { -rects[2].w } else { rects[0].w };
                         st.edits[2].position = Some((rects[0].x as i32 + x as i32, 0));
-                        st.placed = None;
+                        // One that is off is in no arrangement.
+                        st.placed = st.placed.take().filter(|_| !st.edits[2].enabled);
                     }
                     Do::Apply if !in_flight => begin_request(m, false),
                     Do::Refuse if in_flight => {
                         on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
-                        assert_eq!(m.displays.placed, None);
                     }
                     Do::Apply | Do::Refuse => continue,
+                    Do::Revert => revert(m),
+                    Do::Others(i) => {
+                        let mut heads = before.heads.clone();
+                        match i {
+                            0 => heads[0].scale = 3.5 - heads[0].scale,
+                            1 => heads[1].y = 100 - heads[1].y,
+                            _ => heads[2].enabled = !heads[2].enabled,
+                        }
+                        heads.rotate_left(1);
+                        on_outputs(m, &OutputsMsg::HeadsChanged(heads.clone()));
+                        let mut turned = std::mem::replace(&mut m.displays, before.clone()).edits;
+                        heads.rotate_right(1);
+                        turned.rotate_right(1);
+                        on_outputs(m, &OutputsMsg::HeadsChanged(heads));
+                        assert_eq!(turned, m.displays.edits, "{done:?}: in another order");
+                        let is_as_on = before.edits == live;
+                        assert!(
+                            !is_as_on || !state::is_edited(&m.displays),
+                            "{done:?}, {what:?}"
+                        );
+                        let st = &m.displays;
+                        for (i, was) in before.edits.iter().enumerate() {
+                            let (now, is) = (&st.edits[i], baseline_edit(&st.heads[i]));
+                            let follows = |is_same: bool, follows: bool| {
+                                assert!(!is_same || follows, "{done:?}, {what:?}: output {i}");
+                            };
+                            follows(was.enabled == live[i].enabled, now.enabled == is.enabled);
+                            follows(was.scale == live[i].scale, now.scale == is.scale);
+                            follows(
+                                was.transform == live[i].transform,
+                                now.transform == is.transform,
+                            );
+                        }
+                    }
                 }
                 done.push(what);
                 let st = &m.displays;
-                let is_users = matches!(what, Do::Switch(_) | Do::Place(_));
+                let is_users = matches!(what, Do::Switch(_) | Do::Place(_) | Do::Others(_));
                 // They go back to where the user last had them.
                 let mut allowed = before.placed.as_ref().map(over).unwrap_or_default();
                 allowed.extend(over(&state::enabled_rects(&before)));
-                allowed.extend(over(&state::rects_of(&live, &st.heads)));
+                let applied = state::applied_edits(&before);
+                for edits in [&live, &applied] {
+                    allowed.extend(over(&state::rects_of(edits, &st.heads)));
+                }
                 let new = over(&state::enabled_rects(st));
                 let is_known = new.iter().all(|pair| allowed.contains(pair));
                 assert!(is_users || is_known, "{done:?}: {new:?}");
-                if done.ends_with(&[Do::Apply, Do::Refuse]) {
+                let undone = [&[Do::Apply, Do::Refuse][..], &[Do::Revert, Do::Refuse]];
+                if undone.iter().any(|undone| done.ends_with(undone)) {
                     assert!(!state::is_edited(st), "{done:?}");
                 }
                 go(m, done, left - 1);
@@ -1140,7 +1194,7 @@ mod tests {
         let mut heads = ["DP-1", "DP-2", "DP-3"].map(|name| head(name, true));
         (heads[1].x, heads[2].x) = (1920, 3840);
         on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.to_vec()));
-        go(&mut m, &mut Vec::new(), 6);
+        go(&mut m, &mut Vec::new(), 5);
 
         // What the user placed since then stays there, and the rest goes along with the sizes.
         let st = &mut m.displays;

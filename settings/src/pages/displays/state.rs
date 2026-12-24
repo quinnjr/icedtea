@@ -52,6 +52,8 @@ pub struct DisplaysState {
     /// The enabled heads, and where and how large they were when the user last placed one, or
     /// had what there is applied or taken back. `None` while nobody changed a size since.
     pub placed: Option<(Vec<usize>, Vec<Rect>)>,
+    /// The same as of the last Apply, to tell whether the user has placed one since.
+    pub placed_before: Option<(Vec<usize>, Vec<Rect>)>,
     /// Option lists backing the resolution/refresh dropdowns for the selected
     /// head, so a dropdown index maps back to a concrete value.
     pub res_options: Vec<(i32, i32)>,
@@ -73,6 +75,7 @@ impl DisplaysState {
             drag: None,
             typed: None,
             placed: None,
+            placed_before: None,
             res_options: Vec::new(),
             refresh_options: Vec::new(),
         }
@@ -131,6 +134,26 @@ pub fn differs(edit: &HeadEdit, is: &HeadEdit) -> bool {
             ..is.clone()
         };
     (edit.enabled || is.enabled) && !is_same
+}
+
+/// Have all of `edit` that is as in `was` be as in `live`. The rest was changed.
+pub fn rebase(edit: &mut HeadEdit, was: &HeadEdit, live: HeadEdit) {
+    if edit.enabled == was.enabled {
+        edit.enabled = live.enabled;
+    }
+    if edit.mode == was.mode {
+        // One that was switched on since needs one.
+        edit.mode = live.mode.or(edit.mode);
+    }
+    if edit.position == was.position {
+        edit.position = live.position;
+    }
+    if edit.scale == was.scale || edit.scale.map(reads_as) == live.scale.map(reads_as) {
+        edit.scale = live.scale;
+    }
+    if edit.transform == was.transform {
+        edit.transform = live.transform;
+    }
 }
 
 /// What the edits are changes of: the Apply that is under way, or else what is on.
@@ -240,10 +263,10 @@ pub fn reconcile(
         .or(if new_heads.is_empty() { None } else { Some(0) });
 
     if compatible {
-        // Carry a pending edit forward ONLY for heads the user actually touched
-        // (whose cached edit would change its cached head).
-        // Untouched heads re-baseline from the fresh snapshot, so an external
-        // change to another head is reflected here rather than being reverted on
+        // Carry a pending edit forward ONLY for what the user actually touched
+        // (what is not as in its cached head).
+        // The rest re-baselines from the fresh snapshot, so an external
+        // change is reflected here rather than being reverted on
         // the next Apply. (#11)
         let edits = new_heads
             .iter()
@@ -251,12 +274,12 @@ pub fn reconcile(
                 let touched = old_edits
                     .iter()
                     .zip(old_heads.iter())
-                    .find(|(e, oh)| e.name == h.name && oh.name == h.name)
-                    .filter(|(e, oh)| differs(e, &baseline_edit(oh)));
-                match touched {
-                    Some((e, _)) => e.clone(),
-                    None => baseline_edit(h),
-                }
+                    .find(|(e, oh)| e.name == h.name && oh.name == h.name);
+                let live = baseline_edit(h);
+                let Some((e, oh)) = touched else { return live };
+                let mut edit = e.clone();
+                rebase(&mut edit, &baseline_edit(oh), live);
+                edit
             })
             .collect();
         Reconciled {

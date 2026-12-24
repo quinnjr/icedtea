@@ -293,7 +293,11 @@ pub fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
         let mut meets = others.iter().filter_map(|o| to.meets(o)).peekable();
         meets.peek().is_some() && meets.all(|how| how == Meets::Beside)
     })
-    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    // Of two as near, the same one whoever comes first in the list.
+    .min_by(|a, b| {
+        let by_place = || a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x));
+        distance(a).total_cmp(&distance(b)).then_with(by_place)
+    })
 }
 
 /// The candidate nearest `value` whose distance is `<= threshold`, or `None`.

@@ -383,7 +383,8 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         true => displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD),
         false => drag.start,
     };
-    if st.edits[drag.head].position != Some((nx, ny)) {
+    let edit = &st.edits[drag.head];
+    if edit.enabled && edit.position != Some((nx, ny)) {
         st.placed = None;
     }
     st.edits[drag.head].position = Some((nx, ny));
