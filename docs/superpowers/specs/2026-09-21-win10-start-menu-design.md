@@ -172,6 +172,21 @@ and Down stay in it, and Left and Right jump to the start of the next pane.
 Tab goes on from there, and the arrow keys from what Tab came to; while a search
 is typed the search box keeps the keyboard until Tab.
 
+**Selection and focus.** An app can be shown several times: as a tile, under
+"Recent" or "Most used", and in "All apps". Each of these is a row of its own.
+- There is one selection, which is one row and not an app, and only that row is
+  marked. There is one focus, and if it is on a row, that is the selection.
+- The arrow keys and Tab go through all rows in the order shown. The arrow keys
+  and letters move the selection, and the focus follows; Tab and the pointer
+  move the focus, and the selection follows. While a search is typed the
+  selection moves alone. A letter that no app begins with does nothing.
+- When the lists change, the selection stays on what Enter would open: on the
+  same row, or on another one of that app if the row is gone.
+- The menu scrolls to the selection after an arrow key, a letter that finds an
+  app, and a change of the lists, and Tab scrolls to what it comes to. The
+  pointer never scrolls to anything.
+- An app is a tile once, in the first group that has it.
+
 **No tile resizing.** `TileGroup` carries a single `size` for the whole group
 (`registry-schema/src/launcher.rs`), and there is no per-tile size anywhere in the schema, so
 a Win10-style per-tile Resize cannot be expressed without a storage change.

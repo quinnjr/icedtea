@@ -318,6 +318,8 @@ pub const SECTION_CAP: usize = 6;
 /// One derived section in the empty-query `Pinned` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSection {
+    /// [`Section::Recent`] or [`Section::MostUsed`].
+    pub section: Section,
     /// `"Recent"` or `"Most used"`.
     pub title: &'static str,
     /// Member app ids, best first.
@@ -428,9 +430,12 @@ pub struct LauncherModel {
     pub bar_top: bool,
     selected: Option<usize>,
     /// Which pane the selection is in: an app can have a row in several, and
-    /// this is the one the arrows move from and the list scrolls to.
+    /// this is the one that is marked and that the arrows move from.
     selected_pane: Section,
-    /// Counts the keys that set the selection. Each scrolls to it, though it
+    /// The node id of the row that the list was last scrolled to: where a key, or a list
+    /// that came, put the selection. The pointer is on a row that is in view.
+    shown: Option<String>,
+    /// Counts what sets `shown`. Each scrolls to it, though it
     /// may be the row it already was and the list scrolled away since.
     selections: i64,
     /// The terminal apps that need one open in: the compositor's setting, which
@@ -634,14 +639,29 @@ fn open_exit_result(status: std::process::ExitStatus, path: &str) -> Result<(), 
     }
 }
 
-/// Which visual pane a row belongs to: the pinned rail, the All-apps list,
-/// or the tiles pane. One index space orders them Pinned → All → Tiled,
-/// which is what the Left/Right pane jumps navigate.
+/// Which pane a row belongs to. One app may have a row in each, and the focus and the
+/// selection are on one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Pinned,
-    All,
     Tiled,
+    Recent,
+    MostUsed,
+    /// The list of all apps, on the home view and the A–Z one, or all results.
+    All,
+}
+
+impl Section {
+    /// What the node ids of its apps' rows begin with.
+    fn prefix(self) -> &'static str {
+        match self {
+            Section::Pinned => "pinned",
+            Section::Tiled => "tile",
+            Section::Recent => "section_recent",
+            Section::MostUsed => "section_most_used",
+            Section::All => "app",
+        }
+    }
 }
 
 impl LauncherModel {
@@ -665,6 +685,7 @@ impl LauncherModel {
             bar_top: false,
             selected: None,
             selected_pane: Section::All,
+            shown: None,
             selections: 0,
             terminal: DEFAULT_TERMINAL.to_string(),
             icons: None,
@@ -741,7 +762,8 @@ impl LauncherModel {
         *self.opened.borrow_mut() = Some(self.snapshot());
     }
 
-    /// Do `change`, which may put the rows in another order, and leave selected what is.
+    /// Do `change`, which may put the rows in another order, and leave selected what is, or
+    /// another copy of it if that one is gone.
     fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
         // What Enter opens, which the user has seen by now.
         let before = self.results();
@@ -754,7 +776,38 @@ impl LauncherModel {
         let is_it = |it: &SearchResult| Some((it.kind, it.id.clone())) == opens;
         let now = self.results().iter().position(is_it);
         self.selected = now.filter(|at| !(is_top_hit && *at == 0));
+        self.settle();
+        self.show_selected();
+    }
+
+    /// Have the selection on a row that there is: that of the same app elsewhere if its own is
+    /// gone. All of them are in the last section.
+    fn settle(&mut self) {
+        let lines = self.lines(&self.results());
+        if let Some((line, _)) = place(self, &lines) {
+            self.selected_pane = lines[line].pane;
+        }
+    }
+
+    /// Scroll to the selection, if there is one.
+    fn show_selected(&mut self) {
+        self.shown = selected_node_id(self, &self.results());
         self.selections += 1;
+    }
+
+    /// Nothing of another list is selected, nor is there anything to scroll to.
+    fn deselect(&mut self) {
+        self.selected = None;
+        self.shown = None;
+    }
+
+    /// Have the focus on the selection again after the rows were made anew, if it was: in the
+    /// search box or a menu it stays.
+    fn refocus(&self) -> Cmd<LauncherMsg> {
+        match self.search_focused || self.menu.is_some() {
+            true => Cmd::None,
+            false => self.focus_selected(),
+        }
     }
 
     /// Seed the pin/tile/recency stores from the persisted config (read
@@ -806,7 +859,7 @@ impl LauncherModel {
         }
         self.query.clear();
         self.mode = Mode::Pinned;
-        self.selected = None;
+        self.deselect();
         self.status = None;
         self.hear_of_power();
         self.logout_armed.set(false);
@@ -905,6 +958,7 @@ impl LauncherModel {
         used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         vec![
             AppSection {
+                section: Section::Recent,
                 title: "Recent",
                 ids: recent
                     .into_iter()
@@ -913,6 +967,7 @@ impl LauncherModel {
                     .collect(),
             },
             AppSection {
+                section: Section::MostUsed,
                 title: "Most used",
                 ids: used
                     .into_iter()
@@ -1016,14 +1071,15 @@ impl LauncherModel {
     }
 
     /// The keyboard's map of the view: every line a selection can be on, in
-    /// visual order. The tiles come first, then the All pane, a list with one
-    /// row a line, or, with nothing pinned, tiles itself ([`all_tiles`]). An
+    /// visual order. The tiles come first, then the sections and the All pane, lists with one
+    /// row a line. With nothing pinned the All pane is tiles itself ([`all_tiles`]), and
+    /// comes before the sections. An
     /// app can be in several panes at once, so one result index may have
     /// several places; the pane tells them apart.
     fn lines(&self, results: &[SearchResult]) -> Vec<Line> {
-        let list = |rows: &mut dyn Iterator<Item = usize>| -> Vec<Line> {
+        let list = |pane: Section, rows: &mut dyn Iterator<Item = usize>| -> Vec<Line> {
             rows.map(|i| Line {
-                pane: Section::All,
+                pane,
                 grid: false,
                 cells: vec![(0, i)],
             })
@@ -1032,6 +1088,7 @@ impl LauncherModel {
         if self.mode() == Mode::AllApps {
             // One pane, in the order the A–Z list shows it.
             return list(
+                Section::All,
                 &mut self
                     .alphabet()
                     .iter()
@@ -1040,11 +1097,20 @@ impl LauncherModel {
             );
         }
         let mut lines = self.tile_lines(results);
-        if self.mode() == Mode::Pinned && lines.is_empty() {
+        let tiled = self.mode() == Mode::Pinned && lines.is_empty();
+        if tiled {
             let all: Vec<usize> = (0..results.len()).collect();
-            return grid_lines(Section::All, 1, &all);
+            lines = grid_lines(Section::All, 1, &all);
         }
-        lines.extend(list(&mut (0..results.len())));
+        if self.query.trim().is_empty() {
+            for AppSection { section, ids, .. } in self.sections() {
+                let at = |id: &String| results.iter().position(|result| &result.id == id);
+                lines.extend(list(section, &mut ids.iter().filter_map(at)));
+            }
+        }
+        if !tiled {
+            lines.extend(list(Section::All, &mut (0..results.len())));
+        }
         lines
     }
 
@@ -1344,7 +1410,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 Mode::Results
             };
             m.query = query;
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::Typed(text) => {
@@ -1398,6 +1464,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             } else {
                 m.pins.unpin(&id);
             }
+            m.settle();
             m.save();
             m.close_menu()
         }
@@ -1411,6 +1478,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.status = Some(format!("Unknown application: {id}"));
             } else {
                 m.tiles.remove(&id);
+                m.settle();
                 m.save();
             }
             m.close_menu()
@@ -1418,13 +1486,13 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::AllAppsToggled => {
             m.mode = Mode::AllApps;
             m.query.clear();
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::BackToPinned => {
             m.mode = Mode::Pinned;
             // It named a row of the list being left.
-            m.selected = None;
+            m.deselect();
             Cmd::None
         }
         LauncherMsg::ContextMenuOpened { target, at, node } => {
@@ -1571,9 +1639,13 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                         .find(id)
                         .is_some_and(|app| app.name.to_lowercase().starts_with(&needle))
                 });
-            m.selected = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
+            let at = first.and_then(|id| m.filtered().iter().position(|app| app.id == id));
+            if at.is_none() {
+                return Cmd::None;
+            }
+            m.selected = at;
             m.selected_pane = Section::All;
-            m.selections += 1;
+            m.show_selected();
             m.focus_selected()
         }
         // The rail's Files/Settings actions (spec §1): Files opens `$HOME`
@@ -1600,7 +1672,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::ConfigCame(loaded) => {
             m.config_came(&loaded);
-            Cmd::None
+            m.refocus()
         }
         LauncherMsg::Saving(saving) => {
             m.hear_of_saving(saving);
@@ -1608,7 +1680,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         }
         LauncherMsg::StoreChanged(change) => {
             m.store_changed(&change.0, &change.1);
-            Cmd::None
+            m.refocus()
         }
         LauncherMsg::Close => m.close(),
     }
@@ -1727,7 +1799,7 @@ fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> 
         m.selected_pane = pane;
     }
     m.selected = found.map(|(_, index)| index);
-    m.selections += 1;
+    m.show_selected();
     // What is being typed goes on in the search box.
     match m.search_focused && !m.query.is_empty() {
         true => Cmd::None,
@@ -1739,8 +1811,7 @@ fn select(m: &mut LauncherModel, lines: &[Line], at: Option<(usize, usize)>) -> 
 /// or on, from line to line and, at the ends of a pane, into the next one. In
 /// a list, where there is nothing beside a row, they go to the start of the
 /// pane before or after it. The selection stays a result index (what launch
-/// and highlight address) plus the pane it is in; every occurrence of an app
-/// shares one id, so all of them light together.
+/// addresses) plus the pane it is in, whose row of the app is the one marked.
 fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
     let lines = m.lines(&m.results());
     let Some((line, cell)) = place(m, &lines) else {
@@ -2224,16 +2295,8 @@ fn pinned_content(
     if m.query.trim().is_empty() {
         for section in m.sections() {
             rows.push(section_title(section.title));
-            // A per-section id prefix: the same app can list in both sections,
-            // so a shared `"section"` prefix would still emit a duplicate id.
-            let prefix = format!("section_{}", section.title.to_lowercase().replace(' ', "_"));
-            rows.extend(
-                section
-                    .ids
-                    .iter()
-                    .filter_map(|id| m.index.find(id))
-                    .map(|entry| app_row(entry, RowKind::Section(prefix.clone()), false, None)),
-            );
+            let entries = section.ids.iter().filter_map(|id| m.index.find(id));
+            rows.extend(entries.map(|entry| app_row(m, entry, section.section, results, None)));
         }
     }
     if !tiled {
@@ -2243,7 +2306,7 @@ fn pinned_content(
         }
         let all_rows: Vec<View<LauncherMsg>> = results
             .iter()
-            .map(|result| result_row(m, result, RowKind::All, results, top))
+            .map(|result| result_row(m, result, results, top))
             .collect();
         if all_rows.is_empty() && m.mode() == Mode::Results {
             rows.push(label("Nothing found").id("launcher_nothing"));
@@ -2255,16 +2318,7 @@ fn pinned_content(
     let list = box_(Orientation::Vertical, rows)
         .id("launcher_pinned_list")
         .spacing(12);
-    content_column(
-        header,
-        scrolling(
-            m,
-            list,
-            "launcher_pinned_scroll",
-            selected_node_id(m, results),
-        ),
-    )
-    .id("launcher_pinned")
+    content_column(header, scrolling(m, list, "launcher_pinned_scroll")).id("launcher_pinned")
 }
 
 /// A flexible gap that pushes a row's other children to its edges.
@@ -2279,13 +2333,12 @@ fn content_column(header: View<LauncherMsg>, list: View<LauncherMsg>) -> View<La
         .valign(Align::Fill)
 }
 
-/// The node id of the keyboard-selected row, in the pane the selection is in:
-/// one app can have a row in all three.
+/// The node id of the selected row, in the pane the selection is in:
+/// one app can have a row in each.
 fn selected_node_id(m: &LauncherModel, results: &[SearchResult]) -> Option<String> {
     let result = results.get(m.selected?)?;
-    Some(match (result.kind, m.selected_pane) {
-        (ProviderKind::App, Section::Pinned) => format!("pinned_{}", result.id),
-        (ProviderKind::App, Section::Tiled) => format!("tile_{}", result.id),
+    Some(match result.kind {
+        ProviderKind::App => format!("{}_{}", m.selected_pane.prefix(), result.id),
         _ => result_node_id(result.kind, &result.id),
     })
 }
@@ -2301,20 +2354,16 @@ fn result_node_id(kind: ProviderKind, id: &str) -> String {
     }
 }
 
-/// `list` in a viewport filling the rest of its column, kept scrolled to the
-/// keyboard-selected result.
+/// `list` in a viewport filling the rest of its column, scrolled to the row
+/// that is [shown](LauncherModel::shown). To one that takes the focus otherwise than by the
+/// pointer it scrolls by itself.
 ///
 /// The lists are usually several pages long, so a selection that moved
 /// off-screen would look like nothing had happened.
 ///
 /// The views take turns in one scroller, so each names its content: a new
 /// view or query starts at the top.
-fn scrolling(
-    m: &LauncherModel,
-    list: View<LauncherMsg>,
-    id: &str,
-    selected: Option<String>,
-) -> View<LauncherMsg> {
+fn scrolling(m: &LauncherModel, list: View<LauncherMsg>, id: &str) -> View<LauncherMsg> {
     let scroller = scrolled_window(list)
         .id(id)
         .hscrollbar_policy(Policy::Never)
@@ -2322,8 +2371,8 @@ fn scrolling(
         .scroll_reset(&format!("{:?}:{}", m.mode(), m.query))
         .halign(Align::Fill)
         .vexpand(true);
-    match selected {
-        Some(node) => scroller.scroll_to(&node).scroll_request(m.selections),
+    match &m.shown {
+        Some(node) => scroller.scroll_to(node).scroll_request(m.selections),
         None => scroller,
     }
 }
@@ -2335,7 +2384,6 @@ fn scrolling(
 /// other panes.
 fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
     let results = m.results();
-    let selected = m.selected.and_then(|index| results.get(index));
     let header = box_(
         Orientation::Horizontal,
         [
@@ -2355,25 +2403,15 @@ fn all_apps(m: &LauncherModel) -> View<LauncherMsg> {
                 .class("section-title")
                 .halign(Align::Start),
         ];
-        group.extend(ids.iter().filter_map(|id| m.index.find(id)).map(|entry| {
-            let active = selected.is_some_and(|result| result.id == entry.id);
-            app_row(entry, RowKind::Index, active, None)
-        }));
+        let entries = ids.iter().filter_map(|id| m.index.find(id));
+        group.extend(entries.map(|entry| app_row(m, entry, Section::All, &results, None)));
         group
     }));
     let list = box_(Orientation::Vertical, rows).id("launcher_allapps");
     // Spec §2: "a single scrollable A–Z list". Its letter jump is in
     // [`root_key`], to work wherever the focus is.
-    content_column(
-        header,
-        scrolling(
-            m,
-            list,
-            "launcher_allapps_scroll",
-            selected_node_id(m, &results),
-        ),
-    )
-    .id("launcher_allapps_view")
+    content_column(header, scrolling(m, list, "launcher_allapps_scroll"))
+        .id("launcher_allapps_view")
 }
 
 /// The left rail (spec §3): a 48 px column of icon buttons at its bottom —
@@ -2433,19 +2471,18 @@ fn rail_action(id: &str, name: &str, icon: &str, msg: LauncherMsg) -> View<Launc
         .on_click(msg)
 }
 
-/// One app as a tile a column wide, in the pane `prefix` names.
+/// One app as a tile a column wide, in this pane.
 fn app_tile(
     m: &LauncherModel,
-    prefix: &str,
+    section: Section,
     entry: &DesktopEntry,
     results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
     let mut tile = entry_button(
-        prefix,
-        stable_key(&format!("{prefix}:{}", entry.id)),
+        section,
         entry,
-        tile_content(prefix, entry, 1),
+        tile_content(section.prefix(), entry, 1),
         MenuTarget::App {
             id: entry.id.clone(),
         },
@@ -2456,7 +2493,7 @@ fn app_tile(
     if top == Some(entry.id.as_str()) {
         tile = tile.class("suggested-action");
     }
-    if m.selected_for(ProviderKind::App, &entry.id, results) {
+    if m.is_selected(section, ProviderKind::App, &entry.id, results) {
         tile = tile.class("active");
     }
     tile
@@ -2468,7 +2505,7 @@ fn all_tiles(m: &LauncherModel, results: &[SearchResult], top: Option<&str>) -> 
     let tiles = results
         .iter()
         .filter_map(|result| m.index.find(&result.id))
-        .map(|entry| app_tile(m, "app", entry, results, top))
+        .map(|entry| app_tile(m, Section::All, entry, results, top))
         .collect();
     pack_tiles(
         "launcher_all".to_string(),
@@ -2488,7 +2525,7 @@ fn pinned_tiles(
         .iter()
         .filter(|result| result.kind == ProviderKind::App && m.pins.is_pinned(&result.id))
         .filter_map(|result| m.index.find(&result.id))
-        .map(|entry| app_tile(m, "pinned", entry, results, top))
+        .map(|entry| app_tile(m, Section::Pinned, entry, results, top))
         .collect();
     pack_tiles(
         "launcher_pinned_rows".to_string(),
@@ -2522,7 +2559,7 @@ fn tiles_pane(
                     tile_row(
                         entry,
                         group.size,
-                        m.selected_for(ProviderKind::App, &entry.id, results),
+                        m.is_selected(Section::Tiled, ProviderKind::App, &entry.id, results),
                     )
                 })
                 .collect();
@@ -2609,28 +2646,6 @@ fn pack_tiles(
         .id(&grid_id)
         .spacing(TILE_GAP_PX)
         .halign(Align::Fill)
-}
-
-/// Where a row renders: the id prefix keeps probe ids unique across panes.
-#[derive(Clone)]
-enum RowKind {
-    All,
-    /// A row of the A–Z list: an `All` row with the whole column to itself.
-    Index,
-    /// A row inside a derived section. The prefix is per-section
-    /// (`section_recent` / `section_most_used`) because the same app
-    /// can list in both sections: one shared `"section"` prefix would still
-    /// emit a duplicate node id on the empty-query view.
-    Section(String),
-}
-
-impl RowKind {
-    /// How much of an app's name the row shows; see [`row_text`].
-    fn max_chars(&self) -> usize {
-        match self {
-            RowKind::All | RowKind::Index | RowKind::Section(_) => WIDE_ROW_CHARS,
-        }
-    }
 }
 
 /// Characters of a name a row with the content column to itself shows.
@@ -2734,12 +2749,8 @@ pub(crate) fn entry_icon(prefix: &str, entry: &DesktopEntry, px: i32) -> View<La
 
 /// A list row's content: the 24 px icon, then the name. The second value is
 /// the name as shown.
-fn row_content(
-    prefix: &str,
-    entry: &DesktopEntry,
-    max_chars: usize,
-) -> (View<LauncherMsg>, Vec<String>) {
-    let shown = row_text(&entry.name, max_chars);
+fn row_content(prefix: &str, entry: &DesktopEntry) -> (View<LauncherMsg>, Vec<String>) {
+    let shown = row_text(&entry.name, WIDE_ROW_CHARS);
     let content = row_box(vec![
         entry_icon(prefix, entry, ROW_ICON_PX),
         label(&shown).valign(Align::Center),
@@ -2790,8 +2801,7 @@ fn tile_content(prefix: &str, entry: &DesktopEntry, span: u32) -> (View<Launcher
 /// prop, so the icon can lead), so `ButtonC` sets neither `.text-button` nor `.image-button`: the `.launcher-entry` class is what
 /// the launcher sheet styles instead.
 fn entry_button(
-    prefix: &str,
-    key: u64,
+    section: Section,
     entry: &DesktopEntry,
     (content, shown): (View<LauncherMsg>, Vec<String>),
     target: MenuTarget,
@@ -2801,19 +2811,15 @@ fn entry_button(
         kind: ProviderKind::App,
         id: entry.id.clone(),
     };
-    let node = format!("{prefix}_{id}");
-    let pane = match prefix {
-        "pinned" => Section::Pinned,
-        "tile" => Section::Tiled,
-        _ => Section::All,
-    };
+    let node = format!("{}_{id}", section.prefix());
     let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
     in_full(button_from(content), &shown, &entry.name)
         .class("launcher-entry")
-        .key(key)
+        // Several panes share one parent and may list the same app.
+        .key(stable_key(&format!("{}:{id}", section.prefix())))
         .id(&node)
         .on_focus_in(LauncherMsg::RowFocused(
-            pane,
+            section,
             ProviderKind::App,
             entry.id.clone(),
         ))
@@ -2836,21 +2842,16 @@ fn entry_button(
 /// One app row: an [`entry_button`] with the pane's id prefix, plus the
 /// top-hit and keyboard-selection classes.
 fn app_row(
+    m: &LauncherModel,
     entry: &DesktopEntry,
-    kind: RowKind,
-    selected: bool,
+    section: Section,
+    results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let prefix = match &kind {
-        RowKind::All | RowKind::Index => "app",
-        RowKind::Section(prefix) => prefix.as_str(),
-    };
     let mut row = entry_button(
-        prefix,
-        // Both derived sections share one parent and may list the same app.
-        stable_key(&format!("{prefix}:{}", entry.id)),
+        section,
         entry,
-        row_content(prefix, entry, kind.max_chars()),
+        row_content(section.prefix(), entry),
         MenuTarget::App {
             id: entry.id.clone(),
         },
@@ -2858,25 +2859,24 @@ fn app_row(
     if top == Some(entry.id.as_str()) {
         row = row.class("suggested-action");
     }
-    if selected {
+    if m.is_selected(section, ProviderKind::App, &entry.id, results) {
         row = row.class("active");
     }
     row
 }
 
-/// Render one result in a pane: an app result uses its row button; a
+/// Render one result in the All pane: an app result uses its row button; a
 /// settings or file result uses a plain activation button.
 fn result_row(
     m: &LauncherModel,
     result: &SearchResult,
-    kind: RowKind,
     results: &[SearchResult],
     top: Option<&str>,
 ) -> View<LauncherMsg> {
-    let selected = m.selected_for(result.kind, &result.id, results);
+    let selected = m.is_selected(Section::All, result.kind, &result.id, results);
     match result.kind {
         ProviderKind::App => match m.index.find(&result.id) {
-            Some(entry) => app_row(entry, kind, selected, top),
+            Some(entry) => app_row(m, entry, Section::All, results, top),
             None => label(&result.title),
         },
         ProviderKind::Settings => result_button("settings", result, selected, top),
@@ -2936,8 +2936,7 @@ fn result_button(
 
 /// One tile: an [`entry_button`] carrying the group-size width, the app id
 /// as its drag payload, a `text/plain` drop target, and the
-/// keyboard-selection class so a pane jump into the tiles pane lights the
-/// tile, not just its All twin.
+/// keyboard-selection class, which its All twin has not then.
 ///
 /// Left-click launches and right-click opens the tile's context menu through
 /// the same handlers an app row uses (with a `Tile` target); a drag's
@@ -2953,8 +2952,7 @@ fn tile_row(entry: &DesktopEntry, size: u32, selected: bool) -> View<LauncherMsg
     let source = entry.id.clone();
     let target = entry.id.clone();
     let mut row = entry_button(
-        "tile",
-        stable_key(&format!("tile:{}", entry.id)),
+        Section::Tiled,
         entry,
         tile_content("tile", entry, span),
         MenuTarget::Tile {
@@ -3120,15 +3118,21 @@ impl LauncherModel {
         selected_node_id(self, &self.results()).map_or(Cmd::None, Cmd::FocusId)
     }
 
-    /// True when the `(kind, id)` row is the keyboard-selected one of
+    /// True when the `(kind, id)` row in `section` is the selected one of
     /// `results`. The kind is part of the match because the merged result
     /// list mixes apps, settings pages and files, and Up/Down select across
     /// all three: a settings or file row must light when the keyboard lands
     /// on it, exactly as Enter activates it.
-    fn selected_for(&self, kind: ProviderKind, id: &str, results: &[SearchResult]) -> bool {
-        self.selected
-            .and_then(|i| results.get(i))
-            .is_some_and(|result| result.kind == kind && result.id == id)
+    fn is_selected(
+        &self,
+        section: Section,
+        kind: ProviderKind,
+        id: &str,
+        results: &[SearchResult],
+    ) -> bool {
+        let selected = self.selected.and_then(|i| results.get(i));
+        let is_it = selected.is_some_and(|result| result.kind == kind && result.id == id);
+        is_it && self.selected_pane == section
     }
 }
 
@@ -3499,6 +3503,9 @@ fn run_surface(
     let _ = done.send(());
     notify();
 }
+
+#[cfg(test)]
+mod focus_model;
 
 #[cfg(test)]
 mod tests {

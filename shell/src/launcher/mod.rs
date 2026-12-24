@@ -406,16 +406,24 @@ impl TileStore {
     }
 
     /// Restore one persisted group whole (config seeding): replaces any
-    /// group of the same name, keeping its stored tile `size`.
+    /// group of the same name, keeping its stored tile `size`. An app is a tile once, in
+    /// the first group that has it.
     pub fn ingest(&mut self, group: &str, ids: &[String], size: u32) {
+        let others = self.groups.iter().filter(|slot| slot.name != group);
+        let mut members: Vec<String> = Vec::new();
+        for id in ids {
+            if !members.contains(id) && !others.clone().any(|slot| slot.ids.contains(id)) {
+                members.push(id.clone());
+            }
+        }
         if let Some(slot) = self.groups.iter_mut().find(|slot| slot.name == group) {
-            slot.ids = ids.to_vec();
+            slot.ids = members;
             slot.size = size;
             return;
         }
         self.groups.push(TileGroup {
             name: group.to_string(),
-            ids: ids.to_vec(),
+            ids: members,
             size,
         });
     }
