@@ -136,6 +136,10 @@ impl Store {
                     Ok(false) => with_tables(InMemoryBackend::new(), Tables::New),
                     _ => copy_of(db_path),
                 };
+                // Of one that was only begun there is nothing.
+                let was_found = std::fs::metadata(db_path).is_ok_and(|file| file.len() > 0);
+                let path = db_path.display();
+                tracing::warn!(%path, %err, was_found, "nothing can be stored for now");
                 (copy.map_err(|_| err)?, true)
             }
             Err(err) => return Err(err),
@@ -361,20 +365,28 @@ impl Store {
         Ok((self.finish(write)?, removed.into_iter().collect()))
     }
 
-    /// Commit `write` under the next number. If that fails, what is read from then on decides
-    /// whether it is stored: it may have failed only after all of it was written.
+    /// Commit `write` under the next number.
     fn finish(&self, write: redb::WriteTransaction) -> Result<Commit, RegistryError> {
         let seq = bump_seq(&write)?;
+        self.write_out(write, || Ok(self.seq()? == seq))?;
+        Ok(Commit { seq })
+    }
+
+    /// Commit `write`. If that fails, what is read from then on decides whether it `is_stored`:
+    /// it may have failed only after all of it was written.
+    fn write_out(
+        &self,
+        write: redb::WriteTransaction,
+        is_stored: impl FnOnce() -> Result<bool, RegistryError>,
+    ) -> Result<(), RegistryError> {
         let Err(err) = write.commit() else {
-            return Ok(Commit { seq });
+            return Ok(());
         };
-        match self.seq() {
-            Ok(now) if now == seq => {
-                tracing::warn!(%err, "stored, but the disk may not keep it");
-                Ok(Commit { seq })
-            }
-            _ => Err(storage_err(err)),
+        if is_stored() != Ok(true) {
+            return Err(storage_err(err));
         }
+        tracing::warn!(%err, "stored, but the disk may not keep it");
+        Ok(())
     }
 
     /// Remove one key (reverting it to its default).
@@ -489,7 +501,14 @@ impl Store {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             table.insert(path, bytes).map_err(storage_err)?;
         }
-        write.commit().map_err(storage_err)
+        self.write_out(write, || {
+            let table = self
+                .begin_read()?
+                .open_table(DB_KEYS)
+                .map_err(storage_err)?;
+            let stored = table.get(path).map_err(storage_err)?;
+            Ok(stored.is_some_and(|stored| stored.value() == bytes))
+        })
     }
 
     /// Whether someone chose what `path` is: it is set, or was put back to its
@@ -541,7 +560,14 @@ impl Store {
         if version.is_some() {
             write.delete_table(DB_RESET).map_err(storage_err)?;
         }
-        write.commit().map_err(storage_err)
+        self.write_out(write, || {
+            for step in steps {
+                if !self.is_done(step)? {
+                    return Ok(false);
+                }
+            }
+            Ok(version.is_none() || self.schema_version()? == version)
+        })
     }
 
     /// Whether [`Self::mark_done`] was called for `step`.
@@ -859,6 +885,25 @@ mod tests {
             }
         }
         assert_eq!(store.get(path), Ok(None));
+        // These have no number.
+        store.set_raw(path, &[250, 0]).unwrap();
+        for (fails, is_stored) in [("write", false), ("sync", true)] {
+            for bytes in [&[250, 1][..], &[250, 2]] {
+                FAILS.set(Some(fails));
+                assert_eq!(store.set_raw(path, bytes).is_ok(), is_stored, "{fails}");
+            }
+            for (step, version) in [(Some("one"), None), (None, Some(1)), (Some("two"), Some(2))] {
+                FAILS.set(Some(fails));
+                let done = store.mark_done(step.as_slice(), version);
+                assert_eq!(done.is_ok(), is_stored, "{fails}: {step:?} {version:?}");
+            }
+        }
+        assert!(matches!(
+            store.get(path),
+            Err(RegistryError::Corrupt { .. })
+        ));
+        assert_eq!(store.is_done("two"), Ok(true));
+        assert_eq!(store.schema_version(), Ok(Some(2)));
     }
 
     /// The disk was made read-only after errors, or has no room for the first file: what is there
@@ -1008,8 +1053,8 @@ mod tests {
 
     /// Nothing is written at a start with nothing to change, and nothing of ours is kept by the
     /// disk. What redb syncs by itself is counted here, so that a new version of it which takes
-    /// more is seen: it marks the file as in use, and repairs one that was not closed, which is
-    /// each, as the daemon ends with the session.
+    /// more is seen: it marks the file as in use, and repairs one that was not closed, as after
+    /// a crash.
     // Mutation check: commit the tables each time.
     #[test]
     fn a_start_syncs_only_what_redb_does_by_itself() {

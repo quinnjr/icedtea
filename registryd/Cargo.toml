@@ -12,6 +12,7 @@ path = "src/main.rs"
 icedtea-registry = { path = "../registry" }
 icedtea-registry-schema = { path = "../registry-schema" }
 crossbeam-channel.workspace = true
+signal-hook = "0.4"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

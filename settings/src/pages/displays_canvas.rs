@@ -145,6 +145,14 @@ pub fn hit_test(rects: &[Rect], view: &View, px: f64, py: f64) -> Option<usize> 
 /// wins per axis; axes snap independently. When nothing is close enough the
 /// dragged position is passed through (rounded).
 pub fn snap(dragged: Rect, others: &[Rect], threshold: f64) -> (i32, i32) {
+    let (x_candidates, y_candidates) = candidates(dragged, others);
+    let snapped_x = nearest_within(dragged.x, &x_candidates, threshold).unwrap_or(dragged.x);
+    let snapped_y = nearest_within(dragged.y, &y_candidates, threshold).unwrap_or(dragged.y);
+    (snapped_x.round() as i32, snapped_y.round() as i32)
+}
+
+/// Where [`snap`] would have the left and the top edge of `dragged`.
+fn candidates(dragged: Rect, others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
     let mut x_candidates = vec![0.0_f64];
     let mut y_candidates = vec![0.0_f64];
     for o in others {
@@ -159,9 +167,66 @@ pub fn snap(dragged: Rect, others: &[Rect], threshold: f64) -> (i32, i32) {
         y_candidates.push(o.y + o.h);
         y_candidates.push(o.y - dragged.h);
     }
-    let snapped_x = nearest_within(dragged.x, &x_candidates, threshold).unwrap_or(dragged.x);
-    let snapped_y = nearest_within(dragged.y, &y_candidates, threshold).unwrap_or(dragged.y);
-    (snapped_x.round() as i32, snapped_y.round() as i32)
+    (x_candidates, y_candidates)
+}
+
+/// The outputs `all` once the one `at` has another size: those beyond its right edge or its
+/// lower one go along with that edge, and all others stay. One that this puts over another, or
+/// next to none, goes where [`snap`] would have it, as near as there is room.
+///
+/// An output has whole pixels, and so have these.
+pub fn resized(all: &[Rect], at: usize, width: f64, height: f64) -> Vec<Rect> {
+    let whole = |r: &Rect| Rect::new(r.x, r.y, r.w.floor(), r.h.floor());
+    let before: Vec<Rect> = all.iter().map(whole).collect();
+    let mut now = before.clone();
+    let was = before[at];
+    (now[at].w, now[at].h) = (width.floor(), height.floor());
+    let (wider, higher) = (now[at].w - was.w, now[at].h - was.h);
+    for rect in &mut now {
+        if rect.x >= was.x + was.w {
+            rect.x += wider;
+        }
+        if rect.y >= was.y + was.h {
+            rect.y += higher;
+        }
+    }
+    // The one that the user looks at is the last to move.
+    for i in (0..all.len()).filter(|i| *i != at).chain([at]) {
+        let others = |all: &[Rect]| [&all[..i], &all[i + 1..]].concat();
+        if fits(&before[i], &others(&before)) && !fits(&now[i], &others(&now)) {
+            now[i] = nearest_fit(now[i], &others(&now)).unwrap_or(now[i]);
+        }
+    }
+    now
+}
+
+/// Whether `rect` lies over none of `others`, and next to one of them, if there are any.
+fn fits(rect: &Rect, others: &[Rect]) -> bool {
+    // How far the two reach into each other; less than 0 is a gap.
+    let shares = |o: &Rect| {
+        (
+            (rect.x + rect.w).min(o.x + o.w) - rect.x.max(o.x),
+            (rect.y + rect.h).min(o.y + o.h) - rect.y.max(o.y),
+        )
+    };
+    let is_over = |o| matches!(shares(o), (x, y) if x > 0.0 && y > 0.0);
+    let is_next = |o| matches!(shares(o), (x, y) if (x == 0.0 && y > 0.0) || (y == 0.0 && x > 0.0));
+    !others.iter().any(is_over) && (others.is_empty() || others.iter().any(is_next))
+}
+
+fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
+    let (xs, ys) = candidates(rect, others);
+    let ys = &ys;
+    let all = xs.iter().flat_map(|x| {
+        ys.iter().map(|y| Rect {
+            x: *x,
+            y: *y,
+            ..rect
+        })
+    });
+    let distance = |to: &Rect| (to.x - rect.x).hypot(to.y - rect.y);
+    all.filter(|to| fits(to, others))
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 /// The candidate nearest `value` whose distance is `<= threshold`, or `None`.
@@ -283,6 +348,142 @@ mod tests {
             (2420, 600),
             "nothing within threshold: pass-through"
         );
+    }
+
+    /// The outputs before, which of them gets which size, and the places then.
+    // Mutation checks: leave out either axis, or have all move; take one that begins before the
+    // edge along; leave one that lies over another, or next to none; move one that did so
+    // before; count parts of a pixel.
+    #[test]
+    fn the_neighbours_go_along_with_the_edge_of_an_output() {
+        type Size = (f64, f64);
+        type At = (i32, i32);
+        type Case = (&'static str, &'static [(At, Size)], Size, &'static [At]);
+        const HD: Size = (1920.0, 1080.0);
+        const HALF: Size = (960.0, 540.0);
+        const UPRIGHT: Size = (1080.0, 1920.0);
+        // It is the first one of them that gets the size.
+        let cases: [Case; 17] = [
+            ("alone", &[((0, 0), HD)], HALF, &[(0, 0)]),
+            (
+                "the same",
+                &[((0, 0), HD), ((1920, 0), HD)],
+                HD,
+                &[(0, 0), (1920, 0)],
+            ),
+            (
+                "smaller",
+                &[((0, 0), HD), ((1920, 0), HD)],
+                HALF,
+                &[(0, 0), (960, 0)],
+            ),
+            (
+                "larger",
+                &[((0, 0), HALF), ((960, 0), HD)],
+                HD,
+                &[(0, 0), (1920, 0)],
+            ),
+            (
+                "a row",
+                &[((0, 0), HD), ((1920, 0), HD), ((3840, 0), HD)],
+                HALF,
+                &[(0, 0), (960, 0), (2880, 0)],
+            ),
+            (
+                "below",
+                &[((0, 0), HD), ((0, 1080), HD)],
+                HALF,
+                &[(0, 0), (0, 540)],
+            ),
+            (
+                "turned",
+                &[((0, 0), HD), ((1920, 0), HD)],
+                UPRIGHT,
+                &[(0, 0), (1080, 0)],
+            ),
+            (
+                "right and below",
+                &[((0, 0), HD), ((1920, 0), HALF), ((0, 1080), HALF)],
+                HALF,
+                &[(0, 0), (960, 0), (0, 540)],
+            ),
+            // Its right edge moves, and not the one that they share.
+            (
+                "on the left",
+                &[((1920, 0), HD), ((0, 0), HD)],
+                HALF,
+                &[(1920, 0), (0, 0)],
+            ),
+            // The right one reaches further down than the first now, to where the lower one goes.
+            (
+                "over another",
+                &[((0, 0), HD), ((0, 1080), HD), ((1920, 0), HD)],
+                HALF,
+                &[(0, 0), (0, 1080), (960, 0)],
+            ),
+            // It was next to the lower end, which is gone.
+            (
+                "next to none",
+                &[((0, 0), HD), ((1920, 1000), HD)],
+                HALF,
+                &[(0, 0), (960, 0)],
+            ),
+            // The user has them like this.
+            (
+                "mirrored",
+                &[((0, 0), HD), ((0, 0), HD)],
+                HALF,
+                &[(0, 0), (0, 0)],
+            ),
+            (
+                "apart",
+                &[((0, 0), HD), ((2000, 0), HD)],
+                HALF,
+                &[(0, 0), (1040, 0)],
+            ),
+            (
+                "apart below",
+                &[((0, 0), HD), ((0, 1200), HD)],
+                HALF,
+                &[(0, 0), (0, 660)],
+            ),
+            (
+                "aside",
+                &[((0, 0), HD), ((100, 1080), HD)],
+                HALF,
+                &[(0, 0), (100, 540)],
+            ),
+            // The others are next to each other yet.
+            (
+                "left alone",
+                &[((0, 0), HD), ((1920, 1000), HD), ((3840, 1000), HD)],
+                HALF,
+                &[(0, 1000), (960, 1000), (2880, 1000)],
+            ),
+            // 1920 / 1.75 and 1080 / 1.75.
+            (
+                "parts of a pixel",
+                &[((0, 0), (1097.142, 617.142)), ((1097, 0), HD)],
+                (1280.5, 720.9),
+                &[(0, 0), (1280, 0)],
+            ),
+        ];
+        for (name, before, (width, height), places) in cases {
+            let rects = before.iter().map(|((x, y), (w, h))| {
+                let (x, y) = (f64::from(*x), f64::from(*y));
+                Rect::new(x, y, *w, *h)
+            });
+            let mut rects: Vec<Rect> = rects.collect();
+            for turned in 0..rects.len().min(2) {
+                let at = (rects.len() - turned) % rects.len();
+                let mut now = resized(&rects, at, width, height);
+                now.rotate_left(at);
+                let place = |r: &Rect| (r.x.round() as i32, r.y.round() as i32);
+                let now: Vec<At> = now.iter().map(place).collect();
+                assert_eq!(now, places, "{name}, the changed one at {at}");
+                rects.rotate_left(1);
+            }
+        }
     }
 
     #[test]

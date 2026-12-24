@@ -24,7 +24,7 @@ use icedtea_registry_schema::power::{self, Policy};
 use icedtea_session::flow::{LOCKING, LockFlow};
 use icedtea_session::idle;
 use icedtea_session::logind::{self, Logind, ZbusLogind, resolve_session};
-use icedtea_session::notice::{self, Trouble};
+use icedtea_session::notice::{self, Trouble, Undone};
 use icedtea_session::service::{
     self, Claim, SESSION_BUS_NAME, SESSION_IFACE, SESSION_PATH, SharedLogind, SharedWm,
 };
@@ -96,6 +96,8 @@ fn call_session(member: &'static str) -> ExitCode {
 /// Any request but one for a lock. It holds until its [`Expiry`], which whoever carries it out
 /// looks at, so there is nothing to take back here. The session itself is the compositor's to
 /// end, which is asked without the daemon in between.
+///
+/// By whatever way it was asked for, the user is told here if it is not done.
 fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
     let until = Expiry::of_now();
     let whom = match member {
@@ -108,26 +110,41 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
     };
     drop(waits);
     // Who hung until then does not do it any more when it goes on.
-    let mut code = SESSION_CLI_GAVE_UP;
-    match answer {
+    let undone = match answer {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(err)) => {
             tracing::error!(%err, member, "no success");
-            let zbus::Error::MethodError(name, ..) = err else {
-                return ExitCode::FAILURE;
-            };
-            code = match name.as_str() {
-                "org.freedesktop.DBus.Error.TimedOut" => SESSION_CLI_GAVE_UP,
-                service::NO_ANSWER => SESSION_CLI_NO_ANSWER,
-                _ => return ExitCode::FAILURE,
-            };
+            match err {
+                zbus::Error::MethodError(name, why, _) => match name.as_str() {
+                    "org.freedesktop.DBus.Error.TimedOut" => Undone::GivenUp,
+                    // The compositor has ended, and the session with it.
+                    "org.freedesktop.DBus.Error.NoReply" if member == "Quit" => {
+                        return ExitCode::SUCCESS;
+                    }
+                    // The daemon has ended. It may have passed it on before.
+                    service::NO_ANSWER | "org.freedesktop.DBus.Error.NoReply" => Undone::Unknown,
+                    "org.freedesktop.DBus.Error.ServiceUnknown" => {
+                        Undone::Failed("Nobody is there to do it.".to_string())
+                    }
+                    _ => Undone::Failed(why.unwrap_or(name.to_string())),
+                },
+                _ => Undone::Failed(err.to_string()),
+            }
         }
-        Err(_) => tracing::error!(member, "no answer in time; given up"),
-    }
-    if let Err(err) = notice::tell_no_answer(member, code == SESSION_CLI_NO_ANSWER) {
+        Err(_) => {
+            tracing::error!(member, "no answer in time; given up");
+            Undone::GivenUp
+        }
+    };
+    let code = match undone {
+        Undone::GivenUp => ExitCode::from(SESSION_CLI_GAVE_UP),
+        Undone::Unknown => ExitCode::from(SESSION_CLI_NO_ANSWER),
+        Undone::Failed(_) => ExitCode::FAILURE,
+    };
+    if let Err(err) = notice::tell_undone(member, undone) {
         tracing::error!(%err, "cannot tell the user");
     }
-    ExitCode::from(code)
+    code
 }
 
 /// Have the session locked. The request stays until there is an answer, or the daemon is gone:

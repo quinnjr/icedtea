@@ -357,13 +357,22 @@ fn open_record() -> std::io::Result<(File, String)> {
     Ok((file, String::from_utf8_lossy(&last).into_owned()))
 }
 
-/// Tell the user that the request for `member`, which is not for a lock, is over, or that nobody
-/// says so if it `may_happen` still.
+/// What becomes of a request that was not carried out, as far as anybody knows.
+pub enum Undone {
+    /// Nobody had it in time, and nobody does it any more.
+    GivenUp,
+    /// It may still happen: whoever has it does not say.
+    Unknown,
+    /// It was refused, or did not work. This is why.
+    Failed(String),
+}
+
+/// Tell the user what became of the request for `member`, which is not for a lock.
 ///
 /// # Errors
 ///
 /// When there is no notification daemon, or it does not answer.
-pub fn tell_no_answer(member: &str, may_happen: bool) -> zbus::Result<()> {
+pub fn tell_undone(member: &str, undone: Undone) -> zbus::Result<()> {
     let name = match member {
         "PowerOff" => "Shut down",
         "Reboot" => "Restart",
@@ -371,16 +380,21 @@ pub fn tell_no_answer(member: &str, may_happen: bool) -> zbus::Result<()> {
         "Hibernate" => "Hibernate",
         _ => "Log out",
     };
-    let (title, text) = match may_happen {
-        true => (format!("No answer to {name} yet"), "It may still happen."),
-        false => (
+    // The menu says the same: see `power_failure` in the shell.
+    let (title, text) = match undone {
+        Undone::GivenUp => (
             format!("{name} was given up"),
-            "There was no answer in time. Ask again if you still want it.",
+            "There was no answer in time. Ask again if you still want it.".to_string(),
         ),
+        Undone::Unknown => (
+            format!("No answer to {name}"),
+            "It may still happen. Ask again if it does not.".to_string(),
+        ),
+        Undone::Failed(why) => (format!("Could not {name}"), why),
     };
     let note = Note {
         title,
-        text: text.to_string(),
+        text,
         stays: false,
     };
     show(&open()?, Some(note), 0).map(|_| ())

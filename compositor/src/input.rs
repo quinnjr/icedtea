@@ -307,6 +307,11 @@ impl DragMachine {
         *self.position.insert((pointer.0 - dx, pointer.1 - dy))
     }
 
+    /// Where on the window the pointer has it.
+    pub fn grab_offset(&self) -> (i32, i32) {
+        self.grab_offset
+    }
+
     /// Where `window_id` is shown while it is dragged. The model has it at its old place until
     /// it is let go of, and so nobody has to be told of each step.
     pub fn position_of(&self, window_id: WindowId) -> Option<(i32, i32)> {
@@ -421,6 +426,11 @@ impl ResizeMachine {
 
     pub fn window_id(&self) -> Option<WindowId> {
         self.window_id
+    }
+
+    /// The window that is resized, and what it had before.
+    pub fn start(&self) -> Option<(WindowId, Rectangle)> {
+        Some((self.window_id?, self.start_geometry))
     }
 
     /// The geometry the window should have with the pointer at `pointer`,

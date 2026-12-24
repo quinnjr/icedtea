@@ -197,8 +197,13 @@ fn apply_reloads_the_running_compositor() {
         .expect("subscribe to ConfigReloaded");
     let (sig_tx, sig_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Some(Ok(msg)) = iter.next() {
-            let _ = sig_tx.send(msg.body().deserialize::<(u64, Appearance)>());
+        while let Some(Ok(msg)) = iter.next() {
+            if sig_tx
+                .send(msg.body().deserialize::<(u64, Appearance)>())
+                .is_err()
+            {
+                return;
+            }
         }
     });
 
@@ -220,18 +225,24 @@ fn apply_reloads_the_running_compositor() {
         "ReloadConfig must reach the compositor subprocess"
     );
 
-    // assert a ConfigReloaded arrives with appearance.palette.accent == new
-    let (seq, appearance) = sig_rx
-        .recv_timeout(SIGNAL_TIMEOUT)
-        .unwrap_or_else(|_| panic!("no ConfigReloaded signal arrived within {SIGNAL_TIMEOUT:?}"))
-        .expect("ConfigReloaded body did not deserialize as (u64, Appearance)");
-    assert!(
-        seq > 0,
-        "seq should be a real post-boot sequence number, got {seq}"
-    );
-    assert_eq!(
-        appearance.palette.accent, NEW_ACCENT,
-        "ConfigReloaded must carry the NEW accent, not the default -- a no-op reload or a \
-         dropped write would leave this at the default #89b4fa instead"
-    );
+    // assert a ConfigReloaded arrives with appearance.palette.accent == new. One with the old
+    // accent may come first: the compositor reads the settings once more after its start.
+    let deadline = Instant::now() + SIGNAL_TIMEOUT;
+    let mut last = None;
+    while last.as_deref() != Some(NEW_ACCENT) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (seq, appearance) = sig_rx
+            .recv_timeout(left)
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no ConfigReloaded with {NEW_ACCENT} within {SIGNAL_TIMEOUT:?}, last {last:?}"
+                )
+            })
+            .expect("ConfigReloaded body did not deserialize as (u64, Appearance)");
+        assert!(
+            seq > 0,
+            "seq should be a real post-boot sequence number, got {seq}"
+        );
+        last = Some(appearance.palette.accent);
+    }
 }

@@ -751,6 +751,29 @@ struct Opening {
     fullscreen: bool,
 }
 
+/// What of a window decides where it is, as long as the pointer holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    id: WindowId,
+    geometry: Rectangle,
+    workspace: u32,
+    is_visible: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    is_snapped: bool,
+}
+
+/// What a maximized or snapped window was before it was dragged off its place.
+#[derive(Clone, Copy)]
+struct Loosened {
+    was: Held,
+    maximized_from: Option<Rectangle>,
+    snapped_from: Option<Rectangle>,
+}
+
+/// How far the pointer has to go until a maximized or snapped window follows it.
+const LOOSEN_AFTER: i32 = 8;
+
 pub struct State {
     pub window_manager: WindowManager,
     pub config: Config,
@@ -828,6 +851,11 @@ pub struct State {
     /// resize request will start one again once task 5 wires the inbound
     /// half of that protocol back up.
     pub resize: input::ResizeMachine,
+    /// The window that is dragged or resized, as it was taken hold of; see
+    /// [`Self::end_stale_grab`].
+    held: Option<Held>,
+    /// Set by the drag that is under way, if it had to: see [`Self::loosen`].
+    loosened: Option<Loosened>,
     /// Set by `apply_action("quit")`; the event loop (task 5 reintroduces
     /// one) checks this each iteration and calls `stop()` once true.
     pub quitting: bool,
@@ -1616,6 +1644,8 @@ impl State {
             alt_tab: input::AltTabMachine::new(),
             drag: input::DragMachine::new(),
             resize: input::ResizeMachine::new(),
+            held: None,
+            loosened: None,
             quitting: false,
             session_locked: false,
             lock_screen: Default::default(),
@@ -1948,11 +1978,11 @@ impl State {
                     runtime.set_rect_size(id, rect.width, rect.height);
                 }
                 None => {
-                    if let Ok(id) =
-                        runtime.add_rect_in_band(wlr::Band::Overlay, rect.width, rect.height, color)
-                    {
+                    let band = wlr::Band::Toplevel;
+                    if let Ok(id) = runtime.add_rect_in_band(band, rect.width, rect.height, color) {
                         runtime.set_rect_position(id, rect.x, rect.y);
                         self.snap_preview_rect = Some(id);
+                        self.restack_snap_preview();
                     }
                 }
             },
@@ -1961,6 +1991,24 @@ impl State {
                     runtime.remove_rect(id);
                 }
             }
+        }
+    }
+
+    /// Put the preview of a snap right below the window that is dragged. The windows stay in
+    /// their order.
+    fn restack_snap_preview(&mut self) {
+        let runtime = self.wayland.runtime();
+        let (Some(rect), Some(dragged)) = (self.snap_preview_rect, self.drag.window_id()) else {
+            return;
+        };
+        if let Some(runtime) = runtime {
+            runtime.raise_rect(rect);
+        }
+        let painted = self.window_manager.painted_windows().map(|w| w.id);
+        let mut above: Vec<WindowId> = painted.take_while(|id| *id != dragged).collect();
+        above.push(dragged);
+        for id in above.into_iter().rev() {
+            self.raise(id);
         }
     }
 
@@ -3330,6 +3378,7 @@ impl State {
     /// `forget_window` calls `sync_focus_change(None)` explicitly for exactly
     /// that reason.
     pub fn sync_window_to_scene(&mut self, id: WindowId) {
+        self.end_stale_grab();
         // While the session is locked, the crate already refuses normal
         // toplevel focus and routes input to lock surfaces only (see
         // `session_locked`'s doc); suspend this model's own layout/focus
@@ -4007,6 +4056,7 @@ impl State {
                 self.raise(id);
             }
             self.sync_hidden_bars();
+            self.restack_snap_preview();
         }
     }
 
@@ -4062,6 +4112,7 @@ impl State {
         self.fullscreen_saved_geometry.remove(&id);
         self.snap_saved_geometry.remove(&id);
         self.maximized_saved_geometry.remove(&id);
+        self.end_stale_grab();
         // The scene nodes went with `wayland.forget` above; this is their
         // CPU-side memo, and a window's title pixels must not outlive it
         // (ids are never reused, so a stale entry would simply leak).
@@ -6773,8 +6824,7 @@ impl State {
         // genuine window-relative offset.
         let action = self.decoration_action_for(id, pointer)?;
         if action == crate::decoration::DecorationAction::Move {
-            let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-            self.drag.begin(id, grab_offset);
+            self.begin_drag(id, geo, pointer);
         } else {
             // A button action: give it its pressed color for the span of
             // applying it. Not a model mutation -- `ssd_press` is scene-only
@@ -6795,6 +6845,117 @@ impl State {
         }
         self.emit_pending();
         Some(())
+    }
+
+    fn begin_drag(&mut self, id: WindowId, frame: Rectangle, pointer: (i32, i32)) {
+        let grab_offset = (pointer.0 - frame.x, pointer.1 - frame.y);
+        self.drag.begin(id, grab_offset);
+        self.held = self.held_as_it_is(id);
+        self.loosened = None;
+    }
+
+    /// Have the window that is dragged float, if it is maximized or snapped: it gets the size
+    /// back that it had before, with the pointer at the same part of its title bar. Not for a
+    /// click, though: returns whether the window goes along with `pointer`.
+    fn loosen(&mut self, id: WindowId, pointer: (i32, i32)) -> bool {
+        let Some(was) = self.held_as_it_is(id) else {
+            return false;
+        };
+        if !(was.is_maximized || was.is_snapped) {
+            return true;
+        }
+        let (frame, (x, y)) = (was.geometry, self.drag.grab_offset());
+        let (right, down) = (pointer.0 - frame.x - x, pointer.1 - frame.y - y);
+        if right.abs().max(down.abs()) < LOOSEN_AFTER {
+            return false;
+        }
+        let loosened = Loosened {
+            was,
+            maximized_from: self.maximized_saved_geometry.remove(&id),
+            snapped_from: self.snap_saved_geometry.remove(&id),
+        };
+        // One that was snapped first and maximized then has not been free since before both.
+        let before = loosened.snapped_from.or(loosened.maximized_from);
+        let Rectangle { width, height, .. } = before.unwrap_or(frame);
+        let grab_offset = (x * width / frame.width.max(1), y.min(height - 1));
+        self.drag.begin(id, grab_offset);
+        let (x, y) = self.drag.move_to(pointer);
+        if was.is_maximized {
+            self.window_manager.set_maximized(id, false);
+        }
+        let geometry = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        self.window_manager.set_geometry(id, geometry);
+        self.held = self.held_as_it_is(id);
+        self.loosened = Some(loosened);
+        self.sync_window_to_scene(id);
+        true
+    }
+
+    /// What must stay as it is of window `id` for as long as the pointer holds it.
+    fn held_as_it_is(&self, id: WindowId) -> Option<Held> {
+        let w = self.window_manager.get(id)?;
+        Some(Held {
+            id,
+            geometry: w.geometry,
+            workspace: w.workspace,
+            is_visible: self.window_manager.is_visible(w),
+            is_fullscreen: w.fullscreen,
+            is_maximized: w.maximized,
+            is_snapped: self.snap_saved_geometry.contains_key(&id),
+        })
+    }
+
+    /// A drag or a resize is over once something else decides where its window is, or whether
+    /// it is there at all: a key, its client, a command. What that says of it counts.
+    ///
+    /// Whatever changes a window has it synced, and so this is asked there, but for one that
+    /// is gone.
+    fn end_stale_grab(&mut self) {
+        let grabbed = self.drag.window_id().or(self.resize.window_id());
+        let Some(held) = self.held.filter(|held| grabbed == Some(held.id)) else {
+            return;
+        };
+        if self.held_as_it_is(held.id) == Some(held) {
+            return;
+        }
+        self.end_grab();
+    }
+
+    fn end_grab(&mut self) {
+        self.drag.cancel();
+        self.resize.end();
+        self.snap_preview = None;
+        self.sync_snap_preview();
+    }
+
+    /// Have the window that is dragged or resized as it was before. Returns whether there is one.
+    fn cancel_grab(&mut self) -> bool {
+        let resized = self.resize.start();
+        let Some(id) = self.drag.window_id().or(resized.map(|(id, _)| id)) else {
+            return false;
+        };
+        self.end_grab();
+        let mut before = resized.map(|(_, geometry)| geometry);
+        if let Some(loosened) = self.loosened.take().filter(|_| resized.is_none()) {
+            before = Some(loosened.was.geometry);
+            self.window_manager
+                .set_maximized(id, loosened.was.is_maximized);
+            let maximized = loosened.maximized_from.map(|from| (id, from));
+            self.maximized_saved_geometry.extend(maximized);
+            let snapped = loosened.snapped_from.map(|from| (id, from));
+            self.snap_saved_geometry.extend(snapped);
+        }
+        if let Some(geometry) = before {
+            self.window_manager.set_geometry(id, geometry);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        true
     }
 
     /// The frame of `w` as it is on the screen.
@@ -6871,7 +7032,8 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id).filter(|w| !w.fullscreen);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         // Baseline behavior: an interactive move raises and focuses, the
@@ -6881,8 +7043,7 @@ impl State {
             return;
         }
         self.sync_focus_change(previous);
-        let grab_offset = (pointer.0 - geo.x, pointer.1 - geo.y);
-        self.drag.begin(id, grab_offset);
+        self.begin_drag(id, geo, pointer);
         self.emit_pending();
     }
 
@@ -6926,6 +7087,9 @@ impl State {
             "the client drew a different size than configured; reframing"
         );
         self.window_manager.set_geometry(window_id, frame);
+        if self.drag.window_id() == Some(window_id) {
+            self.held = self.held_as_it_is(window_id);
+        }
         self.sync_window_to_scene(window_id);
         self.emit_pending();
     }
@@ -6951,11 +7115,14 @@ impl State {
         if self.window_at_point(pointer) != Some(id) {
             return;
         }
-        let Some(geo) = self.window_manager.get(id).map(|w| w.geometry) else {
+        let w = self.window_manager.get(id);
+        let w = w.filter(|w| !w.fullscreen && !w.maximized);
+        let Some(geo) = w.map(|w| w.geometry) else {
             return;
         };
         self.resize
             .begin(id, resize_edges_from_wlr(edges), geo, pointer);
+        self.held = self.held_as_it_is(id);
     }
 
     /// Pointer motion at `pointer` (output logical coordinates) during an
@@ -6996,11 +7163,15 @@ impl State {
         if let Some(id) = self.resize.window_id() {
             let geometry = self.resize.geometry_for(pointer)?;
             self.window_manager.set_geometry(id, geometry)?;
+            self.held = self.held_as_it_is(id);
             self.sync_window_to_scene(id);
             self.emit_pending();
             return Some(());
         }
         let id = self.drag.window_id()?;
+        if !self.loosen(id, pointer) {
+            return Some(());
+        }
         self.move_dragged(id, pointer);
         let output_geo = self.usable_geo_for_pointer()?;
         let threshold = self.config.appearance.snap_gap.max(1) * 4;
@@ -7035,6 +7206,10 @@ impl State {
             return Some(());
         }
         let id = self.drag.window_id()?;
+        if !self.loosen(id, pointer) {
+            self.end_grab();
+            return Some(());
+        }
         let (x, y) = self.drag.move_to(pointer);
         self.snap_preview = None;
         self.sync_snap_preview();
@@ -7865,13 +8040,15 @@ impl wlr::OutputHandler for State {
         // A client has to say something of every output, so it repeats what is told of those
         // that it does not mean. So what is stored are the heads that say something new of
         // what is on now. If none does, that is what the client means: keep it all like this.
+        // But not before it is known what was saved: what is on now is not what it was meant
+        // to be then.
         let mut stored: Vec<&str> = heads
             .iter()
             .filter(|head| self.is_news(&runtime, head))
             .filter_map(|head| head.name.as_deref())
             .collect();
-        let is_news = !stored.is_empty();
-        if !is_news {
+        let keeps_all = stored.is_empty() && self.displays_loaded;
+        if keeps_all {
             stored = heads.iter().filter_map(|h| h.name.as_deref()).collect();
         }
         // Where those were that are disabled now.
@@ -7896,7 +8073,7 @@ impl wlr::OutputHandler for State {
                     if !head.enabled {
                         let mut off = self.off_outputs.values_mut();
                         let off = off.find(|off| off.name == head_name);
-                        if let Some(off) = off.filter(|_| !is_news) {
+                        if let Some(off) = off.filter(|_| keeps_all) {
                             off.why = OffReason::Disabled;
                         }
                     } else if let Some(oid) = self.take_disabled_output(head_name) {
@@ -9721,6 +9898,11 @@ impl wlr::SeatHandler for State {
             };
         }
 
+        // Not a binding, and so not for an inhibitor to have: the pointer is ours meanwhile.
+        if event.keysym() == xkbcommon::xkb::keysyms::KEY_Escape && self.cancel_grab() {
+            return true;
+        }
+
         // M8: while a shortcuts inhibitor is active the compositor's own
         // bindings are skipped entirely -- every key goes to the focused
         // client, which is what inhibition promises. Polled, not event-gated
@@ -11199,6 +11381,277 @@ mod tests {
         let geo = state.window_manager.get(id).unwrap().geometry;
         assert_eq!(geo.width, 1000 / 2 - 16);
         assert_eq!(state.snap_preview, None);
+    }
+
+    /// Whatever else decides where a window is, or whether it is there, ends the drag or the
+    /// resize of it, and has the last word. All else leaves them be.
+    // Mutation checks: ask it only when a window is synced, or only when one is closed; leave out
+    // any of what is held; hold the window as it was before a step of the resize or before its
+    // client drew it; leave the preview.
+    #[test]
+    fn a_grab_ends_when_something_else_places_its_window() {
+        use wlr::ToplevelHandler as _;
+        type Change = fn(&mut State, WindowId, WindowId);
+        let ends: [(&str, Change); 14] = [
+            ("fullscreen", |state, id, _| {
+                state.set_fullscreen_target(id, true).unwrap();
+            }),
+            ("maximized", |state, id, _| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            // It is where it was, by chance.
+            ("fullscreen in place", |state, id, _| {
+                state.window_manager.set_fullscreen(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("maximized in place", |state, id, _| {
+                state.window_manager.set_maximized(id, true).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped in place", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                state.snap_saved_geometry.insert(id, geometry);
+                state.sync_window_to_scene(id);
+            }),
+            ("snapped", |state, id, _| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("minimized", |state, id, _| {
+                state.set_minimized_and_reconcile(id, true).unwrap();
+            }),
+            ("taken along to another workspace", |state, id, _| {
+                state.move_to_workspace(id, 1).unwrap();
+            }),
+            ("left on its workspace", |state, _, _| {
+                state.switch_workspace(1).unwrap();
+            }),
+            ("unmapped", |state, _, _| {
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("unmapped behind another", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+                state.unmapped(wlr::ToplevelId::dangling_nth_for_test(1));
+            }),
+            ("placed", |state, id, _| {
+                let geometry = state.window_manager.get(id).unwrap().geometry;
+                let x = geometry.x + 1;
+                let geometry = Rectangle { x, ..geometry };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                state.sync_window_to_scene(id);
+            }),
+            ("closed", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+            ("closed as the last one", |state, _, _| {
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(2));
+                state.forget_toplevel(crate::wayland::ToplevelKey::for_test(1));
+            }),
+        ];
+        let stays: [(&str, Change); 4] = [
+            ("nothing", |_, _, _| {}),
+            ("the focus", |state, _, other| {
+                state.handle_command(crate::dbus::DbCommand::Focus(other));
+            }),
+            ("another window", |state, _, other| {
+                state.set_maximized_target(other, true).unwrap();
+            }),
+            ("all synced", |state, _, _| state.sync_scene()),
+        ];
+        let cases = ends.iter().map(|case| (case, true));
+        for ((name, change), is_over) in cases.chain(stays.iter().map(|case| (case, false))) {
+            for resizes in [false, true] {
+                let case = format!("{name}, resizes: {resizes}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                let key = crate::wayland::ToplevelKey::for_test(1);
+                state.new_toplevel(crate::wayland::ToplevelKey::for_test(2), "b", "B", 1);
+                state.new_toplevel(key, "a", "A", 1);
+                let id = state.wayland.window_for(key).unwrap();
+                let other = crate::wayland::ToplevelKey::for_test(2);
+                let other = state.wayland.window_for(other).unwrap();
+                let geometry = Rectangle {
+                    x: 100,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                };
+                state.window_manager.set_geometry(id, geometry).unwrap();
+                let press = (120, 105);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                assert_eq!(state.drag.window_id(), Some(id), "{case}");
+                if resizes {
+                    state.drag.cancel();
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, geometry, press);
+                }
+                // Its client draws it smaller than it was told, which is not heeded in a resize.
+                let drawn = wlr::Box2D {
+                    x: 0,
+                    y: 0,
+                    width: 300,
+                    height: 200,
+                };
+                state.adopt_drawn_size(id, drawn);
+                for pointer in [(300, 300), (2, 400)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                assert_eq!(state.snap_preview.is_some(), !resizes, "{case}: control");
+
+                change(&mut state, id, other);
+                assert_eq!(state.snap_preview.is_none(), is_over || resizes, "{case}");
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed, (!is_over).then_some(id), "{case}");
+                let placed = state.window_manager.get(id).cloned();
+                if let Some(w) = placed.as_ref().filter(|_| is_over) {
+                    assert_eq!(state.shown_geometry(w), w.geometry, "{case}");
+                }
+                for pointer in [(310, 300), (320, 310)] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                }
+                let pointer = (330, 320);
+                state.handle_pointer(PointerEvent::Release { pointer });
+                let now = state.window_manager.get(id).cloned();
+                let geometry = |w: Option<&crate::window::Window>| w.map(|w| w.geometry);
+                let has_moved = geometry(now.as_ref()) != geometry(placed.as_ref());
+                assert_eq!(has_moved, !is_over, "{case}");
+                assert_eq!(state.snap_preview, None, "{case}");
+            }
+        }
+    }
+
+    /// A drag or a resize that is cancelled leaves the window as it was, and the release of the
+    /// button does nothing.
+    // Mutation checks: leave the size, or the place on the screen, or the preview; go on with
+    // the grab; say that there was one each time.
+    #[test]
+    fn a_cancelled_grab_leaves_the_window_as_it_was() {
+        for resizes in [false, true] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let before = state.window_manager.get(id).unwrap().geometry;
+            let pointer = (before.x + 20, before.y + 5);
+            assert!(!state.cancel_grab());
+            if resizes {
+                let edges = input::ResizeEdges {
+                    left: true,
+                    ..Default::default()
+                };
+                state.resize.begin(id, edges, before, pointer);
+            } else {
+                state.handle_pointer(PointerEvent::Press { id, pointer });
+            }
+            for pointer in [(400, 300), (2, 400)] {
+                state.handle_pointer(PointerEvent::Motion { pointer });
+            }
+            let shown = |state: &State| {
+                let w = state.window_manager.get(id).unwrap();
+                (state.shown_geometry(w), w.geometry)
+            };
+            assert_ne!(shown(&state).0, before, "control");
+            assert_eq!(state.snap_preview.is_some(), !resizes, "control");
+            assert!(state.cancel_grab());
+            assert_eq!(shown(&state), (before, before));
+            assert_eq!(state.snap_preview, None);
+            let pointer = (2, 400);
+            state.handle_pointer(PointerEvent::Release { pointer });
+            assert_eq!(shown(&state), (before, before));
+            assert!(!state.cancel_grab());
+        }
+    }
+
+    /// A maximized or snapped window that is dragged gets the size back from before, with the
+    /// pointer at the same part of its title bar, and goes along from there. A click leaves it
+    /// as it is, and so does a drag that is cancelled.
+    // Mutation checks: loosen it at once, or never; keep the size, or the pointer's distance to
+    // its left edge; keep it maximized or snapped; take the drag for ended by that; restore less
+    // than all when it is cancelled; go by the last drag then.
+    #[test]
+    fn a_window_that_is_dragged_off_its_place_floats_again() {
+        type Place = fn(&mut State, WindowId);
+        let places: [(&str, Place); 3] = [
+            ("maximized", |state, id| {
+                state.set_maximized_target(id, true).unwrap();
+            }),
+            ("snapped", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+            }),
+            ("both", |state, id| {
+                state.snap(id, SnapZone::Right).unwrap();
+                state.set_maximized_target(id, true).unwrap();
+            }),
+        ];
+        for (name, place) in places {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            let key = crate::wayland::ToplevelKey::for_test(1);
+            state.new_toplevel(key, "a", "A", 1);
+            let id = state.wayland.window_for(key).unwrap();
+            let floating = Rectangle {
+                x: 100,
+                y: 100,
+                width: 300,
+                height: 200,
+            };
+            state.window_manager.set_geometry(id, floating).unwrap();
+            place(&mut state, id);
+            let is = |state: &State| {
+                let from = [&state.maximized_saved_geometry, &state.snap_saved_geometry];
+                let from = from.map(|from| from.get(&id).copied());
+                (state.held_as_it_is(id).unwrap(), from)
+            };
+            let placed = is(&state);
+            let frame = placed.0.geometry;
+            let press = (frame.x + frame.width / 2, frame.y + 10);
+            let near = (press.0 + LOOSEN_AFTER - 1, press.1 - LOOSEN_AFTER + 1);
+
+            state.handle_pointer(PointerEvent::Press { id, pointer: press });
+            state.handle_pointer(PointerEvent::Motion { pointer: near });
+            assert_eq!(state.snap_preview, None, "{name}");
+            state.handle_pointer(PointerEvent::Release { pointer: near });
+            assert_eq!(is(&state), placed, "{name}: a click");
+            assert_eq!(state.drag.window_id(), None, "{name}: a click");
+
+            for is_cancelled in [true, false] {
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                let to = (press.0 - 100, press.1 + 200);
+                for pointer in [(press.0, press.1 + LOOSEN_AFTER), to] {
+                    state.handle_pointer(PointerEvent::Motion { pointer });
+                    let w = state.window_manager.get(id).unwrap();
+                    let shown = Rectangle {
+                        x: pointer.0 - 150,
+                        y: pointer.1 - 10,
+                        ..floating
+                    };
+                    assert_eq!(state.shown_geometry(w), shown, "{name}");
+                }
+                if is_cancelled {
+                    assert!(state.cancel_grab());
+                    assert_eq!(is(&state), placed, "{name}: cancelled");
+                    continue;
+                }
+                state.handle_pointer(PointerEvent::Release { pointer: to });
+                let now = is(&state);
+                let geometry = Rectangle {
+                    x: to.0 - 150,
+                    y: to.1 - 10,
+                    ..floating
+                };
+                assert_eq!(now.0.geometry, geometry, "{name}");
+                assert!(!now.0.is_maximized && !now.0.is_snapped, "{name}");
+                assert_eq!(now.1, [None, None], "{name}");
+                // The next one had no place to be taken off.
+                let press = (geometry.x + 20, geometry.y + 5);
+                state.handle_pointer(PointerEvent::Press { id, pointer: press });
+                state.handle_pointer(PointerEvent::Motion {
+                    pointer: (400, 500),
+                });
+                assert!(state.cancel_grab());
+                assert_eq!(is(&state), now, "{name}: cancelled later");
+            }
+        }
     }
 
     // --- Review fix-round tests (task-11-review.md) ---
@@ -13901,8 +14354,8 @@ mod tests {
     /// chrome, never a hit target. `window_at_point` consults only
     /// `window_manager`'s windows, so a click inside both an active preview
     /// and the window it overlaps must still resolve to the window -- this
-    /// pins the model contract the `Band::Overlay` move (see
-    /// `sync_snap_preview`) is meant to preserve at the wlr layer too.
+    /// pins the model contract that `sync_snap_preview` is meant to preserve
+    /// at the wlr layer too.
     #[test]
     fn a_click_under_an_active_snap_preview_hits_the_window() {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -17512,12 +17965,12 @@ mod tests {
     /// What becomes of an Apply over two outputs, whatever it says of them, is stored of them,
     /// and was last known of that: what it changes is stored, or all if it changes nothing.
     /// From then on that is what a reload leaves and a hotplug brings, also if it could not be
-    /// stored.
+    /// stored. Before the saved displays were read it is only what it changes.
     // Mutation checks: store all, or what is new against `config.displays`; store nothing if
-    // nothing is new; take what was left alone for stored.
+    // nothing is new; take what was left alone for stored; store all before they were read.
     #[test]
     fn an_apply_stores_what_it_changes_or_else_everything() {
-        for number in 0..3 * 3 * 4 * 2 {
+        for number in 0..3 * 3 * 4 * 3 {
             with_headless_outputs(
                 2,
                 |_| {},
@@ -17546,7 +17999,8 @@ mod tests {
         let says = [SAYS[number % 3], SAYS[number / 3 % 3]];
         let before = STORED[number / 9 % 4];
         let is_known = number / 36 == 1;
-        let case = format!("{says:?} over {before:?}, known: {is_known}");
+        let is_loaded = number / 36 < 2;
+        let case = format!("{says:?} over {before:?}, known: {is_known}, loaded: {is_loaded}");
 
         let mut outputs: Vec<_> = state
             .output_ids
@@ -17590,14 +18044,18 @@ mod tests {
         let is_stored = is_stored.cloned().unwrap_or_default();
         displays::DisplayConfig::save_all(&registry, &is_stored).unwrap();
         state.registry = Some(registry.clone());
-        state.displays_loaded = true;
+        state.displays_loaded = is_loaded;
         // What was known is right, or somebody else has stored something since.
         state.config.displays = match (is_known, before) {
             (true, _) => is_stored.clone(),
             (false, Stored::Other) => is_now.clone(),
             (false, _) => other.clone(),
         };
-        let known = state.config.displays.clone();
+        let mut known = state.config.displays.clone();
+        if !is_loaded {
+            state.config.displays.clear();
+            known = is_stored.clone();
+        }
 
         let mut heads = live.clone();
         for ((applied, says), (name, id)) in heads.iter_mut().zip(says).zip(&outputs) {
@@ -17621,7 +18079,7 @@ mod tests {
         let find = |of: &[displays::DisplayConfig], name: &str| {
             of.iter().find(|display| display.name == name).cloned()
         };
-        let is_kept = says == [Says::Same; 2];
+        let is_kept = says == [Says::Same; 2] && is_loaded;
         let mut in_store = Vec::new();
         let mut in_use = Vec::new();
         for (at, now) in is_now.iter().enumerate() {
@@ -17652,7 +18110,10 @@ mod tests {
             });
         }
         let saves = state.display_saves.0;
-        assert_eq!(saves, 1, "{case}: something is stored");
+        assert_eq!(saves, u64::from(is_loaded), "{case}: something is stored");
+        if !is_loaded {
+            state.reload_config_from_disk();
+        }
         let start = std::time::Instant::now();
         while displays::DisplayConfig::load_all(&registry).unwrap() != in_store {
             let stored = displays::DisplayConfig::load_all(&registry);

@@ -255,6 +255,10 @@ impl MenuStore {
         let ours = std::mem::replace(&mut state.wanted, stored);
         if let Some(before) = before {
             state.wanted.take_changes(&before, &ours);
+            if state.wanted != ours {
+                let news = Arc::new((ours, state.wanted.clone()));
+                state.tell_menu(LauncherMsg::StoreChanged(news));
+            }
             return Ok(());
         }
         state.wanted.join(&ours);
@@ -303,7 +307,7 @@ impl MenuStore {
                 let mut now = wanted.clone();
                 take(&mut now, &stored);
                 self.has_changed();
-                state.tell_menu(LauncherMsg::Dropped(Arc::new((wanted, now))));
+                state.tell_menu(LauncherMsg::StoreChanged(Arc::new((wanted, now))));
             }
         }
         Ok(())
@@ -509,6 +513,56 @@ mod tests {
             let stored = LauncherConfig::load(&direct).expect("load");
             (stored == both).then_some(())
         });
+    }
+
+    /// Something else changes the pins while a menu is open. The menu hears what there was and
+    /// what there is, with what is not saved yet still in it, and nothing of its own changes.
+    // Mutation checks: tell nobody; tell it of each read; say what is stored.
+    #[test]
+    fn the_open_menu_hears_what_others_change() {
+        let (registry, state) = fake();
+        let store = store(&registry);
+        let (opened, inbox) = open(&store);
+        let is_stored = |what: &LauncherConfig| {
+            wait_for("it is never stored", || {
+                let stored = LauncherConfig::load(&registry).expect("load");
+                (stored == *what).then_some(())
+            });
+            wait_for("it is not known", || {
+                (!store.state().is_unsaved()).then_some(())
+            });
+        };
+        let ours = config(&["stored", "ours"]);
+        store.save(&opened, &ours);
+        is_stored(&ours);
+        let read_again = || {
+            let mut state = store.state();
+            (state.is_old, state.terminal) = (true, None);
+            store.has_changed();
+            drop(state);
+            wait_for("it is never read", || store.state().terminal.clone())
+        };
+        read_again();
+        assert!(inbox.try_recv().is_none(), "it knows");
+
+        state.store(FAILS, Ordering::SeqCst);
+        let both = |pinned: &[&str]| LauncherConfig {
+            taskbar_pinned: vec!["unsaved".to_string()],
+            ..config(pinned)
+        };
+        store.save(&ours, &both(&["stored", "ours"]));
+        assert_eq!(news(&inbox), Saving::Fails);
+        state.store(ANSWERS, Ordering::SeqCst);
+        config(&["theirs"])
+            .save_changes(&ours, &registry)
+            .expect("save");
+        read_again();
+        let heard = wait_for("nobody is told", || match inbox.try_recv() {
+            Some(LauncherMsg::StoreChanged(heard)) => Some(heard),
+            _ => None,
+        });
+        assert_eq!(*heard, (both(&["stored", "ours"]), both(&["theirs"])));
+        is_stored(&both(&["theirs"]));
     }
 
     /// Nobody was there to hear that a change is refused, and then the registry is away. It is

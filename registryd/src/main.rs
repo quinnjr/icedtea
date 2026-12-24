@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use icedtea_registry::service::{self, SpawnError};
@@ -17,10 +17,15 @@ use icedtea_registry::store::Store;
 use icedtea_registry::{RegistryError, SCHEMA_VERSION, Value, default_db_path};
 use icedtea_registry_schema::import::{OldConfig, import_config_db};
 use icedtea_registry_schema::{displays, keybindings, launcher, power};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 /// How long it may take until the settings are served. Its unit starts it again then: nothing
 /// waits for one that hangs, and nobody would see to it.
 const START_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long closing the file may hold up the end. The next start repairs one that is left open.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 fn main() {
     tracing_subscriber::fmt()
@@ -98,7 +103,7 @@ fn main() {
     let store = Arc::new(Mutex::new(store));
     let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
 
-    let dbus = match service::spawn(store, changes_rx, changes_tx) {
+    let dbus = match service::spawn(Arc::clone(&store), changes_rx, changes_tx) {
         Ok(conn) => conn,
         Err(SpawnError::NameTaken(msg)) => {
             tracing::debug!("{msg}");
@@ -111,10 +116,43 @@ fn main() {
     };
     is_served.store(true, Ordering::SeqCst);
 
+    match Signals::new([SIGTERM, SIGINT]) {
+        Ok(mut signals) => {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    end(&store, 0);
+                }
+            });
+        }
+        Err(err) => tracing::warn!(%err, "a stop leaves the file open"),
+    }
+
     // Nobody can ask us for anything any more once it is gone. The unit starts us again.
     dbus.closed();
     eprintln!("icedtea-registryd: the bus connection ended");
-    std::process::exit(1);
+    end(&store, 1);
+}
+
+/// Close the file and end. Whoever changes something now gets no answer: nothing more is stored.
+fn end(store: &Arc<Mutex<Store>>, code: i32) -> ! {
+    let store = Arc::clone(store);
+    let (closed, is_closed) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(none) = Store::in_memory(icedtea_registry_schema::schema()) {
+            *store = none;
+        }
+        let _ = closed.send(());
+        // Nobody else gets hold of it any more.
+        loop {
+            std::thread::park();
+        }
+    });
+    if is_closed.recv_timeout(CLOSE_LIMIT).is_err() {
+        tracing::warn!("ending with the file open: the disk is slow");
+    }
+    std::process::exit(code);
 }
 
 /// Another registry daemon is serving. Fatal but clean: exit 0 so systemd does

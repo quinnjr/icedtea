@@ -269,8 +269,9 @@ pub enum LauncherMsg {
     ConfigCame(std::sync::Arc<Loaded>),
     /// From the store: whether what the menus change can be saved.
     Saving(Saving),
-    /// From the store: a change is dropped, so what was the first is the second again.
-    Dropped(std::sync::Arc<(LauncherConfig, LauncherConfig)>),
+    /// From the store: what was the first is the second now, as a change is dropped or
+    /// something else has made one.
+    StoreChanged(std::sync::Arc<(LauncherConfig, LauncherConfig)>),
     /// How the power action went that was asked for: well, or what to say of it.
     PowerAnswered(PowerAction, Result<(), String>),
     /// Pin an app id to the taskbar.
@@ -708,13 +709,13 @@ impl LauncherModel {
         }
     }
 
-    /// Have each part that is still as in `dropped` as it is `stored`: the registry does not
-    /// take it. What was changed since is on its way there.
-    fn change_dropped(&mut self, dropped: &LauncherConfig, stored: &LauncherConfig) {
+    /// Have each part that is still as it was `before` as it is `stored`. What was changed here
+    /// since is on its way there.
+    fn store_changed(&mut self, before: &LauncherConfig, stored: &LauncherConfig) {
         let mut now = self.snapshot();
         for take in LauncherConfig::PARTS {
             let mut same = now.clone();
-            take(&mut same, dropped);
+            take(&mut same, before);
             if same == now {
                 take(&mut now, stored);
             }
@@ -1302,7 +1303,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::IconsResolved(_)
         | LauncherMsg::ConfigCame(_)
         | LauncherMsg::Saving(_)
-        | LauncherMsg::Dropped(_)
+        | LauncherMsg::StoreChanged(_)
         | LauncherMsg::PowerAnswered(..) => true,
         LauncherMsg::SearchChanged(query) => *query == m.query,
         _ => false,
@@ -1576,8 +1577,8 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
             m.hear_of_saving(saving);
             Cmd::None
         }
-        LauncherMsg::Dropped(dropped) => {
-            m.change_dropped(&dropped.0, &dropped.1);
+        LauncherMsg::StoreChanged(change) => {
+            m.store_changed(&change.0, &change.1);
             Cmd::None
         }
         LauncherMsg::Close => m.close(),
@@ -4311,7 +4312,7 @@ mod tests {
     #[test]
     fn the_power_flyout_does_not_cover_the_status_line() {
         let (mut m, _) = seeded();
-        m.status = Some("No answer to Suspend yet. It may still happen.".into());
+        m.status = Some("No answer to Suspend. It may still happen.".into());
         for is_open in [false, true] {
             let menu = ContextMenu {
                 target: MenuTarget::Power,
@@ -4903,9 +4904,9 @@ mod tests {
                     news.is_some()
                 });
                 let news = news.expect("news");
-                let is_dropped = matches!(news, LauncherMsg::Dropped(_));
+                let has_changed = matches!(news, LauncherMsg::StoreChanged(_));
                 let _ = update(m, news);
-                is_dropped
+                has_changed
             };
             for pin in [
                 LauncherMsg::SetPinned("music".into(), true),
@@ -4945,7 +4946,7 @@ mod tests {
                 pinned: vec!["old".into()],
                 ..before.clone()
             };
-            let news = LauncherMsg::Dropped((old, LauncherConfig::default()).into());
+            let news = LauncherMsg::StoreChanged((old, LauncherConfig::default()).into());
             let _ = update(&mut m, news);
             assert_eq!(m.snapshot().pinned, now.pinned);
         }

@@ -1,7 +1,7 @@
 //! For the daemons that end when they lose the bus. It is not in `mod.rs`, as not all crates that
 //! have use for that have zbus.
 
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::support;
@@ -9,10 +9,22 @@ use crate::support;
 /// Run `daemon` on a bus of its own until it has `name`, end the bus, and see that it ends as a
 /// failure, with which its unit starts it again.
 pub fn ends_as_a_failure_without_its_bus(daemon: &mut Command, name: &str) {
+    if let Some(ended) = ended_by(daemon, name, |_, bus| drop(bus)) {
+        assert_eq!(ended.code(), Some(1), "{ended}");
+    }
+}
+
+/// Run `daemon` on a bus of its own until it has `name`, `end` it, and see how it ends. What
+/// `end` returns is kept until then. `None` if there is no bus.
+pub fn ended_by<T>(
+    daemon: &mut Command,
+    name: &str,
+    end: impl FnOnce(&Child, support::PrivateBus) -> T,
+) -> Option<ExitStatus> {
     const LONG: Duration = Duration::from_secs(20);
     let Some(bus) = support::spawn() else {
         eprintln!("{} no dbus-daemon", support::SKIP_MARKER);
-        return;
+        return None;
     };
     let mut daemon = daemon
         .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
@@ -33,10 +45,10 @@ pub fn ends_as_a_failure_without_its_bus(daemon: &mut Command, name: &str) {
         daemon.try_wait().expect("its state").is_none(),
         "it ended early"
     );
-    drop(bus);
-    let ended = loop {
+    let _kept = end(&daemon, bus);
+    loop {
         if let Some(status) = daemon.try_wait().expect("its state") {
-            break status;
+            return Some(status);
         }
         if start.elapsed() > LONG {
             let _ = daemon.kill();
@@ -44,6 +56,5 @@ pub fn ends_as_a_failure_without_its_bus(daemon: &mut Command, name: &str) {
             panic!("it goes on");
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(ended.code(), Some(1), "{ended}");
+    }
 }

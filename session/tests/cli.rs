@@ -171,7 +171,7 @@ impl TooLate {
 }
 
 /// What it was told to do: a title to show, or one to take away.
-struct Notifications(Arc<Mutex<Vec<String>>>, Duration);
+struct Notifications(Arc<Mutex<Vec<String>>>, Arc<Mutex<String>>, Duration);
 
 const GONE: &str = "it is taken away";
 const NOTIFICATION: u32 = 7;
@@ -185,7 +185,7 @@ impl Notifications {
         replaces: u32,
         _icon: String,
         title: String,
-        _text: String,
+        text: String,
         _actions: Vec<String>,
         _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
         _timeout: i32,
@@ -197,7 +197,8 @@ impl Notifications {
             _ => format!("instead: {title}"),
         });
         drop(shown);
-        std::thread::sleep(self.1);
+        *self.1.lock().expect("not poisoned") = text;
+        std::thread::sleep(self.2);
         NOTIFICATION
     }
 
@@ -212,6 +213,8 @@ struct Desktop {
     bus: support::PrivateBus,
     is_locked: Arc<AtomicBool>,
     shown: Arc<Mutex<Vec<String>>>,
+    /// What the last one says below its title.
+    text: Arc<Mutex<String>>,
     runtime_dir: tempfile::TempDir,
     served: zbus::blocking::Connection,
 }
@@ -228,10 +231,11 @@ impl Desktop {
         };
         let is_locked = Arc::new(AtomicBool::new(false));
         let shown = Arc::new(Mutex::new(Vec::new()));
+        let text = Arc::new(Mutex::new(String::new()));
         let served = zbus::blocking::connection::Builder::address(bus.address.as_str())
             .and_then(|b| b.serve_at(COMPOSITOR_PATH, Compositor(Arc::clone(&is_locked))))
             .and_then(|b| {
-                let shown = Notifications(Arc::clone(&shown), delay);
+                let shown = Notifications(Arc::clone(&shown), Arc::clone(&text), delay);
                 b.serve_at("/org/freedesktop/Notifications", shown)
             })
             .and_then(|b| b.name(COMPOSITOR_BUS_NAME))
@@ -242,6 +246,7 @@ impl Desktop {
             bus,
             is_locked,
             shown,
+            text,
             runtime_dir: tempfile::tempdir().expect("a directory"),
             served,
         })
@@ -605,11 +610,7 @@ fn what_may_still_happen_is_not_given_up() {
     };
     for (is_over, code, says) in [
         (true, SESSION_CLI_GAVE_UP, vec!["Suspend was given up"]),
-        (
-            false,
-            SESSION_CLI_NO_ANSWER,
-            vec!["No answer to Suspend yet"],
-        ),
+        (false, SESSION_CLI_NO_ANSWER, vec!["No answer to Suspend"]),
     ] {
         let _daemon = desktop.serve(TooLate(is_over));
         let status = desktop.ask("suspend").status().expect("run it");
@@ -618,16 +619,24 @@ fn what_may_still_happen_is_not_given_up() {
     }
 }
 
-/// Whoever was asked has ended with the request, and the bus says so. Nobody has it then.
-// Mutation check: take that for logind's silence.
+/// Whoever was asked has ended with the request, and the bus says so. The daemon may have passed
+/// it on. The compositor takes the session with it, which was asked for.
+// Mutation checks: say nothing; take the one for the other.
 #[test]
-fn a_request_is_over_when_whoever_was_asked_has_ended() {
+fn what_becomes_of_a_request_when_whoever_was_asked_ends() {
     struct Ends(Mutex<std::sync::mpsc::Sender<()>>);
     #[zbus::interface(name = "org.icedtea.Session")]
     impl Ends {
         async fn suspend(&self, _until: Expiry) {
             let _ = self.0.lock().expect("not poisoned").send(());
             std::future::pending::<()>().await;
+        }
+    }
+    struct EndsToo(Ends);
+    #[zbus::interface(name = "org.icedtea.Compositor")]
+    impl EndsToo {
+        async fn quit(&self, until: Expiry) {
+            self.0.suspend(until).await;
         }
     }
     let Some(desktop) = Desktop::new() else {
@@ -640,8 +649,55 @@ fn a_request_is_over_when_whoever_was_asked_has_ended() {
         .recv_timeout(Duration::from_secs(20))
         .expect("it asks");
     daemon.close().expect("it ends");
-    assert_eq!(ask.wait().expect("it ends").code(), Some(1));
+    let code = Some(i32::from(SESSION_CLI_NO_ANSWER));
+    assert_eq!(ask.wait().expect("it ends").code(), code);
+    assert_eq!(desktop.shown(), ["No answer to Suspend"]);
+
+    let name = COMPOSITOR_BUS_NAME;
+    desktop.served.release_name(name).expect("it goes");
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let compositor = EndsToo(Ends(Mutex::new(asked)));
+    let compositor = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
+        .and_then(|b| b.serve_at(COMPOSITOR_PATH, compositor)?.name(name)?.build())
+        .expect("a compositor");
+    let mut ask = desktop.ask("logout").spawn().expect("run it");
+    is_asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("it asks");
+    compositor.close().expect("it ends");
+    assert_eq!(ask.wait().expect("it ends").code(), Some(0));
     assert_eq!(desktop.shown(), Vec::<String>::new());
+}
+
+/// Nobody is there, or it is refused, or it does not work. A key has no menu that says so.
+// Mutation checks: say nothing of any of them; leave out why.
+#[test]
+fn the_user_is_told_why_nothing_happens() {
+    struct Fails(Option<&'static str>);
+    #[zbus::interface(name = "org.icedtea.Session")]
+    impl Fails {
+        fn power_off(&self, _until: Expiry) -> zbus::fdo::Result<()> {
+            Err(match self.0 {
+                Some(why) => zbus::fdo::Error::Failed(why.to_string()),
+                None => zbus::fdo::Error::AccessDenied("who are you".to_string()),
+            })
+        }
+    }
+    let Some(desktop) = Desktop::new() else {
+        return;
+    };
+    let says = |why: &str| {
+        let status = desktop.ask("poweroff").status().expect("run it");
+        assert_eq!(status.code(), Some(1), "{why}");
+        assert_eq!(desktop.shown(), ["Could not Shut down"], "{why}");
+        assert_eq!(*desktop.text.lock().expect("not poisoned"), why);
+    };
+    says("Nobody is there to do it.");
+    for fails in [Some("logind does not"), None] {
+        let daemon = desktop.serve(Fails(fails));
+        says(fails.unwrap_or("who are you"));
+        daemon.close().expect("it ends");
+    }
 }
 
 /// The daemon goes on at the moment when the user is told that the request was given up.
@@ -687,7 +743,7 @@ fn there_is_one_notice_for_all_requests() {
     desktop.served.release_name(name).expect("it ends");
     let other = zbus::blocking::connection::Builder::address(desktop.bus.address.as_str())
         .and_then(|b| {
-            let shown = Notifications(Arc::clone(&desktop.shown), Duration::ZERO);
+            let shown = Notifications(Arc::clone(&desktop.shown), Arc::default(), Duration::ZERO);
             b.serve_at("/org/freedesktop/Notifications", shown)
         })
         .and_then(|b| b.name(name))
@@ -704,8 +760,7 @@ fn there_is_one_notice_for_all_requests() {
 }
 
 /// Nobody has the request then, and the user is told that it is not locked, unless it is.
-// Mutation checks: tell nobody; do not ask the compositor; tell of
-// other requests as well.
+// Mutation checks: tell nobody; do not ask the compositor.
 #[test]
 fn a_lock_without_a_daemon_tells_the_user() {
     let Some(desktop) = Desktop::new() else {
@@ -718,12 +773,6 @@ fn a_lock_without_a_daemon_tells_the_user() {
         let says = if locked { GONE } else { NOT_LOCKED };
         assert_eq!(desktop.shown(), [says]);
     }
-    desktop.is_locked.store(false, Ordering::SeqCst);
-    assert_eq!(
-        desktop.ask("suspend").status().expect("run it").code(),
-        Some(1)
-    );
-    assert_eq!(desktop.shown(), Vec::<String>::new());
 }
 
 /// What is known of the last notice cannot be read, so it cannot be taken away either. The user
