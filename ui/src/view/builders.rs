@@ -881,8 +881,8 @@ pub fn stack_sidebar<Msg: Clone + 'static>(
         .prop(PropName::NeedsAttention, mask)
 }
 
-/// [`stack_switcher`]/[`stack_sidebar`]'s own `.selected`, chained after
-/// either. Scoped to its own trait for the same reason [`HeaderBarExt`]'s
+/// [`stack_switcher`]/[`stack_sidebar`]/[`list_box`]'s own `.selected`, chained after
+/// one of them. Scoped to its own trait for the same reason [`HeaderBarExt`]'s
 /// doc comment gives -- `DropDownExt` already has a `.selected` of its own,
 /// over the same `PropName::Selected`, so this one only exists to let a
 /// caller write `stack_switcher(pages).selected(1)` without importing

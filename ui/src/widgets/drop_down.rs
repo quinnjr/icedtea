@@ -379,6 +379,15 @@ impl<Msg: Clone + 'static> Controller<Msg> for DropDownC {
         node.append_child(&button);
         let label = Node::new("label");
         button.append_child(&label);
+        // In a button that is wider, the arrow is at its end.
+        crate::widgets::set_child_layout(
+            &label,
+            crate::layout::ChildLayout {
+                hexpand: true,
+                halign: crate::layout::Align::Fill,
+                ..crate::layout::ChildLayout::default()
+            },
+        );
         let popover_node = Node::with_classes("popover", &["background", "menu"]);
         node.append_child(&popover_node);
         let mut popover_props = Props::default();

@@ -591,6 +591,30 @@ impl TextEditState {
         );
     }
 
+    /// Paint with `paint` only what is within `content`, and the caret at its end: a text that is
+    /// longer does not go on over what is beside the field.
+    pub fn paint_within(
+        &self,
+        canvas: &mut skia_rs_safe::canvas::Canvas<'_>,
+        content: crate::layout::Rect,
+        paint: impl FnOnce(&mut skia_rs_safe::canvas::Canvas<'_>),
+    ) {
+        let size = self.layout.size();
+        if size.0 <= content.width && self.preedit.is_none() {
+            paint(canvas);
+            return;
+        }
+        let shown = crate::layout::Rect {
+            width: content.width + 1.0,
+            ..content
+        };
+        let op = skia_rs_safe::canvas::ClipOp::Intersect;
+        canvas.save();
+        crate::paint::geometry::clip_rounded(canvas, shown, &[[0.0; 2]; 4], op);
+        paint(canvas);
+        canvas.restore();
+    }
+
     /// Paint the caret, if this has the focus.
     pub fn paint_caret(
         &self,

@@ -37,7 +37,7 @@ pub(crate) fn default_prop(kind: Kind, name: PropName) -> Prop {
         | (Kind::InfoBar, PropName::Reveal)
         | (Kind::Scale | Kind::Scrollbar, PropName::Inverted)
         | (Kind::SpinButton, PropName::Wrap) => Prop::Bool(false),
-        (Kind::Entry, PropName::MaxLength)
+        (Kind::Entry | Kind::Label, PropName::MaxLength)
         | (Kind::DrawingArea, PropName::WidthRequest | PropName::HeightRequest)
         | (Kind::Calendar, PropName::Detail)
         | (Kind::SpinButton, PropName::Digits) => Prop::Int(0),
@@ -454,6 +454,15 @@ mod tests {
                 Prop::Bool(false),
             ),
             (Kind::Label, &[], PropName::Label, text("Hint")),
+            (
+                Kind::Label,
+                leak(vec![
+                    (PropName::Label, text("Hint hint")),
+                    (PropName::Wrap, Prop::Bool(true)),
+                ]),
+                PropName::MaxLength,
+                Prop::Int(4),
+            ),
             (Kind::ProgressBar, &[], PropName::Fraction, Prop::Float(0.7)),
             (
                 Kind::Scale,

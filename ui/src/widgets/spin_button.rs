@@ -143,7 +143,7 @@ pub struct SpinButtonC {
 /// around), so `interaction_gate.rs` derives its click point from the root's
 /// border box and this width rather than from a magic number that silently
 /// stops pointing at a stepper the day the control is measured differently.
-pub const STEPPER_SIZE: f32 = 20.0;
+pub const STEPPER_SIZE: f32 = 28.0;
 
 impl SpinButtonC {
     /// Format `value` at `digits`. A non-finite value renders as zero rather

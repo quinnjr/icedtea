@@ -333,7 +333,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for PictureC {
         if dest.is_empty() {
             return false;
         }
+        // One that covers the box is larger than that is.
+        let op = skia_rs_safe::canvas::ClipOp::Intersect;
+        canvas.save();
+        crate::paint::geometry::clip_rounded(canvas, alloc.content_box, &[[0.0; 2]; 4], op);
         canvas.draw_image_rect(image, None, &dest.to_skia(), Some(&Paint::new()));
+        canvas.restore();
         true
     }
 }
