@@ -310,7 +310,11 @@ struct Model {
     was_started_locked: Cell<bool>,
     /// How often it had been locked by then.
     started_at: Cell<u32>,
-    spawned_at: Cell<Instant>,
+    /// The locker that was started last, and when. `None` once anything has happened since that
+    /// is a reason to try again at once, or that has others in its place.
+    last_started: Cell<Option<(i32, Instant)>>,
+    /// A lock is asked for just now, and no locker was started for that yet: one may be running.
+    is_asked: Cell<bool>,
     /// When it failed to lock soon after that, unless there is a reason since to try again at once.
     failed_at: Cell<Option<Instant>>,
     /// The keeper has begun to look since.
@@ -416,13 +420,19 @@ impl WmClient for ModelWm {
     }
 
     fn lock_screen(&self) -> LockScreen {
-        model().answer(LockScreen::Unreachable, |model| {
+        let screen = model().answer(LockScreen::Unreachable, |model| {
             match (model.is_locked.get(), model.locker(HAS_LOCKED)) {
                 (false, _) => LockScreen::Unlocked,
                 (true, Some(_)) => LockScreen::Locked(LockScreenState::Shown),
                 (true, None) => LockScreen::Locked(LockScreenState::Absent),
             }
-        })
+        });
+        // One that failed around the time that the keeper got no answer may be tried again: how
+        // long ago it ended nobody says.
+        if screen == LockScreen::Unreachable && model().runs.get() == Some(Who::Keeper) {
+            model().failed_at.set(None);
+        }
+        screen
     }
 
     fn lock_count(&self) -> Option<LockCount> {
@@ -479,9 +489,12 @@ impl World for Here {
         }
         model.was_started_locked.set(model.is_locked.get());
         model.started_at.set(model.locks.get());
-        model.spawned_at.set(model.now.get());
         let locker = Arc::new(AtomicU8::new(RUNS));
         let pid = model.add_locker(&locker, None);
+        model.last_started.set(Some((pid, model.now.get())));
+        if model.runs.get() == Some(Who::Logind) {
+            model.is_asked.set(false);
+        }
         *model.new_locker.borrow_mut() = Some(Arc::clone(&locker));
         Box::new(Locker(locker, pid))
     }
@@ -598,7 +611,8 @@ impl Model {
             is_lock_missed: Cell::new(false),
             was_started_locked: Cell::new(false),
             started_at: Cell::new(0),
-            spawned_at: Cell::new(Instant::now()),
+            last_started: Cell::new(None),
+            is_asked: Cell::new(false),
             failed_at: Cell::new(None),
             is_failure_seen: Cell::new(false),
             sleep: Cell::new(None),
@@ -975,7 +989,13 @@ impl Model {
                 let locker = self.locker(RUNS).or_else(|| self.locker(HAS_LOCKED));
                 let locker = locker.expect("a locker");
                 let now = self.now.get();
-                let is_new = now - self.spawned_at.get() < STARTED;
+                let is_new = self.last_started.get().is_some_and(|(last, at)| {
+                    let lockers = self.lockers.borrow();
+                    let is_last = |it: &Process| Arc::ptr_eq(&it.state, &locker) && it.pid == last;
+                    lockers.iter().any(is_last) && now - at < STARTED
+                });
+                // The keeper hears of the end before it hears that the user has asked again.
+                let is_new = is_new && !self.is_asked.get();
                 // Without an answer of the compositor it says nothing about the locker.
                 let is_new = is_new && !self.was_silent.get();
                 let is_early = is_new && locker.load(Ordering::Relaxed) == RUNS;
@@ -1251,8 +1271,9 @@ impl Model {
                     signal
                 };
                 has_heard = true;
-                if matches!(signal, Signal::Lock(_)) {
+                if matches!(signal, Signal::Lock(_) | Signal::Unlock) {
                     self.failed_at.set(None);
+                    self.last_started.set(None);
                 }
                 // It may be the echo of the last unlock.
                 let is_live = |it: &SelfUnlockMarker| it.expires_at > self.now.get();
@@ -1289,6 +1310,9 @@ impl Model {
                     }
                     Signal::Unlock | Signal::Locked(_) | Signal::NewCompositor => {}
                 }
+                // Others may be heard of while this one is seen to.
+                let is_lock = matches!(signal, Signal::Lock(_));
+                self.is_asked.set(is_lock || self.is_asked.get());
                 self.with(line, || match signal {
                     Signal::Sleep(is_near) => self.flow().prepare_for_sleep(is_near),
                     Signal::Lock(_) => self.flow().lock(),
@@ -1296,6 +1320,7 @@ impl Model {
                     Signal::Locked(is_locked) => self.flow().on_session_lock_changed(is_locked),
                     Signal::NewCompositor => self.flow().on_lock_screen(ModelWm.lock_screen()),
                 });
+                self.is_asked.set(self.is_asked.get() && !is_lock);
                 if calls_off && was_open && is_open() && self.locks.get() == locks {
                     self.is_called_off.set(true);
                 }
@@ -1510,7 +1535,48 @@ const LONGER: [&[Event]; 11] = [
 ];
 
 /// The same for threads that are slow.
-const LONGER_SPLIT: [&[Event]; 20] = [
+const LONGER_SPLIT: [&[Event]; 25] = [
+    // The keeper is slow as a lock is called off, and there is a new one before it goes on.
+    &[
+        LockAsked,
+        Slow,
+        UnlockAsked,
+        AMinutePasses,
+        LockAsked,
+        HeldUp(Who::Worker),
+        Dies,
+    ],
+    // The end of a locker is heard of only after a silence, which it failed before.
+    &[Slow, LockAsked, HeldUp(Who::Worker), Dies, Silent],
+    // An older locker ends after a newer one was started.
+    &[
+        LockAsked,
+        Slow,
+        Dies,
+        LockAsked,
+        AMinutePasses,
+        GoesOn,
+        Dies,
+    ],
+    // The user asks again, and the locker that runs fails before the keeper hears of that.
+    &[
+        LockAsked,
+        Slow,
+        LockAsked,
+        CompositorCrashes(FAILED),
+        AMinutePasses,
+        Dies,
+    ],
+    &[
+        LockAsked,
+        Locks,
+        Slow,
+        Dies,
+        LockAsked,
+        UnlockedOutside,
+        LockAsked,
+        Dies,
+    ],
     // The daemon ends before it has heard of the lock that it asked logind for.
     &[Slow, UnlockAsked, DaemonAsked, DaemonEnds],
     // The daemon ends before the keeper has heard of a request, whose locker is gone.
@@ -1695,8 +1761,9 @@ const POINTS: u8 = 11;
 // forget news that came while there was no answer; end only the locker that ran as an unlock
 // came, or none in the background, or what a newer one put there; tell logind of an unlock
 // though it is locked again; ask for the count after the screen; try a locker again at once
-// whose end is heard of before the lock that it was for. With the inhibitor, also hear the answer
-// before what was sent before it, in the model.
+// whose end is heard of before the lock that it was for, or with what has it tried again; end
+// a new locker as the last one had its time. With the inhibitor, also hear the answer before
+// what was sent before it, in the model.
 #[test]
 fn whatever_happens_the_session_is_locked_when_it_is_to_be() {
     let length = std::env::var("MODEL_LENGTH").map_or(5, |length| length.parse().unwrap());

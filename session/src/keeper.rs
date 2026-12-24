@@ -396,6 +396,11 @@ impl Keeper {
         if news.tried.is_some() {
             self.go_by(news.tried.as_deref());
         }
+        // Before what has failed: that is waited for, whichever was first.
+        if news.retry_now {
+            self.foreign = false;
+            self.retry();
+        }
         if let Some(locker) = news.lock_requested {
             let is_over = locker.is_some() && locker == self.unlocked;
             // It does not take the place of a lock that is still insisted on.
@@ -403,6 +408,10 @@ impl Keeper {
             self.has_failed = false;
             // The one that runs is no attempt of the locker that is set since.
             let is_new = locker.is_some() && !news.is_running;
+            if is_new {
+                // It has yet to be seen. That goes also if the last one was called off.
+                self.since = None;
+            }
             let is_no_attempt = !is_new && news.tried.is_none() && self.is_other;
             self.attempts = match is_over {
                 true => 0,
@@ -443,10 +452,6 @@ impl Keeper {
         self.may_be_locked |= news.was_locked;
         if news.locked || news.called_off {
             self.attempts = 0;
-        }
-        if news.retry_now {
-            self.foreign = false;
-            self.retry();
         }
     }
 
@@ -780,6 +785,54 @@ mod tests {
             };
             assert_eq!(next, expected, "{what}, and the user is back");
         }
+    }
+
+    /// A lock is called off before the locker has locked, and much later there is another one.
+    // Mutation checks: go on with the time of the last one; begin anew with each request.
+    #[test]
+    fn a_new_locker_has_all_the_time_that_the_last_one_had() {
+        let start = Instant::now();
+        let mut keeper = Keeper::default();
+        keeper.hear(&request(Some(1)), start);
+        let all = keeper.next(LockScreen::Unlocked, true, start);
+        assert_eq!(all, Next::Wait(Some(STARTING)));
+        let called_off = News {
+            called_off: true,
+            ..News::default()
+        };
+        keeper.hear(&called_off, start);
+        let next = keeper.next(LockScreen::Unlocked, false, start);
+        assert_eq!(next, Next::Wait(None));
+
+        let later = start + 10 * STARTING;
+        keeper.hear(&request(Some(2)), later);
+        assert_eq!(keeper.next(LockScreen::Unlocked, true, later), all);
+        // One more for the same.
+        let again = News {
+            is_running: true,
+            ..request(Some(2))
+        };
+        keeper.hear(&again, later + STARTING);
+        let next = keeper.next(LockScreen::Unlocked, true, later + STARTING);
+        assert_eq!(next, Next::End);
+    }
+
+    /// Somebody is back in front of the screen, and a locker fails, in whichever order.
+    // Mutation check: forget the failure.
+    #[test]
+    fn a_locker_that_fails_as_it_is_to_be_tried_again_is_waited_for() {
+        let now = Instant::now();
+        let bell = Bell::default();
+        let mut keeper = Keeper::asked();
+        bell.locker_exited(1, None, Duration::ZERO, false);
+        bell.retry_now();
+        keeper.wait(&bell, Some(Duration::ZERO));
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert!(matches!(next, Next::Wait(Some(_))), "{next:?}");
+        bell.retry_now();
+        keeper.wait(&bell, Some(Duration::ZERO));
+        let next = keeper.next(LockScreen::Unlocked, false, now);
+        assert_eq!(next, Next::Spawn);
     }
 
     /// The one that was replaced may take longer to end.
