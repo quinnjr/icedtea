@@ -3209,14 +3209,7 @@ impl State {
         if self.outputs.is_empty() || all_settled {
             return;
         }
-        // Another gap moves nothing that is dragged or resized.
-        let is_there = |o: &OutputSurface| {
-            let settled = o.settled.map(|(geometry, usable, _)| (geometry, usable));
-            settled == Some((o.geometry, o.usable))
-        };
-        if !self.gone_outputs.is_empty() || !self.outputs.values().all(is_there) {
-            self.cancel_grab();
-        }
+        self.cancel_grab();
         let ids: Vec<WindowId> = self.window_manager.windows().map(|w| w.id).collect();
         let mut window_outputs = HashMap::new();
         for id in ids {
@@ -6629,8 +6622,9 @@ impl State {
     /// Anybody may cause a reload at any time, by a change of any setting, so
     /// only what differs from the config in use is applied. What the user is in
     /// the middle of goes on, unless it goes by a setting that changed: a drag
-    /// and its snap preview by those of snapping, an alt-tab session by the
-    /// keybindings and the workspaces, and a resize by none. The end of an
+    /// with its snap preview and a resize by those of snapping, and an alt-tab
+    /// session by the keybindings and the workspaces. A drag is taken back
+    /// then, and a resize leaves the size that it has reached. The end of an
     /// alt-tab session is a state change with no natural event, so the terminal
     /// `AltTabState{active: false, ..}` is appended to `events` (rather than via
     /// `end_alt_tab()`, which would flush on its own) so a shell overlay
@@ -6646,10 +6640,9 @@ impl State {
         let mut events: Vec<Event> = Vec::new();
 
         let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
-        if snapping(&cfg) != snapping(&self.config)
-            && let Some(id) = self.drag.window_id()
-        {
-            self.let_go_of(id);
+        if snapping(&cfg) != snapping(&self.config) {
+            self.end_resize();
+            self.cancel_grab();
         }
         let has_other_keys = cfg.keybindings != self.config.keybindings;
         let has_other_workspaces = cfg.workspace_names != self.config.workspace_names;
@@ -6928,6 +6921,19 @@ impl State {
         } else {
             self.end_grab();
         }
+    }
+
+    /// Have a resize be done with the size that it has reached. `None` if there is none.
+    fn end_resize(&mut self) -> Option<()> {
+        let (id, before) = self.resize.start()?;
+        self.resize.end();
+        if self.window_manager.get(id)?.geometry != before {
+            // Its size is the user's choice now, snapped or not.
+            self.floating.remove(&id);
+        }
+        self.sync_window_to_scene(id);
+        self.emit_pending();
+        Some(())
     }
 
     /// End a drag or a resize of window `id`, as something else is about to place it.
@@ -7218,20 +7224,10 @@ impl State {
     /// ends the drag, either snapping the window to the previewed zone or
     /// moving it to `pointer - grab_offset`.
     fn handle_pointer_release(&mut self, pointer: (i32, i32)) -> Option<()> {
-        if self.resize.window_id().is_some() {
-            let final_geometry = self.resize.geometry_for(pointer);
-            let (_, before) = self.resize.start()?;
-            let id = self.resize.end()?;
-            if let Some(geometry) = final_geometry {
-                self.window_manager.set_geometry(id, geometry)?;
-                if geometry != before {
-                    // Its size is the user's choice now, snapped or not.
-                    self.floating.remove(&id);
-                }
-            }
-            self.sync_window_to_scene(id);
-            self.emit_pending();
-            return Some(());
+        if let Some(id) = self.resize.window_id() {
+            let geometry = self.resize.geometry_for(pointer)?;
+            self.window_manager.set_geometry(id, geometry);
+            return self.end_resize();
         }
         let id = self.drag.window_id()?;
         if !self.loosen(id, pointer) {
@@ -11675,7 +11671,8 @@ mod tests {
     /// Where a window is, and where it floats, after any few of the things that place it. This
     /// is the rule, and not how the code goes about it: a window floats, or is maximized or
     /// snapped; it comes back to where it last floated; and it is fullscreen over any of that. A
-    /// drag or resize that does not end by the release never was.
+    /// drag or resize that does not end by the release never was, but for a resize that ends by a
+    /// setting.
     // Mutation checks: remember anew at each of them, or at the snap of a drag that took it off
     // its place; stay maximized when snapped; place a fullscreen window at once; keep a resized
     // one snapped; leave the grab as it is for a key, for another setting, or when hidden.
@@ -11729,7 +11726,7 @@ mod tests {
             Act::Resize(Then::Snap),
             Act::Resize(Then::Fullscreen),
             Act::Resize(Then::Restore),
-            // Goes on until the release.
+            // Keeps the size that it has by then.
             Act::Resize(Then::Setting),
         ];
         const OUTPUT: Rectangle = Rectangle {
@@ -11864,7 +11861,8 @@ mod tests {
                         }
                     }
                     let grabbed = state.drag.window_id().or(state.resize.window_id());
-                    assert_eq!(grabbed.is_some(), is_let_go, "{case}");
+                    let goes_on = matches!(then, Then::Release);
+                    assert_eq!(grabbed.is_some(), goes_on, "{case}");
                     state.handle_pointer(PointerEvent::Release { pointer });
                     if is_let_go {
                         place = Place::Floats;
@@ -12161,7 +12159,7 @@ mod tests {
     /// What the user is in the middle of ends only with a change of the settings that it goes
     /// by. Anybody may save any other at any time.
     // Mutation checks: end each of them always, or never; go by the bindings or the
-    // workspaces only; end them when the windows are laid out with another gap.
+    // workspaces only.
     #[test]
     fn a_reload_ends_only_what_goes_by_a_setting_that_changed() {
         type Change = fn(&mut Config);
@@ -12230,10 +12228,10 @@ mod tests {
             let events = state.apply_reloaded_config(cfg.clone());
 
             assert_eq!(state.config, cfg, "{name}");
-            let drags = drags && !resizes;
+            let (resized, drags) = (drags && resizes, drags && !resizes);
             assert_eq!(state.drag.window_id().is_some(), drags, "{name}");
             assert_eq!(state.snap_preview.is_some(), drags, "{name}");
-            assert_eq!(state.resize.window_id().is_some(), resizes, "{name}");
+            assert_eq!(state.resize.window_id().is_some(), resized, "{name}");
             assert_eq!(state.alt_tab.is_active(), cycles, "{name}");
             let ended = |event: &Event| {
                 matches!(event, Event::AltTabState(AltTabState { active: false, .. }))
@@ -15188,20 +15186,123 @@ mod tests {
         assert_eq!(is(&state, maximized), expected);
         let expected = layout::snapped_geometry(output, SnapZone::Left, gap);
         assert_eq!(is(&state, snapped), expected);
+    }
 
-        let key = crate::wayland::ToplevelKey::for_test(1);
-        state.new_toplevel(key, "c", "C", 1);
-        let resized = state.wayland.window_for(key).unwrap();
-        let geometry = is(&state, resized);
-        let edges = input::ResizeEdges {
-            right: true,
-            ..Default::default()
+    /// Whatever the pointer is doing to a window, another gap leaves it where it would be had the
+    /// pointer let go before: a drag is taken back, and a resize keeps its size. Any other setting
+    /// leaves the pointer to it.
+    // Mutation checks: take a resize back; have one that is snapped laid out all the same, or
+    // stay as it is without having been resized; keep the drag.
+    #[test]
+    fn a_reload_loses_nothing_of_what_the_pointer_does() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            Floating,
+            Snapped,
+            Maximized,
+        }
+        use Kind::{Floating, Maximized, Snapped};
+        let by = 40;
+        for (kind, resizes, by) in [
+            (Floating, false, by),
+            (Snapped, false, by),
+            (Maximized, false, by),
+            (Floating, true, by),
+            (Snapped, true, by),
+            (Snapped, true, 0),
+        ] {
+            for has_other_gap in [true, false] {
+                let case = format!("{kind:?}, {resizes}, {by}, {has_other_gap}");
+                let (mut state, _rx) = state_with_output(1000, 800);
+                state.arrange_layers();
+                let id = state.window_manager.add_window("a", "A", 1, DEFAULT_GEO);
+                match kind {
+                    Floating => {}
+                    Snapped => state.snap(id, SnapZone::Left).unwrap(),
+                    Maximized => state.set_maximized_target(id, true).unwrap(),
+                }
+                let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+                let before = is(&state);
+                let from = (before.x + 60, before.y + 10);
+                if resizes {
+                    let edges = input::ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    };
+                    state.resize.begin(id, edges, before, from);
+                    state.held = state.held_as_it_is(id);
+                } else {
+                    state.begin_drag(id, before, from);
+                }
+                let pointer = (from.0 + by, from.1);
+                state.handle_pointer(PointerEvent::Motion { pointer });
+
+                let mut config = state.config.clone();
+                if has_other_gap {
+                    config.appearance.snap_gap += 20;
+                } else {
+                    config.appearance.palette.accent = "#ffffff".into();
+                }
+                let gap = config.appearance.snap_gap;
+                state.apply_reloaded_config(config);
+                let grabbed = state.drag.window_id().or(state.resize.window_id());
+                assert_eq!(grabbed.is_none(), has_other_gap, "{case}");
+                if !has_other_gap {
+                    continue;
+                }
+                let output = state.outputs[&0].usable;
+                let resized = Rectangle {
+                    width: before.width + by,
+                    ..before
+                };
+                let expected = match kind {
+                    _ if resizes && by != 0 => resized,
+                    Floating => before,
+                    Snapped => layout::snapped_geometry(output, SnapZone::Left, gap),
+                    Maximized => layout::maximized_geometry(output, gap),
+                };
+                assert_eq!(is(&state), expected, "{case}");
+                state.handle_pointer(PointerEvent::Release { pointer });
+                assert_eq!(is(&state), expected, "{case}: let go");
+                state.snap_restore(id);
+                let expected = if resizes && by != 0 {
+                    resized
+                } else {
+                    DEFAULT_GEO
+                };
+                let is = is(&state);
+                assert_eq!(
+                    (is.width, is.height),
+                    (expected.width, expected.height),
+                    "{case}: floats"
+                );
+            }
+        }
+    }
+
+    /// Where a window belongs does not depend on who asks: on none, it is the output that shows
+    /// most of it, or the nearest, and not the first or that of the pointer.
+    // Mutation check: take the first one for a window whose center is on none.
+    #[test]
+    fn a_window_beside_the_outputs_is_maximized_on_its_own() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
         };
-        state.resize.begin(resized, edges, geometry, (500, 200));
-        state.held = state.held_as_it_is(resized);
-        state.apply_reloaded_config(config);
-        state.arrange_layers();
-        assert_eq!(state.resize.window_id(), Some(resized));
+        for frame in [rect(900, 750, 300, 200), rect(2300, 100, 100, 100)] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            let is = |state: &State| state.window_manager.get(id).unwrap().geometry;
+            state.set_maximized_target(id, true).unwrap();
+            assert!(is(&state).x >= 1000, "{frame:?}: {:?}", is(&state));
+            state.set_maximized_target(id, false).unwrap();
+            state.set_fullscreen_target(id, true).unwrap();
+            assert_eq!(is(&state), rect(1000, 0, 1000, 800), "{frame:?}");
+        }
     }
 
     #[test]
