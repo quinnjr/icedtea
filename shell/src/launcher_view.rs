@@ -247,6 +247,8 @@ pub enum LauncherMsg {
     RowFocused(Section, ProviderKind, String),
     /// The search box got or lost the keyboard focus.
     SearchFocused(bool),
+    /// See whether apps came or went, and again every so often while the menu is open.
+    LookForApps,
     /// Dismiss the open context menu (Escape).
     ContextMenuDismissed,
     /// The frame hook has published the pending menu's window-frame box;
@@ -833,28 +835,11 @@ impl LauncherModel {
     /// runs only when [`fingerprint`] moved (spec §Index). The icons are those
     /// last known, until [`LauncherMsg::IconsResolved`].
     pub fn open(&mut self) {
-        let current = Some(fingerprint(&self.dirs));
-        if self.scanned != current {
-            let entries = DesktopIndex::scan(&self.dirs);
-            if entries.is_empty() {
-                // Nothing parseable came back: say how many `.desktop`
-                // files the scan read, so an empty menu points at its
-                // cause (no files vs. all files skipped) instead of
-                // silence. Rare path only — no extra walk otherwise.
-                let scanned = desktop_paths(&self.dirs).len();
-                tracing::debug!(
-                    scanned,
-                    "launcher scan yielded 0 apps; all files skipped or no .desktop files present"
-                );
-            }
-            self.index = DesktopIndex::from_entries(entries);
-            self.scanned = current;
+        let current = fingerprint(&self.dirs);
+        if self.scanned != Some(current) {
+            self.scan(current);
         }
-        if let Some(icons) = &self.icons {
-            self.index.set_icons(|id| icons.known(id));
-            let apps = self.index.apps().iter().map(|app| app.id.clone());
-            icons.ask(apps.collect(), true);
-        }
+        self.ask_for_icons();
         self.query.clear();
         self.mode = Mode::Pinned;
         self.deselect();
@@ -862,6 +847,33 @@ impl LauncherModel {
         self.hear_of_power();
         self.logout_armed.set(false);
         self.open = true;
+    }
+
+    /// Read the apps anew, whose [`fingerprint`] is `current`.
+    fn scan(&mut self, current: u64) {
+        let entries = DesktopIndex::scan(&self.dirs);
+        if entries.is_empty() {
+            // Nothing parseable came back: say how many `.desktop`
+            // files the scan read, so an empty menu points at its
+            // cause (no files vs. all files skipped) instead of
+            // silence. Rare path only — no extra walk otherwise.
+            let scanned = desktop_paths(&self.dirs).len();
+            tracing::debug!(
+                scanned,
+                "launcher scan yielded 0 apps; all files skipped or no .desktop files present"
+            );
+        }
+        self.index = DesktopIndex::from_entries(entries);
+        self.scanned = Some(current);
+    }
+
+    /// Have the icons that are known, and look for the others.
+    fn ask_for_icons(&mut self) {
+        if let Some(icons) = &self.icons {
+            self.index.set_icons(|id| icons.known(id));
+            let apps = self.index.apps().iter().map(|app| app.id.clone());
+            icons.ask(apps.collect(), true);
+        }
     }
 
     /// This menu is the one to hear of the power action that is under way.
@@ -1383,6 +1395,7 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         | LauncherMsg::RowFocused(..)
         | LauncherMsg::SearchFocused(_)
         | LauncherMsg::IconsResolved(_)
+        | LauncherMsg::LookForApps
         | LauncherMsg::ConfigCame(_)
         | LauncherMsg::Saving(_)
         | LauncherMsg::StoreChanged(_)
@@ -1605,6 +1618,18 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
         LauncherMsg::IconsResolved(found) => {
             m.index.set_icons(|id| found.icon(id));
             Cmd::None
+        }
+        LauncherMsg::LookForApps => {
+            let current = fingerprint(&m.dirs);
+            let focus = if m.scanned == Some(current) {
+                Cmd::None
+            } else {
+                m.keep_selection(|menu| menu.scan(current));
+                m.ask_for_icons();
+                m.refocus()
+            };
+            let again = Cmd::After(LOOK_FOR_APPS, Rc::new(|| LauncherMsg::LookForApps));
+            Cmd::Batch(vec![focus, again])
         }
         LauncherMsg::PinToTaskbar(id) => {
             m.taskbar_pins.pin(&id);
@@ -3313,6 +3338,9 @@ fn spawn_menu(
     }
 }
 
+/// How often an open menu looks for apps that came or went. That reads no file.
+const LOOK_FOR_APPS: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Map the toolkit's popup lifecycle onto the launcher's messages. The
 /// launcher's only popup is the context menu, so both events are its:
 /// `Opened` records the key an action or Escape closes, `Dismissed` drops
@@ -3412,6 +3440,7 @@ fn run_surface(
             model.waits_for_pins = true;
         }
     }
+    let _ = inbox.sender().send(LauncherMsg::LookForApps);
     let icons_tx = inbox.sender();
     model.icons = Some(icons.client(move |found| {
         let _ = icons_tx.send(LauncherMsg::IconsResolved(found));
@@ -6513,6 +6542,48 @@ mod tests {
         m.open();
         assert_eq!(m.index.apps().len(), 1);
         assert!(m.index.find("b").is_some());
+        std::fs::remove_dir_all(&dir).expect("temp dir");
+    }
+
+    /// An app that is installed or removed while the menu is open is shown or not, and what is
+    /// selected stays so.
+    // Mutation checks: do not look again; read the apps without `keep_selection`; have it be
+    // something that the user did.
+    #[test]
+    fn an_app_that_comes_or_goes_does_so_in_an_open_menu() {
+        let dir =
+            std::env::temp_dir().join(format!("icedtea-launcher-comes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let write = |id: &str| {
+            let entry = format!("[Desktop Entry]\nName={id}\nExec={id}\n");
+            std::fs::write(dir.join(format!("{id}.desktop")), entry).expect("fixture");
+        };
+        write("m");
+        write("z");
+        let mut m = LauncherModel::new(Rc::new(MockWm::ok()));
+        m.dirs = vec![dir.clone()];
+        m.open();
+        let look = |m: &mut LauncherModel| {
+            let after = update(m, LauncherMsg::LookForApps);
+            let again = after.flatten().into_iter().any(|cmd| match cmd {
+                Cmd::After(_, msg) => matches!(msg(), LauncherMsg::LookForApps),
+                _ => false,
+            });
+            assert!(again, "it goes on");
+            selected_node_id(m, &m.results())
+        };
+        m.logout_armed.set(true);
+        assert_eq!(look(&mut m), None);
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        m.logout_armed.set(true);
+        write("a");
+        assert_eq!(look(&mut m).as_deref(), Some("app_m"));
+        assert!(by_id(&view(&m), "app_a").is_some());
+        assert!(m.logout_armed.get(), "it is not the user's doing");
+        std::fs::remove_file(dir.join("m.desktop")).expect("fixture");
+        assert_eq!(look(&mut m), None);
+        assert!(by_id(&view(&m), "app_m").is_none());
         std::fs::remove_dir_all(&dir).expect("temp dir");
     }
 
