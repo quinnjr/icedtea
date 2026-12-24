@@ -469,13 +469,7 @@ fn unavailable(err: zbus::Error) -> RegistryError {
             let msg = detail
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| name.to_string());
-            if let Some(known) = RegistryError::from_message(&msg) {
-                known
-            } else if msg.contains("no value at") {
-                RegistryError::NotFound(msg)
-            } else {
-                RegistryError::Unavailable(msg)
-            }
+            RegistryError::from_message(&msg).unwrap_or(RegistryError::Unavailable(msg))
         }
         other => RegistryError::Unavailable(other.to_string()),
     }

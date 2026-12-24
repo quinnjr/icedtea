@@ -71,23 +71,59 @@ const CORRUPT: &str = "unreadable value at ";
 const STALE: &str = "the registry was changed meanwhile";
 
 impl RegistryError {
-    /// The [`RegistryError::Corrupt`] or [`RegistryError::Stale`] that says `msg`, which
-    /// is all the bus has of it.
+    /// Whether the same may work later, without anything being done about it but by others.
+    #[must_use]
+    pub fn is_passing(&self) -> bool {
+        matches!(
+            self,
+            RegistryError::Stale | RegistryError::Storage(_) | RegistryError::Unavailable(_)
+        )
+    }
+
+    /// The one that says `msg`, which is all the bus has of it.
     pub(crate) fn from_message(msg: &str) -> Option<Self> {
         if msg == STALE {
             return Some(RegistryError::Stale);
         }
-        let (path, reason) = match msg.strip_prefix(CORRUPT) {
-            Some(what) => what.split_once(": ")?,
-            // So says a daemon that still runs from before an upgrade.
-            None => msg
-                .strip_prefix("storage error: stored value at ")?
-                .split_once(" is corrupt: ")?,
+        let corrupt = msg.strip_prefix(CORRUPT).and_then(|at| at.split_once(": "));
+        // So says a daemon that still runs from before an upgrade.
+        let old = msg.strip_prefix("storage error: stored value at ");
+        let old = old.and_then(|at| at.split_once(" is corrupt: "));
+        if let Some((path, reason)) = corrupt.or(old) {
+            return Some(RegistryError::Corrupt {
+                path: path.into(),
+                reason: reason.into(),
+            });
+        }
+        if let Some(at) = msg.strip_prefix("value rejected at ") {
+            let (path, reason) = at.split_once(": ")?;
+            return Some(RegistryError::OutOfRange {
+                path: path.into(),
+                reason: reason.into(),
+            });
+        }
+        if let Some(at) = msg.strip_prefix("type mismatch at ") {
+            let (path, tags) = at.split_once(": expected ")?;
+            let (expected, got) = tags.split_once(", got ")?;
+            return Some(RegistryError::TypeMismatch {
+                path: path.into(),
+                expected: Tag::from_name(expected)?,
+                got: Tag::from_name(got)?,
+            });
+        }
+        type Kind = fn(String) -> RegistryError;
+        let kinds: [(&str, Kind); 6] = [
+            ("invalid path: ", RegistryError::InvalidPath),
+            ("no value at ", RegistryError::NotFound),
+            ("limit exceeded: ", RegistryError::LimitExceeded),
+            ("schema error: ", RegistryError::Schema),
+            ("storage error: ", RegistryError::Storage),
+            ("registry unavailable: ", RegistryError::Unavailable),
+        ];
+        let of = |(starts, kind): (&str, Kind)| {
+            msg.strip_prefix(starts).map(|rest| kind(rest.to_string()))
         };
-        Some(RegistryError::Corrupt {
-            path: path.into(),
-            reason: reason.into(),
-        })
+        kinds.into_iter().find_map(of)
     }
 }
 
@@ -114,12 +150,40 @@ mod tests {
 
     /// Mutation check: change what the message starts with in one of the two.
     #[test]
-    fn what_a_caller_acts_on_is_told_from_other_failures_by_its_message() {
-        let corrupt = RegistryError::Corrupt {
-            path: "/apps/a".into(),
-            reason: "bad: worse".into(),
-        };
-        for err in [corrupt, RegistryError::Stale] {
+    fn every_failure_is_told_from_the_others_by_its_message() {
+        let (path, reason) = ("/apps/a".to_string(), "bad: worse".to_string());
+        for (err, is_passing) in [
+            (RegistryError::InvalidPath(reason.clone()), false),
+            (
+                RegistryError::TypeMismatch {
+                    path: path.clone(),
+                    expected: Tag::RecordList,
+                    got: Tag::Str,
+                },
+                false,
+            ),
+            (RegistryError::NotFound(path.clone()), false),
+            (
+                RegistryError::OutOfRange {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                },
+                false,
+            ),
+            (RegistryError::LimitExceeded(reason.clone()), false),
+            (RegistryError::Schema(reason.clone()), false),
+            (
+                RegistryError::Corrupt {
+                    path,
+                    reason: reason.clone(),
+                },
+                false,
+            ),
+            (RegistryError::Stale, true),
+            (RegistryError::Storage(reason.clone()), true),
+            (RegistryError::Unavailable(reason), true),
+        ] {
+            assert_eq!(err.is_passing(), is_passing, "{err}");
             let back = RegistryError::from_message(&err.to_string());
             assert_eq!(back, Some(err));
         }
@@ -128,7 +192,6 @@ mod tests {
             panic!("{old}");
         };
         assert_eq!((path.as_str(), reason.as_str()), ("/apps/a", "bad: worse"));
-        let other = RegistryError::Storage("disk".into()).to_string();
-        assert_eq!(RegistryError::from_message(&other), None);
+        assert_eq!(RegistryError::from_message("something else"), None);
     }
 }

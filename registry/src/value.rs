@@ -53,6 +53,12 @@ impl Tag {
     }
 
     /// The design's human name for the tag, used in errors and `Spec` replies.
+    /// The one that [`Tag::name`] is of.
+    pub(crate) fn from_name(name: &str) -> Option<Tag> {
+        let mut all = (0..=u8::MAX).map_while(Tag::from_u8);
+        all.find(|tag| tag.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Tag::Str => "str",
