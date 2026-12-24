@@ -13,7 +13,7 @@ icedtea-registry-schema = { path = "../registry-schema" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus.workspace = true
-rustix = { version = "1", features = ["process", "event", "fs"] }
+rustix = { version = "1", features = ["process", "event", "fs", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
