@@ -622,6 +622,11 @@ mod tests {
         };
         let one = with(vec!["one".to_string()]);
         store.save(&opened, &one);
+        // Or both are refused as one change.
+        wait_for("it is never stored", || {
+            let stored = LauncherConfig::load(&registry).expect("load");
+            (stored == one).then_some(())
+        });
         let many = icedtea_registry::limits::MAX_LIST_LEN + 1;
         store.save(&one, &with(vec!["app".to_string(); many]));
         while !matches!(news(&inbox), Saving::Refused(_)) {}
