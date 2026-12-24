@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{DesktopIndex, RecencyStore, entry_score, field_score, name_score};
+use super::{DesktopIndex, RecencyStore, entry_score, name_score};
 
 pub use super::recent::parse_recent;
 
@@ -85,12 +85,14 @@ pub trait SearchProvider {
     fn search(&self, query: &str) -> Vec<SearchResult>;
 }
 
-/// Merge and rank results from every provider: score desc, weight desc,
-/// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id.
+/// Merge and rank results from every provider: score desc, files last, weight desc,
+/// kind tie-rank ([`ProviderKind`] order), case-insensitive title, id. The weight of
+/// a file is not one that compares to an app's.
 pub fn rank_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
     results.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then((a.kind == ProviderKind::File).cmp(&(b.kind == ProviderKind::File)))
             .then(b.weight.cmp(&a.weight))
             .then(a.kind.cmp(&b.kind))
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
@@ -149,13 +151,13 @@ impl SearchProvider for SettingsProvider {
         if normalized.is_empty() {
             return Vec::new();
         }
-        let generic = field_score("settings", &normalized);
+        let is_generic = "settings".contains(&normalized);
         SETTINGS_PAGES
             .iter()
             .filter_map(|(name, title)| {
                 let mut score = name_score(&title.to_lowercase(), &normalized);
-                score = score.max(field_score(name, &normalized));
-                if score == 0 && generic > 0 {
+                score = score.max(name_score(name, &normalized));
+                if score == 0 && is_generic {
                     score = 25;
                 }
                 (score > 0).then(|| SearchResult {
@@ -319,8 +321,9 @@ impl SearchProvider for FilesProvider {
             .enumerate()
             .filter_map(|(rank, file)| {
                 let mut score = name_score(&file.name.to_lowercase(), &normalized);
-                if score == 0 {
-                    score = field_score(&file.path.to_string_lossy().to_lowercase(), &normalized);
+                let path = || file.path.to_string_lossy().to_lowercase();
+                if score == 0 && path().contains(&normalized) {
+                    score = 25;
                 }
                 (score > 0).then(|| SearchResult {
                     kind: ProviderKind::File,
@@ -665,10 +668,97 @@ mod tests {
         // A path-component query matches even when the file name does not.
         let by_dir = provider.search("home");
         assert_eq!(by_dir.len(), 2, "the directory component is searchable");
-        // Its name comes before the keyword of an app, and its directory does not.
-        // Mutation check: score the name of a file like its path.
         let score = |hits: &[SearchResult]| hits.iter().map(|hit| hit.score).max();
-        assert!(score(&hits) > Some(300) && score(&by_dir) <= Some(300));
+        assert_eq!((score(&hits), score(&by_dir)), (Some(400), Some(25)));
+    }
+
+    /// All of a name, all of an app's command or keyword, the start of a name, the start of a
+    /// word in it, some of a keyword, the middle of a word. Apps come before files.
+    // Mutation checks: swap any two of the scores that follow each other; do not put files last.
+    #[test]
+    fn a_search_finds_what_is_meant() {
+        use super::super::{DesktopEntry, parse_entry};
+
+        let app = |name: &str, exec: &str, keywords: &str| DesktopEntry {
+            id: name.to_lowercase(),
+            ..parse_entry(&format!(
+                "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nKeywords={keywords}\n"
+            ))
+            .expect("an app")
+        };
+        let index = DesktopIndex::from_entries(vec![
+            app("Foot", "foot", "shell;terminal;command line;"),
+            app("GNU Image Manipulation Program", "gimp", "GIMP;graphic;"),
+            app("Bulk Rename", "thunar-bulk-rename", "files;"),
+            app("Thunar File Manager", "thunar", "file system;"),
+            app("Thunar Preferences", "thunar-settings", "settings;"),
+            app("Profile Editor", "profiles", ""),
+            app("Settings", "icedtea-settings", ""),
+            app("XTerm", "xterm", ""),
+        ]);
+        let names = [
+            "my-gimp-notes.txt",
+            "gimpel.txt",
+            "file",
+            "thunar-list.txt",
+            "terms.pdf",
+            "settings.ini",
+        ];
+        let file = |name: &&str| FileEntry {
+            path: PathBuf::from("/home/u/Documents").join(name),
+            name: (*name).to_string(),
+            modified: None,
+        };
+        let files = FilesProvider::from_entries(names.iter().map(file).collect(), 10);
+        let recency = RecencyStore::default();
+        let apps = AppsProvider {
+            index: &index,
+            recency: &recency,
+        };
+        let find = |query: &str| -> Vec<String> {
+            let all = [
+                files.search(query),
+                SettingsProvider.search(query),
+                apps.search(query),
+            ];
+            let ranked = rank_results(all.concat()).into_iter();
+            ranked.take(4).map(|result| result.title).collect()
+        };
+        for (query, expected) in [
+            (
+                "thunar",
+                [
+                    "Thunar File Manager",
+                    "Thunar Preferences",
+                    "thunar-list.txt",
+                    "Bulk Rename",
+                ],
+            ),
+            (
+                "file",
+                [
+                    "file",
+                    "Thunar File Manager",
+                    "Bulk Rename",
+                    "Profile Editor",
+                ],
+            ),
+            (
+                "settings",
+                [
+                    "Settings",
+                    "Thunar Preferences",
+                    "settings.ini",
+                    "Appearance",
+                ],
+            ),
+            ("term", ["terms.pdf", "Foot", "XTerm", ""]),
+        ] {
+            let expected: Vec<&str> = expected.into_iter().filter(|e| !e.is_empty()).collect();
+            assert_eq!(find(query), expected, "{query}");
+        }
+        let gimp = "GNU Image Manipulation Program";
+        assert_eq!(find("gimp"), [gimp, "gimpel.txt", "my-gimp-notes.txt"]);
     }
 
     #[test]
@@ -772,7 +862,7 @@ mod tests {
                 title: "Zebra".to_string(),
                 subtitle: None,
                 score: 200,
-                weight: 1,
+                weight: 9,
             },
             SearchResult {
                 kind: ProviderKind::App,
@@ -804,7 +894,7 @@ mod tests {
         assert_eq!(
             ids,
             vec!["stronger", "app", "settings", "file"],
-            "score, then kind rank (App, Settings, File), then title/id"
+            "score, then files last, then kind rank (App, Settings, File), then title/id"
         );
     }
 

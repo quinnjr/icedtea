@@ -173,9 +173,8 @@ impl RecencyStore {
 
 /// Fuzzy matcher over one index.
 ///
-/// Scoring per field (name, each keyword, exec basename), best field wins:
-/// exact 300 > prefix 200 > word-boundary 100 > substring 25, and any match of the
-/// name before one of the other fields ([`name_score`]).
+/// The best of the scores of the name ([`name_score`]), each keyword and the exec
+/// basename ([`keyword_score`]) counts.
 /// Ties break on the adaptive recency weight
 /// ([`RecencyStore::adaptive_score`]), then case-insensitive name, then id.
 #[derive(Debug, Clone, Copy)]
@@ -227,46 +226,49 @@ impl<'a> Matcher<'a> {
     }
 }
 
-/// Score one lowercased field against a lowercased query:
-/// exact 300 > prefix 200 > word-boundary 100 > substring 25 > no hit 0.
+/// Which of `scores` one lowercased field has against a lowercased query, for: all of
+/// it, its start, the start of a word in it, the middle of one. Else 0.
 /// Words break on any non-alphanumeric character.
-fn field_score(field: &str, query: &str) -> u32 {
+fn field_score(field: &str, query: &str, scores: [u32; 4]) -> u32 {
+    let [exact, start, word, middle] = scores;
     if field == query {
-        300
+        exact
     } else if field.starts_with(query) {
-        200
+        start
     } else if field
         .split(|c: char| !c.is_alphanumeric())
         .any(|word| !word.is_empty() && word.starts_with(query))
     {
-        100
+        word
     } else if field.contains(query) {
-        25
+        middle
     } else {
         0
     }
 }
 
-/// [`field_score`] of what the menu shows a result as, which counts before all that it
-/// does not show.
+/// The score of what the menu shows a result as. It counts before what is not shown, but
+/// for a query that is all of an app's command or keyword, or in the middle of a word.
 fn name_score(name: &str, query: &str) -> u32 {
-    match field_score(name, query) {
-        0 => 0,
-        score => 300 + score,
-    }
+    field_score(name, query, [600, 400, 300, 100])
+}
+
+/// The score of an app's keyword or command.
+fn keyword_score(keyword: &str, query: &str) -> u32 {
+    field_score(keyword, query, [500, 200, 200, 50])
 }
 
 /// Best field score for one entry against a lowercased, non-empty query:
-/// that of the display name, or else the best of the keywords and the exec basename.
+/// the best of the display name, the keywords and the exec basename.
 /// Shared by [`Matcher`] and the provider seam so app scoring stays one rule.
 pub(crate) fn entry_score(entry: &DesktopEntry, normalized: &str) -> u32 {
     let mut best = name_score(&entry.name.to_lowercase(), normalized);
     for keyword in &entry.keywords {
-        best = best.max(field_score(&keyword.to_lowercase(), normalized));
+        best = best.max(keyword_score(&keyword.to_lowercase(), normalized));
     }
     let basename = entry.exec_basename().to_lowercase();
     if !basename.is_empty() {
-        best = best.max(field_score(&basename, normalized));
+        best = best.max(keyword_score(&basename, normalized));
     }
     best
 }
@@ -698,16 +700,15 @@ mod tests {
         assert_eq!(rank(&idx, "fire")[0].name, "x Firefox");
     }
 
-    /// What the menu shows comes before what it does not, the start of a word before its
-    /// middle, and only then what is used most.
+    /// What the menu shows comes before what it does not, the start of a word before any
+    /// middle of one, and only then what is used most.
     // Mutation checks: have a keyword count as much as a name; go by the use first.
     #[test]
     fn rank_prefers_the_name_to_the_keywords() {
         let mut bulk = entry("Bulk Rename", "thunar-bulk-rename");
-        bulk.exec = "thunar --bulk-rename".into();
-        bulk.keywords = vec!["file".into(), "manager".into()];
+        bulk.keywords = vec!["files".into(), "manager".into()];
         let mut preferences = entry("Thunar Preferences", "thunar-settings");
-        preferences.keywords = vec!["settings".into()];
+        preferences.keywords = vec!["settings-manager".into()];
         let idx = DesktopIndex::from_entries(vec![
             bulk,
             preferences,
@@ -727,10 +728,11 @@ mod tests {
         };
         assert_eq!(
             rank("file"),
-            ["Thunar File Manager", "Profile editor", "Bulk Rename"]
+            ["Thunar File Manager", "Bulk Rename", "Profile editor"]
         );
         assert_eq!(rank("settings"), ["icedtea Settings", "Thunar Preferences"]);
-        assert_eq!(rank("thunar").last(), Some(&"Bulk Rename"));
+        // All of its command.
+        assert_eq!(rank("profiles"), ["Profile editor"]);
     }
 
     #[test]

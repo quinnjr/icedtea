@@ -61,8 +61,10 @@ never its own setting. One knob, two surfaces follow.
   `Icon`, `Categories`. Rescanned on open with a cache (by `icedtea_desktop_entry::fingerprint`) so
   steady-state opens do no I/O.
 - **Matcher:** fuzzy match over name + keywords + exec basename;
-  Lucene-style scoring is overkill — substring + word-boundary +
-  prefix bonuses, ranked with recent/frequent as tiebreak signal.
+  Lucene-style scoring is overkill. In this order: all of the name, all
+  of a keyword or the command, the start of the name, the start of a word
+  in it, some of a keyword or the command, the middle of a word; ranked
+  with recent/frequent as tiebreak signal.
 - **Stores** (config schema additions beside `bar_position`):
   pinned app-id list (ordered), tile groups (ordered ids + sizes),
   recency/frequency counts (capped, pruned).
@@ -137,7 +139,7 @@ a D-Bus method, a config table, or a dependency, and pin/unpin is untouched.
 A minimal seam: `launcher::provider::SearchProvider` (`kind` + `search`) over
 `SearchResult { kind, id, title, subtitle, score, weight }`, with
 `ProviderKind = App | Settings | File` and a pure `rank_results` that sorts by
-score desc, weight desc, kind tie-rank (App, Settings, File), then
+score desc, files last, weight desc, kind tie-rank (App, Settings, File), then
 case-insensitive title, then id — so every provider merges into one
 deterministic ranked list. A non-empty search query renders that list in the
 All pane; the pinned rail and tiles stay app-only.
