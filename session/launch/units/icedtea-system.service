@@ -1,0 +1,21 @@
+[Unit]
+Description=icedtea system daemon: sound, network, Bluetooth, power (org.icedtea.System)
+Documentation=https://github.com/quinnjr/icedtea
+# Ends with the session. It waits by itself for the services it talks to
+# (pipewire-pulse, NetworkManager, BlueZ, UPower), which may come later or never:
+# so there is no After= or Wants= for them.
+PartOf=icedtea-session.target
+# Never given up on: the bus may be away for a while. RestartSec= keeps one that is
+# broken from being started all the time. It does not grow with RestartSteps=: systemd
+# counts all restarts of a session for that, however well the program ran in between.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+ExecStart=/usr/bin/env icedtea-system
+Restart=on-failure
+RestartSec=2
+# It starts no program and writes no file, and talks over sockets of this machine alone.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX

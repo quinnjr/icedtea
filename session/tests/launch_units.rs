@@ -81,6 +81,7 @@ fn the_target_pulls_in_every_component() {
         "icedtea-notifications.service",
         "icedtea-clipboard.service",
         "icedtea-session.service",
+        "icedtea-system.service",
         "icedtea-shell.service",
     ] {
         assert!(
@@ -203,6 +204,8 @@ fn the_registry_is_started_first_and_nothing_waits_until_it_is_ready() {
                 "icedtea-registryd.service"
                     | "icedtea-wayland-env.service"
                     | "icedtea-session-end.service"
+                    // It has no settings.
+                    | "icedtea-system.service"
             );
         assert!(
             !is_client || before.split_whitespace().any(|unit| unit == name),
@@ -212,8 +215,8 @@ fn the_registry_is_started_first_and_nothing_waits_until_it_is_ready() {
 }
 
 /// A sandbox is inherited by whatever is started in it: the locker could not check a
-/// password, nor an app from the menu use `sudo` or the network. The registry daemon
-/// starts nothing, and has to write where the user has their settings.
+/// password, nor an app from the menu use `sudo` or the network. The registry daemon and
+/// the system daemon start nothing; the first has to write where the user has their settings.
 #[test]
 fn only_what_starts_nothing_is_restricted() {
     let restricts = |file: &str| {
@@ -228,10 +231,13 @@ fn only_what_starts_nothing_is_restricted() {
     for file in ["icedtea-session.service", "icedtea-compositor.service"] {
         assert!(restricts(file).is_empty(), "{file}");
     }
-    assert_eq!(
-        restricts("icedtea-registryd.service"),
-        ["NoNewPrivileges=yes", "RestrictAddressFamilies=AF_UNIX"]
-    );
+    for file in ["icedtea-registryd.service", "icedtea-system.service"] {
+        assert_eq!(
+            restricts(file),
+            ["NoNewPrivileges=yes", "RestrictAddressFamilies=AF_UNIX"],
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -263,6 +269,7 @@ fn only_the_compositor_is_given_up_on() {
         "registryd",
         "session",
         "shell",
+        "system",
     ] {
         let unit = std::fs::read_to_string(units_dir().join(format!("icedtea-{name}.service")))
             .expect("unit file");
