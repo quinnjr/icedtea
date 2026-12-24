@@ -387,7 +387,6 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         st.placed = None;
     }
     st.edits[drag.head].position = Some((nx, ny));
-    st.dirty = state::is_edited(st);
 }
 
 /// End a drag at canvas point `(x, y)`: one last fold, then the drag is gone.
@@ -597,7 +596,7 @@ mod tests {
         drag_began(&mut st, 0.0, 0.0);
         assert_eq!(st.selected, Some(0), "a miss must not clear the selection");
         assert!(st.drag.is_none(), "a miss must not start a drag");
-        assert!(!st.dirty, "a miss must not dirty the page");
+        assert!(!state::is_edited(&st), "a miss must not dirty the page");
     }
 
     /// Mutation check: pass an empty `others` slice to `snap`; the head lands
@@ -626,7 +625,7 @@ mod tests {
             Some((1920, 0)),
             "the head must snap flush against DP-1's right edge"
         );
-        assert!(st.dirty, "a move dirties the page");
+        assert!(state::is_edited(&st), "a move dirties the page");
     }
 
     /// Contract §2.8 / M5-D5 §3: a `PointerUp` outside the node still arrives

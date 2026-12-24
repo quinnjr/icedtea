@@ -70,7 +70,7 @@ use icedtea_ui::view::builders::{BoxExt, box_, button, label};
 use icedtea_ui::widgets::types::Orientation;
 
 use crate::app::{Msg, SettingsModel};
-use crate::outputs::OutputsMsg;
+use crate::outputs::{HeadEdit, OutputsMsg};
 use crate::pages::displays::state::DisplaysState;
 
 /// The whole Displays page.
@@ -138,10 +138,10 @@ pub const STATUS_APPLYING: &str = "Applying\u{2026}";
 /// given, and "Ready" is the honest idle status anyway.
 pub const STATUS_READY: &str = "Ready";
 
-/// Reset the pending edits back to the last-known head snapshot.
+/// Reset the pending edits back to the last-known head snapshot, or to the Apply that is
+/// under way.
 pub fn reset_edits(st: &mut DisplaysState) {
-    st.edits = st.heads.iter().map(state::baseline_edit).collect();
-    st.dirty = false;
+    st.edits = state::applied_edits(st);
     st.placed = None;
     if st.selected.is_none_or(|i| i >= st.heads.len()) {
         st.selected = if st.heads.is_empty() { None } else { Some(0) };
@@ -163,9 +163,21 @@ pub fn republish_view(st: &mut DisplaysState) {
     );
 }
 
-/// Clear an outstanding Test/Apply latch.
-fn end_request(m: &mut SettingsModel) {
+/// Clear an outstanding Test/Apply latch. Returns what was to be applied.
+fn end_request(m: &mut SettingsModel) -> Option<Vec<HeadEdit>> {
     m.displays_in_flight = false;
+    m.displays.submitted.take()
+}
+
+/// Latch a Test/Apply of the current edits, which was sent.
+fn begin_request(m: &mut SettingsModel, is_test: bool) {
+    m.displays_in_flight = true;
+    m.displays.submitted = (!is_test).then(|| m.displays.edits.clone());
+    m.displays_status = if is_test {
+        STATUS_TESTING.to_string()
+    } else {
+        STATUS_APPLYING.to_string()
+    };
 }
 
 /// Submit the current edit set as a preview (`is_test`) or a real apply.
@@ -189,14 +201,7 @@ pub fn submit(m: &mut SettingsModel, is_test: bool) {
         pump.build_and_send_configuration(&edits)
     };
     match result {
-        Ok(()) => {
-            m.displays_in_flight = true;
-            m.displays_status = if is_test {
-                STATUS_TESTING.to_string()
-            } else {
-                STATUS_APPLYING.to_string()
-            };
-        }
+        Ok(()) => begin_request(m, is_test),
         Err(err) => {
             m.displays_status = if is_test {
                 format!("Test failed: {err}")
@@ -207,19 +212,12 @@ pub fn submit(m: &mut SettingsModel, is_test: bool) {
     }
 }
 
-/// Reset the pending edits, repopulate the option lists, and republish the
-/// canvas view, in that order. Shared by [`revert`] and the `ApplyFailed`
-/// (non-test) arm of [`on_outputs`], which both discard the in-flight edits
-/// back to the last-known head snapshot.
-fn reset_and_republish(st: &mut DisplaysState) {
+/// Drop the pending edits: see [`reset_edits`].
+pub fn revert(m: &mut SettingsModel) {
+    let st = &mut m.displays;
     reset_edits(st);
     controls::repopulate(st);
     republish_view(st);
-}
-
-/// Drop the pending edits back to the last-known head snapshot.
-pub fn revert(m: &mut SettingsModel) {
-    reset_and_republish(&mut m.displays);
     m.displays_status = String::new();
 }
 
@@ -241,7 +239,7 @@ pub fn revert(m: &mut SettingsModel) {
 /// whatever the status says.
 #[must_use]
 pub fn footer(m: &SettingsModel) -> View<Msg> {
-    let dirty = m.displays.dirty;
+    let dirty = state::is_edited(&m.displays);
     let busy = m.displays_in_flight;
     let live = m.outputs_available;
     let status = if m.displays_status.is_empty() {
@@ -290,7 +288,8 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
         OutputsMsg::HeadsChanged(heads) => {
             m.outputs_available = true;
             let st = &mut m.displays;
-            let r = state::reconcile(&st.heads, &st.edits, st.selected, st.dirty, heads);
+            let r = state::reconcile(&st.heads, &st.edits, st.selected, heads);
+            st.submitted = None;
             st.heads = heads.clone();
             if r.edits != st.edits {
                 st.placed = None;
@@ -300,7 +299,6 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             // Any in-flight drag was indexed against the *old* head list, which
             // the new one may reorder or shorten (state.rs finding #2).
             st.drag = None;
-            st.dirty &= r.compatible && state::is_edited(st);
             controls::repopulate(st);
             republish_view(st);
             // A `HeadsChanged` is NOT a terminal reply for an outstanding
@@ -314,23 +312,37 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             };
         }
         OutputsMsg::ApplySucceeded { is_test } => {
-            end_request(m);
+            let applied = end_request(m);
             if *is_test {
                 // A preview succeeded: keep the edits, and Apply, live.
                 m.displays_status = STATUS_TEST_OK.to_string();
             } else {
-                m.displays.dirty = false;
-                m.displays.placed = None;
+                // The heads are told next. Until then they are known to be like this, and what
+                // was changed in the meantime is yet to be applied.
+                let st = &mut m.displays;
+                for (head, edit) in st.heads.iter_mut().zip(applied.iter().flatten()) {
+                    *head = state::applied_to(head, edit);
+                }
+                st.placed = None;
                 m.displays_status = STATUS_APPLIED.to_string();
             }
         }
         OutputsMsg::ApplyFailed { is_test } => {
-            end_request(m);
+            let refused = end_request(m).unwrap_or_default();
             if *is_test {
                 // A preview was rejected: leave the edits intact to adjust.
                 m.displays_status = STATUS_TEST_REJECTED.to_string();
             } else {
-                reset_and_republish(&mut m.displays);
+                // What was changed in the meantime was not refused.
+                let st = &mut m.displays;
+                for ((edit, head), refused) in st.edits.iter_mut().zip(&st.heads).zip(&refused) {
+                    if !state::differs(edit, refused) {
+                        *edit = state::baseline_edit(head);
+                    }
+                }
+                st.placed = None;
+                controls::repopulate(st);
+                republish_view(st);
                 m.displays_status = STATUS_REJECTED.to_string();
             }
         }
@@ -339,7 +351,7 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             m.displays_status = STATUS_SUPERSEDED.to_string();
         }
         OutputsMsg::ManagerUnavailable | OutputsMsg::Disconnected => {
-            m.displays_in_flight = false;
+            end_request(m);
             m.outputs_available = false;
             m.displays_status = String::new();
         }
@@ -371,7 +383,6 @@ mod tests {
         m.displays.heads = vec![h];
         m.displays.selected = Some(0);
         m.displays.edits[0].position = Some((640, 480));
-        m.displays.dirty = true;
         m.outputs_available = true;
         m
     }
@@ -384,17 +395,23 @@ mod tests {
     #[test]
     fn an_apply_reply_clears_in_flight_by_its_own_is_test_tag() {
         let mut m = dirty_model();
-        m.displays_in_flight = true;
+        begin_request(&mut m, true);
         on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: true });
         assert!(!m.displays_in_flight, "a terminal reply clears the latch");
         assert_eq!(m.displays_status, STATUS_TEST_OK);
-        assert!(m.displays.dirty, "a preview keeps the edits live to commit");
+        assert!(
+            state::is_edited(&m.displays),
+            "a preview keeps the edits live to commit"
+        );
 
-        m.displays_in_flight = true;
+        begin_request(&mut m, false);
         on_outputs(&mut m, &OutputsMsg::ApplySucceeded { is_test: false });
         assert!(!m.displays_in_flight);
         assert_eq!(m.displays_status, STATUS_APPLIED);
-        assert!(!m.displays.dirty, "a real apply clears the dirty flag");
+        assert!(
+            !state::is_edited(&m.displays),
+            "a real apply leaves nothing to apply"
+        );
     }
 
     /// Mutation check: make the `ApplyFailed { is_test: true }` arm reset the
@@ -408,14 +425,14 @@ mod tests {
         assert_eq!(m.displays.edits[0].position, Some((640, 480)));
         assert_eq!(m.displays_status, STATUS_TEST_REJECTED);
 
-        m.displays_in_flight = true;
+        begin_request(&mut m, false);
         on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: false });
         assert_eq!(
             m.displays.edits[0].position,
             Some((0, 0)),
             "a rejected apply re-baselines from the live head"
         );
-        assert!(!m.displays.dirty);
+        assert!(!state::is_edited(&m.displays));
         assert_eq!(m.displays_status, STATUS_REJECTED);
     }
 
@@ -438,7 +455,7 @@ mod tests {
 
     /// A connector-set change discards pending edits and says so.
     ///
-    /// Mutation check: pass `false` for `dirty` into `reconcile`; `dropped`
+    /// Mutation check: have `reconcile` drop nothing; `dropped`
     /// comes back `false` and the status assertion fails. Restore.
     #[test]
     fn a_hotplug_that_discards_pending_edits_says_so() {
@@ -450,7 +467,7 @@ mod tests {
         assert_eq!(m.displays_status, STATUS_DROPPED);
         assert_eq!(m.displays.heads.len(), 2);
         assert!(
-            !m.displays.dirty,
+            !state::is_edited(&m.displays),
             "a set change resets to the fresh baseline"
         );
         assert!(m.displays.drag.is_none(), "a stale drag index is dropped");
@@ -573,7 +590,10 @@ mod tests {
             ),
             (
                 "applied",
-                |m| on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false }),
+                |m| {
+                    begin_request(m, false);
+                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                },
                 (1920, 0),
             ),
             ("placed", |m| drag(m, -960.0, 540.0), (0, 1080)),
@@ -623,6 +643,57 @@ mod tests {
             controls::set_scale(&mut m.displays, 2.0);
             assert_eq!(place(&m), Some((960, 0)), "{name}, taken back");
         }
+    }
+
+    /// An output that was put next to another one is where that ends for the compositor, whatever
+    /// its size, and goes along with it.
+    // Mutation checks: round the size, or have it in parts of a pixel; take a scale as it is typed,
+    // or as it reads.
+    #[test]
+    fn what_was_put_side_by_side_stays_so_with_any_scale() {
+        for scale in [1.0, 1.1, 1.2, 1.25, 1.5, 1.75, 2.25, 3.0] {
+            let (mut m, _workers) = crate::app::tests::test_model();
+            let mut heads = vec![head("DP-1", true), head("DP-2", true)];
+            heads[0].modes = vec![fixtures::mode(2560, 1440, 60_000, true)];
+            heads[0].current_mode = heads[0].modes.first().copied();
+            heads[1].x = 4000;
+            on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads));
+            controls::set_scale(&mut m.displays, scale);
+            // As it goes over the wire, and as wlroots divides.
+            let told = (scale * 256.0).round() / 256.0;
+            let edge = (2560.0 / told as f32) as i32;
+
+            let st = &mut m.displays;
+            republish_view(st);
+            let at = st.view.to_canvas(&state::all_rects(st).1[1]);
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+            let gap = f64::from(st.edits[1].position.unwrap().0 - edge - 7);
+            canvas::drag_began(st, x, y);
+            canvas::drag_ended(st, x - gap * st.view.scale, y);
+            st.selected = Some(0);
+            assert_eq!(st.edits[1].position, Some((edge, 0)), "{scale}: put there");
+
+            for (scale, edge) in [(1.0, 2560), (2.0, 1280), (scale, edge)] {
+                controls::set_scale(st, scale);
+                assert_eq!(st.edits[1].position, Some((edge, 0)), "{scale}");
+            }
+            // It reads the same as before once it is applied, and is no change.
+            let heads = st.heads.iter().zip(&st.edits);
+            st.heads = heads
+                .map(|(head, edit)| state::applied_to(head, edit))
+                .collect();
+            for typed in [2.0, scale] {
+                controls::set_scale(st, typed);
+            }
+            assert!(!state::is_edited(st), "{scale}");
+        }
+        // It was set by somebody who drops the rest, and reads 1.10 all the same.
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let mut heads = vec![head("DP-1", true)];
+        heads[0].scale = 1.09765625;
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads));
+        controls::set_scale(&mut m.displays, 1.1);
+        assert!(!state::is_edited(&m.displays));
     }
 
     /// There is something to apply, or to take back, while anything is another than it is on:
@@ -711,8 +782,184 @@ mod tests {
             m.displays.selected = Some(0);
             controls::repopulate(&mut m.displays);
             change(&mut m);
-            assert_eq!(m.displays.dirty, is_edited, "{name}");
+            assert_eq!(state::is_edited(&m.displays), is_edited, "{name}");
         }
+    }
+
+    /// Whatever comes in whichever order, the page shows what the user made of each output since,
+    /// or else how it is, and there is something to apply just when that is not the same.
+    // Mutation checks: have an output that was switched on and off again count as changed; take
+    // what is changed under an Apply for applied, or for refused; have nothing applied until the
+    // outputs are told; revert to what is on, or forget the Apply, under one; keep the Apply
+    // when others came before it; compare with the outputs from before; have a button on always.
+    #[test]
+    fn the_page_shows_what_there_is_to_apply_in_any_order_of_events() {
+        use icedtea_ui::view::PropName;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Do {
+            Scale(f64),
+            Switch,
+            Click,
+            OthersScale,
+            OthersSwitch,
+            Apply,
+            Answer(bool),
+            Revert,
+        }
+        const ALL: [Do; 10] = [
+            Do::Scale(1.1),
+            Do::Scale(2.0),
+            Do::Switch,
+            Do::Click,
+            Do::OthersScale,
+            Do::OthersSwitch,
+            Do::Apply,
+            Do::Answer(true),
+            Do::Answer(false),
+            Do::Revert,
+        ];
+        /// What counts of an output: nothing else does once it is off.
+        type Is = Option<(i32, f64)>;
+        #[derive(Clone)]
+        struct World {
+            displays: DisplaysState,
+            in_flight: bool,
+            /// How they are.
+            heads: Vec<crate::outputs::Head>,
+            /// What was sent, unless others came before it.
+            sent: Option<Option<[Is; 2]>>,
+            /// What the user made of them, if that is something else.
+            wants: [Option<Is>; 2],
+        }
+        fn is(head: &crate::outputs::Head) -> Is {
+            let mode = head.current_mode.map_or(0, |mode| mode.width);
+            head.enabled.then_some((mode, head.scale))
+        }
+        fn shown(edit: &HeadEdit) -> Is {
+            let mode = edit.mode.map_or(0, |mode| mode.width);
+            edit.enabled.then(|| (mode, edit.scale.unwrap()))
+        }
+        fn step(m: &mut SettingsModel, world: &World, what: Do) -> Option<World> {
+            let mut world = world.clone();
+            m.displays = world.displays.clone();
+            m.displays_in_flight = world.in_flight;
+            let live = [is(&world.heads[0]), is(&world.heads[1])];
+            let was = world.sent.flatten().unwrap_or(live);
+            let all: [Is; 2] = std::array::from_fn(|i| world.wants[i].unwrap_or(was[i]));
+            let mut want = |i: usize, to: Is| world.wants[i] = (to != was[i]).then_some(to);
+            match what {
+                Do::Scale(scale) => {
+                    m.displays.selected = Some(0);
+                    controls::set_scale(&mut m.displays, scale);
+                    let scale = if scale == 1.1 { 1.1015625 } else { scale };
+                    want(0, Some((1920, scale)));
+                }
+                Do::Switch => {
+                    m.displays.selected = Some(1);
+                    controls::set_enabled(&mut m.displays, all[1].is_none());
+                    let on = m.displays.edits[1].scale.map(|scale| (1920, scale));
+                    want(1, on.filter(|_| all[1].is_none()));
+                }
+                Do::Click => {
+                    republish_view(&mut m.displays);
+                    let (_, rects, _) = state::all_rects(&m.displays);
+                    let at = m.displays.view.to_canvas(&rects[1]);
+                    canvas::drag_began(&mut m.displays, at.x + 1.0, at.y + 1.0);
+                    canvas::drag_ended(&mut m.displays, at.x + 1.0, at.y + 1.0);
+                }
+                Do::OthersScale | Do::OthersSwitch => {
+                    if let Do::OthersScale = what {
+                        world.heads[0].scale = 3.5 - world.heads[0].scale;
+                    } else {
+                        let head = &mut world.heads[1];
+                        head.enabled = !head.enabled;
+                        head.current_mode = head.modes.first().copied().filter(|_| head.enabled);
+                    }
+                    on_outputs(m, &OutputsMsg::HeadsChanged(world.heads.clone()));
+                    // It will be cancelled, and is a wish again.
+                    world.sent = world.sent.map(|_| None);
+                    for i in 0..2 {
+                        let to = Some(all[i]).filter(|to| *to != live[i]);
+                        world.wants[i] = to.filter(|to| *to != is(&world.heads[i]));
+                    }
+                }
+                Do::Apply if world.sent.is_none() => {
+                    begin_request(m, false);
+                    world.sent = Some(Some(all));
+                    world.wants = [None; 2];
+                }
+                Do::Answer(is_ok) => match world.sent.take()? {
+                    None if is_ok => on_outputs(m, &OutputsMsg::ApplyCancelled),
+                    Some(sent) if is_ok => {
+                        for (head, sent) in world.heads.iter_mut().zip(sent) {
+                            head.enabled = sent.is_some();
+                            head.scale = sent.map_or(head.scale, |(_, scale)| scale);
+                            head.current_mode = sent.and(head.modes.first().copied());
+                        }
+                        on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
+                        check(m, &world, "applied");
+                        on_outputs(m, &OutputsMsg::HeadsChanged(world.heads.clone()));
+                    }
+                    Some(_) => {
+                        on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
+                        for i in 0..2 {
+                            // What is wanted since then may be how it is.
+                            world.wants[i] = world.wants[i].filter(|to| *to != live[i]);
+                        }
+                    }
+                    None => return None,
+                },
+                Do::Revert => {
+                    revert(m);
+                    world.wants = [None; 2];
+                }
+                Do::Apply => return None,
+            }
+            world.displays = m.displays.clone();
+            world.in_flight = m.displays_in_flight;
+            Some(world)
+        }
+        fn check(m: &SettingsModel, world: &World, how: &str) {
+            let live = [is(&world.heads[0]), is(&world.heads[1])];
+            let was = world.sent.flatten().unwrap_or(live);
+            for i in 0..2 {
+                let expected = world.wants[i].unwrap_or(was[i]);
+                assert_eq!(shown(&m.displays.edits[i]), expected, "{how}: output {i}");
+            }
+            let is_edited = world.wants.iter().any(Option::is_some);
+            assert_eq!(state::is_edited(&m.displays), is_edited, "{how}");
+            let is_on = |button: &View<Msg>| button.props.bool(PropName::Sensitive, true);
+            let on: Vec<bool> = footer(m).children[..3].iter().map(is_on).collect();
+            let is_free = !m.displays_in_flight;
+            assert_eq!(on, [is_free, is_edited, is_edited && is_free], "{how}");
+            assert_eq!(m.displays_in_flight, world.sent.is_some(), "{how}");
+        }
+        fn go(m: &mut SettingsModel, world: &World, done: &mut Vec<Do>, left: usize) {
+            for what in ALL.into_iter().filter(|_| left > 0) {
+                done.push(what);
+                if let Some(next) = step(m, world, what) {
+                    check(m, &next, &format!("{done:?}"));
+                    go(m, &next, done, left - 1);
+                }
+                done.pop();
+            }
+        }
+        let (mut m, _workers) = crate::app::tests::test_model();
+        let mut heads = vec![head("DP-1", true), head("DP-3", false)];
+        heads[0].scale = 1.1015625;
+        // Next to none, so that it keeps its place.
+        heads[1].x = 9000;
+        heads[1].current_mode = None;
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
+        let world = World {
+            displays: m.displays.clone(),
+            in_flight: false,
+            heads,
+            sent: None,
+            wants: [None; 2],
+        };
+        go(&mut m, &world, &mut Vec::new(), 6);
     }
 
     /// Revert re-baselines the edits, clears dirty, and empties the status —
@@ -740,7 +987,6 @@ mod tests {
         m.displays.edits = vec![baseline_edit(&h1), baseline_edit(&h2)];
         m.displays.heads = vec![h1, h2];
         m.displays.selected = Some(1);
-        m.displays.dirty = true;
         m.outputs_available = true;
 
         m.displays.edits[1].position = Some((4000, 4000));
@@ -749,7 +995,7 @@ mod tests {
 
         revert(&mut m);
         assert_eq!(m.displays.edits[1].position, Some((1920, 0)));
-        assert!(!m.displays.dirty);
+        assert!(!state::is_edited(&m.displays));
         assert_eq!(m.displays_status, "");
         assert!(
             m.displays.view.scale > dragged_scale,

@@ -35,11 +35,14 @@ pub const TRANSFORM_VALUES: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 /// Everything the page mutates as the user drags and edits. `heads` is the
 /// last snapshot the compositor sent; `edits` is parallel to it (same index)
 /// and holds the pending change for each head.
+#[derive(Clone)]
 pub struct DisplaysState {
     pub heads: Vec<Head>,
     pub edits: Vec<HeadEdit>,
     pub selected: Option<usize>,
-    pub dirty: bool,
+    /// The edits of the Apply that is under way. The compositor answers one that somebody else
+    /// came before with a cancellation, so there is none any more once it tells of a change.
+    pub submitted: Option<Vec<HeadEdit>>,
     /// The layout→canvas mapping from the last draw, reused for drag maths.
     pub view: View,
     pub drag: Option<Drag>,
@@ -58,7 +61,7 @@ impl DisplaysState {
             heads: Vec::new(),
             edits: Vec::new(),
             selected: None,
-            dirty: false,
+            submitted: None,
             view: View {
                 scale: 1.0,
                 off_x: CANVAS_MARGIN,
@@ -110,21 +113,46 @@ pub fn baseline_edit(h: &Head) -> HeadEdit {
     }
 }
 
-/// Whether applying the edits would change anything.
+/// Whether applying `edit` would change anything of a head that is, or will be, as in `is`.
+/// One that is off and stays so is nowhere, and has no size.
+pub fn differs(edit: &HeadEdit, is: &HeadEdit) -> bool {
+    (edit.enabled || is.enabled) && edit != is
+}
+
+/// What the edits are changes of: the Apply that is under way, or else what is on.
+pub fn applied_edits(st: &DisplaysState) -> Vec<HeadEdit> {
+    let is = || st.heads.iter().map(baseline_edit).collect();
+    st.submitted.clone().unwrap_or_else(is)
+}
+
+/// Whether there is anything to apply, or to take back.
 pub fn is_edited(st: &DisplaysState) -> bool {
-    let differs = |(edit, head): (&HeadEdit, &Head)| {
-        let is = baseline_edit(head);
-        let mut edit = edit.clone();
-        // It is told in parts of 256.
-        if let (Some(to), Some(scale)) = (edit.scale, is.scale)
-            && (to - scale).abs() < 1.0 / 256.0
-        {
-            edit.scale = is.scale;
-        }
-        // One that is off and stays so is nowhere, and has no size.
-        (edit.enabled || is.enabled) && edit != is
-    };
-    st.edits.iter().zip(&st.heads).any(differs)
+    let is = applied_edits(st);
+    st.edits.iter().zip(&is).any(|(edit, is)| differs(edit, is))
+}
+
+/// `head` as it is once `edit` is applied.
+pub fn applied_to(head: &Head, edit: &HeadEdit) -> Head {
+    let mut head = head.clone();
+    head.enabled = edit.enabled;
+    if !edit.enabled {
+        return head;
+    }
+    if let Some(mode) = edit.mode {
+        let is = |m: &&Mode| {
+            (m.width, m.height, m.refresh_mhz) == (mode.width, mode.height, mode.refresh_mhz)
+        };
+        head.current_mode = Some(head.modes.iter().find(is).copied().unwrap_or(Mode {
+            width: mode.width,
+            height: mode.height,
+            refresh_mhz: mode.refresh_mhz,
+            preferred: false,
+        }));
+    }
+    (head.x, head.y) = edit.position.unwrap_or((head.x, head.y));
+    head.scale = edit.scale.unwrap_or(head.scale);
+    head.transform = edit.transform.unwrap_or(head.transform);
+    head
 }
 
 /// A sensible mode to adopt when a head gains a concrete mode but the edit
@@ -182,12 +210,11 @@ pub struct Reconciled {
 /// parallel but the new snapshot may reorder), and the selected connector is
 /// preserved by name. When the set actually changed (a hotplug/unplug) every
 /// head falls back to its baseline and selection resets, and `dropped` reports
-/// whether that discarded any unapplied work (`dirty`).
+/// whether that discarded any unapplied work.
 pub fn reconcile(
     old_heads: &[Head],
     old_edits: &[HeadEdit],
     old_selected: Option<usize>,
-    dirty: bool,
     new_heads: &[Head],
 ) -> Reconciled {
     let compatible = same_connector_set(old_heads, new_heads);
@@ -200,7 +227,7 @@ pub fn reconcile(
 
     if compatible {
         // Carry a pending edit forward ONLY for heads the user actually touched
-        // (whose cached edit diverges from the baseline of its cached head).
+        // (whose cached edit would change its cached head).
         // Untouched heads re-baseline from the fresh snapshot, so an external
         // change to another head is reflected here rather than being reverted on
         // the next Apply. (#11)
@@ -211,7 +238,7 @@ pub fn reconcile(
                     .iter()
                     .zip(old_heads.iter())
                     .find(|(e, oh)| e.name == h.name && oh.name == h.name)
-                    .filter(|(e, oh)| **e != baseline_edit(oh));
+                    .filter(|(e, oh)| differs(e, &baseline_edit(oh)));
                 match touched {
                     Some((e, _)) => e.clone(),
                     None => baseline_edit(h),
@@ -230,7 +257,7 @@ pub fn reconcile(
             edits,
             selected,
             compatible,
-            dropped: dirty,
+            dropped: (old_edits.iter().zip(old_heads)).any(|(e, h)| differs(e, &baseline_edit(h))),
         }
     }
 }
@@ -416,7 +443,7 @@ mod tests {
         hdmi.modes.push(mode(1280, 720, 60000, false));
         let new_heads = vec![hdmi, head("DP-1")];
 
-        let r = reconcile(&old_heads, &edits, Some(1), true, &new_heads);
+        let r = reconcile(&old_heads, &edits, Some(1), &new_heads);
         assert!(r.compatible);
         assert!(!r.dropped);
         // Selection followed HDMI-A-1 to its new index 0.
@@ -436,7 +463,7 @@ mod tests {
         // HDMI-A-1 was unplugged: the connector set changed.
         let new_heads = vec![head("DP-1")];
 
-        let r = reconcile(&old_heads, &edits, Some(1), true, &new_heads);
+        let r = reconcile(&old_heads, &edits, Some(1), &new_heads);
         assert!(!r.compatible);
         assert!(
             r.dropped,
@@ -463,7 +490,7 @@ mod tests {
         hdmi.scale = 2.0;
         let new_heads = vec![head("DP-1"), hdmi.clone()];
 
-        let r = reconcile(&old_heads, &edits, Some(0), true, &new_heads);
+        let r = reconcile(&old_heads, &edits, Some(0), &new_heads);
         assert!(r.compatible);
         assert!(!r.dropped);
         // DP-1 was touched: its pending edit is preserved, NOT reverted.
@@ -587,7 +614,7 @@ mod tests {
         let edits: Vec<HeadEdit> = old_heads.iter().map(baseline_edit).collect();
         // A clean hotplug (no unapplied work) must not claim edits were dropped.
         let new_heads = vec![head("DP-1"), head("DP-2")];
-        let r = reconcile(&old_heads, &edits, Some(0), false, &new_heads);
+        let r = reconcile(&old_heads, &edits, Some(0), &new_heads);
         assert!(!r.compatible);
         assert!(!r.dropped);
         assert_eq!(r.edits.len(), 2);
@@ -604,7 +631,7 @@ mod move_proof {
     #[test]
     fn the_pure_core_is_reachable_at_pages_displays_state() {
         let heads: Vec<crate::outputs::Head> = Vec::new();
-        let r = super::reconcile(&heads, &[], None, false, &heads);
+        let r = super::reconcile(&heads, &[], None, &heads);
         assert!(r.edits.is_empty());
         assert_eq!(r.selected, None);
         assert!(r.compatible, "an empty-to-empty set change is compatible");

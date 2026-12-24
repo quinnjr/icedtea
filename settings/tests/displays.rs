@@ -316,6 +316,9 @@ fn the_displays_action_buttons_do_not_move_with_the_status_text() {
         }
     }
     assert!(applied, "Apply never reached the compositor");
+    // There is nothing to apply from the click on.
+    assert!(driver.wait_state("displays.in_flight", "false", REACT));
+    assert!(driver.wait_state("displays.dirty", "false", REACT));
 
     let test_after = driver.alloc("displays_test");
     let apply_after = driver.alloc("displays_apply");
