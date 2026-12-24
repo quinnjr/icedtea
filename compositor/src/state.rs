@@ -19487,10 +19487,10 @@ mod tests {
     /// order: the outputs start at 0,0, and are to each other as they were asked to be. That
     /// goes for one that was off meanwhile as well. Their windows go along, and what is stored
     /// brings the same back. A client that asks for the same again changes nothing.
-    // Mutation checks: do not shift them, or only some; forget what is wanted once it is shifted;
-    // take the places of a client as they are, or those of one that has moved all alike; do not
-    // place them after a hotplug, a power request, a reload or an Apply; do not store those that
-    // nobody had placed; leave the geometry of those that wlroots moves.
+    // Mutation checks: do not shift them; take a move of all of them for one; do not have one that
+    // comes back where it was, by a client or a power request; do not store those that nobody had
+    // placed; do not keep the row when its first one goes off, or leave a gap in it when one is
+    // unplugged, on or off.
     #[test]
     fn the_outputs_start_at_the_origin_and_keep_their_arrangement() {
         const COUNT: usize = 15;
