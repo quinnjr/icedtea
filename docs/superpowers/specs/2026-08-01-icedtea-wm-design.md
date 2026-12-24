@@ -191,7 +191,7 @@ State { windows, workspaces, outputs, seat }
 
 ### Rendering
 
-In order: wallpaper (image stretched/tiled or solid color from config) →
+In order: wallpaper (image that fills the output, cropped at its edges to keep its shape, or solid color from config) →
 client surfaces with SSD title bars → transient overlays (snap preview).
 HiDPI handled via output scale; per-output scene graphs.
 

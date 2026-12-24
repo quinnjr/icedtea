@@ -61,14 +61,21 @@ pub fn decoration_strip_geometry(windows: &[&Window]) -> Vec<Rectangle> {
         .collect()
 }
 
-/// The buffer-node destination rect for an output: stretch to fill.
+/// The part of an image of `size` that fills `output` without being stretched: its middle,
+/// as large as there is.
 ///
 /// Deviation 4 (design spec): there is no scaling-mode field anywhere in the
-/// model or config, so "stretch to fill the output" is the only behaviour
-/// this crate implements -- the destination rect is simply the output's own
-/// rect, unconditionally.
-pub fn wallpaper_dest(output: Rectangle) -> Rectangle {
-    output
+/// model or config, so this is the only behaviour. `output` has the shape that the user sees,
+/// turned and scaled.
+pub fn wallpaper_source(size: (u32, u32), output: Rectangle) -> wlr::FBox {
+    let (width, height) = (f64::from(size.0), f64::from(size.1));
+    let to = (
+        f64::from(output.width.max(1)),
+        f64::from(output.height.max(1)),
+    );
+    let scale = (width / to.0).min(height / to.1);
+    let (w, h) = ((to.0 * scale).min(width), (to.1 * scale).min(height));
+    wlr::FBox::new((width - w) / 2.0, (height - h) / 2.0, w, h)
 }
 
 /// The solid wallpaper color: `appearance.palette.background` converted to
@@ -161,6 +168,30 @@ impl WallpaperState {
 mod tests {
     use super::*;
 
+    /// The picture keeps its shape, fills the output, and has its middle in the middle.
+    // Mutation checks: take all of it; take the larger scale; start at its corner.
+    #[test]
+    fn a_wallpaper_is_cropped_and_not_stretched() {
+        let output = |width, height| Rectangle {
+            x: 50,
+            y: 60,
+            width,
+            height,
+        };
+        let cases = [
+            ((1920, 1080), (1920, 1080), [0.0, 0.0, 1920.0, 1080.0]),
+            ((1920, 1080), (1280, 720), [0.0, 0.0, 1920.0, 1080.0]),
+            // Another shape, and a turned output.
+            ((400, 100), (200, 100), [100.0, 0.0, 200.0, 100.0]),
+            ((100, 400), (200, 100), [0.0, 175.0, 100.0, 50.0]),
+            ((1600, 900), (900, 1600), [546.875, 0.0, 506.25, 900.0]),
+        ];
+        for (size, (w, h), expected) in cases {
+            let is = wallpaper_source(size, output(w, h));
+            assert_eq!([is.x, is.y, is.width, is.height], expected, "{size:?}");
+        }
+    }
+
     fn fake_window() -> Window {
         Window {
             id: icedtea_contract::WindowId(1),
@@ -223,17 +254,6 @@ mod tests {
     #[test]
     fn decoration_strip_geometry_is_empty_with_no_windows() {
         assert_eq!(decoration_strip_geometry(&[]), Vec::<Rectangle>::new());
-    }
-
-    #[test]
-    fn wallpaper_dest_is_the_full_output() {
-        let out = Rectangle {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        };
-        assert_eq!(wallpaper_dest(out), out);
     }
 
     #[test]

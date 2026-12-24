@@ -1843,7 +1843,7 @@ impl State {
     }
 
     /// Creates/updates one wallpaper buffer node per output from the
-    /// decoded image, stretched to fill (`render::wallpaper_dest`); removes
+    /// decoded image, cropped to fill (`render::wallpaper_source`); removes
     /// nodes for outputs that are gone. Idempotent -- calling this again
     /// with nothing changed just re-sets each node's position/size and
     /// re-lowers it, which are all no-ops on an already-correct scene.
@@ -1907,18 +1907,24 @@ impl State {
         // lowered inline because the lowering *order* is the whole
         // correctness question here -- see `wallpaper_lower_plan`.
         let mut created: Vec<wlr::BufferId> = Vec::new();
+        let size = img.dimensions();
+        let put = |node: wlr::BufferId, on: Rectangle| {
+            runtime.set_buffer_position(node, on.x, on.y);
+            runtime.set_buffer_dest_size(node, on.width, on.height);
+            let source = render::wallpaper_source(size, on);
+            if let Some(node) = runtime.buffer_node(node) {
+                runtime.set_scene_buffer_source_box(node, Some(source));
+            }
+        };
         for (index, surface) in &self.outputs {
-            let dest = render::wallpaper_dest(surface.geometry);
             if let Some(&node) = self.wallpaper_nodes.get(index) {
-                runtime.set_buffer_position(node, dest.x, dest.y);
-                runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                put(node, surface.geometry);
             } else {
                 // In a band, not at the scene's root: a locked session hides the
                 // bands.
                 match runtime.add_buffer_in_band(wlr::Band::Background, width, height, rgba) {
                     Some(node) => {
-                        runtime.set_buffer_position(node, dest.x, dest.y);
-                        runtime.set_buffer_dest_size(node, dest.width, dest.height);
+                        put(node, surface.geometry);
                         created.push(node);
                         self.wallpaper_nodes.insert(*index, node);
                     }

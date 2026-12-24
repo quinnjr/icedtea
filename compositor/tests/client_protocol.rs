@@ -2533,6 +2533,28 @@ fn screencopy_of_empty_output_is_the_wallpaper_color() {
     assert!((pb as i32 - eb).abs() <= 2, "B {pb} vs {eb}");
 }
 
+/// A picture of another shape than the output is cropped at the sides, and not squeezed.
+// Mutation checks: set no source box; take the left part of it.
+#[test]
+fn a_wallpaper_keeps_its_shape() {
+    let comp = Compositor::spawn_with(|state| {
+        // Green in the middle, as wide as it is high, and red beside that.
+        let picture = image::RgbaImage::from_fn(400, 100, |x, _| match x {
+            150..250 => image::Rgba([0, 255, 0, 255]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        state.wallpaper.set_decoded(Some(picture));
+    });
+    let frame = icedtea_harness::ScreencopyClient::spawn(&comp.socket).capture();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let green = (0..width).filter(|x| frame.rgb(*x, height / 2)[1] > 200);
+    let green: Vec<usize> = green.collect();
+    let (from, to) = (green[0], green[green.len() - 1]);
+    // It is blended at the edges.
+    assert!(green.len().abs_diff(height) <= 10, "{} wide", green.len());
+    assert!((from + to).abs_diff(width) <= 4, "from {from} to {to}");
+}
+
 /// M4.3 Success Criterion 3: a capture taken with a mapped toplevel reflects
 /// the toplevel's content — the image is no longer uniform and the toplevel's
 /// grey (0x80 from the harness shm buffer) appears in it.
