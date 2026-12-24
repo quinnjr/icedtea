@@ -1964,11 +1964,11 @@ impl State {
                     runtime.set_rect_size(id, rect.width, rect.height);
                 }
                 None => {
-                    if let Ok(id) =
-                        runtime.add_rect_in_band(wlr::Band::Overlay, rect.width, rect.height, color)
-                    {
+                    let band = wlr::Band::Toplevel;
+                    if let Ok(id) = runtime.add_rect_in_band(band, rect.width, rect.height, color) {
                         runtime.set_rect_position(id, rect.x, rect.y);
                         self.snap_preview_rect = Some(id);
+                        self.restack_snap_preview();
                     }
                 }
             },
@@ -1977,6 +1977,24 @@ impl State {
                     runtime.remove_rect(id);
                 }
             }
+        }
+    }
+
+    /// Put the preview of a snap right below the window that is dragged. The windows stay in
+    /// their order.
+    fn restack_snap_preview(&mut self) {
+        let runtime = self.wayland.runtime();
+        let (Some(rect), Some(dragged)) = (self.snap_preview_rect, self.drag.window_id()) else {
+            return;
+        };
+        if let Some(runtime) = runtime {
+            runtime.raise_rect(rect);
+        }
+        let painted = self.window_manager.painted_windows().map(|w| w.id);
+        let mut above: Vec<WindowId> = painted.take_while(|id| *id != dragged).collect();
+        above.push(dragged);
+        for id in above.into_iter().rev() {
+            self.raise(id);
         }
     }
 
@@ -4024,6 +4042,7 @@ impl State {
                 self.raise(id);
             }
             self.sync_hidden_bars();
+            self.restack_snap_preview();
         }
     }
 
@@ -14099,8 +14118,8 @@ mod tests {
     /// chrome, never a hit target. `window_at_point` consults only
     /// `window_manager`'s windows, so a click inside both an active preview
     /// and the window it overlaps must still resolve to the window -- this
-    /// pins the model contract the `Band::Overlay` move (see
-    /// `sync_snap_preview`) is meant to preserve at the wlr layer too.
+    /// pins the model contract that `sync_snap_preview` is meant to preserve
+    /// at the wlr layer too.
     #[test]
     fn a_click_under_an_active_snap_preview_hits_the_window() {
         let (tx, _rx) = crossbeam_channel::unbounded();

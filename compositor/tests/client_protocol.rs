@@ -1319,6 +1319,81 @@ fn a_new_accent_color_reaches_the_snap_preview() {
     client.detach();
 }
 
+/// The preview of a snap is right below the window that is dragged, whether or not that is the
+/// topmost one, and stays there when the windows are put in order again.
+// Mutation checks: put it above all; raise the dragged one alone, or none; leave it after a
+// reload, which raises them all.
+#[test]
+fn the_snap_preview_is_right_below_the_window_that_is_dragged() {
+    use icedtea_registry::{Registry, Store, Value};
+    let store = Store::in_memory(icedtea_registry_schema::schema()).unwrap();
+    let registry = Registry::direct(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let ours = registry.clone();
+    let comp = Compositor::spawn_with(move |state| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.set_config_reload_sender(tx);
+        state.set_config_reload_receiver(rx);
+        state.registry = Some(ours);
+    });
+    let clients = ["first", "second"].map(|title| {
+        let client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", title);
+        comp.settle();
+        client
+    });
+    let frame = |title: &str| {
+        let windows = comp.snapshot().windows;
+        let found = windows.iter().find(|window| window.title == title);
+        found.expect("it is there").geometry
+    };
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let reload = || {
+        comp.send(icedtea_compositor::dbus::DbCommand::ReloadConfig);
+        let is_reload = |e: icedtea_contract::SeqEvent| matches!(e.event, Event::ConfigReloaded(_));
+        // It looks for what was read whenever something else has it wake up.
+        while !comp.events.try_iter().any(is_reload) {
+            comp.settle();
+        }
+    };
+    // Without a raise the first one stays below the second, and is dragged from there.
+    for (raises, dragged, other) in [(true, "second", "first"), (false, "first", "second")] {
+        let path = "/org/icedtea/behavior/raise_on_focus";
+        registry.set(path, &Value::Bool(raises)).unwrap();
+        reload();
+        let (from, lies) = (frame(dragged), frame(other));
+        let mut point = |x: i32, y: i32, is_down| {
+            vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+            vp.frame();
+            if let Some(is_down) = is_down {
+                vp.button(GRAB_BTN_LEFT, is_down);
+                vp.frame();
+            }
+            comp.settle();
+        };
+        point(from.x + 5, from.y + 5, Some(true));
+        // The left half, with the window at its lower end.
+        let to = (1, oh - 100);
+        point(to.0, to.1, None);
+        let mut is_grey = |x: i32, y: i32| {
+            let rgb = screen.capture().rgb(x as usize, y as usize);
+            rgb.iter().all(|c| c.abs_diff(0x80) <= 2)
+        };
+        for _ in 0..2 {
+            assert!(is_grey(to.0 + 50, to.1 + 50), "it tints {dragged}");
+            let (x, y) = (lies.x + 20, lies.y + 60);
+            assert!(x < ow / 2 && y < to.1 - 10, "control: {lies:?}");
+            assert_eq!(is_grey(x, y), !raises, "{other}");
+            reload();
+        }
+        // To where there is no snap.
+        point(300, 200, Some(false));
+    }
+    for client in clients {
+        client.detach();
+    }
+}
+
 /// The other answer: a client this compositor treats as client-side
 /// decorated (`decoration::is_csd`'s app-id rule) is told **client-side**,
 /// and gets its whole frame rather than a content rect inset by a band it
