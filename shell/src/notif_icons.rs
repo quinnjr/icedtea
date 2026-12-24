@@ -36,7 +36,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use icedtea_contract::{Icon, NotificationKey, Pixels};
-use icedtea_ui::css::value::Rgba;
 use icedtea_ui::icons::helper::{self, End, Helper, Job, Piece};
 use icedtea_ui::icons::{Palette, Picture};
 use icedtea_ui::widgets::picture::DecodedPicture;
@@ -48,18 +47,6 @@ pub(crate) const ICON_SIZE: u32 = 20;
 /// The largest output scale icons are drawn for.
 pub(crate) const MAX_SCALE: u32 = 4;
 const _: () = assert!(ICON_SIZE * MAX_SCALE <= icedtea_contract::notifications::MAX_ICON_SIDE);
-
-/// The colour of a card's text (`.notification` in `style.css`), and so of a
-/// symbolic icon beside it.
-const TEXT_COLOUR: Rgba = {
-    const LEVEL: f32 = 0xe6 as f32 / 255.0;
-    Rgba {
-        r: LEVEL,
-        g: LEVEL,
-        b: LEVEL,
-        a: 1.0,
-    }
-};
 
 /// What the icon of a [`Job`] begins with if the rest is what an app calls the
 /// image of its notification. (An installed app whose `Icon=` begins like that
@@ -367,7 +354,9 @@ impl Shared {
             }
             match ask(&self.helper, name, scale, end.min(now + NAME_DEADLINE)) {
                 Drawn::Image(picture) => {
-                    drawn = DecodedPicture::from_icon(&picture, &Palette::for_color(TEXT_COLOUR));
+                    // The card has it in others if the mode changes.
+                    let colours = Palette::for_color(crate::style::text_colour());
+                    drawn = DecodedPicture::from_icon(&picture, &colours);
                     break;
                 }
                 Drawn::Never => {}
@@ -401,22 +390,6 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::notif_client::test_key;
-
-    /// Mutation check: let `style.css` have another colour.
-    #[test]
-    fn a_symbolic_icon_has_the_colour_of_the_cards_text() {
-        let sheet = include_str!("../style.css");
-        let rule = sheet
-            .split_once("\n.notification {")
-            .expect("the card's rule")
-            .1;
-        let colour = rule.split_once("\n    color: #").expect("its colour").1;
-        let level = u8::from_str_radix(&colour[..2], 16).expect("hex");
-        assert_eq!(&colour[..7], format!("{level:02x}{level:02x}{level:02x};"));
-        let Rgba { r, g, b, a } = TEXT_COLOUR;
-        assert_eq!([r, g, b], [f32::from(level) / 255.0; 3]);
-        assert_eq!(a, 1.0);
-    }
 
     #[test]
     fn icon_paths_accept_absolute_paths_and_local_file_uris_only() {

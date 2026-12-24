@@ -183,6 +183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Config::load(&registry)
     };
     let (config, late) = load_config(read, CONFIG_BUDGET);
+    style::set_look(style::Look::from(&config.appearance));
     let bar_position = config.appearance.bar_position.clone();
     // Parse once at the config boundary: warn here on unrecognized values
     // (panel::spec would warn again on its own &str path, which is why the
@@ -196,11 +197,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let position = panel::BarPosition::from(bar_position.as_str());
     let window = Window::open(
         panel::spec_for(position),
-        style::sheet(),
+        style::sheet_in(&style::look(), style::For::Panel),
         FontDatabase::new(),
     )?;
     let (inbox, tx) = Inbox::<Msg>::new()?;
     let width_tx = tx.clone();
+    let look_tx = tx.clone();
+    style::on_change(move || look_tx.send(Msg::LookChanged).is_ok());
+    style::follow_settings();
     if let Some(late) = late {
         std::thread::spawn(move || {
             if let Ok(config) = late.recv() {
@@ -310,6 +314,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     App::new(model, panel::update, panel::view)
         .with_inbox(inbox)
+        .with_sheet_from(style::following(style::For::Panel))
         .on_popup(|ev| match ev {
             PopupEvent::Opened(key) => Some(Msg::PopoverOpened(key)),
             PopupEvent::Dismissed(key) => Some(Msg::PopoverDismissed(key)),
