@@ -118,7 +118,8 @@ is inside `view()`.
 
 - **`Results`** is entered automatically whenever `query` is non-empty and left
   when it is cleared; it renders the existing ranked `results()` list (Apps,
-  Settings, Files) as rows — today's `All` list, re-housed. The `All apps ›`
+  Settings, Files) as rows — today's `All` list, re-housed. The first one is
+  marked until another is selected, so the first Down goes to the second. The `All apps ›`
   toggle is not offered here.
 - **`Pinned`** is the default empty-query view: a header row (`Pinned`, and an
   `All apps ›` control that switches to `AllApps`), then — when the query is

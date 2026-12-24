@@ -1245,10 +1245,13 @@ impl LauncherModel {
     }
 
     /// The result Enter opens when none is selected, and the one row marked as
-    /// such: the best match of a search. Without a search nothing ranks one app
+    /// such then: the best match of a search. Without a search nothing ranks one app
     /// over another, so there is none, on the home view or the A–Z list.
     fn top_hit<'a>(&self, results: &'a [SearchResult]) -> Option<&'a SearchResult> {
-        results.first().filter(|_| self.mode() == Mode::Results)
+        let is_selected = self.selected.is_some_and(|i| i < results.len());
+        results
+            .first()
+            .filter(|_| self.mode() == Mode::Results && !is_selected)
     }
 
     /// Launch the selection, else the [`top_hit`](Self::top_hit); nothing when
@@ -1745,15 +1748,19 @@ fn move_across(m: &mut LauncherModel, right: bool) -> Cmd<LauncherMsg> {
 /// Up/Down (extracted from [`update`]). Among tiles they go to the tile above
 /// or below, the last one where that line is shorter, and from a pane's edge
 /// into the next pane; a list keeps them, clamped at both ends. With nothing
-/// selected they enter the All pane, from its near end.
+/// selected they enter the All pane, from its near end, or go on from the
+/// [top hit](LauncherModel::top_hit), which is marked already.
 fn move_vertical(m: &mut LauncherModel, up: bool) -> Cmd<LauncherMsg> {
-    let lines = m.lines(&m.results());
+    let results = m.results();
+    let lines = m.lines(&results);
     let Some((line, cell)) = place(m, &lines) else {
         let all = |line: &Line| line.pane == Section::All;
         let to = if up {
             lines.iter().rposition(all)
         } else {
-            lines.iter().position(all)
+            let on = usize::from(m.top_hit(&results).is_some());
+            let first = lines.iter().position(all);
+            first.map(|first| (first + on).min(lines.len() - 1))
         };
         let to = to.map(|line| (line, if up { lines[line].cells.len() - 1 } else { 0 }));
         return select(m, &lines, to);
@@ -2200,6 +2207,9 @@ fn pinned_content(
             .iter()
             .map(|result| result_row(m, result, RowKind::All, results, top))
             .collect();
+        if all_rows.is_empty() && m.mode() == Mode::Results {
+            rows.push(label("Nothing found").id("launcher_nothing"));
+        }
         rows.push(box_(Orientation::Vertical, all_rows).id("launcher_all"));
     }
     // Every app is listed here too (and every match, in `Results`), so this
@@ -3885,6 +3895,47 @@ mod tests {
         assert!(classes(&v, "app_firetools").contains(&"active".to_string()));
         let _ = update(&mut m, LauncherMsg::MoveUp);
         assert_eq!(m.selected, Some(0));
+    }
+
+    /// Down goes on from the top hit, which Enter opens without it, and one row at a time is
+    /// marked.
+    // Mutation checks: have it select the top hit; leave that marked beside the selected one.
+    #[test]
+    fn the_first_down_after_a_search_goes_to_the_second_result() {
+        let marked = |m: &LauncherModel| {
+            let (v, ids) = (view(m), ["app_firetools", "app_firefox"]);
+            let is_marked = |id: &&str| {
+                by_id(&v, id).is_some()
+                    && classes(&v, id)
+                        .iter()
+                        .any(|class| ["active", "suggested-action"].contains(&&**class))
+            };
+            ids.into_iter().filter(is_marked).collect::<Vec<_>>()
+        };
+        let (mut m, _) = seeded();
+        let _ = update(&mut m, LauncherMsg::SearchChanged("fire".into()));
+        assert_eq!(marked(&m), ["app_firetools"]);
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(marked(&m), ["app_firefox"]);
+        let _ = update(&mut m, LauncherMsg::MoveUp);
+        assert_eq!(marked(&m), ["app_firetools"]);
+        let _ = update(&mut m, LauncherMsg::SearchChanged("firefox".into()));
+        let _ = update(&mut m, LauncherMsg::MoveDown);
+        assert_eq!(marked(&m), ["app_firefox"], "the only one");
+    }
+
+    // Mutation check: leave the line out, or show it always.
+    #[test]
+    fn a_search_without_a_match_says_so() {
+        let (mut m, _) = seeded();
+        for (query, is_nothing) in [("", false), ("fire", false), ("zzzz", true)] {
+            let _ = update(&mut m, LauncherMsg::SearchChanged(query.into()));
+            assert_eq!(
+                by_id(&view(&m), "launcher_nothing").is_some(),
+                is_nothing,
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -7023,7 +7074,7 @@ mod tests {
         let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
         let _ = update(&mut m, LauncherMsg::MoveDown);
         let _ = update(&mut m, LauncherMsg::SearchChanged("fi".into()));
-        assert_eq!(m.selected, Some(0));
+        assert_eq!(m.selected, Some(1));
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
         let _ = update(&mut m, LauncherMsg::AllAppsToggled);
         let _ = update(&mut m, LauncherMsg::SearchChanged(String::new()));
