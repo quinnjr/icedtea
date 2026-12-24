@@ -32,16 +32,16 @@ Extracted 2026-08-26 from GTK 4.22.4 as packaged on Arch Linux (1,944 lines,
 
 ## Why these are vendored
 
-All three sheets are here so `icedtea-ui`'s tests are hermetic:
-`tests/adwaita_coverage.rs` — the M2 gate — walks every declaration of all
-three through the property registry, and it must assert against a fixed,
-known theme rather than whatever GTK happens to be installed.
+All three are built into `icedtea-ui`, and so into every program that draws with
+it. They are what it draws with when `$GTK_THEME` names no theme that is
+installed: high contrast, dark or light, as that variable asks
+(`bundled_sheet_for` in `src/app.rs`). A theme that is found comes from
+`gtk-4.0/gtk.css` in its own directory instead, and the user's
+`$XDG_CONFIG_HOME/gtk-4.0/gtk.css` is layered over either.
 
-None of them is a runtime default. At runtime `icedtea-ui` prefers the
-user's own theme (`$GTK_THEME`'s
-`/usr/share/themes/<Name>/gtk-4.0/gtk.css`, with
-`$XDG_CONFIG_HOME/gtk-4.0/gtk.css` layered over it) and only falls back to
-`adwaita-light.css`.
+They also keep the tests hermetic: `tests/adwaita_coverage.rs` walks every
+declaration of all three through the property registry, and has to do that with a
+fixed, known theme, not with whichever GTK is installed.
 
 ## License
 
