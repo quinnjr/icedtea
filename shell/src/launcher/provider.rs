@@ -672,37 +672,69 @@ mod tests {
         assert_eq!((score(&hits), score(&by_dir)), (Some(400), Some(25)));
     }
 
-    /// All of a name, all of an app's command or keyword, the start of a name, the start of a
-    /// word in it, some of a keyword, the middle of a word. Apps come before files.
-    // Mutation checks: swap any two of the scores that follow each other; do not put files last.
+    /// The entries of the programs themselves, as of 2026: what they say differs from what one
+    /// would think. (foot has no word on terminals but in its `GenericName`, both of Thunar's
+    /// first two run `thunar`, and GIMP runs `gimp-3.0`.)
+    const ENTRIES: [(&str, &str); 6] = [
+        (
+            "foot",
+            "Name=Foot\nGenericName=Terminal\nExec=foot\n\
+             Keywords=shell;prompt;command;commandline;",
+        ),
+        (
+            "gimp",
+            "Name=GNU Image Manipulation Program\nGenericName=Image Editor\nExec=gimp-3.0 %U\n\
+             Keywords=GIMP;graphic;design;illustration;painting;",
+        ),
+        (
+            "thunar",
+            "Name=Thunar File Manager\nGenericName=File Manager\nExec=thunar %U\n\
+             Keywords=file manager;explorer;finder;browser;folders;directory;directories;\
+             partitions;drives;network;devices;rename;move;copy;delete;permissions;home;trash;",
+        ),
+        (
+            "thunar-bulk-rename",
+            "Name=Bulk Rename\nGenericName=Bulk Rename\nExec=thunar --bulk-rename %F\n\
+             Keywords=bulk;renamer;renaming;thunar;files;folders;directory;directories;",
+        ),
+        (
+            "thunar-settings",
+            "Name=Thunar Preferences\nExec=thunar-settings\n\
+             Keywords=thunar;settings;preferences;configure;thumbnails;file size;date format;\
+             shortcuts pane;tree view;tabs;",
+        ),
+        (
+            "thunar-volman-settings",
+            "Name=Removable Drives and Media\nExec=thunar-volman-settings",
+        ),
+    ];
+
+    /// All of a name or of an app's command, the start of a name, the start of a word in it,
+    /// all of a keyword, some of one, the middle of a word. Apps come before files.
+    // Mutation checks: swap any two of the scores that follow each other; do not put files
+    // last; leave out the generic name; count a command with an argument, or not one with a
+    // version.
     #[test]
     fn a_search_finds_what_is_meant() {
-        use super::super::{DesktopEntry, parse_entry};
+        use super::super::parse_entry_with_id;
 
-        let app = |name: &str, exec: &str, keywords: &str| DesktopEntry {
-            id: name.to_lowercase(),
-            ..parse_entry(&format!(
-                "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nKeywords={keywords}\n"
-            ))
-            .expect("an app")
+        let settings = include_str!("../../../settings/data/org.icedtea.Settings.desktop");
+        let app = |(id, text): &(&str, &str)| {
+            parse_entry_with_id(id, &format!("[Desktop Entry]\n{text}\n")).expect("an app")
         };
-        let index = DesktopIndex::from_entries(vec![
-            app("Foot", "foot", "shell;terminal;command line;"),
-            app("GNU Image Manipulation Program", "gimp", "GIMP;graphic;"),
-            app("Bulk Rename", "thunar-bulk-rename", "files;"),
-            app("Thunar File Manager", "thunar", "file system;"),
-            app("Thunar Preferences", "thunar-settings", "settings;"),
-            app("Profile Editor", "profiles", ""),
-            app("Settings", "icedtea-settings", ""),
-            app("XTerm", "xterm", ""),
-        ]);
+        let mut entries: Vec<_> = ENTRIES.iter().map(app).collect();
+        entries.push(parse_entry_with_id(SETTINGS_APP_ID, settings).expect("an app"));
+        let index = DesktopIndex::from_entries(entries);
         let names = [
             "my-gimp-notes.txt",
             "gimpel.txt",
-            "file",
             "thunar-list.txt",
-            "terms.pdf",
-            "settings.ini",
+            "folders.txt",
+            "determined.txt",
+            "profile.txt",
+            "my-settings.ini",
+            "appearance.txt",
+            "shellac.txt",
         ];
         let file = |name: &&str| FileEntry {
             path: PathBuf::from("/home/u/Documents").join(name),
@@ -722,43 +754,61 @@ mod tests {
                 apps.search(query),
             ];
             let ranked = rank_results(all.concat()).into_iter();
-            ranked.take(4).map(|result| result.title).collect()
+            ranked.take(5).map(|result| result.title).collect()
         };
-        for (query, expected) in [
-            (
-                "thunar",
-                [
-                    "Thunar File Manager",
-                    "Thunar Preferences",
-                    "thunar-list.txt",
-                    "Bulk Rename",
-                ],
-            ),
+        let table: [(&str, &[&str]); 9] = [
             (
                 "file",
-                [
-                    "file",
+                &[
                     "Thunar File Manager",
                     "Bulk Rename",
-                    "Profile Editor",
+                    "Thunar Preferences",
+                    "profile.txt",
                 ],
             ),
             (
                 "settings",
-                [
-                    "Settings",
+                &[
+                    "icedtea Settings",
+                    "my-settings.ini",
                     "Thunar Preferences",
-                    "settings.ini",
+                    "Removable Drives and Media",
                     "Appearance",
                 ],
             ),
-            ("term", ["terms.pdf", "Foot", "XTerm", ""]),
-        ] {
-            let expected: Vec<&str> = expected.into_iter().filter(|e| !e.is_empty()).collect();
+            (
+                "gimp",
+                &[
+                    "GNU Image Manipulation Program",
+                    "gimpel.txt",
+                    "my-gimp-notes.txt",
+                ],
+            ),
+            ("term", &["Foot", "determined.txt"]),
+            (
+                "thunar",
+                &[
+                    "Thunar File Manager",
+                    "Thunar Preferences",
+                    "thunar-list.txt",
+                    "Bulk Rename",
+                    "Removable Drives and Media",
+                ],
+            ),
+            (
+                "folders",
+                &["folders.txt", "Bulk Rename", "Thunar File Manager"],
+            ),
+            ("foot", &["Foot"]),
+            (
+                "appearance",
+                &["Appearance", "appearance.txt", "icedtea Settings"],
+            ),
+            ("hell", &["shellac.txt", "Foot"]),
+        ];
+        for (query, expected) in table {
             assert_eq!(find(query), expected, "{query}");
         }
-        let gimp = "GNU Image Manipulation Program";
-        assert_eq!(find("gimp"), [gimp, "gimpel.txt", "my-gimp-notes.txt"]);
     }
 
     #[test]
@@ -802,6 +852,7 @@ mod tests {
             DesktopEntry {
                 id: "firefox".to_string(),
                 name: "Firefox".to_string(),
+                generic_name: None,
                 exec: "firefox".to_string(),
                 icon: None,
                 categories: Vec::new(),
@@ -821,6 +872,7 @@ mod tests {
             DesktopEntry {
                 id: "firetrap".to_string(),
                 name: "Fire Trap".to_string(),
+                generic_name: None,
                 exec: "firetrap".to_string(),
                 icon: None,
                 categories: Vec::new(),

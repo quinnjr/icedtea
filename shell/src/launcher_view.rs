@@ -3577,6 +3577,7 @@ mod tests {
         DesktopEntry {
             id: id.into(),
             name: name.into(),
+            generic_name: None,
             exec: id.into(),
             icon: None,
             categories: Vec::new(),

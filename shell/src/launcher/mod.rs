@@ -173,8 +173,8 @@ impl RecencyStore {
 
 /// Fuzzy matcher over one index.
 ///
-/// The best of the scores of the name ([`name_score`]), each keyword and the exec
-/// basename ([`keyword_score`]) counts.
+/// The best of the scores of the name ([`name_score`]), the command ([`command_score`]),
+/// the generic name and each keyword ([`keyword_score`]) counts.
 /// Ties break on the adaptive recency weight
 /// ([`RecencyStore::adaptive_score`]), then case-insensitive name, then id.
 #[derive(Debug, Clone, Copy)]
@@ -248,29 +248,42 @@ fn field_score(field: &str, query: &str, scores: [u32; 4]) -> u32 {
 }
 
 /// The score of what the menu shows a result as. It counts before what is not shown, but
-/// for a query that is all of an app's command or keyword, or in the middle of a word.
+/// for a query that is all of an app's command, or in the middle of a word.
 fn name_score(name: &str, query: &str) -> u32 {
-    field_score(name, query, [600, 400, 300, 100])
+    field_score(name, query, [EXACT, 400, 300, 100])
 }
 
-/// The score of an app's keyword or command.
+/// All of a name, or of an app's command.
+const EXACT: u32 = 600;
+
+/// The score of an app's keyword or generic name.
 fn keyword_score(keyword: &str, query: &str) -> u32 {
-    field_score(keyword, query, [500, 200, 200, 50])
+    field_score(keyword, query, [250, 200, 200, 50])
+}
+
+/// The score of an app's command: that of a keyword, unless the query is all of it. An
+/// argument makes it another command, like that of `thunar --bulk-rename`, and the version
+/// in one like `gimp-3.0` does not.
+fn command_score(entry: &DesktopEntry, query: &str) -> u32 {
+    let program = entry.exec_basename().to_lowercase();
+    let has_version = |c: char| c.is_ascii_digit() || c == '.';
+    let unversioned = program.trim_end_matches(has_version).strip_suffix('-');
+    let is_all = program == query || unversioned == Some(query);
+    if is_all && entry.display_exec().split_whitespace().nth(1).is_none() {
+        return EXACT;
+    }
+    keyword_score(&program, query)
 }
 
 /// Best field score for one entry against a lowercased, non-empty query:
-/// the best of the display name, the keywords and the exec basename.
+/// the best of the display name, the command, the generic name and the keywords.
 /// Shared by [`Matcher`] and the provider seam so app scoring stays one rule.
 pub(crate) fn entry_score(entry: &DesktopEntry, normalized: &str) -> u32 {
     let mut best = name_score(&entry.name.to_lowercase(), normalized);
-    for keyword in &entry.keywords {
+    for keyword in entry.keywords.iter().chain(&entry.generic_name) {
         best = best.max(keyword_score(&keyword.to_lowercase(), normalized));
     }
-    let basename = entry.exec_basename().to_lowercase();
-    if !basename.is_empty() {
-        best = best.max(keyword_score(&basename, normalized));
-    }
-    best
+    best.max(command_score(entry, normalized))
 }
 
 /// Rank `query` against `index` with no recency signal.
@@ -654,6 +667,7 @@ mod tests {
         DesktopEntry {
             id: id.into(),
             name: name.into(),
+            generic_name: None,
             exec: id.into(),
             icon: None,
             categories: Vec::new(),
