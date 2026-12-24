@@ -4215,24 +4215,39 @@ fn it_is_told_whenever_the_shortcuts_are_held_back_or_not() {
 }
 
 /// Any program can say that it is the settings app. If it holds the shortcuts back for longer
-/// than it takes to record one, that is told too, though nothing else happens meanwhile.
-// Mutation checks: do not have the loop wake for it; never tell of the settings app.
+/// than it takes to record one, that is told too, though nothing else happens meanwhile. It
+/// does not help to let go of them for a moment. After a while it is another recording.
+// Mutation checks: do not have the loop wake for it; never tell of the settings app; count
+// anew after each pause, or after none.
 #[test]
 fn a_recording_that_does_not_end_is_told() {
+    let wait = |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds));
     let comp = Compositor::spawn();
     let _vk = VirtualKeyboardClient::spawn(&comp.socket);
     let mut settings =
         ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
     assert!(settings.wait_until(|c| c.has_input_serial()));
     settings.inhibit();
-    std::thread::sleep(std::time::Duration::from_secs(8));
+    let since = std::time::Instant::now();
+    wait(7);
+    settings.destroy();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    settings.inhibit();
+    wait(1);
     assert!(!comp.snapshot().shortcuts_inhibited, "not yet");
     // Nothing wakes the compositor before it is time.
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    wait(4);
     let is_it = |event: &Event| matches!(event, Event::ShortcutsInhibited(_));
     assert_eq!(comp.wait_event(is_it), Event::ShortcutsInhibited(true));
+    // Anew it would be after 17.5 seconds.
+    assert!(since.elapsed().as_secs() < 16, "{:?}", since.elapsed());
+    assert!(comp.snapshot().shortcuts_inhibited);
     settings.destroy();
     assert_eq!(comp.wait_event(is_it), Event::ShortcutsInhibited(false));
+    wait(3);
+    settings.inhibit();
+    wait(1);
+    assert!(!comp.snapshot().shortcuts_inhibited, "that is another one");
 }
 
 /// The settings app gets the shortcut that ends the session as well, to record it. Who says it is

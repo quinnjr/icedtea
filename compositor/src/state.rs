@@ -1239,9 +1239,9 @@ pub struct State {
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
     /// Whether the clients were told that the shortcuts are held back.
     told_inhibited: bool,
-    /// Since when the settings app records a shortcut, see [`Self::tell_of_inhibitors`], and
-    /// when the loop wakes for that at the latest.
-    recording: Option<std::time::Instant>,
+    /// Since when the settings app records a shortcut, and when it ended if it does not now, see
+    /// [`Self::tell_of_inhibitors`]; and when the loop wakes for that at the latest.
+    recording: Option<(std::time::Instant, Option<std::time::Instant>)>,
     recording_wake: Option<std::time::Instant>,
     /// The last thing the user did was to press the shortcut that ends the session, and
     /// [`Self::keeps_quit`] had the settings app get it.
@@ -6914,8 +6914,17 @@ impl State {
     fn tell_of_inhibitors(&mut self) {
         let now = std::time::Instant::now();
         let is_recording = self.is_recording_a_shortcut();
-        self.recording = self.recording.or(Some(now)).filter(|_| is_recording);
-        let until = self.recording.map(|since| since + RECORDING_TAKES);
+        self.recording = match self.recording {
+            Some((since, None)) if !is_recording => Some((since, Some(now))),
+            Some((since, Some(end))) if is_recording && now < end + RECORDING_PAUSES => {
+                Some((since, None))
+            }
+            Some((since, None)) => Some((since, None)),
+            _ if is_recording => Some((now, None)),
+            ended => ended,
+        };
+        let since = self.recording.filter(|(_, end)| end.is_none());
+        let until = since.map(|(since, _)| since + RECORDING_TAKES);
         let until = until.filter(|until| now < *until);
         if let Some(until) = until
             && self.recording_wake.is_none_or(|at| at <= now)
@@ -8195,6 +8204,9 @@ const COMMIT_LOG_CAP: usize = 64;
 /// For how long the settings app can hold back the shortcuts to record one before the user is
 /// told that something does.
 const RECORDING_TAKES: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A pause that is shorter than this does not end that, or a program could make one in time.
+const RECORDING_PAUSES: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl State {
     /// Push one commit-family delivery onto `commit_log`, dropping the
