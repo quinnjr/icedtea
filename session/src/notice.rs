@@ -467,7 +467,7 @@ impl Note {
                 "There was no answer in time. Ask again if you still want it.".to_string(),
             ),
             Undone::Unknown => (
-                format!("No answer to {name}"),
+                format!("No answer to {}", name.to_lowercase()),
                 "It may still happen. Ask again if it does not.".to_string(),
             ),
             Undone::Failed(why) => (format!("Could not {}", name.to_lowercase()), why),

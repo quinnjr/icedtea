@@ -4362,7 +4362,7 @@ mod tests {
         let _ = update(&mut m, answer);
         assert!(m.open);
         let status = m.status.clone().expect("a status line");
-        assert!(status.contains("Suspend"), "{status}");
+        assert!(status.contains("suspend"), "{status}");
         assert!(status.contains("given up"), "{status}");
         assert!(!status.contains("Could not"), "{status}");
         assert_eq!(RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -4434,7 +4434,7 @@ mod tests {
     #[test]
     fn the_power_flyout_does_not_cover_the_status_line() {
         let (mut m, _) = seeded();
-        m.status = Some("No answer to Suspend. It may still happen.".into());
+        m.status = Some("No answer to suspend. It may still happen.".into());
         for is_open in [false, true] {
             let menu = ContextMenu {
                 target: MenuTarget::Power,

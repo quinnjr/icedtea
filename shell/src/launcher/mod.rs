@@ -587,14 +587,14 @@ pub(crate) fn power_name(action: PowerAction) -> &'static str {
 /// What to say if there was no answer in time: it is not done any more.
 #[must_use]
 pub fn power_timeout_message(action: PowerAction) -> String {
-    let name = power_name(action);
+    let name = power_name(action).to_lowercase();
     format!("No answer to {name}. It was given up")
 }
 
 /// What to say if logind has it and does not say, or the daemon has ended with it.
 #[must_use]
 pub fn power_silent_message(action: PowerAction) -> String {
-    let name = power_name(action);
+    let name = power_name(action).to_lowercase();
     format!("No answer to {name}. It may still happen")
 }
 
@@ -667,6 +667,24 @@ fn pass_on_until_answered(said: &mut impl std::io::BufRead) -> Option<(Option<i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation check: have any of them as it is on the button.
+    #[test]
+    fn an_action_is_in_lower_case_within_a_sentence() {
+        let says = [
+            power_error_message(PowerAction::PowerOff, "no"),
+            power_timeout_message(PowerAction::PowerOff),
+            power_silent_message(PowerAction::Logout),
+            power_earlier_message(PowerAction::Logout),
+        ];
+        let wanted = [
+            "Could not shut down: no",
+            "No answer to shut down. It was given up",
+            "No answer to log out. It may still happen",
+            "Log out was asked for before, and still waits",
+        ];
+        assert_eq!(says, wanted);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
