@@ -251,6 +251,24 @@ pub struct PopupEntry {
     pub geometry: Rectangle,
 }
 
+/// How little of an output at `place` a window at `frame` has, to compare outputs by. The least is
+/// that its center is on it, next that more of it is, and then that it is nearer.
+fn remoteness(frame: Rectangle, place: Rectangle) -> (i64, i128) {
+    let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
+    if place.contains(center.0, center.1) {
+        return (i64::MIN, 0);
+    }
+    // How far the two reach into each other; less than 0 is a gap.
+    let reach = |at: i32, size: i32, from: i32, all: i32| {
+        let [at, size, from, all] = [at, size, from, all].map(i64::from);
+        (at + size).min(from + all) - at.max(from)
+    };
+    let x = reach(frame.x, frame.width, place.x, place.width);
+    let y = reach(frame.y, frame.height, place.y, place.height);
+    let gap = |reach: i64| i128::from(reach.min(0)).pow(2);
+    (-(x.max(0) * y.max(0)), gap(x) + gap(y))
+}
+
 /// Shrink `rect` by one layer entry's positive exclusive zone along
 /// whichever single edge it is anchored to: `top`-anchored (regardless of
 /// whether `left`/`right` are also set -- "single edge or
@@ -3188,8 +3206,9 @@ impl State {
     /// Have the windows follow their outputs, once any of those is another one than when this
     /// was last done.
     ///
-    /// A window belongs to the output that its center is on, and keeps its place on it wherever
-    /// that goes, or on the first one if it is gone. If that is smaller, or the title bar would be
+    /// A window belongs to the output that its center is on, or else to the one that shows most of
+    /// it, or that is nearest. It keeps its place on it wherever that goes, or on the first one if
+    /// it is gone. If that is smaller, or the title bar would be
     /// out of reach, it is brought in. One that is maximized, snapped or fullscreen is laid out
     /// anew, and what it goes back to follows like any other window.
     fn settle_windows(&mut self) {
@@ -3256,24 +3275,25 @@ impl State {
     /// The output that a window at `frame` belongs to, which `was_on` that one if it is there yet,
     /// and where it is on it now.
     fn followed(&self, frame: Rectangle, was_on: Option<u32>) -> Option<(u32, Rectangle)> {
-        let center = (frame.x + frame.width / 2, frame.y + frame.height / 2);
-        let has = |place: &Rectangle| place.contains(center.0, center.1);
-        let on = |place: fn(&OutputSurface) -> Option<Rectangle>| {
-            let outputs = self.outputs.iter();
-            let outputs = outputs.filter_map(|(on, o)| Some((*on, place(o).filter(has)?)));
-            outputs.min_by_key(|(on, _)| (Some(*on) != was_on, *on))
-        };
-        let settled = on(|o| o.settled.map(|(geometry, ..)| geometry));
-        let gone = self.gone_outputs.iter().copied().find(has);
-        let (on, was) = match (settled, gone) {
-            (Some((on, was)), _) => (on, was),
-            (None, Some(was)) => (*self.outputs.keys().min()?, was),
-            (None, None) => {
-                let first = *self.outputs.keys().min()?;
-                let on = on(|o| Some(o.geometry)).map_or(first, |(on, _)| on);
-                (on, self.outputs[&on].geometry)
-            }
-        };
+        let first = *self.outputs.keys().min()?;
+        // Where they were when the window was placed. One that was not there yet does not count,
+        // unless there is no other.
+        let there = self.outputs.iter().map(|(on, output)| {
+            let settled = output.settled.map(|(geometry, ..)| geometry);
+            let kind = if settled.is_some() { 0 } else { 2 };
+            (kind, *on, settled.unwrap_or(output.geometry))
+        });
+        let gone = self.gone_outputs.iter().map(|was| (1, first, *was));
+        let (_, on, was) = there.chain(gone).min_by_key(|(kind, on, was)| {
+            let is_new = *kind == 2;
+            (
+                is_new,
+                remoteness(frame, *was),
+                *kind,
+                Some(*on) != was_on,
+                *on,
+            )
+        })?;
         let OutputSurface {
             geometry: is,
             usable,
@@ -12167,6 +12187,7 @@ mod tests {
                     height: 800,
                 }),
             );
+            state.arrange_layers();
             let a = state.window_manager.add_window("a", "a", 1, DEFAULT_GEO);
             let b = state.window_manager.add_window("b", "b", 2, DEFAULT_GEO);
 
@@ -15087,6 +15108,46 @@ mod tests {
         };
         assert_eq!(geometry(resized), expected);
         assert_eq!(state.resize.window_id(), None);
+    }
+
+    /// The output of a window whose center is on none.
+    // Mutation checks: take the first one; do not look at how much is on it, or how near it is;
+    // take one that has only just come.
+    #[test]
+    fn a_window_beside_the_outputs_belongs_to_the_one_that_shows_most_of_it() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (frame, on) in [
+            (rect(1700, 100, 400, 300), 1),
+            // 100 pixels of it are on the left one, and 200 on the right.
+            (rect(900, 750, 300, 200), 1),
+            (rect(800, 750, 300, 200), 0),
+            (rect(2300, 100, 100, 100), 1),
+            (rect(-900, 100, 100, 100), 0),
+            (rect(1500, 900, 100, 100), 1),
+        ] {
+            let (mut state, _rx) = state_with_output(1000, 800);
+            state.create_output(1, rect(1000, 0, 1000, 800));
+            state.arrange_layers();
+            assert_eq!(state.followed(frame, None).unwrap().0, on, "{frame:?}");
+            // The left one gets smaller, and the right one moves up to it.
+            let id = state.window_manager.add_window("a", "A", 1, frame);
+            state.outputs.get_mut(&0).unwrap().geometry.width = 600;
+            state.outputs.get_mut(&1).unwrap().geometry.x = 600;
+            // It is in the place that another one had, and says nothing of any window.
+            state.create_output(2, rect(1600, 0, 1000, 1000));
+            state.arrange_layers();
+            let is = state.window_manager.get(id).unwrap().geometry;
+            if on == 1 {
+                assert_eq!(is.x, frame.x - 400, "{frame:?}");
+            } else {
+                assert!(is.x >= 0 && is.x + is.width <= 600, "{frame:?}: {is:?}");
+            }
+        }
     }
 
     #[test]
