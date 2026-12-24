@@ -47,7 +47,7 @@ use crate::launcher::provider::{SETTINGS_APP_ID, SETTINGS_PAGES};
 use crate::launcher::{
     AppsProvider, DesktopEntry, DesktopIndex, FilesProvider, Matcher, PinStore, ProviderKind,
     RecencyStore, SearchProvider, SearchResult, SettingsProvider, TileStore, default_dirs,
-    power_argv, power_earlier_message, power_error_message, power_timeout_message,
+    power_argv, power_earlier_message, power_error_message, power_name, power_timeout_message,
     power_waiting_message, rank_results, run_power_command as core_run_power_command,
 };
 use crate::panel::{LauncherCtl, clamp_label};
@@ -2887,40 +2887,38 @@ fn menu_item(icon: Option<&str>, name: &str) -> View<LauncherMsg> {
 fn power_rows(logout_armed: bool) -> Vec<View<LauncherMsg>> {
     [
         (
-            "Lock",
             "power_lock",
             "system-lock-screen-symbolic",
             PowerAction::Lock,
         ),
         (
-            "Log out",
             "power_logout",
             "system-log-out-symbolic",
             PowerAction::Logout,
         ),
         (
-            "Suspend",
             "power_suspend",
             "weather-clear-night-symbolic",
             PowerAction::Suspend,
         ),
         (
-            "Restart",
             "power_reboot",
             "system-reboot-symbolic",
             PowerAction::Reboot,
         ),
         (
-            "Shut down",
             "power_off",
             "system-shutdown-symbolic",
             PowerAction::PowerOff,
         ),
     ]
     .into_iter()
-    .map(|(name, id, icon, action)| {
+    .map(|(id, icon, action)| {
         let confirm = logout_armed && action == PowerAction::Logout;
-        let name = if confirm { "Confirm log out" } else { name };
+        let name = match confirm {
+            true => "Confirm log out",
+            false => power_name(action),
+        };
         let row = menu_item(Some(icon), name)
             .id(id)
             .on_click(LauncherMsg::Power(action));

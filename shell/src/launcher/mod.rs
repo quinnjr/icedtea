@@ -539,13 +539,14 @@ pub fn power_error_message(action: PowerAction, detail: &str) -> String {
     format!("Could not {name}: {detail}")
 }
 
-fn power_name(action: PowerAction) -> &'static str {
+/// What the menu calls it, on its button and in its status line.
+pub(crate) fn power_name(action: PowerAction) -> &'static str {
     match action {
         PowerAction::Lock => "Lock",
         PowerAction::Logout => "Log out",
         PowerAction::Suspend => "Suspend",
-        PowerAction::Reboot => "Reboot",
-        PowerAction::PowerOff => "PowerOff",
+        PowerAction::Reboot => "Restart",
+        PowerAction::PowerOff => "Shut down",
     }
 }
 
@@ -1206,8 +1207,8 @@ mod tests {
             (PowerAction::Lock, "Lock"),
             (PowerAction::Logout, "Log out"),
             (PowerAction::Suspend, "Suspend"),
-            (PowerAction::Reboot, "Reboot"),
-            (PowerAction::PowerOff, "PowerOff"),
+            (PowerAction::Reboot, "Restart"),
+            (PowerAction::PowerOff, "Shut down"),
         ] {
             let msg = power_error_message(action, "permission denied");
             assert!(
