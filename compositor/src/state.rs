@@ -4897,7 +4897,7 @@ impl State {
                 let asked = self.asked(&runtime, &[]);
                 self.arrangement.ask(&asked);
                 names.extend(self.save_the_others(&runtime, &[]));
-                names.extend(self.save_places());
+                names.extend(self.save_places(&asked));
             }
             self.spawn_config_save(&names);
         }
@@ -5238,12 +5238,13 @@ impl State {
         asked
     }
 
-    /// Have the saved displays be where the outputs are to each other. Returns those that this
-    /// has changed.
-    fn save_places(&mut self) -> Vec<String> {
+    /// Have the saved displays be where the outputs are to each other with those `on` like that.
+    /// Returns those that this has changed.
+    fn save_places(&mut self, on: &[Asked]) -> Vec<String> {
+        let arrangement = self.arrangement.sized(on);
         let mut changed = Vec::new();
         for display in &mut self.config.displays {
-            if let Some((x, y)) = self.arrangement.place(&display.name)
+            if let Some((x, y)) = arrangement.place(&display.name)
                 && Some((x, y)) != display.place
             {
                 display.place = Some((x, y));
@@ -8727,7 +8728,7 @@ impl wlr::OutputHandler for State {
             }
         } else if !stored.is_empty() {
             saved.extend(self.save_the_others(&runtime, &heads));
-            saved.extend(self.save_places());
+            saved.extend(self.save_places(&asked));
         }
         self.spawn_config_save(&saved);
 
@@ -19679,7 +19680,7 @@ mod tests {
     }
 
     fn the_outputs_keep_their_arrangement(start: Start) {
-        const COUNT: usize = 25;
+        const COUNT: usize = 26;
         for number in 0..COUNT.pow(3) {
             let steps = [0, 1, 2].map(|i| number / COUNT.pow(i) % COUNT);
             // The last kind is that they are read.
@@ -19941,10 +19942,12 @@ mod tests {
             Blind(usize),
             /// Somebody else saves only a scale of the last one.
             Bare,
+            /// It gives each another size, one after the other, and then the one it had.
+            Sizes,
             /// What was saved is read only now.
             Read,
         }
-        const DOES: [Does; 25] = [
+        const DOES: [Does; 26] = [
             Does::Above,
             Does::Left,
             Does::Shift,
@@ -19969,6 +19972,7 @@ mod tests {
             Does::Blind(1),
             Does::Blind(2),
             Does::Bare,
+            Does::Sizes,
             Does::Read,
         ];
         type Place = (i32, i32);
@@ -20063,6 +20067,10 @@ mod tests {
         let mut has_wished = false;
         // Whether it was a request that is kept until the saved ones are read.
         let mut has_asked = false;
+        // Those that were on when that was last saved.
+        let mut on_as_stored = start.clone();
+        // Whether they have the sizes that they were placed with.
+        let mut is_as_placed = true;
         // How they were when these were on, since that was last changed.
         let mut known: Vec<Vec<Option<Rectangle>>> = vec![boxes(state, &ids)];
 
@@ -20211,6 +20219,36 @@ mod tests {
                     let saved = displays.find(|saved| saved.name == names[last]);
                     assert_eq!(saved.expect("saved").place, place, "{case}");
                     assert_eq!(boxes(state, &ids), was, "{case}: nothing has moved");
+                }
+                Does::Sizes => {
+                    let output = |i: usize| runtime.output(ids[i].expect("on")).expect("there");
+                    let scale = |i: usize| output(i).size().0 as f32 / at(i).width as f32;
+                    let scales = on.iter().map(|i| (*i, (scale(*i) * 4.0).round() / 4.0));
+                    let scales: Vec<(usize, f32)> = scales.collect();
+                    // Not so small that the windows have no room.
+                    let other = |scale: f32| if scale == 1.0 { 1.5 } else { 1.0 };
+                    let others = scales.iter().map(|(i, scale)| (*i, other(*scale)));
+                    for (i, scale) in others.chain(scales.iter().copied()) {
+                        output(i).set_scale(scale).expect("scaled");
+                        let heads = boxes(state, &ids).into_iter().zip(names);
+                        let heads = heads.filter_map(|(is, name)| {
+                            let is = is?;
+                            let i = names.iter().position(|other| other == name)?;
+                            let scale = output(i).size().0 as f32 / is.width as f32;
+                            Some(wlr::AppliedHead {
+                                x: is.x,
+                                y: is.y,
+                                width: 1280,
+                                height: 720,
+                                scale: (scale * 4.0).round() / 4.0,
+                                ..head(name, true)
+                            })
+                        });
+                        state.output_configuration_applied(heads.collect());
+                        let now: Vec<_> = boxes(state, &ids).into_iter().flatten().collect();
+                        assert!(is_whole(&now), "{case}: {now:?}");
+                    }
+                    assert_eq!(boxes(state, &ids), was, "{case}: as it began");
                 }
                 Does::Read => {
                     let mut config = state.config.clone();
@@ -20367,7 +20405,7 @@ mod tests {
                     let now = boxes(state, &ids);
                     assert_eq!(now, was, "{case}: that is the last word, not what is saved");
                 }
-            } else {
+            } else if does != Does::Sizes {
                 assert_eq!(state.config.displays, saved_before, "{case}");
             }
 
@@ -20379,6 +20417,19 @@ mod tests {
             let lit: Vec<Rectangle> = now.iter().flatten().copied().collect();
             assert!(is_whole(&lit), "{case}: {now:?}");
             assert_eq!(now, from_origin(&now), "{case}: from 0,0 on");
+            // What is saved is where those are that were on then, with their sizes. Where others
+            // are goes by the sizes that they were placed with, until a login.
+            let is_saved = state.config.displays != saved_before;
+            if is_saved || matches!(does, Does::Same | Does::Read) {
+                on_as_stored = now.iter().map(|is| is.map(|is| (is.x, is.y))).collect();
+            }
+            is_as_placed &= !matches!(does, Does::Scale | Does::OnScaled(_));
+            let ons = on_as_stored.iter().map(Option::is_some);
+            let mut is_stored_so = is_as_placed || ons.eq(now.iter().map(Option::is_some));
+            if matches!(does, Does::Reload | Does::Outside) {
+                is_changed |= !is_stored_so;
+                (is_as_placed, is_stored_so) = (true, true);
+            }
             let is_on_as = |a: &Vec<Option<Rectangle>>| {
                 a.iter()
                     .map(Option::is_some)
@@ -20443,7 +20494,10 @@ mod tests {
                 "{case}: {:?}",
                 state.config.displays
             );
-            if state.displays_loaded && is_as_large && here.clone().all(|(_, name)| is_stored(name))
+            if state.displays_loaded
+                && is_stored_so
+                && is_as_large
+                && here.clone().all(|(_, name)| is_stored(name))
             {
                 let mut arrangement = Arrangement::default();
                 arrangement.learn(&state.config.displays);
