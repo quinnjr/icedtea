@@ -261,6 +261,11 @@ enum Meets {
 }
 
 impl Rect {
+    /// Whether the two have any of the same place.
+    pub fn is_over(&self, o: &Rect) -> bool {
+        self.meets(o) == Some(Meets::Over)
+    }
+
     fn meets(&self, o: &Rect) -> Option<Meets> {
         // How far the two reach into each other; less than 0 is a gap.
         let x = (self.x + self.w).min(o.x + o.w) - self.x.max(o.x);
@@ -273,7 +278,7 @@ impl Rect {
 }
 
 /// The place nearest `rect` that is next to one of `others`, and over none of them.
-fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
+pub fn nearest_fit(rect: Rect, others: &[Rect]) -> Option<Rect> {
     let (xs, ys) = candidates(rect, others);
     let ys = &ys;
     let all = xs.iter().flat_map(|x| {

@@ -173,6 +173,10 @@ fn end_request(m: &mut SettingsModel) -> Option<Vec<HeadEdit>> {
 fn begin_request(m: &mut SettingsModel, is_test: bool) {
     m.displays_in_flight = true;
     m.displays.submitted = (!is_test).then(|| m.displays.edits.clone());
+    if !is_test {
+        // What the user places from now on is told from that by this: see `take_back`.
+        m.displays.placed = Some(state::enabled_rects(&m.displays));
+    }
     m.displays_status = if is_test {
         STATUS_TESTING.to_string()
     } else {
@@ -218,7 +222,14 @@ pub fn revert(m: &mut SettingsModel) {
     reset_edits(st);
     controls::repopulate(st);
     republish_view(st);
-    m.displays_status = String::new();
+    clear_status(m);
+}
+
+/// Have the page idle, unless a Test or an Apply is under way.
+fn clear_status(m: &mut SettingsModel) {
+    if !m.displays_in_flight {
+        m.displays_status = String::new();
+    }
 }
 
 /// The page's own footer: status, Test, Revert, Apply.
@@ -305,11 +316,11 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             // Test/Apply: the compositor still owes a
             // Succeeded/Failed/Cancelled, and clearing the latch here would let
             // a second request overlap the first (state.rs finding #15).
-            m.displays_status = if r.dropped {
-                STATUS_DROPPED.to_string()
+            if r.dropped {
+                m.displays_status = STATUS_DROPPED.to_string();
             } else {
-                String::new()
-            };
+                clear_status(m);
+            }
         }
         OutputsMsg::ApplySucceeded { is_test } => {
             let applied = end_request(m);
@@ -328,19 +339,15 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             }
         }
         OutputsMsg::ApplyFailed { is_test } => {
-            let refused = end_request(m).unwrap_or_default();
+            let refused = end_request(m);
             if *is_test {
                 // A preview was rejected: leave the edits intact to adjust.
                 m.displays_status = STATUS_TEST_REJECTED.to_string();
             } else {
-                // What was changed in the meantime was not refused.
                 let st = &mut m.displays;
-                for ((edit, head), refused) in st.edits.iter_mut().zip(&st.heads).zip(&refused) {
-                    if !state::differs(edit, refused) {
-                        *edit = state::baseline_edit(head);
-                    }
+                if let Some(refused) = refused {
+                    controls::take_back(st, &refused);
                 }
-                st.placed = None;
                 controls::repopulate(st);
                 republish_view(st);
                 m.displays_status = STATUS_REJECTED.to_string();
@@ -787,11 +794,14 @@ mod tests {
     }
 
     /// Whatever comes in whichever order, the page shows what the user made of each output since,
-    /// or else how it is, and there is something to apply just when that is not the same.
+    /// or else how it is, and there is something to apply just when that is not the same. A scale
+    /// that reads like it is the same, and one that is typed stays as it was typed.
     // Mutation checks: have an output that was switched on and off again count as changed; take
-    // what is changed under an Apply for applied, or for refused; have nothing applied until the
-    // outputs are told; revert to what is on, or forget the Apply, under one; keep the Apply
-    // when others came before it; compare with the outputs from before; have a button on always.
+    // what is changed under an Apply for applied, or for refused; keep all of an output of which
+    // anything was changed; have nothing applied until the outputs are told; revert to what is
+    // on, or forget the Apply, under one; keep the Apply when others came before it; compare with
+    // the outputs from before; have a button on always; say that it is ready under an Apply;
+    // compare scales to the last digit; have the scale read as it is applied.
     #[test]
     fn the_page_shows_what_there_is_to_apply_in_any_order_of_events() {
         use icedtea_ui::view::PropName;
@@ -799,6 +809,7 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Do {
             Scale(f64),
+            Turn,
             Switch,
             Click,
             OthersScale,
@@ -807,20 +818,41 @@ mod tests {
             Answer(bool),
             Revert,
         }
-        const ALL: [Do; 10] = [
-            Do::Scale(1.1),
-            Do::Scale(2.0),
-            Do::Switch,
-            Do::Click,
-            Do::OthersScale,
-            Do::OthersSwitch,
-            Do::Apply,
-            Do::Answer(true),
-            Do::Answer(false),
-            Do::Revert,
-        ];
-        /// What counts of an output: nothing else does once it is off.
-        type Is = Option<(i32, f64)>;
+        /// What the user, or others, may change of an output.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Is {
+            on: bool,
+            scale: f64,
+            turn: i32,
+        }
+        #[derive(Clone, Copy, Default)]
+        struct Wants {
+            on: Option<bool>,
+            scale: Option<f64>,
+            turn: Option<i32>,
+        }
+        impl Wants {
+            /// What makes `to` out of what `is`.
+            fn of(to: Is, is: Is) -> Self {
+                Self {
+                    on: Some(to.on).filter(|on| *on != is.on),
+                    scale: Some(to.scale).filter(|scale| *scale != is.scale),
+                    turn: Some(to.turn).filter(|turn| *turn != is.turn),
+                }
+            }
+            fn with(self, is: Is) -> Is {
+                Is {
+                    on: self.on.unwrap_or(is.on),
+                    scale: self.scale.unwrap_or(is.scale),
+                    turn: self.turn.unwrap_or(is.turn),
+                }
+            }
+        }
+        /// Nothing counts of one that is off.
+        fn reads(is: Is) -> Option<(String, i32)> {
+            is.on
+                .then(|| (format!("{:.2}", controls::reads_as(is.scale)), is.turn))
+        }
         #[derive(Clone)]
         struct World {
             displays: DisplaysState,
@@ -830,36 +862,65 @@ mod tests {
             /// What was sent, unless others came before it.
             sent: Option<Option<[Is; 2]>>,
             /// What the user made of them, if that is something else.
-            wants: [Option<Is>; 2],
+            wants: [Wants; 2],
         }
-        fn is(head: &crate::outputs::Head) -> Is {
-            let mode = head.current_mode.map_or(0, |mode| mode.width);
-            head.enabled.then_some((mode, head.scale))
-        }
-        fn shown(edit: &HeadEdit) -> Is {
-            let mode = edit.mode.map_or(0, |mode| mode.width);
-            edit.enabled.then(|| (mode, edit.scale.unwrap()))
+        impl World {
+            fn live(&self) -> [Is; 2] {
+                std::array::from_fn(|i| {
+                    let head = &self.heads[i];
+                    let (on, scale, turn) = (head.enabled, head.scale, head.transform);
+                    Is { on, scale, turn }
+                })
+            }
+            fn was(&self) -> [Is; 2] {
+                self.sent.flatten().unwrap_or(self.live())
+            }
+            fn all(&self) -> [Is; 2] {
+                std::array::from_fn(|i| self.wants[i].with(self.was()[i]))
+            }
+            /// The outputs are told, which were as in `before`. One that is changed stays as it is
+            /// on the page.
+            fn tell(&mut self, m: &mut SettingsModel, before: [Is; 2], all: [Is; 2]) {
+                on_outputs(m, &OutputsMsg::HeadsChanged(self.heads.clone()));
+                let live = self.live();
+                self.wants = std::array::from_fn(|i| match reads(all[i]) == reads(before[i]) {
+                    true => Wants::default(),
+                    false => Wants::of(all[i], live[i]),
+                });
+            }
         }
         fn step(m: &mut SettingsModel, world: &World, what: Do) -> Option<World> {
             let mut world = world.clone();
             m.displays = world.displays.clone();
             m.displays_in_flight = world.in_flight;
-            let live = [is(&world.heads[0]), is(&world.heads[1])];
-            let was = world.sent.flatten().unwrap_or(live);
-            let all: [Is; 2] = std::array::from_fn(|i| world.wants[i].unwrap_or(was[i]));
-            let mut want = |i: usize, to: Is| world.wants[i] = (to != was[i]).then_some(to);
+            m.displays_status = match world.in_flight {
+                true => STATUS_APPLYING.to_string(),
+                false => String::new(),
+            };
+            let (live, was, all) = (world.live(), world.was(), world.all());
             match what {
-                Do::Scale(scale) => {
+                Do::Scale(typed) => {
                     m.displays.selected = Some(0);
-                    controls::set_scale(&mut m.displays, scale);
-                    let scale = if scale == 1.1 { 1.1015625 } else { scale };
-                    want(0, Some((1920, scale)));
+                    controls::set_scale(&mut m.displays, typed);
+                    assert_eq!(controls::scale_value(&m.displays), typed, "it is typed");
+                    let reads = controls::reads_as;
+                    let scale = match reads(typed) == reads(live[0].scale) {
+                        true => live[0].scale,
+                        false => (typed * 256.0).round() / 256.0,
+                    };
+                    world.wants[0] = Wants::of(Is { scale, ..all[0] }, was[0]);
+                }
+                Do::Turn => {
+                    m.displays.selected = Some(0);
+                    let turn = 2 - all[0].turn;
+                    controls::pick_transform(&mut m.displays, turn as usize);
+                    world.wants[0] = Wants::of(Is { turn, ..all[0] }, was[0]);
                 }
                 Do::Switch => {
                     m.displays.selected = Some(1);
-                    controls::set_enabled(&mut m.displays, all[1].is_none());
-                    let on = m.displays.edits[1].scale.map(|scale| (1920, scale));
-                    want(1, on.filter(|_| all[1].is_none()));
+                    let on = !all[1].on;
+                    controls::set_enabled(&mut m.displays, on);
+                    world.wants[1] = Wants::of(Is { on, ..all[1] }, was[1]);
                 }
                 Do::Click => {
                     republish_view(&mut m.displays);
@@ -876,43 +937,39 @@ mod tests {
                         head.enabled = !head.enabled;
                         head.current_mode = head.modes.first().copied().filter(|_| head.enabled);
                     }
-                    on_outputs(m, &OutputsMsg::HeadsChanged(world.heads.clone()));
                     // It will be cancelled, and is a wish again.
                     world.sent = world.sent.map(|_| None);
-                    for i in 0..2 {
-                        let to = Some(all[i]).filter(|to| *to != live[i]);
-                        world.wants[i] = to.filter(|to| *to != is(&world.heads[i]));
-                    }
+                    world.tell(m, live, all);
                 }
                 Do::Apply if world.sent.is_none() => {
                     begin_request(m, false);
                     world.sent = Some(Some(all));
-                    world.wants = [None; 2];
+                    world.wants = Default::default();
                 }
                 Do::Answer(is_ok) => match world.sent.take()? {
                     None if is_ok => on_outputs(m, &OutputsMsg::ApplyCancelled),
                     Some(sent) if is_ok => {
                         for (head, sent) in world.heads.iter_mut().zip(sent) {
-                            head.enabled = sent.is_some();
-                            head.scale = sent.map_or(head.scale, |(_, scale)| scale);
-                            head.current_mode = sent.and(head.modes.first().copied());
+                            head.enabled = sent.on;
+                            (head.scale, head.transform) = (sent.scale, sent.turn);
+                            head.current_mode = head.modes.first().copied().filter(|_| sent.on);
                         }
                         on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false });
                         check(m, &world, "applied");
-                        on_outputs(m, &OutputsMsg::HeadsChanged(world.heads.clone()));
+                        world.tell(m, sent, all);
                     }
                     Some(_) => {
                         on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
-                        for i in 0..2 {
-                            // What is wanted since then may be how it is.
-                            world.wants[i] = world.wants[i].filter(|to| *to != live[i]);
-                        }
+                        // What is wanted since then may be how it is.
+                        world.wants = std::array::from_fn(|i| {
+                            Wants::of(world.wants[i].with(live[i]), live[i])
+                        });
                     }
                     None => return None,
                 },
                 Do::Revert => {
                     revert(m);
-                    world.wants = [None; 2];
+                    world.wants = Default::default();
                 }
                 Do::Apply => return None,
             }
@@ -921,45 +978,183 @@ mod tests {
             Some(world)
         }
         fn check(m: &SettingsModel, world: &World, how: &str) {
-            let live = [is(&world.heads[0]), is(&world.heads[1])];
-            let was = world.sent.flatten().unwrap_or(live);
-            for i in 0..2 {
-                let expected = world.wants[i].unwrap_or(was[i]);
-                assert_eq!(shown(&m.displays.edits[i]), expected, "{how}: output {i}");
+            let (was, all) = (world.was(), world.all());
+            for (edit, expected) in m.displays.edits.iter().zip(all) {
+                let is = (edit.enabled, edit.scale, edit.transform);
+                let expected = (expected.on, Some(expected.scale), Some(expected.turn));
+                assert_eq!(is, expected, "{how}: {}", edit.name);
+                assert!(!edit.enabled || edit.mode.is_some(), "{how}: no mode");
             }
-            let is_edited = world.wants.iter().any(Option::is_some);
+            if m.displays.selected == Some(0) {
+                // As it was typed, or as it reads.
+                let off = controls::scale_value(&m.displays) - all[0].scale;
+                assert!(off.abs() < 0.008, "{how}: the field is {off} off");
+            }
+            let is_edited = all.map(reads) != was.map(reads);
             assert_eq!(state::is_edited(&m.displays), is_edited, "{how}");
             let is_on = |button: &View<Msg>| button.props.bool(PropName::Sensitive, true);
             let on: Vec<bool> = footer(m).children[..3].iter().map(is_on).collect();
             let is_free = !m.displays_in_flight;
             assert_eq!(on, [is_free, is_edited, is_edited && is_free], "{how}");
             assert_eq!(m.displays_in_flight, world.sent.is_some(), "{how}");
+            assert!(is_free || m.displays_status == STATUS_APPLYING, "{how}");
         }
-        fn go(m: &mut SettingsModel, world: &World, done: &mut Vec<Do>, left: usize) {
-            for what in ALL.into_iter().filter(|_| left > 0) {
-                done.push(what);
-                if let Some(next) = step(m, world, what) {
+        fn go(m: &mut SettingsModel, world: &World, all: &[Do], done: &mut Vec<Do>, left: usize) {
+            for what in all.iter().filter(|_| left > 0) {
+                done.push(*what);
+                if let Some(next) = step(m, world, *what) {
                     check(m, &next, &format!("{done:?}"));
-                    go(m, &next, done, left - 1);
+                    go(m, &next, all, done, left - 1);
                 }
                 done.pop();
             }
         }
+        for scale in [1.1015625, 0.625, 0.875, 1.15625] {
+            let all = [
+                Do::Scale(controls::reads_as(scale)),
+                Do::Scale(2.0),
+                // It reads 1.15 as it is typed, and 1.14 as it is applied.
+                Do::Scale(1.145),
+                Do::Turn,
+                Do::Switch,
+                Do::Click,
+                Do::OthersScale,
+                Do::OthersSwitch,
+                Do::Apply,
+                Do::Answer(true),
+                Do::Answer(false),
+                Do::Revert,
+            ];
+            let (mut m, _workers) = crate::app::tests::test_model();
+            let mut heads = vec![head("DP-1", true), head("DP-3", false)];
+            heads[0].scale = scale;
+            // Next to none, so that it keeps its place.
+            heads[1].x = 9000;
+            heads[1].current_mode = None;
+            on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
+            let world = World {
+                displays: m.displays.clone(),
+                in_flight: false,
+                heads,
+                sent: None,
+                wants: Default::default(),
+            };
+            go(&mut m, &world, &all, &mut vec![Do::Scale(scale)], 5);
+        }
+    }
+
+    /// Whatever is changed before and after an Apply that is refused, no output comes to lie over
+    /// another one that the user has not put there, and without a change since then they are all
+    /// where they are on.
+    // Mutation checks: take back outputs as a whole; do not arrange them again, or go by what is
+    // on also if they were placed since; have one that is on again where it was.
+    #[test]
+    fn a_refused_apply_leaves_no_output_over_another() {
+        use crate::pages::displays_canvas::Rect;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Do {
+            Scale(f64),
+            Turn,
+            Switch(usize),
+            /// Put the last one on the left of the first, or next to that.
+            Place(bool),
+            Apply,
+            Refuse,
+        }
+        const ALL: [Do; 9] = [
+            Do::Scale(0.5),
+            Do::Scale(2.0),
+            Do::Turn,
+            Do::Switch(1),
+            Do::Switch(2),
+            Do::Place(true),
+            Do::Place(false),
+            Do::Apply,
+            Do::Refuse,
+        ];
+        /// Which ones lie over each other.
+        fn over((heads, rects): &(Vec<usize>, Vec<Rect>)) -> Vec<(usize, usize)> {
+            let all = heads.iter().zip(rects);
+            let pairs = all
+                .clone()
+                .flat_map(|one| all.clone().map(move |o| (one, o)));
+            pairs
+                .filter(|((a, one), (b, other))| a < b && one.is_over(other))
+                .map(|((a, _), (b, _))| (*a, *b))
+                .collect()
+        }
+        fn go(m: &mut SettingsModel, done: &mut Vec<Do>, left: usize) {
+            let before = m.displays.clone();
+            let in_flight = m.displays_in_flight;
+            let live: Vec<HeadEdit> = before.heads.iter().map(baseline_edit).collect();
+            for what in ALL.into_iter().filter(|_| left > 0) {
+                m.displays = before.clone();
+                m.displays_in_flight = in_flight;
+                let st = &mut m.displays;
+                match what {
+                    Do::Scale(scale) => {
+                        st.selected = Some(0);
+                        controls::set_scale(st, scale);
+                    }
+                    Do::Turn => {
+                        st.selected = Some(1);
+                        controls::pick_transform(st, (1 - st.edits[1].transform.unwrap()) as usize);
+                    }
+                    Do::Switch(head) => {
+                        st.selected = Some(head);
+                        let on = !st.edits[head].enabled;
+                        controls::set_enabled(st, on);
+                    }
+                    Do::Place(is_left) => {
+                        let (_, rects, _) = state::all_rects(st);
+                        let x = if is_left { -rects[2].w } else { rects[0].w };
+                        st.edits[2].position = Some((rects[0].x as i32 + x as i32, 0));
+                        st.placed = None;
+                    }
+                    Do::Apply if !in_flight => begin_request(m, false),
+                    Do::Refuse if in_flight => {
+                        on_outputs(m, &OutputsMsg::ApplyFailed { is_test: false });
+                        assert_eq!(m.displays.placed, None);
+                    }
+                    Do::Apply | Do::Refuse => continue,
+                }
+                done.push(what);
+                let st = &m.displays;
+                let is_users = matches!(what, Do::Switch(_) | Do::Place(_));
+                // They go back to where the user last had them.
+                let mut allowed = before.placed.as_ref().map(over).unwrap_or_default();
+                allowed.extend(over(&state::enabled_rects(&before)));
+                allowed.extend(over(&state::rects_of(&live, &st.heads)));
+                let new = over(&state::enabled_rects(st));
+                let is_known = new.iter().all(|pair| allowed.contains(pair));
+                assert!(is_users || is_known, "{done:?}: {new:?}");
+                if done.ends_with(&[Do::Apply, Do::Refuse]) {
+                    assert!(!state::is_edited(st), "{done:?}");
+                }
+                go(m, done, left - 1);
+                done.pop();
+            }
+        }
         let (mut m, _workers) = crate::app::tests::test_model();
-        let mut heads = vec![head("DP-1", true), head("DP-3", false)];
-        heads[0].scale = 1.1015625;
-        // Next to none, so that it keeps its place.
-        heads[1].x = 9000;
-        heads[1].current_mode = None;
-        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.clone()));
-        let world = World {
-            displays: m.displays.clone(),
-            in_flight: false,
-            heads,
-            sent: None,
-            wants: [None; 2],
-        };
-        go(&mut m, &world, &mut Vec::new(), 6);
+        let mut heads = ["DP-1", "DP-2", "DP-3"].map(|name| head(name, true));
+        (heads[1].x, heads[2].x) = (1920, 3840);
+        on_outputs(&mut m, &OutputsMsg::HeadsChanged(heads.to_vec()));
+        go(&mut m, &mut Vec::new(), 6);
+
+        // What the user placed since then stays there, and the rest goes along with the sizes.
+        let st = &mut m.displays;
+        st.edits = heads.iter().map(baseline_edit).collect();
+        st.placed = None;
+        st.selected = Some(0);
+        controls::set_scale(st, 2.0);
+        m.displays_in_flight = false;
+        begin_request(&mut m, false);
+        m.displays.edits[2].position = Some((-1920, 0));
+        m.displays.placed = None;
+        on_outputs(&mut m, &OutputsMsg::ApplyFailed { is_test: false });
+        let places = m.displays.edits.iter().map(|edit| edit.position.unwrap().0);
+        assert_eq!(places.collect::<Vec<_>>(), [0, 1920, -1920]);
     }
 
     /// Revert re-baselines the edits, clears dirty, and empties the status —

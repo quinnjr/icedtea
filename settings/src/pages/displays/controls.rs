@@ -18,7 +18,7 @@ use crate::pages::displays::state::{
     self, DisplaysState, TRANSFORM_LABELS, TRANSFORM_VALUES, distinct_resolutions, format_refresh,
     refreshes_for,
 };
-use crate::pages::displays_canvas;
+use crate::pages::displays_canvas::{self, Rect};
 
 /// The scale spinner's bounds and step — the GTK
 /// `SpinButton::with_range(0.5, 4.0, 0.25)` with `set_digits(2)`.
@@ -108,15 +108,37 @@ pub fn transform_index(st: &DisplaysState) -> usize {
     TRANSFORM_VALUES.iter().position(|&v| v == t).unwrap_or(0)
 }
 
-/// The scale spinner's value; `1.0` when the edit names none.
-///
-/// It is what the spinner shows of the scale, and so what was typed: given anything else, the
-/// spinner writes that out over a number that is not typed to its end.
+/// What the spinner shows of `scale`.
 #[must_use]
-pub fn scale_value(st: &DisplaysState) -> f64 {
-    let scale = selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0));
+pub fn reads_as(scale: f64) -> f64 {
     let shown = 10_f64.powi(SCALE_DIGITS as i32);
     (scale * shown).round() / shown
+}
+
+/// The scale that is meant by `value` for the head `idx`. The protocol has it in parts of 256.
+///
+/// One that reads like what is on is that: the spinner does not show all of the digits.
+fn scale_of(st: &DisplaysState, idx: usize, value: f64) -> f64 {
+    let is = st.heads[idx].scale;
+    match reads_as(value) == reads_as(is) {
+        true => is,
+        false => (value * 256.0).round() / 256.0,
+    }
+}
+
+/// The scale spinner's value; `1.0` when the edit names none.
+///
+/// It is what was typed for as long as that is the scale: given anything else, the spinner
+/// writes that out over a number that is not typed to its end.
+#[must_use]
+pub fn scale_value(st: &DisplaysState) -> f64 {
+    let Some(idx) = selection(st) else { return 1.0 };
+    let scale = st.edits[idx].scale.unwrap_or(1.0);
+    let typed = st.typed.filter(|(head, _)| *head == idx);
+    let typed = typed.map(|(_, value)| value);
+    typed
+        .filter(|value| scale_of(st, idx, *value) == scale)
+        .unwrap_or_else(|| reads_as(scale))
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected.
@@ -243,6 +265,69 @@ fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)
     st.placed = Some(placed);
 }
 
+/// Take back all of the edits that is as in `refused`, which was applied in vain. What was
+/// changed since is not.
+///
+/// If the user has placed any head since, or switched one and then changed a size, the
+/// arrangement is as it was then, and else that of what is on. A head that is not in it goes
+/// where it is, or beside the others if one is there now.
+pub fn take_back(st: &mut DisplaysState, refused: &[HeadEdit]) {
+    let live: Vec<HeadEdit> = st.heads.iter().map(state::baseline_edit).collect();
+    let (is, was) = (state::rects_of(&live, &st.heads), state::enabled_rects(st));
+    let placed = st.placed.take().unwrap_or_else(|| was.clone());
+    let placed = match placed == state::rects_of(refused, &st.heads) {
+        true => is.clone(),
+        false => placed,
+    };
+    for ((edit, live), refused) in st.edits.iter_mut().zip(live).zip(refused) {
+        if edit.enabled == refused.enabled {
+            edit.enabled = live.enabled;
+        }
+        if edit.mode == refused.mode {
+            // One that was switched on since needs one.
+            edit.mode = live.mode.or(edit.mode);
+        }
+        if edit.position == refused.position {
+            edit.position = live.position;
+        }
+        if edit.scale == refused.scale {
+            edit.scale = live.scale;
+        }
+        if edit.transform == refused.transform {
+            edit.transform = live.transform;
+        }
+    }
+
+    let find = |(heads, rects): &(Vec<usize>, Vec<Rect>), head: usize| {
+        let at = heads.iter().position(|other| *other == head)?;
+        Some(rects[at])
+    };
+    let (heads, rects) = state::enabled_rects(st);
+    let now = heads.into_iter().zip(rects);
+    let (known, others): (Vec<_>, Vec<_>) =
+        now.partition(|(head, _)| find(&placed, *head).is_some());
+    let before: Vec<Rect> = known.iter().filter_map(|to| find(&placed, to.0)).collect();
+    let (heads, now): (Vec<usize>, Vec<Rect>) = known.into_iter().unzip();
+    let places = displays_canvas::arranged(&before, &now);
+    let mut there: Vec<(usize, Rect)> = heads.into_iter().zip(places).collect();
+    for (head, rect) in others {
+        // The user may have some lie over each other.
+        let is_over = |all, other| match (find(all, head), find(all, other)) {
+            (Some(one), Some(other)) => one.is_over(&other),
+            _ => false,
+        };
+        let is_free = there
+            .iter()
+            .all(|(other, to)| !rect.is_over(to) || is_over(&is, *other) || is_over(&was, *other));
+        let all: Vec<Rect> = there.iter().map(|(_, to)| *to).collect();
+        let beside = displays_canvas::nearest_fit(rect, &all).filter(|_| !is_free);
+        there.push((head, beside.unwrap_or(rect)));
+    }
+    for (head, place) in there {
+        st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
+    }
+}
+
 /// Pick `index` from the resolution list.
 ///
 /// The current refresh survives when the new resolution offers it; otherwise
@@ -299,16 +384,11 @@ pub fn pick_transform(st: &mut DisplaysState, index: usize) {
     resize(st, idx, |edit| edit.transform = Some(transform));
 }
 
-/// Set the selected head's scale, which the protocol has in parts of 256.
-///
-/// One that reads like what is on is that: the spinner does not show all of the digits.
+/// Set the selected head's scale: see [`scale_of`].
 pub fn set_scale(st: &mut DisplaysState, value: f64) {
     let Some(idx) = selection(st) else { return };
-    let is = st.heads[idx].scale;
-    let scale = match (value - is).abs() < 0.5 / 10_f64.powi(SCALE_DIGITS as i32) {
-        true => is,
-        false => (value * 256.0).round() / 256.0,
-    };
+    let scale = scale_of(st, idx, value);
+    st.typed = Some((idx, value));
     resize(st, idx, |edit| edit.scale = Some(scale));
 }
 

@@ -7,6 +7,7 @@
 //! come from `crate::outputs`, `Rect`/`View` from `displays_canvas`.
 
 use crate::outputs::{Head, HeadEdit, Mode, ModeRequest};
+use crate::pages::displays::controls::reads_as;
 use crate::pages::displays_canvas::{Rect, View, head_rect};
 
 /// How far (canvas px) the pointer goes before a click is a drag.
@@ -46,6 +47,8 @@ pub struct DisplaysState {
     /// The layout→canvas mapping from the last draw, reused for drag maths.
     pub view: View,
     pub drag: Option<Drag>,
+    /// The head whose scale was typed last, and what was typed.
+    pub typed: Option<(usize, f64)>,
     /// The enabled heads, and where and how large they were when the user last placed one, or
     /// had what there is applied or taken back. `None` while nobody changed a size since.
     pub placed: Option<(Vec<usize>, Vec<Rect>)>,
@@ -68,6 +71,7 @@ impl DisplaysState {
                 off_y: CANVAS_MARGIN,
             },
             drag: None,
+            typed: None,
             placed: None,
             res_options: Vec::new(),
             refresh_options: Vec::new(),
@@ -114,9 +118,19 @@ pub fn baseline_edit(h: &Head) -> HeadEdit {
 }
 
 /// Whether applying `edit` would change anything of a head that is, or will be, as in `is`.
-/// One that is off and stays so is nowhere, and has no size.
+/// One that is off and stays so is nowhere, and has no size. Two scales that read the same are
+/// the same.
 pub fn differs(edit: &HeadEdit, is: &HeadEdit) -> bool {
-    (edit.enabled || is.enabled) && edit != is
+    let scale = match (edit.scale, is.scale) {
+        (Some(one), Some(other)) if reads_as(one) == reads_as(other) => edit.scale,
+        _ => is.scale,
+    };
+    let is_same = *edit
+        == HeadEdit {
+            scale,
+            ..is.clone()
+        };
+    (edit.enabled || is.enabled) && !is_same
 }
 
 /// What the edits are changes of: the Apply that is under way, or else what is on.
@@ -292,9 +306,14 @@ pub fn format_refresh(mhz: i32) -> String {
 
 /// The enabled heads' layout rects, and the head indices they map back to.
 pub fn enabled_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>) {
+    rects_of(&st.edits, &st.heads)
+}
+
+/// The same with any `edits` of the `heads`.
+pub fn rects_of(edits: &[HeadEdit], heads: &[Head]) -> (Vec<usize>, Vec<Rect>) {
     let mut idxs = Vec::new();
     let mut rects = Vec::new();
-    for (i, e) in st.edits.iter().enumerate() {
+    for (i, e) in edits.iter().enumerate() {
         if !e.enabled {
             continue;
         }
@@ -302,7 +321,7 @@ pub fn enabled_rects(st: &DisplaysState) -> (Vec<usize>, Vec<Rect>) {
             .mode
             .map(|m| (m.width, m.height))
             .or_else(|| {
-                st.heads
+                heads
                     .get(i)
                     .and_then(|hd| hd.current_mode)
                     .map(|m| (m.width, m.height))
