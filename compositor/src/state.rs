@@ -1938,17 +1938,16 @@ impl State {
         let Some(runtime) = self.wayland.runtime().cloned() else {
             return;
         };
+        let accent = render::hex_to_rgba(&self.config.appearance.palette.accent);
+        let color = premultiply(accent, 0.35);
         match self.snap_preview {
             Some(rect) => match self.snap_preview_rect {
                 Some(id) => {
+                    runtime.set_rect_color(id, color);
                     runtime.set_rect_position(id, rect.x, rect.y);
                     runtime.set_rect_size(id, rect.width, rect.height);
                 }
                 None => {
-                    let color = premultiply(
-                        render::hex_to_rgba(&self.config.appearance.palette.accent),
-                        0.35,
-                    );
                     if let Ok(id) =
                         runtime.add_rect_in_band(wlr::Band::Overlay, rect.width, rect.height, color)
                     {
@@ -4638,6 +4637,7 @@ impl State {
         {
             runtime.set_rect_color(bg, render::wallpaper_color(&self.config.appearance));
         }
+        self.sync_snap_preview();
         let new_wallpaper = self.resolved_wallpaper();
         if new_wallpaper != old_wallpaper {
             // Carried-forward obligation (task 7 review): clear the decoded
