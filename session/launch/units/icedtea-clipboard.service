@@ -6,8 +6,9 @@ Wants=icedtea-wayland-env.service
 # Ends with the session: left behind, it would be restarted without a
 # compositor, and bring that up again where there is nobody logged in.
 PartOf=icedtea-session.target
-StartLimitBurst=5
-StartLimitIntervalSec=60
+# Never given up on: the bus may be away for a while. The steps below keep one that is
+# broken from being started all the time.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -21,3 +22,5 @@ Restart=on-failure
 SuccessExitStatus=75
 RestartForceExitStatus=75
 RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=10
