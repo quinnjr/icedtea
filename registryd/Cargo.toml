@@ -17,6 +17,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 redb.workspace = true
+rustix = { version = "1", features = ["process"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 zbus.workspace = true
 tempfile = "3"

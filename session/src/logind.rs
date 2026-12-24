@@ -813,7 +813,12 @@ fn supervise_signal_loop(
             let bus = zbus::connection::Builder::system()?;
             let conn = icedtea_registry::bus::connect(bus, PATIENCE)?;
             let signals = zbus::block_on(subscribe(conn.clone().into_inner()))?;
-            if resolve(&conn).is_err_and(|err| is_login_gone(&err)) {
+            // No answer is none that it is gone. A lock may wait behind this.
+            let bus = zbus::connection::Builder::system()?;
+            let gone = icedtea_registry::bus::connect(bus, LOGIND_CALL_TIMEOUT)
+                .and_then(|conn| resolve(&conn))
+                .is_err_and(|err| is_login_gone(&err));
+            if gone {
                 events.login_is_gone();
             }
             // Both fail at once when it subscribes again later.

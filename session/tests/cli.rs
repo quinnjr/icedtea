@@ -396,16 +396,16 @@ fn no_call_waits_for_what_another_one_waits_for() {
         let bus = bus.and_then(|bus| bus.method_timeout(Duration::from_secs(10)).build());
         bus.expect("a client")
     };
-    let waits = ["Lock", "IsLocked"].map(|member| {
+    let locks = count(&logind, &LogindCall::Lock);
+    let waits = ["IsLocked", "Lock"].map(|member| {
         let client = client();
         std::thread::spawn(move || {
             let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
             let _ = client.call_method(name, SESSION_PATH, iface, member, &());
         })
     });
-    let locks = count(&logind, &LogindCall::Lock);
     wait_for("the lock is not taken", || {
-        count(&logind, &LogindCall::Lock) > locks || start.elapsed() > Duration::from_secs(1)
+        count(&logind, &LogindCall::Lock) > locks
     });
     let (name, iface) = (Some(SESSION_BUS_NAME), Some(SESSION_IFACE));
     let until = Expiry::of_now();
@@ -595,8 +595,8 @@ fn a_power_action_is_not_done_long_after_it_was_asked_for() {
     assert_eq!(logind.calls(), [LogindCall::Power(PowerAction::Suspend)]);
 }
 
-/// Only what does not happen any more is given up.
-// Mutation check: take one for the other.
+/// Only what does not happen any more is given up. The user is told of the other as well.
+// Mutation checks: take one for the other; tell of one only.
 #[test]
 fn what_may_still_happen_is_not_given_up() {
     let Some(desktop) = Desktop::new() else {
@@ -604,7 +604,11 @@ fn what_may_still_happen_is_not_given_up() {
     };
     for (is_over, code, says) in [
         (true, SESSION_CLI_GAVE_UP, vec!["Suspend was given up"]),
-        (false, SESSION_CLI_NO_ANSWER, vec![]),
+        (
+            false,
+            SESSION_CLI_NO_ANSWER,
+            vec!["No answer to Suspend yet"],
+        ),
     ] {
         let _daemon = desktop.serve(TooLate(is_over));
         let status = desktop.ask("suspend").status().expect("run it");

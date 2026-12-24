@@ -20,7 +20,7 @@ const SESSION_PATH: &str = "/org/freedesktop/login1/session/c1";
 
 /// logind, which notes what is inhibited, and may have someone lock at that very
 /// moment. The session "ends" is gone once it was looked up, and
-/// of "hangs" logind says nothing any more then.
+/// of "fails" and "hangs" logind cannot say any more then, or says nothing.
 #[derive(Default, Clone)]
 struct Logind(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>, Arc<AtomicBool>);
 
@@ -36,13 +36,14 @@ enum LoginError {
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
-    fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LoginError> {
+    async fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LoginError> {
         match id {
             "gone" => Err(LoginError::NoSuchSession(String::new())),
             "ends" if self.2.swap(true, Ordering::SeqCst) => {
                 Err(LoginError::NoSuchSession(String::new()))
             }
-            "hangs" if self.2.swap(true, Ordering::SeqCst) => Err(LoginError::Busy(String::new())),
+            "fails" if self.2.swap(true, Ordering::SeqCst) => Err(LoginError::Busy(String::new())),
+            "hangs" if self.2.swap(true, Ordering::SeqCst) => std::future::pending().await,
             "busy" => Err(LoginError::Busy(String::new())),
             _ => Ok(SESSION_PATH.try_into().expect("a path")),
         }
@@ -309,13 +310,11 @@ fn a_second_daemon_leaves_the_locking_to_the_first() {
     wait_for("other daemon to take over", || login.inhibits() == 4);
 }
 
-/// A slow bus is not one without another daemon, nor is each caller on it a stranger.
-// Mutation check: give the claim, or the look at who calls, the limit of the compositor.
 /// Once the login session is gone nothing can lock the desktop. The daemon says so to its unit,
 /// whether it runs then, is about to, or is started later. But not if logind cannot tell, nor for
 /// another session, nor if there never was one: that desktop goes on without a lock.
 // Mutation checks: go by any failure, or by none; by what the pid says; do not look again once
-// subscribed; by the end of any session, or of none.
+// subscribed, or for as long as it takes; by the end of any session, or of none.
 #[test]
 fn a_daemon_whose_login_session_is_gone_says_so() {
     let Some(login) = Login::new() else {
@@ -334,15 +333,19 @@ fn a_daemon_whose_login_session_is_gone_says_so() {
         assert_eq!(status.code(), code, "{id:?}");
     }
 
-    login.inhibited.2.store(false, Ordering::SeqCst);
-    let mut daemon = login.command(Stdio::null());
-    let daemon = daemon.env("XDG_SESSION_ID", "hangs").spawn();
-    let daemon = Daemon(daemon.expect("the daemon"));
-    wait_for("the daemon to go on", || login.inhibits() > 0);
-    assert!(login.inhibited.2.load(Ordering::SeqCst), "control");
-    drop(daemon);
+    for id in ["fails", "hangs"] {
+        login.inhibited.2.store(false, Ordering::SeqCst);
+        let start = Instant::now();
+        let mut daemon = login.command(Stdio::null());
+        let daemon = daemon.env("XDG_SESSION_ID", id).spawn();
+        let _daemon = Daemon(daemon.expect("the daemon"));
+        wait_for("the daemon to go on", || login.inhibits() > 0);
+        assert!(login.inhibited.2.load(Ordering::SeqCst), "control");
+        // Nothing locks until then.
+        assert!(start.elapsed() < Duration::from_secs(6), "{id}");
+        login.inhibited.0.lock().expect("lock").clear();
+    }
 
-    login.inhibited.0.lock().expect("lock").clear();
     let mut daemon = login.start();
     wait_for("the daemon to run", || login.inhibits() > 0);
     let removed = |id: &str| {
@@ -366,6 +369,8 @@ fn a_daemon_whose_login_session_is_gone_says_so() {
     assert_eq!(status.and_then(|status| status.code()), gone);
 }
 
+/// A slow bus is not one without another daemon, nor is each caller on it a stranger.
+// Mutation check: give the claim, or the look at who calls, the limit of the compositor.
 #[test]
 fn a_slow_bus_is_waited_for() {
     const SLOW: Duration = Duration::from_millis(900);

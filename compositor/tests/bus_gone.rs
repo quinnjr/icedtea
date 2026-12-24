@@ -25,7 +25,7 @@ fn call(conn: &Connection, member: &str) -> Option<zbus::Message> {
         .ok()
 }
 
-// Mutation check: do not serve again; go on sending the signals on the old connection; make
+// Mutation check: do not serve again; wait longer each time; go on sending the signals on the old connection; make
 // another socket for lockers, which one that runs does not know.
 #[test]
 fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
@@ -47,12 +47,15 @@ fn a_compositor_that_the_bus_dropped_is_on_the_next_bus() {
     let file = || std::fs::metadata(&lockers).expect("the socket").ino();
     let before = file();
     drop(bus);
-    // It tries in vain once.
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    // It tries in vain a few times.
+    std::thread::sleep(std::time::Duration::from_secs(4));
 
     let bus = private_bus::spawn_at(&socket).expect("the next bus");
     let conn = connect(&bus.address);
+    let start = std::time::Instant::now();
     assert_eq!(said(&conn, "WaylandDisplay"), display);
+    let waited = start.elapsed();
+    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
     assert_eq!(said(&conn, "LockerDisplay"), lockers);
     assert_eq!(file(), before, "it is the one there was");
     assert!(compositor.0.try_wait().expect("its state").is_none());

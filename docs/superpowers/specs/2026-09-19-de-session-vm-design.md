@@ -239,13 +239,14 @@ that but the person in front of it. So what the user can do does not depend on i
 - *A bus that drops a program.* No program of the desktop goes on without it. The
   registry, notification and clipboard daemons end with an error, as does the shell, and
   systemd starts them again. The compositor, with which every window would go, and Settings,
-  which nobody would start again, connect anew.
+  which nobody would start again, connect anew, for which they try every second.
 - *Waiting for others.* Nothing that locks waits for ever for a bus, or for anything on
   one: not to connect, and not for an answer. The limit is 10 s, or 750 ms where a lock
   or sleep would be held up. No answer in time is not a no: what locking needs is asked
   for again, with a growing delay. The session daemon does each thing that it is asked for
   on a thread of its own: a suspend that logind sits on keeps nobody from locking. Of the
-  power actions there is one at a time. The compositor does not wait for logind at all, but
+  power actions there is one at a time, if whoever asked is still there by then, and whether
+  it is locked is one question to the compositor for all who ask. The compositor does not wait for logind at all, but
   hears its answer along with the news of sleep, however late. How long logind waits is
   what it said last. To the session daemon, a registry daemon that hangs is one that
   cannot be read. A caller that the bus does not name in time is refused.
@@ -269,7 +270,7 @@ that but the person in front of it. So what the user can do does not depend on i
   it goes by, and applies only what differs from those in use. So a drag, a resize or an
   Alt-Tab goes on, but for a drag when those of snapping change, and for Alt-Tab when the
   keybindings or the workspaces do. The outputs stay as they are. What was changed of one here
-  counts more than what is stored of it, which may be older. What else is stored of one, as
+  counts more than what is stored of it until it is saved. What else is stored of one, as
   by `registry set`, is read with the next change of another setting, and applies when that
   output is switched on again.
 - *Nothing goes off late.* A request to suspend, hibernate, shut down, restart or log out
@@ -278,8 +279,8 @@ that but the person in front of it. So what the user can do does not depend on i
   all: the daemon just before it asks logind, the compositor just before it ends. So it does
   not matter who hangs on the way. One that names a later time is refused, and so is one that
   names none. Who asked is told that it was given up once it cannot happen any more. What is
-  left is a call that logind has and does not answer: that one may still happen, and the menu
-  says so. `icedtea-session logout` asks the compositor itself, not the daemon.
+  left is a call that logind has and does not answer: that one may still happen, and they
+  are told that. `icedtea-session logout` asks the compositor itself, not the daemon.
 - *Older programs, newer registry.* After an upgrade a program may meet a value of a type
   that it does not know. That costs it this value only: it goes by the default, the value is
   named as damaged where damage is shown, and no save replaces or removes it. The daemon

@@ -108,28 +108,27 @@ fn end_session(member: &'static str, waits: Option<File>) -> ExitCode {
     };
     drop(waits);
     // Who hung until then does not do it any more when it goes on.
-    let mut is_over = answer.is_err();
+    let mut code = SESSION_CLI_GAVE_UP;
     match answer {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(err)) => {
             tracing::error!(%err, member, "no success");
-            if let zbus::Error::MethodError(name, ..) = err {
-                is_over = name == "org.freedesktop.DBus.Error.TimedOut";
+            let zbus::Error::MethodError(name, ..) = err else {
+                return ExitCode::FAILURE;
+            };
+            code = match name.as_str() {
+                "org.freedesktop.DBus.Error.TimedOut" => SESSION_CLI_GAVE_UP,
                 // logind has it, or whoever had it has ended.
-                if name == "org.freedesktop.DBus.Error.NoReply" {
-                    return ExitCode::from(SESSION_CLI_NO_ANSWER);
-                }
-            }
+                "org.freedesktop.DBus.Error.NoReply" => SESSION_CLI_NO_ANSWER,
+                _ => return ExitCode::FAILURE,
+            };
         }
         Err(_) => tracing::error!(member, "no answer in time; given up"),
     }
-    if !is_over {
-        return ExitCode::FAILURE;
-    }
-    if let Err(err) = notice::tell_given_up(member) {
+    if let Err(err) = notice::tell_no_answer(member, code == SESSION_CLI_NO_ANSWER) {
         tracing::error!(%err, "cannot tell the user");
     }
-    ExitCode::from(SESSION_CLI_GAVE_UP)
+    ExitCode::from(code)
 }
 
 /// Have the session locked. The request stays until there is an answer, or the daemon is gone:

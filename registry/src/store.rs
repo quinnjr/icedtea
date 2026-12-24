@@ -11,10 +11,15 @@
 //! `Err`, so `open` and every read path catch the unwind and degrade to the
 //! caller's fallback instead of propagating a panic.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use redb::backends::{FileBackend, InMemoryBackend};
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
@@ -54,34 +59,83 @@ pub struct Batch {
 }
 
 /// A path-keyed registry store with a compiled schema.
+///
+/// While the disk does not take what is written, as when it is full, all that is stored can be
+/// read, and each write is refused.
 pub struct Store {
-    db: Database,
+    db: RefCell<Database>,
+    /// There is none for one that is only in memory.
+    path: Option<PathBuf>,
+    has_failed: Arc<AtomicBool>,
+    /// Whether `db` is what was read of the file, and nothing is to be written to it.
+    is_copy: Cell<bool>,
     schema: Schema,
+}
+
+/// The file, and whether anything failed on it. redb does nothing on it any more from then on,
+/// and reads only what it remembers.
+#[derive(Debug)]
+struct Disk(FileBackend, Arc<AtomicBool>);
+
+impl Disk {
+    fn noted<T>(&self, done: io::Result<T>) -> io::Result<T> {
+        if done.is_err() {
+            self.1.store(true, Ordering::SeqCst);
+        }
+        done
+    }
+}
+
+impl redb::StorageBackend for Disk {
+    fn len(&self) -> io::Result<u64> {
+        self.noted(self.0.len())
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.noted(self.0.read(offset, out))
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.noted(self.0.set_len(len))
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.noted(self.0.sync_data())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.noted(self.0.write(offset, data))
+    }
+
+    fn close(&self) -> io::Result<()> {
+        self.0.close()
+    }
 }
 
 impl Store {
     /// Open (creating if absent) the store at `db_path`. A corrupt or
     /// unopenable file is an `Err`, never a panic; the caller decides whether
-    /// to start on schema defaults.
+    /// to start on schema defaults. It opens on a full disk as well.
     pub fn open(db_path: &Path, schema: Schema) -> Result<Store, RegistryError> {
         if let Some(dir) = db_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let owned = db_path.to_path_buf();
-        // The first use of the tables can find what opening the file did not.
-        let opened = catch_unwind_silently(AssertUnwindSafe(move || {
-            let file = own_file(&owned).map_err(storage_err)?;
-            let is_new = file.metadata().is_ok_and(|file| file.len() == 0);
-            let db = Database::builder().create_file(file).map_err(storage_err)?;
-            let store = Store { db, schema };
-            store.ensure_tables(is_new)?;
-            Ok(store)
-        }));
-        opened.unwrap_or_else(|payload| {
-            Err(RegistryError::Storage(format!(
-                "redb panicked while opening the database: {}",
-                panic_message(&*payload)
-            )))
+        let has_failed = Arc::default();
+        let (db, is_copy) = match open_file(db_path, &has_failed) {
+            Ok(db) => (db, false),
+            // Unless it is the file that is no good, or somebody else's.
+            Err(err) if has_failed.swap(false, Ordering::SeqCst) => {
+                let copy = copy_of(db_path).map_err(|_| err)?;
+                (copy, true)
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Store {
+            db: RefCell::new(db),
+            path: Some(db_path.to_path_buf()),
+            has_failed,
+            is_copy: Cell::new(is_copy),
+            schema,
         })
     }
 
@@ -89,33 +143,52 @@ impl Store {
     /// hermetic backend consumer unit tests build a [`crate::Registry::direct`]
     /// over, so no file and no daemon are involved.
     pub fn in_memory(schema: Schema) -> Result<Store, RegistryError> {
-        let backend = redb::backends::InMemoryBackend::new();
-        let db = Database::builder()
-            .create_with_backend(backend)
-            .map_err(storage_err)?;
-        let store = Store { db, schema };
-        store.ensure_tables(true)?;
-        Ok(store)
+        let db = with_tables(InMemoryBackend::new(), true)?;
+        Ok(Self::of(db, schema))
     }
 
-    fn ensure_tables(&self, is_new: bool) -> Result<(), RegistryError> {
-        let mut write = self.db.begin_write().map_err(storage_err)?;
-        if is_new {
-            // The next commit has the disk keep them, and until then they can be made again. A
-            // slow disk takes its time for each, and the desktop waits for the first settings.
-            // An older file may be damaged, and only a whole commit finds that out.
-            let none = write.set_durability(Durability::None);
-            none.map_err(storage_err)?;
+    fn of(db: Database, schema: Schema) -> Store {
+        Store {
+            db: RefCell::new(db),
+            path: None,
+            has_failed: Arc::default(),
+            is_copy: Cell::new(false),
+            schema,
         }
+    }
+
+    fn begin_read(&self) -> Result<redb::ReadTransaction, RegistryError> {
+        if self.has_failed.load(Ordering::SeqCst)
+            && let Err(err) = self.open_again()
         {
-            write.open_table(DB_KEYS).map_err(storage_err)?;
-            let mut meta = write.open_table(DB_META).map_err(storage_err)?;
-            if meta.get(KEY_SEQ).map_err(storage_err)?.is_none() {
-                meta.insert(KEY_SEQ, 0u64.to_le_bytes().as_slice())
-                    .map_err(storage_err)?;
-            }
+            tracing::error!(%err, "the settings can only be read for now");
         }
-        write.commit().map_err(storage_err)?;
+        self.db.borrow().begin_read().map_err(storage_err)
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction, RegistryError> {
+        if self.is_copy.get() || self.has_failed.load(Ordering::SeqCst) {
+            self.open_again()?;
+        }
+        self.db.borrow().begin_write().map_err(storage_err)
+    }
+
+    /// Go on with the file after it has failed, or with what can be read of it, which is an
+    /// error.
+    fn open_again(&self) -> Result<(), RegistryError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if !self.is_copy.get() {
+            // This also lets go of the file.
+            self.db.replace(copy_of(path)?);
+            self.is_copy.set(true);
+        }
+        let opened = open_file(path, &self.has_failed);
+        self.has_failed.store(false, Ordering::SeqCst);
+        self.db.replace(opened?);
+        self.is_copy.set(false);
+        tracing::warn!("opened the settings again after an error on the disk");
         Ok(())
     }
 
@@ -125,7 +198,7 @@ impl Store {
 
     /// The current commit sequence. `0` means "nothing has ever been written".
     pub fn seq(&self) -> Result<u64, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let meta = match read.open_table(DB_META) {
             Ok(table) => table,
             Err(_) => return Ok(0),
@@ -139,7 +212,7 @@ impl Store {
     /// Number of stored keys (defaults are not stored, so this is what an
     /// emptiness check wants).
     pub fn key_count(&self) -> Result<u64, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         match read.open_table(DB_KEYS) {
             Ok(table) => table.len().map_err(storage_err),
             Err(_) => Ok(0),
@@ -149,7 +222,7 @@ impl Store {
     /// Raw stored value, or `None` when the key was never set. Does not consult
     /// the schema — see [`Store::get_effective`] for that.
     pub fn get(&self, path: &str) -> Result<Option<Value>, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let table = match read.open_table(DB_KEYS) {
             Ok(table) => table,
             Err(_) => return Ok(None),
@@ -249,7 +322,7 @@ impl Store {
             }
         }
 
-        let write = self.db.begin_write().map_err(storage_err)?;
+        let write = self.begin_write()?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             for path in &removed {
@@ -290,7 +363,7 @@ impl Store {
         for path in paths {
             validate_path(path)?;
         }
-        let write = self.db.begin_write().map_err(storage_err)?;
+        let write = self.begin_write()?;
         let mut reset = Vec::new();
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
@@ -312,7 +385,7 @@ impl Store {
     pub fn reset(&self, prefix: &str) -> Result<(Commit, Vec<String>), RegistryError> {
         validate_path(prefix)?;
         let removed = self.matching(prefix)?;
-        let write = self.db.begin_write().map_err(storage_err)?;
+        let write = self.begin_write()?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             for path in &removed {
@@ -332,7 +405,7 @@ impl Store {
     /// found; reading it says what is wrong.
     pub fn list(&self, prefix: &str, recurse: bool) -> Result<Vec<(String, Tag)>, RegistryError> {
         validate_path(prefix)?;
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let table = match read.open_table(DB_KEYS) {
             Ok(table) => table,
             Err(_) => return Ok(Vec::new()),
@@ -355,7 +428,7 @@ impl Store {
     /// the rows it cannot.
     pub fn dump(&self, prefix: &str) -> Result<Vec<(String, Value)>, RegistryError> {
         validate_path(prefix)?;
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let table = match read.open_table(DB_KEYS) {
             Ok(table) => table,
             Err(_) => return Ok(Vec::new()),
@@ -374,7 +447,7 @@ impl Store {
 
     /// Stored paths under `prefix`, for internal mutation.
     fn matching(&self, prefix: &str) -> Result<Vec<String>, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let table = match read.open_table(DB_KEYS) {
             Ok(table) => table,
             Err(_) => return Ok(Vec::new()),
@@ -391,7 +464,7 @@ impl Store {
     /// Store `bytes` as they are, whatever the schema says: for a value that is known
     /// to be damaged, and for tests of what is done with one.
     pub fn set_raw(&self, path: &str, bytes: &[u8]) -> Result<(), RegistryError> {
-        let write = self.db.begin_write().map_err(storage_err)?;
+        let write = self.begin_write()?;
         {
             let mut table = write.open_table(DB_KEYS).map_err(storage_err)?;
             table.insert(path, bytes).map_err(storage_err)?;
@@ -403,7 +476,7 @@ impl Store {
     /// default while the settings from before the registry were not imported yet.
     /// An import leaves it alone.
     pub fn was_changed(&self, path: &str) -> Result<bool, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         if let Ok(table) = read.open_table(DB_KEYS)
             && table.get(path).map_err(storage_err)?.is_some()
         {
@@ -433,7 +506,7 @@ impl Store {
         if steps.is_empty() && version.is_none() {
             return Ok(());
         }
-        let write = self.db.begin_write().map_err(storage_err)?;
+        let write = self.begin_write()?;
         {
             let mut meta = write.open_table(DB_META).map_err(storage_err)?;
             for step in steps {
@@ -453,7 +526,7 @@ impl Store {
 
     /// Whether [`Self::mark_done`] was called for `step`.
     pub fn is_done(&self, step: &str) -> Result<bool, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let meta = match read.open_table(DB_META) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
@@ -466,7 +539,7 @@ impl Store {
     /// The stored schema version: `None` when absent/unreadable (the migration
     /// read path must never treat garbage as a version — design §"Versioning").
     pub fn schema_version(&self) -> Result<Option<u64>, RegistryError> {
-        let read = self.db.begin_read().map_err(storage_err)?;
+        let read = self.begin_read()?;
         let meta = match read.open_table(DB_META) {
             Ok(table) => table,
             Err(_) => return Ok(None),
@@ -476,6 +549,71 @@ impl Store {
             None => Ok(None),
         }
     }
+}
+
+fn open_file(path: &Path, has_failed: &Arc<AtomicBool>) -> Result<Database, RegistryError> {
+    let file = own_file(path).map_err(storage_err)?;
+    let is_new = file.metadata().is_ok_and(|file| file.len() == 0);
+    let begun = file.try_clone().map_err(storage_err)?;
+    let disk = Disk(
+        FileBackend::new(file).map_err(storage_err)?,
+        Arc::clone(has_failed),
+    );
+    let opened = with_tables(disk, is_new);
+    // redb takes one that was only begun for damaged.
+    if is_new && opened.is_err() {
+        begun.set_len(0).map_err(storage_err)?;
+    }
+    opened
+}
+
+/// What is in the file, in memory. That takes nothing of the disk, whatever has to be repaired.
+fn copy_of(path: &Path) -> Result<Database, RegistryError> {
+    let bytes = std::fs::read(path).map_err(storage_err)?;
+    let copy = InMemoryBackend::new();
+    let len = u64::try_from(bytes.len()).map_err(storage_err)?;
+    redb::StorageBackend::set_len(&copy, len).map_err(storage_err)?;
+    redb::StorageBackend::write(&copy, 0, &bytes).map_err(storage_err)?;
+    with_tables(copy, bytes.is_empty())
+}
+
+fn with_tables(
+    backend: impl redb::StorageBackend,
+    is_new: bool,
+) -> Result<Database, RegistryError> {
+    // The first use of the tables can find what opening the file did not.
+    let opened = catch_unwind_silently(AssertUnwindSafe(move || {
+        let db = Database::builder().create_with_backend(backend);
+        let db = db.map_err(storage_err)?;
+        ensure_tables(&db, is_new)?;
+        Ok(db)
+    }));
+    opened.unwrap_or_else(|payload| {
+        Err(RegistryError::Storage(format!(
+            "redb panicked while opening the database: {}",
+            panic_message(&*payload)
+        )))
+    })
+}
+
+fn ensure_tables(db: &Database, is_new: bool) -> Result<(), RegistryError> {
+    let mut write = db.begin_write().map_err(storage_err)?;
+    if is_new {
+        // The next commit has the disk keep them, and until then they can be made again. A
+        // slow disk takes its time for each, and the desktop waits for the first settings.
+        // An older file may be damaged, and only a whole commit finds that out.
+        let none = write.set_durability(Durability::None);
+        none.map_err(storage_err)?;
+    }
+    {
+        write.open_table(DB_KEYS).map_err(storage_err)?;
+        let mut meta = write.open_table(DB_META).map_err(storage_err)?;
+        if meta.get(KEY_SEQ).map_err(storage_err)?.is_none() {
+            meta.insert(KEY_SEQ, 0u64.to_le_bytes().as_slice())
+                .map_err(storage_err)?;
+        }
+    }
+    write.commit().map_err(storage_err)
 }
 
 fn done_key(step: &str) -> String {
@@ -715,13 +853,10 @@ mod tests {
         let syncs = Arc::new(AtomicUsize::new(0));
         let backend = Counting(Default::default(), Arc::clone(&syncs));
         let db = Database::builder().create_with_backend(backend).unwrap();
-        let store = Store {
-            db,
-            schema: schema(),
-        };
+        let store = Store::of(db, schema());
         let taken = || syncs.swap(0, Ordering::SeqCst);
         taken();
-        store.ensure_tables(true).unwrap();
+        ensure_tables(&store.db.borrow(), true).unwrap();
         assert_eq!(taken(), 0);
         store.mark_done(&["one", "two"], Some(1)).unwrap();
         assert_eq!(taken(), 1);
@@ -729,6 +864,25 @@ mod tests {
         assert_eq!(taken(), 0, "there was nothing to do");
         assert!(store.is_done("one").unwrap() && store.is_done("two").unwrap());
         assert_eq!(store.schema_version().unwrap(), Some(1));
+    }
+
+    /// The first login of all, on a disk that has room for the name of the file, and its length,
+    /// but not for what is in it. The next one finds none that is damaged.
+    // Mutation check: leave what there is of it.
+    #[test]
+    fn a_file_that_was_only_begun_is_not_left() {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        use std::os::fd::AsRawFd as _;
+        let file = memfd_create("full", MemfdFlags::ALLOW_SEALING).unwrap();
+        fcntl_add_seals(&file, SealFlags::WRITE).unwrap();
+        let file = std::fs::File::from(file);
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let store = Store::open(&path, schema()).unwrap();
+        assert!(store.is_copy.get());
+        assert_eq!(store.key_count().unwrap(), 0);
+        store.set("/x/a", &Value::Int(1)).unwrap_err();
+        assert_eq!(store.get("/x/a").unwrap(), None);
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 
     #[test]

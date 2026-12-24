@@ -320,7 +320,7 @@ pub fn settle(asked: bool, is_locked: impl FnOnce() -> bool) -> zbus::Result<()>
     let id = last.strip_prefix(&format!("{owner} "));
     let id = id.and_then(|id| id.parse().ok()).unwrap_or(0);
     let note = (!is_locked).then(|| Note {
-        title: NOT_LOCKED,
+        title: NOT_LOCKED.to_string(),
         text: "Look at the screen before you leave. Try again if it does not lock.".to_string(),
         // Nobody could take it away.
         stays: record.is_ok(),
@@ -357,22 +357,30 @@ fn open_record() -> std::io::Result<(File, String)> {
     Ok((file, String::from_utf8_lossy(&last).into_owned()))
 }
 
-/// Tell the user that the request for `member`, which is not for a lock, is over.
+/// Tell the user that the request for `member`, which is not for a lock, is over, or that nobody
+/// says so if it `may_happen` still.
 ///
 /// # Errors
 ///
 /// When there is no notification daemon, or it does not answer.
-pub fn tell_given_up(member: &str) -> zbus::Result<()> {
-    let title = match member {
-        "PowerOff" => "Shut down was given up",
-        "Reboot" => "Restart was given up",
-        "Suspend" => "Suspend was given up",
-        "Hibernate" => "Hibernate was given up",
-        _ => "Log out was given up",
+pub fn tell_no_answer(member: &str, may_happen: bool) -> zbus::Result<()> {
+    let name = match member {
+        "PowerOff" => "Shut down",
+        "Reboot" => "Restart",
+        "Suspend" => "Suspend",
+        "Hibernate" => "Hibernate",
+        _ => "Log out",
+    };
+    let (title, text) = match may_happen {
+        true => (format!("No answer to {name} yet"), "It may still happen."),
+        false => (
+            format!("{name} was given up"),
+            "There was no answer in time. Ask again if you still want it.",
+        ),
     };
     let note = Note {
         title,
-        text: "There was no answer in time. Ask again if you still want it.".to_string(),
+        text: text.to_string(),
         stays: false,
     };
     show(&open()?, Some(note), 0).map(|_| ())
@@ -418,7 +426,7 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 /// What a notification says.
 struct Note {
-    title: &'static str,
+    title: String,
     text: String,
     /// Until it is dismissed or taken away.
     stays: bool,
@@ -427,7 +435,7 @@ struct Note {
 impl Note {
     fn of(warning: Warning) -> Note {
         Note {
-            title: warning.trouble.title(),
+            title: warning.trouble.title().to_string(),
             text: warning.text,
             stays: true,
         }

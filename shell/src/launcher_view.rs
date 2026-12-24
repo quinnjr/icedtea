@@ -459,8 +459,6 @@ pub struct LauncherModel {
     power: PowerLine,
     /// What was asked for in this one, and is not answered yet, a lock as well.
     asked: Vec<PowerAction>,
-    /// What was asked for in this one, too, and is left to an earlier request.
-    left: Option<PowerAction>,
     /// Whether what the menus change can be saved.
     saving: Saving,
     /// How a file result is opened. Defaults to the local `xdg-open` helper
@@ -668,7 +666,6 @@ impl LauncherModel {
             answers: None,
             power: PowerLine::default(),
             asked: Vec::new(),
-            left: None,
             saving: Saving::default(),
             file_open: Rc::new(xdg_open),
             on_persist: None,
@@ -1168,7 +1165,11 @@ impl LauncherModel {
     /// Write back what was done so far. The session may end with the menu still open.
     ///
     /// Not before there is what is stored: what is done here is added to that, once.
-    fn save(&self) {
+    fn save(&mut self) {
+        // That was of an earlier change. The store says so if it refuses this one as well.
+        if matches!(self.saving, Saving::Refused(_)) {
+            self.saving = Saving::Works;
+        }
         if self.opened.borrow().is_some()
             && let Some(persist) = &self.on_persist
         {
@@ -1542,23 +1543,21 @@ pub fn update(m: &mut LauncherModel, msg: LauncherMsg) -> Cmd<LauncherMsg> {
                 m.asked.remove(asked);
             }
             match answer {
-                // Unless another menu has asked, and this one was opened for something else, or
-                // it still waits for something.
                 Ok(()) => {
-                    let was_left = m.left.take_if(|left| *left == action).is_some();
-                    if m.status == Some(power_earlier_message(action)) {
+                    let was_left = m.status == Some(power_earlier_message(action));
+                    if was_left {
                         m.status = None;
                     }
-                    if (asked.is_some() || was_left) && m.asked.is_empty() {
+                    // Unless another menu has asked, and this one was opened for something else,
+                    // or it still waits for something, or has something else to say.
+                    let is_ours = asked.is_some() || was_left;
+                    if is_ours && m.asked.is_empty() && m.status.is_none() {
                         return m.close();
                     }
                 }
-                Err(text) => {
-                    if asked.is_some() && text == power_earlier_message(action) {
-                        m.left = Some(action);
-                    }
-                    m.status = Some(text);
-                }
+                // Whoever asked for that is gone.
+                Err(text) if asked.is_none() && text == power_earlier_message(action) => {}
+                Err(text) => m.status = Some(text),
             }
             Cmd::None
         }
@@ -3125,9 +3124,16 @@ pub fn supervise(
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    // The bar's pinned prefix tracks the launcher live, not just at login.
+    let pins_tx = panel_tx.clone();
+    let tell_bar = move |pins: &[String]| {
+        let pins = crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
+        // A dropped receiver means the panel is gone; ignore it, as `notify` does.
+        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
+    };
     let shared = Shared {
         icons,
-        store: MenuStore::new(icedtea_registry_schema::connect_in_time),
+        store: MenuStore::new(icedtea_registry_schema::connect_in_time, tell_bar),
         power: PowerLine::default(),
     };
     // The reap tick: a reopen that arrives while the old menu is still
@@ -3267,30 +3273,19 @@ fn model_of_menu(
     model
 }
 
-/// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time, and
-/// `tell_bar` the pins of the bar.
-///
-/// The bar's pinned prefix tracks the launcher live, not just at login. It is told whether or
-/// not the write-back works -- the session's pins are still what the bar should show -- but only
-/// together with those that are stored: this list replaces the bar's.
+/// What [`LauncherModel::on_persist`] does: it gives `store` what is new since the last time.
 fn write_back(
     store: MenuStore,
     opened: Rc<RefCell<Option<icedtea_registry_schema::LauncherConfig>>>,
-    tell_bar: impl Fn(&[String]) + Clone + Send + 'static,
 ) -> Rc<dyn Fn(icedtea_registry_schema::LauncherConfig)> {
-    store.set_bar(tell_bar.clone());
     Rc::new(move |launcher| {
         let before = opened
             .borrow_mut()
             .as_mut()
             .map(|opened| std::mem::replace(opened, launcher.clone()));
         match before {
-            Some(before) => {
-                store.save(&before, &launcher);
-                // Later than what the store may have to say of the change before.
-                tell_bar(&launcher.taskbar_pinned);
-            }
-            None => store.join(&launcher, tell_bar.clone()),
+            Some(before) => store.save(&before, &launcher),
+            None => store.join(&launcher),
         }
     })
 }
@@ -3353,17 +3348,7 @@ fn run_surface(
     model.on_close = Some(notify.clone());
     // Write-back for the next open: pins reach the launcher keys as they are made,
     // and what was launched on every close, on the thread of the store: the menu goes at once.
-    let pins_tx = panel_tx.clone();
-    let tell_bar = move |pins: &[String]| {
-        let pins = crate::launcher::resolve_taskbar_pins(pins, &crate::launcher::default_dirs());
-        // A dropped receiver means the panel is gone; ignore it, as `notify` does.
-        let _ = pins_tx.send(crate::panel::Msg::TaskbarPinsChanged(pins));
-    };
-    model.on_persist = Some(write_back(
-        store.clone(),
-        Rc::clone(&model.opened),
-        tell_bar,
-    ));
+    model.on_persist = Some(write_back(store.clone(), Rc::clone(&model.opened)));
     model.open();
     let window = match icedtea_ui::window::Window::open(
         spec(bar_position),
@@ -4557,10 +4542,40 @@ mod tests {
             }
             let earlier = Err(power_earlier_message(Lock));
             let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
-            assert_eq!(m.status, Some(power_earlier_message(Lock)));
+            let says = (!asks.is_empty()).then(|| power_earlier_message(Lock));
+            assert_eq!(m.status, says);
             let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
             assert_eq!(quits(&cmd), closes, "{asks:?}");
             assert_eq!(m.status, None, "{asks:?}");
+        }
+    }
+
+    /// Something else was asked for beside a lock, and failed. The lock covers that, and it is
+    /// there to be read after it.
+    // Mutation check: close whatever there is to say.
+    #[test]
+    fn a_lock_does_not_close_the_menu_over_what_failed() {
+        use PowerAction::{Lock, Suspend};
+        fn hangs(_: &str, _: &[&str]) -> std::io::Result<()> {
+            loop {
+                std::thread::park();
+            }
+        }
+        for is_left in [true, false] {
+            let (mut m, _) = seeded();
+            m.open = true;
+            m.power_run = hangs;
+            let _ = update(&mut m, LauncherMsg::Power(Lock));
+            if is_left {
+                let earlier = Err(power_earlier_message(Lock));
+                let _ = update(&mut m, LauncherMsg::PowerAnswered(Lock, earlier));
+            }
+            let _ = update(&mut m, LauncherMsg::Power(Suspend));
+            let refused = LauncherMsg::PowerAnswered(Suspend, Err("refused".into()));
+            let _ = update(&mut m, refused);
+            let cmd = update(&mut m, LauncherMsg::PowerAnswered(Lock, Ok(())));
+            assert!(m.open && !quits(&cmd), "{is_left}");
+            assert_eq!(m.status_line().as_deref(), Some("refused"));
         }
     }
 
@@ -4782,9 +4797,11 @@ mod tests {
         let registry = icedtea_registry::Registry::direct(memory);
         let (mut m, _) = seeded();
         m.snapshot().save(&registry).expect("save");
+        let (bar, told) = std::sync::mpsc::channel();
         let store = {
             let registry = registry.clone();
-            MenuStore::new(move || Ok(registry.clone()))
+            let tell_bar = move |pins: &[String]| drop(bar.send(pins.to_vec()));
+            MenuStore::new(move || Ok(registry.clone()), tell_bar)
         };
         let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
         let stored = || {
@@ -4797,21 +4814,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         };
-        let _ = stored();
-        let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let told = std::sync::Arc::clone(&bar);
-        let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
+        let mut in_bar = stored().taskbar_pinned;
+        let soon = std::time::Duration::from_secs(20);
+        assert_eq!(told.recv_timeout(soon).as_ref(), Ok(&in_bar));
         *m.opened.borrow_mut() = Some(m.snapshot());
-        m.on_persist = Some(write_back(
-            store.clone(),
-            m.opened.clone(),
-            tell_bar.clone(),
-        ));
+        m.on_persist = Some(write_back(store.clone(), m.opened.clone()));
         for (msg, is_stored) in cases {
             let _ = update(&mut m, msg());
             let now = stored();
             assert!(is_stored(&now), "{:?}: {now:?}", msg());
-            assert_eq!(*bar.lock().expect("the bar"), now.taskbar_pinned);
+            if now.taskbar_pinned != in_bar {
+                in_bar = now.taskbar_pinned;
+                assert_eq!(told.recv_timeout(soon).as_ref(), Ok(&in_bar));
+            }
         }
         let launch = || LauncherMsg::ActivateResult {
             kind: ProviderKind::App,
@@ -4822,7 +4837,7 @@ mod tests {
 
         // The next menu has nothing of that yet.
         let (mut late, _) = seeded();
-        late.on_persist = Some(write_back(store.clone(), late.opened.clone(), tell_bar));
+        late.on_persist = Some(write_back(store.clone(), late.opened.clone()));
         let _ = update(&mut late, LauncherMsg::SetPinned(id(), true));
         assert!(!stored().pinned.contains(&id()), "it waits for the others");
         let there = Loaded {
@@ -4868,7 +4883,10 @@ mod tests {
             }
             let stored = || LauncherConfig::load(&registry).expect("load");
             let connect = registry.clone();
-            let store = MenuStore::new(move || Ok(connect.clone()));
+            let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = std::sync::Arc::clone(&bar);
+            let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
+            let store = MenuStore::new(move || Ok(connect.clone()), tell_bar);
             let (inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
             let wait_for = |what: &str, is_so: &mut dyn FnMut() -> bool| {
                 let start = std::time::Instant::now();
@@ -4883,12 +4901,9 @@ mod tests {
                 loaded.is_some()
             });
             while inbox.try_recv().is_some() {}
-            let bar = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let told = std::sync::Arc::clone(&bar);
             let (mut m, _) = seeded();
             m.reset(&loaded.expect("the pins").launcher);
-            let tell_bar = move |pins: &[String]| *told.lock().expect("the bar") = pins.to_vec();
-            m.on_persist = Some(write_back(store.clone(), m.opened.clone(), tell_bar));
+            m.on_persist = Some(write_back(store.clone(), m.opened.clone()));
 
             let hear = |m: &mut LauncherModel| {
                 let mut news = None;
@@ -4916,7 +4931,9 @@ mod tests {
                     m.opened.borrow().clone().expect("it is known")
                 );
             }
-            assert_eq!(*bar.lock().expect("the bar"), pins);
+            wait_for("the bar still has it", &mut || {
+                *bar.lock().expect("the bar") == pins
+            });
 
             // What was damaged is cleared, and what was full has room.
             for path in damaged {
@@ -4924,6 +4941,7 @@ mod tests {
             }
             let _ = update(&mut m, LauncherMsg::SetPinned("app0".into(), false));
             let _ = update(&mut m, LauncherMsg::SetPinned("music".into(), true));
+            assert_eq!(m.saving.text(), None, "that was of the change before");
             wait_for("it is not saved", &mut || {
                 stored().pinned.last().is_some_and(|last| last == "music")
             });
@@ -4948,13 +4966,13 @@ mod tests {
         let memory = std::sync::Arc::new(std::sync::Mutex::new(store));
         let registry = icedtea_registry::Registry::direct(memory);
         let connect = registry.clone();
-        let store = MenuStore::new(move || Ok(connect.clone()));
+        let store = MenuStore::new(move || Ok(connect.clone()), |_| {});
         let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
         let launched = LauncherConfig {
             recency: ["bad", "good"].map(|id| (id.to_string(), (1, 1))).into(),
             ..Default::default()
         };
-        store.join(&launched, |_| {});
+        store.join(&launched);
         let good = LauncherConfig {
             recency: [("good".to_string(), (1, 1))].into(),
             ..Default::default()

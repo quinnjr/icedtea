@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use icedtea_contract::Expiry;
@@ -199,7 +200,17 @@ pub struct SessionInterface {
     /// Resolves the calling sender's UID for the mutation gate.
     auth: Arc<dyn CallerAuth>,
     /// Held by the power action that is under way: there is one at a time.
-    power: Arc<Mutex<()>>,
+    power: Arc<async_lock::Mutex<()>>,
+    looks: Arc<Looks>,
+}
+
+/// The questions whether the screen is locked. The compositor is asked one at a time, however
+/// many there are: anyone may ask.
+#[derive(Default)]
+struct Looks {
+    asked: AtomicU64,
+    /// What it said last, and how many had asked before it was asked that.
+    answered: async_lock::Mutex<(u64, bool)>,
 }
 
 impl SessionInterface {
@@ -219,6 +230,7 @@ impl SessionInterface {
             lock_confirm_budget: LOCK_CONFIRM_BUDGET,
             auth,
             power: Arc::default(),
+            looks: Arc::default(),
         }
     }
 
@@ -238,6 +250,22 @@ impl SessionInterface {
             op(&this)
         };
         aside(work).await?
+    }
+
+    /// Whoever asked may have left while another one was under way, and wants it no more. So
+    /// that is looked at when it is its turn, for which it needs no thread.
+    async fn power(
+        &self,
+        action: PowerAction,
+        until: Expiry,
+        header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let one = self.power.lock_arc().await;
+        let op = move |it: &Self| {
+            let _one = one;
+            it.op_power(action, until)
+        };
+        self.gated(header, op).await
     }
 
     /// The gate itself, split from [`Self::gated`] so it is testable without
@@ -309,8 +337,7 @@ impl SessionInterface {
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.gated(header, move |it| it.op_power(PowerAction::Suspend, until))
-            .await
+        self.power(PowerAction::Suspend, until, header).await
     }
 
     /// `Manager.Hibernate(false)`.
@@ -319,8 +346,7 @@ impl SessionInterface {
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.gated(header, move |it| it.op_power(PowerAction::Hibernate, until))
-            .await
+        self.power(PowerAction::Hibernate, until, header).await
     }
 
     /// `Manager.PowerOff(false)`.
@@ -329,8 +355,7 @@ impl SessionInterface {
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.gated(header, move |it| it.op_power(PowerAction::PowerOff, until))
-            .await
+        self.power(PowerAction::PowerOff, until, header).await
     }
 
     /// `Manager.Reboot(false)`.
@@ -339,15 +364,23 @@ impl SessionInterface {
         until: Expiry,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.gated(header, move |it| it.op_power(PowerAction::Reboot, until))
-            .await
+        self.power(PowerAction::Reboot, until, header).await
     }
 
     /// Mirror the compositor's `IsLocked` value. Read-only, deliberately
     /// ungated (see [`Self::gated`]).
     async fn is_locked(&self) -> bool {
-        let wm = Arc::clone(&self.wm);
-        aside(move || wm.is_locked()).await.unwrap_or(false)
+        let looks = &self.looks;
+        let number = looks.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut answered = looks.answered.lock().await;
+        // What was asked for before this was may be older than it.
+        if answered.0 < number {
+            let asked = looks.asked.load(Ordering::SeqCst);
+            let wm = Arc::clone(&self.wm);
+            let is_locked = aside(move || wm.is_locked()).await.unwrap_or(false);
+            *answered = (asked, is_locked);
+        }
+        answered.1
     }
 }
 
@@ -382,7 +415,6 @@ impl SessionInterface {
     /// The body of the power operations, without the sender gate. An error says whether it may
     /// still happen: `TimedOut` is that it does not, and `NoReply` that logind has it.
     fn op_power(&self, action: PowerAction, until: Expiry) -> zbus::fdo::Result<()> {
-        let _one = self.power.lock().unwrap_or_else(PoisonError::into_inner);
         self.logind.power(action, until).map_err(|err| {
             let member = action.member();
             tracing::warn!(%err, member, "org.icedtea.Session logind call failed");
@@ -470,6 +502,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::os::fd::OwnedFd;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -727,6 +760,92 @@ mod tests {
             body.contains("type=\"b\"") && body.contains("direction=\"out\""),
             "IsLocked returns one bool out-arg: {body}"
         );
+    }
+
+    /// Whoever asked for it left while another power action was under way.
+    // Mutation check: look who asked before it is its turn.
+    #[test]
+    fn a_power_action_that_nobody_waits_for_any_more_is_not_done() {
+        struct Leaves(AtomicBool);
+        impl CallerAuth for Leaves {
+            fn caller_uid(&self, _sender: &str) -> Option<u32> {
+                (!self.0.load(Ordering::SeqCst)).then_some(1000)
+            }
+            fn own_uid(&self) -> Option<u32> {
+                Some(1000)
+            }
+        }
+        let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
+        let auth = Arc::new(Leaves(AtomicBool::new(false)));
+        let wm = Arc::new(RecordingWm::new(false));
+        let iface = SessionInterface::with_auth(logind.clone(), wm, auth.clone());
+        let call = || {
+            let call = zbus::Message::method_call(SESSION_PATH, "Reboot").expect("a call");
+            let call = call.sender(":1.5").expect("a name");
+            let call = call.build(&()).expect("a call");
+            zbus::block_on(iface.reboot(Expiry::of_now(), call.header()))
+        };
+        call().expect("it is done");
+        assert_eq!(logind.calls().len(), 1);
+        let under_way = iface.power.lock_arc_blocking();
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(call);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waits.is_finished());
+            auth.0.store(true, Ordering::SeqCst);
+            drop(under_way);
+            let denied = waits.join().expect("it ends");
+            assert!(
+                matches!(denied, Err(zbus::fdo::Error::AccessDenied(_))),
+                "{denied:?}"
+            );
+        });
+        assert_eq!(logind.calls().len(), 1);
+    }
+
+    /// Many ask while the compositor hangs. It is asked once more for all of them, as what it was
+    /// asked before they came may be older than they are.
+    // Mutation checks: ask for each; tell them what the first one is told.
+    #[test]
+    fn all_who_ask_whether_it_is_locked_share_one_question() {
+        #[derive(Default)]
+        struct Hangs([AtomicBool; 2], AtomicU64);
+        impl WmClient for Hangs {
+            fn is_locked(&self) -> bool {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let is_locked = self.0[1].load(Ordering::SeqCst);
+                while self.0[0].load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                is_locked
+            }
+        }
+        let wm = Arc::new(Hangs::default());
+        wm.0[0].store(true, Ordering::SeqCst);
+        let logind = Arc::new(RecordingLogind::new("/org/freedesktop/login1/session/c1"));
+        let iface = SessionInterface::new(logind, wm.clone());
+        let is_soon = |what: &str, is_so: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !is_so() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| zbus::block_on(iface.is_locked()));
+            is_soon("it is not asked", &|| wm.1.load(Ordering::SeqCst) == 1);
+            wm.0[1].store(true, Ordering::SeqCst);
+            let others = [(); 20].map(|()| scope.spawn(|| zbus::block_on(iface.is_locked())));
+            is_soon("not all ask", &|| {
+                iface.looks.asked.load(Ordering::SeqCst) == 21
+            });
+            wm.0[0].store(false, Ordering::SeqCst);
+            assert!(!first.join().expect("an answer"));
+            for other in others {
+                assert!(other.join().expect("an answer"));
+            }
+        });
+        assert_eq!(wm.1.load(Ordering::SeqCst), 2);
     }
 
     /// The mutation gate is a plain UID equality: same UID is allowed, any

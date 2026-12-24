@@ -50,7 +50,7 @@ fn a_change_that_the_registry_refuses_goes_alone() {
     let registry = Registry::connect().expect("the registry");
     let stored = || LauncherConfig::load(&registry).expect("load");
 
-    let store = MenuStore::new(Registry::connect_in_time);
+    let store = MenuStore::new(Registry::connect_in_time, |_| {});
     for is_open in [true, false] {
         let (menu, inbox) = open(&store);
         let mut now = menu.launcher.clone();
@@ -128,10 +128,10 @@ fn a_menu_says_that_there_is_no_registry_to_save_in() {
         (stored == *config).then_some(())
     };
 
-    let store = MenuStore::new(Registry::connect_in_time);
+    let store = MenuStore::new(Registry::connect_in_time, |_| {});
     let (inbox, tx) = Inbox::new().expect("an inbox");
     assert_eq!(store.load(tx), None);
-    store.join(&pins(&["early"]), |_| {});
+    store.join(&pins(&["early"]));
     assert_eq!(news(&inbox), Saving::Fails);
     let (later, tx) = Inbox::new().expect("an inbox");
     assert_eq!(store.load(tx), None);
