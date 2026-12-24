@@ -979,7 +979,7 @@ fn lose(row: Logout) {
     // It tries again after 5 s.
     std::thread::sleep(Duration::from_secs(6));
     let expected: &[&str] = if row.is_told {
-        &["Could not Log out"]
+        &["Could not log out"]
     } else {
         &[]
     };

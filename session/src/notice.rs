@@ -470,7 +470,7 @@ impl Note {
                 format!("No answer to {name}"),
                 "It may still happen. Ask again if it does not.".to_string(),
             ),
-            Undone::Failed(why) => (format!("Could not {name}"), why),
+            Undone::Failed(why) => (format!("Could not {}", name.to_lowercase()), why),
         };
         Note { title, text, stays }
     }

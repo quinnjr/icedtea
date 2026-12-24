@@ -548,7 +548,7 @@ pub fn power_argv(action: PowerAction) -> (&'static str, &'static [&'static str]
 /// never silent (spec §Spawn+power). Tested as a pure mapping, not via exec.
 #[must_use]
 pub fn power_error_message(action: PowerAction, detail: &str) -> String {
-    let name = power_name(action);
+    let name = power_name(action).to_lowercase();
     format!("Could not {name}: {detail}")
 }
 
@@ -1295,17 +1295,14 @@ mod tests {
     #[test]
     fn power_error_names_the_action_and_the_cause() {
         for (action, name) in [
-            (PowerAction::Lock, "Lock"),
-            (PowerAction::Logout, "Log out"),
-            (PowerAction::Suspend, "Suspend"),
-            (PowerAction::Reboot, "Restart"),
-            (PowerAction::PowerOff, "Shut down"),
+            (PowerAction::Lock, "lock"),
+            (PowerAction::Logout, "log out"),
+            (PowerAction::Suspend, "suspend"),
+            (PowerAction::Reboot, "restart"),
+            (PowerAction::PowerOff, "shut down"),
         ] {
             let msg = power_error_message(action, "permission denied");
-            assert!(
-                msg.contains(name) && msg.contains("permission denied"),
-                "{action:?}: status line must name the action and the cause, got {msg:?}"
-            );
+            assert_eq!(msg, format!("Could not {name}: permission denied"));
         }
     }
 
