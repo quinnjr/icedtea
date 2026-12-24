@@ -109,9 +109,14 @@ pub fn transform_index(st: &DisplaysState) -> usize {
 }
 
 /// The scale spinner's value; `1.0` when the edit names none.
+///
+/// It is what the spinner shows of the scale, and so what was typed: given anything else, the
+/// spinner writes that out over a number that is not typed to its end.
 #[must_use]
 pub fn scale_value(st: &DisplaysState) -> f64 {
-    selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0))
+    let scale = selection(st).map_or(1.0, |idx| st.edits[idx].scale.unwrap_or(1.0));
+    let shown = 10_f64.powi(SCALE_DIGITS as i32);
+    (scale * shown).round() / shown
 }
 
 /// `"{x}, {y}"`, or an em dash when nothing is selected.
