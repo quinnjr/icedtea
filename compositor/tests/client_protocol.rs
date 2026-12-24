@@ -1170,6 +1170,88 @@ fn ssd_is_negotiated_for_a_client_that_defers() {
     client.detach();
 }
 
+/// Where the harness client's grey content begins on the screen.
+fn shown_at(screen: &mut icedtea_harness::ScreencopyClient) -> Option<(i32, i32)> {
+    let frame = screen.capture();
+    let is_grey = |x, y| frame.rgb(x, y).iter().all(|c| c.abs_diff(0x80) <= 2);
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let mut all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let (x, y) = all.find(|(x, y)| is_grey(*x, *y))?;
+    Some((x as i32, y as i32))
+}
+
+/// A window goes along with the pointer, while its client and the model hear of it only when
+/// it is let go of, also behind a lock screen.
+// Mutation checks: move the window only on release; sync all of it with each motion; go by the
+// model's place when something else syncs it.
+#[test]
+fn a_window_that_is_dragged_goes_along_with_the_pointer() {
+    let comp = Compositor::spawn();
+    let mut client = TestClient::map_decorated_toplevel(&comp.socket, "harness.ssd", "decorated");
+    assert!(client.wait_until(|c| c.decoration_mode() == Some(2)));
+    comp.settle();
+    let mut screen = icedtea_harness::ScreencopyClient::spawn(&comp.socket);
+    let mut vp = VirtualPointerClient::spawn(&comp.socket);
+    let (ow, oh) = comp.output_size();
+    let mut point = |x: i32, y: i32| {
+        vp.motion_absolute(f64::from(x), f64::from(y), ow as u32, oh as u32);
+        vp.frame();
+        comp.settle();
+    };
+    let mut press = VirtualPointerClient::spawn(&comp.socket);
+    let mut button = |is_down| {
+        press.button(GRAB_BTN_LEFT, is_down);
+        press.frame();
+        comp.settle();
+    };
+    let before = stands(&comp).0;
+    let content = (before.x, before.y + 28);
+    assert_eq!(shown_at(&mut screen), Some(content), "control");
+
+    let grab = (before.x + 30, before.y + 10);
+    point(grab.0, grab.1);
+    button(true);
+    client.pump();
+    let configures = client.configure_count();
+    // Not so near to an edge that the preview of a snap is over it.
+    for (dx, dy) in [(90, 80), (60, 45)] {
+        point(grab.0 + dx, grab.1 + dy);
+        let expected = Some((content.0 + dx, content.1 + dy));
+        assert_eq!(shown_at(&mut screen), expected);
+    }
+    client.pump();
+    assert_eq!(client.configure_count(), configures);
+    assert_eq!(stands(&comp).0, before);
+    client.set_title("renamed");
+    client.pump();
+    comp.settle();
+    assert_eq!(
+        shown_at(&mut screen),
+        Some((content.0 + 60, content.1 + 45))
+    );
+    button(false);
+    let after = stands(&comp).0;
+    assert_eq!((after.x, after.y), (before.x + 60, before.y + 45));
+    let content = (after.x, after.y + 28);
+    assert_eq!(shown_at(&mut screen), Some(content));
+
+    point(grab.0 + 60, grab.1 + 45);
+    button(true);
+    point(grab.0 + 160, grab.1 + 145);
+    assert_ne!(shown_at(&mut screen), Some(content), "control");
+    let mut locker = SessionLockClient::spawn(&comp.socket);
+    locker.lock();
+    assert!(locker.wait_locked());
+    button(false);
+    let after = stands(&comp).0;
+    assert_eq!((after.x, after.y), (before.x + 160, before.y + 145));
+    locker.unlock();
+    comp.wait_event(|e| matches!(e, Event::SessionLockChanged(false)));
+    point(grab.0 + 180, grab.1 + 145);
+    assert_eq!(shown_at(&mut screen), Some((after.x, after.y + 28)));
+    client.detach();
+}
+
 /// The other answer: a client this compositor treats as client-side
 /// decorated (`decoration::is_csd`'s app-id rule) is told **client-side**,
 /// and gets its whole frame rather than a content rect inset by a band it

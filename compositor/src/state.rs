@@ -3361,7 +3361,7 @@ impl State {
             return;
         };
         let (geo, fullscreen, maximized, focused) =
-            (w.geometry, w.fullscreen, w.maximized, w.focused);
+            (self.shown_geometry(w), w.fullscreen, w.maximized, w.focused);
         let (minimized, mapped) = (w.minimized, w.mapped);
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
@@ -3426,7 +3426,7 @@ impl State {
             return;
         };
         let (geo, fullscreen, maximized, focused) =
-            (w.geometry, w.fullscreen, w.maximized, w.focused);
+            (self.shown_geometry(w), w.fullscreen, w.maximized, w.focused);
         let visible = self.window_manager.is_visible(w);
         // Re-review finding New-4: the model's geometry is the *frame*; an
         // SSD window's client owns only the band below the title bar.
@@ -6599,6 +6599,7 @@ impl State {
 
         let snapping = |cfg: &Config| (cfg.behavior.snap_enabled, cfg.appearance.snap_gap);
         if snapping(&cfg) != snapping(&self.config) {
+            // The window is back at its old place once the scene is synced, as it is next.
             self.drag = input::DragMachine::new();
             self.snap_preview = None;
             self.sync_snap_preview();
@@ -6796,6 +6797,29 @@ impl State {
         Some(())
     }
 
+    /// The frame of `w` as it is on the screen.
+    fn shown_geometry(&self, w: &crate::window::Window) -> Rectangle {
+        let (x, y) = self
+            .drag
+            .position_of(w.id)
+            .unwrap_or((w.geometry.x, w.geometry.y));
+        Rectangle { x, y, ..w.geometry }
+    }
+
+    /// Have the pointer take the window along that it drags. Only the scene is told, not the
+    /// client: an X11 one learns its place when it is let go of.
+    fn move_dragged(&mut self, id: WindowId, pointer: (i32, i32)) {
+        self.drag.move_to(pointer);
+        let Some(w) = self.window_manager.get(id) else {
+            return;
+        };
+        let ssd =
+            crate::decoration::has_ssd(&w.app_id, w.client_decorations_requested, w.fullscreen);
+        let content = crate::decoration::content_rect(self.shown_geometry(w), ssd);
+        self.sync_decoration(id);
+        self.wayland.set_position(id, content.x, content.y);
+    }
+
     /// Recompute which title-bar button, if any, `pointer` (output logical
     /// coordinates) sits over, and re-sync whichever window(s) that changes
     /// -- the one that lost the hover, the one that gained it, or both.
@@ -6935,8 +6959,8 @@ impl State {
     }
 
     /// Pointer motion at `pointer` (output logical coordinates) during an
-    /// in-progress drag: updates the snap-zone preview (rendering consumes
-    /// `self.snap_preview`).
+    /// in-progress drag: takes the window along, and updates the snap-zone preview
+    /// (rendering consumes `self.snap_preview`).
     fn handle_pointer_motion(&mut self, pointer: (i32, i32)) -> Option<()> {
         let over = self.window_at_point(pointer);
         self.handle_pointer_motion_with_hit(pointer, over)
@@ -6962,7 +6986,10 @@ impl State {
         // e.g. `self.drag.window_id()?` failing (no drag in progress, the
         // ordinary case whenever the pointer merely moves over a title bar)
         // must not skip it.
-        self.update_ssd_hover(pointer, over);
+        // The model does not know where a window is that is dragged, and there is nothing to
+        // press meanwhile.
+        let is_dragged = self.drag.window_id().is_some();
+        self.update_ssd_hover(pointer, over.filter(|_| !is_dragged));
         // An interactive resize (started by the client's `resize_request`)
         // takes precedence: it owns the pointer until the button is
         // released.
@@ -6973,7 +7000,8 @@ impl State {
             self.emit_pending();
             return Some(());
         }
-        self.drag.window_id()?;
+        let id = self.drag.window_id()?;
+        self.move_dragged(id, pointer);
         let output_geo = self.usable_geo_for_pointer()?;
         let threshold = self.config.appearance.snap_gap.max(1) * 4;
         // Review finding I3: with snapping disabled the drag machine is
@@ -7007,7 +7035,7 @@ impl State {
             return Some(());
         }
         let id = self.drag.window_id()?;
-        let grab_offset = self.drag.grab_offset();
+        let (x, y) = self.drag.move_to(pointer);
         self.snap_preview = None;
         self.sync_snap_preview();
         match self.drag.end() {
@@ -7016,16 +7044,8 @@ impl State {
             }
             input::DragResult::Moved => {
                 let geo = self.window_manager.get(id)?.geometry;
-                let new_pos = (pointer.0 - grab_offset.0, pointer.1 - grab_offset.1);
-                self.window_manager.set_geometry(
-                    id,
-                    Rectangle {
-                        x: new_pos.0,
-                        y: new_pos.1,
-                        width: geo.width,
-                        height: geo.height,
-                    },
-                )?;
+                self.window_manager
+                    .set_geometry(id, Rectangle { x, y, ..geo })?;
                 self.sync_window_to_scene(id);
             }
             input::DragResult::Restored => {}
@@ -11120,6 +11140,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state.snap_preview, None);
+        // Where its button to close it is by the model, which has yet to hear of the move.
+        let pointer = (735, 105);
+        let geo = state.window_manager.get(id).unwrap().geometry;
+        assert!(crate::decoration::button_at(geo, pointer).is_some());
+        state
+            .handle_pointer(PointerEvent::Motion { pointer })
+            .unwrap();
+        assert_eq!(state.ssd_hover, None);
         state
             .handle_pointer(PointerEvent::Release {
                 pointer: (400, 400),
