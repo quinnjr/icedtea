@@ -221,20 +221,23 @@ pub fn set_enabled(st: &mut DisplaysState, on: bool) {
 
 /// Make a `change` to the size of the head `idx`, and have the others keep to its edges.
 fn resize(st: &mut DisplaysState, idx: usize, change: impl FnOnce(&mut HeadEdit)) {
-    let (heads, before) = state::enabled_rects(st);
+    let before = state::enabled_rects(st);
+    let placed = st.placed.take().filter(|placed| placed.0 == before.0);
+    let placed = placed.unwrap_or(before);
     change(&mut st.edits[idx]);
     st.dirty = true;
-    // Neither if it is off, nor if it had no size.
-    let Some(at) = heads.iter().position(|head| *head == idx) else {
+    let (heads, now) = state::enabled_rects(st);
+    // It had no size before.
+    if heads != placed.0 {
         return;
-    };
-    let (_, now) = state::enabled_rects(st);
-    let now = displays_canvas::resized(&before, at, now[at].w, now[at].h);
-    for ((head, before), now) in heads.into_iter().zip(before).zip(now) {
-        if (before.x, before.y) != (now.x, now.y) {
-            st.edits[head].position = Some((now.x.round() as i32, now.y.round() as i32));
+    }
+    let places = displays_canvas::arranged(&placed.1, &now);
+    for ((head, now), place) in heads.into_iter().zip(now).zip(places) {
+        if (now.x, now.y) != (place.x, place.y) {
+            st.edits[head].position = Some((place.x.round() as i32, place.y.round() as i32));
         }
     }
+    st.placed = Some(placed);
 }
 
 /// Pick `index` from the resolution list.
@@ -639,8 +642,8 @@ mod tests {
                 let expected = match off {
                     None => [(0, 0), (edge, 0), (edge + 1920, 0)],
                     Some(0) => [(0, 0), (1920, 0), (3840, 0)],
-                    // The last one was next to none before.
-                    _ => [(0, 0), (1920, 0), (edge + 1920, 0)],
+                    // The last one is next to none.
+                    _ => [(0, 0), (1920, 0), (3840, 0)],
                 };
                 assert_eq!(places, expected, "{off:?}");
             }

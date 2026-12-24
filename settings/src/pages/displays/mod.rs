@@ -142,6 +142,7 @@ pub const STATUS_READY: &str = "Ready";
 pub fn reset_edits(st: &mut DisplaysState) {
     st.edits = st.heads.iter().map(state::baseline_edit).collect();
     st.dirty = false;
+    st.placed = None;
     if st.selected.is_none_or(|i| i >= st.heads.len()) {
         st.selected = if st.heads.is_empty() { None } else { Some(0) };
     }
@@ -291,6 +292,9 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
             let st = &mut m.displays;
             let r = state::reconcile(&st.heads, &st.edits, st.selected, st.dirty, heads);
             st.heads = heads.clone();
+            if r.edits != st.edits {
+                st.placed = None;
+            }
             st.edits = r.edits;
             st.selected = r.selected;
             // Any in-flight drag was indexed against the *old* head list, which
@@ -318,6 +322,7 @@ pub fn on_outputs(m: &mut SettingsModel, msg: &OutputsMsg) {
                 m.displays_status = STATUS_TEST_OK.to_string();
             } else {
                 m.displays.dirty = false;
+                m.displays.placed = None;
                 m.displays_status = STATUS_APPLIED.to_string();
             }
         }
@@ -527,6 +532,99 @@ mod tests {
             m.displays_status, STATUS_TESTING,
             "the outstanding request's status survives"
         );
+    }
+
+    /// An output that has its old size again has its neighbours where they were, unless another
+    /// arrangement was made of them in the meantime. That is the one that counts then.
+    // Mutation checks: forget what was placed with each size, with a click, or with each message;
+    // keep it when one is dragged or switched off, when it was applied or taken back, or when others changed it.
+    #[test]
+    fn a_size_goes_back_to_the_places_that_it_had() {
+        type Meanwhile = fn(&mut SettingsModel);
+        fn drag(m: &mut SettingsModel, dx: f64, dy: f64) {
+            let st = &mut m.displays;
+            republish_view(st);
+            let (view, (_, rects)) = (st.view, state::enabled_rects(st));
+            let at = view.to_canvas(&rects[1]);
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+            canvas::drag_began(st, x, y);
+            canvas::drag_ended(st, x + dx * view.scale, y + dy * view.scale);
+            st.selected = Some(0);
+        }
+        let cases: [(&str, Meanwhile, (i32, i32)); 8] = [
+            ("nothing", |_| {}, (1920, 1000)),
+            (
+                "another size",
+                |m| {
+                    m.displays.selected = Some(1);
+                    controls::set_scale(&mut m.displays, 1.5);
+                    controls::set_scale(&mut m.displays, 1.0);
+                    m.displays.selected = Some(0);
+                },
+                (1920, 1000),
+            ),
+            ("a click", |m| drag(m, 0.0, 0.0), (1920, 1000)),
+            (
+                "a message",
+                |m| {
+                    let heads = m.displays.heads.clone();
+                    on_outputs(m, &OutputsMsg::HeadsChanged(heads));
+                    on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: true });
+                },
+                (1920, 1000),
+            ),
+            (
+                "applied",
+                |m| on_outputs(m, &OutputsMsg::ApplySucceeded { is_test: false }),
+                (1920, 0),
+            ),
+            ("placed", |m| drag(m, -960.0, 540.0), (0, 1080)),
+            (
+                "another one is off",
+                |m| {
+                    m.displays.selected = Some(2);
+                    controls::set_enabled(&mut m.displays, false);
+                    m.displays.selected = Some(0);
+                },
+                (1920, 0),
+            ),
+            (
+                "changed by others",
+                |m| {
+                    let mut heads = m.displays.heads.clone();
+                    heads[2].y = 500;
+                    on_outputs(m, &OutputsMsg::HeadsChanged(heads));
+                },
+                (1920, 0),
+            ),
+        ];
+        for (name, meanwhile, expected) in cases {
+            let (mut m, _workers) = crate::app::tests::test_model();
+            let heads = [("DP-1", 0, 0), ("DP-2", 1920, 1000), ("DP-3", 8000, 0)];
+            let heads = heads.map(|(name, x, y)| crate::outputs::Head {
+                x,
+                y,
+                ..head(name, true)
+            });
+            m.displays.edits = heads.iter().map(baseline_edit).collect();
+            m.displays.heads = heads.to_vec();
+            m.displays.selected = Some(0);
+            for scale in [1.25, 2.0] {
+                controls::set_scale(&mut m.displays, scale);
+            }
+            let place = |m: &SettingsModel| m.displays.edits[1].position;
+            assert_eq!(place(&m), Some((960, 0)), "{name}");
+            meanwhile(&mut m);
+            controls::set_scale(&mut m.displays, 1.0);
+            assert_eq!(place(&m), Some(expected), "{name}");
+
+            // What was placed since then is taken back with the rest.
+            drag(&mut m, 200.0, 200.0);
+            controls::set_scale(&mut m.displays, 2.0);
+            revert(&mut m);
+            controls::set_scale(&mut m.displays, 2.0);
+            assert_eq!(place(&m), Some((960, 0)), "{name}, taken back");
+        }
     }
 
     /// Revert re-baselines the edits, clears dirty, and empties the status —

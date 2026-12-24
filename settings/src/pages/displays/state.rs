@@ -41,6 +41,9 @@ pub struct DisplaysState {
     /// The layout→canvas mapping from the last draw, reused for drag maths.
     pub view: View,
     pub drag: Option<Drag>,
+    /// The enabled heads, and where and how large they were when the user last placed one, or
+    /// had what there is applied or taken back. `None` while nobody changed a size since.
+    pub placed: Option<(Vec<usize>, Vec<Rect>)>,
     /// Option lists backing the resolution/refresh dropdowns for the selected
     /// head, so a dropdown index maps back to a concrete value.
     pub res_options: Vec<(i32, i32)>,
@@ -60,6 +63,7 @@ impl DisplaysState {
                 off_y: CANVAS_MARGIN,
             },
             drag: None,
+            placed: None,
             res_options: Vec::new(),
             refresh_options: Vec::new(),
         }

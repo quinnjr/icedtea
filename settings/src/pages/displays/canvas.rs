@@ -378,6 +378,10 @@ pub fn dragged(st: &mut DisplaysState, x: f64, y: f64) {
         .map(|(_, r)| *r)
         .collect();
     let (nx, ny) = displays_canvas::snap(candidate, &others, state::SNAP_THRESHOLD);
+    // A click alone places nothing.
+    if st.edits[drag.head].position != Some((nx, ny)) {
+        st.placed = None;
+    }
     st.edits[drag.head].position = Some((nx, ny));
     st.dirty = true;
 }
