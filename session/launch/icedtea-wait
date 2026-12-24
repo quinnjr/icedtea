@@ -3,7 +3,7 @@
 #
 # Usage:
 #   icedtea-wait wayland          # exit 0 once a Wayland socket exists (print its name)
-#   icedtea-wait wayland-env      # ...and publish WAYLAND_DISPLAY to the user manager,
+#   icedtea-wait wayland-env      # ...and publish WAYLAND_DISPLAY and DISPLAY to the user manager,
 #                                 # and XCURSOR_PATH unless it has one
 #   icedtea-wait cursor-path-end  # take that XCURSOR_PATH back
 #   icedtea-wait name <bus-name>  # exit 0 once the session bus owns <bus-name>
@@ -104,7 +104,14 @@ case "${1:-}" in
     # compositor sets WAYLAND_DISPLAY only in its own environment, so client
     # units learn it through the user manager instead.
     name=$(wait_wayland)
-    systemctl --user set-environment "WAYLAND_DISPLAY=$name"
+    # The one of Xwayland, which the compositor leaves there before it has a
+    # socket. Without Xwayland there is none, and no other may stay.
+    if x11=$(cat "$RUNTIME/icedtea-compositor/x11-display" 2>/dev/null); then
+      systemctl --user set-environment "WAYLAND_DISPLAY=$name" "DISPLAY=$x11"
+    else
+      systemctl --user set-environment "WAYLAND_DISPLAY=$name"
+      systemctl --user unset-environment DISPLAY
+    fi
     [ -n "${XCURSOR_PATH:-}" ] || systemctl --user set-environment "XCURSOR_PATH=$(cursor_path)"
     ;;
   cursor-path-end)

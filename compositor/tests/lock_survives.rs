@@ -289,13 +289,12 @@ fn no_client_is_served_before_the_lock() {
             assert!(Instant::now() < deadline, "no socket");
         };
         assert!(is_black(&socket), "the desktop shows");
-        assert_eq!(
-            std::fs::read_dir(session.unit_dir.path())
-                .expect("the unit's directory")
-                .count(),
-            1,
-            "the private socket is still there"
-        );
+        let left = std::fs::read_dir(session.unit_dir.path()).expect("the unit's directory");
+        let left = left.flatten().map(|entry| entry.file_name());
+        let private: Vec<_> = left
+            .filter(|name| name != "session-lock" && name != "x11-display")
+            .collect();
+        assert!(private.is_empty(), "the private socket is still there");
         drop(compositor);
         for suffix in ["", ".lock"] {
             let _ = std::fs::remove_file(format!("{socket}{suffix}"));

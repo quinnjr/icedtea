@@ -344,8 +344,8 @@ fn the_wayland_env_publisher_refreshes_on_compositor_restart() {
         "a compositor restart must propagate to the publisher"
     );
     assert!(
-        unit.contains("ExecStop=") && unit.contains("unset-environment WAYLAND_DISPLAY"),
-        "the publisher must clear the stale WAYLAND_DISPLAY on stop"
+        unit.contains("ExecStop=") && unit.contains("unset-environment WAYLAND_DISPLAY DISPLAY"),
+        "the publisher must clear the stale displays on stop"
     );
     assert!(unit.contains("ExecStop=-/usr/bin/env icedtea-wait cursor-path-end"));
     // systemd does not tell PartOf= units of a direct restart, which is how the

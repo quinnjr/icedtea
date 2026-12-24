@@ -141,6 +141,5 @@ install -d -m 0755 /home/vagrant/.config/environment.d
 cat > /home/vagrant/.config/environment.d/99-icedtea-vm.conf <<'EOF'
 WLR_RENDERER=pixman
 GSK_RENDERER=cairo
-GDK_BACKEND=wayland
 EOF
 chown -R vagrant:vagrant /home/vagrant/.config
