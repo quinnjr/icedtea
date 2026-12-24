@@ -24,6 +24,8 @@ pub const SESSION_CLI_ANSWER: &str = "icedtea-session answers: ";
 
 pub const COMPOSITOR_BUS_NAME: &str = "org.icedtea.Compositor";
 pub const COMPOSITOR_PATH: &str = "/org/icedtea/Compositor";
+/// The app id of the settings app, by which its windows are known.
+pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
 /// The `org.icedtea.Compositor` D-Bus interface name. Shared by the shell's
 /// proxy, the session daemon's `WmClient`, and the settings reload path so the
 /// literal lives in exactly one place.

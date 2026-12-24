@@ -6335,11 +6335,12 @@ impl ShortcutsInhibitClient {
     /// Connect and map a toplevel. Panics if the compositor did not advertise
     /// `zwp_keyboard_shortcuts_inhibit_manager_v1` or a seat.
     pub fn spawn(socket: &str) -> ShortcutsInhibitClient {
-        let client = TestClient::map_toplevel(
-            socket,
-            "icedtea-harness-shortcuts-inhibit",
-            "shortcuts-inhibit",
-        );
+        Self::spawn_as(socket, "icedtea-harness-shortcuts-inhibit")
+    }
+
+    /// As [`Self::spawn`], with this app id.
+    pub fn spawn_as(socket: &str, app_id: &str) -> ShortcutsInhibitClient {
+        let client = TestClient::map_toplevel(socket, app_id, "shortcuts-inhibit");
         let manager = client
             .state
             .shortcuts_inhibit_manager

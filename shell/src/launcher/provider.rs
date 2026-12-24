@@ -20,7 +20,7 @@ pub use super::recent::parse_recent;
 
 /// The settings app id the launcher asks the compositor to spawn. Mirrors
 /// `settings/src/main.rs`'s `APP_ID` and the desktop file's stem.
-pub const SETTINGS_APP_ID: &str = "org.icedtea.Settings";
+pub use icedtea_contract::SETTINGS_APP_ID;
 
 /// The settings pages offered as search results, in switcher order.
 ///

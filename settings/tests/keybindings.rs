@@ -550,6 +550,32 @@ fn a_shortcut_in_use_is_recorded_and_not_carried_out() {
     assert!(wait(&s, &is_fullscreen));
 }
 
+/// So is the one that ends the session.
+// Mutation check: let that through whoever asks for the shortcuts.
+#[test]
+fn the_shortcut_that_ends_the_session_can_be_recorded() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    let mut s = Settings::spawn(icedtea_ui::BUNDLED_ADWAITA_LIGHT);
+    s.select_page(PAGE_KEYBINDINGS);
+    s.wait_for_alloc("keybindings_list");
+    s.click_id("kb_set_quit");
+    s.wait_for_line("msg CaptureArmed(\"quit\")")
+        .expect("armed");
+    let started = Instant::now();
+    while !s.compositor.snapshot().shortcuts_inhibited {
+        assert!(started.elapsed() < REPORT_TIMEOUT, "it asks for the keys");
+        std::thread::sleep(POLL);
+    }
+    s.keyboard.key_down(KEY_LEFTMETA);
+    s.keyboard.key_down(KEY_LEFTSHIFT);
+    s.keyboard.key_press(KEY_Q);
+    s.keyboard.pump();
+    let line = s.wait_for_line("binding quit ").expect("a binding");
+    assert_eq!(line, "binding quit SUPER+SHIFT KEY_q");
+}
+
 /// Escape while armed cancels: nothing is bound, and the row is disarmed --
 /// proven by the positive control, a subsequent `b` that binds only after
 /// the row is armed again.

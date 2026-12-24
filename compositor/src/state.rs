@@ -1218,6 +1218,9 @@ pub struct State {
     /// The active keyboard shortcuts inhibitors, each with what had the keyboard when it came:
     /// see [`Self::keyboard_root`].
     inhibitors: HashMap<wlr::ShortcutsInhibitorId, Option<PopupRoot>>,
+    /// The last thing the user did was to press the shortcut that ends the session, and
+    /// [`Self::keeps_quit`] had the settings app get it.
+    quit_was_kept: bool,
     /// Source of [`LayerEntry::sequence`]. Monotonic and never reused, the
     /// same shape as `next_title_generation`.
     next_layer_sequence: u64,
@@ -1736,6 +1739,7 @@ impl State {
             layers: HashMap::new(),
             hidden_bars: HashSet::new(),
             inhibitors: HashMap::new(),
+            quit_was_kept: false,
             layer_focus: None,
             next_layer_sequence: 0,
             popups: HashMap::new(),
@@ -6612,6 +6616,27 @@ impl State {
                 .is_some_and(|rt| rt.shortcuts_inhibited())
     }
 
+    /// Whether the settings app has the keyboard and holds back the shortcuts: it records one.
+    fn is_recording_a_shortcut(&self) -> bool {
+        let Some(PopupRoot::Window(id)) = self.keyboard_root() else {
+            return false;
+        };
+        let window = self.window_manager.get(id);
+        window.is_some_and(|window| window.app_id == icedtea_contract::SETTINGS_APP_ID)
+            && self.shortcuts_inhibited()
+    }
+
+    /// Whether the shortcut that ends the session, which was just pressed, is for the client.
+    ///
+    /// No inhibitor has it, or a program could keep the user from it, but for the settings app,
+    /// which has to be able to record it. Any program can say that it is that one, so whoever
+    /// presses it twice, with no other key, click or touch between, gets out.
+    fn keeps_quit(&mut self) -> bool {
+        let is_first = !std::mem::replace(&mut self.quit_was_kept, false);
+        self.quit_was_kept = is_first && self.is_recording_a_shortcut();
+        self.quit_was_kept
+    }
+
     /// Human-readable name of the live keyboard's layout (M8), or `None`
     /// when no keyboard is tracked or its keymap cannot be read.
     ///
@@ -10039,9 +10064,13 @@ impl wlr::SeatHandler for State {
         // arm only ever sees lifecycle birth/destroy. Returning `false`, not
         // `true`: the key is not consumed, it is rerouted -- swallowing it
         // here would starve the very client that asked for it.
-        // But for the way out of the session.
+        // But for the way out of the session: see `keeps_quit`.
         let action = input::match_action(&self.config.keybindings, mods, event.keysym());
-        if self.shortcuts_inhibited() && action.as_deref() != Some("quit") {
+        let is_quit = action.as_deref() == Some("quit");
+        if !is_quit && !input::is_a_modifier(event.keysym()) {
+            self.quit_was_kept = false;
+        }
+        if self.shortcuts_inhibited() && (!is_quit || self.keeps_quit()) {
             return false;
         }
 
@@ -10108,6 +10137,7 @@ impl wlr::SeatHandler for State {
         if button == BTN_LEFT {
             self.pointer_pressed = pressed;
         }
+        self.quit_was_kept = false;
 
         // Recorded before the `BTN_LEFT` gate below, not after: this is the
         // same `pointer_location` `pointer_motion` updates, and a
@@ -10174,6 +10204,7 @@ impl wlr::SeatHandler for State {
     /// wlr gap -- deliberately not worked around here.)
     fn touch_down(&mut self, _id: wlr::TouchId) {
         self.touch_active = true;
+        self.quit_was_kept = false;
     }
 
     /// A popup's or drag's grab is over: what had to wait for that is due. The

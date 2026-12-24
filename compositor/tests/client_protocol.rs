@@ -4172,6 +4172,53 @@ fn an_inhibitor_does_not_outlast_the_focus_nor_hold_back_the_way_out() {
     }
 }
 
+/// The settings app gets the shortcut that ends the session as well, to record it. Who says it is
+/// that app keeps no user in with it: pressed again, it ends the session.
+// Mutation checks: let it through at once; keep it each time; keep it no more once it was,
+// whatever was done since; have the modifiers of the second time count as something done.
+#[test]
+fn the_way_out_of_the_session_is_recorded_but_not_barred() {
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_Q: u32 = 16;
+    const KEY_ENTER: u32 = 28;
+    let comp = Compositor::spawn();
+    let mut vk = VirtualKeyboardClient::spawn(&comp.socket);
+    let mut settings =
+        ShortcutsInhibitClient::spawn_as(&comp.socket, icedtea_contract::SETTINGS_APP_ID);
+    assert!(settings.wait_until(|c| c.has_input_serial()));
+    let press = |vk: &mut VirtualKeyboardClient| {
+        vk.key_down(KEY_LEFTMETA);
+        vk.key_down(KEY_LEFTSHIFT);
+        vk.key_press(KEY_Q);
+        vk.key_up(KEY_LEFTSHIFT);
+        vk.key_up(KEY_LEFTMETA);
+    };
+    for _ in 0..2 {
+        settings.inhibit();
+        let before = settings.key_events();
+        press(&mut vk);
+        assert!(settings.wait_until(|c| c.key_events() == before + 6));
+        settings.destroy();
+        // On the button for the next one.
+        vk.key_press(KEY_ENTER);
+        assert!(settings.wait_until(|c| c.key_events() == before + 8));
+    }
+    settings.inhibit();
+    let before = settings.key_events();
+    press(&mut vk);
+    assert!(settings.wait_until(|c| c.key_events() == before + 6));
+    let is_up = || std::os::unix::net::UnixStream::connect(comp.socket_path()).is_ok();
+    settings.destroy();
+    settings.inhibit();
+    press(&mut vk);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while is_up() {
+        assert!(std::time::Instant::now() < deadline, "the session goes on");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Task 4: a keyboard-shortcuts inhibitor blocks the compositor's own
 /// keybindings while active and releases them after.
 ///

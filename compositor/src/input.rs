@@ -164,6 +164,12 @@ pub fn modifiers_for_tokens(tokens: &[String]) -> Modifiers {
     })
 }
 
+/// Whether `keysym` is that of a modifier key, which is on the way to a shortcut.
+pub fn is_a_modifier(keysym: u32) -> bool {
+    use xkb::keysyms::{KEY_Hyper_R, KEY_ISO_Level3_Shift, KEY_Shift_L};
+    (KEY_Shift_L..=KEY_Hyper_R).contains(&keysym) || keysym == KEY_ISO_Level3_Shift
+}
+
 /// Whether releasing `keysym` releases one of the physical modifier keys
 /// named by `watched`.
 ///
