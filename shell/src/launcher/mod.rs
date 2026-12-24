@@ -253,6 +253,12 @@ fn name_score(name: &str, query: &str) -> u32 {
     field_score(name, query, [EXACT, 400, 300, 100])
 }
 
+/// The score of a file's name. Unless the query is all of it, an app that has it for a keyword or
+/// generic name is what is meant.
+fn file_score(name: &str, query: &str) -> u32 {
+    field_score(name, query, [EXACT, 240, 220, 100])
+}
+
 /// All of a name, or of an app's command.
 const EXACT: u32 = 600;
 
