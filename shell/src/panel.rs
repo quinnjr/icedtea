@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use icedtea_contract::ClipEntry;
+use icedtea_contract::{ClipEntry, WindowInfo};
 use icedtea_ui::layout::{Align, Rect};
 use icedtea_ui::text::Ellipsize;
 use icedtea_ui::view::builders::{
@@ -869,11 +869,48 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
     }
 }
 
-/// One button per window, keyed by window id.
+fn pin_button(m: &PanelModel, pin: &TaskbarPin, fit: LabelFit) -> View<Msg> {
+    let id = &pin.id;
+    // Clamped like every other string from outside before text-shaping (see
+    // `clamp_label`).
+    app_button(m, id, &clamp_label(&pin.name), fit)
+        // Its own node, or a pin leaving the row mid-click hands its press to
+        // the next one.
+        .key(id.as_str())
+        .id(&format!("pinned_{id}"))
+        .class("pinned")
+        .on_click(Msg::PinnedAppClicked(id.clone()))
+}
+
+fn window_button(m: &PanelModel, w: &WindowInfo, fit: LabelFit) -> View<Msg> {
+    let id = w.id.0;
+    // Both sources are unbounded, attacker-controlled strings; clamp before
+    // they reach text-shaping (see `clamp_label`). The title-then-app_id
+    // fallback is unchanged.
+    let label = if w.title.is_empty() {
+        clamp_label(&w.app_id)
+    } else {
+        clamp_label(&w.title)
+    };
+    let mut view = app_button(m, &w.app_id, &label, fit)
+        .key(u64::from(id))
+        .id(&format!("window_{id}"))
+        .on_click(Msg::WindowClicked(id))
+        .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
+    if w.focused {
+        view = view.class("focused");
+    }
+    if w.attention {
+        view = view.class("attention");
+    }
+    view
+}
+
+/// One button per window, keyed by window id, and one for each pinned app that
+/// is not running.
 ///
-/// Pinned-but-not-running apps come first, one button each, so a pinned app
-/// is always reachable; a pinned app that is running is its live window, not
-/// a duplicate.
+/// The pins come first, in their order. The windows of a pinned app are where
+/// its pin is, so that its button stays in place as it starts.
 ///
 /// `hexpand` lives here, not on a wrapper: the GTK panel kept the taskbar in
 /// its own child box only so the clipboard button survived
@@ -882,45 +919,18 @@ fn app_button(m: &PanelModel, app: &str, title: &str, fit: LabelFit) -> View<Msg
 /// `attention` surfaces the compositor's refused-activation flag
 /// (`State::request_activate`), which is the whole point of the bit.
 fn windows(m: &PanelModel) -> View<Msg> {
-    let mut buttons: Vec<View<Msg>> = Vec::new();
     let fit = label_fit(m);
-    for pin in shown_pins(m) {
-        let id = &pin.id;
-        // Clamped like every other string from outside before text-shaping (see
-        // `clamp_label`).
-        buttons.push(
-            app_button(m, id, &clamp_label(&pin.name), fit)
-                // Its own node, or a pin leaving the row mid-click hands its
-                // press to the next one.
-                .key(id.as_str())
-                .id(&format!("pinned_{id}"))
-                .class("pinned")
-                .on_click(Msg::PinnedAppClicked(id.clone())),
-        );
+    let mut buttons: Vec<View<Msg>> = Vec::new();
+    let mut others: Vec<&WindowInfo> = m.taskbar.windows.iter().collect();
+    for pin in &m.taskbar_pinned {
+        let (own, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|w| pin.owns(&w.app_id));
+        others = rest;
+        buttons.extend(own.into_iter().map(|w| window_button(m, w, fit)));
+        if shown_pins(m).any(|shown| std::ptr::eq(shown, pin)) {
+            buttons.push(pin_button(m, pin, fit));
+        }
     }
-    buttons.extend(m.taskbar.windows.iter().map(|w| {
-        let id = w.id.0;
-        // Both sources are unbounded, attacker-controlled strings; clamp
-        // before they reach text-shaping (see `clamp_label`). The
-        // title-then-app_id fallback is unchanged.
-        let label = if w.title.is_empty() {
-            clamp_label(&w.app_id)
-        } else {
-            clamp_label(&w.title)
-        };
-        let mut view = app_button(m, &w.app_id, &label, fit)
-            .key(u64::from(id))
-            .id(&format!("window_{id}"))
-            .on_click(Msg::WindowClicked(id))
-            .on_pointer_up_with_button(move |_, _, button| Msg::WindowPointerUp { id, button });
-        if w.focused {
-            view = view.class("focused");
-        }
-        if w.attention {
-            view = view.class("attention");
-        }
-        view
-    }));
+    buttons.extend(others.into_iter().map(|w| window_button(m, w, fit)));
     box_(Orientation::Horizontal, buttons)
         .id("windows")
         .hexpand(true)
@@ -1201,7 +1211,7 @@ pub fn frame_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use icedtea_contract::{Rectangle, Snapshot, WindowId, WindowInfo, WorkspaceInfo};
+    use icedtea_contract::{Rectangle, Snapshot, WindowId, WorkspaceInfo};
     use icedtea_ui::view::{EventKind, PropName};
 
     /// Run a `Cmd`'s side effects the way the loop does: `Cmd::Task` bodies,
@@ -1380,6 +1390,35 @@ mod tests {
             !panel_has_id(&windows(&m), "pinned_firefox"),
             "a running pinned app is the live window, not a duplicate"
         );
+    }
+
+    /// The windows of a pinned app are where its pin was, whatever else there is.
+    // Mutation checks: have all pins before all windows; leave the second window at the end.
+    #[test]
+    fn a_pinned_app_keeps_its_place_when_it_runs() {
+        let (mut m, _wm, _clip) = panel();
+        m.taskbar_pinned = ["firefox", "foot", "firefox", "thunar"]
+            .map(Into::into)
+            .into();
+        let of = |id: u32, app: &str| WindowInfo {
+            app_id: app.into(),
+            ..win(id, "A title")
+        };
+        let row = |m: &PanelModel| -> Vec<String> {
+            let buttons = windows(m).children;
+            let ids = buttons
+                .iter()
+                .map(|b| b.props.str(PropName::Id).unwrap_or("").to_owned());
+            ids.collect()
+        };
+        m.taskbar.windows = vec![of(1, "gimp")];
+        let pins = ["pinned_firefox", "pinned_foot", "pinned_thunar"];
+        assert_eq!(row(&m), [&pins[..], &["window_1"]].concat());
+        m.taskbar.windows = vec![of(1, "gimp"), of(2, "foot"), of(3, "gimp"), of(4, "foot")];
+        let is = [
+            pins[0], "window_2", "window_4", pins[2], "window_1", "window_3",
+        ];
+        assert_eq!(row(&m), is);
     }
 
     /// A pin leaves the row when its app opens a window, perhaps mid-click.

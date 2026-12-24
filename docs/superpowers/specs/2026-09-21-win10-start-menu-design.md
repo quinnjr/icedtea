@@ -239,7 +239,7 @@ kind is needed — the existing pointer-button path carries the button.
 
 `LauncherConfig` gains `taskbar_pinned: Vec<String>` (mirrors `pinned`),
 persisted through the same `on_persist` write-back. The panel renders
-**pinned-but-not-running** apps in its window area **before** the live windows:
+**pinned-but-not-running** apps in its window area as well:
 
 - A pinned app with no live window renders one button whose label is its app
   id — the panel has no desktop index to resolve a display name — and whose
@@ -251,7 +251,9 @@ persisted through the same `on_persist` write-back. The panel renders
 - A pinned app **with** a live window is not duplicated: the live window button
   is the entry (deduped by app id).
 - Duplicate ids in the stored pin list render one button, not two.
-- Order: pinned-not-running entries first, then live windows, matching Win10.
+- Order: the pinned apps first, in the order they were pinned in, each as its
+  button or as its live windows, then all other windows, matching Win10. So the
+  button of an app stays where it is when the app starts.
 
 `TaskbarModel` itself is untouched — the panel composes its pinned prefix from
 config + the live window list, so no compositor protocol changes.
@@ -287,8 +289,8 @@ bar in the session it was made, not at the next login.
   query is empty.
 - **Context menus:** the app menu lists exactly the supported set and each item
   dispatches its message; the tile menu lists Unpin; dismissal closes.
-- **Panel:** a pinned-not-running app appears before live windows; a running
-  pinned app appears once; a pin reported mid-session re-renders the bar.
+- **Panel:** a pinned app appears before the windows of others, running or
+  not, and once; a pin reported mid-session re-renders the bar.
 - **Pixels:** the new chrome (rail, user chip, group headers, grid) in the
   repo's `widget_pixels` style, dark and light.
 - **Regression:** every existing `launcher_view.rs` and `launcher/` test passes
