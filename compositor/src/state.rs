@@ -4227,7 +4227,7 @@ impl State {
         self.xwayland_windows.insert(sid, window_id);
         self.wayland.bind_x11(window_id, sid);
         self.raise(window_id);
-        self.keep_focus_behind_lock(previous);
+        self.keep_back_behind_lock(window_id, previous);
         self.sync_window_to_scene(window_id);
         self.sync_focus_change(previous);
         // What the client asked for before it was mapped, in `mapped`'s order.
@@ -7316,7 +7316,7 @@ impl State {
         self.wayland.bind(id, toplevel);
         // It has its place since it was created, below those that were since.
         self.raise(id);
-        self.keep_focus_behind_lock(previous);
+        self.keep_back_behind_lock(id, previous);
         // Any decoration preference this client stated before it had a model
         // row (the normal ordering -- see `pending_decorations`) lands now.
         // The client itself was already answered at `initial_commit`, with
@@ -7336,14 +7336,18 @@ impl State {
         self.emit_pending();
     }
 
-    /// A window that opens while the session is locked takes neither the keyboard nor the
-    /// place on top from the one that had them: what the user types after the unlock goes
-    /// where they were.
-    fn keep_focus_behind_lock(&mut self, previous: Option<WindowId>) {
-        if let Some(previous) = previous.filter(|_| self.session_locked)
-            && self.window_manager.focus(previous).is_some()
-        {
-            self.raise(previous);
+    /// Window `id`, which has just opened on top, takes neither the keyboard nor the place on
+    /// top from those that had them while the session is locked: what the user types after the
+    /// unlock goes where they were. It goes right below the one on top, and all others stay.
+    fn keep_back_behind_lock(&mut self, id: WindowId, previous: Option<WindowId>) {
+        if !self.session_locked {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.window_manager.focus(previous);
+        }
+        for above in self.window_manager.from_the_top_one(id) {
+            self.raise(above);
         }
     }
 
@@ -16934,6 +16938,36 @@ mod tests {
             let last = open(&mut state, 4);
             assert_eq!(state.focused_id(), Some(last), "control");
         }
+    }
+
+    /// Where the focus does not raise, the window with the keyboard may be below others. What
+    /// opens behind the lock goes below the one on top, and no other window moves.
+    // Mutation checks: raise the one with the keyboard, or only the one on top; leave the new one
+    // on top, or below the one with the keyboard.
+    #[test]
+    fn a_window_that_opens_behind_the_lock_goes_below_the_one_on_top() {
+        use wlr::SeatHandler as _;
+        let (mut state, _rx) = state_with_output(1000, 800);
+        state.config.behavior.raise_on_focus = false;
+        let [below, keyboard, top, hidden] = [1, 2, 3, 4].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.window_manager.set_minimized(hidden, true);
+        state.window_manager.focus(keyboard).unwrap();
+        state.session_lock_changed(true);
+        let [first, second] = [5, 6].map(|n| {
+            let key = crate::wayland::ToplevelKey::for_test(n);
+            state.new_toplevel(key, "a", "A", 1);
+            state.wayland.window_for(key).unwrap()
+        });
+        state.session_lock_changed(false);
+        assert_eq!(state.focused_id(), Some(keyboard));
+        state.window_manager.set_minimized(hidden, false);
+        let painted: Vec<_> = state.window_manager.painted_windows().collect();
+        let painted: Vec<_> = painted.iter().map(|w| w.id).collect();
+        assert_eq!(painted, [hidden, top, second, first, keyboard, below]);
     }
 
     /// Finding F1, the Xwayland half: `_NET_ACTIVE_WINDOW` is gated on the
