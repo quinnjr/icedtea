@@ -66,11 +66,16 @@ impl WorkerHandles {
     }
 
     /// Queue a re-read of the registry. Never blocks: the answer arrives
-    /// as `Msg::ConfigLoaded` on the inbox, with this `number`.
-    pub fn load_config(&self, registry: icedtea_registry::Registry, number: u64) {
+    /// as `Msg::ConfigLoaded` on the inbox, with this `number`. It fails at once if the registry
+    /// does, unless it `insists`.
+    pub fn load_config(&self, registry: icedtea_registry::Registry, number: u64, insists: bool) {
         if self
             .fs
-            .send(fs::FsRequest::LoadConfig { registry, number })
+            .send(fs::FsRequest::LoadConfig {
+                registry,
+                number,
+                insists,
+            })
             .is_err()
         {
             tracing::warn!("the filesystem worker is gone; Revert was dropped");
@@ -452,14 +457,14 @@ mod tests {
             for _ in 0..waiting + late {
                 assert!(!m.applying.is_empty(), "{what}");
                 update(&mut m, inbox.try_recv().expect("an answer"));
-                assert!(m.status.contains("saved. Restart"), "{}", m.status);
-                assert_eq!(m.status.contains("may not be"), has_begun, "{what}");
+                assert!(m.said().contains("saved. Restart"), "{}", m.said());
+                assert_eq!(m.said().contains("may not be"), has_begun, "{what}");
             }
             assert!(inbox.try_recv().is_none(), "{what}");
             assert!(m.applying.is_empty() && m.is_dirty(), "{what}");
-            let status = m.status.clone();
+            let status = m.said();
             update(&mut m, Msg::ConfigReloaded);
-            assert_eq!(m.status, status, "{what}");
+            assert_eq!(m.said(), status, "{what}");
             m.model.working = before;
             assert_eq!(m.is_dirty(), has_begun, "{what}");
         }

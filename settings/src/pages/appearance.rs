@@ -263,7 +263,7 @@ pub fn view(m: &SettingsModel) -> View<Msg> {
     children.extend(crate::pages::labeled_row(
         6,
         "Wallpaper",
-        w::entry(&m.wallpaper_text)
+        w::entry(m.wallpaper_text())
             .placeholder("/path/to/image.png")
             .id("appearance_wallpaper_entry")
             .hexpand(true)
